@@ -888,17 +888,9 @@ internal sealed class BytesColumnWriter(PageSettings settings, int maxDef, int m
         _ => Bytewise(a, b),
     };
 
-    /// <summary>Unsigned bytewise order; the first 8 bytes, read as one big-endian number, decide most comparisons.</summary>
+    /// <summary>Unsigned bytewise order (<see cref="AdjacentBytes.Compare"/>: where they first differ, 16 bytes at a time).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int Bytewise(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
-    {
-        if (a.Length >= 8 && b.Length >= 8)
-        {
-            ulong x = BinaryPrimitives.ReadUInt64BigEndian(a), y = BinaryPrimitives.ReadUInt64BigEndian(b);
-            if (x != y) return x < y ? -1 : 1;
-        }
-        return a.SequenceCompareTo(b);
-    }
+    private static int Bytewise(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b) => AdjacentBytes.Compare(a, b);
 
     protected override int PageValueCount => _open.Length;
 

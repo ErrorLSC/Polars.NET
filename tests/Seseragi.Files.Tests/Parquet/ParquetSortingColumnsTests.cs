@@ -447,6 +447,84 @@ public sealed class ParquetSortingColumnsTests
     }
 
     [Fact]
+    public async Task ABatchCheckedBesideItsEncodingFailsAnAsyncWriteToo()
+    {
+        // Caller-owned rows on 4 threads: checked beside the encoding, the check awaited before WriteAsync returns.
+        long?[] a = [.. Enumerable.Range(0, 40_000).Select(i => (long?)i)];
+        a[33_333] = -5;
+        var options = new ParquetWriteOptions { SortingColumns = [Asc("a")], VerifySortingColumns = true, MaxDegreeOfParallelism = 4 };
+        await using var writer = ParquetWriter.Create(new MemoryStream(), AB, options);
+        var error = await Assert.ThrowsAsync<InvalidDataException>(async () => await writer.WriteAsync(new RecordBatch(AB, [Longs(a), Strings([.. a.Select(_ => "")])], a.Length)));
+        Assert.Contains("Row 33333 sorts before the row above it by 'a': -5 after 33332", error.Message);
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await writer.CompleteAsync());
+    }
+
+    /// <summary>Holds the tasks queued to it until released (then runs them), so that whoever claims first is known.</summary>
+    private sealed class HeldScheduler : TaskScheduler
+    {
+        private readonly List<Task> _held = [];
+
+        protected override void QueueTask(Task task)
+        {
+            lock (_held) _held.Add(task);
+        }
+
+        protected override bool TryExecuteTaskInline(Task task, bool taskWasPreviouslyQueued) => false;
+
+        protected override IEnumerable<Task> GetScheduledTasks()
+        {
+            lock (_held) return [.. _held];
+        }
+
+        public int Release()
+        {
+            Task[] tasks;
+            lock (_held)
+            {
+                tasks = [.. _held];
+                _held.Clear();
+            }
+            foreach (Task task in tasks) TryExecuteTask(task);
+            return tasks.Length;
+        }
+    }
+
+    [Theory]
+    [InlineData(BatchOwnership.Caller)]
+    [InlineData(BatchOwnership.Writer)]
+    public void TheWritersThreadChecksTheRowsWhenNoOtherThreadHasStarted(BatchOwnership ownership)
+    {
+        // The check beside the encoding held back: the writer's thread claims it once the rows are handed on.
+        long?[] a = [.. Enumerable.Range(0, 40_000).Select(i => (long?)i)];
+        string?[] b = [.. a.Select(_ => "")];
+        var scheduler = new HeldScheduler();
+        var options = new ParquetWriteOptions
+        {
+            SortingColumns = [Asc("a")], VerifySortingColumns = true, MaxDegreeOfParallelism = 4, BatchOwnership = ownership, CheckScheduler = scheduler,
+        };
+        using (var writer = ParquetWriter.Create(new MemoryStream(), AB, options))
+        {
+            writer.Write(new RecordBatch(AB, [Longs(a), Strings(b)], a.Length));
+            a[30_000] = 1;
+            var error = Assert.Throws<InvalidDataException>(() => writer.Write(new RecordBatch(AB, [Longs(a), Strings(b)], a.Length)));
+            Assert.Contains("Row 40000 sorts before the row above it by 'a': 0 after 39999", error.Message);
+        }
+        Assert.Equal(2, scheduler.Release()); // the held tasks find the check claimed and do nothing
+    }
+
+    [Fact]
+    public void LargeStringKeysAreChecked()
+    {
+        var schema = SchemaOf(("s", LargeStringType.Default));
+        var options = new ParquetWriteOptions { SortingColumns = [Asc("s")], VerifySortingColumns = true };
+        IArrowArray Large(params string[] values) => new LargeStringArray.Builder().AppendRange(values).Build();
+        Write(schema, options, [Large("a", "ab", "abcdefghijklmnopqrstu", "b")], [Large("b", "c")]);
+        using var writer = ParquetWriter.Create(new MemoryStream(), schema, options);
+        var error = Assert.Throws<InvalidDataException>(() => writer.Write(new RecordBatch(schema, [Large("abcdefghijklmnopqrstv", "abcdefghijklmnopqrstu")], 2)));
+        Assert.Contains("Row 1 sorts before the row above it by 's'", error.Message);
+    }
+
+    [Fact]
     public void TheFileWrittenWithTheCheckReadsBackDeclared()
     {
         var options = new ParquetWriteOptions { SortingColumns = [Asc("a")], VerifySortingColumns = true };

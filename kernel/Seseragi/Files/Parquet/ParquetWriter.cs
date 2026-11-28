@@ -699,18 +699,26 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         CheckBatch(batch, start, count);
         try
         {
-            CheckOrder(batch, start, count);
-            long bytes = logical ? ArrowSizes.LogicalBytes(batch) : 0;
-            int offset = start, end = start + count;
-            while (offset < end)
+            CheckRun? checking = null;
+            try
             {
-                int take = (int)Math.Min(end - offset, Math.Min(_options.RowGroupRows - _rowGroupRows, SegmentRows));
-                WriteColumns(batch, offset, take);
-                _rowGroupRows += take;
-                offset += take;
-                if (logical) _openBytes += bytes * take / batch.Length;
-                if (_rowGroupRows >= _options.RowGroupRows || (logical ? _openBytes >= _options.RowGroupBytes : RowGroupFull()))
-                    await FlushRowGroupAsync(useAsync, ct).ConfigureAwait(false);
+                checking = BeginCheck(batch, start, count, null); // awaited before this returns: the batch is the caller's after that
+                long bytes = logical ? ArrowSizes.LogicalBytes(batch) : 0;
+                int offset = start, end = start + count;
+                while (offset < end)
+                {
+                    int take = (int)Math.Min(end - offset, Math.Min(_options.RowGroupRows - _rowGroupRows, SegmentRows));
+                    WriteColumns(batch, offset, take);
+                    _rowGroupRows += take;
+                    offset += take;
+                    if (logical) _openBytes += bytes * take / batch.Length;
+                    if (_rowGroupRows >= _options.RowGroupRows || (logical ? _openBytes >= _options.RowGroupBytes : RowGroupFull()))
+                        await FlushRowGroupAsync(useAsync, ct).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                await EndCheckAsync(checking, batch, start, count, useAsync).ConfigureAwait(false);
             }
         }
         catch
@@ -829,27 +837,35 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         CheckBatch(batch, 0, batch.Length);
         try
         {
-            CheckOrder(batch, 0, batch.Length);
-            long bytes = ArrowSizes.LogicalBytes(batch);
-            int offset = 0;
-            while (offset < batch.Length)
+            CheckRun? checking = null;
+            try
             {
-                int take = (int)Math.Min(batch.Length - offset, Math.Min(_options.RowGroupRows - _rowGroupRows, SegmentRows));
-                long share = bytes * take / batch.Length;
-                OpenGroup group = _openGroup ?? await OpenRowGroupAsync(useAsync, ct).ConfigureAwait(false);
-                // The rows waiting for encoders held within their bytes (one segment at least goes).
-                while (Volatile.Read(ref _backlog) > 0 && Volatile.Read(ref _backlog) + share > _options.InFlightBytes)
+                checking = BeginCheck(batch, 0, batch.Length, taken); // beside the encoders, which take the segments as they come
+                long bytes = ArrowSizes.LogicalBytes(batch);
+                int offset = 0;
+                while (offset < batch.Length)
                 {
-                    if (useAsync) await _progress.WaitAsync(ct).ConfigureAwait(false);
-                    else _progress.Wait(ct);
+                    int take = (int)Math.Min(batch.Length - offset, Math.Min(_options.RowGroupRows - _rowGroupRows, SegmentRows));
+                    long share = bytes * take / batch.Length;
+                    OpenGroup group = _openGroup ?? await OpenRowGroupAsync(useAsync, ct).ConfigureAwait(false);
+                    // The rows waiting for encoders held within their bytes (one segment at least goes).
+                    while (Volatile.Read(ref _backlog) > 0 && Volatile.Read(ref _backlog) + share > _options.InFlightBytes)
+                    {
+                        if (useAsync) await _progress.WaitAsync(ct).ConfigureAwait(false);
+                        else _progress.Wait(ct);
+                    }
+                    taken.Read();
+                    PeakBacklogBytes = Math.Max(PeakBacklogBytes, Interlocked.Add(ref _backlog, share));
+                    group.Segments.Writer.TryWrite(new Segment(taken, offset, take, share));
+                    _rowGroupRows += take;
+                    _openBytes += share;
+                    offset += take;
+                    if (_rowGroupRows >= _options.RowGroupRows || _openBytes >= _options.RowGroupBytes) CloseRowGroup();
                 }
-                taken.Read();
-                PeakBacklogBytes = Math.Max(PeakBacklogBytes, Interlocked.Add(ref _backlog, share));
-                group.Segments.Writer.TryWrite(new Segment(taken, offset, take, share));
-                _rowGroupRows += take;
-                _openBytes += share;
-                offset += take;
-                if (_rowGroupRows >= _options.RowGroupRows || _openBytes >= _options.RowGroupBytes) CloseRowGroup();
+            }
+            finally
+            {
+                await EndCheckAsync(checking, batch, 0, batch.Length, useAsync).ConfigureAwait(false);
             }
         }
         catch
@@ -857,6 +873,64 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             _faulted = true;
             throw;
         }
+    }
+
+    /// <summary>A batch's order check run beside its encoding: whoever claims it checks.</summary>
+    private sealed class CheckRun
+    {
+        private int _claimed;
+
+        public Task Task { get; set; } = Task.CompletedTask;
+
+        public bool Claim() => Interlocked.Exchange(ref _claimed, 1) == 0;
+    }
+
+    /// <summary>
+    /// With <see cref="ParquetWriteOptions.VerifySortingColumns"/>: many rows and more than one thread, the order is
+    /// checked beside the encoding, on a thread of its own (checking a column costs less than encoding it, so the check
+    /// ends first; helpers of its own would compete with the encoders: measured slower) — the run to end with
+    /// <see cref="EndCheckAsync"/>; else here and now (null). A batch the writer took (<paramref name="taken"/>) is held
+    /// while it is checked.
+    /// </summary>
+    private CheckRun? BeginCheck(RecordBatch batch, int start, int count, Taken? taken)
+    {
+        if (_orderCheck is null) return null;
+        if (_budget.Max == 1 || count < 2 * ArrowOrder.SegmentRows)
+        {
+            CheckOrder(batch, start, count, _budget);
+            return null;
+        }
+        taken?.Read();
+        var run = new CheckRun();
+        run.Task = Task.Factory.StartNew(() =>
+        {
+            try
+            {
+                if (run.Claim()) CheckOrder(batch, start, count, budget: null);
+            }
+            finally
+            {
+                taken?.Done();
+            }
+        }, CancellationToken.None, TaskCreationOptions.DenyChildAttach, _options.CheckScheduler ?? TaskScheduler.Default);
+        return run;
+    }
+
+    /// <summary>
+    /// Ends a check begun beside the encoding: this thread checks when no pool thread has started it (no wait on a task
+    /// still queued), else waits for it; its failure (rows out of order) first, the rows' encoding given up with the file.
+    /// </summary>
+    private async ValueTask EndCheckAsync(CheckRun? run, RecordBatch batch, int start, int count, bool useAsync)
+    {
+        if (run is null) return;
+        if (run.Claim())
+        {
+            CheckOrder(batch, start, count, budget: null);
+            return;
+        }
+        if (useAsync) await run.Task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        else run.Task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+        if (run.Task.IsFaulted) ExceptionDispatchInfo.Throw(run.Task.Exception!.InnerException!);
     }
 
     /// <summary>
@@ -1050,14 +1124,18 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     /// follow the declared order after the rows before them (the caller fails the file when they do not).
     /// </summary>
     /// <exception cref="InvalidDataException">A row sorts before the one above it.</exception>
-    private void CheckOrder(RecordBatch batch, int start, int count)
+    /// <param name="batch">The batch.</param>
+    /// <param name="start">Its first row to check.</param>
+    /// <param name="count">The rows to check.</param>
+    /// <param name="budget">The threads segments of the rows may be checked side by side on (null: this thread alone).</param>
+    private void CheckOrder(RecordBatch batch, int start, int count, WorkBudget? budget)
     {
         if (_orderCheck is not { } check) return;
         SortingKeys sorting = _sorting!;
         long before = _totalRowsChecked;
-        Span<OrderColumn> keys = new OrderColumn[sorting.Columns.Length];
+        OrderColumn[] keys = _orderKeys ??= new OrderColumn[sorting.Columns.Length]; // one array for every call (a sink calls with a few rows at a time)
         for (int k = 0; k < keys.Length; k++) keys[k] = new OrderColumn(batch.Column(sorting.Columns[k].Column), sorting.Columns[k].Fields);
-        if (!check.Check(keys, start, count, _budget, out OrderBreak broken))
+        if (!check.Check(keys, start, count, budget, out OrderBreak broken))
         {
             SortKey key = sorting.Order[broken.Key];
             string order = $"{(key.Descending ? "descending" : "ascending")}, nulls {(key.NullsFirst ? "first" : "last")}";
@@ -1067,6 +1145,8 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                                            + "Sort the rows first, or leave the key out of SortingColumns; the file was given up.");
         }
     }
+
+    private OrderColumn[]? _orderKeys;
 
     /// <summary>The rows checked before the order check's last start (an explicit row group end): rows count from the file's first.</summary>
     private long _totalRowsChecked;

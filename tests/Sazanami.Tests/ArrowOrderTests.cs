@@ -116,6 +116,95 @@ public class ArrowOrderTests
         _ => value.ToString()!,
     };
 
+    [Theory]
+    [MemberData(nameof(KindsData))]
+    public void ChecksSplitAcrossCallsFindTheSameBreak(string name, bool dictionary)
+    {
+        // The rows checked in pieces (the same array from an offset, or slices of their own), the row kept between
+        // calls compared with the next piece's first; sometimes the key is a struct's field (null where the struct is).
+        ColumnKind kind = Kinds.Single(k => k.Name == name);
+        var random = new Random(name.GetHashCode(StringComparison.Ordinal) ^ (dictionary ? 3 : 5) ^ 777);
+        for (int round = 0; round < 40; round++)
+        {
+            SortKey[] keys = [RandomKey(random)];
+            int n = random.Next(2, 300);
+            object?[] values = Values(random, kind, n, random.Next(3) * 0.2);
+            bool nested = random.Next(3) == 0;
+            bool[] present = [.. Enumerable.Range(0, n).Select(_ => !nested || random.Next(5) > 0)];
+            object?[][] model = [[.. values.Select((v, i) => present[i] ? v : null)]];
+            int[] order = [.. Enumerable.Range(0, n)];
+            if (random.Next(3) > 0) order = [.. order.Order(Comparer<int>.Create((a, b) => Model(model, a, b, keys) is var c && c != 0 ? c : a.CompareTo(b)))];
+            values = [.. order.Select(i => values[i])];
+            present = [.. order.Select(i => present[i])];
+            if (random.Next(2) == 0)
+            {
+                int i = random.Next(n - 1);
+                (values[i], values[i + 1]) = (values[i + 1], values[i]);
+                (present[i], present[i + 1]) = (present[i + 1], present[i]);
+            }
+            model = [[.. values.Select((v, i) => present[i] ? v : null)]];
+            IArrowArray array = dictionary ? BuildDictionary(random, kind, values) : Build(random, kind, values);
+            if (nested)
+            {
+                var type = new StructType([new Field("v", array.Data.DataType, true)]);
+                byte[] validity = new byte[(n + 7) / 8];
+                for (int i = 0; i < n; i++) if (present[i]) validity[i >> 3] |= (byte)(1 << (i & 7));
+                array = new StructArray(type, n, [array], new ArrowBuffer(validity), present.Count(p => !p));
+            }
+            int expected = ModelFirstOutOfOrder(model, keys, 0, n);
+            using var check = new OrderCheck(keys);
+            int found = -1;
+            for (int at = 0; at < n && found < 0;)
+            {
+                int take = Math.Min(n - at, random.Next(1, 40));
+                bool ok = random.Next(2) == 0
+                    ? check.Check([new OrderColumn(array, nested ? [0] : null)], at, take, out OrderBreak broken)
+                    : check.Check([new OrderColumn(ArrowArrayFactory.BuildArray(array.Data.Slice(at, take)), nested ? [0] : null)], 0, take, out broken);
+                if (!ok) found = (int)broken.Row;
+                at += take;
+            }
+            Assert.True(expected == found, $"{name} {keys[0]} nested {nested}: break {found}, the model's {expected}");
+        }
+    }
+
+    [Fact]
+    public void WideDecimalsAreNamedExactlyInBreaks()
+    {
+        // 38 digits (more than System.Decimal holds), in the batch and as the row kept between batches.
+        static IArrowArray Decimals(params Int128[] values) => ArrowArrayFactory.BuildArray(new ArrayData(new Decimal128Type(38, 2), values.Length, 0, 0,
+            [ArrowBuffer.Empty, new ArrowBuffer((byte[])[.. values.SelectMany(v => BitConverter.GetBytes((ulong)v).Concat(BitConverter.GetBytes((ulong)(v >> 64))))])]));
+        Int128 big = Int128.Parse("99999999999999999999999999999999999999"), small = -Int128.Parse("12345678901234567890123456789012345678");
+        using var check = new OrderCheck([new SortKey()]);
+        Assert.False(check.Check([new OrderColumn(Decimals(small, big, 5))], 0, 3, out OrderBreak broken));
+        Assert.Equal(new OrderBreak(2, 0, "999999999999999999999999999999999999.99", "0.05"), broken);
+        using var across = new OrderCheck([new SortKey()]);
+        Assert.True(across.Check([new OrderColumn(Decimals(small, big))], 0, 2, out _));
+        Assert.False(across.Check([new OrderColumn(Decimals(-1))], 0, 1, out broken));
+        Assert.Equal(new OrderBreak(2, 0, "999999999999999999999999999999999999.99", "-0.01"), broken);
+    }
+
+    [Fact]
+    public void ViewsPointingOutsideTheirDataAreRefused()
+    {
+        // A non-null view of 20 bytes: in no data buffer, past the end of its buffer, of a negative length.
+        byte[] data = new byte[32];
+        foreach ((int Length, int Buffer, int Offset) bad in (ValueTuple<int, int, int>[])[(20, 5, 0), (20, 0, 20), (-3, 0, 0)])
+        {
+            byte[] views = new byte[48];
+            BinaryPrimitives.WriteInt32LittleEndian(views, 1);
+            views[4] = (byte)'a';
+            for (int r = 1; r < 3; r++)
+            {
+                Span<byte> view = views.AsSpan(16 * r, 16);
+                BinaryPrimitives.WriteInt32LittleEndian(view, bad.Length);
+                BinaryPrimitives.WriteInt32LittleEndian(view[8..], bad.Buffer);
+                BinaryPrimitives.WriteInt32LittleEndian(view[12..], bad.Offset);
+            }
+            IArrowArray array = ArrowArrayFactory.BuildArray(new ArrayData(StringViewType.Default, 3, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer(views), new ArrowBuffer(data)]));
+            Assert.Throws<InvalidDataException>(() => ArrowOrder.FirstOutOfOrder([new OrderColumn(array)], [new SortKey()], 0, 3, out _));
+        }
+    }
+
     [Fact]
     public void LaterKeysOrderOnlyRowsTheKeysBeforeThemTie()
     {
@@ -481,6 +570,19 @@ public class ArrowOrderTests
         Assert.True(nulls.Check([new OrderColumn(Dictionary(sorted, [1, null]))], 0, 2, out _));
         Assert.False(nulls.Check([new OrderColumn(Dictionary(falling, [7]))], 0, 1, out broken)); // a value after the null kept
         Assert.Equal("null", broken.Previous);
+    }
+
+    [Fact]
+    public void BooleanKeysAreKeptAcrossBatches()
+    {
+        using var check = new OrderCheck([new SortKey()]);
+        using var first = new BooleanArray.Builder().AppendRange([false, true]).Build();
+        Assert.True(check.Check([new OrderColumn(first)], 0, 2, out _));
+        using var stillTrue = new BooleanArray.Builder().Append(true).Build();
+        Assert.True(check.Check([new OrderColumn(stillTrue)], 0, 1, out _));
+        using var falseAgain = new BooleanArray.Builder().Append(false).Build();
+        Assert.False(check.Check([new OrderColumn(falseAgain)], 0, 1, out OrderBreak broken));
+        Assert.Equal(new OrderBreak(3, 0, "true", "false"), broken);
     }
 
     [Fact]

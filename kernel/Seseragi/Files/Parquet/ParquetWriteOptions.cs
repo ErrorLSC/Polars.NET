@@ -181,6 +181,12 @@ public sealed record ParquetWriteOptions
     /// </summary>
     internal WorkBudget? SharedBudget { get; init; }
 
+    /// <summary>
+    /// Where a batch's order check beside its encoding is scheduled (<see cref="VerifySortingColumns"/>); null for the
+    /// thread pool. Tests hold its tasks back, so that the writer's thread checks the rows itself.
+    /// </summary>
+    internal TaskScheduler? CheckScheduler { get; init; }
+
     /// <summary>Leave the stream open when the writer is disposed.</summary>
     public bool LeaveOpen { get; init; }
 

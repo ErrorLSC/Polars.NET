@@ -6,7 +6,7 @@ using System.Runtime.Intrinsics;
 using Apache.Arrow;
 using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
-using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Kernels;
@@ -100,11 +100,17 @@ public static class ArrowOrder
         if (keys.Length != order.Length) throw new ArgumentException("Every key needs its order.", nameof(order));
         key = -1;
         if (count < 2) return -1;
-        Column[] columns = Columns(keys);
+        return FirstOutOfOrder(Columns(keys), [.. order], start, count, budget, out key);
+    }
+
+    /// <summary>The same over a batch's key columns made already (<see cref="Columns"/>).</summary>
+    internal static int FirstOutOfOrder(Column[] columns, SortKey[] order, int start, int count, WorkBudget? budget, out int key)
+    {
+        key = -1;
+        if (count < 2) return -1;
         foreach (Column column in columns) column.RowsChecked = count;
-        SortKey[] sortKeys = [.. order];
-        if (budget is null || budget.Max == 1 || count < 2 * SegmentRows) return Chunks(columns, sortKeys, start, count, out key);
-        return SideBySide(columns, sortKeys, start, count, budget, out key);
+        if (budget is null || budget.Max == 1 || count < 2 * SegmentRows) return Chunks(columns, order, start, count, out key);
+        return SideBySide(columns, order, start, count, budget, out key);
     }
 
     /// <summary>Segments of the rows checked by the caller and the helpers the budget allows; the first break of all.</summary>
@@ -244,29 +250,30 @@ public static class ArrowOrder
     }
 
     /// <summary>
-    /// Row <paramref name="row"/> of a key's field alone, as a one-row array of the field's type (a copy, the
-    /// caller's to dispose): null where the field or a struct above it is.
+    /// A value of a key's field kept as <see cref="Column.Keep"/> keeps it, as text for messages (a one-row array of
+    /// <paramref name="type"/> made of the bytes: only when a message needs it).
     /// </summary>
-    internal static IArrowArray TakeRow(OrderColumn key, int row)
+    internal static string FormatKept(IArrowType type, ReadOnlySpan<byte> bytes)
     {
-        Column column = Column.Of(key);
-        int index = column.IsNull(row) ? ArrowTake.NullRow : column.FieldIndex(row);
-        if (column.Field is DictionaryArray dictionary)
+        ArrayData data = type switch
         {
-            // The value alone, as a dictionary of one entry: a copy of a whole dictionary per call would cost a sink
-            // writing a few rows at a time as much as its rows do.
-            int entry = index == ArrowTake.NullRow ? ArrowTake.NullRow : column.Entry(index);
-            IArrowArray value = ArrowTake.Take(dictionary.Dictionary, [entry], shareViewData: false);
-            var indices = new Int32Array.Builder();
-            if (entry == ArrowTake.NullRow) indices.AppendNull();
-            else indices.Append(0);
-            return new DictionaryArray(new DictionaryType(Int32Type.Default, value.Data.DataType, false), indices.Build(Arrow.Builders.PooledArrowAllocator.Instance), value);
-        }
-        if (key.Fields is not { Length: > 0 }) return ArrowTake.Take(key.Column, [row], shareViewData: false);
-        return ArrowTake.Take(column.Field, [index], shareViewData: false);
+            DictionaryType d => ArrowArrayFactory.BuildArray(Kept(d.ValueType, bytes)).Data,
+            _ => Kept(type, bytes),
+        };
+        return Column.Leaf(ArrowArrayFactory.BuildArray(data)).Format(0);
+
+        static ArrayData Kept(IArrowType type, ReadOnlySpan<byte> bytes) => type switch
+        {
+            StringType or LargeStringType or StringViewType => Offsets(StringType.Default, bytes),
+            BinaryType or LargeBinaryType or BinaryViewType => Offsets(BinaryType.Default, bytes),
+            _ => new ArrayData(type, 1, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer(bytes.ToArray())]),
+        };
+
+        static ArrayData Offsets(IArrowType type, ReadOnlySpan<byte> bytes) =>
+            new(type, 1, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer((byte[])[0, 0, 0, 0, .. BitConverter.GetBytes(bytes.Length)]), new ArrowBuffer(bytes.ToArray())]);
     }
 
-    private static Column[] Columns(ReadOnlySpan<OrderColumn> keys)
+    internal static Column[] Columns(ReadOnlySpan<OrderColumn> keys)
     {
         var columns = new Column[keys.Length];
         for (int k = 0; k < keys.Length; k++) columns[k] = Column.Of(keys[k]);
@@ -292,7 +299,7 @@ public static class ArrowOrder
     private static bool IsSet(ReadOnlySpan<ulong> bits, int j) => (bits[j >> 6] >> (j & 63) & 1) != 0;
 
     /// <summary>A key's values in one batch: the field's array, the structs above it, and where its rows lie in it.</summary>
-    private abstract class Column
+    internal abstract class Column
     {
         private StructArray[] _parents = [];
         private int[] _parentShifts = [];
@@ -302,8 +309,6 @@ public static class ArrowOrder
         /// <summary>How many rows are checked (a dictionary's values are looked over only when they are no more).</summary>
         public int RowsChecked { get; set; } = int.MaxValue;
 
-        /// <summary>The dictionary entry index <paramref name="i"/> of the field's array names (a dictionary's).</summary>
-        public virtual int Entry(int i) => throw new InvalidOperationException("Not a dictionary.");
 
         public static Column Of(OrderColumn key)
         {
@@ -364,11 +369,6 @@ public static class ArrowOrder
 
         protected IArrowArray Array { get; }
 
-        /// <summary>The field's own array (a struct field's: not sliced with its structs).</summary>
-        public IArrowArray Field => Array;
-
-        /// <summary>The index of the column's row <paramref name="row"/> in <see cref="Field"/>.</summary>
-        public int FieldIndex(int row) => row + Shift;
 
         /// <summary>Whether the field's own array may hold nulls.</summary>
         protected virtual bool LeafNulls => Array.NullCount > 0;
@@ -391,6 +391,29 @@ public static class ArrowOrder
 
         /// <summary>Compares the values at indexes of the field arrays (of a column of the same type).</summary>
         public abstract int CompareAt(int i, Column other, int j);
+
+        /// <summary>The type of the field's array.</summary>
+        public IArrowType FieldType => Array.Data.DataType;
+
+        /// <summary>The (non-null) value of row <paramref name="row"/> as bytes into <paramref name="into"/> (grown as needed); their length.</summary>
+        public int Keep(int row, NativeArray<byte> into) => KeepAt(row + Shift, into);
+
+        /// <summary>How a value kept by <see cref="Keep"/> compares with the (non-null) value of row <paramref name="row"/> (the same type).</summary>
+        public int CompareKept(ReadOnlySpan<byte> kept, int row) => CompareKeptAt(kept, row + Shift);
+
+        /// <summary><see cref="Keep"/> at an index of the field's array.</summary>
+        public abstract int KeepAt(int i, NativeArray<byte> into);
+
+        /// <summary><see cref="CompareKept"/> at an index of the field's array.</summary>
+        public abstract int CompareKeptAt(ReadOnlySpan<byte> kept, int i);
+
+        /// <summary>Keeps bytes (the fixed-width kinds' value as stored).</summary>
+        protected static int Put(ReadOnlySpan<byte> bytes, NativeArray<byte> into)
+        {
+            into.Reserve(Math.Max(1, bytes.Length));
+            bytes.CopyTo(into.Span);
+            return bytes.Length;
+        }
 
         public string Format(int row) => FormatAt(row + Shift);
 
@@ -488,6 +511,14 @@ public static class ArrowOrder
 
         public override int CompareAt(int i, Column other, int j) => Values[i].CompareTo(((Numbers<T>)other).Values[j]);
 
+        public override int KeepAt(int i, NativeArray<byte> into) => Put(MemoryMarshal.AsBytes(Values.Slice(i, 1)), into);
+
+        public override int CompareKeptAt(ReadOnlySpan<byte> kept, int i) => MemoryMarshal.Read<T>(kept).CompareTo(Values[i]);
+
+        protected override string FormatAt(int i) => ScaleOf(Array.Data.DataType) is int scale and >= -1000
+            ? FormatDecimal(BigInteger.CreateTruncating(Values[i]), scale)
+            : base.FormatAt(i);
+
         public override void ValuePairs(int first, int n, bool descending, Span<ulong> bad, Span<ulong> tie, bool ties, ReadOnlySpan<ulong> both) =>
             NumberPairs(Values, first, n, descending, bad, tie, ties);
     }
@@ -533,6 +564,10 @@ public static class ArrowOrder
 
         public override int CompareAt(int i, Column other, int j) => CompareFloats(Values[i], ((Floats<T>)other).Values[j]);
 
+        public override int KeepAt(int i, NativeArray<byte> into) => Put(MemoryMarshal.AsBytes(Values.Slice(i, 1)), into);
+
+        public override int CompareKeptAt(ReadOnlySpan<byte> kept, int i) => CompareFloats(MemoryMarshal.Read<T>(kept), Values[i]);
+
         public override void ValuePairs(int first, int n, bool descending, Span<ulong> bad, Span<ulong> tie, bool ties, ReadOnlySpan<ulong> both)
         {
             ref T v = ref MemoryMarshal.GetReference(Values);
@@ -569,6 +604,24 @@ public static class ArrowOrder
         }
     }
 
+    /// <summary>The scale of a decimal type; int.MinValue for other types.</summary>
+    private static int ScaleOf(IArrowType type) => type switch
+    {
+        Decimal32Type d => d.Scale,
+        Decimal64Type d => d.Scale,
+        Decimal128Type d => d.Scale,
+        Decimal256Type d => d.Scale,
+        _ => int.MinValue,
+    };
+
+    /// <summary>A decimal's text from its unscaled value: digits, the point <paramref name="scale"/> from the right (zeros added for a negative scale).</summary>
+    private static string FormatDecimal(BigInteger unscaled, int scale)
+    {
+        if (scale <= 0) return (unscaled * BigInteger.Pow(10, -scale)).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string digits = BigInteger.Abs(unscaled).ToString(System.Globalization.CultureInfo.InvariantCulture).PadLeft(scale + 1, '0');
+        return $"{(unscaled.Sign < 0 ? "-" : "")}{digits[..^scale]}.{digits[^scale..]}";
+    }
+
     private static int CompareFloats<T>(T x, T y) where T : IFloatingPoint<T>
     {
         if (x < y) return -1;
@@ -584,6 +637,10 @@ public static class ArrowOrder
         private ReadOnlySpan<Half> Values => MemoryMarshal.Cast<byte, Half>(Array.Data.Buffers[1].Span).Slice(Array.Data.Offset);
 
         public override int CompareAt(int i, Column other, int j) => CompareFloats(Values[i], ((Halves)other).Values[j]);
+
+        public override int KeepAt(int i, NativeArray<byte> into) => Put(MemoryMarshal.AsBytes(Values.Slice(i, 1)), into);
+
+        public override int CompareKeptAt(ReadOnlySpan<byte> kept, int i) => CompareFloats(MemoryMarshal.Read<Half>(kept), Values[i]);
     }
 
     /// <summary>Decimals of 16 or 32 bytes (little-endian two's complement).</summary>
@@ -591,9 +648,17 @@ public static class ArrowOrder
     {
         private ReadOnlySpan<byte> Value(int i) => Array.Data.Buffers[1].Span.Slice((Array.Data.Offset + i) * width, width);
 
-        public override int CompareAt(int i, Column other, int j)
+        public override int CompareAt(int i, Column other, int j) => Compare(Value(i), ((Wide)other).Value(j));
+
+        public override int KeepAt(int i, NativeArray<byte> into) => Put(Value(i), into);
+
+        public override int CompareKeptAt(ReadOnlySpan<byte> kept, int i) => Compare(kept[..width], Value(i));
+
+        // Exactly (38 or 76 digits pass what System.Decimal holds).
+        protected override string FormatAt(int i) => FormatDecimal(new BigInteger(Value(i), isUnsigned: false, isBigEndian: false), ScaleOf(Array.Data.DataType));
+
+        private int Compare(ReadOnlySpan<byte> x, ReadOnlySpan<byte> y)
         {
-            ReadOnlySpan<byte> x = Value(i), y = ((Wide)other).Value(j);
             // The most significant half signed, the rest unsigned, from the top.
             int top = width - 16;
             int sign = BinaryPrimitives.ReadInt128LittleEndian(x[top..]).CompareTo(BinaryPrimitives.ReadInt128LittleEndian(y[top..]));
@@ -608,6 +673,10 @@ public static class ArrowOrder
         public override int CompareAt(int i, Column other, int j) => array.GetValue(i)!.Value.CompareTo(((Booleans)other).Get(j));
 
         private bool Get(int j) => array.GetValue(j)!.Value;
+
+        public override int KeepAt(int i, NativeArray<byte> into) => Put([(byte)(Get(i) ? 1 : 0)], into);
+
+        public override int CompareKeptAt(ReadOnlySpan<byte> kept, int i) => (kept[0] != 0).CompareTo(Get(i));
 
         public override void ValuePairs(int first, int n, bool descending, Span<ulong> bad, Span<ulong> tie, bool ties, ReadOnlySpan<ulong> both)
         {
@@ -627,14 +696,18 @@ public static class ArrowOrder
     {
         protected abstract ReadOnlySpan<byte> Get(int i);
 
-        public override int CompareAt(int i, Column other, int j) => Math.Sign(Get(i).SequenceCompareTo(((Bytes)other).Get(j)));
+        public override int CompareAt(int i, Column other, int j) => Math.Sign(AdjacentBytes.Compare(Get(i), ((Bytes)other).Get(j)));
+
+        public override int KeepAt(int i, NativeArray<byte> into) => Put(Get(i), into);
+
+        public override int CompareKeptAt(ReadOnlySpan<byte> kept, int i) => Math.Sign(AdjacentBytes.Compare(kept, Get(i)));
 
         public override void ValuePairs(int first, int n, bool descending, Span<ulong> bad, Span<ulong> tie, bool ties, ReadOnlySpan<ulong> both)
         {
             for (int j = 0; j < n; j++)
             {
                 if (!both.IsEmpty && !IsSet(both, j)) continue;
-                int sign = CompareBytes(Get(first + j - 1), Get(first + j));
+                int sign = AdjacentBytes.Compare(Get(first + j - 1), Get(first + j));
                 if (descending) sign = -sign;
                 if (sign > 0) Set(bad, j);
                 else if (sign == 0 && ties) Set(tie, j);
@@ -642,6 +715,7 @@ public static class ArrowOrder
         }
     }
 
+    /// <summary>Strings and binaries with int offsets: their pairs by <see cref="AdjacentBytes.Order"/> (offsets checked; nulls' bits cleared after).</summary>
     private sealed class OffsetBytes(BinaryArray array) : Bytes(array)
     {
         protected override ReadOnlySpan<byte> Get(int i) => array.GetBytes(i);
@@ -650,144 +724,40 @@ public static class ArrowOrder
         {
             ReadOnlySpan<int> offsets = array.ValueOffsets.Slice(first - 1, n + 2);
             ReadOnlySpan<byte> data = array.ValueBuffer.Span;
-            // Values of at most 16 bytes whose offsets rise within the data (with 16 bytes after the last but one):
-            // compared 16 bytes at a time without a check each. Others: one by one.
-            if (offsets[0] < 0 || offsets[^1] > data.Length || !Rising(offsets))
-            {
-                Checked(offsets, data, n, descending, bad, tie, ties, both);
-                return;
-            }
-            if (offsets[^2] > data.Length - 16 || !Short(offsets) || !Vector128.IsHardwareAccelerated)
-            {
-                Long(offsets, data, n, descending, bad, tie, ties);
-                return;
-            }
-            // Every pair is compared (a null's bytes lie within the data too); the nulls' bits are cleared after.
-            ref int offset = ref MemoryMarshal.GetReference(offsets);
-            ref byte bytes = ref MemoryMarshal.GetReference(data);
-            int direction = descending ? -1 : 1;
-            int start = offset, middle = Unsafe.Add(ref offset, 1);
-            ulong wrong = 0, tied = 0;
-            for (int j = 0; j < n; j++)
-            {
-                int end = Unsafe.Add(ref offset, j + 2);
-                int xLength = middle - start, yLength = end - middle, shared = Math.Min(xLength, yLength);
-                ref byte x = ref Unsafe.Add(ref bytes, start), y = ref Unsafe.Add(ref bytes, middle);
-                // The first byte that differs decides, else the lengths.
-                uint differ = ~Vector128.ExtractMostSignificantBits(Vector128.Equals(Vector128.LoadUnsafe(ref x), Vector128.LoadUnsafe(ref y)));
-                int at = BitOperations.TrailingZeroCount(differ | 1u << 16);
-                int sign = (at < shared ? Unsafe.Add(ref x, at) - Unsafe.Add(ref y, at) : xLength - yLength) * direction;
-                wrong |= (ulong)(sign > 0 ? 1 : 0) << j;
-                tied |= (ulong)(sign == 0 ? 1 : 0) << j;
-                if ((j & 63) == 63)
-                {
-                    bad[j >> 6] = wrong;
-                    if (ties) tie[j >> 6] = tied;
-                    wrong = tied = 0;
-                }
-                (start, middle) = (middle, end);
-            }
-            if ((n & 63) != 0)
-            {
-                bad[n >> 6] = wrong;
-                if (ties) tie[n >> 6] = tied;
-            }
-
-            // Whether every value takes at most 16 bytes (falling offsets wrap above 16 too), a vector at a time.
-            static bool Short(ReadOnlySpan<int> offsets)
-            {
-                int i = 1;
-                if (Vector256.IsHardwareAccelerated)
-                {
-                    ref int o = ref MemoryMarshal.GetReference(offsets);
-                    Vector256<uint> limit = Vector256.Create(16u);
-                    for (; i + Vector256<int>.Count <= offsets.Length; i += Vector256<int>.Count)
-                    {
-                        Vector256<uint> lengths = (Vector256.LoadUnsafe(ref o, (nuint)i) - Vector256.LoadUnsafe(ref o, (nuint)(i - 1))).AsUInt32();
-                        if (Vector256.GreaterThanAny(lengths, limit)) return false;
-                    }
-                }
-                for (; i < offsets.Length; i++)
-                {
-                    if ((uint)(offsets[i] - offsets[i - 1]) > 16) return false;
-                }
-                return true;
-            }
-
-            static bool Rising(ReadOnlySpan<int> offsets)
-            {
-                for (int i = 1; i < offsets.Length; i++)
-                {
-                    if (offsets[i] < offsets[i - 1]) return false;
-                }
-                return true;
-            }
-
-            // Values of any length within the data (offsets checked): compared 16 bytes at a time where the data has them.
-            static void Long(ReadOnlySpan<int> offsets, ReadOnlySpan<byte> data, int n, bool descending, Span<ulong> bad, Span<ulong> tie, bool ties)
-            {
-                ref byte bytes = ref MemoryMarshal.GetReference(data);
-                for (int j = 0; j < n; j++)
-                {
-                    int x = offsets[j], y = offsets[j + 1], end = offsets[j + 2];
-                    int sign = CompareWithin(ref Unsafe.Add(ref bytes, x), y - x, data.Length - x, ref Unsafe.Add(ref bytes, y), end - y, data.Length - y);
-                    if (descending) sign = -sign;
-                    if (sign > 0) Set(bad, j);
-                    else if (sign == 0 && ties) Set(tie, j);
-                }
-            }
-
-            // Any values: their bytes by checked slices (offsets out of the data throw), pairs holding a null passed over.
-            static void Checked(ReadOnlySpan<int> offsets, ReadOnlySpan<byte> data, int n, bool descending, Span<ulong> bad, Span<ulong> tie, bool ties,
-                ReadOnlySpan<ulong> both)
-            {
-                for (int j = 0; j < n; j++)
-                {
-                    if (!both.IsEmpty && !IsSet(both, j)) continue;
-                    int sign = CompareBytes(data[offsets[j]..offsets[j + 1]], data[offsets[j + 1]..offsets[j + 2]]);
-                    if (descending) sign = -sign;
-                    if (sign > 0) Set(bad, j);
-                    else if (sign == 0 && ties) Set(tie, j);
-                }
-            }
+            if (AdjacentBytes.ValidOffsets(data, offsets)) AdjacentBytes.OrderChecked(data, offsets, descending, bad, tie, ties);
+            else base.ValuePairs(first, n, descending, bad, tie, ties, both); // offsets out of the data: checked reads, nulls passed over
         }
     }
 
-    /// <summary>
-    /// Two byte strings in unsigned order, for neighbours of a sorted column: mostly equal (a run) or apart within
-    /// their first bytes, so the first 8 bytes (as big-endian numbers) and equality are tried first.
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int CompareBytes(ReadOnlySpan<byte> x, ReadOnlySpan<byte> y)
-    {
-        int shared = Math.Min(x.Length, y.Length);
-        if (shared >= 8)
-        {
-            ulong a = BinaryPrimitives.ReadUInt64BigEndian(x), b = BinaryPrimitives.ReadUInt64BigEndian(y);
-            if (a != b) return a < b ? -1 : 1;
-            if (shared <= 16)
-            {
-                // The shared bytes' last 8 (overlapping the first 8, which are equal) decide the rest of them.
-                a = BinaryPrimitives.ReadUInt64BigEndian(x[(shared - 8)..]);
-                b = BinaryPrimitives.ReadUInt64BigEndian(y[(shared - 8)..]);
-                if (a != b) return a < b ? -1 : 1;
-                return x.Length.CompareTo(y.Length);
-            }
-            return x[8..].SequenceCompareTo(y[8..]);
-        }
-        return x.SequenceCompareTo(y);
-    }
-
+    /// <summary>Strings and binaries with long offsets: each pair's bytes sliced from the data (checked), compared where they first differ.</summary>
     private sealed class LargeOffsetBytes(LargeBinaryArray array) : Bytes(array)
     {
         protected override ReadOnlySpan<byte> Get(int i) => array.GetBytes(i);
+
+        public override void ValuePairs(int first, int n, bool descending, Span<ulong> bad, Span<ulong> tie, bool ties, ReadOnlySpan<ulong> both)
+        {
+            ReadOnlySpan<long> offsets = array.ValueOffsets.Slice(first - 1, n + 2);
+            ReadOnlySpan<byte> data = array.ValueBuffer.Span;
+            ReadOnlySpan<byte> previous = data[checked((int)offsets[0])..checked((int)offsets[1])];
+            for (int j = 0; j < n; j++)
+            {
+                ReadOnlySpan<byte> current = data[checked((int)offsets[j + 1])..checked((int)offsets[j + 2])];
+                if (both.IsEmpty || IsSet(both, j))
+                {
+                    int sign = AdjacentBytes.Compare(previous, current);
+                    if (descending) sign = -sign;
+                    if (sign > 0) Set(bad, j);
+                    else if (sign == 0 && ties) Set(tie, j);
+                }
+                previous = current;
+            }
+        }
     }
 
     /// <summary>String and binary views: their 4-byte prefixes, inline, decide most pairs.</summary>
     /// <summary>
-    /// String and binary views: inline values (12 bytes at most) compared as two big-endian numbers cut to their
-    /// lengths; others by their 4-byte prefixes, then their bytes 16 at a time from the data buffers (each view's
-    /// buffer, offset and length checked against them).
+    /// String and binary views: each row's bytes found once (inline, or in its data buffer: buffer, offset and length
+    /// checked against it), then each pair compared where they first differ (<see cref="AdjacentBytes.CommonPrefix(ref byte, ref byte, int)"/>).
     /// </summary>
     private sealed class ViewBytes(BinaryViewArray array) : Bytes(array)
     {
@@ -797,50 +767,52 @@ public static class ArrowOrder
         {
             ArrowBuffer[] buffers = Array.Data.Buffers;
             int dataBuffers = buffers.Length - 2;
-            if (dataBuffers > 64)
+            if (dataBuffers > 64 || n + 1 > ChunkPairs + 1)
             {
                 base.ValuePairs(first, n, descending, bad, tie, ties, both);
                 return;
             }
-            ReadOnlySpan<byte> views = buffers[1].Span.Slice((Array.Data.Offset + first - 1) * 16, (n + 1) * 16); // the rows' views, checked once
-            var pins = new System.Buffers.MemoryHandle[dataBuffers];
-            nint* starts = stackalloc nint[Math.Max(1, dataBuffers)];
-            int* lengths = stackalloc int[Math.Max(1, dataBuffers)];
+            var pins = new System.Buffers.MemoryHandle[dataBuffers + 1];
+            nint* starts = stackalloc nint[dataBuffers + 1];
+            int* lengths = stackalloc int[dataBuffers + 1];
+            // Each row's bytes, found once: where they start (0: a view pointing outside its data, refused only where
+            // the row is compared, a null's view holding anything) and how many.
+            nint* at = stackalloc nint[n + 1];
+            int* count = stackalloc int[n + 1];
             try
             {
-                for (int b = 0; b < dataBuffers; b++)
+                for (int b = 0; b <= dataBuffers; b++)
                 {
-                    pins[b] = buffers[2 + b].Memory.Pin();
+                    pins[b] = buffers[1 + b].Memory.Pin();
                     starts[b] = (nint)pins[b].Pointer;
-                    lengths[b] = buffers[2 + b].Length;
+                    lengths[b] = buffers[1 + b].Length;
                 }
-                ref byte view = ref MemoryMarshal.GetReference(views);
+                byte* views = (byte*)starts[0] + (Array.Data.Offset + first - 1) * 16L;
+                if ((Array.Data.Offset + first + n) * 16L > lengths[0]) throw new InvalidDataException("The string views end before their rows do.");
+                for (int r = 0; r <= n; r++)
+                {
+                    byte* view = views + 16L * r;
+                    int length = Unsafe.ReadUnaligned<int>(view);
+                    count[r] = length;
+                    if ((uint)length <= 12)
+                    {
+                        at[r] = (nint)(view + 4);
+                        continue;
+                    }
+                    int buffer = Unsafe.ReadUnaligned<int>(view + 8), offset = Unsafe.ReadUnaligned<int>(view + 12);
+                    at[r] = length > 0 && (uint)buffer < (uint)dataBuffers && offset >= 0 && (long)offset + length <= lengths[1 + buffer]
+                        ? starts[1 + buffer] + offset
+                        : 0;
+                }
+                int direction = descending ? -1 : 1;
                 for (int j = 0; j < n; j++)
                 {
-                    if (!both.IsEmpty && !IsSet(both, j)) continue; // a null's view may point anywhere
-                    ref byte x = ref Unsafe.Add(ref view, j * 16), y = ref Unsafe.Add(ref view, j * 16 + 16);
-                    int xLength = Unsafe.ReadUnaligned<int>(ref x), yLength = Unsafe.ReadUnaligned<int>(ref y), sign;
-                    if ((uint)xLength <= 12 && (uint)yLength <= 12)
-                    {
-                        // Inline: bytes 4..12 and 12..16 as big-endian numbers, each cut to the value's length (zeros
-                        // past it, which leaves a value before the longer ones it begins), then the lengths.
-                        ulong a = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref x, 4))) & High(xLength);
-                        ulong b = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref y, 4))) & High(yLength);
-                        uint c = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref x, 12))) & Low(xLength);
-                        uint d = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref y, 12))) & Low(yLength);
-                        sign = a != b ? (a < b ? -1 : 1) : c != d ? (c < d ? -1 : 1) : xLength - yLength;
-                    }
-                    else
-                    {
-                        // The prefixes, cut to the bytes both hold: where they differ, they decide.
-                        int shared = Math.Min(4, Math.Min(xLength, yLength));
-                        // (shared 4 apart: a shift by 32 is a shift by 0; a mask of 0 would leave every pair to Far, which is slower)
-                        uint mask = shared >= 4 ? uint.MaxValue : shared <= 0 ? 0 : ~(uint.MaxValue >> (8 * shared));
-                        uint xPrefix = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref x, 4))) & mask;
-                        uint yPrefix = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref y, 4))) & mask;
-                        sign = xPrefix != yPrefix ? (xPrefix < yPrefix ? -1 : 1) : Far(ref x, xLength, ref y, yLength, starts, lengths, dataBuffers);
-                    }
-                    if (descending) sign = -sign;
+                    if (!both.IsEmpty && !IsSet(both, j)) continue;
+                    nint x = at[j], y = at[j + 1];
+                    if (x == 0 || y == 0) throw Outside(j);
+                    int xLength = count[j], yLength = count[j + 1], shared = Math.Min(xLength, yLength);
+                    int prefix = AdjacentBytes.CommonPrefix(ref *(byte*)x, ref *(byte*)y, shared);
+                    int sign = (prefix < shared ? ((byte*)x)[prefix] - ((byte*)y)[prefix] : xLength - yLength) * direction;
                     if (sign > 0) Set(bad, j);
                     else if (sign == 0 && ties) Set(tie, j);
                 }
@@ -849,68 +821,10 @@ public static class ArrowOrder
             {
                 foreach (ref System.Buffers.MemoryHandle pin in pins.AsSpan()) pin.Dispose();
             }
+
+            InvalidDataException Outside(int j) =>
+                new($"A string view of row {first + j - 1 + (at[j] == 0 ? 0 : 1)} has a negative length or points past its data.");
         }
-
-        /// <summary>The inline bytes 4..12 of a value of <paramref name="length"/> (at most 12) as a big-endian mask.</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static ulong High(int length) => length >= 8 ? ulong.MaxValue : ~(ulong.MaxValue >> (8 * length));
-
-        /// <summary>The inline bytes 12..16 of a value of <paramref name="length"/> (at most 12) as a big-endian mask.</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static uint Low(int length) => length <= 8 ? 0 : length >= 12 ? uint.MaxValue : ~(uint.MaxValue >> (8 * (length - 8)));
-
-        /// <summary>Two views with the same prefix, one of them not inline: their bytes (each checked to lie in its buffer).</summary>
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private static unsafe int Far(ref byte x, int xLength, ref byte y, int yLength, nint* starts, int* lengths, int buffers)
-        {
-            ref byte xBytes = ref Bytes(ref x, xLength, starts, lengths, buffers, out int xRoom);
-            ref byte yBytes = ref Bytes(ref y, yLength, starts, lengths, buffers, out int yRoom);
-            int shared = Math.Min(xLength, yLength);
-            if (shared <= 16 && xRoom >= 16 && yRoom >= 16 && Vector128.IsHardwareAccelerated)
-            {
-                uint differ = ~Vector128.ExtractMostSignificantBits(Vector128.Equals(Vector128.LoadUnsafe(ref xBytes), Vector128.LoadUnsafe(ref yBytes)));
-                int at = BitOperations.TrailingZeroCount(differ | 1u << 16);
-                return at < shared ? Unsafe.Add(ref xBytes, at) - Unsafe.Add(ref yBytes, at) : xLength - yLength;
-            }
-            return CompareWithin(ref xBytes, xLength, xRoom, ref yBytes, yLength, yRoom);
-        }
-
-        /// <summary>A view's bytes (inline, or in its data buffer: checked to lie there) and how many may be read from them.</summary>
-        private static unsafe ref byte Bytes(ref byte view, int length, nint* starts, int* lengths, int buffers, out int room)
-        {
-            if (length < 0) throw new InvalidDataException($"A string view has a negative length {length}.");
-            if (length <= 12)
-            {
-                room = 12;
-                return ref Unsafe.Add(ref view, 4);
-            }
-            int buffer = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref view, 8)), offset = Unsafe.ReadUnaligned<int>(ref Unsafe.Add(ref view, 12));
-            if ((uint)buffer >= (uint)buffers || offset < 0 || (long)offset + length > lengths[buffer])
-                throw new InvalidDataException($"A string view points past its data (buffer {buffer}, offset {offset}, length {length}).");
-            room = lengths[buffer] - offset;
-            return ref Unsafe.AsRef<byte>((byte*)starts[buffer] + offset);
-        }
-    }
-
-    /// <summary>
-    /// Two byte strings in unsigned order, 16 bytes at a time while both have 16 readable bytes (<paramref name="xRoom"/>,
-    /// <paramref name="yRoom"/>: the bytes that may be read from each), the rest one by one.
-    /// </summary>
-    private static int CompareWithin(ref byte x, int xLength, int xRoom, ref byte y, int yLength, int yRoom)
-    {
-        int shared = Math.Min(xLength, yLength), at = 0;
-        if (Vector128.IsHardwareAccelerated)
-        {
-            for (; at < shared && xRoom - at >= 16 && yRoom - at >= 16; at += 16)
-            {
-                uint differ = ~Vector128.ExtractMostSignificantBits(Vector128.Equals(Vector128.LoadUnsafe(ref x, (nuint)at), Vector128.LoadUnsafe(ref y, (nuint)at))) & 0xFFFF;
-                if (differ == 0) continue;
-                int k = at + BitOperations.TrailingZeroCount(differ);
-                return k < shared ? Unsafe.Add(ref x, k) - Unsafe.Add(ref y, k) : xLength - yLength;
-            }
-        }
-        if (at >= shared) return xLength - yLength;
-        return MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref x, at), xLength - at).SequenceCompareTo(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref y, at), yLength - at));
     }
 
     private sealed class FixedBytes(FixedSizeBinaryArray array, int width) : Bytes(array)
@@ -923,7 +837,7 @@ public static class ArrowOrder
             for (int j = 0; j < n; j++)
             {
                 int i = first + j;
-                int sign = data.Slice((i - 1) * width, width).SequenceCompareTo(data.Slice(i * width, width));
+                int sign = AdjacentBytes.Compare(data.Slice((i - 1) * width, width), data.Slice(i * width, width));
                 if (descending) sign = -sign;
                 if (sign > 0) Set(bad, j);
                 else if (sign == 0 && ties) Set(tie, j);
@@ -994,9 +908,13 @@ public static class ArrowOrder
 
         public override int CompareAt(int i, Column other, int j) => _values.CompareValues(Index(i), ((Dictionary)other)._values, ((Dictionary)other).Index(j));
 
+        public override int KeepAt(int i, NativeArray<byte> into) => _values.Keep(Index(i), into);
+
+        public override int CompareKeptAt(ReadOnlySpan<byte> kept, int i) => _values.CompareKept(kept, Index(i));
+
         protected override string FormatAt(int i) => _values.Format(Index(i));
 
-        public override int Entry(int i) => Index(i);
+
 
         public override void ValuePairs(int first, int n, bool descending, Span<ulong> bad, Span<ulong> tie, bool ties, ReadOnlySpan<ulong> both)
         {
@@ -1006,15 +924,32 @@ public static class ArrowOrder
                 _indices.ValuePairs(first, n, descending, bad, tie, ties, both);
                 return;
             }
-            // Neighbours naming one entry tie at once (runs, in sorted data); others are compared by value.
-            for (int j = 0; j < n; j++)
+            switch (Indices)
             {
-                if (!both.IsEmpty && !IsSet(both, j)) continue;
-                int a = Index(first + j - 1), b = Index(first + j);
-                int sign = a == b ? 0 : _values.CompareValues(a, _values, b);
-                if (descending) sign = -sign;
-                if (sign > 0) Set(bad, j);
-                else if (sign == 0 && ties) Set(tie, j);
+                case Int32Array a: ByIndex(a.Values, _values, first, n, descending, bad, tie, ties, both); break;
+                case Int8Array a: ByIndex(a.Values, _values, first, n, descending, bad, tie, ties, both); break;
+                case Int16Array a: ByIndex(a.Values, _values, first, n, descending, bad, tie, ties, both); break;
+                case Int64Array a: ByIndex(a.Values, _values, first, n, descending, bad, tie, ties, both); break;
+                case UInt8Array a: ByIndex(a.Values, _values, first, n, descending, bad, tie, ties, both); break;
+                case UInt16Array a: ByIndex(a.Values, _values, first, n, descending, bad, tie, ties, both); break;
+                case UInt32Array a: ByIndex(a.Values, _values, first, n, descending, bad, tie, ties, both); break;
+                case UInt64Array a: ByIndex(a.Values, _values, first, n, descending, bad, tie, ties, both); break;
+                default: throw new NotSupportedException($"Dictionary indices of type {Indices.Data.DataType.Name}.");
+            }
+
+            // Neighbours naming one entry tie at once (runs, in sorted data); others are compared by value.
+            static void ByIndex<T>(ReadOnlySpan<T> indices, Column values, int first, int n, bool descending, Span<ulong> bad, Span<ulong> tie, bool ties,
+                ReadOnlySpan<ulong> both) where T : unmanaged, IBinaryInteger<T>
+            {
+                for (int j = 0; j < n; j++)
+                {
+                    if (!both.IsEmpty && !IsSet(both, j)) continue;
+                    T a = indices[first + j - 1], b = indices[first + j];
+                    int sign = a == b ? 0 : values.CompareValues(int.CreateChecked(a), values, int.CreateChecked(b));
+                    if (descending) sign = -sign;
+                    if (sign > 0) Set(bad, j);
+                    else if (sign == 0 && ties) Set(tie, j);
+                }
             }
         }
 
@@ -1041,14 +976,16 @@ public static class ArrowOrder
 
 /// <summary>
 /// Checks that the rows of batch after batch follow a sort order, across the batches: the last row checked is kept
-/// (a copy in native memory) to compare the next batch's first row with.
+/// (each key's value as bytes in native memory) to compare the next batch's first row with.
 /// </summary>
 /// <param name="order">The sort order, a key at a time.</param>
 public sealed class OrderCheck(IReadOnlyList<SortKey> order) : IDisposable
 {
     private readonly SortKey[] _order = [.. order];
-    private IArrowArray[]? _last; // the last row checked, a row of each key's column
-    private OrderColumn[] _lastKeys = [];
+    private readonly NativeArray<byte>[] _kept = [.. order.Select(_ => new NativeArray<byte>(16))]; // each key's value of the last row
+    private readonly int[] _keptLength = new int[order.Count]; // -1: null
+    private readonly IArrowType[] _keptType = new IArrowType[order.Count];
+    private bool _keeps;
     private long _rows;
 
     /// <summary>The rows checked since the start (or the last <see cref="Restart"/>).</summary>
@@ -1067,62 +1004,59 @@ public sealed class OrderCheck(IReadOnlyList<SortKey> order) : IDisposable
     /// </summary>
     internal bool Check(ReadOnlySpan<OrderColumn> keys, int start, int count, WorkBudget? budget, out OrderBreak broken)
     {
+        if (keys.Length != _order.Length) throw new ArgumentException("Every key needs its order.", nameof(keys));
         broken = default;
         if (count == 0) return true;
-        if (_last is not null && ArrowOrder.Compare(_lastKeys, 0, keys, start, _order, out int k) > 0)
+        ArrowOrder.Column[] columns = ArrowOrder.Columns(keys);
+        if (_keeps && Boundary(columns, start, out int k) > 0)
         {
-            broken = new OrderBreak(_rows, k, ArrowOrder.Format(_lastKeys[k], 0), ArrowOrder.Format(keys[k], start));
+            string previous = _keptLength[k] < 0 ? "null" : ArrowOrder.FormatKept(_keptType[k], _kept[k].AsSpan(0, _keptLength[k]));
+            broken = new OrderBreak(_rows, k, previous, ArrowOrder.Format(keys[k], start));
             return false;
         }
-        int row = ArrowOrder.FirstOutOfOrder(keys, _order, start, count, budget, out int key);
+        int row = ArrowOrder.FirstOutOfOrder(columns, _order, start, count, budget, out int key);
         if (row >= 0)
         {
             broken = new OrderBreak(_rows + (row - start), key, ArrowOrder.Format(keys[key], row - 1), ArrowOrder.Format(keys[key], row));
             return false;
         }
-        Keep(keys, start + count - 1);
+        int last = start + count - 1;
+        for (int c = 0; c < columns.Length; c++)
+        {
+            _keptLength[c] = columns[c].IsNull(last) ? -1 : columns[c].Keep(last, _kept[c]);
+            _keptType[c] = columns[c].FieldType;
+        }
+        _keeps = true;
         _rows += count;
         return true;
+    }
+
+    /// <summary>How the row kept compares with row <paramref name="start"/> of the batch, key by key (the first key that does not tie).</summary>
+    private int Boundary(ArrowOrder.Column[] columns, int start, out int key)
+    {
+        for (key = 0; key < columns.Length; key++)
+        {
+            SortKey order = _order[key];
+            bool keptNull = _keptLength[key] < 0, rowNull = columns[key].IsNull(start);
+            int sign = keptNull || rowNull
+                ? keptNull && rowNull ? 0 : keptNull == order.NullsFirst ? -1 : 1
+                : columns[key].CompareKept(_kept[key].AsSpan(0, _keptLength[key]), start) * (order.Descending ? -1 : 1);
+            if (sign != 0) return sign;
+        }
+        key = -1;
+        return 0;
     }
 
     /// <summary>Starts over: the next rows are not compared with those checked before.</summary>
     public void Restart()
     {
-        Free();
+        _keeps = false;
         _rows = 0;
     }
 
-    private void Keep(ReadOnlySpan<OrderColumn> keys, int row)
-    {
-        var last = new IArrowArray[keys.Length];
-        var lastKeys = new OrderColumn[keys.Length];
-        try
-        {
-            for (int k = 0; k < keys.Length; k++)
-            {
-                // The key's field alone (the struct around it may hold columns a copy cannot be made of).
-                last[k] = ArrowOrder.TakeRow(keys[k], row);
-                lastKeys[k] = new OrderColumn(last[k]);
-            }
-        }
-        catch
-        {
-            foreach (IArrowArray? array in last) array?.Dispose();
-            throw;
-        }
-        Free();
-        _last = last;
-        _lastKeys = lastKeys;
-    }
-
-    private void Free()
-    {
-        if (_last is null) return;
-        foreach (IArrowArray array in _last) array.Dispose();
-        _last = null;
-        _lastKeys = [];
-    }
-
     /// <inheritdoc/>
-    public void Dispose() => Free();
+    public void Dispose()
+    {
+        foreach (NativeArray<byte> kept in _kept) kept.Dispose();
+    }
 }
