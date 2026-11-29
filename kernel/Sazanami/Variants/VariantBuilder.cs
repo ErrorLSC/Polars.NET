@@ -209,13 +209,15 @@ public sealed class VariantBuilder : IDisposable
         _order.Reserve(2 * count);
         Span<int> order = _order.Span[..count], scratch = _order.Span[count..(2 * count)];
         for (int i = 0; i < count; i++) order[i] = i;
-        SortByName(order, scratch, entries, metadata);
+        bool sorted = metadata.IsSorted; // names in id order: fields order by id, and two of one id are two of one name
+        if (!InOrder(entries, metadata, sorted)) SortByName(order, scratch, entries, metadata);
         int maxId = 0;
         for (int i = 0; i < count; i++)
         {
-            maxId = Math.Max(maxId, entries[i].Id);
-            if (i > 0 && metadata.Name(entries[order[i]].Id).SequenceEqual(metadata.Name(entries[order[i - 1]].Id)))
-                throw new InvalidOperationException($"The object has field '{Encoding.UTF8.GetString(metadata.Name(entries[order[i]].Id))}' twice.");
+            int id = entries[order[i]].Id;
+            maxId = Math.Max(maxId, id);
+            if (i > 0 && (sorted ? id == entries[order[i - 1]].Id : metadata.Name(id).SequenceEqual(metadata.Name(entries[order[i - 1]].Id))))
+                throw new InvalidOperationException($"The object has field '{Encoding.UTF8.GetString(metadata.Name(id))}' twice.");
         }
         if (count > 0) metadata.Name(maxId); // an id outside the dictionary fails here
         int idSize = Size(maxId), valuesLength = _length - frame.ValuesStart, offsetSize = Size(valuesLength);
@@ -313,7 +315,18 @@ public sealed class VariantBuilder : IDisposable
         int moved = _length - at;
         Grow(length);
         Span<byte> span = _buffer.Span;
-        span.Slice(at, moved).CopyTo(span[(at + length)..]); // overlapping: copied as through a temporary
+        if (moved <= 512)
+        {
+            // Through a temporary on the stack: two copies that do not overlap stay in managed code (an overlapping
+            // copy calls the C runtime's memmove, whose call costs more than a container's few bytes).
+            Span<byte> moving = stackalloc byte[moved];
+            span.Slice(at, moved).CopyTo(moving);
+            moving.CopyTo(span[(at + length)..]);
+        }
+        else
+        {
+            span.Slice(at, moved).CopyTo(span[(at + length)..]); // overlapping: copied as through a temporary
+        }
         return span.Slice(at, length);
     }
 
@@ -347,9 +360,34 @@ public sealed class VariantBuilder : IDisposable
     /// Sorts entry positions by their names' UTF-8 bytes: by id when the metadata declares its names sorted, else by
     /// the names (a bottom-up merge sort: no delegate can hold the metadata).
     /// </summary>
+    /// <summary>Whether the fields came in their names' order already (as a shredded object's are, mostly).</summary>
+    private static bool InOrder(ReadOnlySpan<Entry> entries, in VariantMetadata metadata, bool sorted)
+    {
+        for (int i = 1; i < entries.Length; i++)
+        {
+            if (sorted ? entries[i].Id <= entries[i - 1].Id : metadata.Name(entries[i].Id).SequenceCompareTo(metadata.Name(entries[i - 1].Id)) <= 0) return false;
+        }
+        return true;
+    }
+
     private static void SortByName(Span<int> order, Span<int> scratch, ReadOnlySpan<Entry> entries, in VariantMetadata metadata)
     {
         int n = order.Length;
+        if (n <= 16)
+        {
+            // Few fields: insertion sort (stable), no passes through the scratch.
+            for (int i = 1; i < n; i++)
+            {
+                int item = order[i], j = i - 1;
+                while (j >= 0 && Before(entries[item].Id, entries[order[j]].Id, metadata))
+                {
+                    order[j + 1] = order[j];
+                    j--;
+                }
+                order[j + 1] = item;
+            }
+            return;
+        }
         for (int width = 1; width < n; width *= 2)
         {
             for (int lo = 0; lo < n; lo += 2 * width)

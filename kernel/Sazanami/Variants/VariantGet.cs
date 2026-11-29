@@ -2,6 +2,7 @@ using System.Buffers;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Buffers;
 
 namespace Kaminari.Sazanami.Variants;
 
@@ -70,11 +71,12 @@ public static class VariantGet
         ArgumentNullException.ThrowIfNull(type);
         Converter convert = Converters.For(type);
         NativeColumnBuilder output = NativeColumnBuilder.Create(type);
+        using var scratch = new NativeBufferWriter(256); // a value's text, made again for each one
         try
         {
             Each(variants, path, (in VariantValue found, ReadOnlySpan<byte> _) =>
             {
-                if (!convert(found, output)) output.AppendNull();
+                if (!convert(found, output, scratch)) output.AppendNull();
             }, output.AppendNull);
             return output.ExportArray();
         }
@@ -90,7 +92,7 @@ public static class VariantGet
 
     private delegate void Found(in VariantValue value, ReadOnlySpan<byte> metadata);
 
-    private delegate bool Converter(in VariantValue value, NativeColumnBuilder output);
+    private delegate bool Converter(in VariantValue value, NativeColumnBuilder output, NativeBufferWriter scratch);
 
     /// <summary>Finds each row's value at the path; a missing one (or a null row) is none.</summary>
     private static void Each(StructArray variants, VariantPath path, Found found, Action none)
@@ -136,7 +138,7 @@ public static class VariantGet
         {
             if (hasTyped)
             {
-                VariantShredding.Write(b, row, scratch, metadata, ""); // this slot put together
+                VariantShredding.Write(b, row, scratch, metadata); // this slot put together
                 found = new VariantValue(metadata, scratch.Written);
                 return true;
             }
@@ -229,26 +231,26 @@ public static class VariantGet
     {
         public static VariantGet.Converter For(IArrowType type) => type switch
         {
-            BooleanType => static (in VariantValue v, NativeColumnBuilder o) => Put(VariantCast.TryBoolean(v, out bool x), x, o),
-            Int8Type => static (in VariantValue v, NativeColumnBuilder o) => Put(VariantCast.TryInteger(v, sbyte.MinValue, sbyte.MaxValue, out long x), (sbyte)x, o),
-            Int16Type => static (in VariantValue v, NativeColumnBuilder o) => Put(VariantCast.TryInteger(v, short.MinValue, short.MaxValue, out long x), (short)x, o),
-            Int32Type => static (in VariantValue v, NativeColumnBuilder o) => Put(VariantCast.TryInteger(v, int.MinValue, int.MaxValue, out long x), (int)x, o),
-            Int64Type => static (in VariantValue v, NativeColumnBuilder o) => Put(VariantCast.TryInteger(v, long.MinValue, long.MaxValue, out long x), x, o),
-            FloatType => static (in VariantValue v, NativeColumnBuilder o) => Put(VariantCast.TryFloat(v, out float x), x, o),
-            DoubleType => static (in VariantValue v, NativeColumnBuilder o) => Put(VariantCast.TryDouble(v, out double x), x, o),
-            Decimal128Type d when d.Precision <= 38 => (in VariantValue v, NativeColumnBuilder o) => Put(VariantCast.TryDecimal(v, d.Precision, d.Scale, out Int128 x), x, o),
-            Date32Type => static (in VariantValue v, NativeColumnBuilder o) => Put(VariantCast.TryDate(v, out int x), x, o),
+            BooleanType => static (in VariantValue v, NativeColumnBuilder o, NativeBufferWriter _) => Put(VariantCast.TryBoolean(v, out bool x), x, o),
+            Int8Type => static (in VariantValue v, NativeColumnBuilder o, NativeBufferWriter _) => Put(VariantCast.TryInteger(v, sbyte.MinValue, sbyte.MaxValue, out long x), (sbyte)x, o),
+            Int16Type => static (in VariantValue v, NativeColumnBuilder o, NativeBufferWriter _) => Put(VariantCast.TryInteger(v, short.MinValue, short.MaxValue, out long x), (short)x, o),
+            Int32Type => static (in VariantValue v, NativeColumnBuilder o, NativeBufferWriter _) => Put(VariantCast.TryInteger(v, int.MinValue, int.MaxValue, out long x), (int)x, o),
+            Int64Type => static (in VariantValue v, NativeColumnBuilder o, NativeBufferWriter _) => Put(VariantCast.TryInteger(v, long.MinValue, long.MaxValue, out long x), x, o),
+            FloatType => static (in VariantValue v, NativeColumnBuilder o, NativeBufferWriter _) => Put(VariantCast.TryFloat(v, out float x), x, o),
+            DoubleType => static (in VariantValue v, NativeColumnBuilder o, NativeBufferWriter _) => Put(VariantCast.TryDouble(v, out double x), x, o),
+            Decimal128Type d when d.Precision <= 38 => (in VariantValue v, NativeColumnBuilder o, NativeBufferWriter _) => Put(VariantCast.TryDecimal(v, d.Precision, d.Scale, out Int128 x), x, o),
+            Date32Type => static (in VariantValue v, NativeColumnBuilder o, NativeBufferWriter _) => Put(VariantCast.TryDate(v, out int x), x, o),
             TimestampType { Unit: TimeUnit.Microsecond } t => string.IsNullOrEmpty(t.Timezone)
-                ? static (in VariantValue v, NativeColumnBuilder o) => Put(VariantCast.TryTimestamp(v, local: true, out long x), x, o)
-                : static (in VariantValue v, NativeColumnBuilder o) => Put(VariantCast.TryTimestamp(v, local: false, out long x), x, o),
-            _ when type.TypeId is ArrowTypeId.String or ArrowTypeId.LargeString or ArrowTypeId.StringView => static (in VariantValue v, NativeColumnBuilder o) =>
+                ? static (in VariantValue v, NativeColumnBuilder o, NativeBufferWriter _) => Put(VariantCast.TryTimestamp(v, local: true, out long x), x, o)
+                : static (in VariantValue v, NativeColumnBuilder o, NativeBufferWriter _) => Put(VariantCast.TryTimestamp(v, local: false, out long x), x, o),
+            _ when type.TypeId is ArrowTypeId.String or ArrowTypeId.LargeString or ArrowTypeId.StringView => static (in VariantValue v, NativeColumnBuilder o, NativeBufferWriter text) =>
             {
-                var text = new ArrayBufferWriter<byte>();
+                text.ResetWrittenCount();
                 if (!VariantCast.TryText(v, text)) return false;
                 ((IBytesBuilder)o).Append(text.WrittenSpan);
                 return true;
             },
-            _ when type.TypeId is ArrowTypeId.Binary or ArrowTypeId.LargeBinary or ArrowTypeId.BinaryView => static (in VariantValue v, NativeColumnBuilder o) =>
+            _ when type.TypeId is ArrowTypeId.Binary or ArrowTypeId.LargeBinary or ArrowTypeId.BinaryView => static (in VariantValue v, NativeColumnBuilder o, NativeBufferWriter _) =>
             {
                 if (!VariantCast.TryBinary(v, out ReadOnlySpan<byte> bytes)) return false;
                 ((IBytesBuilder)o).Append(bytes);

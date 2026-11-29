@@ -190,7 +190,9 @@ public class StreamedWriteTests
     [Fact]
     public void S3_PartsGoAFewAtATime()
     {
-        using var store = new FakeS3 { Delay = TimeSpan.FromMilliseconds(30) };
+        // The first three parts are held until all three are in flight: three sent at once meet there however the
+        // machine schedules them, and a fourth sent meanwhile would make four.
+        using var store = new FakeS3 { Delay = TimeSpan.FromMilliseconds(30), HoldFirst = 3, Hold = static r => r.PathAndQuery.Contains("partNumber=", StringComparison.Ordinal) };
         using (FileWriteStream stream = S3(store, concurrency: 3).OpenWrite("f", createOnly: false))
         {
             stream.Write(Bytes(12 * Part + 1, 6));

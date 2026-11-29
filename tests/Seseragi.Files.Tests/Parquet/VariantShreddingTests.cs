@@ -193,6 +193,35 @@ public sealed class VariantShreddingTests
     }
 
     [Fact]
+    public void RowsOfOtherMetadata_OfOneLength_PutTogetherByTheirOwnNames()
+    {
+        // Row 0's metadata ["a", "b", "c"] (sorted), row 1's ["c", "b", "a"] (not sorted): as long, other ids. Each
+        // row's shredded a and residual b are named by its own dictionary.
+        byte[] cba = [0x01, 3, 0, 1, 2, 3, (byte)'c', (byte)'b', (byte)'a'];
+        Int32Array ints = new Int32Array.Builder().Append(1).Append(7).Build(PooledArrowAllocator.Instance);
+        StructArray field = Group(All(2), ("value", Binaries(null, null), true), ("typed_value", ints, true));
+        StructArray obj = Group(All(2), ("a", field, false));
+        byte[] by = [0x02, 1, 1, 0, 2, 0x05, (byte)'y']; // {b: "y"}: b is id 1 in both
+        byte[] bx = [0x02, 1, 1, 0, 2, 0x05, (byte)'x'];
+        using StructArray variant = Group(All(2), ("metadata", Binaries(Abc, cba), false), ("value", Binaries(bx, by), true), ("typed_value", obj, true));
+        using IArrowArray values = VariantShredding.UnshredValues(variant);
+        var binary = (BinaryArray)values;
+        Assert.Equal("""{"a":1,"b":"x"}""", VariantJson.ToJson(Abc, binary.GetBytes(0)));
+        Assert.Equal("""{"a":7,"b":"y"}""", VariantJson.ToJson(cba, binary.GetBytes(1))); // fields in the order of their names
+        VariantValue.Validate(cba, binary.GetBytes(1));
+    }
+
+    [Fact]
+    public void AUuid_ConvertsToItsText()
+    {
+        var id = Guid.Parse("f24f9b64-81fa-49d1-b74e-8c09a6e31c56");
+        byte[] uuid = [20 << 2, .. id.ToByteArray(bigEndian: true)];
+        using StructArray variant = Group(All(1), ("metadata", Binaries(Abc), false), ("value", Binaries(uuid), false));
+        using var text = (StringViewArray)VariantGet.As(variant, VariantPath.Parse("$"), StringViewType.Default);
+        Assert.Equal("f24f9b64-81fa-49d1-b74e-8c09a6e31c56", text.GetString(0));
+    }
+
+    [Fact]
     public void AShreddedField_InTheValueToo_IsRefused()
     {
         // typed_value { a } and the value {"a": 2, "b": "y"}: a both shredded (1, or missing) and in the value.

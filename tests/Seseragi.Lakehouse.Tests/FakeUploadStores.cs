@@ -47,12 +47,30 @@ public abstract class FakeUploadStore : IDisposable
     /// <summary>The most requests seen in flight at once.</summary>
     public int MostInFlight { get; private set; }
 
+    /// <summary>
+    /// The first <see cref="HoldFirst"/> requests that <see cref="Hold"/> matches wait until all of them are in flight
+    /// (at most 10 s): requests a client sends side by side then meet in the store however the machine schedules them
+    /// (a loaded thread pool starts them late), so <see cref="MostInFlight"/> says what the client sends at once.
+    /// </summary>
+    public int HoldFirst { get; init; }
+
+    /// <summary>The requests <see cref="HoldFirst"/> holds.</summary>
+    public Func<SeenRequest, bool>? Hold { get; init; }
+
+    private int _held;
+    private readonly ManualResetEventSlim _allHeld = new();
+
     private FakeAnswer Handle(SeenRequest request)
     {
         int now = Interlocked.Increment(ref _inFlight);
         lock (Gate) MostInFlight = Math.Max(MostInFlight, now);
         try
         {
+            if (Hold is { } hold && hold(request) && Interlocked.Increment(ref _held) is var held && held <= HoldFirst)
+            {
+                if (held == HoldFirst) _allHeld.Set();
+                _allHeld.Wait(TimeSpan.FromSeconds(10));
+            }
             if (Delay > TimeSpan.Zero) Thread.Sleep(Delay);
             return HandleInGate(request);
         }
@@ -98,7 +116,11 @@ public abstract class FakeUploadStore : IDisposable
 
     protected static string Md5Tag(byte[] bytes) => "\"" + Convert.ToHexStringLower(MD5.HashData(bytes)) + "\"";
 
-    public void Dispose() => Server.Dispose();
+    public void Dispose()
+    {
+        Server.Dispose();
+        _allHeld.Dispose();
+    }
 }
 
 /// <summary>

@@ -65,6 +65,8 @@ public class GeographyBoundsBuilderTests
         AssertBox(Of(Polygon(Around(80, east: false))), -180, 180, 80, 90);
         AssertBox(Of(Polygon(Around(-80, east: false))), -180, 180, -90, -80);
         AssertBox(Of(Polygon(Around(60, east: true), Around(80, east: false))), -180, 180, 60, 90); // a hole around the pole: S2 still reaches it
+        // A ring left open is closed: its last edge (here the one bulging north) bounds it too.
+        AssertBox(Of(Polygon([(10, 10), (10, 0), (0, 0), (0, 10)])), 0, 10, 0, 10.037423045910776);
         // Vertices at a pole (Antarctica's ring runs along -90): edges reaching it span every longitude.
         AssertBox(Of(Polygon([(-180, -90), (-180, -60), (0, -60), (180, -60), (180, -90), (-180, -90)])), -180, 180, -90, -60);
         AssertBox(Of(Polygon([(0, 60), (90, 60), (0, 90), (0, 60)])), -180, 180, 60, 90);

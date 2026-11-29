@@ -37,6 +37,9 @@ public static class VariantShredding
         public Primitive Primitive;
         public (byte[] Name, Slot Slot)[] Fields = []; // an object's, in the order of their names' bytes
         public Slot? Element;
+
+        /// <summary>Where the slot sits in a value, for messages: its fields' names and <c>element</c>, dotted ("" at the top).</summary>
+        public string Where = "";
     }
 
     /// <summary>A slot with its arrays: the struct holding the pair, the value and typed arrays.</summary>
@@ -47,6 +50,27 @@ public static class VariantShredding
         public IArrowArray? Typed { get; } = typed;
         public Bound[] Fields { get; init; } = [];
         public Bound? Element { get; init; }
+
+        // An object's: per shredded field its id in the metadata last met, and per id whether it names a shredded
+        // field; made again only when a row's metadata differs from that (rows mostly share one).
+        private byte[] _metadata = [];
+        private int _metadataLength = -1;
+        public int[] Ids { get; private set; } = [];
+        public bool[] ShreddedById { get; private set; } = [];
+
+        public void Refresh(in VariantMetadata metadata)
+        {
+            ReadOnlySpan<byte> bytes = metadata.Bytes;
+            if (_metadataLength == bytes.Length && bytes.SequenceEqual(_metadata.AsSpan(0, _metadataLength))) return;
+            if (_metadata.Length < bytes.Length) _metadata = new byte[Math.Max(bytes.Length, 2 * _metadata.Length)];
+            bytes.CopyTo(_metadata);
+            _metadataLength = bytes.Length;
+            if (Ids.Length != Slot.Fields.Length) Ids = new int[Slot.Fields.Length];
+            for (int f = 0; f < Ids.Length; f++) Ids[f] = metadata.Find(Slot.Fields[f].Name);
+            int count = metadata.Count;
+            if (ShreddedById.Length < count) ShreddedById = new bool[count];
+            for (int id = 0; id < count; id++) ShreddedById[id] = IsShredded(Slot.Fields, metadata.Name(id));
+        }
     }
 
     /// <summary>
@@ -119,7 +143,7 @@ public static class VariantShredding
                 try
                 {
                     var dictionary = new VariantMetadata(Bytes(metadata, row));
-                    if (!Write(bound, row, builder, dictionary, "")) builder.Null(); // missing: Variant null
+                    if (!Write(bound, row, builder, dictionary)) builder.Null(); // missing: Variant null
                 }
                 catch (InvalidDataException e)
                 {
@@ -148,9 +172,9 @@ public static class VariantShredding
     internal static int Index(StructType type, string name) =>
         type.GetFieldIndex(name) is >= 0 and var i ? i : throw new ArgumentException($"The Variant layout has no '{name}' field.");
 
-    internal static Slot Layout(StructType type, string path, bool root)
+    internal static Slot Layout(StructType type, string path, bool root, string where = "")
     {
-        var slot = new Slot();
+        var slot = new Slot { Where = where };
         for (int i = 0; i < type.Fields.Count; i++)
         {
             Field f = type.Fields[i];
@@ -165,7 +189,7 @@ public static class VariantShredding
                     break;
                 case "typed_value":
                     slot.Typed = i;
-                    Typed(slot, f.DataType, Join(path, "typed_value"));
+                    Typed(slot, f.DataType, Join(path, "typed_value"), where);
                     break;
                 default:
                     throw Bad(path, $"it has a field '{f.Name}' the Variant layout does not define");
@@ -175,14 +199,14 @@ public static class VariantShredding
         return slot; // a group has a field: one of value and typed_value (Arrow has no empty structs)
     }
 
-    private static void Typed(Slot slot, IArrowType type, string path)
+    private static void Typed(Slot slot, IArrowType type, string path, string where)
     {
         switch (type)
         {
             case StructType s:
                 slot.Shape = Shape.Object;
                 slot.Fields = [.. s.Fields.Select(f => f.DataType is StructType group
-                        ? (Encoding.UTF8.GetBytes(f.Name), Layout(group, Join(path, f.Name), root: false))
+                        ? (Encoding.UTF8.GetBytes(f.Name), Layout(group, Join(path, f.Name), root: false, Join(where, f.Name)))
                         : throw Bad(Join(path, f.Name), "a shredded field is a group of 'value' and 'typed_value'"))
                     .OrderBy(static f => f.Item1, ByteOrder.Instance)];
                 for (int i = 1; i < slot.Fields.Length; i++)
@@ -193,7 +217,7 @@ public static class VariantShredding
             case ListType or LargeListType:
                 slot.Shape = Shape.Array;
                 IArrowType element = ((NestedType)type).Fields[0].DataType;
-                slot.Element = element is StructType e ? Layout(e, Join(path, "element"), root: false) : throw Bad(path, "a shredded array's element is a group of 'value' and 'typed_value'");
+                slot.Element = element is StructType e ? Layout(e, Join(path, "element"), root: false, Join(where, "element")) : throw Bad(path, "a shredded array's element is a group of 'value' and 'typed_value'");
                 break;
             default:
                 slot.Shape = Shape.Primitive;
@@ -271,8 +295,9 @@ public static class VariantShredding
     // ---- rows -----------------------------------------------------------------------------------------------------
 
     /// <summary>Writes the value of a slot at <paramref name="row"/>; false when it is missing (neither value nor typed value).</summary>
-    internal static bool Write(Bound b, int row, VariantBuilder builder, in VariantMetadata metadata, string path)
+    internal static bool Write(Bound b, int row, VariantBuilder builder, in VariantMetadata metadata)
     {
+        string path = b.Slot.Where;
         bool hasValue = b.Value is { } v && !v.IsNull(row);
         bool hasTyped = b.Typed is { } t && !t.IsNull(row);
         if (!hasTyped)
@@ -286,45 +311,53 @@ public static class VariantShredding
         switch (b.Slot.Shape)
         {
             case Shape.Object:
-                WriteObject(b, row, hasValue, builder, metadata, path);
+                WriteObject(b, row, hasValue, builder, metadata);
                 return true;
             case Shape.Array:
                 if (hasValue) throw Invalid(path, "has both a value and a shredded array");
-                WriteArray(b, row, builder, metadata, path);
+                WriteArray(b, row, builder, metadata);
                 return true;
             default:
                 if (hasValue) throw Invalid(path, "has both a value and a shredded value (only an object may)");
-                WritePrimitive(b.Slot.Primitive, b.Typed!, row, builder);
+                WritePrimitive(b.Slot.Primitive, b.Typed!, row, builder, path);
                 return true;
         }
     }
 
-    private static void WriteObject(Bound b, int row, bool hasValue, VariantBuilder builder, in VariantMetadata metadata, string path)
+    private static void WriteObject(Bound b, int row, bool hasValue, VariantBuilder builder, in VariantMetadata metadata)
     {
-        VariantValue residual = default;
+        string path = b.Slot.Where;
+        b.Refresh(metadata);
+        VariantValue.ObjectFields residual = default;
         if (hasValue)
         {
-            residual = new VariantValue(metadata, Bytes(b.Value!, row));
-            if (residual.Kind != VariantKind.Object) throw NoObjectResidual(path, residual.Kind);
-            if (ShreddedIn(b, residual) is >= 0 and var twice) throw ShreddedInValue(path, residual.FieldName(twice));
+            var value = new VariantValue(metadata, Bytes(b.Value!, row));
+            if (value.Kind != VariantKind.Object) throw NoObjectResidual(path, value.Kind);
+            residual = value.Fields();
+            bool[] shredded = b.ShreddedById;
+            for (int k = 0; k < residual.Count; k++)
+            {
+                int id = residual.Id(k);
+                if ((uint)id < (uint)shredded.Length && shredded[id]) throw ShreddedInValue(path, metadata.Name(id));
+            }
         }
         int mark = builder.BeginObject();
+        int[] ids = b.Ids;
         for (int f = 0; f < b.Fields.Length; f++)
         {
             Bound field = b.Fields[f];
             if (!Present(field, row)) continue; // missing: not in the object
-            ReadOnlySpan<byte> name = b.Slot.Fields[f].Name;
-            int id = metadata.Find(name);
-            if (id < 0) throw Invalid(path, $"shreds field '{Encoding.UTF8.GetString(name)}', which the metadata does not name");
+            int id = ids[f];
+            if (id < 0) throw Invalid(path, $"shreds field '{Encoding.UTF8.GetString(b.Slot.Fields[f].Name)}', which the metadata does not name");
             builder.Field(id);
-            Write(field, row, builder, metadata, Join(path, Encoding.UTF8.GetString(name)));
+            Write(field, row, builder, metadata);
         }
         if (hasValue)
         {
             for (int k = 0; k < residual.Count; k++)
             {
-                builder.Field(residual.FieldId(k));
-                builder.Value(residual.FieldValue(k).Bytes);
+                builder.Field(residual.Id(k));
+                builder.Value(residual.Value(k).Bytes);
             }
         }
         try
@@ -385,7 +418,7 @@ public static class VariantShredding
         return false;
     }
 
-    private static void WriteArray(Bound b, int row, VariantBuilder builder, in VariantMetadata metadata, string path)
+    private static void WriteArray(Bound b, int row, VariantBuilder builder, in VariantMetadata metadata)
     {
         var (start, end) = b.Typed switch
         {
@@ -397,12 +430,12 @@ public static class VariantShredding
         for (int e = start; e < end; e++)
         {
             // Writers must not leave an element missing; where one is, a value is required: Variant null.
-            if (!Write(b.Element!, e, builder, metadata, Join(path, "element"))) builder.Null();
+            if (!Write(b.Element!, e, builder, metadata)) builder.Null();
         }
         builder.EndArray(mark);
     }
 
-    private static void WritePrimitive(Primitive kind, IArrowArray typed, int row, VariantBuilder builder)
+    private static void WritePrimitive(Primitive kind, IArrowArray typed, int row, VariantBuilder builder, string path)
     {
         switch (kind)
         {
@@ -419,7 +452,7 @@ public static class VariantShredding
             case Primitive.Date: builder.Date(((Date32Array)typed).Values[row]); break;
             case Primitive.Time:
                 long micros = ((Time64Array)typed).Values[row];
-                if (micros is < 0 or >= 86_400_000_000) throw Invalid("", string.Create(CultureInfo.InvariantCulture, $"holds a time of {micros} µs, outside a day"));
+                if (micros is < 0 or >= 86_400_000_000) throw Invalid(path, string.Create(CultureInfo.InvariantCulture, $"holds a time of {micros} µs, outside a day"));
                 builder.Time(micros);
                 break;
             case Primitive.Timestamp: builder.Timestamp(((TimestampArray)typed).Values[row]); break;

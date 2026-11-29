@@ -29,6 +29,7 @@ public struct GeographyBoundsBuilder : IWkbSink
     private bool _ring;
     private int _vertices;
     private double _firstX, _firstY, _prevX, _prevY;
+    private Vector _first, _prev; // the vertices as unit vectors, each made once
     private double _winding; // degrees of longitude a ring turns around the polar axis
     private double _fan;     // the signed area between the ring and the north pole (steradians)
 
@@ -85,16 +86,17 @@ public struct GeographyBoundsBuilder : IWkbSink
         // latitude held at a pole.
         if (x is < -180 or > 180) x = Math.IEEERemainder(x, 360);
         y = Math.Clamp(y, -90, 90);
+        Vector v = Vector.Of(x, y);
         if (_vertices++ == 0)
         {
-            (_firstX, _firstY) = (x, y);
+            (_firstX, _firstY, _first) = (x, y, v);
             Extend(LongitudeInterval.Point(x), y, y);
         }
         else
         {
-            Edge(_prevX, _prevY, x, y);
+            Edge(_prevX, _prevY, _prev, x, y, v);
         }
-        (_prevX, _prevY) = (x, y);
+        (_prevX, _prevY, _prev) = (x, y, v);
     }
 
     void IWkbSink.EndPath()
@@ -116,7 +118,7 @@ public struct GeographyBoundsBuilder : IWkbSink
     /// <summary>A ring read: its interior (the smaller side) reaching a pole extends its box to it.</summary>
     private void Interior()
     {
-        if (_prevX != _firstX || _prevY != _firstY) Edge(_prevX, _prevY, _firstX, _firstY); // an unclosed ring, closed
+        if (_prevX != _firstX || _prevY != _firstY) Edge(_prevX, _prevY, _prev, _firstX, _firstY, _first); // an unclosed ring, closed
         // The interior is the smaller side: does it hold a pole? A ring that turns once around the polar axis has a
         // pole on each side, the north one on the side whose area the fan from the north pole measures; one that does
         // not has both poles on one side, the fan then measuring the other.
@@ -133,9 +135,8 @@ public struct GeographyBoundsBuilder : IWkbSink
     }
 
     /// <summary>The bounds of the great-circle arc from (ax, ay) to (bx, by), as S2's rectangle bounder takes an edge.</summary>
-    private void Edge(double ax, double ay, double bx, double by)
+    private void Edge(double ax, double ay, Vector a, double bx, double by, Vector b)
     {
-        Vector a = Vector.Of(ax, ay), b = Vector.Of(bx, by);
         if (_ring)
         {
             double d = bx - ax;
@@ -180,8 +181,9 @@ public struct GeographyBoundsBuilder : IWkbSink
     {
         public static Vector Of(double lng, double lat)
         {
-            double phi = lat * Degree, theta = lng * Degree, c = Math.Cos(phi);
-            return new(c * Math.Cos(theta), c * Math.Sin(theta), Math.Sin(phi));
+            var (sinPhi, cosPhi) = Math.SinCos(lat * Degree);
+            var (sinTheta, cosTheta) = Math.SinCos(lng * Degree);
+            return new(cosPhi * cosTheta, cosPhi * sinTheta, sinPhi);
         }
 
         public static Vector operator -(Vector a, Vector b) => new(a.X - b.X, a.Y - b.Y, a.Z - b.Z);

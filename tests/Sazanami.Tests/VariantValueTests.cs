@@ -301,33 +301,33 @@ public class VariantValueTests
         Assert.True(empty.Name(299).IsEmpty);
     }
 
-    public static TheoryData<string, byte[]> DamagedValues => new()
+    public static TheoryData<string, byte[], string> DamagedValues => new()
     {
-        { "unknown type", [21 << 2] },
-        { "short", [6 << 2, 1, 2] },
-        { "trailing", [0, 0] },
-        { "decimal scale", [8 << 2, 10, 0, 0, 0, 0] },
-        { "time", [17 << 2, 0x00, 0x60, 0xDD, 0x1D, 0x14, 0, 0, 0] }, // 86 400 000 000 µs: midnight of the next day
-        { "string not UTF-8", [1 << 2 | 1, 0xFF] },
-        { "shared offsets", [2, 2, 0, 1, 0, 0, 1, 4] },
-        { "gap", [3, 1, 0, 2, 0, 0] },
-        { "overlap", [3, 2, 0, 1, 2, 4, 0x0C] },
-        { "unsorted fields", [2, 2, 1, 0, 0, 1, 2, 0, 0] },
-        { "unknown field", [2, 1, 5, 0, 1, 0] },
-        { "too many elements", [3, 0xFF, 0] },
-        { "long string not UTF-8", [16 << 2, 1, 0, 0, 0, 0xFF] },
-        { "bytes before the first entry", [3, 1, 1, 2, 0, 0] },
-        { "empty with bytes", [3, 0, 1, 0] },
+        { "unknown type", [21 << 2], "primitive type 21 is not supported" },
+        { "short", [6 << 2, 1, 2], "needs 9 bytes, 3 are there" },
+        { "trailing", [0, 0], "takes 1 bytes and is followed by 1 more" },
+        { "decimal scale", [8 << 2, 10, 0, 0, 0, 0], "scale 10, more than its 9 digits" },
+        { "time", [17 << 2, 0x00, 0x60, 0xDD, 0x1D, 0x14, 0, 0, 0], "outside a day" }, // 86 400 000 000 µs: midnight of the next day
+        { "string not UTF-8", [1 << 2 | 1, 0xFF], "not UTF-8" },
+        { "shared offsets", [2, 2, 0, 1, 0, 0, 1, 4], "shares the bytes at offset 0 between two entries" },
+        { "gap", [3, 1, 0, 2, 0, 0], "gives entry 0 2 bytes, it takes 1" },
+        { "overlap", [3, 2, 0, 1, 2, 4, 0x0C], "needs 2 bytes, 1 are there" },
+        { "unsorted fields", [2, 2, 1, 0, 0, 1, 2, 0, 0], "lists field 1 out of the order of names" },
+        { "unknown field", [2, 1, 5, 0, 1, 0], "names field 5 of 2" },
+        { "too many elements", [3, 0xFF, 0], "declares 255 elements" },
+        { "long string not UTF-8", [16 << 2, 1, 0, 0, 0, 0xFF], "not UTF-8" },
+        { "bytes before the first entry", [3, 1, 1, 2, 0, 0], "leaves bytes before its first entry" },
+        { "empty with bytes", [3, 0, 1, 0], "leaves bytes before its first entry" },
+        { "entry past the values", [3, 1, 1, 1, 0], "puts entry 0 at offset 1, outside its 1 bytes of values" },
     };
 
     [Theory]
     [MemberData(nameof(DamagedValues))]
-    public void DamagedValues_AreRefused(string what, byte[] value)
+    public void DamagedValues_AreRefused(string what, byte[] value, string message)
     {
         byte[] metadata = Metadata(["a", "b"]);
         var error = Assert.Throws<InvalidDataException>(() => VariantValue.Validate(metadata, value));
-        Assert.Contains("variant", error.Message);
-        Assert.NotEmpty(what);
+        Assert.True(error.Message.Contains(message, StringComparison.Ordinal), $"{what}: {error.Message}");
     }
 
     [Fact]

@@ -280,6 +280,31 @@ public readonly ref struct VariantValue
         return layout;
     }
 
+    /// <summary>An object's fields with its header read once (for code that walks them all).</summary>
+    /// <exception cref="InvalidDataException">The value is not an object, or its header is damaged.</exception>
+    internal ObjectFields Fields() => ObjectFields.Of(this);
+
+    /// <summary>The fields of an object, its header read once.</summary>
+    internal readonly ref struct ObjectFields
+    {
+        private readonly VariantValue _object;
+        private readonly Layout _layout;
+
+        private ObjectFields(VariantValue value, Layout layout)
+        {
+            _object = value;
+            _layout = layout;
+        }
+
+        internal static ObjectFields Of(VariantValue value) => new(value, value.ContainerOf(ObjectBasic, "an object"));
+
+        public int Count => _layout.Count;
+
+        public int Id(int index) => (int)VariantBytes.Unsigned(_object._bytes[(_layout.Ids + index * _layout.IdSize)..], _layout.IdSize);
+
+        public VariantValue Value(int index) => _object.Child(_layout, index);
+    }
+
     /// <summary>The number of fields of an object or elements of an array.</summary>
     public int Count => Basic is ObjectBasic or ArrayBasic ? Container().Count : throw NotA("an object or array", Kind);
 
@@ -371,23 +396,21 @@ public readonly ref struct VariantValue
         var dictionary = new VariantMetadata(metadata);
         dictionary.Validate(exact: true);
         var root = new VariantValue(dictionary, value);
-        root.Check(0);
-        if (root.Length != value.Length)
-            throw Damaged(string.Create(CultureInfo.InvariantCulture, $"takes {root.Length} bytes and is followed by {value.Length - root.Length} more"));
+        int length = root.Check(0);
+        if (length != value.Length)
+            throw Damaged(string.Create(CultureInfo.InvariantCulture, $"takes {length} bytes and is followed by {value.Length - length} more"));
     }
 
-    private void Check(int depth)
+    /// <summary>Checks the value whole; its length.</summary>
+    private int Check(int depth)
     {
         if (depth > MaxDepth) throw Damaged($"nests more than {MaxDepth} deep");
+        if (Basic is ObjectBasic or ArrayBasic) return CheckContainer(depth);
         int length = Length; // also checks a primitive's type and size
-        switch (Basic)
+        if (Basic == ShortStringBasic)
         {
-            case ShortStringBasic:
-                Utf8(_bytes.Slice(1, length - 1));
-                return;
-            case ObjectBasic or ArrayBasic:
-                CheckContainer(depth);
-                return;
+            Utf8(_bytes.Slice(1, length - 1));
+            return length;
         }
         switch (Argument)
         {
@@ -403,6 +426,7 @@ public readonly ref struct VariantValue
                 if (micros is < 0 or >= MicrosPerDay) throw Damaged(string.Create(CultureInfo.InvariantCulture, $"has a time of {micros} µs, outside a day"));
                 break;
         }
+        return length;
 
         static void Utf8(ReadOnlySpan<byte> text)
         {
@@ -410,40 +434,72 @@ public readonly ref struct VariantValue
         }
     }
 
-    private void CheckContainer(int depth)
+    /// <summary>
+    /// Checks an object or array whole: its fields' names in order (each a name of the dictionary), its entries tiling
+    /// its values exactly (taken in the order of their offsets: each ends where the next one starts), each entry whole;
+    /// its length.
+    /// </summary>
+    private int CheckContainer(int depth)
     {
         Layout layout = Container();
+        if (layout.End > _bytes.Length)
+            throw Damaged(string.Create(CultureInfo.InvariantCulture, $"needs {layout.End} bytes, {_bytes.Length} are there"));
         bool isObject = Basic == ObjectBasic;
         int count = layout.Count;
         long values = layout.End - layout.Values;
-        using NativeArray<long>? scratch = count <= 32 ? null : new NativeArray<long>(2 * count);
-        Span<long> both = scratch is null ? stackalloc long[2 * count] : scratch.Span[..(2 * count)];
-        Span<long> starts = both[..count], sorted = both[count..];
-        for (int i = 0; i < count; i++) starts[i] = VariantBytes.Unsigned(_bytes[(layout.Offsets + i * layout.OffsetSize)..], layout.OffsetSize);
-        starts.CopyTo(sorted);
-        sorted.Sort();
-        for (int i = 1; i < count; i++)
+        if (count == 0)
         {
-            if (sorted[i] == sorted[i - 1]) throw Damaged(string.Create(CultureInfo.InvariantCulture, $"shares the bytes at offset {sorted[i]} between two entries"));
+            if (values != 0) throw Damaged("leaves bytes before its first entry");
+            return (int)layout.End;
         }
-        if (count == 0 ? values != 0 : sorted[0] != 0) throw Damaged("leaves bytes before its first entry");
-        ReadOnlySpan<byte> previousName = default;
+        if (isObject)
+        {
+            bool byId = Metadata.IsSorted; // names in id order: ids increasing are names increasing
+            int previous = -1;
+            for (int i = 0; i < count; i++)
+            {
+                int id = (int)VariantBytes.Unsigned(_bytes[(layout.Ids + i * layout.IdSize)..], layout.IdSize);
+                ReadOnlySpan<byte> name = Metadata.Name(id); // a name of the dictionary
+                if (i > 0 && (byId ? id <= previous : Metadata.Name(previous).SequenceCompareTo(name) >= 0))
+                    throw Damaged(string.Create(CultureInfo.InvariantCulture, $"lists field {i} out of the order of names, or twice"));
+                previous = id;
+            }
+        }
+        // The entries in the order of their offsets (insertion sort: few, and mostly in order already).
+        using NativeArray<long>? longScratch = count <= 64 ? null : new NativeArray<long>(count);
+        using NativeArray<int>? intScratch = count <= 64 ? null : new NativeArray<int>(count);
+        Span<long> starts = longScratch is null ? stackalloc long[count] : longScratch.Span[..count];
+        Span<int> order = intScratch is null ? stackalloc int[count] : intScratch.Span[..count];
         for (int i = 0; i < count; i++)
         {
-            if (isObject)
+            long start = VariantBytes.Unsigned(_bytes[(layout.Offsets + i * layout.OffsetSize)..], layout.OffsetSize);
+            if (start >= values)
+                throw Damaged(string.Create(CultureInfo.InvariantCulture, $"puts entry {i} at offset {start}, outside its {values} bytes of values"));
+            starts[i] = start;
+            int j = i - 1;
+            while (j >= 0 && starts[order[j]] > start)
             {
-                ReadOnlySpan<byte> name = FieldName(i);
-                if (i > 0 && previousName.SequenceCompareTo(name) >= 0)
-                    throw Damaged(string.Create(CultureInfo.InvariantCulture, $"lists field {i} out of the order of names, or twice"));
-                previousName = name;
+                order[j + 1] = order[j];
+                j--;
             }
-            VariantValue child = Child(layout, i);
-            child.Check(depth + 1);
-            int next = sorted.BinarySearch(starts[i]) + 1;
-            long end = next < count ? sorted[next] : values;
-            if (starts[i] + child.Length != end)
-                throw Damaged(string.Create(CultureInfo.InvariantCulture, $"gives entry {i} {end - starts[i]} bytes, it takes {child.Length}"));
+            order[j + 1] = i;
         }
+        if (starts[order[0]] != 0) throw Damaged("leaves bytes before its first entry");
+        for (int k = 1; k < count; k++)
+        {
+            if (starts[order[k]] == starts[order[k - 1]])
+                throw Damaged(string.Create(CultureInfo.InvariantCulture, $"shares the bytes at offset {starts[order[k]]} between two entries"));
+        }
+        for (int k = 0; k < count; k++)
+        {
+            int i = order[k];
+            long start = starts[i], end = k + 1 < count ? starts[order[k + 1]] : values;
+            var child = new VariantValue(Metadata, _bytes[(layout.Values + (int)start)..(int)layout.End]);
+            int length = child.Check(depth + 1);
+            if (start + length != end)
+                throw Damaged(string.Create(CultureInfo.InvariantCulture, $"gives entry {i} {end - start} bytes, it takes {length}"));
+        }
+        return (int)layout.End;
     }
 
     private static InvalidOperationException NotA(string what, VariantKind kind) => new($"The variant value is {kind}, not {what}.");

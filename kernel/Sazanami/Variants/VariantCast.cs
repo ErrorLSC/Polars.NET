@@ -305,7 +305,8 @@ internal static class VariantCast
                 Write(output, v.GetBoolean() ? "true"u8 : "false"u8);
                 return true;
             case VariantKind.Int8 or VariantKind.Int16 or VariantKind.Int32 or VariantKind.Int64:
-                Write(output, v.GetInt64().ToString(CultureInfo.InvariantCulture));
+                v.GetInt64().TryFormat(output.GetSpan(20), out int digits, default, CultureInfo.InvariantCulture);
+                output.Advance(digits);
                 return true;
             case VariantKind.Double:
                 Write(output, JavaNumbers.Double(v.GetDouble()));
@@ -329,7 +330,8 @@ internal static class VariantCast
                 Write(output, JavaTime.Time(v.GetTemporal()));
                 return true;
             case VariantKind.Uuid:
-                Write(output, v.GetUuid().ToString("D"));
+                v.GetUuid().TryFormat(output.GetSpan(36), out int written, "D");
+                output.Advance(written);
                 return true;
             default: // objects and arrays
                 VariantJson.Write(v.Metadata.Bytes, v.Bytes, output);
