@@ -4,6 +4,7 @@ using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
+using Polars.CSharp.Linq;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Iceberg;
@@ -72,6 +73,272 @@ public sealed class IcebergScanTests
                 Assert.Equal(Expected(table, @case, new ArrowSchema([field], null)), Rows(one));
             }
         }
+    }
+
+    /// <summary>
+    /// The gate for everything the scan does with a filter (the reader's row groups, pages and rows; files and
+    /// manifests left out): a filtered read is the rows the engine keeps of the whole read, for predicates over every
+    /// column the engine compares and nested fields, with values the column holds.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void FilteredReadsAreTheRowsTheEngineKeeps(string table, string @case)
+    {
+        int runs = 0, filtered = 0;
+        (LazyFrame lf, _) = Open(table, @case, reports: r =>
+        {
+            Interlocked.Increment(ref runs);
+            if (r.Filter is not null) Interlocked.Increment(ref filtered);
+        });
+        using (lf)
+        {
+            using DataFrame all = lf.Collect();
+            int predicates = 0;
+            foreach ((string what, Func<Expr> predicate) in Predicates(all))
+            {
+                predicates++;
+                using DataFrame kept = all.Filter(predicate());
+                List<string> expected = IcebergRows.Render([kept.ToArrow()]);
+                using LazyFrame pushed = lf.Filter(predicate());
+                int before = filtered;
+                Assert.True(expected.SequenceEqual(Rows(pushed)), $"{table}/{@case}: {what}");
+                // A predicate over a top-level column reaches the scan (else this gate tests nothing of it); the
+                // engine may keep one over a nested field to itself.
+                if (!what.Contains('.')) Assert.True(filtered > before, $"{table}/{@case}: {what} did not reach the scan");
+                // Leading rows of a filtered read are rows the filter keeps.
+                using LazyFrame head = pushed.Head(2);
+                List<string> leading = Rows(head);
+                Assert.Equal(Math.Min(2, expected.Count), leading.Count);
+                Assert.All(leading, r => Assert.Contains(r, expected));
+            }
+            if (all.Height > 0) Assert.True(predicates > 0, $"{table}/{@case}: no predicate");
+        }
+    }
+
+    /// <summary>Predicates over each column the engine compares: comparisons with the lowest, a middle and the highest value it holds, nulls, prefixes.</summary>
+    private static IEnumerable<(string, Func<Expr>)> Predicates(DataFrame all)
+    {
+        foreach (string column in all.Columns)
+        {
+            DataType type = all.Schema[column];
+            // Nested columns: a struct's first field compared, a list's length and its first element's presence.
+            if (type.Kind == DataTypeKind.Struct)
+            {
+                using DataFrame fields = all.Select(Col(column).Struct.Unnest());
+                string first = fields.Columns[0];
+                DataType fieldType = fields.Schema[first];
+                if (Values(fields, first) is { Count: > 0 } inner && Literal(inner[inner.Count / 2], fieldType) is not null)
+                {
+                    object mid = inner[inner.Count / 2];
+                    yield return ($"{column}.{first} >= middle", () => Col(column).Struct.Field(first) >= Literal(mid, fieldType)!);
+                    yield return ($"{column}.{first} is null", () => Col(column).Struct.Field(first).IsNull());
+                }
+                continue;
+            }
+            if (type.Kind == DataTypeKind.Binary)
+            {
+                yield return ($"{column} is null", () => Col(column).IsNull());
+                yield return ($"{column} == itself", () => Col(column) == Col(column));
+                continue;
+            }
+            if (type.Kind == DataTypeKind.List)
+            {
+                yield return ($"{column}.len() > 1", () => Col(column).List.Len() > 1);
+                continue;
+            }
+            if (type.Kind is not (DataTypeKind.Int32 or DataTypeKind.Int64 or DataTypeKind.Float32 or DataTypeKind.Float64 or DataTypeKind.Decimal
+                or DataTypeKind.String or DataTypeKind.Boolean or DataTypeKind.Date or DataTypeKind.Datetime or DataTypeKind.Time))
+                continue;
+            yield return ($"{column} is null", () => Col(column).IsNull());
+            yield return ($"{column} is not null", () => Col(column).IsNotNull());
+            List<object>? values = Values(all, column);
+            if (values is not { Count: > 0 }) continue;
+            values.Sort(Comparer<object>.Default);
+            foreach ((string name, object v) in ((string, object)[])[("lowest", values[0]), ("middle", values[values.Count / 2]), ("highest", values[^1])])
+            {
+                if (Literal(v, type) is null) break;
+                yield return ($"{column} == {name}", () => Col(column) == Literal(v, type)!);
+                yield return ($"{column} < {name}", () => Col(column) < Literal(v, type)!);
+                yield return ($"{column} >= {name}", () => Col(column) >= Literal(v, type)!);
+            }
+            object low = values[0], high = values[^1];
+            if (Literal(low, type) is not null)
+            {
+                yield return ($"{column} == lowest or highest", () => (Col(column) == Literal(low, type)!) | (Col(column) == Literal(high, type)!));
+                yield return ($"{column} > highest", () => Col(column) > Literal(high, type)!);
+                yield return ($"{column} is null or < lowest", () => Col(column).IsNull() | (Col(column) < Literal(low, type)!));
+            }
+            if (values[values.Count / 2] is string { Length: > 0 } text)
+            {
+                string part = text[..Math.Min(2, text.Length)];
+                yield return ($"{column} starts with", () => Col(column).Str.StartsWith(part));
+                // Conjuncts the reader may not evaluate: it then says it filters inexactly, and the engine filters.
+                yield return ($"{column} contains and ends with", () => Col(column).Str.Contains(part, literal: true) & Col(column).Str.EndsWith(text[^1..]));
+            }
+            if (type.Kind is DataTypeKind.Int32 or DataTypeKind.Int64 && Literal(values[values.Count / 2], type) is not null)
+            {
+                object mid = values[values.Count / 2];
+                yield return ($"{column} >= middle and odd", () => (Col(column) >= Literal(mid, type)!) & ((Col(column) % 2) == 1));
+            }
+        }
+    }
+
+    /// <summary>The non-null, non-NaN values of a column; null when they have no .NET value (decimals beyond .NET's).</summary>
+    private static List<object>? Values(DataFrame all, string column)
+    {
+        try
+        {
+            return [.. Enumerable.Range(0, (int)all.Height).Select(r => all[r, column]).OfType<object>().Where(v => v is not (double.NaN or float.NaN))];
+        }
+        catch (OverflowException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>A value of a column as a literal of the column's type; null for a type with no literal here.</summary>
+    private static Expr? Literal(object value, DataType type) => (value switch
+    {
+        int v => Polars.Lit(v),
+        long v => Polars.Lit(v),
+        float v => Polars.Lit(v),
+        double v => Polars.Lit(v),
+        decimal v => Polars.Lit(v),
+        string v => Polars.Lit(v),
+        bool v => Polars.Lit(v),
+        DateOnly v => Polars.Lit(v),
+        DateTime v => Polars.Lit(v),
+        DateTimeOffset v => Polars.Lit(v),
+        TimeOnly v => Polars.Lit(v),
+        TimeSpan v => Polars.Lit(v),
+        _ => null,
+    })?.Cast(type);
+
+    /// <summary>The data files a filtered read of a table reads, and the rows it gives.</summary>
+    private static (int Files, long Rows) Pruned(string table, Func<Expr> predicate, string @case = "current")
+    {
+        int files = -1;
+        (LazyFrame lf, _) = Open(table, @case, reports: r => { if (r.Filter is not null) files = r.DataFiles; });
+        using (lf)
+        using (LazyFrame filtered = lf.Filter(predicate()))
+        using (DataFrame df = filtered.Collect())
+            return (files, df.Height);
+    }
+
+    [Fact]
+    public void ManifestsWhosePartitionsCannotMatchAreNotRead()
+    {
+        // big_v2: four appends (four manifests) of days(ts): Mar 1, Mar 1, Mar 1–2, Mar 2.
+        (LazyFrame schemaOnly, TableScan big) = Open("big_v2", "summary");
+        DataType ts;
+        using (schemaOnly)
+        using (LazyFrame none = schemaOnly.Head(0))
+        using (DataFrame empty = none.Collect())
+            ts = empty.Schema["ts"];
+        int manifests = big.Manifests.Count, read = -1, files = -1;
+        Assert.True(manifests >= 4);
+        long Read(Func<Expr> predicate)
+        {
+            (LazyFrame lf, _) = Open("big_v2", "summary", reports: r => { if (r.Filter is not null) (read, files) = (r.Manifests, r.DataFiles); });
+            using (lf)
+            using (LazyFrame filtered = lf.Filter(predicate()))
+            using (DataFrame df = filtered.Collect())
+                return df.Height;
+        }
+        Assert.Equal(0, Read(() => Col("ts") < Literal(new DateTimeOffset(2024, 1, 1, 0, 0, 0, TimeSpan.Zero), ts)!));
+        Assert.Equal((0, 0), (read, files));
+        long late = Read(() => Col("ts") >= Literal(new DateTimeOffset(2024, 3, 2, 6, 0, 0, TimeSpan.Zero), ts)!);
+        Assert.True(late > 0);
+        Assert.InRange(read, 1, manifests - 2);
+    }
+
+    [Fact]
+    public void LinqAndSqlFiltersLeaveFilesOut()
+    {
+        int files = -1;
+        (LazyFrame lf, TableScan big) = Open("big_v2", "summary", reports: r => { if (r.Filter is not null) files = r.DataFiles; });
+        using (lf)
+        {
+            // A LINQ query's Where reaches the scan through the engine (no Iceberg source of its own).
+            List<long> ids = [.. lf.AsQueryable<BigRow>().Where(r => r.Id >= 199_995).Select(r => r.Id)];
+            Assert.Equal([199_995L, 199_996L, 199_997L, 199_998L, 199_999L], ids.Order());
+            Assert.InRange(files, 1, big.Tasks.Count - 1);
+
+            files = -1;
+            using var sql = new SqlContext();
+            sql.Register("big", lf);
+            using LazyFrame query = sql.Execute("SELECT id FROM big WHERE id < 3");
+            using DataFrame df = query.Collect();
+            Assert.Equal(3, df.Height);
+            Assert.InRange(files, 1, big.Tasks.Count - 1);
+        }
+    }
+
+    private sealed record BigRow(long Id, string? S, double? X, DateTimeOffset? Ts);
+
+    [Fact]
+    public void FilesOutsideTheFiltersRangeAreNotRead()
+    {
+        (_, TableScan big) = Open("big_v2", "summary");
+        int all = big.Tasks.Count;
+        Assert.Equal((0, 0L), Pruned("big_v2", () => Col("id") > 10_000_000L, "summary"));
+        Assert.Equal((0, 0L), Pruned("big_v2", () => Col("id") < 0L, "summary"));
+        (int some, long rows) = Pruned("big_v2", () => Col("id") == 5L, "summary");
+        Assert.Equal(1L, rows);
+        Assert.InRange(some, 1, all - 1);
+        // A string column with full metrics, a range of its values.
+        (int prefix, _) = Pruned("big_v2", () => Col("s") > "zzzz", "summary");
+        Assert.Equal(0, prefix);
+    }
+
+    [Theory]
+    [InlineData("part_identity_v2", "s")]
+    [InlineData("part_identity_v2", "dt")]
+    [InlineData("part_truncate_v2", "id")]
+    [InlineData("part_truncate_v2", "s")]
+    [InlineData("part_time_v2", "dt")]
+    [InlineData("part_time_v2", "ts")]
+    [InlineData("part_time_v2", "tsntz")]
+    [InlineData("part_hours_v2", "ts")]
+    [InlineData("part_identity_v1", "s")]
+    [InlineData("part_time_v1", "ts")]
+    [InlineData("big_v2", "ts")]
+    [InlineData("part_bucket_v2", "id")]
+    [InlineData("part_bucket_v2", "s")]
+    [InlineData("part_bucket_v2", "dt")]
+    [InlineData("part_bucket_v2", "ts")]
+    [InlineData("part_bucket_v2", "dec")]
+    [InlineData("part_bucket_v1", "l")]
+    [InlineData("py_v2", "id")]
+    public void APartitionSourceValueReadsTheFilesOfItsPartitionsOnly(string table, string column)
+    {
+        string @case = table == "big_v2" ? "summary" : "current";
+        (LazyFrame lf, TableScan scan) = Open(table, @case);
+        object value;
+        DataType type;
+        using (lf)
+        using (DataFrame all = lf.Collect())
+        {
+            type = all.Schema[column];
+            List<object> values = Values(all, column)!;
+            values.Sort(Comparer<object>.Default);
+            value = values[values.Count / 2];
+        }
+        (int files, long rows) = Pruned(table, () => Col(column) == Literal(value, type)!, @case);
+        Assert.True(rows > 0);
+        Assert.InRange(files, 1, scan.Tasks.Count - 1);
+    }
+
+    [Fact]
+    public void OnlyTheColumnsWithMetricsRuleFilesOut()
+    {
+        // metrics_v2: id full, s truncate(2), x counts (the table's default is none).
+        (_, TableScan scan) = Open("metrics_v2", "current");
+        int all = scan.Tasks.Count;
+        Assert.Equal(0, Pruned("metrics_v2", () => Col("id") > 1_000_000).Files);
+        Assert.Equal(0, Pruned("metrics_v2", () => Col("s") > "zzzz").Files);       // a cut bound is still a bound
+        Assert.Equal(all, Pruned("metrics_v2", () => Col("x") > 1e300).Files);      // counts: no bounds
+        Assert.Equal(0, Pruned("metrics_v2", () => Col("x").IsNull()).Files);         // counts: no nulls
     }
 
     [Theory]
@@ -175,6 +442,61 @@ public sealed class IcebergScanTests
             var error = Assert.Throws<IcebergException>(() => run().Dispose());
             Assert.Contains("The position delete file", error.Message);
             Assert.Contains("cannot be read", error.Message);
+        }
+    }
+
+    [Theory]
+    [InlineData("del_mor_v2")]
+    [InlineData("del_mor_v3")]
+    [InlineData("eqdel_part_v2")]
+    [InlineData("del_evolved_v2")]
+    public void LaterRunsReadNoDeleteFileAgain(string table)
+    {
+        // Delete files are opened at the paths the scan resolves: count those of the table's delete files.
+        TableMetadata metadata = MetadataFiles.Load(IcebergCorpus.Storage(table)).Metadata;
+        HashSet<string> deletes = [.. TableScan.Plan(IcebergCorpus.Storage(table), metadata).Tasks
+            .SelectMany(t => (IEnumerable<Kaminari.Seseragi.Lakehouse.Iceberg.Manifests.ContentFile>)[.. t.PositionDeletes, .. t.EqualityDeletes, .. (t.DeletionVector is { } v ? [v] : (Kaminari.Seseragi.Lakehouse.Iceberg.Manifests.ContentFile[])[])])
+            .Select(d => d.FilePath)];
+        Assert.NotEmpty(deletes);
+        int opened = 0;
+        string Resolve(string path)
+        {
+            if (deletes.Contains(path)) Interlocked.Increment(ref opened);
+            return IcebergCorpus.Map(path);
+        }
+        using var lf = new LazyFrame(IcebergKernelScan.Scan(IcebergCorpus.Storage(table), null, null, null, null, null, Resolve, CloudArgs.Local, table));
+        long rows = Rows(lf).Count;
+        int first = opened;
+        Assert.True(first > 0);
+        // Again, whole and filtered (a run that plans other files): every delete file was read already.
+        Assert.Equal(rows, Rows(lf).Count);
+        using (DataFrame all = lf.Collect())
+        {
+            string column = all.Columns[0];
+            using LazyFrame filtered = lf.Filter(Col(column).IsNotNull());
+            Rows(filtered);
+        }
+        Assert.Equal(first, opened);
+    }
+
+    [Theory]
+    [InlineData("del_mor_v2")]
+    [InlineData("part_identity_v2")]
+    [InlineData("py_v2")]
+    public void APathColumnFilterKeepsTheRowsOfThatFile(string table)
+    {
+        (LazyFrame lf, _) = Open(table, "current", pathColumn: "_file");
+        using (lf)
+        using (DataFrame all = lf.Collect())
+        {
+            string path = (string)all.Column("_file")[0]!;
+            foreach (Func<Expr> predicate in (Func<Expr>[])[() => Col("_file") == Polars.Lit(path), () => Col("_file") != Polars.Lit(path),
+                () => Col("_file").Str.StartsWith(path[..^3])])
+            {
+                using DataFrame kept = all.Filter(predicate());
+                using LazyFrame pushed = lf.Filter(predicate());
+                Assert.Equal(IcebergRows.Render([kept.ToArrow()]), Rows(pushed));
+            }
         }
     }
 
@@ -310,7 +632,7 @@ public sealed class IcebergScanTests
     // ------------------------------------------------------------------
 
     /// <summary>A case's frame (read through the engine) and the kernel's plan of the same snapshot (its schema types the expected rows).</summary>
-    private static (LazyFrame, TableScan) Open(string table, string @case, string? pathColumn = null)
+    private static (LazyFrame, TableScan) Open(string table, string @case, string? pathColumn = null, Action<IcebergKernelScan.ScanReport>? reports = null)
     {
         JsonElement read = CaseOf(table, @case).GetProperty("read");
         (long? id, string? reference, DateTimeOffset? asOf) = read.GetProperty("kind").GetString() switch
@@ -322,7 +644,7 @@ public sealed class IcebergScanTests
             var k => throw new InvalidOperationException(k),
         };
         var lf = new LazyFrame(IcebergKernelScan.Scan(IcebergCorpus.Storage(table), IcebergCorpus.MetadataFile(table), id, reference, asOf, pathColumn,
-            IcebergCorpus.Map, CloudArgs.Local, table));
+            IcebergCorpus.Map, CloudArgs.Local, table, reports));
         TableMetadata metadata = MetadataFiles.Load(IcebergCorpus.Storage(table), IcebergCorpus.MetadataFile(table)).Metadata;
         TableScan scan = TableScan.Plan(IcebergCorpus.Storage(table), metadata, new SnapshotSelector(id, reference, asOf?.ToUnixTimeMilliseconds()));
         return (lf, scan);

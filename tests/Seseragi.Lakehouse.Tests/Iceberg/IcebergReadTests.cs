@@ -107,7 +107,8 @@ public sealed class IcebergReadTests
     {
         TableMetadata m = MetadataFiles.Load(IcebergCorpus.Storage(table)).Metadata;
         TableScan scan = TableScan.Plan(IcebergCorpus.Storage(table), m);
-        var error = Assert.Throws<IcebergException>(() => scan.DatasetFiles(new LocalFileStore(), IcebergCorpus.Map));
+        using ScanFiles files = scan.DatasetFiles(new LocalFileStore(), IcebergCorpus.Map);
+        var error = Assert.Throws<IcebergException>(() => files.Files);
         Assert.Contains($"is {format}: this kernel reads Iceberg tables whose data files are Parquet", error.Message);
     }
 

@@ -26,15 +26,23 @@ internal sealed record ScanTask(ContentFile File, IReadOnlyList<ContentFile> Pos
 /// a data sequence number no lower; a position delete file to data files of its partition (and the file it references,
 /// if any) at a data sequence number no higher, unless a deletion vector applies; an equality delete file to data
 /// files of its partition (or every one, when its spec is unpartitioned) at a strictly lower data sequence number.
+/// The snapshot's manifest list is read when the scan is planned, the manifests themselves when tasks are asked for
+/// (each once: their entries are kept), only those a filter's partition values may match.
 /// </summary>
 internal sealed class TableScan
 {
-    private TableScan(TableMetadata metadata, Snapshot? snapshot, IcebergSchema schema, IReadOnlyList<ScanTask> tasks)
+    private readonly IFileSystem _fileSystem;
+    private readonly object _lock = new();
+    private readonly Dictionary<string, ContentFile[]> _entries = new(StringComparer.Ordinal);
+    private IReadOnlyList<ScanTask>? _all;
+
+    private TableScan(IFileSystem fileSystem, TableMetadata metadata, Snapshot? snapshot, IcebergSchema schema, IReadOnlyList<ManifestFile> manifests)
     {
+        _fileSystem = fileSystem;
         Metadata = metadata;
         Snapshot = snapshot;
         Schema = schema;
-        Tasks = tasks;
+        Manifests = manifests;
     }
 
     public TableMetadata Metadata { get; }
@@ -48,27 +56,83 @@ internal sealed class TableScan
     /// </summary>
     public IcebergSchema Schema { get; }
 
-    public IReadOnlyList<ScanTask> Tasks { get; }
+    /// <summary>The snapshot's manifests (data and delete manifests), as its manifest list names them.</summary>
+    public IReadOnlyList<ManifestFile> Manifests { get; }
 
-    /// <summary>The scan of the snapshot <paramref name="selector"/> picks.</summary>
-    /// <exception cref="IcebergException">The snapshot does not exist, or a manifest cannot be read.</exception>
+    /// <summary>Every data file with its deletes (every manifest read the first time).</summary>
+    /// <exception cref="IcebergException">A manifest cannot be read.</exception>
+    public IReadOnlyList<ScanTask> Tasks
+    {
+        get
+        {
+            lock (_lock)
+            {
+                if (_all is { } all) return all;
+            }
+            IReadOnlyList<ScanTask> tasks = TasksFor(null).Tasks;
+            lock (_lock) return _all ??= tasks;
+        }
+    }
+
+    /// <summary>The scan of the snapshot <paramref name="selector"/> picks (its manifest list read, not its manifests).</summary>
+    /// <exception cref="IcebergException">The snapshot does not exist, or its manifest list cannot be read.</exception>
     public static TableScan Plan(IFileSystem fileSystem, TableMetadata metadata, SnapshotSelector? selector = null)
     {
         selector ??= SnapshotSelector.Current;
         (Snapshot? snapshot, bool ownSchema) = Choose(metadata, selector);
         IcebergSchema schema = ownSchema && snapshot?.SchemaId is int id ? metadata.Schema(id) : metadata.CurrentSchema;
-        if (snapshot is null) return new TableScan(metadata, null, schema, []);
+        if (snapshot is null) return new TableScan(fileSystem, metadata, null, schema, []);
+        return new TableScan(fileSystem, metadata, snapshot, schema, [.. ManifestsOf(fileSystem, snapshot)]);
+    }
 
+    /// <summary>
+    /// The data files with their deletes that may hold a row the filter of <paramref name="skipping"/> keeps (null:
+    /// every one): the manifests its partition values may match read (once each), their data files that may match
+    /// kept, the deletes of the manifests read assigned. Also tells how many manifests that took.
+    /// </summary>
+    /// <exception cref="IcebergException">A manifest cannot be read.</exception>
+    public (IReadOnlyList<ScanTask> Tasks, int ManifestsRead) TasksFor(DataFileSkipping? skipping)
+    {
         List<ContentFile> data = [], deletes = [];
-        foreach (ManifestFile manifest in Manifests(fileSystem, snapshot))
+        int read = 0;
+        foreach (ManifestFile manifest in Manifests)
         {
-            foreach (ContentFile file in ManifestReader.ReadEntries(fileSystem, manifest))
+            if (skipping is not null && !skipping.MightMatch(manifest)) continue;
+            read++;
+            foreach (ContentFile file in Entries(manifest))
             {
                 if (file.Status == EntryStatus.Deleted) continue;
-                (file.Content == FileContent.Data ? data : deletes).Add(file);
+                if (file.Content != FileContent.Data) deletes.Add(file);
+                else if (skipping is null || skipping.MightMatch(file)) data.Add(file);
             }
         }
-        return new TableScan(metadata, snapshot, schema, Assign(metadata, data, deletes));
+        return (Assign(Metadata, data, deletes), read);
+    }
+
+    /// <summary>A live data file of the snapshot (the first, in the order of its manifests), reading manifests until one is found; null for none.</summary>
+    /// <exception cref="IcebergException">A manifest cannot be read.</exception>
+    public ContentFile? FirstDataFile()
+    {
+        foreach (ManifestFile manifest in Manifests)
+        {
+            if (manifest.Content != ManifestContent.Data) continue;
+            foreach (ContentFile file in Entries(manifest))
+            {
+                if (file.Status != EntryStatus.Deleted && file.Content == FileContent.Data) return file;
+            }
+        }
+        return null;
+    }
+
+    /// <summary>A manifest's entries (read the first time it is asked for, kept).</summary>
+    private ContentFile[] Entries(ManifestFile manifest)
+    {
+        lock (_lock)
+        {
+            if (_entries.TryGetValue(manifest.Path, out ContentFile[]? known)) return known;
+        }
+        ContentFile[] entries = [.. ManifestReader.ReadEntries(_fileSystem, manifest)];
+        lock (_lock) return _entries.TryAdd(manifest.Path, entries) ? entries : _entries[manifest.Path];
     }
 
     /// <summary>The snapshot read, and whether its own schema reads it (not the current schema).</summary>
@@ -103,7 +167,7 @@ internal sealed class TableScan
         return (metadata.CurrentSnapshot, false);
     }
 
-    private static IEnumerable<ManifestFile> Manifests(IFileSystem fileSystem, Snapshot snapshot)
+    private static IEnumerable<ManifestFile> ManifestsOf(IFileSystem fileSystem, Snapshot snapshot)
     {
         if (snapshot.ManifestList is { } list) return ManifestReader.ReadList(fileSystem, list);
         // v1 snapshots may list their manifests inline: each names its spec in its header.
@@ -197,59 +261,94 @@ internal sealed class TableScan
         return pathColumn;
     }
 
-    /// <summary>Checks that every data file is one this kernel reads (Parquet).</summary>
-    /// <exception cref="IcebergException">A data file is not Parquet (Avro and ORC data files are not read yet).</exception>
-    public void CheckDataFormats()
+    /// <summary>Checks that a data file is one this kernel reads (Parquet).</summary>
+    /// <exception cref="IcebergException">The data file is not Parquet (Avro and ORC data files are not read yet).</exception>
+    public static void CheckDataFormat(ContentFile file)
     {
-        foreach (ScanTask task in Tasks)
-        {
-            ContentFile file = task.File;
-            if (!file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
-                throw new IcebergException($"The data file '{file.FilePath}' is {file.FileFormat}: this kernel reads Iceberg tables whose data files are Parquet "
-                                           + "(rewrite the table's data as Parquet, or set write.format.default to parquet for new data).");
-        }
+        if (!file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
+            throw new IcebergException($"The data file '{file.FilePath}' is {file.FileFormat}: this kernel reads Iceberg tables whose data files are Parquet "
+                                       + "(rewrite the table's data as Parquet, or set write.format.default to parquet for new data).");
     }
 
     /// <summary>
-    /// The data files as dataset files at the paths <paramref name="resolve"/> gives their table paths, with their
-    /// identity partition values, the rows their position deletes and deletion vectors keep and the rows their equality
-    /// deletes leave out: delete files are read from the data files' store <paramref name="store"/> (null: the local
-    /// file system), at the paths <paramref name="resolve"/> gives. With <paramref name="pathColumn"/> (as given to
-    /// <see cref="DatasetOptions"/>), each file's path as the manifests name it. Dispose the result after the read.
+    /// The data files as dataset files at the paths <paramref name="resolve"/> gives their table paths (each made when
+    /// first asked for, see <see cref="ScanFiles"/>): delete files are read from the data files' store
+    /// <paramref name="store"/> (null: the local file system), at the paths <paramref name="resolve"/> gives. With
+    /// <paramref name="pathColumn"/> (as given to <see cref="DatasetOptions"/>), each file's path as the manifests name
+    /// it. Dispose the result after the reads.
     /// </summary>
-    /// <exception cref="IcebergException">A data file is not Parquet (Avro and ORC data files are not read yet), or a delete file cannot be read.</exception>
-    public ScanFiles DatasetFiles(IFileStore? store, Func<string, string> resolve, string? pathColumn = null)
-    {
-        CheckDataFormats();
-        var files = new ParquetDatasetFile[Tasks.Count];
-        var deletes = new PositionDeletes(store, resolve);
-        var equality = new EqualityDeletes(this, store, resolve);
-        try
-        {
-            for (int i = 0; i < files.Length; i++)
-            {
-                ContentFile file = Tasks[i].File;
-                List<ColumnDefault> identity = IcebergDefaults.Identity(file, Metadata.Spec(file.SpecId), Schema);
-                Dictionary<string, object?>? path = pathColumn is null ? null : new(StringComparer.Ordinal) { [pathColumn] = file.FilePath };
-                files[i] = new ParquetDatasetFile(resolve(file.FilePath), file.FileSizeInBytes, path, Rows: deletes.Kept(Tasks[i]), Defaults: identity.Count > 0 ? identity : null)
-                {
-                    Exclude = equality.For(Tasks[i]),
-                };
-            }
-            return new ScanFiles(files, equality);
-        }
-        catch
-        {
-            equality.Dispose();
-            throw;
-        }
-    }
+    public ScanFiles DatasetFiles(IFileStore? store, Func<string, string> resolve, string? pathColumn = null) => new(this, store, resolve, pathColumn);
 }
 
-/// <summary>A scan's data files as a dataset reads them, and the equality delete keys they probe (native memory: dispose after the read).</summary>
-internal sealed class ScanFiles(ParquetDatasetFile[] files, IDisposable deletes) : IDisposable
+/// <summary>
+/// A scan's data files as a dataset reads them, each made when first asked for and kept: its identity partition
+/// values, the rows its position deletes and deletion vectors keep, the rows its equality deletes leave out (delete
+/// files are read then, once each). Safe to use from several threads (runs of one scan side by side). Holds the
+/// equality delete keys (native memory): dispose after the reads.
+/// </summary>
+internal sealed class ScanFiles : IDisposable
 {
-    public ParquetDatasetFile[] Files { get; } = files;
+    private readonly object _lock = new();
+    private readonly TableScan _scan;
+    private readonly Func<string, string> _resolve;
+    private readonly string? _pathColumn;
+    private readonly PositionDeletes _positions;
+    private readonly EqualityDeletes _equality;
+    // By data file (the entries a scan reads once, kept): runs that plan again find the files made before. A data file
+    // a run keeps always comes with all its deletes (the manifests of its partition's deletes are kept with it).
+    private readonly Dictionary<ContentFile, ParquetDatasetFile> _files = new(ReferenceEqualityComparer.Instance);
+    private bool _disposed;
 
-    public void Dispose() => deletes.Dispose();
+    internal ScanFiles(TableScan scan, IFileStore? store, Func<string, string> resolve, string? pathColumn)
+    {
+        _scan = scan;
+        _resolve = resolve;
+        _pathColumn = pathColumn;
+        _positions = new PositionDeletes(store, resolve);
+        _equality = new EqualityDeletes(scan, store, resolve);
+    }
+
+    /// <summary>Every data file of the scan.</summary>
+    /// <exception cref="IcebergException">A data file is not Parquet, or a delete file cannot be read.</exception>
+    public ParquetDatasetFile[] Files => For(_scan.Tasks);
+
+    /// <summary>The data files of <paramref name="tasks"/> (tasks of this scan), in their order.</summary>
+    /// <exception cref="IcebergException">A data file is not Parquet, or a delete file cannot be read.</exception>
+    public ParquetDatasetFile[] For(IReadOnlyList<ScanTask> tasks)
+    {
+        var files = new ParquetDatasetFile[tasks.Count];
+        lock (_lock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            for (int i = 0; i < files.Length; i++)
+            {
+                if (!_files.TryGetValue(tasks[i].File, out ParquetDatasetFile? file)) _files[tasks[i].File] = file = Make(tasks[i]);
+                files[i] = file;
+            }
+        }
+        return files;
+    }
+
+    private ParquetDatasetFile Make(ScanTask task)
+    {
+        ContentFile file = task.File;
+        TableScan.CheckDataFormat(file);
+        List<ColumnDefault> identity = IcebergDefaults.Identity(file, _scan.Metadata.Spec(file.SpecId), _scan.Schema);
+        Dictionary<string, object?>? path = _pathColumn is null ? null : new(StringComparer.Ordinal) { [_pathColumn] = file.FilePath };
+        return new ParquetDatasetFile(_resolve(file.FilePath), file.FileSizeInBytes, path, Rows: _positions.Kept(task), Defaults: identity.Count > 0 ? identity : null)
+        {
+            Exclude = _equality.For(task),
+        };
+    }
+
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _files.Clear();
+            _equality.Dispose();
+        }
+    }
 }

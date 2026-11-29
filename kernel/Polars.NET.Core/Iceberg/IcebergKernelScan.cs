@@ -1,3 +1,4 @@
+using Kaminari.Samidare.IR;
 using Apache.Arrow;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -12,10 +13,11 @@ using Polars.NET.Core.IO.Plugins;
 namespace Polars.NET.Core.Iceberg;
 
 /// <summary>
-/// Iceberg tables read by Seseragi's Iceberg kernel and its Parquet reader, handed to the engine as a managed scan: the
-/// snapshot is chosen and its manifests planned when the frame is made; the delete files are read on the first run and
-/// kept for the frame's later runs; each run reads only the columns and leading rows the query uses. Filters stay the
-/// engine's (no row group or file is skipped yet).
+/// Iceberg tables read by Seseragi's Iceberg kernel and its Parquet reader, handed to the engine as a managed scan.
+/// When the frame is made the snapshot is chosen and its manifest list read; each run reads the manifests and data
+/// files the engine's filter may match (by the manifests' partition summaries, the files' partition values and
+/// metrics), the delete files of those (each once, kept for the frame's later runs), and of them only the columns,
+/// row groups, pages and leading rows the query uses; the filter's rows are left out as they are read.
 /// </summary>
 public static class IcebergKernelScan
 {
@@ -42,67 +44,70 @@ public static class IcebergKernelScan
         CheckOptions(snapshotId, reference, asOf, includePathColumn);
         cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(location);
         (string root, string? metadataFile) = Split(location.Trim());
+        // The table's storage (its metadata and manifests, read while the frame is made and as its runs plan): kept by
+        // the scan, released with it.
         IFileSystem fileSystem = Url(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
-        try
-        {
-            return Scan(fileSystem, metadataFile, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, location);
-        }
-        finally
-        {
-            (fileSystem as IDisposable)?.Dispose();
-        }
+        return Scan(fileSystem, metadataFile, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, location,
+            owner: fileSystem as IDisposable);
 
         string Resolve(string path) => DeltaKernelScan.Combine(root, path);
     }
 
     /// <summary>
     /// As <see cref="Scan(string, long?, string?, DateTimeOffset?, string?, CloudArgs?)"/>, over a table's storage
-    /// (metadata and manifests; used while the frame is made) and the paths its files are read at: <paramref name="resolve"/>
-    /// gives the path of a file the metadata names (a local path or a URL of the store <paramref name="cloud"/> opens).
+    /// (metadata and manifests; read while the frame is made and as each run plans) and the paths its files are read
+    /// at: <paramref name="resolve"/> gives the path of a file the metadata names (a local path or a URL of the store
+    /// <paramref name="cloud"/> opens for the table's location).
     /// </summary>
+    /// <param name="reports">Tests only: told what each run reads.</param>
+    /// <param name="owner">Released with the scan (the table's storage), or now when the frame cannot be made.</param>
     internal static LazyFrameHandle Scan(
         IFileSystem fileSystem, string? metadataFile, long? snapshotId, string? reference, DateTimeOffset? asOf,
-        string? includePathColumn, Func<string, string> resolve, CloudArgs cloud, string shown)
+        string? includePathColumn, Func<string, string> resolve, CloudArgs cloud, string shown, Action<ScanReport>? reports = null,
+        IDisposable? owner = null)
     {
-        CheckOptions(snapshotId, reference, asOf, includePathColumn);
-        TableMetadata metadata = MetadataFiles.Load(fileSystem, metadataFile).Metadata;
-        TableScan scan = TableScan.Plan(fileSystem, metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds()));
-        scan.CheckDataFormats();
-
-        // Every file a run reads, data and deletes, from one store (the bucket of the first).
-        string[] paths = [.. scan.Tasks
-            .SelectMany(static t => (IEnumerable<ContentFile>)[t.File, .. t.PositionDeletes, .. t.EqualityDeletes, .. (t.DeletionVector is { } v ? [v] : (ContentFile[])[])])
-            .Select(f => resolve(f.FilePath))
-            .Distinct(StringComparer.Ordinal)];
-        var storage = DeltaKernelScan.ManagedStorage.Open(paths, cloud);
+        DeltaKernelScan.ManagedStorage? storage = null;
+        ParquetDataset? probe = null;
         ScanState state;
         Schema streamSchema;
         try
         {
+            CheckOptions(snapshotId, reference, asOf, includePathColumn);
+            TableMetadata metadata = MetadataFiles.Load(fileSystem, metadataFile).Metadata;
+            // The snapshot and its manifest list: the manifests are read as runs need them.
+            TableScan scan = TableScan.Plan(fileSystem, metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds()));
+            // The data files are read from the store of the bucket (or container) of the first of them (of the table's
+            // location when it has none).
+            ContentFile? first = scan.FirstDataFile();
+            storage = DeltaKernelScan.ManagedStorage.Open([resolve(first?.FilePath ?? metadata.Location)], cloud);
             ParquetDatasetOptions options = scan.DatasetOptions(storage.Store, includePathColumn);
-            // The stream's schema: the reader's (the table's columns, then the path column), told without the deletes;
-            // a table without data files (no rows) declares the table's columns, then the path column.
-            if (scan.Tasks.Count == 0)
+            // The stream's schema: the reader's (the table's columns, then the path column), told by a data file of the
+            // table; a table without one (no rows) declares the table's columns, then the path column. That file stays
+            // with the scan, to tell which filters the reader applies exactly (the reader lowers a filter over the
+            // columns as the dataset types them, whatever file they come from).
+            if (first is not null)
             {
-                streamSchema = new Schema([.. scan.ArrowSchema.FieldsList, .. options.PartitionSchema?.FieldsList ?? []], null);
-            }
-            else
-            {
-                ParquetDatasetFile[] plain = [.. scan.Tasks.Select(t => new ParquetDatasetFile(resolve(t.File.FilePath), t.File.FileSizeInBytes, PathValue(includePathColumn, t.File)))];
-                using ParquetDataset probe = ParquetDataset.Open(plain, options);
+                TableScan.CheckDataFormat(first);
+                probe = ParquetDataset.Open([new ParquetDatasetFile(resolve(first.FilePath), first.FileSizeInBytes, PathValue(includePathColumn, first))], options);
                 using ParquetDatasetReader reader = probe.OpenReader(TableScan.ReadOptions());
                 streamSchema = reader.Schema;
             }
-            state = new ScanState(scan, storage, resolve, includePathColumn, options);
+            else
+            {
+                streamSchema = new Schema([.. scan.ArrowSchema.FieldsList, .. options.PartitionSchema?.FieldsList ?? []], null);
+            }
+            state = new ScanState(scan, storage, probe, resolve, includePathColumn, options, reports, owner);
         }
         catch
         {
-            storage.Dispose();
+            probe?.Dispose();
+            storage?.Dispose();
+            owner?.Dispose();
             throw;
         }
         var managed = new IO.ManagedFrames.Scan(streamSchema, null, 0, null);
         return ManagedScans.Open($"iceberg[{ManagedScans.Shown(shown)}]", ManagedScans.Identity(), managed, null, state.Batches,
-            static _ => false, state, filters: false);
+            state.Exactly, state);
     }
 
     private static void CheckOptions(long? snapshotId, string? reference, DateTimeOffset? asOf, string? includePathColumn)
@@ -139,12 +144,16 @@ public static class IcebergKernelScan
         }
     }
 
+    /// <summary>What a run of a scan read (tests): the data files and the manifests it read, and the filter the engine gave it.</summary>
+    internal readonly record struct ScanReport(int DataFiles, int Manifests, ScalarExpr? Filter);
+
     /// <summary>
-    /// What a scan's runs read from: the plan, the store, and the data files with their deletes (read on the first
-    /// run, kept for the later ones; released with the scan).
+    /// What a scan's runs read from: the plan, the store, the dataset that tells exact filters, and the data files with
+    /// their deletes (each made when a run first reads it, kept for the later ones; released with the scan).
     /// </summary>
     private sealed class ScanState(
-        TableScan scan, DeltaKernelScan.ManagedStorage storage, Func<string, string> resolve, string? pathColumn, ParquetDatasetOptions options) : IDisposable
+        TableScan scan, DeltaKernelScan.ManagedStorage storage, ParquetDataset? probe, Func<string, string> resolve, string? pathColumn,
+        ParquetDatasetOptions options, Action<ScanReport>? reports, IDisposable? owner) : IDisposable
     {
         private readonly object _lock = new();
         private ScanFiles? _files;
@@ -159,11 +168,32 @@ public static class IcebergKernelScan
             }
         }
 
+        /// <summary>Whether the reader, given the engine's filter, delivers exactly the rows it holds for.</summary>
+        public bool Exactly(ScalarExpr filter)
+        {
+            if (probe is null) return true; // no rows at all
+            using ParquetDatasetReader reader = probe.OpenReader(TableScan.ReadOptions(new ParquetReadOptions { Filter = filter, FilterRows = true }));
+            return reader.FiltersExactly;
+        }
+
         public IEnumerable<RecordBatch> Batches(ScanRun run)
         {
-            if (scan.Tasks.Count == 0) yield break;
-            ScanFiles files = Files();
-            using ParquetDataset dataset = ParquetDataset.Open(files.Files, options);
+            // The data files that may hold a row the engine's filter keeps: of the manifests whose partition summaries
+            // may match, those whose partition values and metrics may.
+            DataFileSkipping? skipping = run.Filter is { } filter ? DataFileSkipping.Create(scan.Metadata, scan.Schema, filter) : null;
+            (IReadOnlyList<ScanTask> tasks, int manifests) = scan.TasksFor(skipping);
+            reports?.Invoke(new ScanReport(tasks.Count, manifests, run.Filter));
+            if (tasks.Count == 0) yield break;
+            if (storage.Store is FileSystemStore store)
+            {
+                foreach (ScanTask task in tasks)
+                {
+                    if (!resolve(task.File.FilePath).StartsWith(store.Root + "/", StringComparison.Ordinal))
+                        throw new IcebergException($"The data file '{task.File.FilePath}' lies outside {store.Root}, where the table's other files are: "
+                                                   + "this kernel reads the data files of a table from one bucket (or container).");
+                }
+            }
+            using ParquetDataset dataset = ParquetDataset.Open(Files().For(tasks), options);
             string[]? columns = run.Columns;
             // Some column is read to count the rows (a column a file lacks still has its rows).
             if (columns is []) columns = [dataset.Schema.FieldsList[0].Name];
@@ -172,6 +202,10 @@ public static class IcebergKernelScan
                 Columns = columns,
                 MaxRows = run.Limit,
                 MaxDegreeOfParallelism = Environment.ProcessorCount,
+                // The engine's filter (it still filters what is not applied exactly): row groups and pages that cannot
+                // hold a row are left out, and the rows the reader can tell fail it.
+                Filter = run.Filter,
+                FilterRows = run.Filter is not null,
             }));
             foreach (RecordBatch batch in reader.ReadBatches()) yield return batch;
         }
@@ -185,10 +219,18 @@ public static class IcebergKernelScan
                 try
                 {
                     _files?.Dispose();
+                    probe?.Dispose();
                 }
                 finally
                 {
-                    storage.Dispose();
+                    try
+                    {
+                        storage.Dispose();
+                    }
+                    finally
+                    {
+                        owner?.Dispose();
+                    }
                 }
             }
         }
