@@ -1,0 +1,112 @@
+using Kaminari.Seseragi.Lakehouse.Catalog;
+using Polars.CSharp;
+using Polars.Integration.Tests.Fixtures;
+using static Polars.CSharp.Polars;
+
+namespace Polars.Integration.Tests.Iceberg;
+
+/// <summary>
+/// The public Iceberg REST catalog against Apache Polaris with MinIO: tables read with the credentials Polaris vends
+/// (no storage credentials of the caller's), lists through Polaris's pages, its metadata, and what the client says
+/// when Polaris refuses it. Renewals of tokens and vended credentials take Polaris's lifetimes (minutes): they are
+/// checked by hand (see the probe in ~/.cache/seseragi/tools/ice/polaris), not here.
+/// </summary>
+[Trait("Iceberg", "Polaris")]
+public class PolarisTests(PolarisFixture polaris) : IClassFixture<PolarisFixture>
+{
+    private IcebergRestCatalog Catalog() => new(polaris.Url, PolarisFixture.Credentials, PolarisFixture.Warehouse);
+
+    [Fact]
+    public void A_table_reads_with_the_credentials_the_catalog_vends_now_and_at_an_earlier_snapshot()
+    {
+        using var catalog = Catalog();
+
+        using DataFrame now = catalog.ReadTable(["sales"], "items");
+        using DataFrame first = catalog.ReadTable(["sales"], "items", snapshotId: polaris.ItemsSnapshots[0]);
+
+        Assert.Equal(3, polaris.ItemsSnapshots.Length);
+        Assert.Equal(["1:a", "3:c", "4:d", "5:null"], Rows(now));
+        Assert.Equal(["1:a", "2:b", "3:c"], Rows(first));
+    }
+
+    [Fact]
+    public void A_partitioned_table_of_a_nested_namespace_reads_only_the_files_a_filter_keeps()
+    {
+        using var catalog = Catalog();
+
+        using LazyFrame lf = catalog.ScanTable(["sales", "eu"], "parts", includePathColumn: "_file");
+        using DataFrame all = lf.Collect();
+        using DataFrame jan2 = lf.Filter(Col("dt") == Lit(new DateOnly(2026, 1, 2))).Collect();
+        using DataFrame files = jan2.Select(Col("_file")).Unique();
+
+        Assert.Equal(40, all.Height);
+        Assert.Equal(13, jan2.Height); // ids 1, 4, ..., 37
+        Assert.Equal(polaris.PartsJan2Files, files.Height);
+        Assert.All(Enumerable.Range(0, (int)files.Height), i => Assert.Contains("/dt=2026-01-02/", (string)files["_file"][i]!));
+    }
+
+    [Fact]
+    public void The_tables_files_are_refused_without_the_vended_credentials()
+    {
+        using var catalog = Catalog();
+        string metadata = catalog.Detail(["sales"], "items").MetadataLocation!;
+
+        var e = Assert.ThrowsAny<Exception>(() => DataFrame.ReadIceberg(metadata,
+            cloudOptions: CloudOptions.Aws("us-east-1", "minioadmin", "not-the-secret", endpoint: polaris.StoreUrl)));
+
+        Assert.Contains("403", e.Message);
+    }
+
+    [Fact]
+    public void Detail_tells_the_metadata_the_catalog_sends()
+    {
+        using var catalog = Catalog();
+
+        IcebergTableDetail d = catalog.Detail(["sales", "eu"], "parts");
+
+        Assert.Equal((2, 1, 40L), (d.FormatVersion, d.SnapshotCount, d.NumRecords));
+        Assert.Equal(["bucket[4](id)", "identity(dt)"], d.PartitionBy.Select(p => p.ToString()));
+        Assert.StartsWith("s3://warehouse/probe/sales/eu/parts", d.Location);
+    }
+
+    [Fact]
+    public async Task Lists_longer_than_the_catalogs_largest_page_come_whole()
+    {
+        using var catalog = Catalog();
+        string top = PolarisFixture.NewNamespace();
+        catalog.CreateNamespace([top]);
+        // Tables and namespaces named apart: Polaris refuses a table whose location is a namespace's.
+        string[] names = [.. Enumerable.Range(0, 2 * PolarisFixture.PageSize + 1).Select(i => $"{i}")];
+        foreach (string name in names)
+        {
+            catalog.CreateNamespace([top, $"n{name}"]);
+            await polaris.CreateTableAsync([top], $"t{name}");
+        }
+
+        Assert.Equal(names.Select(n => $"n{n}"), catalog.ListNamespaces([top]).Select(n => n[1]).Order(StringComparer.Ordinal));
+        Assert.Equal(names.Select(n => $"t{n}"), catalog.ListTables([top]).Order(StringComparer.Ordinal));
+        Assert.Contains(catalog.ListNamespaces(), n => n.SequenceEqual([top]));
+    }
+
+    [Fact]
+    public void Refusals_tell_what_to_pass()
+    {
+        using var defaultScope = new IcebergRestCatalog(polaris.Url, IcebergRestCredentials.OAuth2("root", "s3cr3t"), PolarisFixture.Warehouse);
+        var scope = Assert.Throws<CatalogAuthorizationException>(() => defaultScope.ListNamespaces());
+        Assert.Contains("invalid_scope", scope.Message);
+        Assert.Contains("the scope asked for is 'catalog': pass the scope the catalog grants; Apache Polaris grants PRINCIPAL_ROLE:ALL", scope.Message);
+
+        using var anonymous = new IcebergRestCatalog(polaris.Url, null, PolarisFixture.Warehouse);
+        Assert.Contains("asks for credentials and none were given", Assert.Throws<CatalogException>(() => anonymous.ListNamespaces()).Message);
+
+        using var nowhere = new IcebergRestCatalog(polaris.Url, PolarisFixture.Credentials, "nosuch");
+        Assert.Contains($"The catalog at {polaris.Url} has no warehouse 'nosuch'", Assert.Throws<CatalogException>(() => nowhere.ListNamespaces()).Message);
+    }
+
+    /// <summary>The rows of (id, s) sorted by id, as "id:s".</summary>
+    private static string[] Rows(DataFrame df)
+    {
+        using DataFrame sorted = df.Sort(Col("id"));
+        return [.. Enumerable.Range(0, (int)sorted.Height).Select(i => $"{sorted["id"][i]}:{sorted["s"][i] ?? "null"}")];
+    }
+}

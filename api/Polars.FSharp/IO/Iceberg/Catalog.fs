@@ -147,7 +147,8 @@ type IcebergRestCredentials =
     | Bearer of token: string
     /// <summary>
     /// OAuth2 client credentials: a token is asked for with them at the first request and asked for again before it
-    /// expires (and when the catalog refuses it). Scope: <c>catalog</c> when none; token endpoint: the catalog's own
+    /// expires (and when the catalog refuses it). Scope: <c>catalog</c> when none (Apache Polaris refuses it and grants
+    /// <c>PRINCIPAL_ROLE:ALL</c> or <c>PRINCIPAL_ROLE:</c> and a role's name); token endpoint: the catalog's own
     /// <c>/v1/oauth/tokens</c> when none.
     /// </summary>
     | OAuth2 of clientId: string * clientSecret: string * scope: string option * tokenUri: string option

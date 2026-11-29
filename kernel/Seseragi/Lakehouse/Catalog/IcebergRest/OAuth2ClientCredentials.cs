@@ -26,6 +26,7 @@ internal sealed class OAuth2ClientCredentials : ICatalogAuth
     private readonly CatalogTransport _transport;
     private readonly string _tokenUrl;
     private readonly string _form;
+    private readonly string _scope;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _lock = new();
     private AuthenticationHeaderValue? _header;
@@ -46,8 +47,9 @@ internal sealed class OAuth2ClientCredentials : ICatalogAuth
         ArgumentException.ThrowIfNullOrEmpty(clientId);
         ArgumentNullException.ThrowIfNull(clientSecret);
         _tokenUrl = tokenUrl;
+        _scope = scope ?? DefaultScope;
         _form = $"grant_type=client_credentials&client_id={Uri.EscapeDataString(clientId)}&client_secret={Uri.EscapeDataString(clientSecret)}"
-            + $"&scope={Uri.EscapeDataString(scope ?? DefaultScope)}";
+            + $"&scope={Uri.EscapeDataString(_scope)}";
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _transport = new CatalogTransport(null, httpClient, retry, Explain);
     }
@@ -121,8 +123,11 @@ internal sealed class OAuth2ClientCredentials : ICatalogAuth
         static TimeSpan Min(TimeSpan a, TimeSpan b) => a < b ? a : b;
     }
 
-    /// <summary>An OAuth2 error answer (<c>error</c>, <c>error_description</c>) in a few words.</summary>
-    private static string? Explain(ReadOnlySpan<byte> body)
+    /// <summary>
+    /// An OAuth2 error answer (<c>error</c>, <c>error_description</c>) in a few words; a scope the server does not grant
+    /// is told with the one asked for and what to ask for instead.
+    /// </summary>
+    private string? Explain(ReadOnlySpan<byte> body)
     {
         JsonSlot root;
         try
@@ -135,11 +140,15 @@ internal sealed class OAuth2ClientCredentials : ICatalogAuth
         }
         Span<JsonSlot> f = stackalloc JsonSlot[ErrorNames.Length];
         CatalogJson.Fields(body, root, ErrorNames, f);
-        return (CatalogJson.Str(body, f[0]), CatalogJson.Str(body, f[1])) switch
+        string? said = (CatalogJson.Str(body, f[0]), CatalogJson.Str(body, f[1])) switch
         {
             ({ } error, { } description) => $"{error}: {description}",
             ({ } error, null) => error,
             _ => null,
         };
+        return CatalogJson.Str(body, f[0]) == "invalid_scope"
+            ? $"{said} (the scope asked for is '{_scope}': pass the scope the catalog grants; Apache Polaris grants PRINCIPAL_ROLE:ALL "
+              + "or PRINCIPAL_ROLE:<role>)"
+            : said;
     }
 }

@@ -1,5 +1,7 @@
 using System.Collections.Frozen;
+using System.Globalization;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Identifiers;
@@ -55,12 +57,21 @@ internal sealed record IcebergRestTable(
 /// configuration is asked for at the first call (<c>GET /v1/config</c>) and its settings laid out as the spec says:
 /// the server's defaults, then the client's (<c>uri</c>, the warehouse), then the server's overrides; they give the
 /// catalog's URL (an override of <c>uri</c> moves the client there, as pyiceberg does), the path prefix, the namespace
-/// separator, the endpoints the server serves and whether it takes idempotency keys (UUIDv7). Thread-safe.
+/// separator, the endpoints the server serves, whether it takes idempotency keys (UUIDv7) and the page size of lists
+/// (<c>rest-page-size</c>). Lists are asked for page by page, as Iceberg's Java client asks: the first request with an
+/// empty <c>pageToken</c>, each with <c>pageSize</c>; servers that page only when asked to may refuse a list too long
+/// for one page otherwise (Apache Polaris with a largest page size). Thread-safe.
 /// </summary>
 internal sealed class IcebergRestClient : IDisposable
 {
     /// <summary>The separator of namespace levels in paths when the configuration names none (the unit separator).</summary>
     internal const string DefaultSeparator = "%1F";
+
+    /// <summary>
+    /// The most entries asked for per page of a list when the catalog's settings name no <c>rest-page-size</c>: servers
+    /// that page cap it to their own largest page, servers that do not ignore it.
+    /// </summary>
+    internal const int DefaultPageSize = 1000;
 
     /// <summary>The endpoints a server serves when its configuration does not list them (the spec's list).</summary>
     private static readonly FrozenSet<string> DefaultEndpoints = FrozenSet.ToFrozenSet<string>(
@@ -107,6 +118,7 @@ internal sealed class IcebergRestClient : IDisposable
     private readonly string _uri;
     private readonly string? _warehouse;
     private readonly CatalogTransport _transport;
+    private readonly bool _anonymous;
     private readonly object _lock = new();
     private Session? _session;
     private volatile bool _disposed;
@@ -117,7 +129,9 @@ internal sealed class IcebergRestClient : IDisposable
     /// <param name="Endpoints">The endpoints the server serves (<c>VERB /v1/...</c>).</param>
     /// <param name="Idempotency">Whether the server takes idempotency keys.</param>
     /// <param name="Properties">The catalog's settings.</param>
-    private sealed record Session(string Base, string Separator, FrozenSet<string> Endpoints, bool Idempotency, FrozenDictionary<string, string> Properties);
+    /// <param name="PageSize">The most entries asked for per page of a list.</param>
+    private sealed record Session(
+        string Base, string Separator, FrozenSet<string> Endpoints, bool Idempotency, FrozenDictionary<string, string> Properties, int PageSize);
 
     /// <param name="uri">The catalog's URL, before <c>/v1</c> (for example <c>http://localhost:8181</c>).</param>
     /// <param name="auth">How requests are authorized; null for none.</param>
@@ -131,6 +145,7 @@ internal sealed class IcebergRestClient : IDisposable
         _uri = uri.Trim().TrimEnd('/');
         _warehouse = string.IsNullOrEmpty(warehouse) ? null : warehouse;
         _transport = new CatalogTransport(auth, httpClient, retry, Explain);
+        _anonymous = auth is null;
     }
 
     /// <summary>The catalog's settings: its configuration's defaults, the client's, then its overrides.</summary>
@@ -149,7 +164,7 @@ internal sealed class IcebergRestClient : IDisposable
         string url = $"{session.Base}/namespaces";
         if (parent is { Length: > 0 }) url += $"?parent={Path(session, parent, nameof(parent))}";
         List<string[]> namespaces = [];
-        Pages(url, NamespacesPage, (s, item) => namespaces.Add(CatalogJson.Strings(s, item)));
+        Pages(session, url, NamespacesPage, (s, item) => namespaces.Add(CatalogJson.Strings(s, item)));
         return namespaces;
     }
 
@@ -234,7 +249,7 @@ internal sealed class IcebergRestClient : IDisposable
     {
         Session session = Require(ListTablesEndpoint, "listing tables");
         List<string> tables = [];
-        Pages($"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables", TablesPage, (s, item) =>
+        Pages(session, $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables", TablesPage, (s, item) =>
         {
             Span<JsonSlot> f = stackalloc JsonSlot[IdentifierNames.Length];
             CatalogJson.Fields(s, item, IdentifierNames, f);
@@ -395,7 +410,15 @@ internal sealed class IcebergRestClient : IDisposable
         IReadOnlyList<KeyValuePair<string, string>>? headers = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        return _transport.SendAsync(method, url, body, async: false, default, idempotent, headers).GetAwaiter().GetResult();
+        try
+        {
+            return _transport.SendAsync(method, url, body, async: false, default, idempotent, headers).GetAwaiter().GetResult();
+        }
+        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.Unauthorized && _anonymous)
+        {
+            throw e.Explained($"The catalog at {_uri} asks for credentials and none were given: pass its credentials (IcebergRestCredentials: "
+                              + $"OAuth2 client credentials, a bearer token or SigV4). {e.Message}");
+        }
     }
 
     /// <summary>A request that changes the catalog: with an idempotency key when the server takes them (and then safe to retry).</summary>
@@ -404,21 +427,26 @@ internal sealed class IcebergRestClient : IDisposable
             ? Send(method, url, body, idempotent: true, headers: [new("Idempotency-Key", Uuid7.New().ToString())])
             : Send(method, url, body);
 
-    /// <summary>Reads every page of a list, following <c>next-page-token</c>; <paramref name="names"/>: the list's name, then the token's.</summary>
-    private void Pages(string url, byte[][] names, ItemReader read)
+    /// <summary>
+    /// Reads every page of a list: the first asked for with an empty <c>pageToken</c>, the next ones with the
+    /// <c>next-page-token</c> of the one before, each with the session's page size; <paramref name="names"/>: the
+    /// list's name, then the token's.
+    /// </summary>
+    private void Pages(Session session, string url, byte[][] names, ItemReader read)
     {
-        string? token = null;
+        string token = "";
+        string query = $"{url}{(url.Contains('?') ? '&' : '?')}pageSize={session.PageSize}&pageToken=";
         Span<JsonSlot> f = stackalloc JsonSlot[2];
         do
         {
-            string page = token is null ? url : $"{url}{(url.Contains('?') ? '&' : '?')}pageToken={Uri.EscapeDataString(token)}";
+            string page = query + Uri.EscapeDataString(token);
             using HttpAnswer answer = Send(HttpMethod.Get, page);
             ReadOnlySpan<byte> s = answer.Body;
             CatalogJson.Fields(s, CatalogJson.Root(s), names, f);
             foreach (JsonSlot item in CatalogJson.Items(s, f[0])) read(s, item);
-            token = CatalogJson.Str(s, f[1]);
+            token = CatalogJson.Str(s, f[1]) ?? "";
         }
-        while (!string.IsNullOrEmpty(token));
+        while (token.Length > 0);
     }
 
     private bool Exists(Session session, string headEndpoint, string getEndpoint, string url, string what)
@@ -512,8 +540,11 @@ internal sealed class IcebergRestClient : IDisposable
         }
         catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound && e is not CatalogAuthorizationException)
         {
-            throw e.Explained(
-                $"No Iceberg REST catalog answered at {_uri} (its URL is the address before /v1, such as http://localhost:8181): {e.Message}");
+            // An Iceberg error answer is a catalog's: with a warehouse asked for, that is what it does not know.
+            throw e.Explained(_warehouse is not null && e.ResponseBody is { } said && Explain(Encoding.UTF8.GetBytes(said)) is not null
+                ? $"The catalog at {_uri} has no warehouse '{_warehouse}' (check its name; Apache Polaris names a warehouse after its "
+                  + $"catalog): {e.Message}"
+                : $"No Iceberg REST catalog answered at {_uri} (its URL is the address before /v1, such as http://localhost:8181): {e.Message}");
         }
         using (answer)
         {
@@ -540,8 +571,13 @@ internal sealed class IcebergRestClient : IDisposable
         FrozenSet<string> endpoints = f[2].Type == JsonTokenType.StartArray
             ? CatalogJson.Strings(s, f[2]).Select(Endpoint).OfType<string>().ToFrozenSet(StringComparer.Ordinal)
             : DefaultEndpoints;
+        // A page size that is not a positive number is the catalog's mistake, not a reason to refuse lists: the default serves.
+        int pageSize = properties.TryGetValue("rest-page-size", out string? size)
+                       && int.TryParse(size, NumberStyles.None, CultureInfo.InvariantCulture, out int n) && n > 0
+            ? n
+            : DefaultPageSize;
         return new Session(prefix.Length == 0 ? root : $"{root}/{prefix}", separator, endpoints, CatalogJson.Str(s, f[3]) is not null,
-            properties.ToFrozenDictionary(StringComparer.Ordinal));
+            properties.ToFrozenDictionary(StringComparer.Ordinal), pageSize);
 
         // "VERB /v1/..." with one space; entries of other shapes (seen: "POST v1/oauth/tokens", a token server's URL) are not ours.
         static string? Endpoint(string entry)

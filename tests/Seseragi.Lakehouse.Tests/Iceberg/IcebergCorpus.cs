@@ -75,3 +75,16 @@ internal static class IcebergCorpus
         return path; // relative to the table directory
     }
 }
+
+/// <summary>A new directory under the temporary directory, deleted with what it holds when disposed.</summary>
+/// <param name="prefix">The start of its name.</param>
+internal sealed class TempDirectory(string prefix) : IDisposable
+{
+    /// <summary>Its path.</summary>
+    public string Path { get; } = Directory.CreateTempSubdirectory(prefix).FullName;
+
+    public void Dispose()
+    {
+        if (Directory.Exists(Path)) Directory.Delete(Path, recursive: true);
+    }
+}

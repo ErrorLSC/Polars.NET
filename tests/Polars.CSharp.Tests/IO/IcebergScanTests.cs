@@ -577,7 +577,8 @@ public sealed class IcebergScanTests
     [Fact]
     public void AnEmptyTableReadsByItsDirectoryOrItsMetadataFile()
     {
-        string table = EmptyTable();
+        using TempDirectory dir = EmptyTable();
+        string table = dir.Path;
         string metadata = Path.Combine(table, "metadata", "v1.metadata.json");
         foreach (string location in (string[])[table, table + "/", metadata])
         {
@@ -594,7 +595,8 @@ public sealed class IcebergScanTests
     [Fact]
     public void WrongReadsAreRefusedWithTheirReason()
     {
-        string table = EmptyTable();
+        using TempDirectory dir = EmptyTable();
+        string table = dir.Path;
         Assert.Throws<ArgumentException>(() => LazyFrame.ScanIceberg(table, snapshotId: 1, reference: "main"));
         Assert.Throws<ArgumentException>(() => LazyFrame.ScanIceberg(table, reference: "b", asOf: DateTimeOffset.UnixEpoch));
         Assert.Throws<ArgumentException>(() => LazyFrame.ScanIceberg(table, includePathColumn: " "));
@@ -663,9 +665,10 @@ public sealed class IcebergScanTests
         IcebergRows.Expected(Path.Combine(IcebergCorpus.Root, CaseOf(table, @case).GetProperty("file").GetString()!), schema);
 
     /// <summary>A table without snapshots (columns a long, b string), in a new directory.</summary>
-    private static string EmptyTable()
+    private static TempDirectory EmptyTable()
     {
-        string table = Directory.CreateTempSubdirectory("iceberg-empty-").FullName;
+        var dir = new TempDirectory("iceberg-empty-");
+        string table = dir.Path;
         Directory.CreateDirectory(Path.Combine(table, "metadata"));
         File.WriteAllText(Path.Combine(table, "metadata", "v1.metadata.json"), $$"""
             {"format-version": 2, "table-uuid": "8b1c7e8e-5a43-4c5f-9a32-0d6c1d1e2f3a", "location": "file:{{table}}", "last-sequence-number": 0,
@@ -674,6 +677,6 @@ public sealed class IcebergScanTests
              "current-schema-id": 0, "default-spec-id": 0, "last-partition-id": 999, "partition-specs": [{"spec-id": 0, "fields": []}],
              "default-sort-order-id": 0, "sort-orders": [{"order-id": 0, "fields": []}], "current-snapshot-id": -1}
             """);
-        return table;
+        return dir;
     }
 }

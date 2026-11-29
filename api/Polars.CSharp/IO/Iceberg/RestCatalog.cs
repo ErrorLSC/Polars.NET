@@ -21,7 +21,8 @@ public abstract record IcebergRestCredentials
     /// </summary>
     /// <param name="clientId">The client id.</param>
     /// <param name="clientSecret">The client secret.</param>
-    /// <param name="scope">The scope asked for; null for <c>catalog</c>, as Iceberg's clients ask.</param>
+    /// <param name="scope">The scope asked for; null for <c>catalog</c>, as Iceberg's clients ask. Catalogs that grant other
+    /// scopes refuse that one: Apache Polaris grants <c>PRINCIPAL_ROLE:ALL</c> (or <c>PRINCIPAL_ROLE:</c> and a role's name).</param>
     /// <param name="tokenUri">The token endpoint; null for the catalog's own <c>/v1/oauth/tokens</c>.</param>
     public static IcebergRestCredentials OAuth2(string clientId, string clientSecret, string? scope = null, string? tokenUri = null)
     {

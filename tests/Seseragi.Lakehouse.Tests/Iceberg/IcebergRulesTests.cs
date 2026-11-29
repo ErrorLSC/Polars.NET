@@ -45,7 +45,8 @@ public sealed class IcebergRulesTests
     [Fact]
     public void ALaggingHintIsFollowedToTheLastVersionThatFollowsIt()
     {
-        string copy = Directory.CreateTempSubdirectory("iceberg-hint-").FullName;
+        using var dir = new TempDirectory("iceberg-hint-");
+        string copy = dir.Path;
         string metadata = Path.Combine(copy, "metadata");
         Directory.CreateDirectory(metadata);
         foreach (string f in Directory.GetFiles(Path.Combine(IcebergCorpus.Root, "warehouse/db/travel_v2/metadata")))
@@ -220,7 +221,8 @@ public sealed class IcebergRulesTests
         (TableScan scan, var dataset) = IcebergReadTests.Open("del_mor_v3", SnapshotSelector.Current);
         dataset.Dispose();
         ContentFile vector = scan.Tasks.First(t => t.DeletionVector is not null).DeletionVector!;
-        string copy = Path.Combine(Directory.CreateTempSubdirectory("iceberg-dv-").FullName, "v.puffin");
+        using var dir = new TempDirectory("iceberg-dv-");
+        string copy = Path.Combine(dir.Path, "v.puffin");
         File.Copy(IcebergCorpus.Map(vector.FilePath), copy);
         byte[] bytes = File.ReadAllBytes(copy);
         int at = (int)vector.ContentOffset!.Value;

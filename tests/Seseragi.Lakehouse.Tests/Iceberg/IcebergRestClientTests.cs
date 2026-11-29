@@ -47,6 +47,9 @@ public class IcebergRestClientTests
 
     private const string PlainConfig = """{"defaults": {}, "overrides": {}}""";
 
+    /// <summary>The query of a list's first page: the default page size and an empty page token.</summary>
+    private const string FirstPage = "pageSize=1000&pageToken=";
+
     private static (IcebergRestClient Client, Server Server) Make(Func<Seen, (HttpStatusCode, string)> answer, string? warehouse = null,
         AuthFactory? auth = null)
     {
@@ -75,7 +78,7 @@ public class IcebergRestClientTests
         client.ListNamespaces();
         client.ListNamespaces();
 
-        Assert.Equal(["/v1/config?warehouse=s3%3A%2F%2Fwh%2Fa%20b", "/v1/namespaces", "/v1/namespaces"], server.Requests.Select(r => r.PathAndQuery));
+        Assert.Equal(["/v1/config?warehouse=s3%3A%2F%2Fwh%2Fa%20b", $"/v1/namespaces?{FirstPage}", $"/v1/namespaces?{FirstPage}"], server.Requests.Select(r => r.PathAndQuery));
     }
 
     [Fact]
@@ -101,7 +104,7 @@ public class IcebergRestClientTests
         client.ListNamespaces();
 
         Assert.Equal(("rest.test", "/v1/config"), (server.Requests[0].Host, server.Requests[0].PathAndQuery));
-        Assert.Equal(("moved.test:9000", "/base/v1/namespaces"), (server.Requests[1].Host, server.Requests[1].PathAndQuery));
+        Assert.Equal(("moved.test:9000", $"/base/v1/namespaces?{FirstPage}"), (server.Requests[1].Host, server.Requests[1].PathAndQuery));
         Assert.Equal("http://moved.test:9000/base/", client.Properties["uri"]);
     }
 
@@ -114,6 +117,25 @@ public class IcebergRestClientTests
 
         Assert.StartsWith("No Iceberg REST catalog answered at http://rest.test (its URL is the address before /v1, such as http://localhost:8181): GET /v1/config failed with status 404", e.Message);
         Assert.Equal(HttpStatusCode.NotFound, e.StatusCode);
+    }
+
+    [Fact]
+    public void A_warehouse_the_catalog_does_not_know_is_told_as_such()
+    {
+        var (client, _) = Make(_ => (HttpStatusCode.NotFound,
+            """{"error": {"message": "Unable to find warehouse nosuch", "type": "NotFoundException", "code": 404}}"""), warehouse: "nosuch");
+
+        var e = Assert.Throws<CatalogException>(() => client.ListNamespaces());
+
+        Assert.Equal("The catalog at http://rest.test has no warehouse 'nosuch' (check its name; Apache Polaris names a warehouse after its "
+                     + "catalog): GET /v1/config failed with status 404 (Not Found): NotFoundException: Unable to find warehouse nosuch", e.Message);
+        Assert.Equal(HttpStatusCode.NotFound, e.StatusCode);
+        // A 404 that is no Iceberg error is no catalog's, warehouse or not.
+        var (none, _) = Make(_ => (HttpStatusCode.NotFound, "<html>Not Found</html>"), warehouse: "nosuch");
+        Assert.StartsWith("No Iceberg REST catalog answered at http://rest.test", Assert.Throws<CatalogException>(() => none.ListNamespaces()).Message);
+        // Without a warehouse, an Iceberg 404 for the configuration is still told as no catalog there.
+        var (bare, _) = Make(_ => (HttpStatusCode.NotFound, """{"error": {"message": "x", "type": "NotFoundException", "code": 404}}"""));
+        Assert.StartsWith("No Iceberg REST catalog answered at http://rest.test", Assert.Throws<CatalogException>(() => bare.ListNamespaces()).Message);
     }
 
     [Fact]
@@ -141,7 +163,7 @@ public class IcebergRestClientTests
         client.NamespaceProperties(["a+b"]);
 
         Assert.Equal(
-            ["/v1/cat/one/namespaces?parent=a%20b%2Ex%2Fy", "/v1/cat/one/namespaces/sales%2Eeu/tables", "/v1/cat/one/namespaces/a%2Bb"],
+            [$"/v1/cat/one/namespaces?parent=a%20b%2Ex%2Fy&{FirstPage}", $"/v1/cat/one/namespaces/sales%2Eeu/tables?{FirstPage}", "/v1/cat/one/namespaces/a%2Bb"],
             server.Except("/v1/config").Select(r => r.PathAndQuery));
     }
 
@@ -152,7 +174,7 @@ public class IcebergRestClientTests
 
         client.ListTables(["a", "b"]);
 
-        Assert.Equal("/v1/namespaces/a%1Fb/tables", server.Except("/v1/config").Single().PathAndQuery);
+        Assert.Equal($"/v1/namespaces/a%1Fb/tables?{FirstPage}", server.Except("/v1/config").Single().PathAndQuery);
     }
 
     [Fact]
@@ -213,16 +235,36 @@ public class IcebergRestClientTests
     {
         var (client, server) = Make(With(PlainConfig, r => r.PathAndQuery switch
         {
-            "/v1/namespaces" => (HttpStatusCode.OK, """{"namespaces": [["a"], ["b", "c"]], "next-page-token": "p/2"}"""),
-            "/v1/namespaces?pageToken=p%2F2" => (HttpStatusCode.OK, """{"namespaces": [["d"]], "next-page-token": null}"""),
-            "/v1/namespaces/a/tables" => (HttpStatusCode.OK, """{"identifiers": [{"namespace": ["a"], "name": "t1"}], "next-page-token": "x"}"""),
-            "/v1/namespaces/a/tables?pageToken=x" => (HttpStatusCode.OK, """{"identifiers": [{"namespace": ["a"], "name": "t2"}]}"""),
+            $"/v1/namespaces?{FirstPage}" => (HttpStatusCode.OK, """{"namespaces": [["a"], ["b", "c"]], "next-page-token": "p/2"}"""),
+            "/v1/namespaces?pageSize=1000&pageToken=p%2F2" => (HttpStatusCode.OK, """{"namespaces": [["d"]], "next-page-token": null}"""),
+            $"/v1/namespaces?parent=a&{FirstPage}" => (HttpStatusCode.OK, """{"namespaces": [["a", "b"]], "next-page-token": "n"}"""),
+            "/v1/namespaces?parent=a&pageSize=1000&pageToken=n" => (HttpStatusCode.OK, """{"namespaces": [["a", "c"]], "next-page-token": ""}"""),
+            $"/v1/namespaces/a/tables?{FirstPage}" => (HttpStatusCode.OK, """{"identifiers": [{"namespace": ["a"], "name": "t1"}], "next-page-token": "x"}"""),
+            "/v1/namespaces/a/tables?pageSize=1000&pageToken=x" => (HttpStatusCode.OK, """{"identifiers": [{"namespace": ["a"], "name": "t2"}]}"""),
             _ => (HttpStatusCode.NotFound, "{}"),
         }));
 
         Assert.Equal([["a"], ["b", "c"], ["d"]], client.ListNamespaces());
+        Assert.Equal([["a", "b"], ["a", "c"]], client.ListNamespaces(["a"])); // an empty token ends the list as null does
         Assert.Equal(["t1", "t2"], client.ListTables(["a"]));
-        Assert.Equal(5, server.Requests.Count);
+        Assert.Equal(7, server.Requests.Count);
+    }
+
+    [Theory]
+    [InlineData("""{"defaults": {"rest-page-size": "25"}, "overrides": {}}""", 25)]
+    [InlineData("""{"defaults": {"rest-page-size": "25"}, "overrides": {"rest-page-size": "7"}}""", 7)]
+    [InlineData("""{"defaults": {"rest-page-size": "0"}, "overrides": {}}""", 1000)]
+    [InlineData("""{"defaults": {"rest-page-size": "-3"}, "overrides": {}}""", 1000)]
+    [InlineData("""{"defaults": {"rest-page-size": "many"}, "overrides": {}}""", 1000)]
+    public void Lists_ask_for_the_page_size_the_catalog_names_or_the_default(string config, int size)
+    {
+        var (client, server) = Make(With(config, _ => (HttpStatusCode.OK, """{"namespaces": [], "identifiers": []}""")));
+
+        client.ListNamespaces();
+        client.ListTables(["a"]);
+
+        Assert.Equal([$"/v1/namespaces?pageSize={size}&pageToken=", $"/v1/namespaces/a/tables?pageSize={size}&pageToken="],
+            server.Except("/v1/config").Select(r => r.PathAndQuery));
     }
 
     // ------------------------------------------------------------------ namespaces
@@ -473,7 +515,7 @@ public class IcebergRestClientTests
 
         client.ListNamespaces();
 
-        Assert.Equal(["Bearer tok1", "Bearer tok2"], server.Requests.Where(r => r.PathAndQuery == "/v1/namespaces").Select(r => r.Authorization));
+        Assert.Equal(["Bearer tok1", "Bearer tok2"], server.Requests.Where(r => r.PathAndQuery == $"/v1/namespaces?{FirstPage}").Select(r => r.Authorization));
         Assert.Equal(2, issued);
     }
 
@@ -487,13 +529,13 @@ public class IcebergRestClientTests
             _ => (HttpStatusCode.Unauthorized, "{}"),
         }, auth: OAuth(new Clock()));
         Assert.Equal(HttpStatusCode.Unauthorized, Assert.Throws<CatalogException>(() => client.ListNamespaces()).StatusCode);
-        Assert.Equal(2, server.Requests.Count(r => r.PathAndQuery == "/v1/namespaces")); // once more with a fresh token, then given up
+        Assert.Equal(2, server.Requests.Count(r => r.PathAndQuery == $"/v1/namespaces?{FirstPage}")); // once more with a fresh token, then given up
         Assert.Equal(2, server.Requests.Count(r => r.PathAndQuery == "/v1/oauth/tokens"));
 
         var (fixedToken, fixedServer) = Make(With(PlainConfig, _ => (HttpStatusCode.Unauthorized, "{}")),
             auth: new AuthFactory(_ => new Kaminari.Seseragi.Lakehouse.Catalog.Http.BearerAuth("t")));
         Assert.Throws<CatalogException>(() => fixedToken.ListNamespaces());
-        Assert.Single(fixedServer.Requests, r => r.PathAndQuery == "/v1/namespaces");
+        Assert.Single(fixedServer.Requests, r => r.PathAndQuery == $"/v1/namespaces?{FirstPage}");
     }
 
     [Fact]
@@ -534,6 +576,38 @@ public class IcebergRestClientTests
             "The catalog's OAuth2 token endpoint (http://rest.test/v1/oauth/tokens) gave no token for the client credentials: "
             + "POST /v1/oauth/tokens failed with status 401 (Unauthorized): invalid_client: Bad secret", e.Message);
         Assert.Equal(HttpStatusCode.Unauthorized, e.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(null, "catalog")]
+    [InlineData("PRINCIPAL_ROLE:reader", "PRINCIPAL_ROLE:reader")]
+    public void A_scope_the_catalog_does_not_grant_is_told_with_the_scope_to_ask_for(string? scope, string asked)
+    {
+        var (client, _) = Make(Tokens(_ => (HttpStatusCode.BadRequest, """{"error": "invalid_scope", "error_description": "The scope is invalid", "error_uri": null}""")),
+            auth: OAuth(new Clock(), scope));
+
+        var e = Assert.Throws<CatalogAuthorizationException>(() => client.ListNamespaces());
+
+        Assert.EndsWith(
+            $"failed with status 400 (Bad Request): invalid_scope: The scope is invalid (the scope asked for is '{asked}': pass the scope "
+            + "the catalog grants; Apache Polaris grants PRINCIPAL_ROLE:ALL or PRINCIPAL_ROLE:<role>)", e.Message);
+        Assert.Equal(HttpStatusCode.BadRequest, e.StatusCode);
+    }
+
+    [Fact]
+    public void A_catalog_that_asks_for_credentials_none_were_given_for_says_to_pass_them()
+    {
+        var (client, _) = Make(_ => (HttpStatusCode.Unauthorized, ""));
+
+        var e = Assert.Throws<CatalogException>(() => client.ListNamespaces());
+
+        Assert.StartsWith("The catalog at http://rest.test asks for credentials and none were given: pass its credentials (IcebergRestCredentials: "
+                          + "OAuth2 client credentials, a bearer token or SigV4). GET /v1/config failed with status 401", e.Message);
+        Assert.Equal(HttpStatusCode.Unauthorized, e.StatusCode);
+        // With credentials, a refusal is the catalog's word on them, not a missing credential.
+        var (fixedToken, _) = Make(With(PlainConfig, _ => (HttpStatusCode.Unauthorized, "{}")),
+            auth: new AuthFactory(_ => new Kaminari.Seseragi.Lakehouse.Catalog.Http.BearerAuth("t")));
+        Assert.StartsWith("GET /v1/namespaces", Assert.Throws<CatalogException>(() => fixedToken.ListNamespaces()).Message);
     }
 
     [Theory]

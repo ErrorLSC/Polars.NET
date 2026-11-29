@@ -75,7 +75,8 @@ public sealed class IcebergMetadataTests
     [Fact]
     public void WithoutAHintTheHighestVersionIsCurrent()
     {
-        string copy = CopyOfMetadata("evolve_v2");
+        using TempDirectory dir = CopyOfMetadata("evolve_v2");
+        string copy = dir.Path;
         File.Delete(Path.Combine(copy, "metadata", "version-hint.text"));
         (TableMetadata m, string path) = MetadataFiles.Load(new LocalFileSystem(copy));
         string[] versions = [.. Directory.GetFiles(Path.Combine(copy, "metadata"), "v*.metadata.json")];
@@ -248,12 +249,12 @@ public sealed class IcebergMetadataTests
     }
 
     /// <summary>A copy of a table's metadata directory (the data and manifests stay where the metadata points).</summary>
-    private static string CopyOfMetadata(string table)
+    private static TempDirectory CopyOfMetadata(string table)
     {
-        string copy = Directory.CreateTempSubdirectory("iceberg-meta-").FullName;
-        Directory.CreateDirectory(Path.Combine(copy, "metadata"));
+        var copy = new TempDirectory("iceberg-meta-");
+        Directory.CreateDirectory(Path.Combine(copy.Path, "metadata"));
         foreach (string f in Directory.GetFiles(Path.Combine(IcebergCorpus.Root, "warehouse", "db", table, "metadata")))
-            File.Copy(f, Path.Combine(copy, "metadata", Path.GetFileName(f)));
+            File.Copy(f, Path.Combine(copy.Path, "metadata", Path.GetFileName(f)));
         return copy;
     }
 }

@@ -104,7 +104,8 @@ public class IcebergDetailTests
     [Fact]
     public void Nested_sources_are_dotted_and_void_and_unknown_transforms_are_told()
     {
-        string table = Directory.CreateTempSubdirectory("iceberg-detail-").FullName;
+        using var dir = new TempDirectory("iceberg-detail-");
+        string table = dir.Path;
         Directory.CreateDirectory(Path.Combine(table, "metadata"));
         File.WriteAllText(Path.Combine(table, "metadata", "v1.metadata.json"), NestedMetadata);
 
