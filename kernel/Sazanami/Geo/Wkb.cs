@@ -80,7 +80,7 @@ public readonly record struct WkbType(WkbShape Shape, bool HasZ = false, bool Ha
 /// added one by one (<see cref="Add(ReadOnlySpan{byte})"/>) or a column at a time (<see cref="WkbBounds.Of"/>), and
 /// accumulators merge (<see cref="Add(in GeoBoundsBuilder)"/>).
 /// </summary>
-public struct GeoBoundsBuilder
+public struct GeoBoundsBuilder : IWkbSink
 {
     private double _xMin, _xMax, _yMin, _yMax, _zMin, _zMax, _mMin, _mMax;
     private UInt128 _types; // bit (code % 1000 - 1) * 4 + dimensions
@@ -131,6 +131,25 @@ public struct GeoBoundsBuilder
         _types |= UInt128.One << Bit(code % 1000, code / 1000);
     }
 
+    /// <summary>Records a type code (a geography's bounds take the geometry's points their own way).</summary>
+    internal void AddType(int code)
+    {
+        Start();
+        _types |= UInt128.One << Bit(code % 1000, code / 1000);
+    }
+
+    void IWkbSink.BeginPath(bool ring) { }
+
+    void IWkbSink.EndPath() { }
+
+    void IWkbSink.Point(double x, double y, double z, double m)
+    {
+        X(x);
+        Y(y);
+        Z(z);
+        M(m);
+    }
+
     /// <summary>Adds what another accumulator holds.</summary>
     public void Add(in GeoBoundsBuilder other)
     {
@@ -147,7 +166,7 @@ public struct GeoBoundsBuilder
         _types |= other._types;
     }
 
-    private void Start()
+    internal void Start()
     {
         if (_started) return;
         _xMin = _yMin = _zMin = _mMin = double.PositiveInfinity;
@@ -240,6 +259,17 @@ public static class WkbBounds
     }
 }
 
+/// <summary>What <see cref="WkbReader"/> reads a geometry into: its paths (a point, a line string, a ring) and their vertices.</summary>
+internal interface IWkbSink
+{
+    void BeginPath(bool ring);
+
+    /// <summary>A vertex; <paramref name="z"/> and <paramref name="m"/> are NaN where the geometry has no such dimension.</summary>
+    void Point(double x, double y, double z, double m);
+
+    void EndPath();
+}
+
 /// <summary>Reads ISO well-known binary, every count and length checked against the bytes there are.</summary>
 internal ref struct WkbReader(ReadOnlySpan<byte> wkb)
 {
@@ -251,8 +281,8 @@ internal ref struct WkbReader(ReadOnlySpan<byte> wkb)
 
     public readonly int Position => _at;
 
-    /// <summary>Reads one geometry into the bounds; its ISO type code.</summary>
-    public int Geometry(ref GeoBoundsBuilder bounds, int depth)
+    /// <summary>Reads one geometry into <paramref name="sink"/> (its vertices, path by path); its ISO type code.</summary>
+    public int Geometry<TSink>(ref TSink sink, int depth) where TSink : struct, IWkbSink
     {
         if (depth > MaxDepth) throw Damaged($"nests geometries more than {MaxDepth} deep");
         int start = _at;
@@ -274,19 +304,19 @@ internal ref struct WkbReader(ReadOnlySpan<byte> wkb)
         switch ((WkbShape)(code % 1000))
         {
             case WkbShape.Point:
-                Points(ref bounds, 1, little, z, m);
+                Path(ref sink, 1, little, z, m, ring: false);
                 break;
             case WkbShape.LineString:
-                Points(ref bounds, Count(little, PointSize(z, m)), little, z, m);
+                Path(ref sink, Count(little, PointSize(z, m)), little, z, m, ring: false);
                 break;
             case WkbShape.Polygon or WkbShape.Triangle:
                 int rings = Count(little, 4);
-                for (int r = 0; r < rings; r++) Points(ref bounds, Count(little, PointSize(z, m)), little, z, m);
+                for (int r = 0; r < rings; r++) Path(ref sink, Count(little, PointSize(z, m)), little, z, m, ring: true);
                 break;
             case WkbShape.MultiPoint or WkbShape.MultiLineString or WkbShape.MultiPolygon or WkbShape.GeometryCollection
                 or WkbShape.PolyhedralSurface or WkbShape.Tin:
                 int parts = Count(little, 5); // each part has at least its byte order and type
-                for (int p = 0; p < parts; p++) Geometry(ref bounds, depth + 1);
+                for (int p = 0; p < parts; p++) Geometry(ref sink, depth + 1);
                 break;
             default:
                 throw Damaged($"is a {(WkbShape)(code % 1000)}: curved geometries are not bounded by their vertices");
@@ -296,24 +326,27 @@ internal ref struct WkbReader(ReadOnlySpan<byte> wkb)
 
     private static int PointSize(bool z, bool m) => 8 * (2 + (z ? 1 : 0) + (m ? 1 : 0));
 
-    private void Points(ref GeoBoundsBuilder bounds, int count, bool little, bool z, bool m)
+    /// <summary>A point, a line string or a ring: its vertices in order (Z and M NaN where the geometry has none).</summary>
+    private void Path<TSink>(ref TSink sink, int count, bool little, bool z, bool m, bool ring) where TSink : struct, IWkbSink
     {
         int size = PointSize(z, m);
         ReadOnlySpan<byte> coordinates = Need((long)count * size);
         _at += count * size;
+        sink.BeginPath(ring);
         for (int i = 0; i < coordinates.Length; i += size)
         {
             ReadOnlySpan<byte> point = coordinates.Slice(i, size);
-            bounds.X(Double(point, little));
-            bounds.Y(Double(point[8..], little));
             int next = 16;
+            double zv = double.NaN, mv = double.NaN;
             if (z)
             {
-                bounds.Z(Double(point[next..], little));
+                zv = Double(point[next..], little);
                 next += 8;
             }
-            if (m) bounds.M(Double(point[next..], little));
+            if (m) mv = Double(point[next..], little);
+            sink.Point(Double(point, little), Double(point[8..], little), zv, mv);
         }
+        sink.EndPath();
     }
 
     private static double Double(ReadOnlySpan<byte> at, bool little) =>

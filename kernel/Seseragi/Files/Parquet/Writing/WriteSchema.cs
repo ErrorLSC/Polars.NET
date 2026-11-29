@@ -8,7 +8,7 @@ using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Geo;
-using Kaminari.Sazanami.Variant;
+using Kaminari.Sazanami.Variants;
 
 namespace Kaminari.Seseragi.Files.Parquet.Writing;
 
@@ -233,7 +233,12 @@ internal static class WriteSchema
         {
             Name = name, Type = ParquetType.ByteArray, Repetition = optional ? FieldRepetition.Optional : FieldRepetition.Required, LogicalType = logical, FieldId = id,
         };
-        GeoColumn geo = algorithm is null ? GeoColumn.Geometry : GeoColumn.Geography;
+        GeoColumn geo = algorithm switch
+        {
+            null => GeoColumn.Geometry,
+            EdgeInterpolationAlgorithm.Spherical => GeoColumn.SphericalGeography,
+            _ => GeoColumn.Geography,
+        };
         BytesSource source = type.TypeId switch
         {
             ArrowTypeId.Binary => static (a, i, _) => ((BinaryArray)a).GetBytes(i),

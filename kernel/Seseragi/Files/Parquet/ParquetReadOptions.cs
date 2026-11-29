@@ -23,7 +23,9 @@ public sealed record ParquetReadOptions
     /// given (Spark's <c>try_variant_get</c>: see <see cref="VariantField"/>). Of a shredded column only the leaves the
     /// path needs are read: following its shredded fields and elements, a level's <c>value</c> only where the path may
     /// go on in it, the whole group where the path ends. The variant column itself is read only when selected too.
-    /// Single files only: a dataset refuses them.
+    /// A dataset takes them out of each file as that file shreds its values (after its columns, before the file path
+    /// column); a file without the column holds nulls where the dataset reads missing columns as nulls. The filter
+    /// cannot read them.
     /// </summary>
     public IReadOnlyList<VariantField>? VariantFields { get; init; }
 
@@ -230,7 +232,7 @@ public enum ParquetMemoryMap
 /// <param name="Name">The name of the column it becomes.</param>
 /// <param name="Column">The top-level VARIANT column it is taken from.</param>
 /// <param name="Path">Where in each value, in Spark's syntax: <c>$</c>, <c>.name</c>, <c>['name']</c>, <c>[n]</c>
-/// (<see cref="Kaminari.Sazanami.Variant.VariantPath"/>).</param>
+/// (<see cref="Kaminari.Sazanami.Variants.VariantPath"/>).</param>
 /// <param name="Type">The type to convert to as Spark's <c>try_variant_get</c> does (null where the path finds
 /// nothing or the value does not convert): boolean, 8- to 64-bit integers, float, double, decimal, string, binary,
 /// date, timestamp of microseconds (with a zone: an instant; without: a wall time). Null: the value as a variant.</param>

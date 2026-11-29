@@ -44,7 +44,7 @@ public sealed class ParquetReader<[DynamicallyAccessedMembers(DynamicallyAccesse
     public Apache.Arrow.Schema Schema => _reader.Schema;
 
     /// <summary>
-    /// Reads the rows, batch by batch (each batch's memory freed once its rows are made). With
+    /// Reads the rows, batch by batch (each batch's memory freed once its rows are made, or, when they point into it — Variant and Wkb members — once the consumer is past them: such a value is read before the reader moves on, or kept with Copy(); ReadList keeps them all). With
     /// <see cref="ParquetReadOptions.MaxDegreeOfParallelism"/> above 1, up to that many batches are turned into rows at
     /// once on the thread pool, ahead of the consumer (the predicate's conjuncts evaluated on the rows run there too);
     /// the rows still come in the file's order, and a failure surfaces after the rows before it, as on one thread.

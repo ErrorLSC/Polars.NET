@@ -69,7 +69,7 @@ public sealed class IpcStreamReader<[DynamicallyAccessedMembers(DynamicallyAcces
     internal IpcStreamReader Inner => _reader;
 
     /// <summary>
-    /// Reads the rows, batch by batch (each batch's memory freed once its rows are made), in the stream's order.
+    /// Reads the rows, batch by batch (each batch's memory freed once its rows are made, or, when they point into it — Variant and Wkb members — once the consumer is past them: such a value is read before the reader moves on, or kept with Copy(); ReadList keeps them all), in the stream's order.
     /// </summary>
     /// <exception cref="InvalidOperationException">The rows were read already (a stream is read once).</exception>
     public IEnumerable<T> ReadRows() => Once()._rows.ReadRows();

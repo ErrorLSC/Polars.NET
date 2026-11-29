@@ -6,7 +6,7 @@ using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 
-namespace Kaminari.Sazanami.Variant;
+namespace Kaminari.Sazanami.Variants;
 
 /// <summary>
 /// Shredded Variant columns put back together (the Parquet Variant shredding specification, as Arrow's
@@ -306,6 +306,7 @@ public static class VariantShredding
         {
             residual = new VariantValue(metadata, Bytes(b.Value!, row));
             if (residual.Kind != VariantKind.Object) throw NoObjectResidual(path, residual.Kind);
+            if (ShreddedIn(b, residual) is >= 0 and var twice) throw ShreddedInValue(path, residual.FieldName(twice));
         }
         int mark = builder.BeginObject();
         for (int f = 0; f < b.Fields.Length; f++)
@@ -322,7 +323,6 @@ public static class VariantShredding
         {
             for (int k = 0; k < residual.Count; k++)
             {
-                if (IsShredded(b.Slot.Fields, residual.FieldName(k))) continue; // the shredded field wins
                 builder.Field(residual.FieldId(k));
                 builder.Value(residual.FieldValue(k).Bytes);
             }
@@ -349,6 +349,22 @@ public static class VariantShredding
 
     internal static InvalidDataException UnshreddedObject(string path) =>
         Invalid(path, "holds an object in its value while its typed_value is null (an object must be shredded into typed_value)");
+
+    /// <summary>
+    /// The first field of a shredded object's value that the slot shreds, or -1: the specification forbids it (a field
+    /// is in typed_value or in the value, never in both), so such a row is refused, not read one way or the other.
+    /// </summary>
+    internal static int ShreddedIn(Bound b, in VariantValue residual)
+    {
+        for (int k = 0; k < residual.Count; k++)
+        {
+            if (IsShredded(b.Slot.Fields, residual.FieldName(k))) return k;
+        }
+        return -1;
+    }
+
+    internal static InvalidDataException ShreddedInValue(string path, ReadOnlySpan<byte> name) =>
+        Invalid(path, $"holds the shredded field '{Encoding.UTF8.GetString(name)}' in its value too (a shredded field must not be in the value)");
 
     internal static InvalidDataException NoObjectResidual(string path, VariantKind kind) =>
         Invalid(path, $"shreds fields of a value that is no object ({kind})");

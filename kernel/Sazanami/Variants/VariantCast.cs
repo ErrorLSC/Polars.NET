@@ -3,7 +3,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Text;
 
-namespace Kaminari.Sazanami.Variant;
+namespace Kaminari.Sazanami.Variants;
 
 /// <summary>
 /// Variant values converted as Spark's <c>try_variant_get</c> converts them (probed against Spark 4.2: the oracle is

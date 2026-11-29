@@ -1,6 +1,6 @@
 using System.Globalization;
 
-namespace Kaminari.Sazanami.Variant;
+namespace Kaminari.Sazanami.Variants;
 
 /// <summary>
 /// Date and timestamp text as Spark's casts read it (<c>DateTimeUtils.stringToDate</c> / <c>stringToTimestamp</c>,

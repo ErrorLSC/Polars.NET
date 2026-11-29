@@ -121,6 +121,33 @@ internal sealed class BinaryWriter(NativeColumnBuilder builder) : ArrowValueWrit
     }
 }
 
+/// <summary>A Variant as its metadata and value (a struct tagged <c>arrow.parquet.variant</c>): the Variant null for <c>default</c>.</summary>
+internal sealed class VariantWriter(NativeColumnBuilder builder) : ArrowValueWriter<Variants.Variant>(builder)
+{
+    private readonly NativeStructBuilder _struct = (NativeStructBuilder)builder;
+    private readonly NativeBinaryViewBuilder _metadata = (NativeBinaryViewBuilder)((NativeStructBuilder)builder).Children[0];
+    private readonly NativeBinaryViewBuilder _value = (NativeBinaryViewBuilder)((NativeStructBuilder)builder).Children[1];
+
+    public override void Write(Variants.Variant value)
+    {
+        _metadata.Append(value.Metadata);
+        _value.Append(value.Value);
+        _struct.EndStruct();
+    }
+}
+
+/// <summary>A geometry as its well-known binary (a binary tagged <c>geoarrow.wkb</c>).</summary>
+internal sealed class WkbWriter(NativeColumnBuilder builder) : ArrowValueWriter<Kaminari.Sazanami.Geo.Wkb>(builder)
+{
+    private readonly NativeBinaryViewBuilder _values = (NativeBinaryViewBuilder)builder;
+
+    public override void Write(Kaminari.Sazanami.Geo.Wkb value)
+    {
+        if (!value.HasValue) throw new ArgumentException("A Wkb member holds no geometry (default): declare it Wkb? to write nulls.", nameof(value));
+        _values.Append(value.Bytes);
+    }
+}
+
 /// <summary>A <see cref="Guid"/> as its 16 bytes in .NET order (<see cref="Guid.TryWriteBytes(Span{byte})"/>).</summary>
 internal sealed class GuidWriter(NativeColumnBuilder builder) : ArrowValueWriter<Guid>(builder)
 {

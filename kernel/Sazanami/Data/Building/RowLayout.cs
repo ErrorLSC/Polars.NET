@@ -13,6 +13,8 @@ using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Data.Mapping;
+using Kaminari.Sazanami.Geo;
+using Kaminari.Sazanami.Variants;
 
 namespace Kaminari.Sazanami.Data.Building;
 
@@ -148,7 +150,7 @@ internal static class RowLayout
             var (nodes, append) = compiled;
             Type writer = typeof(StructWriter<>).MakeGenericType(type);
             // Members of a nested record are nullable fields: a null record's members are null (as the engine holds them).
-            var structType = new StructType([.. members.Select((m, i) => new Field(m.Name, nodes[i].Type, true, nodes[i].Metadata))]);
+            var structType = new StructType([.. members.Select((m, i) => new Field(m.Name, nodes[i].Type, true, MemberMetadata(m, nodes[i])))]);
             return new RowNode(structType, nullable, null, writer, b =>
             {
                 var builder = (NativeStructBuilder)b;
@@ -275,12 +277,52 @@ internal static class RowLayout
         [typeof(Guid)] = new(BinaryViewType.Default, Writer: typeof(GuidWriter)),
         [typeof(Int128)] = new(WideIntegers.Type, typeof(Int128), typeof(Same<Int128>)),
         [typeof(UInt128)] = new(WideIntegers.Type, typeof(Int128), typeof(UInt128Bits)),
+        [typeof(Variant)] = new(new StructType([new Field("metadata", BinaryViewType.Default, false), new Field("value", BinaryViewType.Default, false)]),
+            Writer: typeof(VariantWriter)),
+        [typeof(Wkb)] = new(BinaryViewType.Default, Writer: typeof(WkbWriter)),
     }.ToFrozenDictionary();
+
+    private const string VariantExtension = "arrow.parquet.variant";
 
     private static Dictionary<string, string>? Metadata(Type core) =>
         core == typeof(Int128) ? new() { [WideIntegers.MetadataKey] = WideIntegers.Signed }
         : core == typeof(UInt128) ? new() { [WideIntegers.MetadataKey] = WideIntegers.Unsigned }
+        : core == typeof(Variant) ? new() { [GeoArrowWkb.NameKey] = VariantExtension }
+        : core == typeof(Wkb) ? Geometry(GeoCrs.Crs84, null)
         : EnumCategories.TryGetArrowFieldMetadata(core);
+
+    private static Dictionary<string, string> Geometry(GeoCrs crs, string? edges) =>
+        new() { [GeoArrowWkb.NameKey] = GeoArrowWkb.ExtensionName, [GeoArrowWkb.MetadataKey] = GeoArrowWkb.Metadata(crs, edges) };
+
+    private static readonly FrozenSet<string> EdgeAlgorithms = ((string[])["spherical", "vincenty", "thomas", "andoyer", "karney"]).ToFrozenSet(StringComparer.Ordinal);
+
+    /// <summary>
+    /// The field metadata of member <paramref name="member"/> laid out as <paramref name="node"/>: the node's, or for a
+    /// <see cref="Wkb"/> member with <see cref="GeometryAttribute"/> or <see cref="GeographyAttribute"/> the CRS and
+    /// edges they give.
+    /// </summary>
+    /// <exception cref="NotSupportedException">The attribute is on a member that is no Wkb, or names a CRS or edges it cannot write.</exception>
+    public static Dictionary<string, string>? MemberMetadata(PropertyInfo member, RowNode node)
+    {
+        var geometry = member.GetCustomAttribute<GeometryAttribute>();
+        var geography = member.GetCustomAttribute<GeographyAttribute>();
+        if (geometry is null && geography is null) return node.Metadata;
+        string where = $"{member.DeclaringType?.Name}.{member.Name}";
+        if (geometry is not null && geography is not null) throw new NotSupportedException($"{where} is marked [Geometry] and [Geography]: a column is one or the other.");
+        if (node.Metadata?.GetValueOrDefault(GeoArrowWkb.NameKey) != GeoArrowWkb.ExtensionName || node.Type is not BinaryViewType)
+            throw new NotSupportedException($"{where} is marked [{(geometry is not null ? "Geometry" : "Geography")}], which applies to Wkb members (Wkb, Wkb?, options of Wkb), not to {member.PropertyType.Name}.");
+        string? crs = geometry?.Crs ?? geography!.Crs;
+        if (crs?.StartsWith("projjson:", StringComparison.Ordinal) == true)
+            throw new NotSupportedException($"{where} names the CRS '{crs}', a key of a file's metadata: give the PROJJSON object itself.");
+        string? edges = null;
+        if (geography is not null)
+        {
+            edges = geography.Edges;
+            if (!EdgeAlgorithms.Contains(edges))
+                throw new NotSupportedException($"{where} has edges '{edges}', which Parquet names no algorithm for (spherical, vincenty, thomas, andoyer, karney).");
+        }
+        return Geometry(GeoArrowWkb.FromParquet(crs), edges);
+    }
 
     private static ScalarLayout? Scalar([DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] Type type)
     {

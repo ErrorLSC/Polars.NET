@@ -365,7 +365,7 @@ public class ParquetValueTests
                 for (int c = 0; c < batch.ColumnCount; c++)
                 {
                     if (!IsVariant(batch.Schema.FieldsList[c])) continue;
-                    using StructArray together = Kaminari.Sazanami.Variant.VariantShredding.Unshred((StructArray)stored.Column(c), views: true);
+                    using StructArray together = Kaminari.Sazanami.Variants.VariantShredding.Unshred((StructArray)stored.Column(c), views: true);
                     for (int i = 0; i < batch.Length; i++) Assert.Equal(CanonicalRender.Value(together, i), CanonicalRender.Value(batch.Column(c), i));
                 }
             }

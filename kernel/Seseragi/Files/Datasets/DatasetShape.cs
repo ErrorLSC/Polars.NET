@@ -44,8 +44,14 @@ internal sealed class DatasetShape
     private readonly ArrowDefaults? _defaults;            // the dataset's defaults (DatasetOptions.Defaults)
     private readonly ArrowDefaults?[]? _fileDefaults;     // per file with defaults of its own: those over the dataset's
 
-    /// <summary>A column from files selected: whole, or the struct fields on its paths; its type in the batches.</summary>
-    internal sealed record Target(string Name, string[][]? Paths, Field Field);
+    /// <summary>
+    /// A column from files selected: whole, or the struct fields on its paths; its type in the batches. A column the
+    /// files' readers make from another (values taken out of a variant) names that column as its <paramref name="Source"/>.
+    /// </summary>
+    internal sealed record Target(string Name, string[][]? Paths, Field Field, string? Source = null);
+
+    /// <summary>A column each file's reader makes from its column <paramref name="Source"/> (a variant's values at a path).</summary>
+    internal sealed record Made(Field Field, string Source);
 
     /// <summary>A column of the batches after the row index: a selected column from files, or a partition column.</summary>
     private readonly record struct Column(Field Field, int Target, int Partition);
@@ -76,9 +82,13 @@ internal sealed class DatasetShape
     /// <param name="views">Whether strings added (partition values, the file path) are views.</param>
     /// <param name="pathOf">File <c>i</c>'s path.</param>
     /// <param name="error">The format's error for a message (naming the file) and its cause.</param>
+    /// <param name="made">
+    /// Columns the files' readers make from columns of theirs, after the other columns (a file lacking the source
+    /// lacks the column); the filter cannot read them.
+    /// </param>
     public DatasetShape(DatasetOptions dataset, Partitions? partitions, Func<int, bool, Field> partitionField, Schema columns, IReadOnlyList<DatasetFile> files,
         IReadOnlyList<string>? selected, IReadOnlyList<string[]>? paths, ScalarExpr? filter, bool filterRows, string? rowIndexColumn, bool views,
-        Func<int, string> pathOf, Func<string, Exception?, Exception> error)
+        Func<int, string> pathOf, Func<string, Exception?, Exception> error, IReadOnlyList<Made>? made = null)
     {
         _dataset = dataset;
         _partitions = partitions;
@@ -127,6 +137,8 @@ internal sealed class DatasetShape
             else if (below.TryGetValue(field.Name, out var fields))
                 targets.Add(new Target(field.Name, [.. fields], new Field(field.Name, Prune(field.DataType, fields, field.Name), nullable: true, field.Metadata)));
         }
+        int madeFrom = targets.Count;
+        foreach (Made m in made ?? []) targets.Add(new Target(m.Field.Name, null, m.Field, m.Source));
         Targets = [.. targets];
         bool[] partitionsRead = [.. Enumerable.Range(0, partitions?.Fields.Length ?? 0).Select(p => all || selected?.Contains(partitions!.Fields[p].Name) == true)];
 
@@ -203,6 +215,12 @@ internal sealed class DatasetShape
         for (int p = 0; p < partitionsRead.Length; p++)
         {
             if (partitionsRead[p] && !Columns.ContainsKey(partitions!.Fields[p].Name)) layout.Add(new Column(partitionField(p, views), -1, p));
+        }
+        for (int t = madeFrom; t < Targets.Length; t++)
+        {
+            if (layout.Any(c => c.Field.Name == Targets[t].Name))
+                throw new ArgumentException($"The column '{Targets[t].Name}' made from '{Targets[t].Source}' has the name of another column read.", "options");
+            layout.Add(new Column(Targets[t].Field, t, -1));
         }
         _layout = [.. layout];
         List<Field> output = [.. _layout.Select(c => c.Field)];
@@ -370,7 +388,7 @@ internal sealed class DatasetShape
         {
             if (!has.TryGetValue(target.Name, out Field? field))
             {
-                if (!_allowMissing && !MayLack(defaults, null, [target.Name])) throw Missing(path, target.Name, filter: false);
+                if (!_allowMissing && !MayLack(defaults, null, [target.Name])) throw Missing(path, target.Source ?? target.Name, filter: false);
                 continue;
             }
             if (target.Paths is null)

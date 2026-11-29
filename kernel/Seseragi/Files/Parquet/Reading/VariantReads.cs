@@ -1,6 +1,6 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using Kaminari.Sazanami.Variant;
+using Kaminari.Sazanami.Variants;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 
@@ -116,6 +116,29 @@ internal static class VariantReads
 
     // ---- values taken out ------------------------------------------------------------------------------------------
 
+    /// <summary>The path of a <see cref="VariantField"/> and the column of its values: of its type, or variants (nullable).</summary>
+    /// <exception cref="ArgumentException">The path does not parse, or the type is not one variants convert to.</exception>
+    public static (VariantPath Path, Field Field) Output(VariantField f, bool views)
+    {
+        VariantPath path;
+        try
+        {
+            path = VariantPath.Parse(f.Path);
+        }
+        catch (FormatException e)
+        {
+            throw new ArgumentException($"VariantFields '{f.Name}': {e.Message}", "fields", e);
+        }
+        if (f.Type is { } type)
+        {
+            VariantGet.CheckType(type);
+            return (path, new Field(f.Name, type, true));
+        }
+        IArrowType binary = views ? BinaryViewType.Default : BinaryType.Default;
+        return (path, new Field(f.Name, new StructType([new Field("metadata", binary, false), new Field("value", binary, false)]), true,
+            [new KeyValuePair<string, string>("ARROW:extension:name", ExtensionName)]));
+    }
+
     /// <summary>The columns of <see cref="ParquetReadOptions.VariantFields"/>, each a variant read pruned to its path's leaves.</summary>
     /// <exception cref="ArgumentException">A column is no top-level VARIANT, a name is taken, a path does not parse, or a type does not convert.</exception>
     public static IEnumerable<ColumnMapping> Extractions(ColumnMapping[] all, ColumnMapping[] selected, IReadOnlyList<VariantField> fields, bool views)
@@ -128,27 +151,7 @@ internal static class VariantReads
                 ?? throw new ArgumentException($"VariantFields: the file has no top-level column '{f.Column}'.", nameof(fields));
             if (column.Read.Kind != ReadKind.Variant) throw new ArgumentException($"VariantFields: '{f.Column}' is not a VARIANT column.", nameof(fields));
             if (!names.Add(f.Name)) throw new ArgumentException($"VariantFields: the name '{f.Name}' is taken by another column.", nameof(fields));
-            VariantPath path;
-            try
-            {
-                path = VariantPath.Parse(f.Path);
-            }
-            catch (FormatException e)
-            {
-                throw new ArgumentException($"VariantFields '{f.Name}': {e.Message}", nameof(fields), e);
-            }
-            Field field;
-            if (f.Type is { } type)
-            {
-                VariantGet.CheckType(type);
-                field = new Field(f.Name, type, true);
-            }
-            else
-            {
-                IArrowType binary = views ? BinaryViewType.Default : BinaryType.Default;
-                field = new Field(f.Name, new StructType([new Field("metadata", binary, false), new Field("value", binary, false)]), true,
-                    [new KeyValuePair<string, string>("ARROW:extension:name", ExtensionName)]);
-            }
+            var (path, field) = Output(f, views);
             ReadNode read = column.Read;
             ReadNode? pruned = Pruned(read, path, 0, top: true);
             var node = new ReadNode

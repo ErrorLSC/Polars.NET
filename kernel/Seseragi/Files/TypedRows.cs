@@ -186,12 +186,18 @@ internal sealed class TypedRows<[DynamicallyAccessedMembers(DynamicallyAccessedM
     private readonly int _parallelism = parallelism;
 
     /// <summary>
-    /// Reads the rows, batch by batch (each batch's memory freed once its rows are made). With a degree of parallelism
+    /// Reads the rows, batch by batch (each batch's memory freed once its rows are made, or, when they point into it — Variant and Wkb members — once the consumer is past them: such a value is read before the reader moves on, or kept with Copy(); ReadList keeps them all). With a degree of parallelism
     /// (the read options' <c>MaxDegreeOfParallelism</c>) above 1, up to that many batches are turned into rows at
     /// once on the thread pool, ahead of the consumer (the predicate's conjuncts evaluated on the rows run there too);
     /// the rows still come in the file's order, and a failure surfaces after the rows before it, as on one thread.
     /// </summary>
-    public IEnumerable<T> ReadRows()
+    public IEnumerable<T> ReadRows() => Rows(keep: false);
+
+    /// <summary>
+    /// The rows; members that point into their batch (Variant, Wkb) are readable until the consumer moves past the
+    /// batch, or for good with <paramref name="keep"/> (each batch's values copied once, for rows kept in a list).
+    /// </summary>
+    private IEnumerable<T> Rows(bool keep)
     {
         long left = _maxRows ?? long.MaxValue;
         if (left == 0) yield break;
@@ -203,6 +209,7 @@ internal sealed class TypedRows<[DynamicallyAccessedMembers(DynamicallyAccessedM
                 using (batch)
                 {
                     using ArrowBatchCursor<T> cursor = ArrowRowMapper<T>.CreateCursor(batch);
+                    if (!keep) cursor.LendValues(); // the rows point into the batch until the consumer moves on
                     for (int i = 0; i < batch.Length; i++)
                     {
                         T row = Row(cursor, i, start);
@@ -215,7 +222,7 @@ internal sealed class TypedRows<[DynamicallyAccessedMembers(DynamicallyAccessedM
             }
             yield break;
         }
-        foreach (Hydrated hydrated in OrderedParallel.Map(Numbered(batches()), Hydrate, _parallelism))
+        foreach (Hydrated hydrated in OrderedParallel.Map(Numbered(batches()), numbered => Hydrate(numbered, keep), _parallelism, Drop))
         {
             try
             {
@@ -234,7 +241,10 @@ internal sealed class TypedRows<[DynamicallyAccessedMembers(DynamicallyAccessedM
     }
 
     /// <inheritdoc cref="ReadRows"/>
-    public async IAsyncEnumerable<T> ReadRowsAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
+    public IAsyncEnumerable<T> ReadRowsAsync(CancellationToken cancellationToken = default) => RowsAsync(keep: false, cancellationToken);
+
+    /// <inheritdoc cref="Rows"/>
+    private async IAsyncEnumerable<T> RowsAsync(bool keep, [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         long left = _maxRows ?? long.MaxValue;
         if (left == 0) yield break;
@@ -246,6 +256,7 @@ internal sealed class TypedRows<[DynamicallyAccessedMembers(DynamicallyAccessedM
                 using (batch)
                 {
                     using ArrowBatchCursor<T> cursor = ArrowRowMapper<T>.CreateCursor(batch);
+                    if (!keep) cursor.LendValues(); // the rows point into the batch until the consumer moves on
                     for (int i = 0; i < batch.Length; i++)
                     {
                         T row = Row(cursor, i, start);
@@ -258,8 +269,8 @@ internal sealed class TypedRows<[DynamicallyAccessedMembers(DynamicallyAccessedM
             }
             yield break;
         }
-        await foreach (Hydrated hydrated in OrderedParallel.MapAsync(NumberedAsync(batchesAsync(cancellationToken)), Hydrate, _parallelism,
-            cancellationToken).ConfigureAwait(false))
+        await foreach (Hydrated hydrated in OrderedParallel.MapAsync(NumberedAsync(batchesAsync(cancellationToken)), numbered => Hydrate(numbered, keep), _parallelism,
+            cancellationToken, Drop).ConfigureAwait(false))
         {
             try
             {
@@ -283,14 +294,14 @@ internal sealed class TypedRows<[DynamicallyAccessedMembers(DynamicallyAccessedM
     /// </summary>
     public List<T> ReadList()
     {
-        if (_parallelism == 1) return [.. ReadRows()];
+        if (_parallelism == 1) return [.. Rows(keep: true)];
         List<Chunk> chunks = [];
         try
         {
             long left = _maxRows ?? long.MaxValue;
             if (left > 0)
             {
-                foreach (Hydrated hydrated in OrderedParallel.Map(Numbered(batches()), Hydrate, _parallelism))
+                foreach (Hydrated hydrated in OrderedParallel.Map(Numbered(batches()), numbered => Hydrate(numbered, keep: true), _parallelism, Drop))
                     if (!Keep(chunks, hydrated, ref left)) break;
             }
             return Concatenate(chunks);
@@ -307,7 +318,7 @@ internal sealed class TypedRows<[DynamicallyAccessedMembers(DynamicallyAccessedM
         if (_parallelism == 1)
         {
             List<T> rows = [];
-            await foreach (T row in ReadRowsAsync(cancellationToken).ConfigureAwait(false)) rows.Add(row);
+            await foreach (T row in RowsAsync(keep: true, cancellationToken).ConfigureAwait(false)) rows.Add(row);
             return rows;
         }
         List<Chunk> chunks = [];
@@ -316,8 +327,8 @@ internal sealed class TypedRows<[DynamicallyAccessedMembers(DynamicallyAccessedM
             long left = _maxRows ?? long.MaxValue;
             if (left > 0)
             {
-                await foreach (Hydrated hydrated in OrderedParallel.MapAsync(NumberedAsync(batchesAsync(cancellationToken)), Hydrate, _parallelism,
-                    cancellationToken).ConfigureAwait(false))
+                await foreach (Hydrated hydrated in OrderedParallel.MapAsync(NumberedAsync(batchesAsync(cancellationToken)), numbered => Hydrate(numbered, keep: true), _parallelism,
+                    cancellationToken, Drop).ConfigureAwait(false))
                     if (!Keep(chunks, hydrated, ref left)) break;
             }
             return Concatenate(chunks);
@@ -367,32 +378,47 @@ internal sealed class TypedRows<[DynamicallyAccessedMembers(DynamicallyAccessedM
     }
 
     /// <summary>
-    /// A batch's rows (those the conjuncts evaluated on the rows keep), made on a pool thread, which frees the batch.
+    /// A batch's rows (those the conjuncts evaluated on the rows keep), made on a pool thread, which frees the batch
+    /// unless the rows point into it (Variant, Wkb members) and are not to be kept (<paramref name="keep"/>: their
+    /// values copied once, for a list): it is then freed once the consumer is past its rows (<see cref="Hydrated.Return"/>).
     /// A failure keeps the rows before it, for the consumer to have them first.
     /// </summary>
-    private Hydrated Hydrate((RecordBatch Batch, long Start) numbered)
+    private Hydrated Hydrate((RecordBatch Batch, long Start) numbered, bool keep)
     {
         var (batch, start) = numbered;
-        using (batch)
+        ArrowBatchCursor<T>? cursor = null;
+        T[] rows = ArrayPool<T>.Shared.Rent(batch.Length);
+        int count = 0;
+        ExceptionDispatchInfo? error = null;
+        try
         {
-            T[] rows = ArrayPool<T>.Shared.Rent(batch.Length);
-            int count = 0;
-            try
+            cursor = ArrowRowMapper<T>.CreateCursor(batch, ownsBatch: true);
+            for (int i = 0; i < batch.Length; i++)
             {
-                using ArrowBatchCursor<T> cursor = ArrowRowMapper<T>.CreateCursor(batch);
-                for (int i = 0; i < batch.Length; i++)
-                {
-                    T row = Row(cursor, i, start);
-                    if (_client is null || _client(row)) rows[count++] = row;
-                }
-                return new(rows, count, null);
-            }
-            catch (Exception e)
-            {
-                return new(rows, count, ExceptionDispatchInfo.Capture(e));
+                T row = Row(cursor, i, start);
+                if (_client is null || _client(row)) rows[count++] = row;
             }
         }
+        catch (Exception e)
+        {
+            error = ExceptionDispatchInfo.Capture(e);
+        }
+        if (cursor is null)
+        {
+            batch.Dispose();
+            return new(rows, count, error);
+        }
+        if (!keep && cursor.Borrows)
+        {
+            cursor.LendValues();
+            return new(rows, count, error, cursor); // the batch lives while its rows are read
+        }
+        cursor.Dispose(); // the rows' values kept (copied once) where they point into the batch
+        return new(rows, count, error);
     }
+
+    /// <summary>A batch's rows the consumer never took (it stopped): their array and their batch given back.</summary>
+    private static void Drop(Hydrated hydrated) => hydrated.Return();
 
     // A row of a batch: a null its member cannot hold is placed among all the rows read (the batch starting at start).
     private static T Row(ArrowBatchCursor<T> cursor, int i, long start)
@@ -428,14 +454,21 @@ internal sealed class TypedRows<[DynamicallyAccessedMembers(DynamicallyAccessedM
         }
     }
 
-    /// <summary>The rows of a batch, in an array of the shared pool (its first <see cref="Count"/>).</summary>
-    private readonly record struct Hydrated(T[] Rows, int Count, ExceptionDispatchInfo? Error)
+    /// <summary>
+    /// The rows of a batch, in an array of the shared pool (its first <see cref="Count"/>), and the cursor over the
+    /// batch when the rows point into it.
+    /// </summary>
+    private readonly record struct Hydrated(T[] Rows, int Count, ExceptionDispatchInfo? Error, IDisposable? Batch = null)
     {
-        /// <summary>Gives the array back to the pool, the rows cleared from it (the pool must not keep them alive).</summary>
+        /// <summary>
+        /// Gives the array back to the pool, the rows cleared from it (the pool must not keep them alive), and frees
+        /// the batch the rows pointed into.
+        /// </summary>
         public void Return()
         {
             if (RuntimeHelpers.IsReferenceOrContainsReferences<T>()) Rows.AsSpan(0, Count).Clear();
             ArrayPool<T>.Shared.Return(Rows);
+            Batch?.Dispose();
         }
     }
 

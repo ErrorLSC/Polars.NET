@@ -1,7 +1,7 @@
 using System.Globalization;
 using System.Text;
 
-namespace Kaminari.Sazanami.Variant;
+namespace Kaminari.Sazanami.Variants;
 
 /// <summary>One step of a <see cref="VariantPath"/>: an object field by name, or an array element by position.</summary>
 /// <param name="Name">The field name; null for an element step.</param>

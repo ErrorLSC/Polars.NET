@@ -203,10 +203,11 @@ public class StreamScanPushdownTests
         Assert.Equal(2, source.Requests.Count);
         // An offset slice reads up to its end (offset + length); a head above an engine filter asks for every row.
         Assert.Equal([15, null], source.Requests.Select(r => r.RowLimit));
-        // In memory and sunk the source is then read to its end; streaming, the engine stops pulling once the head is
-        // filled, and how far the source got by then is a matter of timing (all of it, mostly: it is fast).
+        // In memory the source is then read to its end; streaming (a sink too: sinks run the streaming engine), the
+        // engine stops pulling once the head is filled, and how far the source got by then is a matter of timing (all of
+        // it, mostly: it is fast; a source slowed to 30 ms a batch is stopped after 9 of its 10).
         int afterFilter = source.BatchesRead - 1;
-        if (run == Run.Streaming) Assert.InRange(afterFilter, 1, Rows / BatchSize);
+        if (run is Run.Streaming or Run.Sink) Assert.InRange(afterFilter, 1, Rows / BatchSize);
         else Assert.Equal(Rows / BatchSize, afterFilter);
     }
 

@@ -455,8 +455,11 @@ internal sealed class FixedColumnWriter<T, TOrder>(PageSettings settings, int ma
 }
 
 /// <summary>How byte-array statistics order their values.</summary>
-/// <summary>Whether a byte array column holds geometries (GEOMETRY: bounds and types; GEOGRAPHY: types).</summary>
-internal enum GeoColumn { None, Geometry, Geography }
+/// <summary>
+/// Whether a byte array column holds geometries: GEOMETRY (planar bounds and types), GEOGRAPHY with spherical edges
+/// (bounds on the sphere, as S2 makes them, and types), GEOGRAPHY of other edges (types: no bounds known to be right).
+/// </summary>
+internal enum GeoColumn { None, Geometry, SphericalGeography, Geography }
 
 internal enum BytesOrder
 {
@@ -505,16 +508,18 @@ internal sealed class BytesColumnWriter(PageSettings settings, int maxDef, int m
     bool direct = false, GeoColumn geo = GeoColumn.None)
     : ColumnWriter(settings, maxDef, maxRep, dictionary: true)
 {
-    // A GEOMETRY / GEOGRAPHY column: the chunk's well-known binaries bounded as they come (a geography's types only);
-    // such a column is direct: its values all arrive through AppendRun.
+    // A GEOMETRY / GEOGRAPHY column: the chunk's well-known binaries bounded as they come (planar, or on the sphere;
+    // other geographies' types only); such a column is direct: its values all arrive through AppendRun.
     private Kaminari.Sazanami.Geo.GeoBoundsBuilder _geo;
+    private Kaminari.Sazanami.Geo.GeographyBoundsBuilder _sphere;
 
     private void Track(ReadOnlySpan<byte> value)
     {
         if (geo == GeoColumn.None) return;
         try
         {
-            _geo.Add(value);
+            if (geo == GeoColumn.SphericalGeography) _sphere.Add(value);
+            else _geo.Add(value);
         }
         catch (InvalidDataException e)
         {
@@ -525,12 +530,12 @@ internal sealed class BytesColumnWriter(PageSettings settings, int maxDef, int m
     protected override GeospatialStatistics? TakeGeospatial()
     {
         if (geo == GeoColumn.None) return null;
-        Kaminari.Sazanami.Geo.GeoBoundsBuilder bounds = _geo;
-        _geo = default;
-        BoundingBox? box = geo == GeoColumn.Geometry && bounds.Box is { } b
+        var (box, types) = geo == GeoColumn.SphericalGeography ? (_sphere.Box, _sphere.Types) : (geo == GeoColumn.Geometry ? _geo.Box : null, _geo.Types);
+        (_geo, _sphere) = (default, default);
+        BoundingBox? written = box is { } b
             ? new BoundingBox(b.XMin, b.XMax, b.YMin, b.YMax) { ZMin = b.ZMin, ZMax = b.ZMax, MMin = b.MMin, MMax = b.MMax }
             : null;
-        return new GeospatialStatistics { BoundingBox = box, GeospatialTypes = [.. bounds.Types.Select(static t => t.Code)] };
+        return new GeospatialStatistics { BoundingBox = written, GeospatialTypes = [.. types.Select(static t => t.Code)] };
     }
 
     /// <summary>

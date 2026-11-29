@@ -2,7 +2,7 @@ using System.Buffers;
 using System.Globalization;
 using System.Text;
 
-namespace Kaminari.Sazanami.Variant;
+namespace Kaminari.Sazanami.Variants;
 
 /// <summary>
 /// Doubles and floats as Java's <c>Double.toString</c> / <c>Float.toString</c> print them (JDK 19 and later): the

@@ -3,7 +3,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 
-namespace Kaminari.Sazanami.Variant;
+namespace Kaminari.Sazanami.Variants;
 
 /// <summary>
 /// The values at a <see cref="VariantPath"/> of a Variant column (shredded or not), as Spark's
@@ -15,7 +15,7 @@ namespace Kaminari.Sazanami.Variant;
 public static class VariantGet
 {
     /// <summary>The value at <paramref name="path"/> of one value (decoding the bytes).</summary>
-    public static bool TryGet(in VariantValue value, VariantPath path, out VariantValue found)
+    public static bool TryGet(scoped in VariantValue value, VariantPath path, out VariantValue found)
     {
         ArgumentNullException.ThrowIfNull(path);
         return From(value, path, 0, out found);
@@ -158,6 +158,7 @@ public static class VariantGet
                 if (!hasValue) return false; // not shredded, no residual: not there
                 var residual = new VariantValue(metadata, VariantShredding.Bytes(b.Value!, row));
                 if (residual.Kind != VariantKind.Object) throw VariantShredding.NoObjectResidual(Where(path, k), residual.Kind);
+                if (VariantShredding.ShreddedIn(b, residual) is >= 0 and var twice) throw VariantShredding.ShreddedInValue(Where(path, k), residual.FieldName(twice));
                 return residual.TryGetField(path.Names[k], out VariantValue field) && From(field, path, k + 1, out found);
             case VariantShredding.Shape.Array when step.IsIndex:
                 var (start, end) = b.Typed switch

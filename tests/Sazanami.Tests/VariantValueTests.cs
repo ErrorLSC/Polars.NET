@@ -1,6 +1,6 @@
 using System.Buffers;
 using System.Text;
-using Kaminari.Sazanami.Variant;
+using Kaminari.Sazanami.Variants;
 
 namespace Sazanami.Tests;
 

@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 using System.Globalization;
 using Kaminari.Sazanami.Buffers;
 
-namespace Kaminari.Sazanami.Variant;
+namespace Kaminari.Sazanami.Variants;
 
 /// <summary>The kinds of Variant values: the primitive types of the encoding (by their ids), objects and arrays.</summary>
 public enum VariantKind : byte

@@ -95,6 +95,7 @@ public sealed class ArrowBatchCursor<T> : IDisposable
     private readonly ColumnAccessor[] _accessors;
     private readonly Func<ColumnAccessor[], int, T> _hydrateRow;
     private bool _disposed;
+    private bool _lent;
 
     public int Length { get; }
 
@@ -115,10 +116,31 @@ public sealed class ArrowBatchCursor<T> : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public T ReadRow(int index) => _hydrateRow(_accessors, index);
 
+    /// <summary>
+    /// Whether rows read point into the batch (members such as <see cref="Kaminari.Sazanami.Variants.Variant"/> or
+    /// <see cref="Kaminari.Sazanami.Geo.Wkb"/>). Disposing the cursor keeps them readable (each column's values
+    /// copied once), unless <see cref="LendValues"/> was called.
+    /// </summary>
+    public bool Borrows => _accessors.Any(static a => a?.Borrows == true);
+
+    /// <summary>
+    /// The rows read are not kept past the cursor: their Variant / Wkb values point into the batch (nothing copied)
+    /// and reading them after the cursor is disposed throws <see cref="ObjectDisposedException"/>. For a reader that
+    /// hands rows out one at a time, readable until it moves on.
+    /// </summary>
+    public void LendValues() => _lent = true;
+
+    /// <summary>Keeps the rows read readable after the cursor (and its batch) is disposed: their values copied once per column.</summary>
+    public void KeepValues()
+    {
+        foreach (ColumnAccessor? accessor in _accessors) accessor?.KeepValues();
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+        if (!_lent) KeepValues(); // rows may outlive the cursor (lists of them): their values stay readable
         for (int i = 0; i < _accessors.Length; i++)
         {
             _accessors[i]?.Dispose();
@@ -337,7 +359,8 @@ public static class ArrowRowMapper<[DynamicallyAccessedMembers(DynamicallyAccess
             (t.IsGenericType && t.Name.StartsWith("AnonymousObject`", StringComparison.Ordinal)));
 
     private static bool IsScalarOrEnum(Type t)
-        => ClrTypeHelper.IsScalarType(t) || t == typeof(string) || t.IsEnum || t == typeof(Int128) || t == typeof(UInt128);
+        => ClrTypeHelper.IsScalarType(t) || t == typeof(string) || t.IsEnum || t == typeof(Int128) || t == typeof(UInt128)
+           || t == typeof(Kaminari.Sazanami.Variants.Variant) || t == typeof(Kaminari.Sazanami.Geo.Wkb);
 
     private static bool IsScalarLike(Type t)
     {

@@ -137,7 +137,7 @@ public sealed class ArrowRowBuilder<[DynamicallyAccessedMembers(DynamicallyAcces
             if (RowLayout.Members(typeof(T)) is { } members)
             {
                 var (nodes, append) = RowLayout.CompileMembers<T>(members);
-                Field[] fields = [.. members.Select((m, i) => nodes[i].Field(m.Name))];
+                Field[] fields = [.. members.Select((m, i) => new Field(m.Name, nodes[i].Type, nodes[i].Nullable, RowLayout.MemberMetadata(m, nodes[i])))];
                 return new RowPlan(new Schema(fields, null), nodes, append, rowsAreRecords: true);
             }
             RowNode node = RowLayout.Resolve(typeof(T));

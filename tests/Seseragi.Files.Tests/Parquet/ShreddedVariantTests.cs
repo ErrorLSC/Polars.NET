@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using Kaminari.Sazanami.Variant;
+using Kaminari.Sazanami.Variants;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
@@ -26,6 +26,12 @@ public sealed class ShreddedVariantTests
         [.. JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Corpus, "cases.json"))).RootElement.EnumerateArray().Where(static c => c.TryGetProperty("parquet_file", out _))]);
 
     public static TheoryData<int> CaseNumbers => [.. Cases.Value.Select(static c => c.GetProperty("case_number").GetInt32())];
+
+    /// <summary>
+    /// Cases the corpus reads (the shredded field wins) that are refused here: a field both shredded and in the value
+    /// breaks the specification ("must never contain"), and Spark refuses them too.
+    /// </summary>
+    internal static readonly int[] RefusedOnPurpose = [43, 125];
 
     private static JsonElement Case(int number) => Cases.Value.Single(c => c.GetProperty("case_number").GetInt32() == number);
 
@@ -85,6 +91,11 @@ public sealed class ShreddedVariantTests
     {
         JsonElement c = Case(number);
         string path = Path.Combine(Corpus, c.GetProperty("parquet_file").GetString()!);
+        if (RefusedOnPurpose.Contains(number))
+        {
+            Assert.Contains("in its value too (a shredded field must not be in the value)", Assert.Throws<ParquetFormatException>(() => Read(path, "var", views: true)).Message);
+            return;
+        }
         if (c.TryGetProperty("error_message", out JsonElement error))
         {
             string expected = error.GetString() switch
@@ -117,7 +128,7 @@ public sealed class ShreddedVariantTests
     [Fact]
     public void CorpusCases_ReadAsOneDataset_ThoughEachShredsItsOwnWay()
     {
-        JsonElement[] valid = [.. Cases.Value.Where(static c => !c.TryGetProperty("error_message", out _))];
+        JsonElement[] valid = [.. Cases.Value.Where(static c => !c.TryGetProperty("error_message", out _) && !RefusedOnPurpose.Contains(c.GetProperty("case_number").GetInt32()))];
         string[] paths = [.. valid.Select(c => Path.Combine(Corpus, c.GetProperty("parquet_file").GetString()!))];
         using ParquetDataset dataset = ParquetDataset.Open(paths, new ParquetDatasetOptions { FilePathColumn = "file", SchemaMode = DatasetSchemaMode.UnionByName });
         Field var = dataset.Schema.GetFieldByName("var");

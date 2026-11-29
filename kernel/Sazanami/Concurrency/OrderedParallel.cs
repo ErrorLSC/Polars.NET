@@ -9,17 +9,17 @@ namespace Kaminari.Sazanami.Concurrency;
 /// so a consumer that stops after the first results has not paid for a full window. Every item taken from the source is handed to <c>map</c>, which
 /// owns it from then on (disposes it when it must). A failing <c>map</c> fails the sequence at its item's place; a
 /// failing source fails it after the results of the items taken before. Whenever the consumer stops (early, or on a
-/// failure) the maps still running are waited for and their results dropped: <c>map</c> must not return results that
-/// need disposing.
+/// failure) the maps still running are waited for and their results dropped: given to <c>dropped</c> (which frees
+/// what they hold), or left to the collector when there is none.
 /// </summary>
 internal static class OrderedParallel
 {
-    public static IEnumerable<TResult> Map<TSource, TResult>(IEnumerable<TSource> source, Func<TSource, TResult> map, int window)
+    public static IEnumerable<TResult> Map<TSource, TResult>(IEnumerable<TSource> source, Func<TSource, TResult> map, int window, Action<TResult>? dropped = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(window);
-        return Iterate(source, map, window);
+        return Iterate(source, map, window, dropped);
 
-        static IEnumerable<TResult> Iterate(IEnumerable<TSource> source, Func<TSource, TResult> map, int window)
+        static IEnumerable<TResult> Iterate(IEnumerable<TSource> source, Func<TSource, TResult> map, int window, Action<TResult>? dropped)
         {
             Queue<Task<TResult>> running = new(window);
             ExceptionDispatchInfo? failed = null;
@@ -46,7 +46,11 @@ internal static class OrderedParallel
             }
             finally
             {
-                foreach (Task task in running) task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+                foreach (Task<TResult> task in running)
+                {
+                    ((Task)task).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+                    if (dropped is not null && task.IsCompletedSuccessfully) dropped(task.Result);
+                }
             }
             failed?.Throw();
         }
@@ -67,12 +71,12 @@ internal static class OrderedParallel
 
     /// <inheritdoc cref="OrderedParallel"/>
     public static IAsyncEnumerable<TResult> MapAsync<TSource, TResult>(IAsyncEnumerable<TSource> source, Func<TSource, TResult> map, int window,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, Action<TResult>? dropped = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(window);
-        return Iterate(source, map, window, cancellationToken);
+        return Iterate(source, map, window, dropped, cancellationToken);
 
-        static async IAsyncEnumerable<TResult> Iterate(IAsyncEnumerable<TSource> source, Func<TSource, TResult> map, int window,
+        static async IAsyncEnumerable<TResult> Iterate(IAsyncEnumerable<TSource> source, Func<TSource, TResult> map, int window, Action<TResult>? dropped,
             [EnumeratorCancellation] CancellationToken cancellationToken)
         {
             Queue<Task<TResult>> running = new(window);
@@ -100,7 +104,11 @@ internal static class OrderedParallel
             }
             finally
             {
-                foreach (Task task in running) await task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                foreach (Task<TResult> task in running)
+                {
+                    await ((Task)task).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                    if (dropped is not null && task.IsCompletedSuccessfully) dropped(task.Result);
+                }
             }
             failed?.Throw();
         }

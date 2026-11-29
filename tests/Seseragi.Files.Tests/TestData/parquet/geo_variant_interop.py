@@ -5,12 +5,14 @@ Usage: python -I geo_variant_interop.py <dir>
 - geometry.parquet: pyarrow reads GEOMETRY(crs=srid:5070), the geoarrow.wkb extension (registered here) with
   {"crs": "5070", "crs_type": "srid"}, and per row group the geospatial statistics equal the box and types computed
   here from the values (points, lines, Z); DuckDB's parquet_metadata shows the same boxes and reads every value.
-- geography.parquet: GEOGRAPHY (spherical), statistics of types only.
+- geography.parquet: GEOGRAPHY (spherical): per row group the types, and a box (on the sphere; longitudes may wrap
+  around the antimeridian) holding every vertex.
 - variant.parquet and shredded.parquet: DuckDB reads the VARIANT column as the values in variants.json (JSON
   compared as values); pyarrow sees the VARIANT annotation.
 Mismatches are printed and fail the script.
 """
 import json
+import math
 import os
 import struct
 import sys
@@ -61,6 +63,25 @@ def bounds(wkbs):
     return box, sorted(types)
 
 
+def holds(box, wkbs):
+    """Whether a geography box (xmin > xmax: across the antimeridian) holds every vertex."""
+    xmin, xmax, ymin, ymax = box[:4]
+    for w in wkbs:
+        if w is None:
+            continue
+        code = struct.unpack_from("<I", w, 1)[0]
+        dims = 3 if code >= 1000 else 2
+        n = 1 if code % 1000 == 1 else struct.unpack_from("<I", w, 5)[0]
+        start = 5 if code % 1000 == 1 else 9
+        for i in range(n):
+            x, y = struct.unpack_from("<dd", w, start + 8 * dims * i)
+            x, y = math.remainder(x, 360) if not -180 <= x <= 180 else x, max(-90.0, min(90.0, y))  # as S2 normalizes
+            inside_x = xmin <= x <= xmax if xmin <= xmax else x >= xmin or x <= xmax
+            if not (inside_x and ymin <= y <= ymax):
+                return False
+    return True
+
+
 for name, geography in [("geometry", False), ("geography", True)]:
     path = os.path.join(d, name + ".parquet")
     f = pq.ParquetFile(path)
@@ -85,8 +106,11 @@ for name, geography in [("geometry", False), ("geography", True)]:
         if sorted(stats.geospatial_types or []) != types:  # none or empty: not known (a chunk of nulls)
             problems.append(f"{name} group {g}: types {stats.geospatial_types}, expected {types}")
         got = None if stats.xmin is None else (stats.xmin, stats.xmax, stats.ymin, stats.ymax, stats.zmin, stats.zmax)
-        if (None if geography else box) != got:
-            problems.append(f"{name} group {g}: box {got}, expected {None if geography else box}")
+        if geography:
+            if (got is None) != (box is None) or got is not None and not holds(got, rows):
+                problems.append(f"{name} group {g}: box {got} does not hold every vertex")
+        elif box != got:
+            problems.append(f"{name} group {g}: box {got}, expected {box}")
         if not geography and box is not None:
             b = duck[g]
             if b is None or (b["xmin"], b["xmax"], b["ymin"], b["ymax"]) != box[:4]:

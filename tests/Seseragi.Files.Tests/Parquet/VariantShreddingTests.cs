@@ -1,7 +1,7 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
-using Kaminari.Sazanami.Variant;
+using Kaminari.Sazanami.Variants;
 using Kaminari.Seseragi.Files.Parquet;
 
 namespace Seseragi.Files.Tests.Parquet;
@@ -189,6 +189,25 @@ public sealed class VariantShreddingTests
         foreach (string path in (string[])["$.a.c", "$.a", "$"])
         {
             Assert.Equal(message, Assert.Throws<InvalidDataException>(() => VariantGet.Variants(variant, VariantPath.Parse(path)).Dispose()).Message);
+        }
+    }
+
+    [Fact]
+    public void AShreddedField_InTheValueToo_IsRefused()
+    {
+        // typed_value { a } and the value {"a": 2, "b": "y"}: a both shredded (1, or missing) and in the value.
+        foreach (int? a in (int?[])[1, null])
+        {
+            using StructArray bad = ObjectShredded([true, true], [1, a], [BX, A2BY]);
+            const string message = "Row 1: The shredded variant holds the shredded field 'a' in its value too (a shredded field must not be in the value).";
+            Assert.Equal(message, Assert.Throws<InvalidDataException>(() => VariantShredding.UnshredValues(bad)).Message);
+            // Paths that read the value see it; a path into the shredded field reads that field alone.
+            foreach (string path in (string[])["$.b", "$"])
+            {
+                Assert.Equal(message, Assert.Throws<InvalidDataException>(() => VariantGet.Variants(bad, VariantPath.Parse(path)).Dispose()).Message);
+            }
+            using var taken = (Int64Array)VariantGet.As(bad, VariantPath.Parse("$.a"), Int64Type.Default);
+            Assert.Equal([1, a], taken.ToArray());
         }
     }
 

@@ -15,7 +15,7 @@ internal sealed class GeoColumns
     /// <summary>The key of GeoParquet's file metadata.</summary>
     public const string GeoParquetKey = "geo";
 
-    private const string SridPrefix = "srid:", ProjJsonPrefix = "projjson:";
+    private const string ProjJsonPrefix = "projjson:";
 
     private readonly Dictionary<string, string> _projJson;
     private readonly string?[] _geoParquet;
@@ -73,16 +73,10 @@ internal sealed class GeoColumns
     {
         if (e.LogicalType is not { Kind: LogicalTypeKind.Geometry or LogicalTypeKind.Geography } logical) return null;
         string? crs = logical.Crs;
-        GeoCrs mapped = crs switch
-        {
-            null or "" => GeoCrs.Crs84,
-            _ when crs.StartsWith(SridPrefix, StringComparison.OrdinalIgnoreCase) => new(crs[SridPrefix.Length..], GeoCrs.SridType),
-            _ when crs.StartsWith(ProjJsonPrefix, StringComparison.Ordinal) && geo is not null
-                   && geo._projJson.TryGetValue(crs[ProjJsonPrefix.Length..], out string? json) && GeoArrowWkb.IsJson(json) =>
-                new(json, GeoCrs.ProjJsonType, IsJson: true),
-            _ when crs.TrimStart().StartsWith('{') && GeoArrowWkb.IsJson(crs) => new(crs, IsJson: true),
-            _ => new(crs),
-        };
+        GeoCrs mapped = crs is not null && crs.StartsWith(ProjJsonPrefix, StringComparison.Ordinal) && geo is not null
+                        && geo._projJson.TryGetValue(crs[ProjJsonPrefix.Length..], out string? json) && GeoArrowWkb.IsJson(json)
+            ? new(json, GeoCrs.ProjJsonType, IsJson: true)
+            : GeoArrowWkb.FromParquet(crs);
         string? edges = logical.Kind == LogicalTypeKind.Geography ? Edges(logical.Algorithm ?? EdgeInterpolationAlgorithm.Spherical) : null;
         return GeoArrowWkb.Metadata(mapped, edges);
     }

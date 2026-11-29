@@ -176,6 +176,10 @@ internal sealed class ListAccessor<[DynamicallyAccessedMembers(DynamicallyAccess
     FSharpList<TElement> ITypedAccessor<FSharpList<TElement>>.GetTypedValue(int index) => ListModule.OfArray(GetTypedValue(index));
     IOrderedEnumerable<TElement> ITypedAccessor<IOrderedEnumerable<TElement>>.GetTypedValue(int index) => new PresortedOrderedEnumerable<TElement>(GetTypedValue(index));
 
+    public override bool Borrows => _childAccessor.Borrows;
+
+    public override void KeepValues() => _childAccessor.KeepValues();
+
     public override void Dispose()
     {
         _childAccessor.Dispose();
@@ -278,6 +282,13 @@ internal sealed class StructAccessor<[DynamicallyAccessedMembers(DynamicallyAcce
 
     T ITypedAccessor<T>.GetTypedValue(int index) => GetTypedValue(index);
 
+    public override bool Borrows => _childAccessors.Any(static c => c?.Borrows == true);
+
+    public override void KeepValues()
+    {
+        foreach (ColumnAccessor? child in _childAccessors) child?.KeepValues();
+    }
+
     public override void Dispose()
     {
         for (int i = 0; i < _childAccessors.Length; i++)
@@ -369,6 +380,13 @@ internal sealed class StructToListAccessor<[DynamicallyAccessedMembers(Dynamical
     IEnumerable<TElement> ITypedAccessor<IEnumerable<TElement>>.GetTypedValue(int index) => GetTypedValue(index);
     FSharpList<TElement> ITypedAccessor<FSharpList<TElement>>.GetTypedValue(int index) => ListModule.OfArray(GetTypedValue(index));
 
+    public override bool Borrows => _childAccessors.Any(static c => c?.Borrows == true);
+
+    public override void KeepValues()
+    {
+        foreach (ColumnAccessor? child in _childAccessors) child?.KeepValues();
+    }
+
     public override void Dispose()
     {
         for (int i = 0; i < _childAccessors.Length; i++)
@@ -406,6 +424,10 @@ internal sealed class FSharpOptionAccessor<T>(ColumnAccessor innerAccessor, [Dyn
 
     FSharpOption<T> ITypedAccessor<FSharpOption<T>>.GetTypedValue(int index) => GetTypedValue(index);
 
+    public override bool Borrows => innerAccessor.Borrows;
+
+    public override void KeepValues() => innerAccessor.KeepValues();
+
     public override void Dispose()
     {
         innerAccessor.Dispose();
@@ -440,6 +462,10 @@ internal sealed class FSharpValueOptionAccessor<T>(ColumnAccessor innerAccessor,
     }
 
     FSharpValueOption<T> ITypedAccessor<FSharpValueOption<T>>.GetTypedValue(int index) => GetTypedValue(index);
+
+    public override bool Borrows => innerAccessor.Borrows;
+
+    public override void KeepValues() => innerAccessor.KeepValues();
 
     public override void Dispose()
     {
@@ -641,6 +667,14 @@ internal sealed class MapAccessor<TKey, TValue> : TypedColumnAccessor<Dictionary
     IReadOnlyDictionary<TKey, TValue> ITypedAccessor<IReadOnlyDictionary<TKey, TValue>>.GetTypedValue(int index) => GetTypedValue(index);
     FSharpMap<TKey, TValue> ITypedAccessor<FSharpMap<TKey, TValue>>.GetTypedValue(int index) =>
         new(GetTypedValue(index).Select(static e => Tuple.Create(e.Key, e.Value)));
+
+    public override bool Borrows => _keys.Borrows || _values.Borrows;
+
+    public override void KeepValues()
+    {
+        _keys.KeepValues();
+        _values.KeepValues();
+    }
 
     public override void Dispose()
     {

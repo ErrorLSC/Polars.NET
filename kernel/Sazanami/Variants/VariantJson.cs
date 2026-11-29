@@ -4,7 +4,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Text;
 
-namespace Kaminari.Sazanami.Variant;
+namespace Kaminari.Sazanami.Variants;
 
 /// <summary>
 /// Renders values in the Parquet Variant binary encoding (Delta's <c>variantType</c>, Iceberg v3's variant) as JSON,

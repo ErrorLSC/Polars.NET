@@ -199,10 +199,11 @@ signed integer; a local timestamp never becomes an instant nor an instant local.
 
 **Variants** (VARIANT groups, the Parquet Variant encoding and shredding specifications): read as
 `struct<metadata, value>` tagged `arrow.parquet.variant`, the same type whether a file shreds its values or how;
-shredded values are put back together (Sazanami `Variant/VariantShredding`), data the shredding specification forbids
+shredded values are put back together (Sazanami `Variants/VariantShredding`), data the shredding specification forbids
 refused with the column and row. `ParquetReadOptions.VariantFields` (`VariantField`) takes values out at a path in
 Spark's syntax (`$.a['b c'][0]`), as variants or converted to a type as Spark's `try_variant_get` converts them
-(Sazanami `Variant/VariantGet`); of a shredded column only the leaves the path needs are read. Written from structs
+(Sazanami `Variants/VariantGet`); of a shredded column only the leaves the path needs are read, from a dataset's files
+each as it shreds its values. Written from structs
 tagged `arrow.parquet.variant`, unshredded or shredded (`VariantShredder.Shred` lays values out in a shredding layout),
 the layout and each batch's rows checked against the specification.
 
@@ -212,7 +213,14 @@ through the file's key-value metadata); `ParquetSchemaElement.Geo` names the ann
 statistics (`ParquetColumnChunk.Geospatial`: a bounding box that may wrap around the antimeridian, the geometry
 types) prune row groups for a box (`ParquetMetadata.RowGroupsIntersecting`, Sazanami `Geo/GeoBox`, `Geo/WkbBounds`).
 Written from binaries tagged `geoarrow.wkb`: GEOMETRY, or GEOGRAPHY when the metadata names edges, with null counts
-and geospatial statistics (a geography's types only), no min / max.
+and geospatial statistics, no min / max: a geometry's planar box, a spherical geography's box on the sphere as S2 bounds
+it (Sazanami `Geo/GeographyBoundsBuilder`: arcs, rings around a pole, longitudes wrapping the antimeridian), other
+geographies' types only.
+
+Typed rows (`ParquetReader<T>`, `ParquetWriter<T>`) map Sazanami's `Variant` and `Wkb` members (also nested, in
+lists, maps and options; a `string` member reads a VARIANT as JSON). Rows read one at a time point into their batch
+without copying, readable until the reader moves past it (`Copy()` keeps a value); `ReadList` copies each batch's
+values once. `[Geometry(crs)]` and `[Geography(crs)]` (with `Edges`) give a written column its CRS and edges.
 
 **Reading** (`ParquetFile.OpenReader`, `ParquetReader`, `ParquetReadOptions`): every column, flat or nested, as record
 batches of `BatchSize` rows in native memory, synchronously or asynchronously, in row group order. The unit of work is

@@ -1,7 +1,10 @@
 using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using Kaminari.Sazanami.Variant;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Variants;
+using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet;
 
@@ -171,7 +174,191 @@ public sealed class ParquetVariantFieldsTests
         var store = new MemoryFileStore();
         store.Add("d/a.parquet", File.ReadAllBytes(Fixture("spark_shredded.parquet")));
         using ParquetDataset dataset = ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = store });
-        Assert.Contains("not from datasets", Assert.Throws<ArgumentException>(() => dataset.OpenReader(new ParquetReadOptions { VariantFields = [new VariantField("x", "o", "$")] })).Message);
+        void RefusedOnDataset(string message, ParquetReadOptions options) =>
+            Assert.Contains(message, Assert.Throws<ArgumentException>(() => dataset.OpenReader(options)).Message);
+        RefusedOnDataset("the dataset has no column 'nope' from files", new ParquetReadOptions { VariantFields = [new VariantField("x", "nope", "$")] });
+        RefusedOnDataset("'id' is not a VARIANT column", new ParquetReadOptions { VariantFields = [new VariantField("x", "id", "$")] });
+        RefusedOnDataset("has the name of another column read", new ParquetReadOptions { VariantFields = [new VariantField("id", "o", "$")] });
+        RefusedOnDataset("has the name of another column read", new ParquetReadOptions { Columns = [], VariantFields = [new VariantField("x", "o", "$"), new VariantField("x", "v", "$")] });
+        RefusedOnDataset("is not a variant path", new ParquetReadOptions { VariantFields = [new VariantField("x", "o", "a.b")] });
+        RefusedOnDataset("do not convert to", new ParquetReadOptions { VariantFields = [new VariantField("x", "o", "$", new Time32Type(TimeUnit.Millisecond))] });
+        RefusedOnDataset("the filter reads 'x', which is taken out of a variant", new ParquetReadOptions
+        {
+            VariantFields = [new VariantField("x", "o", "$.a", Int64Type.Default)],
+            Filter = ScalarExpr.NewBinary(BinaryOp.Gt, ScalarExpr.NewColumn("x"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(1))),
+        });
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    public void DatasetFields_FilteredPartitionedAndNumbered_SitAfterTheColumns(int threads)
+    {
+        // d/p=1: spark_shredded (o shredded); d/p=2: a file of its id column only (o missing: its variants null).
+        byte[] shredded = File.ReadAllBytes(Fixture("spark_shredded.parquet"));
+        Apache.Arrow.Schema fileSchema;
+        using (var f = ParquetFile.Open(shredded)) fileSchema = f.Schema;
+        Field id = fileSchema.GetFieldByName("id");
+        var store = new MemoryFileStore();
+        store.Add("d/p=1/a.parquet", shredded);
+        var only = new Apache.Arrow.Schema([id], null);
+        using (var stream = new MemoryStream())
+        {
+            using (var writer = ParquetWriter.Create(stream, only))
+            {
+                using var source = ParquetFile.Open(shredded);
+                using var ids = source.OpenReader(new ParquetReadOptions { Columns = ["id"], ViewTypes = false });
+                foreach (RecordBatch batch in ids.ReadBatches())
+                {
+                    using (batch) writer.Write(new RecordBatch(only, [batch.Column(0)], batch.Length));
+                }
+            }
+            store.Add("d/p=2/b.parquet", stream.ToArray());
+        }
+        // id > 500 of a numeric id, read again after converting where the file cannot filter exactly.
+        ScalarExpr filter = ScalarExpr.NewBinary(BinaryOp.Gt, ScalarExpr.NewColumn("id"), ScalarExpr.NewLiteral(LiteralValue.NewInt64(500)));
+        VariantField[] fields = [new VariantField("whole", "o", "$"), new VariantField("a", "o", "$.a", Int64Type.Default)];
+        var options = new ParquetReadOptions
+        {
+            Columns = ["id", "p"], VariantFields = fields, Filter = filter, FilterRows = true, RowIndexColumn = "row", ViewTypes = false,
+            MaxDegreeOfParallelism = threads,
+        };
+        using ParquetDataset dataset = ParquetDataset.Open("d/", new ParquetDatasetOptions
+        {
+            Store = store, SchemaMode = DatasetSchemaMode.UnionByName, FilePathColumn = "file", Partitioning = HivePartitioning.On,
+        });
+        using var reader = dataset.OpenReader(options);
+        Assert.Equal(["row", "id", "p", "whole", "a", "file"], reader.Schema.FieldsList.Select(static f => f.Name));
+        List<string> rows = [];
+        foreach (RecordBatch batch in reader.ReadBatches())
+        {
+            using (batch)
+            {
+                for (int i = 0; i < batch.Length; i++)
+                    rows.Add($"{Render(batch.Column("whole"), i)} | {Render(batch.Column("a"), i)} | {((StringArray)batch.Column("file")).GetString(i)}");
+            }
+        }
+        // The first file's rows as that file alone gives them, filtered alike; the second's variants null.
+        List<string> expected = [];
+        using (var file = ParquetFile.Open(shredded))
+        using (var alone = file.OpenReader(new ParquetReadOptions { Columns = [], VariantFields = fields, Filter = filter, FilterRows = true, ViewTypes = false }))
+        {
+            foreach (RecordBatch batch in alone.ReadBatches())
+            {
+                using (batch)
+                {
+                    for (int i = 0; i < batch.Length; i++) expected.Add($"{Render(batch.Column(0), i)} | {Render(batch.Column(1), i)} | d/p=1/a.parquet");
+                }
+            }
+        }
+        int second = rows.Count - expected.Count;
+        Assert.True(expected.Count > 0 && second > 0);
+        Assert.Equal(expected, rows.Take(expected.Count));
+        Assert.All(rows.Skip(expected.Count), static r => Assert.Equal("null | null | d/p=2/b.parquet", r));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    public void ValuesTakenOut_OfADataset_AreThoseOfEachFile(int threads)
+    {
+        // Files shredding "var" each its own way, read as one dataset: each file's values as that file alone gives them.
+        string[] files = ["case-083.parquet", "case-045.parquet", "case-126.parquet", "case-134.parquet", "case-136.parquet", "case-006.parquet", "case-131-INVALID.parquet"];
+        var store = new MemoryFileStore();
+        for (int i = 0; i < files.Length; i++) store.Add($"d/{i:D2}.parquet", File.ReadAllBytes(Corpus(files[i])));
+        string[] paths = ["$", "$.a", "$.b", "$['c']", "$[0]", "$[1]", "$.nowhere"];
+        VariantField[] fields = [.. paths.SelectMany((p, i) => Types.Select((t, j) => new VariantField($"f{i}_{j}", "var", p, t)))];
+        foreach (bool views in (bool[])[true, false])
+        {
+            var options = new ParquetReadOptions { Columns = [], VariantFields = fields, ViewTypes = views, MaxDegreeOfParallelism = threads };
+            List<string> expected = [];
+            foreach (string f in files)
+            {
+                using var file = ParquetFile.Open(Corpus(f));
+                using var reader = file.OpenReader(options);
+                foreach (RecordBatch batch in reader.ReadBatches())
+                {
+                    using (batch) expected.AddRange(Rows(batch));
+                }
+            }
+            using ParquetDataset dataset = ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = store, SchemaMode = DatasetSchemaMode.UnionByName });
+            using var taken = dataset.OpenReader(options);
+            Assert.Equal(fields.Select(static f => f.Name), taken.Schema.FieldsList.Select(static f => f.Name));
+            List<string> actual = [];
+            foreach (RecordBatch batch in taken.ReadBatches())
+            {
+                using (batch) actual.AddRange(Rows(batch));
+            }
+            Assert.NotEmpty(expected);
+            Assert.Equal(expected, actual);
+        }
+
+        static IEnumerable<string> Rows(RecordBatch batch) =>
+            Enumerable.Range(0, batch.Length).Select(i => string.Join(" | ", Enumerable.Range(0, batch.ColumnCount).Select(c => Render(batch.Column(c), i))));
+    }
+
+    [Fact]
+    public void ADatasetFileWithoutTheVariant_HoldsNulls_OrIsRefused()
+    {
+        // spark_shredded.o is an object shredding a: int64; the second file holds another column only.
+        var store = new MemoryFileStore();
+        store.Add("d/a.parquet", File.ReadAllBytes(Fixture("spark_shredded.parquet")));
+        var other = new Apache.Arrow.Schema([new Field("w", Int32Type.Default, true)], null);
+        using (var stream = new MemoryStream())
+        {
+            using (var writer = ParquetWriter.Create(stream, other))
+            {
+                writer.Write(new RecordBatch(other, [new Int32Array.Builder().Append(1).Append(2).Build(PooledArrowAllocator.Instance)], 2));
+            }
+            store.Add("d/b.parquet", stream.ToArray());
+        }
+        var options = new ParquetReadOptions { Columns = [], VariantFields = [new VariantField("a", "o", "$.a", Int64Type.Default)] };
+        long rows;
+        List<long?> first = [];
+        using (var file = ParquetFile.Open(Fixture("spark_shredded.parquet")))
+        using (var reader = file.OpenReader(options))
+        {
+            foreach (RecordBatch batch in reader.ReadBatches())
+            {
+                using (batch) first.AddRange((Int64Array)batch.Column(0));
+            }
+            rows = first.Count;
+        }
+        using (ParquetDataset union = ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = store, SchemaMode = DatasetSchemaMode.UnionByName }))
+        using (var reader = union.OpenReader(options))
+        {
+            List<long?> all = [];
+            foreach (RecordBatch batch in reader.ReadBatches())
+            {
+                using (batch) all.AddRange((Int64Array)batch.Column(0));
+            }
+            Assert.Equal([.. first, null, null], all);
+            Assert.Contains(first, static v => v is not null);
+        }
+        using ParquetDataset strict = ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = store });
+        using var refusing = strict.OpenReader(options);
+        var refused = Assert.Throws<ParquetFormatException>(() => refusing.ReadBatches().ToList());
+        Assert.Contains("b.parquet: the file has no column 'o', which the dataset reads", refused.Message);
+        Assert.True(rows > 0);
+
+        // A file holding 'o' as a plain group (no VARIANT annotation): its problem, named.
+        var plainType = new StructType([new Field("metadata", BinaryType.Default, false), new Field("value", BinaryType.Default, true)]);
+        var plain = new Apache.Arrow.Schema([new Field("o", plainType, true)], null);
+        var mixed = new MemoryFileStore();
+        mixed.Add("d/a.parquet", File.ReadAllBytes(Fixture("spark_shredded.parquet")));
+        using (var stream = new MemoryStream())
+        {
+            using (var writer = ParquetWriter.Create(stream, plain))
+            {
+                BinaryArray Binaries() => new BinaryArray.Builder().Append((byte[])[0x01, 0, 0]).Build(PooledArrowAllocator.Instance);
+                BinaryArray values = new BinaryArray.Builder().Append((byte[])[0x0C, 1]).Build(PooledArrowAllocator.Instance);
+                writer.Write(new RecordBatch(plain, [new StructArray(plainType, 1, [Binaries(), values], ArrowBuffer.Empty)], 1));
+            }
+            mixed.Add("d/b.parquet", stream.ToArray());
+        }
+        using ParquetDataset both = ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = mixed });
+        using var stored = both.OpenReader(options);
+        Assert.Contains("b.parquet: VariantFields: 'o' is not a VARIANT column", Assert.Throws<ParquetFormatException>(() => stored.ReadBatches().ToList()).Message);
     }
 
     [Fact]

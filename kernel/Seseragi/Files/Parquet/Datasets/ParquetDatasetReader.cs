@@ -6,6 +6,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Seseragi.Files.Parquet.Reading;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 
 namespace Kaminari.Seseragi.Files.Parquet;
@@ -82,6 +83,32 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
     private readonly ParquetReadOptions _options;
     private readonly DatasetShape _shape;                 // the columns, the filter's split and the batches' conversion
     private readonly bool[] _read;                        // the files a filter over partition columns leaves
+    private readonly (VariantField Field, DatasetShape.Made Made)[] _made; // the VariantFields, each file's reader taking them out
+
+    /// <summary>
+    /// The <see cref="ParquetReadOptions.VariantFields"/> checked against the dataset's columns: each from a VARIANT
+    /// column (taken out by each file's reader; a file lacking it lacks the field), not one the filter reads.
+    /// </summary>
+    /// <exception cref="ArgumentException">A field names no VARIANT column of the dataset, its path or type is refused, or the filter reads it.</exception>
+    private static (VariantField, DatasetShape.Made)[] Made(ParquetReadOptions options, Apache.Arrow.Schema columns)
+    {
+        if (options.VariantFields is not { Count: > 0 } fields) return [];
+        string[] filtered = options.Filter is { } filter ? [.. ScalarExprOps.collectColumns(filter)] : [];
+        List<(VariantField, DatasetShape.Made)> made = [];
+        foreach (VariantField f in fields)
+        {
+            ArgumentNullException.ThrowIfNull(f);
+            Field? source = columns.GetFieldByName(f.Column);
+            if (source is null) // a partition column cannot be a VARIANT (nor shadow one: partition values are no structs)
+                throw new ArgumentException($"VariantFields: the dataset has no column '{f.Column}' from files.", nameof(options));
+            if (source.Metadata?.GetValueOrDefault("ARROW:extension:name") != VariantReads.ExtensionName)
+                throw new ArgumentException($"VariantFields: '{f.Column}' is not a VARIANT column.", nameof(options));
+            if (filtered.Contains(f.Name))
+                throw new ArgumentException($"VariantFields: the filter reads '{f.Name}', which is taken out of a variant (filters read the dataset's columns).", nameof(options));
+            made.Add((f, new DatasetShape.Made(VariantReads.Output(f, options.ViewTypes).Field, f.Column)));
+        }
+        return [.. made];
+    }
 
     internal ParquetDatasetReader(ParquetDataset dataset, ParquetReadOptions options)
     {
@@ -90,14 +117,14 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
             throw new ArgumentException("Row groups are numbered per file: a dataset reads them all (select rows per file with ParquetDatasetFile.Rows).", nameof(options));
         if (options.Rows is not null)
             throw new ArgumentException("Rows are numbered per file: select them with ParquetDatasetFile.Rows.", nameof(options));
-        if (options.VariantFields is { Count: > 0 })
-            throw new ArgumentException("VariantFields are read from single files (ParquetFile.OpenReader), not from datasets.", nameof(options));
         if (options.Filter is { } given) options = options with { Filter = FilterShapes.normalize(given) };
         _dataset = dataset;
         _options = options;
-        _shape = new DatasetShape(dataset.Options, dataset.Partitions, dataset.PartitionField, dataset.ColumnsFor(options), dataset.Files,
+        Apache.Arrow.Schema columns = dataset.ColumnsFor(options);
+        _made = Made(options, columns);
+        _shape = new DatasetShape(dataset.Options, dataset.Partitions, dataset.PartitionField, columns, dataset.Files,
             options.Columns, options.ColumnPaths, options.Filter, options.FilterRows, options.RowIndexColumn, options.ViewTypes,
-            PathOf, static (message, inner) => new ParquetFormatException(message, inner));
+            PathOf, static (message, inner) => new ParquetFormatException(message, inner), [.. _made.Select(static m => m.Made)]);
         _read = _shape.Read;
         Schema = _shape.Output;
         FiltersExactly = _shape.FiltersExactly;
@@ -544,7 +571,13 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
     {
         try
         {
-            return file.Mapping(_options).Schema.FieldsList.ToDictionary(f => f.Name, StringComparer.Ordinal);
+            Dictionary<string, Field> has = file.Mapping(_options).Schema.FieldsList.ToDictionary(f => f.Name, StringComparer.Ordinal);
+            // The VariantFields of the variants the file has: its reader takes them out.
+            foreach (var (field, made) in _made)
+            {
+                if (has.ContainsKey(field.Column)) has[field.Name] = made.Field;
+            }
+            return has;
         }
         catch (ParquetFormatException e)
         {
@@ -558,11 +591,19 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
     {
         int variant = after ? 1 : 0;
         var (columns, paths) = shape.Lists[variant];
+        List<VariantField>? taken = null;
+        if (_made.Length > 0)
+        {
+            // The VariantFields the file's columns hold: taken out by its reader, not columns it reads.
+            taken = [.. _made.Select(static m => m.Field).Where(f => columns.Contains(f.Name))];
+            columns = [.. columns.Where(c => !taken.Any(f => f.Name == c))];
+        }
         try
         {
             var reader = new ParquetReader(file, _options with
             {
                 Columns = columns,
+                VariantFields = taken,
                 ColumnPaths = paths,
                 Rows = rows,
                 RowIndexColumn = _shape.NumbersColumn,
@@ -576,6 +617,11 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
         catch (ParquetFormatException e)
         {
             throw ParquetDataset.InFile(PathOf(index), e);
+        }
+        catch (ArgumentException e) when (taken is { Count: > 0 })
+        {
+            // A variant of the dataset that this file stores otherwise (not as a VARIANT): the file's problem.
+            throw ParquetDataset.InFile(PathOf(index), new ParquetFormatException(e.Message, e));
         }
     }
 

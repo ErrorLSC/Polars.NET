@@ -57,7 +57,7 @@ internal sealed class ReadNode
     /// values the column is, converted to the type (null: as variants), and the variant column it is taken from; its
     /// children are the leaves the path needs.
     /// </summary>
-    public (Kaminari.Sazanami.Variant.VariantPath Path, IArrowType? Type, string Column)? Extract { get; init; }
+    public (Kaminari.Sazanami.Variants.VariantPath Path, IArrowType? Type, string Column)? Extract { get; init; }
 
     public int ListSize => (Field.DataType as FixedSizeListType)?.ListSize ?? 0;
 

@@ -6,7 +6,7 @@ using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Geo;
 using Kaminari.Sazanami.Rows;
-using Kaminari.Sazanami.Variant;
+using Kaminari.Sazanami.Variants;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet;
@@ -246,6 +246,14 @@ public sealed class VariantGeoReadPathTests
         }
         Assert.Equal(["{\"a\":0}", "{\"a\":1}", "{\"a\":2}", "{\"a\":10}", "{\"a\":11}", "{\"a\":12}"], a);
         Assert.Equal([0.0, 1, 2, 10, 11, 12], x);
+        // Taken out of the variant by each file's reader, under the dataset's name.
+        using var taken = dataset.OpenReader(new ParquetReadOptions { Columns = [], VariantFields = [new VariantField("a", variant, "$.a", Int64Type.Default)] });
+        List<long?> values = [];
+        foreach (RecordBatch batch in taken.ReadBatches())
+        {
+            using (batch) values.AddRange((Int64Array)batch.Column("a"));
+        }
+        Assert.Equal([0L, 1, 2, 10, 11, 12], values);
     }
 
     [Fact]

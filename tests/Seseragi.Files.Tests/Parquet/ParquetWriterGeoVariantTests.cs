@@ -7,7 +7,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Geo;
-using Kaminari.Sazanami.Variant;
+using Kaminari.Sazanami.Variants;
 using Kaminari.Seseragi.Files.Parquet;
 
 namespace Seseragi.Files.Tests.Parquet;
@@ -135,11 +135,14 @@ public sealed class ParquetWriterGeoVariantTests : IDisposable
             string actual = reader.Schema.GetFieldByName("g").Metadata[GeoArrowWkb.MetadataKey];
             Assert.True(JsonNode.DeepEquals(JsonNode.Parse(readBack), JsonNode.Parse(actual)), actual);
         }
-        AssertStatistics(parquet, values, geography);
+        AssertStatistics(parquet, values, geography, spherical: metadata?.Contains("spherical") == true);
     }
 
-    /// <summary>Each row group: no min / max, the null count, a geometry's box and types (a geography's types alone) as the kernel bounds its values.</summary>
-    private static void AssertStatistics(ParquetFile parquet, byte[]?[] values, bool geography, int perGroup = 50)
+    /// <summary>
+    /// Each row group: no min / max, the null count, the box and types as the kernel bounds its values: a geometry's
+    /// planar box, a spherical geography's box on the sphere, other geographies' types alone.
+    /// </summary>
+    private static void AssertStatistics(ParquetFile parquet, byte[]?[] values, bool geography, int perGroup = 50, bool spherical = false)
     {
         for (int g = 0; g < parquet.Metadata.RowGroups.Count; g++)
         {
@@ -149,12 +152,16 @@ public sealed class ParquetWriterGeoVariantTests : IDisposable
             Assert.Null(chunk.Statistics.Max);
             Assert.Equal(group.Count(static v => v is null), chunk.Statistics.NullCount);
             var bounds = new GeoBoundsBuilder();
+            var sphere = new GeographyBoundsBuilder();
             foreach (byte[]? v in group)
             {
-                if (v is not null) bounds.Add(v);
+                if (v is null) continue;
+                bounds.Add(v);
+                sphere.Add(v);
             }
             ParquetGeospatialStatistics geo = chunk.Geospatial!;
-            Assert.Equal(geography ? null : bounds.Box, geo.BoundingBox);
+            Assert.Equal(!geography ? bounds.Box : spherical ? sphere.Box : null, geo.BoundingBox);
+            if (spherical && group.Any(static v => v is not null)) Assert.NotNull(geo.BoundingBox);
             Assert.Equal(bounds.Types, geo.Types);
             // No column index of bounds (their order is undefined): one of null pages only, for a chunk of nulls.
             Assert.True(parquet.Thrift.RowGroups[g].Columns[0].ColumnIndexOffset is null || group.All(static v => v is null));

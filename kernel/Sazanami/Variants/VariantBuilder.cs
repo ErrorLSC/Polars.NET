@@ -3,7 +3,7 @@ using System.Buffers.Binary;
 using System.Text;
 using Kaminari.Sazanami.Buffers;
 
-namespace Kaminari.Sazanami.Variant;
+namespace Kaminari.Sazanami.Variants;
 
 /// <summary>
 /// Writes values in the Parquet Variant binary encoding into native memory, against metadata the caller holds (field

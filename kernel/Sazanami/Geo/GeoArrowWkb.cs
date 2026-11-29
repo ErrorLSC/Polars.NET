@@ -50,6 +50,20 @@ public static class GeoArrowWkb
 
     private static readonly JsonWriterOptions WriterOptions = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
+    /// <summary>
+    /// The CRS of a Parquet GEOMETRY / GEOGRAPHY <c>crs</c>, as Arrow C++ maps it: none is OGC:CRS84; <c>srid:N</c>
+    /// an SRID (the prefix in any case: Spark writes <c>SRID:0</c>); a JSON object written inline that object
+    /// (PROJJSON); any other text a string (an authority code such as <c>EPSG:4326</c>). A <c>projjson:key</c> names
+    /// a key of the file's metadata, which only the file resolves: it is returned as text.
+    /// </summary>
+    public static GeoCrs FromParquet(string? crs) => crs switch
+    {
+        null or "" => GeoCrs.Crs84,
+        _ when crs.StartsWith("srid:", StringComparison.OrdinalIgnoreCase) => new(crs["srid:".Length..], GeoCrs.SridType),
+        _ when crs.TrimStart().StartsWith('{') && IsJson(crs) => new(crs, IsJson: true),
+        _ => new(crs),
+    };
+
     /// <summary>The extension metadata (compact JSON) of a CRS (null: not known) and edges (null: planar).</summary>
     public static string Metadata(GeoCrs? crs, string? edges)
     {

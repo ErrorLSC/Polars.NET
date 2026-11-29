@@ -113,6 +113,20 @@ public abstract unsafe class ColumnAccessor : IDisposable
         return (_nullBitmapPtr[bitIndex >> 3] & (1 << (bitIndex & 7))) == 0;
     }
 
+    /// <summary>
+    /// Whether values read through this accessor point into the batch (<see cref="Kaminari.Sazanami.Variants.Variant"/>,
+    /// <see cref="Kaminari.Sazanami.Geo.Wkb"/>): the batch must then live while its rows are read.
+    /// </summary>
+    public virtual bool Borrows => false;
+
+    /// <summary>
+    /// Keeps the values read that point into the batch readable after it is freed (each column's copied once); without
+    /// this, disposing the accessor leaves reading them to throw.
+    /// </summary>
+    public virtual void KeepValues()
+    {
+    }
+
     public virtual void Dispose()
     {
         _nullBitmapHandle.Dispose();
@@ -189,6 +203,13 @@ public static class ColumnAccessorFactory
                 ? new WideIntegerAccessor<Int128>(WideIntegers.KindOf(field) == WideIntegers.Unsigned)
                 : new WideIntegerAccessor<UInt128>(WideIntegers.KindOf(field) == WideIntegers.Unsigned);
         }
+
+        // Values of their own: a Variant (also as JSON text) and a geometry.
+        if (effectiveType == typeof(Kaminari.Sazanami.Variants.Variant)) return new VariantAccessor(field);
+        if (effectiveType == typeof(Kaminari.Sazanami.Geo.Wkb)) return new WkbAccessor(field);
+        if (effectiveType == typeof(string) && field.DataType is StructType
+            && field.Metadata?.GetValueOrDefault("ARROW:extension:name") == "arrow.parquet.variant")
+            return new VariantJsonAccessor(field);
 
         if (field.DataType is NullType)
         {

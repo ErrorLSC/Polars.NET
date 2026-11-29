@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Globalization;
 
-namespace Kaminari.Sazanami.Variant;
+namespace Kaminari.Sazanami.Variants;
 
 /// <summary>
 /// The metadata of a value in the Parquet Variant binary encoding (Delta's <c>variantType</c>, Iceberg v3's variant):

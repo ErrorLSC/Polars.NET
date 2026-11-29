@@ -1,6 +1,6 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using Kaminari.Sazanami.Variant;
+using Kaminari.Sazanami.Variants;
 
 namespace Kaminari.Seseragi.Files.Parquet.Writing;
 
