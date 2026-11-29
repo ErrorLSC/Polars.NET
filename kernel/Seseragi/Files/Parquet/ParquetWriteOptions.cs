@@ -106,7 +106,8 @@ public sealed record ParquetWriteOptions
     /// (from one batch to the next, until <see cref="ParquetWriter.EndRowGroup"/> starts over), values compared as
     /// Arrow orders them (numbers by value, NaN above every number; strings and binary by their bytes; dictionary
     /// values by their values). The first row out of order fails the write and gives the file up, naming the row,
-    /// the key and both values. Off by default.
+    /// the key and both values. NaN is above every number in either direction, as Polars, DuckDB and Spark sort it
+    /// (pyarrow sorts it beside the nulls). Off by default.
     /// </summary>
     public bool VerifySortingColumns { get; init; }
 

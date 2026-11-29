@@ -103,6 +103,29 @@ public sealed record ParquetReadOptions
     /// <summary>Whether to check the CRC32 of every page that carries one (a mismatch is an error).</summary>
     public bool VerifyChecksums { get; init; }
 
+    /// <summary>
+    /// Whether the rows of each row group that declares an order (<see cref="ParquetRowGroup.SortingColumns"/>) are
+    /// checked to follow it, as <see cref="ParquetWriteOptions.VerifySortingColumns"/> checks them when writing: each
+    /// row read against the one read before it in its row group, values compared as Arrow orders them (numbers by value,
+    /// NaN above every number; strings and binary by their bytes; dictionary values by their values). The first row
+    /// out of order fails the read, naming the row group, the row (numbered in its row group), the key and both values.
+    /// Off by default: readers that use declarations believe them (Polars marks the first key's column sorted).
+    /// </summary>
+    /// <remarks>
+    /// The rows checked are the rows read: with <see cref="Rows"/>, page pruning or <see cref="FilterRows"/> they are
+    /// some of the row group's, which still follow its order when it holds, and the others are not read to check them.
+    /// Key columns not selected are read for the check and left out of the batches. Keys whose values have no order
+    /// here end the keys checked (the declaration's keys before them still are): INT96 and INTERVAL values, fields in a
+    /// list, a map or a variant, columns the file lacks or whose key was not given, and a key named twice. Row groups
+    /// without a declaration are not checked, nor the order of row groups among themselves (see
+    /// <see cref="ParquetMetadata.FileOrder"/>).
+    /// NaN is above every number in either direction, as Polars, DuckDB and Spark sort it: descending it comes first.
+    /// pyarrow sorts NaN beside the nulls instead, so its float keys holding NaN, sorted descending or with nulls first,
+    /// fail the check. With <see cref="FilterRows"/> and <see cref="MaxRows"/>, the rows a row group's filter keeps are
+    /// checked whole, also those after the last row delivered.
+    /// </remarks>
+    public bool VerifySortingColumns { get; init; }
+
     /// <summary>Whether unannotated BYTE_ARRAY columns are read as strings (as old Impala and Hive files need).</summary>
     public bool BinaryAsString { get; init; }
 

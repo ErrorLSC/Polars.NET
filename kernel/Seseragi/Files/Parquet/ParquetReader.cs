@@ -38,7 +38,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     private readonly ParquetReadOptions _options;
     private readonly ColumnMapping[] _columns;
     private readonly ReadNode[] _leaves;  // every leaf read, in column order: one column chunk each
-    private readonly ColumnSet _projected;           // the columns delivered
+    private readonly ColumnSet _read;                // the columns delivered, then the key columns read only to check orders
+    private readonly int _hidden;                    // how many of those key columns (left out of the batches)
+    private readonly Dictionary<int, RowGroupOrder>? _orders; // with VerifySortingColumns: the keys checked per row group declaring an order
     private readonly LateFilter? _late;              // with FilterRows: the filter's program and the columns it reads
     private readonly int[] _candidates;              // the row groups to read, in order, after pruning by their statistics
     private readonly Pruning.PruneNode? _pruning;    // the compiled filter, when it can rule something out
@@ -83,9 +85,6 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         var (_, all) = file.Mapping(options);
         selection ??= Selection.Of(all, options);
         ColumnSelection = selection;
-        _columns = selection.Projected.Columns;
-        _projected = selection.Projected;
-        _leaves = _projected.Leaves;
         if (options.Reading is ChunkReading.Auto or ChunkReading.Slice && file.Source is ILocalSource local && local.TryGetMemory(out ReadOnlyMemory<byte> memory))
             _memory = memory;
         _fetch = options.Reading switch
@@ -114,6 +113,14 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         }
         if (_pruning is { } pruning)
             rowGroups = [.. rowGroups.Where(g => (pruning.Evaluate(new Pruning.RowGroupStatistics(file.Thrift.RowGroups[g])) & Pruning.Outcomes.True) != 0)];
+        // The columns read: the selection's, then the key columns of declared orders it lacks (per reader, not in the
+        // selection a dataset shares: declarations differ from file to file).
+        ColumnMapping[] hidden = [];
+        if (options.VerifySortingColumns) (_orders, hidden) = SortingChecks.Plan(file.Thrift, all, selection.Projected.Columns, rowGroups);
+        _hidden = hidden.Length;
+        _read = hidden.Length == 0 ? selection.Projected : new ColumnSet([.. selection.Projected.Columns, .. hidden]);
+        _columns = _read.Columns;
+        _leaves = _read.Leaves;
         FiltersExactly = options.FilterRows;
         if (options.FilterRows && options.Filter is { } rowFilter)
         {
@@ -681,9 +688,10 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <summary>Reads and decodes a whole row group (the unit parallel reading schedules), its columns side by side when asked.</summary>
     private async Task<RecordBatch[]> DecodeRowGroupAsync(ReadUnit unit, bool useAsync, bool parallel, CancellationToken cancellationToken)
     {
-        if (_late is not null) return await DecodeFilteredAsync(_late, unit, useAsync, parallel, cancellationToken).ConfigureAwait(false);
-        using Decoded decoded = await DecodeSetAsync(_projected, unit.Group, unit.Rows, useAsync, parallel, cancellationToken).ConfigureAwait(false);
-        return Assemble(decoded, unit.FirstRow);
+        using RowGroupOrderCheck? check = _orders?.GetValueOrDefault(unit.Group) is { } order ? new RowGroupOrderCheck(order, unit.Group) : null;
+        if (_late is not null) return await DecodeFilteredAsync(_late, unit, check, useAsync, parallel, cancellationToken).ConfigureAwait(false);
+        using Decoded decoded = await DecodeSetAsync(_read, unit.Group, unit.Rows, useAsync, parallel, cancellationToken).ConfigureAwait(false);
+        return Assemble(decoded, unit.FirstRow, check);
     }
 
     /// <inheritdoc cref="DecodeRowGroupAsync(ReadUnit, bool, bool, CancellationToken)"/>
@@ -696,7 +704,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// </summary>
     internal IEnumerable<RecordBatch> Decode(int g, RowGroupChunks? chunks, IReadOnlyList<(long Start, long Count)>? ranges = null)
     {
-        using Decoded decoded = DecodeColumnsAsync(_projected, g, chunks, ranges, parallel: false, default).GetAwaiter().GetResult();
+        using Decoded decoded = DecodeColumnsAsync(_read, g, chunks, ranges, parallel: false, default).GetAwaiter().GetResult();
         return Hand(Assemble(decoded, 0));
     }
 
@@ -755,18 +763,44 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         }
     }
 
-    /// <summary>The decoded batches of the selected columns as record batches (with the row index column when asked).</summary>
-    private RecordBatch[] Assemble(Decoded decoded, long firstRow)
+    /// <summary>
+    /// The decoded batches of the selected columns as record batches (with the row index column when asked), their
+    /// rows checked by <paramref name="check"/> first when there is one (the key columns read only for it then dropped).
+    /// </summary>
+    private RecordBatch[] Assemble(Decoded decoded, long firstRow, RowGroupOrderCheck? check = null)
     {
         var batches = new RecordBatch[decoded.Batches];
-        for (int b = 0; b < batches.Length; b++)
+        int b = 0;
+        try
         {
-            int batch = b;
-            IArrowArray[] columns = [.. Enumerable.Range(0, decoded.Columns.Length).Select(c => decoded.Take(c, batch))];
-            if (_options.RowIndexColumn is not null) columns = [RowIndex(decoded.Rows[b], firstRow + _options.RowIndexOffset, decoded.Lengths[b]), .. columns];
-            batches[b] = new RecordBatch(Schema, columns, decoded.Lengths[b]);
+            for (; b < batches.Length; b++)
+            {
+                IArrowArray[] columns = new IArrowArray[decoded.Columns.Length];
+                for (int c = 0; c < columns.Length; c++) columns[c] = decoded.Take(c, b);
+                try
+                {
+                    check?.Check(columns, 0, decoded.Lengths[b], decoded.Rows[b], null);
+                }
+                catch
+                {
+                    foreach (IArrowArray column in columns) column.Dispose();
+                    throw;
+                }
+                if (_hidden > 0)
+                {
+                    foreach (IArrowArray column in columns.AsSpan(columns.Length - _hidden)) column.Dispose();
+                    columns = columns[..^_hidden];
+                }
+                if (_options.RowIndexColumn is not null) columns = [RowIndex(decoded.Rows[b], firstRow + _options.RowIndexOffset, decoded.Lengths[b]), .. columns];
+                batches[b] = new RecordBatch(Schema, columns, decoded.Lengths[b]);
+            }
+            return batches;
         }
-        return batches;
+        catch
+        {
+            for (int i = 0; i < b; i++) batches[i].Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -774,7 +808,8 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// the filter evaluated batch by batch, then the selected columns for the rows it keeps, densely (the same batches,
     /// filtered) or sparsely (only those rows, read by ranges).
     /// </summary>
-    private async Task<RecordBatch[]> DecodeFilteredAsync(LateFilter late, ReadUnit unit, bool useAsync, bool parallel, CancellationToken cancellationToken)
+    private async Task<RecordBatch[]> DecodeFilteredAsync(LateFilter late, ReadUnit unit, RowGroupOrderCheck? check, bool useAsync, bool parallel,
+        CancellationToken cancellationToken)
     {
         using Decoded predicates = await DecodeSetAsync(late.Predicates, unit.Group, unit.Rows, useAsync, parallel, cancellationToken,
             dictionaries: late.DictionaryLeaves).ConfigureAwait(false);
@@ -803,8 +838,8 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         if (mode == LateMaterialization.Sparse)
         {
             Interlocked.Increment(ref _sparseUnits);
-            using Decoded rows = await DecodeSetAsync(_projected, unit.Group, Selected(predicates.Rows, masks), useAsync, parallel, cancellationToken).ConfigureAwait(false);
-            return Assemble(rows, unit.FirstRow);
+            using Decoded rows = await DecodeSetAsync(_read, unit.Group, Selected(predicates.Rows, masks), useAsync, parallel, cancellationToken).ConfigureAwait(false);
+            return Assemble(rows, unit.FirstRow, check);
         }
 
         bool masked = mode == LateMaterialization.Masked;
@@ -840,6 +875,13 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                             ? late.Reuse[c] >= 0 ? predicates.Take(late.Reuse[c], b) : others.Take(late.RemainingIndex[c], b)
                             : ArrowFilter.Filter(source!, masks[b]);
                         columns.Add(late.Reuse[c] >= 0 ? Undictionary(column, _columns[c].Field.DataType) : column);
+                    }
+                    // The rows kept, as delivered (whichever way the others were read).
+                    check?.Check(columns, _options.RowIndexColumn is null ? 0 : 1, kept[b], predicates.Rows[b], all ? null : masks[b]);
+                    if (_hidden > 0)
+                    {
+                        for (int c = columns.Count - _hidden; c < columns.Count; c++) columns[c].Dispose();
+                        columns.RemoveRange(columns.Count - _hidden, _hidden);
                     }
                 }
                 catch
@@ -1467,7 +1509,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     }
 
     /// <summary>Reads the selected column chunks of a row group, coalescing nearby ones into one read.</summary>
-    internal ValueTask<RowGroupChunks> Fetch(int g, bool useAsync, CancellationToken ct) => Fetch(_projected, g, null, useAsync, ct);
+    internal ValueTask<RowGroupChunks> Fetch(int g, bool useAsync, CancellationToken ct) => Fetch(_read, g, null, useAsync, ct);
 
     /// <summary>
     /// Reads the selected column chunks of a row group, coalescing nearby ones into one read; where rows are skipped and
