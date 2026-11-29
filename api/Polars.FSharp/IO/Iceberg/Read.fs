@@ -1,0 +1,66 @@
+namespace Polars.FSharp
+
+open System
+open Polars.NET.Core.Iceberg
+
+[<AutoOpen>]
+module IcebergRead =
+    type LazyFrame with
+        /// <summary>
+        /// Create a LazyFrame by scanning an Apache Iceberg table (format versions 1 to 3), read by Polars.NET's own
+        /// Iceberg and Parquet readers: columns matched by field id (through the table's name mapping for files written
+        /// without ids), position deletes, deletion vectors and equality deletes applied, a column a file lacks read as its
+        /// initial default. The snapshot is chosen when the frame is made; each query reads only the columns and leading
+        /// rows it uses. Tables whose data files are Avro or ORC are not read yet.
+        /// </summary>
+        /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files
+        /// (<c>…/metadata/v3.metadata.json</c>, as a catalog names it). For a directory the current metadata is found as
+        /// Iceberg's Hadoop tables find it: <c>metadata/version-hint.text</c>, else the highest <c>vN.metadata.json</c>.</param>
+        /// <param name="snapshotId">The snapshot to read; the current one when omitted.</param>
+        /// <param name="reference">The branch or tag whose snapshot to read. A branch is read in the table's current
+        /// schema, a tag (like a snapshot or a time) in its snapshot's.</param>
+        /// <param name="asOf">Read the snapshot that was current at this time.</param>
+        /// <param name="includePathColumn">Adds a last column of this name holding each row's data file, as the table's
+        /// manifests name it (Spark's <c>_file</c>).</param>
+        /// <param name="cloudOptions">Options for cloud storage authentication (AWS S3, Azure, GCP, etc).</param>
+        /// <returns>A new LazyFrame.</returns>
+        static member ScanIceberg(
+            location: string,
+            ?snapshotId: int64,
+            ?reference: string,
+            ?asOf: DateTimeOffset,
+            ?includePathColumn: string,
+            ?cloudOptions: CloudOptions
+        ) : LazyFrame =
+            let cloud = CloudOptions.ToCloudArgs cloudOptions
+            let h =
+                IcebergKernelScan.Scan(
+                    location,
+                    Option.toNullable snapshotId,
+                    Option.toObj reference,
+                    Option.toNullable asOf,
+                    Option.toObj includePathColumn,
+                    cloud)
+            new LazyFrame(h)
+
+    type DataFrame with
+        /// <summary>
+        /// Read an Apache Iceberg table into a new DataFrame (see <c>LazyFrame.ScanIceberg</c>).
+        /// </summary>
+        static member ReadIceberg(
+            location: string,
+            ?snapshotId: int64,
+            ?reference: string,
+            ?asOf: DateTimeOffset,
+            ?includePathColumn: string,
+            ?cloudOptions: CloudOptions
+        ) : DataFrame =
+            use lf =
+                LazyFrame.ScanIceberg(
+                    location,
+                    ?snapshotId = snapshotId,
+                    ?reference = reference,
+                    ?asOf = asOf,
+                    ?includePathColumn = includePathColumn,
+                    ?cloudOptions = cloudOptions)
+            lf.CollectEagerRead()

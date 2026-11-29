@@ -1,3 +1,4 @@
+#nullable enable
 using System.Buffers.Binary;
 using System.Globalization;
 using System.Numerics;
@@ -80,6 +81,8 @@ internal static class IcebergRows
             Time64Array a => "t:" + Micros(a.Values[i], ((Time64Type)a.Data.DataType).Unit),
             StringArray a => "s:" + Convert.ToHexStringLower(a.GetBytes(i)),
             StringViewArray a => "s:" + Convert.ToHexStringLower(a.GetBytes(i)),
+            LargeStringArray a => "s:" + Convert.ToHexStringLower(a.GetBytes(i)),
+            LargeBinaryArray a => "b:" + Convert.ToHexStringLower(a.GetBytes(i)),
             BinaryViewArray a => "b:" + Convert.ToHexStringLower(a.GetBytes(i)),
             FixedSizeBinaryArray a => "b:" + Convert.ToHexStringLower(a.GetBytes(i)),
             BinaryArray a => "b:" + Convert.ToHexStringLower(a.GetBytes(i)),
@@ -87,6 +90,7 @@ internal static class IcebergRows
             MapArray m => "{" + string.Join(",", Enumerable.Range(m.ValueOffsets[i], m.ValueOffsets[i + 1] - m.ValueOffsets[i])
                 .Select(k => (Key: Value(m.Keys, k), Value: Value(m.Values, k))).OrderBy(e => e.Key, StringComparer.Ordinal).Select(e => $"{e.Key}=>{e.Value}")) + "}",
             ListArray l => "[" + string.Join(",", Enumerable.Range(l.ValueOffsets[i], l.ValueOffsets[i + 1] - l.ValueOffsets[i]).Select(k => Value(l.Values, k))) + "]",
+            LargeListArray l => "[" + string.Join(",", Enumerable.Range((int)l.ValueOffsets[i], (int)(l.ValueOffsets[i + 1] - l.ValueOffsets[i])).Select(k => Value(l.Values, k))) + "]",
             _ => throw new NotSupportedException($"No rendering for {array.Data.DataType.Name}."),
         };
     }

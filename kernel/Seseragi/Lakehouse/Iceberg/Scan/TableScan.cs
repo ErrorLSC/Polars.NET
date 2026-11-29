@@ -174,9 +174,11 @@ internal sealed class TableScan
     /// <summary>
     /// The dataset options the data files are read with: the rows' schema, columns matched by field id (by name
     /// through the table's name mapping for files written without ids), a column a file lacks read as its
-    /// <c>initial-default</c> or null.
+    /// <c>initial-default</c> or null; with <paramref name="pathColumn"/>, a last string column of that name holding
+    /// each row's data file path as the manifests name it (Spark's <c>_file</c>), which <see cref="DatasetFiles"/> gives.
     /// </summary>
-    public ParquetDatasetOptions DatasetOptions(IFileStore? store) => new()
+    /// <exception cref="IcebergException">The table has a column named <paramref name="pathColumn"/>.</exception>
+    public ParquetDatasetOptions DatasetOptions(IFileStore? store, string? pathColumn = null) => new()
     {
         Store = store,
         Schema = ArrowSchema,
@@ -185,30 +187,51 @@ internal sealed class TableScan
         AllowMissingColumns = true,
         Defaults = IcebergDefaults.Initial(Schema),
         Partitioning = HivePartitioning.Off,
+        PartitionSchema = pathColumn is null ? null : new Apache.Arrow.Schema([new Apache.Arrow.Field(CheckPathColumn(pathColumn), Apache.Arrow.Types.StringType.Default, nullable: false)], null),
     };
+
+    private string CheckPathColumn(string pathColumn)
+    {
+        if (Schema.Fields.Any(f => f.Name == pathColumn))
+            throw new IcebergException($"The table has a column named '{pathColumn}': name the path column otherwise.");
+        return pathColumn;
+    }
+
+    /// <summary>Checks that every data file is one this kernel reads (Parquet).</summary>
+    /// <exception cref="IcebergException">A data file is not Parquet (Avro and ORC data files are not read yet).</exception>
+    public void CheckDataFormats()
+    {
+        foreach (ScanTask task in Tasks)
+        {
+            ContentFile file = task.File;
+            if (!file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
+                throw new IcebergException($"The data file '{file.FilePath}' is {file.FileFormat}: this kernel reads Iceberg tables whose data files are Parquet "
+                                           + "(rewrite the table's data as Parquet, or set write.format.default to parquet for new data).");
+        }
+    }
 
     /// <summary>
     /// The data files as dataset files at the paths <paramref name="resolve"/> gives their table paths, with their
-    /// identity partition values, the rows their position deletes and deletion vectors keep (delete files read through
-    /// <paramref name="fileSystem"/>) and the rows their equality deletes leave out (read from <paramref name="store"/>).
-    /// Dispose the result after the read.
+    /// identity partition values, the rows their position deletes and deletion vectors keep and the rows their equality
+    /// deletes leave out: delete files are read from the data files' store <paramref name="store"/> (null: the local
+    /// file system), at the paths <paramref name="resolve"/> gives. With <paramref name="pathColumn"/> (as given to
+    /// <see cref="DatasetOptions"/>), each file's path as the manifests name it. Dispose the result after the read.
     /// </summary>
     /// <exception cref="IcebergException">A data file is not Parquet (Avro and ORC data files are not read yet), or a delete file cannot be read.</exception>
-    public ScanFiles DatasetFiles(IFileSystem fileSystem, IFileStore? store, Func<string, string> resolve)
+    public ScanFiles DatasetFiles(IFileStore? store, Func<string, string> resolve, string? pathColumn = null)
     {
+        CheckDataFormats();
         var files = new ParquetDatasetFile[Tasks.Count];
-        var deletes = new PositionDeletes(fileSystem);
+        var deletes = new PositionDeletes(store, resolve);
         var equality = new EqualityDeletes(this, store, resolve);
         try
         {
             for (int i = 0; i < files.Length; i++)
             {
                 ContentFile file = Tasks[i].File;
-                if (!file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
-                    throw new IcebergException($"The data file '{file.FilePath}' is {file.FileFormat}: this kernel reads Iceberg tables whose data files are Parquet "
-                                               + "(rewrite the table's data as Parquet, or set write.format.default to parquet for new data).");
                 List<ColumnDefault> identity = IcebergDefaults.Identity(file, Metadata.Spec(file.SpecId), Schema);
-                files[i] = new ParquetDatasetFile(resolve(file.FilePath), file.FileSizeInBytes, Rows: deletes.Kept(Tasks[i]), Defaults: identity.Count > 0 ? identity : null)
+                Dictionary<string, object?>? path = pathColumn is null ? null : new(StringComparer.Ordinal) { [pathColumn] = file.FilePath };
+                files[i] = new ParquetDatasetFile(resolve(file.FilePath), file.FileSizeInBytes, path, Rows: deletes.Kept(Tasks[i]), Defaults: identity.Count > 0 ? identity : null)
                 {
                     Exclude = equality.For(Tasks[i]),
                 };

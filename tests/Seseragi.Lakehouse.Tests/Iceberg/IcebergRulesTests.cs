@@ -213,6 +213,8 @@ public sealed class IcebergRulesTests
     [InlineData("checksum", "fails its checksum")]
     [InlineData("magic", "does not start with the magic number of deletion-vector-v1")]
     [InlineData("length", "does not match its size")]
+    [InlineData("truncated", "the Puffin file ends before the vector does")]
+    [InlineData("missing", "the Puffin file does not exist")]
     public void DamagedDeletionVectorsAreRefused(string damage, string message)
     {
         (TableScan scan, var dataset) = IcebergReadTests.Open("del_mor_v3", SnapshotSelector.Current);
@@ -227,13 +229,15 @@ public sealed class IcebergRulesTests
             case "checksum": bytes[at + 12] ^= 0x01; break;   // inside the bitmap
             case "magic": bytes[at + 4] ^= 0xFF; break;
             case "length": bytes[at + 3] ^= 0x01; break;
+            case "truncated": bytes = bytes[..(at + 10)]; break;
         }
         File.WriteAllBytes(copy, bytes);
-        var deletes = new PositionDeletes(new LocalFileSystem(Path.GetDirectoryName(copy)!));
+        if (damage == "missing") File.Delete(copy);
+        var deletes = new PositionDeletes(null, static path => path);
         var error = Assert.Throws<IcebergException>(() => deletes.ReadVector(vector with { FilePath = copy }));
         Assert.Contains(message, error.Message);
         // Undamaged, it reads.
-        using var bitmap = new PositionDeletes(IcebergCorpus.Storage("del_mor_v3")).ReadVector(vector);
+        using var bitmap = new PositionDeletes(new Kaminari.Seseragi.Files.IO.LocalFileStore(), IcebergCorpus.Map).ReadVector(vector);
         Assert.True(bitmap.Cardinality > 0);
     }
 

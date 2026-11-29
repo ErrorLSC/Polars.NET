@@ -1,3 +1,4 @@
+#nullable enable
 using System.Buffers;
 using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Engine;

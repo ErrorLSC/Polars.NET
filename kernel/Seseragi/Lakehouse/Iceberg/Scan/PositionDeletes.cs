@@ -4,8 +4,9 @@ using Apache.Arrow;
 using Kaminari.Sazanami.Bitmaps;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Rows;
+using Kaminari.Seseragi.Files;
+using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet;
-using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
@@ -13,10 +14,14 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 /// <summary>
 /// The rows of data files that position deletes remove: position delete files (Parquet, <c>file_path</c> and
 /// <c>pos</c>; each read once and kept by data file) and deletion vectors (a <c>deletion-vector-v1</c> blob of a
-/// Puffin file: its length and magic, a portable 64-bit Roaring bitmap, its CRC-32).
+/// Puffin file: its length and magic, a portable 64-bit Roaring bitmap, its CRC-32). Delete files are read from the
+/// store the data files are read from (null: the local file system), at the paths <c>resolve</c> gives their table
+/// paths; the <c>file_path</c> they hold is the data file's table path, as the manifests name it.
 /// </summary>
-internal sealed class PositionDeletes(IFileSystem fileSystem)
+internal sealed class PositionDeletes(IFileStore? store, Func<string, string> resolve)
 {
+    private readonly IFileStore _store = store ?? new LocalFileStore();
+
     /// <summary>The magic number of a deletion vector blob.</summary>
     private static ReadOnlySpan<byte> Magic => [0xD1, 0xD3, 0x39, 0x64];
 
@@ -55,9 +60,11 @@ internal sealed class PositionDeletes(IFileSystem fileSystem)
         if (!file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
             throw new IcebergException($"The position delete file '{file.FilePath}' is {file.FileFormat}: this kernel reads Parquet delete files.");
         Dictionary<string, List<long>> byFile = new(StringComparer.Ordinal);
+        IRandomAccess? source = null;
         try
         {
-            using ParquetFile parquet = ParquetFile.Open(new FileSystemRandomAccess(fileSystem, file.FilePath, file.FileSizeInBytes));
+            source = Open(file);
+            using ParquetFile parquet = ParquetFile.Open(source);
             using ParquetReader reader = parquet.OpenReader(new ParquetReadOptions { Columns = ["file_path", "pos"], ViewTypes = false, MaxDegreeOfParallelism = 1 });
             foreach (RecordBatch batch in reader.ReadBatches())
             {
@@ -78,6 +85,10 @@ internal sealed class PositionDeletes(IFileSystem fileSystem)
         {
             throw new IcebergException($"The position delete file '{file.FilePath}' cannot be read: {e.Message}", e);
         }
+        finally
+        {
+            Close(source);
+        }
         lock (_files) _files[file.FilePath] = byFile;
         return byFile;
     }
@@ -91,8 +102,25 @@ internal sealed class PositionDeletes(IFileSystem fileSystem)
         if (size is < 12 or > int.MaxValue) throw new IcebergException($"{where} has a content size of {size} bytes, which no vector has.");
         using var buffer = new NativeBufferWriter((int)size);
         Span<byte> blob = buffer.GetSpan((int)size)[..(int)size];
-        int read = fileSystem.ReadRange(vector.FilePath, offset, blob);
-        if (read < 0) throw new IcebergException($"{where}: the Puffin file does not exist.");
+        int read;
+        IRandomAccess? source = null;
+        try
+        {
+            source = Open(vector);
+            read = offset + size > source.Length ? -1 : source.ReadAt(offset, blob);
+        }
+        catch (FileNotFoundException)
+        {
+            throw new IcebergException($"{where}: the Puffin file does not exist.");
+        }
+        catch (IOException e)
+        {
+            throw new IcebergException($"{where} cannot be read: {e.Message}", e);
+        }
+        finally
+        {
+            Close(source);
+        }
         if (read < size) throw new IcebergException($"{where}: the Puffin file ends before the vector does.");
         // The length of the magic and the vector (big-endian), the magic, the vector, the CRC-32 of magic and vector (big-endian).
         int length = BinaryPrimitives.ReadInt32BigEndian(blob);
@@ -109,5 +137,14 @@ internal sealed class PositionDeletes(IFileSystem fileSystem)
         {
             throw new IcebergException($"{where} is not a valid Roaring bitmap: {e.Message}", e);
         }
+    }
+
+    /// <summary>Opens a delete file at its size from the manifest.</summary>
+    private IRandomAccess Open(ContentFile file) => DatasetFiles.Sync(_store.OpenAsync(new StoredFile(resolve(file.FilePath), file.FileSizeInBytes)));
+
+    private static void Close(IRandomAccess? source)
+    {
+        if (source is IAsyncDisposable asyncDisposable) asyncDisposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        else (source as IDisposable)?.Dispose();
     }
 }
