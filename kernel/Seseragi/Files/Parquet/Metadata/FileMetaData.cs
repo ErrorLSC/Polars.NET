@@ -89,7 +89,7 @@ internal sealed class FileMetaData
             ColumnOrders = orders,
             EncryptionAlgorithm = encryption,
             FooterSigningKeyMetadata = signing,
-            Shape = interner?.Shape(schema, ArrowMapping.ArrowSchemaValue(keyValues)),
+            Shape = interner?.Shape(schema, ArrowMapping.ArrowSchemaValue(keyValues), keyValues),
         };
     }
 

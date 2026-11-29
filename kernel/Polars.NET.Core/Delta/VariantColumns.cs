@@ -3,7 +3,7 @@ using System.Buffers;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
-using Kaminari.Seseragi.Lakehouse.Variant;
+using Kaminari.Sazanami.Variant;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;

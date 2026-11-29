@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Kaminari.Sazanami.Geo;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 
 namespace Kaminari.Seseragi.Files.Parquet;
@@ -35,11 +36,34 @@ public enum ParquetTimeUnit
 /// <param name="IsTime">Whether the leaf is annotated as a time of day (TIME).</param>
 /// <param name="Annotation">The logical type of an annotated node this model names no flag for (UUID, FLOAT16,
 /// INTERVAL, GEOMETRY, …), by its Thrift name; null otherwise.</param>
+/// <param name="Geo">The parameters of a GEOMETRY or GEOGRAPHY leaf; null otherwise.</param>
 public sealed record ParquetSchemaElement(
     string Name, int? PhysicalType, int? Repetition, int ChildCount, int? TypeLength, int? DecimalScale, ParquetTimeUnit? TimeUnit,
     int? FieldId = null, int? IntBitWidth = null, int? DecimalPrecision = null, bool IsDate = false, bool IsVariant = false,
     bool IsString = false, bool IsList = false, bool IsMap = false, bool IsUnsigned = false, bool IsAdjustedToUtc = true,
-    bool IsTime = false, string? Annotation = null);
+    bool IsTime = false, string? Annotation = null, ParquetGeoType? Geo = null);
+
+/// <summary>How a GEOGRAPHY column's edges run between its vertices (Parquet's <c>EdgeInterpolationAlgorithm</c>).</summary>
+public enum ParquetEdgeInterpolation
+{
+    /// <summary>Great-circle arcs on a sphere.</summary>
+    Spherical,
+    /// <summary>Geodesics on the ellipsoid by Vincenty's formulae.</summary>
+    Vincenty,
+    /// <summary>Thomas' approximation of geodesics.</summary>
+    Thomas,
+    /// <summary>Andoyer's approximation of geodesics.</summary>
+    Andoyer,
+    /// <summary>Exact geodesics (Karney).</summary>
+    Karney,
+}
+
+/// <summary>A GEOMETRY or GEOGRAPHY annotation: well-known binary geometries in a coordinate reference system.</summary>
+/// <param name="IsGeography">GEOGRAPHY (edges on the sphere or ellipsoid) rather than GEOMETRY (planar edges).</param>
+/// <param name="Crs">The <c>crs</c> parameter as written (for example <c>srid:5070</c> or <c>projjson:key</c>); null
+/// when it names none, which means OGC:CRS84.</param>
+/// <param name="Edges">A geography's edge interpolation (spherical when it names none); null for a geometry.</param>
+public sealed record ParquetGeoType(bool IsGeography, string? Crs, ParquetEdgeInterpolation? Edges);
 
 /// <summary>The statistics of one column chunk: the raw PLAIN-encoded bounds and the null count, each absent when not written.</summary>
 public sealed record ParquetColumnStatistics(byte[]? Min, byte[]? Max, long? NullCount);
@@ -48,7 +72,20 @@ public sealed record ParquetColumnStatistics(byte[]? Min, byte[]? Max, long? Nul
 /// <param name="Path">The path of the leaf in the schema (top-level name first).</param>
 /// <param name="ValueCount">The number of values, nulls included (for repeated leaves: elements); -1 when the chunk's metadata is encrypted with a key that was not given.</param>
 /// <param name="Statistics">The chunk statistics, or null when none were written.</param>
-public sealed record ParquetColumnChunk(IReadOnlyList<string> Path, long ValueCount, ParquetColumnStatistics? Statistics);
+public sealed record ParquetColumnChunk(IReadOnlyList<string> Path, long ValueCount, ParquetColumnStatistics? Statistics)
+{
+    /// <summary>The statistics of a GEOMETRY or GEOGRAPHY chunk, or null when none were written.</summary>
+    public ParquetGeospatialStatistics? Geospatial { get; init; }
+}
+
+/// <summary>
+/// The geospatial statistics of a GEOMETRY or GEOGRAPHY column chunk (Parquet's <c>GeospatialStatistics</c>).
+/// </summary>
+/// <param name="BoundingBox">The box of the chunk's geometries (X may wrap for a GEOGRAPHY: see <see cref="GeoBox"/>),
+/// or null when not written, as when no geometry has both an X and a Y value.</param>
+/// <param name="Types">The types of the chunk's geometries, each once, by code; empty when not known (as the
+/// statistics say with an empty list, or none, or codes that are no geometry types).</param>
+public sealed record ParquetGeospatialStatistics(GeoBox? BoundingBox, IReadOnlyList<WkbType> Types);
 
 /// <summary>One row group.</summary>
 public sealed record ParquetRowGroup(long RowCount, IReadOnlyList<ParquetColumnChunk> Columns)
@@ -125,6 +162,52 @@ public sealed class ParquetMetadata
 
     /// <summary>The application that wrote the file, when it says.</summary>
     public string? CreatedBy { get; init; }
+
+    /// <summary>
+    /// The row groups whose geometries in the GEOMETRY or GEOGRAPHY column at <paramref name="path"/> may intersect
+    /// <paramref name="query"/>, by the geospatial statistics (see <see cref="ParquetColumnChunk.Geospatial"/>): a row
+    /// group is left out when its bounding box does not intersect the query's (either may wrap around the
+    /// antimeridian), when the column holds only nulls there, or when it has no rows; it is kept when nothing tells.
+    /// Pass the result as <see cref="ParquetReadOptions.RowGroups"/>. The test is on boxes: a row group kept may still
+    /// hold no geometry that intersects. A GEOGRAPHY's boxes are in longitude and latitude degrees.
+    /// </summary>
+    /// <param name="path">The path of the leaf column (top-level name first), as <see cref="ParquetColumnChunk.Path"/> names it.</param>
+    /// <param name="query">The box of the area searched.</param>
+    /// <exception cref="ArgumentException">No row group has a column at <paramref name="path"/>.</exception>
+    public int[] RowGroupsIntersecting(IReadOnlyList<string> path, GeoBox query)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        List<int> kept = [];
+        bool found = RowGroups.Count == 0;
+        for (int g = 0; g < RowGroups.Count; g++)
+        {
+            ParquetRowGroup group = RowGroups[g];
+            if (group.RowCount == 0) continue;
+            ParquetColumnChunk? chunk = null;
+            foreach (ParquetColumnChunk c in group.Columns)
+            {
+                if (c.Path.SequenceEqual(path, StringComparer.Ordinal))
+                {
+                    chunk = c;
+                    break;
+                }
+            }
+            if (chunk is null)
+            {
+                if (group.Columns.Any(static c => c.ValueCount < 0)) kept.Add(g); // encrypted chunks name no path
+                continue;
+            }
+            found = true;
+            bool onlyNulls = chunk.ValueCount > 0 && chunk.Statistics?.NullCount == chunk.ValueCount;
+            bool disjoint = chunk.Geospatial?.BoundingBox is { } box && !box.Intersects(query);
+            if (!onlyNulls && !disjoint) kept.Add(g);
+        }
+        return found ? [.. kept] : throw new ArgumentException($"The file has no column '{string.Join('.', path)}'.", nameof(path));
+    }
+
+    /// <summary>The row groups whose geometries in the top-level column <paramref name="column"/> may intersect <paramref name="query"/>.</summary>
+    /// <inheritdoc cref="RowGroupsIntersecting(IReadOnlyList{string}, GeoBox)"/>
+    public int[] RowGroupsIntersecting(string column, GeoBox query) => RowGroupsIntersecting([column], query);
 
     /// <summary>The file's key-value metadata, in footer order (keys may repeat; made from the footer on first use).</summary>
     public IReadOnlyList<KeyValuePair<string, string?>> KeyValueMetadata
@@ -267,11 +350,34 @@ public sealed class ParquetMetadata
                 }
                 // Only min_value / max_value: the legacy min / max used a signed byte order for binary.
                 Statistics? s = column.Statistics;
-                chunks[c] = new ParquetColumnChunk(column.PathInSchema, column.NumValues, s is null ? null : new(s.MinValue, s.MaxValue, s.NullCount));
+                chunks[c] = new ParquetColumnChunk(column.PathInSchema, column.NumValues, s is null ? null : new(s.MinValue, s.MaxValue, s.NullCount))
+                {
+                    Geospatial = column.GeospatialStatistics is { } geo ? Geospatial(geo) : null,
+                };
             }
             rowGroups[g] = new ParquetRowGroup(group.NumRows, chunks) { SortingColumns = tree is null ? [] : Pruning.SortOrders.Declared(group, tree) };
         }
         return rowGroups;
+    }
+
+    internal static ParquetGeospatialStatistics Geospatial(GeospatialStatistics geo)
+    {
+        GeoBox? box = geo.BoundingBox is { } b
+            ? new GeoBox(b.XMin, b.XMax, b.YMin, b.YMax,
+                b.ZMax is null ? null : b.ZMin, b.ZMin is null ? null : b.ZMax,
+                b.MMax is null ? null : b.MMin, b.MMin is null ? null : b.MMax)
+            : null;
+        List<WkbType> types = [];
+        foreach (int code in geo.GeospatialTypes ?? [])
+        {
+            if (!WkbType.TryFromCode(code, out WkbType type))
+            {
+                types.Clear(); // a code that is no type: the list tells nothing
+                break;
+            }
+            if (!types.Contains(type)) types.Add(type);
+        }
+        return new ParquetGeospatialStatistics(box, [.. types]);
     }
 
     internal static ParquetSchemaElement SchemaElement(SchemaElement e)
@@ -280,8 +386,15 @@ public sealed class ParquetMetadata
         ParquetTimeUnit? unit = null;
         bool date = false, variant = false, text = false, list = false, map = false, unsigned = false, adjusted = true, time = false;
         string? annotation = null;
+        ParquetGeoType? geo = null;
         if (e.LogicalType is { } logical)
         {
+            if (logical.Kind is LogicalTypeKind.Geometry or LogicalTypeKind.Geography)
+            {
+                bool geography = logical.Kind == LogicalTypeKind.Geography;
+                geo = new ParquetGeoType(geography, string.IsNullOrEmpty(logical.Crs) ? null : logical.Crs,
+                    geography ? (ParquetEdgeInterpolation)(logical.Algorithm ?? EdgeInterpolationAlgorithm.Spherical) : null);
+            }
             variant = logical.Kind == LogicalTypeKind.Variant;
             text = logical.Kind is LogicalTypeKind.String or LogicalTypeKind.Enum or LogicalTypeKind.Json;
             list = logical.Kind == LogicalTypeKind.List;
@@ -330,6 +443,6 @@ public sealed class ParquetMetadata
         };
         return new ParquetSchemaElement(
             e.Name, (int?)e.Type, (int?)e.Repetition, e.NumChildren ?? 0, e.TypeLength, scale, unit, e.FieldId,
-            bitWidth, precision, date, variant, text, list, map, unsigned, adjusted, time, annotation);
+            bitWidth, precision, date, variant, text, list, map, unsigned, adjusted, time, annotation, geo);
     }
 }

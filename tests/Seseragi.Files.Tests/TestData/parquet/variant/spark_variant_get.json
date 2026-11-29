@@ -1,0 +1,8430 @@
+{
+"cells": [
+{
+"value": "parse_json('null')",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "parse_json('null')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('null')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('null')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('null')",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "parse_json('null')",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "parse_json('null')",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "parse_json('null')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('null')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "parse_json('null')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('null')",
+"path": "$",
+"type": "string",
+"result": null
+},
+{
+"value": "parse_json('null')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('null')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('null')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('null')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('true')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('true')",
+"path": "$",
+"type": "tinyint",
+"result": "1"
+},
+{
+"value": "parse_json('true')",
+"path": "$",
+"type": "smallint",
+"result": "1"
+},
+{
+"value": "parse_json('true')",
+"path": "$",
+"type": "int",
+"result": "1"
+},
+{
+"value": "parse_json('true')",
+"path": "$",
+"type": "bigint",
+"result": "1"
+},
+{
+"value": "parse_json('true')",
+"path": "$",
+"type": "float",
+"result": "1.0"
+},
+{
+"value": "parse_json('true')",
+"path": "$",
+"type": "double",
+"result": "1.0"
+},
+{
+"value": "parse_json('true')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "1.00"
+},
+{
+"value": "parse_json('true')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "1"
+},
+{
+"value": "parse_json('true')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "1.0000"
+},
+{
+"value": "parse_json('true')",
+"path": "$",
+"type": "string",
+"result": "true"
+},
+{
+"value": "parse_json('true')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('true')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('true')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('true')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('false')",
+"path": "$",
+"type": "boolean",
+"result": "false"
+},
+{
+"value": "parse_json('false')",
+"path": "$",
+"type": "tinyint",
+"result": "0"
+},
+{
+"value": "parse_json('false')",
+"path": "$",
+"type": "smallint",
+"result": "0"
+},
+{
+"value": "parse_json('false')",
+"path": "$",
+"type": "int",
+"result": "0"
+},
+{
+"value": "parse_json('false')",
+"path": "$",
+"type": "bigint",
+"result": "0"
+},
+{
+"value": "parse_json('false')",
+"path": "$",
+"type": "float",
+"result": "0.0"
+},
+{
+"value": "parse_json('false')",
+"path": "$",
+"type": "double",
+"result": "0.0"
+},
+{
+"value": "parse_json('false')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "0.00"
+},
+{
+"value": "parse_json('false')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "0"
+},
+{
+"value": "parse_json('false')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "0.0000"
+},
+{
+"value": "parse_json('false')",
+"path": "$",
+"type": "string",
+"result": "false"
+},
+{
+"value": "parse_json('false')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('false')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('false')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('false')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('0')",
+"path": "$",
+"type": "boolean",
+"result": "false"
+},
+{
+"value": "parse_json('0')",
+"path": "$",
+"type": "tinyint",
+"result": "0"
+},
+{
+"value": "parse_json('0')",
+"path": "$",
+"type": "smallint",
+"result": "0"
+},
+{
+"value": "parse_json('0')",
+"path": "$",
+"type": "int",
+"result": "0"
+},
+{
+"value": "parse_json('0')",
+"path": "$",
+"type": "bigint",
+"result": "0"
+},
+{
+"value": "parse_json('0')",
+"path": "$",
+"type": "float",
+"result": "0.0"
+},
+{
+"value": "parse_json('0')",
+"path": "$",
+"type": "double",
+"result": "0.0"
+},
+{
+"value": "parse_json('0')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "0.00"
+},
+{
+"value": "parse_json('0')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "0"
+},
+{
+"value": "parse_json('0')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "0.0000"
+},
+{
+"value": "parse_json('0')",
+"path": "$",
+"type": "string",
+"result": "0"
+},
+{
+"value": "parse_json('0')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('0')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('0')",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:00:00"
+},
+{
+"value": "parse_json('0')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('1')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('1')",
+"path": "$",
+"type": "tinyint",
+"result": "1"
+},
+{
+"value": "parse_json('1')",
+"path": "$",
+"type": "smallint",
+"result": "1"
+},
+{
+"value": "parse_json('1')",
+"path": "$",
+"type": "int",
+"result": "1"
+},
+{
+"value": "parse_json('1')",
+"path": "$",
+"type": "bigint",
+"result": "1"
+},
+{
+"value": "parse_json('1')",
+"path": "$",
+"type": "float",
+"result": "1.0"
+},
+{
+"value": "parse_json('1')",
+"path": "$",
+"type": "double",
+"result": "1.0"
+},
+{
+"value": "parse_json('1')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "1.00"
+},
+{
+"value": "parse_json('1')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "1"
+},
+{
+"value": "parse_json('1')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "1.0000"
+},
+{
+"value": "parse_json('1')",
+"path": "$",
+"type": "string",
+"result": "1"
+},
+{
+"value": "parse_json('1')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('1')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('1')",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:00:01"
+},
+{
+"value": "parse_json('1')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('-128')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('-128')",
+"path": "$",
+"type": "tinyint",
+"result": "-128"
+},
+{
+"value": "parse_json('-128')",
+"path": "$",
+"type": "smallint",
+"result": "-128"
+},
+{
+"value": "parse_json('-128')",
+"path": "$",
+"type": "int",
+"result": "-128"
+},
+{
+"value": "parse_json('-128')",
+"path": "$",
+"type": "bigint",
+"result": "-128"
+},
+{
+"value": "parse_json('-128')",
+"path": "$",
+"type": "float",
+"result": "-128.0"
+},
+{
+"value": "parse_json('-128')",
+"path": "$",
+"type": "double",
+"result": "-128.0"
+},
+{
+"value": "parse_json('-128')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "-128.00"
+},
+{
+"value": "parse_json('-128')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "-128"
+},
+{
+"value": "parse_json('-128')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('-128')",
+"path": "$",
+"type": "string",
+"result": "-128"
+},
+{
+"value": "parse_json('-128')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('-128')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('-128')",
+"path": "$",
+"type": "timestamp",
+"result": "1969-12-31 23:57:52"
+},
+{
+"value": "parse_json('-128')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('127')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('127')",
+"path": "$",
+"type": "tinyint",
+"result": "127"
+},
+{
+"value": "parse_json('127')",
+"path": "$",
+"type": "smallint",
+"result": "127"
+},
+{
+"value": "parse_json('127')",
+"path": "$",
+"type": "int",
+"result": "127"
+},
+{
+"value": "parse_json('127')",
+"path": "$",
+"type": "bigint",
+"result": "127"
+},
+{
+"value": "parse_json('127')",
+"path": "$",
+"type": "float",
+"result": "127.0"
+},
+{
+"value": "parse_json('127')",
+"path": "$",
+"type": "double",
+"result": "127.0"
+},
+{
+"value": "parse_json('127')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "127.00"
+},
+{
+"value": "parse_json('127')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "127"
+},
+{
+"value": "parse_json('127')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('127')",
+"path": "$",
+"type": "string",
+"result": "127"
+},
+{
+"value": "parse_json('127')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('127')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('127')",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:02:07"
+},
+{
+"value": "parse_json('127')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('128')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('128')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('128')",
+"path": "$",
+"type": "smallint",
+"result": "128"
+},
+{
+"value": "parse_json('128')",
+"path": "$",
+"type": "int",
+"result": "128"
+},
+{
+"value": "parse_json('128')",
+"path": "$",
+"type": "bigint",
+"result": "128"
+},
+{
+"value": "parse_json('128')",
+"path": "$",
+"type": "float",
+"result": "128.0"
+},
+{
+"value": "parse_json('128')",
+"path": "$",
+"type": "double",
+"result": "128.0"
+},
+{
+"value": "parse_json('128')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "128.00"
+},
+{
+"value": "parse_json('128')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "128"
+},
+{
+"value": "parse_json('128')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('128')",
+"path": "$",
+"type": "string",
+"result": "128"
+},
+{
+"value": "parse_json('128')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('128')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('128')",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:02:08"
+},
+{
+"value": "parse_json('128')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('-32769')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('-32769')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('-32769')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('-32769')",
+"path": "$",
+"type": "int",
+"result": "-32769"
+},
+{
+"value": "parse_json('-32769')",
+"path": "$",
+"type": "bigint",
+"result": "-32769"
+},
+{
+"value": "parse_json('-32769')",
+"path": "$",
+"type": "float",
+"result": "-32769.0"
+},
+{
+"value": "parse_json('-32769')",
+"path": "$",
+"type": "double",
+"result": "-32769.0"
+},
+{
+"value": "parse_json('-32769')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "-32769.00"
+},
+{
+"value": "parse_json('-32769')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "-32769"
+},
+{
+"value": "parse_json('-32769')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('-32769')",
+"path": "$",
+"type": "string",
+"result": "-32769"
+},
+{
+"value": "parse_json('-32769')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('-32769')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('-32769')",
+"path": "$",
+"type": "timestamp",
+"result": "1969-12-31 14:53:51"
+},
+{
+"value": "parse_json('-32769')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('2147483648')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('2147483648')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('2147483648')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('2147483648')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('2147483648')",
+"path": "$",
+"type": "bigint",
+"result": "2147483648"
+},
+{
+"value": "parse_json('2147483648')",
+"path": "$",
+"type": "float",
+"result": "2.1474836E9"
+},
+{
+"value": "parse_json('2147483648')",
+"path": "$",
+"type": "double",
+"result": "2.147483648E9"
+},
+{
+"value": "parse_json('2147483648')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('2147483648')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "2147483648"
+},
+{
+"value": "parse_json('2147483648')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('2147483648')",
+"path": "$",
+"type": "string",
+"result": "2147483648"
+},
+{
+"value": "parse_json('2147483648')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('2147483648')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('2147483648')",
+"path": "$",
+"type": "timestamp",
+"result": "2038-01-19 03:14:08"
+},
+{
+"value": "parse_json('2147483648')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('9223372036854775807')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('9223372036854775807')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('9223372036854775807')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('9223372036854775807')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('9223372036854775807')",
+"path": "$",
+"type": "bigint",
+"result": "9223372036854775807"
+},
+{
+"value": "parse_json('9223372036854775807')",
+"path": "$",
+"type": "float",
+"result": "9.223372E18"
+},
+{
+"value": "parse_json('9223372036854775807')",
+"path": "$",
+"type": "double",
+"result": "9.223372036854776E18"
+},
+{
+"value": "parse_json('9223372036854775807')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('9223372036854775807')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "9223372036854775807"
+},
+{
+"value": "parse_json('9223372036854775807')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('9223372036854775807')",
+"path": "$",
+"type": "string",
+"result": "9223372036854775807"
+},
+{
+"value": "parse_json('9223372036854775807')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('9223372036854775807')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('9223372036854775807')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('9223372036854775807')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('1.5')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('1.5')",
+"path": "$",
+"type": "tinyint",
+"result": "1"
+},
+{
+"value": "parse_json('1.5')",
+"path": "$",
+"type": "smallint",
+"result": "1"
+},
+{
+"value": "parse_json('1.5')",
+"path": "$",
+"type": "int",
+"result": "1"
+},
+{
+"value": "parse_json('1.5')",
+"path": "$",
+"type": "bigint",
+"result": "1"
+},
+{
+"value": "parse_json('1.5')",
+"path": "$",
+"type": "float",
+"result": "1.5"
+},
+{
+"value": "parse_json('1.5')",
+"path": "$",
+"type": "double",
+"result": "1.5"
+},
+{
+"value": "parse_json('1.5')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "1.50"
+},
+{
+"value": "parse_json('1.5')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "2"
+},
+{
+"value": "parse_json('1.5')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "1.5000"
+},
+{
+"value": "parse_json('1.5')",
+"path": "$",
+"type": "string",
+"result": "1.5"
+},
+{
+"value": "parse_json('1.5')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('1.5')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('1.5')",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:00:01.5"
+},
+{
+"value": "parse_json('1.5')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('-0.5')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('-0.5')",
+"path": "$",
+"type": "tinyint",
+"result": "0"
+},
+{
+"value": "parse_json('-0.5')",
+"path": "$",
+"type": "smallint",
+"result": "0"
+},
+{
+"value": "parse_json('-0.5')",
+"path": "$",
+"type": "int",
+"result": "0"
+},
+{
+"value": "parse_json('-0.5')",
+"path": "$",
+"type": "bigint",
+"result": "0"
+},
+{
+"value": "parse_json('-0.5')",
+"path": "$",
+"type": "float",
+"result": "-0.5"
+},
+{
+"value": "parse_json('-0.5')",
+"path": "$",
+"type": "double",
+"result": "-0.5"
+},
+{
+"value": "parse_json('-0.5')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "-0.50"
+},
+{
+"value": "parse_json('-0.5')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "-1"
+},
+{
+"value": "parse_json('-0.5')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "-0.5000"
+},
+{
+"value": "parse_json('-0.5')",
+"path": "$",
+"type": "string",
+"result": "-0.5"
+},
+{
+"value": "parse_json('-0.5')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('-0.5')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('-0.5')",
+"path": "$",
+"type": "timestamp",
+"result": "1969-12-31 23:59:59.5"
+},
+{
+"value": "parse_json('-0.5')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('2.675')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('2.675')",
+"path": "$",
+"type": "tinyint",
+"result": "2"
+},
+{
+"value": "parse_json('2.675')",
+"path": "$",
+"type": "smallint",
+"result": "2"
+},
+{
+"value": "parse_json('2.675')",
+"path": "$",
+"type": "int",
+"result": "2"
+},
+{
+"value": "parse_json('2.675')",
+"path": "$",
+"type": "bigint",
+"result": "2"
+},
+{
+"value": "parse_json('2.675')",
+"path": "$",
+"type": "float",
+"result": "2.675"
+},
+{
+"value": "parse_json('2.675')",
+"path": "$",
+"type": "double",
+"result": "2.675"
+},
+{
+"value": "parse_json('2.675')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "2.68"
+},
+{
+"value": "parse_json('2.675')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "3"
+},
+{
+"value": "parse_json('2.675')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "2.6750"
+},
+{
+"value": "parse_json('2.675')",
+"path": "$",
+"type": "string",
+"result": "2.675"
+},
+{
+"value": "parse_json('2.675')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('2.675')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('2.675')",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:00:02.675"
+},
+{
+"value": "parse_json('2.675')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('123.456')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('123.456')",
+"path": "$",
+"type": "tinyint",
+"result": "123"
+},
+{
+"value": "parse_json('123.456')",
+"path": "$",
+"type": "smallint",
+"result": "123"
+},
+{
+"value": "parse_json('123.456')",
+"path": "$",
+"type": "int",
+"result": "123"
+},
+{
+"value": "parse_json('123.456')",
+"path": "$",
+"type": "bigint",
+"result": "123"
+},
+{
+"value": "parse_json('123.456')",
+"path": "$",
+"type": "float",
+"result": "123.456"
+},
+{
+"value": "parse_json('123.456')",
+"path": "$",
+"type": "double",
+"result": "123.456"
+},
+{
+"value": "parse_json('123.456')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "123.46"
+},
+{
+"value": "parse_json('123.456')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "123"
+},
+{
+"value": "parse_json('123.456')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('123.456')",
+"path": "$",
+"type": "string",
+"result": "123.456"
+},
+{
+"value": "parse_json('123.456')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('123.456')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('123.456')",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:02:03.456"
+},
+{
+"value": "parse_json('123.456')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('1e10')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('1e10')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('1e10')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('1e10')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('1e10')",
+"path": "$",
+"type": "bigint",
+"result": "10000000000"
+},
+{
+"value": "parse_json('1e10')",
+"path": "$",
+"type": "float",
+"result": "1.0E10"
+},
+{
+"value": "parse_json('1e10')",
+"path": "$",
+"type": "double",
+"result": "1.0E10"
+},
+{
+"value": "parse_json('1e10')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('1e10')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "10000000000"
+},
+{
+"value": "parse_json('1e10')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('1e10')",
+"path": "$",
+"type": "string",
+"result": "1.0E10"
+},
+{
+"value": "parse_json('1e10')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('1e10')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('1e10')",
+"path": "$",
+"type": "timestamp",
+"result": "2286-11-20 17:46:40"
+},
+{
+"value": "parse_json('1e10')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('1.0E300')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('1.0E300')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('1.0E300')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('1.0E300')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('1.0E300')",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "parse_json('1.0E300')",
+"path": "$",
+"type": "float",
+"result": "Infinity"
+},
+{
+"value": "parse_json('1.0E300')",
+"path": "$",
+"type": "double",
+"result": "1.0E300"
+},
+{
+"value": "parse_json('1.0E300')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('1.0E300')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "parse_json('1.0E300')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('1.0E300')",
+"path": "$",
+"type": "string",
+"result": "1.0E300"
+},
+{
+"value": "parse_json('1.0E300')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('1.0E300')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('1.0E300')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('1.0E300')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('12345678901234567890')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('12345678901234567890')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('12345678901234567890')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('12345678901234567890')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('12345678901234567890')",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "parse_json('12345678901234567890')",
+"path": "$",
+"type": "float",
+"result": "1.2345679E19"
+},
+{
+"value": "parse_json('12345678901234567890')",
+"path": "$",
+"type": "double",
+"result": "1.2345678901234567E19"
+},
+{
+"value": "parse_json('12345678901234567890')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('12345678901234567890')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "12345678901234567890"
+},
+{
+"value": "parse_json('12345678901234567890')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('12345678901234567890')",
+"path": "$",
+"type": "string",
+"result": "12345678901234567890"
+},
+{
+"value": "parse_json('12345678901234567890')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('12345678901234567890')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('12345678901234567890')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('12345678901234567890')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('\"123\"')",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "parse_json('\"123\"')",
+"path": "$",
+"type": "tinyint",
+"result": "123"
+},
+{
+"value": "parse_json('\"123\"')",
+"path": "$",
+"type": "smallint",
+"result": "123"
+},
+{
+"value": "parse_json('\"123\"')",
+"path": "$",
+"type": "int",
+"result": "123"
+},
+{
+"value": "parse_json('\"123\"')",
+"path": "$",
+"type": "bigint",
+"result": "123"
+},
+{
+"value": "parse_json('\"123\"')",
+"path": "$",
+"type": "float",
+"result": "123.0"
+},
+{
+"value": "parse_json('\"123\"')",
+"path": "$",
+"type": "double",
+"result": "123.0"
+},
+{
+"value": "parse_json('\"123\"')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "123.00"
+},
+{
+"value": "parse_json('\"123\"')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "123"
+},
+{
+"value": "parse_json('\"123\"')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('\"123\"')",
+"path": "$",
+"type": "string",
+"result": "123"
+},
+{
+"value": "parse_json('\"123\"')",
+"path": "$",
+"type": "binary",
+"result": "313233"
+},
+{
+"value": "parse_json('\"123\"')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('\"123\"')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('\"123\"')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('\"-7\"')",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "parse_json('\"-7\"')",
+"path": "$",
+"type": "tinyint",
+"result": "-7"
+},
+{
+"value": "parse_json('\"-7\"')",
+"path": "$",
+"type": "smallint",
+"result": "-7"
+},
+{
+"value": "parse_json('\"-7\"')",
+"path": "$",
+"type": "int",
+"result": "-7"
+},
+{
+"value": "parse_json('\"-7\"')",
+"path": "$",
+"type": "bigint",
+"result": "-7"
+},
+{
+"value": "parse_json('\"-7\"')",
+"path": "$",
+"type": "float",
+"result": "-7.0"
+},
+{
+"value": "parse_json('\"-7\"')",
+"path": "$",
+"type": "double",
+"result": "-7.0"
+},
+{
+"value": "parse_json('\"-7\"')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "-7.00"
+},
+{
+"value": "parse_json('\"-7\"')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "-7"
+},
+{
+"value": "parse_json('\"-7\"')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "-7.0000"
+},
+{
+"value": "parse_json('\"-7\"')",
+"path": "$",
+"type": "string",
+"result": "-7"
+},
+{
+"value": "parse_json('\"-7\"')",
+"path": "$",
+"type": "binary",
+"result": "2D37"
+},
+{
+"value": "parse_json('\"-7\"')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('\"-7\"')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('\"-7\"')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('\"1.5\"')",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "parse_json('\"1.5\"')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('\"1.5\"')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('\"1.5\"')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('\"1.5\"')",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "parse_json('\"1.5\"')",
+"path": "$",
+"type": "float",
+"result": "1.5"
+},
+{
+"value": "parse_json('\"1.5\"')",
+"path": "$",
+"type": "double",
+"result": "1.5"
+},
+{
+"value": "parse_json('\"1.5\"')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "1.50"
+},
+{
+"value": "parse_json('\"1.5\"')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "2"
+},
+{
+"value": "parse_json('\"1.5\"')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "1.5000"
+},
+{
+"value": "parse_json('\"1.5\"')",
+"path": "$",
+"type": "string",
+"result": "1.5"
+},
+{
+"value": "parse_json('\"1.5\"')",
+"path": "$",
+"type": "binary",
+"result": "312E35"
+},
+{
+"value": "parse_json('\"1.5\"')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('\"1.5\"')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('\"1.5\"')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('\"abc\"')",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "parse_json('\"abc\"')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('\"abc\"')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('\"abc\"')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('\"abc\"')",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "parse_json('\"abc\"')",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "parse_json('\"abc\"')",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "parse_json('\"abc\"')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('\"abc\"')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "parse_json('\"abc\"')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('\"abc\"')",
+"path": "$",
+"type": "string",
+"result": "abc"
+},
+{
+"value": "parse_json('\"abc\"')",
+"path": "$",
+"type": "binary",
+"result": "616263"
+},
+{
+"value": "parse_json('\"abc\"')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('\"abc\"')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('\"abc\"')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('\"true\"')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('\"true\"')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('\"true\"')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('\"true\"')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('\"true\"')",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "parse_json('\"true\"')",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "parse_json('\"true\"')",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "parse_json('\"true\"')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('\"true\"')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "parse_json('\"true\"')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('\"true\"')",
+"path": "$",
+"type": "string",
+"result": "true"
+},
+{
+"value": "parse_json('\"true\"')",
+"path": "$",
+"type": "binary",
+"result": "74727565"
+},
+{
+"value": "parse_json('\"true\"')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('\"true\"')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('\"true\"')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('\"false\"')",
+"path": "$",
+"type": "boolean",
+"result": "false"
+},
+{
+"value": "parse_json('\"false\"')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('\"false\"')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('\"false\"')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('\"false\"')",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "parse_json('\"false\"')",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "parse_json('\"false\"')",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "parse_json('\"false\"')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('\"false\"')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "parse_json('\"false\"')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('\"false\"')",
+"path": "$",
+"type": "string",
+"result": "false"
+},
+{
+"value": "parse_json('\"false\"')",
+"path": "$",
+"type": "binary",
+"result": "66616C7365"
+},
+{
+"value": "parse_json('\"false\"')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('\"false\"')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('\"false\"')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('\"\"')",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "parse_json('\"\"')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('\"\"')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('\"\"')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('\"\"')",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "parse_json('\"\"')",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "parse_json('\"\"')",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "parse_json('\"\"')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('\"\"')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "parse_json('\"\"')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('\"\"')",
+"path": "$",
+"type": "string",
+"result": ""
+},
+{
+"value": "parse_json('\"\"')",
+"path": "$",
+"type": "binary",
+"result": ""
+},
+{
+"value": "parse_json('\"\"')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('\"\"')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('\"\"')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('\" 42 \"')",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "parse_json('\" 42 \"')",
+"path": "$",
+"type": "tinyint",
+"result": "42"
+},
+{
+"value": "parse_json('\" 42 \"')",
+"path": "$",
+"type": "smallint",
+"result": "42"
+},
+{
+"value": "parse_json('\" 42 \"')",
+"path": "$",
+"type": "int",
+"result": "42"
+},
+{
+"value": "parse_json('\" 42 \"')",
+"path": "$",
+"type": "bigint",
+"result": "42"
+},
+{
+"value": "parse_json('\" 42 \"')",
+"path": "$",
+"type": "float",
+"result": "42.0"
+},
+{
+"value": "parse_json('\" 42 \"')",
+"path": "$",
+"type": "double",
+"result": "42.0"
+},
+{
+"value": "parse_json('\" 42 \"')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "42.00"
+},
+{
+"value": "parse_json('\" 42 \"')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "42"
+},
+{
+"value": "parse_json('\" 42 \"')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('\" 42 \"')",
+"path": "$",
+"type": "string",
+"result": " 42 "
+},
+{
+"value": "parse_json('\" 42 \"')",
+"path": "$",
+"type": "binary",
+"result": "20343220"
+},
+{
+"value": "parse_json('\" 42 \"')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('\" 42 \"')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('\" 42 \"')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02\"')",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02\"')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02\"')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02\"')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02\"')",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02\"')",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02\"')",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02\"')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02\"')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02\"')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02\"')",
+"path": "$",
+"type": "string",
+"result": "2024-01-02"
+},
+{
+"value": "parse_json('\"2024-01-02\"')",
+"path": "$",
+"type": "binary",
+"result": "323032342D30312D3032"
+},
+{
+"value": "parse_json('\"2024-01-02\"')",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "parse_json('\"2024-01-02\"')",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-02 00:00:00"
+},
+{
+"value": "parse_json('\"2024-01-02\"')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 00:00:00"
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05\"')",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05\"')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05\"')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05\"')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05\"')",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05\"')",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05\"')",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05\"')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05\"')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05\"')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05\"')",
+"path": "$",
+"type": "string",
+"result": "2024-01-02 03:04:05"
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05\"')",
+"path": "$",
+"type": "binary",
+"result": "323032342D30312D30322030333A30343A3035"
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05\"')",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05\"')",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-02 03:04:05"
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05\"')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 03:04:05"
+},
+{
+"value": "parse_json('\"2024-01-02T03:04:05Z\"')",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02T03:04:05Z\"')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02T03:04:05Z\"')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02T03:04:05Z\"')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02T03:04:05Z\"')",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02T03:04:05Z\"')",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02T03:04:05Z\"')",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02T03:04:05Z\"')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02T03:04:05Z\"')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02T03:04:05Z\"')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02T03:04:05Z\"')",
+"path": "$",
+"type": "string",
+"result": "2024-01-02T03:04:05Z"
+},
+{
+"value": "parse_json('\"2024-01-02T03:04:05Z\"')",
+"path": "$",
+"type": "binary",
+"result": "323032342D30312D30325430333A30343A30355A"
+},
+{
+"value": "parse_json('\"2024-01-02T03:04:05Z\"')",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "parse_json('\"2024-01-02T03:04:05Z\"')",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-02 03:04:05"
+},
+{
+"value": "parse_json('\"2024-01-02T03:04:05Z\"')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 03:04:05"
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05.123456+09:00\"')",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05.123456+09:00\"')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05.123456+09:00\"')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05.123456+09:00\"')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05.123456+09:00\"')",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05.123456+09:00\"')",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05.123456+09:00\"')",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05.123456+09:00\"')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05.123456+09:00\"')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05.123456+09:00\"')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05.123456+09:00\"')",
+"path": "$",
+"type": "string",
+"result": "2024-01-02 03:04:05.123456+09:00"
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05.123456+09:00\"')",
+"path": "$",
+"type": "binary",
+"result": "323032342D30312D30322030333A30343A30352E3132333435362B30393A3030"
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05.123456+09:00\"')",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05.123456+09:00\"')",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-01 18:04:05.123456"
+},
+{
+"value": "parse_json('\"2024-01-02 03:04:05.123456+09:00\"')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 03:04:05.123456"
+},
+{
+"value": "parse_json('[1,2]')",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "parse_json('[1,2]')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('[1,2]')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('[1,2]')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('[1,2]')",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "parse_json('[1,2]')",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "parse_json('[1,2]')",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "parse_json('[1,2]')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('[1,2]')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "parse_json('[1,2]')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('[1,2]')",
+"path": "$",
+"type": "string",
+"result": "[1,2]"
+},
+{
+"value": "parse_json('[1,2]')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('[1,2]')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('[1,2]')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('[1,2]')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('{\"a\":1}')",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "parse_json('{\"a\":1}')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('{\"a\":1}')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('{\"a\":1}')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"a\":1}')",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "parse_json('{\"a\":1}')",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "parse_json('{\"a\":1}')",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "parse_json('{\"a\":1}')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('{\"a\":1}')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "parse_json('{\"a\":1}')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('{\"a\":1}')",
+"path": "$",
+"type": "string",
+"result": "{\"a\":1}"
+},
+{
+"value": "parse_json('{\"a\":1}')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('{\"a\":1}')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('{\"a\":1}')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('{\"a\":1}')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('\"東京\"')",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "parse_json('\"東京\"')",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "parse_json('\"東京\"')",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "parse_json('\"東京\"')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('\"東京\"')",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "parse_json('\"東京\"')",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "parse_json('\"東京\"')",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "parse_json('\"東京\"')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "parse_json('\"東京\"')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "parse_json('\"東京\"')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('\"東京\"')",
+"path": "$",
+"type": "string",
+"result": "東京"
+},
+{
+"value": "parse_json('\"東京\"')",
+"path": "$",
+"type": "binary",
+"result": "E69DB1E4BAAC"
+},
+{
+"value": "parse_json('\"東京\"')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('\"東京\"')",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "parse_json('\"東京\"')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(1.5 as float) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(1.5 as float) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": "1"
+},
+{
+"value": "cast(cast(1.5 as float) as variant)",
+"path": "$",
+"type": "smallint",
+"result": "1"
+},
+{
+"value": "cast(cast(1.5 as float) as variant)",
+"path": "$",
+"type": "int",
+"result": "1"
+},
+{
+"value": "cast(cast(1.5 as float) as variant)",
+"path": "$",
+"type": "bigint",
+"result": "1"
+},
+{
+"value": "cast(cast(1.5 as float) as variant)",
+"path": "$",
+"type": "float",
+"result": "1.5"
+},
+{
+"value": "cast(cast(1.5 as float) as variant)",
+"path": "$",
+"type": "double",
+"result": "1.5"
+},
+{
+"value": "cast(cast(1.5 as float) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "1.50"
+},
+{
+"value": "cast(cast(1.5 as float) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "2"
+},
+{
+"value": "cast(cast(1.5 as float) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "1.5000"
+},
+{
+"value": "cast(cast(1.5 as float) as variant)",
+"path": "$",
+"type": "string",
+"result": "1.5"
+},
+{
+"value": "cast(cast(1.5 as float) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(1.5 as float) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(1.5 as float) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:00:01.5"
+},
+{
+"value": "cast(cast(1.5 as float) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(-3.75 as double) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(-3.75 as double) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": "-3"
+},
+{
+"value": "cast(cast(-3.75 as double) as variant)",
+"path": "$",
+"type": "smallint",
+"result": "-3"
+},
+{
+"value": "cast(cast(-3.75 as double) as variant)",
+"path": "$",
+"type": "int",
+"result": "-3"
+},
+{
+"value": "cast(cast(-3.75 as double) as variant)",
+"path": "$",
+"type": "bigint",
+"result": "-3"
+},
+{
+"value": "cast(cast(-3.75 as double) as variant)",
+"path": "$",
+"type": "float",
+"result": "-3.75"
+},
+{
+"value": "cast(cast(-3.75 as double) as variant)",
+"path": "$",
+"type": "double",
+"result": "-3.75"
+},
+{
+"value": "cast(cast(-3.75 as double) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "-3.75"
+},
+{
+"value": "cast(cast(-3.75 as double) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "-4"
+},
+{
+"value": "cast(cast(-3.75 as double) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "-3.7500"
+},
+{
+"value": "cast(cast(-3.75 as double) as variant)",
+"path": "$",
+"type": "string",
+"result": "-3.75"
+},
+{
+"value": "cast(cast(-3.75 as double) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(-3.75 as double) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(-3.75 as double) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "1969-12-31 23:59:56.25"
+},
+{
+"value": "cast(cast(-3.75 as double) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(double('NaN') as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(double('NaN') as variant)",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "cast(double('NaN') as variant)",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "cast(double('NaN') as variant)",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "cast(double('NaN') as variant)",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "cast(double('NaN') as variant)",
+"path": "$",
+"type": "float",
+"result": "NaN"
+},
+{
+"value": "cast(double('NaN') as variant)",
+"path": "$",
+"type": "double",
+"result": "NaN"
+},
+{
+"value": "cast(double('NaN') as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "cast(double('NaN') as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "cast(double('NaN') as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "cast(double('NaN') as variant)",
+"path": "$",
+"type": "string",
+"result": "NaN"
+},
+{
+"value": "cast(double('NaN') as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(double('NaN') as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(double('NaN') as variant)",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "cast(double('NaN') as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(double('Infinity') as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(double('Infinity') as variant)",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "cast(double('Infinity') as variant)",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "cast(double('Infinity') as variant)",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "cast(double('Infinity') as variant)",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "cast(double('Infinity') as variant)",
+"path": "$",
+"type": "float",
+"result": "Infinity"
+},
+{
+"value": "cast(double('Infinity') as variant)",
+"path": "$",
+"type": "double",
+"result": "Infinity"
+},
+{
+"value": "cast(double('Infinity') as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "cast(double('Infinity') as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "cast(double('Infinity') as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "cast(double('Infinity') as variant)",
+"path": "$",
+"type": "string",
+"result": "Infinity"
+},
+{
+"value": "cast(double('Infinity') as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(double('Infinity') as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(double('Infinity') as variant)",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "cast(double('Infinity') as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast('2024-01-02' as date) as variant)",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "cast(cast('2024-01-02' as date) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "cast(cast('2024-01-02' as date) as variant)",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "cast(cast('2024-01-02' as date) as variant)",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "cast(cast('2024-01-02' as date) as variant)",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "cast(cast('2024-01-02' as date) as variant)",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "cast(cast('2024-01-02' as date) as variant)",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "cast(cast('2024-01-02' as date) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "cast(cast('2024-01-02' as date) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "cast(cast('2024-01-02' as date) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "cast(cast('2024-01-02' as date) as variant)",
+"path": "$",
+"type": "string",
+"result": "2024-01-02"
+},
+{
+"value": "cast(cast('2024-01-02' as date) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast('2024-01-02' as date) as variant)",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "cast(cast('2024-01-02' as date) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-02 00:00:00"
+},
+{
+"value": "cast(cast('2024-01-02' as date) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 00:00:00"
+},
+{
+"value": "cast(timestamp'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "cast(timestamp'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "cast(timestamp'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "cast(timestamp'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "int",
+"result": "1704164645"
+},
+{
+"value": "cast(timestamp'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "bigint",
+"result": "1704164645"
+},
+{
+"value": "cast(timestamp'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "float",
+"result": "1.7041646E9"
+},
+{
+"value": "cast(timestamp'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "double",
+"result": "1.7041646455E9"
+},
+{
+"value": "cast(timestamp'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "cast(timestamp'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "1704164646"
+},
+{
+"value": "cast(timestamp'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "cast(timestamp'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "string",
+"result": "2024-01-02 03:04:05.5"
+},
+{
+"value": "cast(timestamp'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(timestamp'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "cast(timestamp'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-02 03:04:05.5"
+},
+{
+"value": "cast(timestamp'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 03:04:05.5"
+},
+{
+"value": "cast(timestamp_ntz'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "cast(timestamp_ntz'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "cast(timestamp_ntz'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "cast(timestamp_ntz'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "cast(timestamp_ntz'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "cast(timestamp_ntz'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "cast(timestamp_ntz'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "cast(timestamp_ntz'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "cast(timestamp_ntz'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "cast(timestamp_ntz'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "cast(timestamp_ntz'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "string",
+"result": "2024-01-02 03:04:05.5"
+},
+{
+"value": "cast(timestamp_ntz'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(timestamp_ntz'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "cast(timestamp_ntz'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-02 03:04:05.5"
+},
+{
+"value": "cast(timestamp_ntz'2024-01-02 03:04:05.5' as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 03:04:05.5"
+},
+{
+"value": "cast(X'0102FF' as variant)",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "cast(X'0102FF' as variant)",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "cast(X'0102FF' as variant)",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "cast(X'0102FF' as variant)",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "cast(X'0102FF' as variant)",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "cast(X'0102FF' as variant)",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "cast(X'0102FF' as variant)",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "cast(X'0102FF' as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "cast(X'0102FF' as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": null
+},
+{
+"value": "cast(X'0102FF' as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "cast(X'0102FF' as variant)",
+"path": "$",
+"type": "string",
+"result": "\u0001\u0002�"
+},
+{
+"value": "cast(X'0102FF' as variant)",
+"path": "$",
+"type": "binary",
+"result": "0102FF"
+},
+{
+"value": "cast(X'0102FF' as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(X'0102FF' as variant)",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "cast(X'0102FF' as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(12.345BD as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(12.345BD as variant)",
+"path": "$",
+"type": "tinyint",
+"result": "12"
+},
+{
+"value": "cast(12.345BD as variant)",
+"path": "$",
+"type": "smallint",
+"result": "12"
+},
+{
+"value": "cast(12.345BD as variant)",
+"path": "$",
+"type": "int",
+"result": "12"
+},
+{
+"value": "cast(12.345BD as variant)",
+"path": "$",
+"type": "bigint",
+"result": "12"
+},
+{
+"value": "cast(12.345BD as variant)",
+"path": "$",
+"type": "float",
+"result": "12.345"
+},
+{
+"value": "cast(12.345BD as variant)",
+"path": "$",
+"type": "double",
+"result": "12.345"
+},
+{
+"value": "cast(12.345BD as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "12.35"
+},
+{
+"value": "cast(12.345BD as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "12"
+},
+{
+"value": "cast(12.345BD as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "cast(12.345BD as variant)",
+"path": "$",
+"type": "string",
+"result": "12.345"
+},
+{
+"value": "cast(12.345BD as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(12.345BD as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(12.345BD as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:00:12.345"
+},
+{
+"value": "cast(12.345BD as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(99999999999999999999 as decimal(38,0)) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(99999999999999999999 as decimal(38,0)) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "cast(cast(99999999999999999999 as decimal(38,0)) as variant)",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "cast(cast(99999999999999999999 as decimal(38,0)) as variant)",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "cast(cast(99999999999999999999 as decimal(38,0)) as variant)",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "cast(cast(99999999999999999999 as decimal(38,0)) as variant)",
+"path": "$",
+"type": "float",
+"result": "1.0E20"
+},
+{
+"value": "cast(cast(99999999999999999999 as decimal(38,0)) as variant)",
+"path": "$",
+"type": "double",
+"result": "1.0E20"
+},
+{
+"value": "cast(cast(99999999999999999999 as decimal(38,0)) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "cast(cast(99999999999999999999 as decimal(38,0)) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "99999999999999999999"
+},
+{
+"value": "cast(cast(99999999999999999999 as decimal(38,0)) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "cast(cast(99999999999999999999 as decimal(38,0)) as variant)",
+"path": "$",
+"type": "string",
+"result": "99999999999999999999"
+},
+{
+"value": "cast(cast(99999999999999999999 as decimal(38,0)) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(99999999999999999999 as decimal(38,0)) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(99999999999999999999 as decimal(38,0)) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "cast(cast(99999999999999999999 as decimal(38,0)) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(-1.50 as decimal(4,2)) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(-1.50 as decimal(4,2)) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": "-1"
+},
+{
+"value": "cast(cast(-1.50 as decimal(4,2)) as variant)",
+"path": "$",
+"type": "smallint",
+"result": "-1"
+},
+{
+"value": "cast(cast(-1.50 as decimal(4,2)) as variant)",
+"path": "$",
+"type": "int",
+"result": "-1"
+},
+{
+"value": "cast(cast(-1.50 as decimal(4,2)) as variant)",
+"path": "$",
+"type": "bigint",
+"result": "-1"
+},
+{
+"value": "cast(cast(-1.50 as decimal(4,2)) as variant)",
+"path": "$",
+"type": "float",
+"result": "-1.5"
+},
+{
+"value": "cast(cast(-1.50 as decimal(4,2)) as variant)",
+"path": "$",
+"type": "double",
+"result": "-1.5"
+},
+{
+"value": "cast(cast(-1.50 as decimal(4,2)) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "-1.50"
+},
+{
+"value": "cast(cast(-1.50 as decimal(4,2)) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "-2"
+},
+{
+"value": "cast(cast(-1.50 as decimal(4,2)) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "-1.5000"
+},
+{
+"value": "cast(cast(-1.50 as decimal(4,2)) as variant)",
+"path": "$",
+"type": "string",
+"result": "-1.5"
+},
+{
+"value": "cast(cast(-1.50 as decimal(4,2)) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(-1.50 as decimal(4,2)) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(-1.50 as decimal(4,2)) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "1969-12-31 23:59:58.5"
+},
+{
+"value": "cast(cast(-1.50 as decimal(4,2)) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(1 as tinyint) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(1 as tinyint) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": "1"
+},
+{
+"value": "cast(cast(1 as tinyint) as variant)",
+"path": "$",
+"type": "smallint",
+"result": "1"
+},
+{
+"value": "cast(cast(1 as tinyint) as variant)",
+"path": "$",
+"type": "int",
+"result": "1"
+},
+{
+"value": "cast(cast(1 as tinyint) as variant)",
+"path": "$",
+"type": "bigint",
+"result": "1"
+},
+{
+"value": "cast(cast(1 as tinyint) as variant)",
+"path": "$",
+"type": "float",
+"result": "1.0"
+},
+{
+"value": "cast(cast(1 as tinyint) as variant)",
+"path": "$",
+"type": "double",
+"result": "1.0"
+},
+{
+"value": "cast(cast(1 as tinyint) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "1.00"
+},
+{
+"value": "cast(cast(1 as tinyint) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "1"
+},
+{
+"value": "cast(cast(1 as tinyint) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "1.0000"
+},
+{
+"value": "cast(cast(1 as tinyint) as variant)",
+"path": "$",
+"type": "string",
+"result": "1"
+},
+{
+"value": "cast(cast(1 as tinyint) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(1 as tinyint) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(1 as tinyint) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:00:01"
+},
+{
+"value": "cast(cast(1 as tinyint) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(300 as smallint) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(300 as smallint) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "cast(cast(300 as smallint) as variant)",
+"path": "$",
+"type": "smallint",
+"result": "300"
+},
+{
+"value": "cast(cast(300 as smallint) as variant)",
+"path": "$",
+"type": "int",
+"result": "300"
+},
+{
+"value": "cast(cast(300 as smallint) as variant)",
+"path": "$",
+"type": "bigint",
+"result": "300"
+},
+{
+"value": "cast(cast(300 as smallint) as variant)",
+"path": "$",
+"type": "float",
+"result": "300.0"
+},
+{
+"value": "cast(cast(300 as smallint) as variant)",
+"path": "$",
+"type": "double",
+"result": "300.0"
+},
+{
+"value": "cast(cast(300 as smallint) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "300.00"
+},
+{
+"value": "cast(cast(300 as smallint) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "300"
+},
+{
+"value": "cast(cast(300 as smallint) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "cast(cast(300 as smallint) as variant)",
+"path": "$",
+"type": "string",
+"result": "300"
+},
+{
+"value": "cast(cast(300 as smallint) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(300 as smallint) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(300 as smallint) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:05:00"
+},
+{
+"value": "cast(cast(300 as smallint) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(70000 as int) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(70000 as int) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "cast(cast(70000 as int) as variant)",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "cast(cast(70000 as int) as variant)",
+"path": "$",
+"type": "int",
+"result": "70000"
+},
+{
+"value": "cast(cast(70000 as int) as variant)",
+"path": "$",
+"type": "bigint",
+"result": "70000"
+},
+{
+"value": "cast(cast(70000 as int) as variant)",
+"path": "$",
+"type": "float",
+"result": "70000.0"
+},
+{
+"value": "cast(cast(70000 as int) as variant)",
+"path": "$",
+"type": "double",
+"result": "70000.0"
+},
+{
+"value": "cast(cast(70000 as int) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "70000.00"
+},
+{
+"value": "cast(cast(70000 as int) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "70000"
+},
+{
+"value": "cast(cast(70000 as int) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "cast(cast(70000 as int) as variant)",
+"path": "$",
+"type": "string",
+"result": "70000"
+},
+{
+"value": "cast(cast(70000 as int) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(70000 as int) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(70000 as int) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 19:26:40"
+},
+{
+"value": "cast(cast(70000 as int) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(2.675 as double) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(2.675 as double) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": "2"
+},
+{
+"value": "cast(cast(2.675 as double) as variant)",
+"path": "$",
+"type": "smallint",
+"result": "2"
+},
+{
+"value": "cast(cast(2.675 as double) as variant)",
+"path": "$",
+"type": "int",
+"result": "2"
+},
+{
+"value": "cast(cast(2.675 as double) as variant)",
+"path": "$",
+"type": "bigint",
+"result": "2"
+},
+{
+"value": "cast(cast(2.675 as double) as variant)",
+"path": "$",
+"type": "float",
+"result": "2.675"
+},
+{
+"value": "cast(cast(2.675 as double) as variant)",
+"path": "$",
+"type": "double",
+"result": "2.675"
+},
+{
+"value": "cast(cast(2.675 as double) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "2.68"
+},
+{
+"value": "cast(cast(2.675 as double) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "3"
+},
+{
+"value": "cast(cast(2.675 as double) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "2.6750"
+},
+{
+"value": "cast(cast(2.675 as double) as variant)",
+"path": "$",
+"type": "string",
+"result": "2.675"
+},
+{
+"value": "cast(cast(2.675 as double) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(2.675 as double) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(2.675 as double) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:00:02.675"
+},
+{
+"value": "cast(cast(2.675 as double) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(0.125 as double) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(0.125 as double) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": "0"
+},
+{
+"value": "cast(cast(0.125 as double) as variant)",
+"path": "$",
+"type": "smallint",
+"result": "0"
+},
+{
+"value": "cast(cast(0.125 as double) as variant)",
+"path": "$",
+"type": "int",
+"result": "0"
+},
+{
+"value": "cast(cast(0.125 as double) as variant)",
+"path": "$",
+"type": "bigint",
+"result": "0"
+},
+{
+"value": "cast(cast(0.125 as double) as variant)",
+"path": "$",
+"type": "float",
+"result": "0.125"
+},
+{
+"value": "cast(cast(0.125 as double) as variant)",
+"path": "$",
+"type": "double",
+"result": "0.125"
+},
+{
+"value": "cast(cast(0.125 as double) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "0.13"
+},
+{
+"value": "cast(cast(0.125 as double) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "0"
+},
+{
+"value": "cast(cast(0.125 as double) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "0.1250"
+},
+{
+"value": "cast(cast(0.125 as double) as variant)",
+"path": "$",
+"type": "string",
+"result": "0.125"
+},
+{
+"value": "cast(cast(0.125 as double) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(0.125 as double) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(0.125 as double) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:00:00.125"
+},
+{
+"value": "cast(cast(0.125 as double) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(-0.125 as double) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(-0.125 as double) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": "0"
+},
+{
+"value": "cast(cast(-0.125 as double) as variant)",
+"path": "$",
+"type": "smallint",
+"result": "0"
+},
+{
+"value": "cast(cast(-0.125 as double) as variant)",
+"path": "$",
+"type": "int",
+"result": "0"
+},
+{
+"value": "cast(cast(-0.125 as double) as variant)",
+"path": "$",
+"type": "bigint",
+"result": "0"
+},
+{
+"value": "cast(cast(-0.125 as double) as variant)",
+"path": "$",
+"type": "float",
+"result": "-0.125"
+},
+{
+"value": "cast(cast(-0.125 as double) as variant)",
+"path": "$",
+"type": "double",
+"result": "-0.125"
+},
+{
+"value": "cast(cast(-0.125 as double) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "-0.13"
+},
+{
+"value": "cast(cast(-0.125 as double) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "0"
+},
+{
+"value": "cast(cast(-0.125 as double) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "-0.1250"
+},
+{
+"value": "cast(cast(-0.125 as double) as variant)",
+"path": "$",
+"type": "string",
+"result": "-0.125"
+},
+{
+"value": "cast(cast(-0.125 as double) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(-0.125 as double) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(-0.125 as double) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "1969-12-31 23:59:59.875"
+},
+{
+"value": "cast(cast(-0.125 as double) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(1.1 as float) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(1.1 as float) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": "1"
+},
+{
+"value": "cast(cast(1.1 as float) as variant)",
+"path": "$",
+"type": "smallint",
+"result": "1"
+},
+{
+"value": "cast(cast(1.1 as float) as variant)",
+"path": "$",
+"type": "int",
+"result": "1"
+},
+{
+"value": "cast(cast(1.1 as float) as variant)",
+"path": "$",
+"type": "bigint",
+"result": "1"
+},
+{
+"value": "cast(cast(1.1 as float) as variant)",
+"path": "$",
+"type": "float",
+"result": "1.1"
+},
+{
+"value": "cast(cast(1.1 as float) as variant)",
+"path": "$",
+"type": "double",
+"result": "1.100000023841858"
+},
+{
+"value": "cast(cast(1.1 as float) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "1.10"
+},
+{
+"value": "cast(cast(1.1 as float) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "1"
+},
+{
+"value": "cast(cast(1.1 as float) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "1.1000"
+},
+{
+"value": "cast(cast(1.1 as float) as variant)",
+"path": "$",
+"type": "string",
+"result": "1.1"
+},
+{
+"value": "cast(cast(1.1 as float) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(1.1 as float) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(1.1 as float) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:00:01.1"
+},
+{
+"value": "cast(cast(1.1 as float) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(0.1 as double) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(0.1 as double) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": "0"
+},
+{
+"value": "cast(cast(0.1 as double) as variant)",
+"path": "$",
+"type": "smallint",
+"result": "0"
+},
+{
+"value": "cast(cast(0.1 as double) as variant)",
+"path": "$",
+"type": "int",
+"result": "0"
+},
+{
+"value": "cast(cast(0.1 as double) as variant)",
+"path": "$",
+"type": "bigint",
+"result": "0"
+},
+{
+"value": "cast(cast(0.1 as double) as variant)",
+"path": "$",
+"type": "float",
+"result": "0.1"
+},
+{
+"value": "cast(cast(0.1 as double) as variant)",
+"path": "$",
+"type": "double",
+"result": "0.1"
+},
+{
+"value": "cast(cast(0.1 as double) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "0.10"
+},
+{
+"value": "cast(cast(0.1 as double) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "0"
+},
+{
+"value": "cast(cast(0.1 as double) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "0.1000"
+},
+{
+"value": "cast(cast(0.1 as double) as variant)",
+"path": "$",
+"type": "string",
+"result": "0.1"
+},
+{
+"value": "cast(cast(0.1 as double) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(0.1 as double) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(0.1 as double) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:00:00.1"
+},
+{
+"value": "cast(cast(0.1 as double) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(1e-7 as double) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(1e-7 as double) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": "0"
+},
+{
+"value": "cast(cast(1e-7 as double) as variant)",
+"path": "$",
+"type": "smallint",
+"result": "0"
+},
+{
+"value": "cast(cast(1e-7 as double) as variant)",
+"path": "$",
+"type": "int",
+"result": "0"
+},
+{
+"value": "cast(cast(1e-7 as double) as variant)",
+"path": "$",
+"type": "bigint",
+"result": "0"
+},
+{
+"value": "cast(cast(1e-7 as double) as variant)",
+"path": "$",
+"type": "float",
+"result": "1.0E-7"
+},
+{
+"value": "cast(cast(1e-7 as double) as variant)",
+"path": "$",
+"type": "double",
+"result": "1.0E-7"
+},
+{
+"value": "cast(cast(1e-7 as double) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "0.00"
+},
+{
+"value": "cast(cast(1e-7 as double) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "0"
+},
+{
+"value": "cast(cast(1e-7 as double) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "0.0000"
+},
+{
+"value": "cast(cast(1e-7 as double) as variant)",
+"path": "$",
+"type": "string",
+"result": "1.0E-7"
+},
+{
+"value": "cast(cast(1e-7 as double) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(1e-7 as double) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(1e-7 as double) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:00:00"
+},
+{
+"value": "cast(cast(1e-7 as double) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(123456789.125 as double) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(123456789.125 as double) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "cast(cast(123456789.125 as double) as variant)",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "cast(cast(123456789.125 as double) as variant)",
+"path": "$",
+"type": "int",
+"result": "123456789"
+},
+{
+"value": "cast(cast(123456789.125 as double) as variant)",
+"path": "$",
+"type": "bigint",
+"result": "123456789"
+},
+{
+"value": "cast(cast(123456789.125 as double) as variant)",
+"path": "$",
+"type": "float",
+"result": "1.2345679E8"
+},
+{
+"value": "cast(cast(123456789.125 as double) as variant)",
+"path": "$",
+"type": "double",
+"result": "1.23456789125E8"
+},
+{
+"value": "cast(cast(123456789.125 as double) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "cast(cast(123456789.125 as double) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "123456789"
+},
+{
+"value": "cast(cast(123456789.125 as double) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "cast(cast(123456789.125 as double) as variant)",
+"path": "$",
+"type": "string",
+"result": "1.23456789125E8"
+},
+{
+"value": "cast(cast(123456789.125 as double) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(123456789.125 as double) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(123456789.125 as double) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "1973-11-29 21:33:09.125"
+},
+{
+"value": "cast(cast(123456789.125 as double) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(-1e20 as double) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(-1e20 as double) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "cast(cast(-1e20 as double) as variant)",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "cast(cast(-1e20 as double) as variant)",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "cast(cast(-1e20 as double) as variant)",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "cast(cast(-1e20 as double) as variant)",
+"path": "$",
+"type": "float",
+"result": "-1.0E20"
+},
+{
+"value": "cast(cast(-1e20 as double) as variant)",
+"path": "$",
+"type": "double",
+"result": "-1.0E20"
+},
+{
+"value": "cast(cast(-1e20 as double) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "cast(cast(-1e20 as double) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "-100000000000000000000"
+},
+{
+"value": "cast(cast(-1e20 as double) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "cast(cast(-1e20 as double) as variant)",
+"path": "$",
+"type": "string",
+"result": "-1.0E20"
+},
+{
+"value": "cast(cast(-1e20 as double) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(-1e20 as double) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(-1e20 as double) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "cast(cast(-1e20 as double) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "parse_json('10')",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "parse_json('10')",
+"path": "$",
+"type": "tinyint",
+"result": "10"
+},
+{
+"value": "parse_json('10')",
+"path": "$",
+"type": "smallint",
+"result": "10"
+},
+{
+"value": "parse_json('10')",
+"path": "$",
+"type": "int",
+"result": "10"
+},
+{
+"value": "parse_json('10')",
+"path": "$",
+"type": "bigint",
+"result": "10"
+},
+{
+"value": "parse_json('10')",
+"path": "$",
+"type": "float",
+"result": "10.0"
+},
+{
+"value": "parse_json('10')",
+"path": "$",
+"type": "double",
+"result": "10.0"
+},
+{
+"value": "parse_json('10')",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "10.00"
+},
+{
+"value": "parse_json('10')",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "10"
+},
+{
+"value": "parse_json('10')",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "parse_json('10')",
+"path": "$",
+"type": "string",
+"result": "10"
+},
+{
+"value": "parse_json('10')",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "parse_json('10')",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "parse_json('10')",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:00:10"
+},
+{
+"value": "parse_json('10')",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(-5e-7 as double) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(-5e-7 as double) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": "0"
+},
+{
+"value": "cast(cast(-5e-7 as double) as variant)",
+"path": "$",
+"type": "smallint",
+"result": "0"
+},
+{
+"value": "cast(cast(-5e-7 as double) as variant)",
+"path": "$",
+"type": "int",
+"result": "0"
+},
+{
+"value": "cast(cast(-5e-7 as double) as variant)",
+"path": "$",
+"type": "bigint",
+"result": "0"
+},
+{
+"value": "cast(cast(-5e-7 as double) as variant)",
+"path": "$",
+"type": "float",
+"result": "-5.0E-7"
+},
+{
+"value": "cast(cast(-5e-7 as double) as variant)",
+"path": "$",
+"type": "double",
+"result": "-5.0E-7"
+},
+{
+"value": "cast(cast(-5e-7 as double) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "0.00"
+},
+{
+"value": "cast(cast(-5e-7 as double) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "0"
+},
+{
+"value": "cast(cast(-5e-7 as double) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": "0.0000"
+},
+{
+"value": "cast(cast(-5e-7 as double) as variant)",
+"path": "$",
+"type": "string",
+"result": "-5.0E-7"
+},
+{
+"value": "cast(cast(-5e-7 as double) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(-5e-7 as double) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(-5e-7 as double) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": "1970-01-01 00:00:00"
+},
+{
+"value": "cast(cast(-5e-7 as double) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "cast(cast(1152921573326323713 as bigint) as variant)",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "cast(cast(1152921573326323713 as bigint) as variant)",
+"path": "$",
+"type": "tinyint",
+"result": null
+},
+{
+"value": "cast(cast(1152921573326323713 as bigint) as variant)",
+"path": "$",
+"type": "smallint",
+"result": null
+},
+{
+"value": "cast(cast(1152921573326323713 as bigint) as variant)",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "cast(cast(1152921573326323713 as bigint) as variant)",
+"path": "$",
+"type": "bigint",
+"result": "1152921573326323713"
+},
+{
+"value": "cast(cast(1152921573326323713 as bigint) as variant)",
+"path": "$",
+"type": "float",
+"result": "1.1529216E18"
+},
+{
+"value": "cast(cast(1152921573326323713 as bigint) as variant)",
+"path": "$",
+"type": "double",
+"result": "1.1529215733263237E18"
+},
+{
+"value": "cast(cast(1152921573326323713 as bigint) as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "cast(cast(1152921573326323713 as bigint) as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "1152921573326323713"
+},
+{
+"value": "cast(cast(1152921573326323713 as bigint) as variant)",
+"path": "$",
+"type": "decimal(5,4)",
+"result": null
+},
+{
+"value": "cast(cast(1152921573326323713 as bigint) as variant)",
+"path": "$",
+"type": "string",
+"result": "1152921573326323713"
+},
+{
+"value": "cast(cast(1152921573326323713 as bigint) as variant)",
+"path": "$",
+"type": "binary",
+"result": null
+},
+{
+"value": "cast(cast(1152921573326323713 as bigint) as variant)",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "cast(cast(1152921573326323713 as bigint) as variant)",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "cast(cast(1152921573326323713 as bigint) as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:1",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "string:1",
+"path": "$",
+"type": "int",
+"result": "1"
+},
+{
+"value": "string:1",
+"path": "$",
+"type": "bigint",
+"result": "1"
+},
+{
+"value": "string:1",
+"path": "$",
+"type": "double",
+"result": "1.0"
+},
+{
+"value": "string:1",
+"path": "$",
+"type": "float",
+"result": "1.0"
+},
+{
+"value": "string:1",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "1.00"
+},
+{
+"value": "string:1",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:1",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:1",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:0",
+"path": "$",
+"type": "boolean",
+"result": "false"
+},
+{
+"value": "string:0",
+"path": "$",
+"type": "int",
+"result": "0"
+},
+{
+"value": "string:0",
+"path": "$",
+"type": "bigint",
+"result": "0"
+},
+{
+"value": "string:0",
+"path": "$",
+"type": "double",
+"result": "0.0"
+},
+{
+"value": "string:0",
+"path": "$",
+"type": "float",
+"result": "0.0"
+},
+{
+"value": "string:0",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "0.00"
+},
+{
+"value": "string:0",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:0",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:0",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:yes",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "string:yes",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:yes",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:yes",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:yes",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:yes",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:yes",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:yes",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:yes",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:no",
+"path": "$",
+"type": "boolean",
+"result": "false"
+},
+{
+"value": "string:no",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:no",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:no",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:no",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:no",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:no",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:no",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:no",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:t",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "string:t",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:t",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:t",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:t",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:t",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:t",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:t",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:t",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:f",
+"path": "$",
+"type": "boolean",
+"result": "false"
+},
+{
+"value": "string:f",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:f",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:f",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:f",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:f",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:f",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:f",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:f",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:y",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "string:y",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:y",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:y",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:y",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:y",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:y",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:y",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:y",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:n",
+"path": "$",
+"type": "boolean",
+"result": "false"
+},
+{
+"value": "string:n",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:n",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:n",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:n",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:n",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:n",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:n",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:n",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:TRUE",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "string:TRUE",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:TRUE",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:TRUE",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:TRUE",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:TRUE",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:TRUE",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:TRUE",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:TRUE",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string: true ",
+"path": "$",
+"type": "boolean",
+"result": "true"
+},
+{
+"value": "string: true ",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string: true ",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string: true ",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string: true ",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string: true ",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string: true ",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string: true ",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string: true ",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:+7",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:+7",
+"path": "$",
+"type": "int",
+"result": "7"
+},
+{
+"value": "string:+7",
+"path": "$",
+"type": "bigint",
+"result": "7"
+},
+{
+"value": "string:+7",
+"path": "$",
+"type": "double",
+"result": "7.0"
+},
+{
+"value": "string:+7",
+"path": "$",
+"type": "float",
+"result": "7.0"
+},
+{
+"value": "string:+7",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "7.00"
+},
+{
+"value": "string:+7",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:+7",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:+7",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:007",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:007",
+"path": "$",
+"type": "int",
+"result": "7"
+},
+{
+"value": "string:007",
+"path": "$",
+"type": "bigint",
+"result": "7"
+},
+{
+"value": "string:007",
+"path": "$",
+"type": "double",
+"result": "7.0"
+},
+{
+"value": "string:007",
+"path": "$",
+"type": "float",
+"result": "7.0"
+},
+{
+"value": "string:007",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "7.00"
+},
+{
+"value": "string:007",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:007",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:007",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:1e3",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:1e3",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:1e3",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:1e3",
+"path": "$",
+"type": "double",
+"result": "1000.0"
+},
+{
+"value": "string:1e3",
+"path": "$",
+"type": "float",
+"result": "1000.0"
+},
+{
+"value": "string:1e3",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "1000.00"
+},
+{
+"value": "string:1e3",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:1e3",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:1e3",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:-0",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:-0",
+"path": "$",
+"type": "int",
+"result": "0"
+},
+{
+"value": "string:-0",
+"path": "$",
+"type": "bigint",
+"result": "0"
+},
+{
+"value": "string:-0",
+"path": "$",
+"type": "double",
+"result": "-0.0"
+},
+{
+"value": "string:-0",
+"path": "$",
+"type": "float",
+"result": "-0.0"
+},
+{
+"value": "string:-0",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "0.00"
+},
+{
+"value": "string:-0",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:-0",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:-0",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:0x1F",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:0x1F",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:0x1F",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:0x1F",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:0x1F",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:0x1F",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:0x1F",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:0x1F",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:0x1F",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:1_000",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:1_000",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:1_000",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:1_000",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:1_000",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:1_000",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:1_000",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:1_000",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:1_000",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:9223372036854775808",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:9223372036854775808",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:9223372036854775808",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:9223372036854775808",
+"path": "$",
+"type": "double",
+"result": "9.223372036854776E18"
+},
+{
+"value": "string:9223372036854775808",
+"path": "$",
+"type": "float",
+"result": "9.223372E18"
+},
+{
+"value": "string:9223372036854775808",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:9223372036854775808",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:9223372036854775808",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:9223372036854775808",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:NaN",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:NaN",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:NaN",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:NaN",
+"path": "$",
+"type": "double",
+"result": "NaN"
+},
+{
+"value": "string:NaN",
+"path": "$",
+"type": "float",
+"result": "NaN"
+},
+{
+"value": "string:NaN",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:NaN",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:NaN",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:NaN",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:Infinity",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:Infinity",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:Infinity",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:Infinity",
+"path": "$",
+"type": "double",
+"result": "Infinity"
+},
+{
+"value": "string:Infinity",
+"path": "$",
+"type": "float",
+"result": "Infinity"
+},
+{
+"value": "string:Infinity",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:Infinity",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:Infinity",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:Infinity",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:-Infinity",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:-Infinity",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:-Infinity",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:-Infinity",
+"path": "$",
+"type": "double",
+"result": "-Infinity"
+},
+{
+"value": "string:-Infinity",
+"path": "$",
+"type": "float",
+"result": "-Infinity"
+},
+{
+"value": "string:-Infinity",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:-Infinity",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:-Infinity",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:-Infinity",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:inf",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:inf",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:inf",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:inf",
+"path": "$",
+"type": "double",
+"result": "Infinity"
+},
+{
+"value": "string:inf",
+"path": "$",
+"type": "float",
+"result": "Infinity"
+},
+{
+"value": "string:inf",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:inf",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:inf",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:inf",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:1.5e2",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:1.5e2",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:1.5e2",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:1.5e2",
+"path": "$",
+"type": "double",
+"result": "150.0"
+},
+{
+"value": "string:1.5e2",
+"path": "$",
+"type": "float",
+"result": "150.0"
+},
+{
+"value": "string:1.5e2",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "150.00"
+},
+{
+"value": "string:1.5e2",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:1.5e2",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:1.5e2",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:.5",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:.5",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:.5",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:.5",
+"path": "$",
+"type": "double",
+"result": "0.5"
+},
+{
+"value": "string:.5",
+"path": "$",
+"type": "float",
+"result": "0.5"
+},
+{
+"value": "string:.5",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "0.50"
+},
+{
+"value": "string:.5",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:.5",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:.5",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:5.",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:5.",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:5.",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:5.",
+"path": "$",
+"type": "double",
+"result": "5.0"
+},
+{
+"value": "string:5.",
+"path": "$",
+"type": "float",
+"result": "5.0"
+},
+{
+"value": "string:5.",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "5.00"
+},
+{
+"value": "string:5.",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:5.",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:5.",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:1,5",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:1,5",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:1,5",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:1,5",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:1,5",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:1,5",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:1,5",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:1,5",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:1,5",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:2024-1-2",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-1-2",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-1-2",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-1-2",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-1-2",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-1-2",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-1-2",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "string:2024-1-2",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-02 00:00:00"
+},
+{
+"value": "string:2024-1-2",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 00:00:00"
+},
+{
+"value": "string:2024-01-02T03",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-01-02T03",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-01-02T03",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-01-02T03",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-01-02T03",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-01-02T03",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-01-02T03",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "string:2024-01-02T03",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-02 03:00:00"
+},
+{
+"value": "string:2024-01-02T03",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 03:00:00"
+},
+{
+"value": "string:2024-01-02 03:04",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "string:2024-01-02 03:04",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-02 03:04:00"
+},
+{
+"value": "string:2024-01-02 03:04",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 03:04:00"
+},
+{
+"value": "string:2024-01-02T03:04:05.123",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-01-02T03:04:05.123",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-01-02T03:04:05.123",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-01-02T03:04:05.123",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-01-02T03:04:05.123",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-01-02T03:04:05.123",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-01-02T03:04:05.123",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "string:2024-01-02T03:04:05.123",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-02 03:04:05.123"
+},
+{
+"value": "string:2024-01-02T03:04:05.123",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 03:04:05.123"
+},
+{
+"value": "string:2024-01-02 03:04:05.1234567",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05.1234567",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05.1234567",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05.1234567",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05.1234567",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05.1234567",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05.1234567",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "string:2024-01-02 03:04:05.1234567",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-02 03:04:05.123456"
+},
+{
+"value": "string:2024-01-02 03:04:05.1234567",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 03:04:05.123456"
+},
+{
+"value": "string:2024-01-02 03:04:05 UTC",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05 UTC",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05 UTC",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05 UTC",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05 UTC",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05 UTC",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05 UTC",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "string:2024-01-02 03:04:05 UTC",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-02 03:04:05"
+},
+{
+"value": "string:2024-01-02 03:04:05 UTC",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 03:04:05"
+},
+{
+"value": "string:2024-01-02T03:04:05-05:30",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-01-02T03:04:05-05:30",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-01-02T03:04:05-05:30",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-01-02T03:04:05-05:30",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-01-02T03:04:05-05:30",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-01-02T03:04:05-05:30",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-01-02T03:04:05-05:30",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "string:2024-01-02T03:04:05-05:30",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-02 08:34:05"
+},
+{
+"value": "string:2024-01-02T03:04:05-05:30",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 03:04:05"
+},
+{
+"value": "string:2024-01-02 03:04:05+0900",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05+0900",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05+0900",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05+0900",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05+0900",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05+0900",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05+0900",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "string:2024-01-02 03:04:05+0900",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-01 18:04:05"
+},
+{
+"value": "string:2024-01-02 03:04:05+0900",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 03:04:05"
+},
+{
+"value": "string:2024",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024",
+"path": "$",
+"type": "int",
+"result": "2024"
+},
+{
+"value": "string:2024",
+"path": "$",
+"type": "bigint",
+"result": "2024"
+},
+{
+"value": "string:2024",
+"path": "$",
+"type": "double",
+"result": "2024.0"
+},
+{
+"value": "string:2024",
+"path": "$",
+"type": "float",
+"result": "2024.0"
+},
+{
+"value": "string:2024",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "2024.00"
+},
+{
+"value": "string:2024",
+"path": "$",
+"type": "date",
+"result": "2024-01-01"
+},
+{
+"value": "string:2024",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-01 00:00:00"
+},
+{
+"value": "string:2024",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-01 00:00:00"
+},
+{
+"value": "string:2024-01",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-01",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-01",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-01",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-01",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-01",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-01",
+"path": "$",
+"type": "date",
+"result": "2024-01-01"
+},
+{
+"value": "string:2024-01",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-01 00:00:00"
+},
+{
+"value": "string:2024-01",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-01 00:00:00"
+},
+{
+"value": "string:20240102",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:20240102",
+"path": "$",
+"type": "int",
+"result": "20240102"
+},
+{
+"value": "string:20240102",
+"path": "$",
+"type": "bigint",
+"result": "20240102"
+},
+{
+"value": "string:20240102",
+"path": "$",
+"type": "double",
+"result": "2.0240102E7"
+},
+{
+"value": "string:20240102",
+"path": "$",
+"type": "float",
+"result": "2.0240102E7"
+},
+{
+"value": "string:20240102",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "20240102.00"
+},
+{
+"value": "string:20240102",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:20240102",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:20240102",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string: 2024-01-02 ",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string: 2024-01-02 ",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string: 2024-01-02 ",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string: 2024-01-02 ",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string: 2024-01-02 ",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string: 2024-01-02 ",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string: 2024-01-02 ",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "string: 2024-01-02 ",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-02 00:00:00"
+},
+{
+"value": "string: 2024-01-02 ",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 00:00:00"
+},
+{
+"value": "string:2024-02-30",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-02-30",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-02-30",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-02-30",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-02-30",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-02-30",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-02-30",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:2024-02-30",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:2024-02-30",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:2024-01-02 24:00:00",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-01-02 24:00:00",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-01-02 24:00:00",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-01-02 24:00:00",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-01-02 24:00:00",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-01-02 24:00:00",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-01-02 24:00:00",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "string:2024-01-02 24:00:00",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:2024-01-02 24:00:00",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:-2024-01-02",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:-2024-01-02",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:-2024-01-02",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:-2024-01-02",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:-2024-01-02",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:-2024-01-02",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:-2024-01-02",
+"path": "$",
+"type": "date",
+"result": "-2024-01-02"
+},
+{
+"value": "string:-2024-01-02",
+"path": "$",
+"type": "timestamp",
+"result": "-2024-01-02 00:00:00"
+},
+{
+"value": "string:-2024-01-02",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "-2024-01-02 00:00:00"
+},
+{
+"value": "string:1969-12-31 23:59:59.5",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:1969-12-31 23:59:59.5",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:1969-12-31 23:59:59.5",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:1969-12-31 23:59:59.5",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:1969-12-31 23:59:59.5",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:1969-12-31 23:59:59.5",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:1969-12-31 23:59:59.5",
+"path": "$",
+"type": "date",
+"result": "1969-12-31"
+},
+{
+"value": "string:1969-12-31 23:59:59.5",
+"path": "$",
+"type": "timestamp",
+"result": "1969-12-31 23:59:59.5"
+},
+{
+"value": "string:1969-12-31 23:59:59.5",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "1969-12-31 23:59:59.5"
+},
+{
+"value": "string:2024-01-02 03:04:05 Asia/Tokyo",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05 Asia/Tokyo",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05 Asia/Tokyo",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05 Asia/Tokyo",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05 Asia/Tokyo",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05 Asia/Tokyo",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05 Asia/Tokyo",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "string:2024-01-02 03:04:05 Asia/Tokyo",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-01 18:04:05"
+},
+{
+"value": "string:2024-01-02 03:04:05 Asia/Tokyo",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 03:04:05"
+},
+{
+"value": "string:2024-01-02 03:04:05GMT+01:00",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05GMT+01:00",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05GMT+01:00",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05GMT+01:00",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05GMT+01:00",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05GMT+01:00",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-01-02 03:04:05GMT+01:00",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "string:2024-01-02 03:04:05GMT+01:00",
+"path": "$",
+"type": "timestamp",
+"result": "2024-01-02 02:04:05"
+},
+{
+"value": "string:2024-01-02 03:04:05GMT+01:00",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-01-02 03:04:05"
+},
+{
+"value": "string:2024-01-02x",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-01-02x",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-01-02x",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-01-02x",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-01-02x",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-01-02x",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-01-02x",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:2024-01-02x",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:2024-01-02x",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:2024-01-02 x",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-01-02 x",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-01-02 x",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-01-02 x",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-01-02 x",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-01-02 x",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-01-02 x",
+"path": "$",
+"type": "date",
+"result": "2024-01-02"
+},
+{
+"value": "string:2024-01-02 x",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:2024-01-02 x",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:2023-02-29",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2023-02-29",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2023-02-29",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2023-02-29",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2023-02-29",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2023-02-29",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2023-02-29",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:2023-02-29",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:2023-02-29",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:2024-02-29",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2024-02-29",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2024-02-29",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2024-02-29",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2024-02-29",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2024-02-29",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2024-02-29",
+"path": "$",
+"type": "date",
+"result": "2024-02-29"
+},
+{
+"value": "string:2024-02-29",
+"path": "$",
+"type": "timestamp",
+"result": "2024-02-29 00:00:00"
+},
+{
+"value": "string:2024-02-29",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2024-02-29 00:00:00"
+},
+{
+"value": "string:1900-02-29",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:1900-02-29",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:1900-02-29",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:1900-02-29",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:1900-02-29",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:1900-02-29",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:1900-02-29",
+"path": "$",
+"type": "date",
+"result": null
+},
+{
+"value": "string:1900-02-29",
+"path": "$",
+"type": "timestamp",
+"result": null
+},
+{
+"value": "string:1900-02-29",
+"path": "$",
+"type": "timestamp_ntz",
+"result": null
+},
+{
+"value": "string:2000-02-29",
+"path": "$",
+"type": "boolean",
+"result": null
+},
+{
+"value": "string:2000-02-29",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "string:2000-02-29",
+"path": "$",
+"type": "bigint",
+"result": null
+},
+{
+"value": "string:2000-02-29",
+"path": "$",
+"type": "double",
+"result": null
+},
+{
+"value": "string:2000-02-29",
+"path": "$",
+"type": "float",
+"result": null
+},
+{
+"value": "string:2000-02-29",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "string:2000-02-29",
+"path": "$",
+"type": "date",
+"result": "2000-02-29"
+},
+{
+"value": "string:2000-02-29",
+"path": "$",
+"type": "timestamp",
+"result": "2000-02-29 00:00:00"
+},
+{
+"value": "string:2000-02-29",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "2000-02-29 00:00:00"
+},
+{
+"value": "cast(timestamp'1969-12-31 23:59:59.5' as variant)",
+"path": "$",
+"type": "int",
+"result": "-1"
+},
+{
+"value": "cast(timestamp'1969-12-31 23:59:59.5' as variant)",
+"path": "$",
+"type": "bigint",
+"result": "-1"
+},
+{
+"value": "cast(timestamp'1969-12-31 23:59:59.5' as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "-1"
+},
+{
+"value": "cast(timestamp'1969-12-31 23:59:59.5' as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": "-0.50"
+},
+{
+"value": "cast(timestamp'1969-12-31 23:59:59.5' as variant)",
+"path": "$",
+"type": "double",
+"result": "-0.5"
+},
+{
+"value": "cast(timestamp'1969-12-31 23:59:59.5' as variant)",
+"path": "$",
+"type": "date",
+"result": "1969-12-31"
+},
+{
+"value": "cast(timestamp'1969-12-31 23:59:59.5' as variant)",
+"path": "$",
+"type": "string",
+"result": "1969-12-31 23:59:59.5"
+},
+{
+"value": "cast(timestamp'1969-12-31 23:59:59.5' as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "1969-12-31 23:59:59.5"
+},
+{
+"value": "cast(timestamp'1900-01-01 00:00:00.000001' as variant)",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "cast(timestamp'1900-01-01 00:00:00.000001' as variant)",
+"path": "$",
+"type": "bigint",
+"result": "-2208988800"
+},
+{
+"value": "cast(timestamp'1900-01-01 00:00:00.000001' as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "-2208988800"
+},
+{
+"value": "cast(timestamp'1900-01-01 00:00:00.000001' as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "cast(timestamp'1900-01-01 00:00:00.000001' as variant)",
+"path": "$",
+"type": "double",
+"result": "-2.208988799999999E9"
+},
+{
+"value": "cast(timestamp'1900-01-01 00:00:00.000001' as variant)",
+"path": "$",
+"type": "date",
+"result": "1900-01-01"
+},
+{
+"value": "cast(timestamp'1900-01-01 00:00:00.000001' as variant)",
+"path": "$",
+"type": "string",
+"result": "1900-01-01 00:00:00.000001"
+},
+{
+"value": "cast(timestamp'1900-01-01 00:00:00.000001' as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "1900-01-01 00:00:00.000001"
+},
+{
+"value": "cast(timestamp'9999-12-31 23:59:59.999999' as variant)",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "cast(timestamp'9999-12-31 23:59:59.999999' as variant)",
+"path": "$",
+"type": "bigint",
+"result": "253402300799"
+},
+{
+"value": "cast(timestamp'9999-12-31 23:59:59.999999' as variant)",
+"path": "$",
+"type": "decimal(38,0)",
+"result": "253402300800"
+},
+{
+"value": "cast(timestamp'9999-12-31 23:59:59.999999' as variant)",
+"path": "$",
+"type": "decimal(10,2)",
+"result": null
+},
+{
+"value": "cast(timestamp'9999-12-31 23:59:59.999999' as variant)",
+"path": "$",
+"type": "double",
+"result": "2.534023008E11"
+},
+{
+"value": "cast(timestamp'9999-12-31 23:59:59.999999' as variant)",
+"path": "$",
+"type": "date",
+"result": "9999-12-31"
+},
+{
+"value": "cast(timestamp'9999-12-31 23:59:59.999999' as variant)",
+"path": "$",
+"type": "string",
+"result": "9999-12-31 23:59:59.999999"
+},
+{
+"value": "cast(timestamp'9999-12-31 23:59:59.999999' as variant)",
+"path": "$",
+"type": "timestamp_ntz",
+"result": "9999-12-31 23:59:59.999999"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$",
+"type": "string",
+"result": "{\"\":5,\"a\":{\"b c\":[10,{\"d\":\"x\"}]},\"arr\":[1,[2,3]]}"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$",
+"type": "variant",
+"result": "{\"\":5,\"a\":{\"b c\":[10,{\"d\":\"x\"}]},\"arr\":[1,[2,3]]}"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a",
+"type": "string",
+"result": "{\"b c\":[10,{\"d\":\"x\"}]}"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a",
+"type": "variant",
+"result": "{\"b c\":[10,{\"d\":\"x\"}]}"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$['a']",
+"type": "string",
+"result": "{\"b c\":[10,{\"d\":\"x\"}]}"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$['a']",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$['a']",
+"type": "variant",
+"result": "{\"b c\":[10,{\"d\":\"x\"}]}"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$[\"a\"]",
+"type": "string",
+"result": "{\"b c\":[10,{\"d\":\"x\"}]}"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$[\"a\"]",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$[\"a\"]",
+"type": "variant",
+"result": "{\"b c\":[10,{\"d\":\"x\"}]}"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a['b c']",
+"type": "string",
+"result": "[10,{\"d\":\"x\"}]"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a['b c']",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a['b c']",
+"type": "variant",
+"result": "[10,{\"d\":\"x\"}]"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a['b c'][0]",
+"type": "string",
+"result": "10"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a['b c'][0]",
+"type": "int",
+"result": "10"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a['b c'][0]",
+"type": "variant",
+"result": "10"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a['b c'][1].d",
+"type": "string",
+"result": "x"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a['b c'][1].d",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a['b c'][1].d",
+"type": "variant",
+"result": "\"x\""
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a['b c'][2]",
+"type": "string",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a['b c'][2]",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a['b c'][2]",
+"type": "variant",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.arr[1][0]",
+"type": "string",
+"result": "2"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.arr[1][0]",
+"type": "int",
+"result": "2"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.arr[1][0]",
+"type": "variant",
+"result": "2"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.arr[-1]",
+"type": "string",
+"error": "[INVALID_VARIANT_GET_PATH] The path `$.arr[-1]` is not a valid variant extraction path in ``try_variant_get``."
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.arr[-1]",
+"type": "int",
+"error": "[INVALID_VARIANT_GET_PATH] The path `$.arr[-1]` is not a valid variant extraction path in ``try_variant_get``."
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.arr[-1]",
+"type": "variant",
+"error": "[INVALID_VARIANT_GET_PATH] The path `$.arr[-1]` is not a valid variant extraction path in ``try_variant_get``."
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.missing",
+"type": "string",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.missing",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.missing",
+"type": "variant",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a.missing",
+"type": "string",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a.missing",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a.missing",
+"type": "variant",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.arr.x",
+"type": "string",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.arr.x",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.arr.x",
+"type": "variant",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$[0]",
+"type": "string",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$[0]",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$[0]",
+"type": "variant",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$['']",
+"type": "string",
+"result": "5"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$['']",
+"type": "int",
+"result": "5"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$['']",
+"type": "variant",
+"result": "5"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a['b c'][1]",
+"type": "string",
+"result": "{\"d\":\"x\"}"
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a['b c'][1]",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"a\": {\"b c\": [10, {\"d\": \"x\"}]}, \"arr\": [1, [2, 3]], \"\": 5}')",
+"path": "$.a['b c'][1]",
+"type": "variant",
+"result": "{\"d\":\"x\"}"
+},
+{
+"value": "parse_json('{\"n\": null, \"o\": {\"m\": null}}')",
+"path": "$",
+"type": "string",
+"result": "{\"n\":null,\"o\":{\"m\":null}}"
+},
+{
+"value": "parse_json('{\"n\": null, \"o\": {\"m\": null}}')",
+"path": "$",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"n\": null, \"o\": {\"m\": null}}')",
+"path": "$",
+"type": "variant",
+"result": "{\"n\":null,\"o\":{\"m\":null}}"
+},
+{
+"value": "parse_json('{\"n\": null, \"o\": {\"m\": null}}')",
+"path": "$.n",
+"type": "string",
+"result": null
+},
+{
+"value": "parse_json('{\"n\": null, \"o\": {\"m\": null}}')",
+"path": "$.n",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"n\": null, \"o\": {\"m\": null}}')",
+"path": "$.n",
+"type": "variant",
+"result": "null"
+},
+{
+"value": "parse_json('{\"n\": null, \"o\": {\"m\": null}}')",
+"path": "$.o",
+"type": "string",
+"result": "{\"m\":null}"
+},
+{
+"value": "parse_json('{\"n\": null, \"o\": {\"m\": null}}')",
+"path": "$.o",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"n\": null, \"o\": {\"m\": null}}')",
+"path": "$.o",
+"type": "variant",
+"result": "{\"m\":null}"
+},
+{
+"value": "parse_json('{\"n\": null, \"o\": {\"m\": null}}')",
+"path": "$.o.m",
+"type": "string",
+"result": null
+},
+{
+"value": "parse_json('{\"n\": null, \"o\": {\"m\": null}}')",
+"path": "$.o.m",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"n\": null, \"o\": {\"m\": null}}')",
+"path": "$.o.m",
+"type": "variant",
+"result": "null"
+},
+{
+"value": "parse_json('{\"n\": null, \"o\": {\"m\": null}}')",
+"path": "$.o.x",
+"type": "string",
+"result": null
+},
+{
+"value": "parse_json('{\"n\": null, \"o\": {\"m\": null}}')",
+"path": "$.o.x",
+"type": "int",
+"result": null
+},
+{
+"value": "parse_json('{\"n\": null, \"o\": {\"m\": null}}')",
+"path": "$.o.x",
+"type": "variant",
+"result": null
+}
+],
+"bad_paths": [
+{
+"path": "a",
+"error": "[INVALID_VARIANT_GET_PATH] The path `a` is not a valid variant extraction path in ``try_variant_get``."
+},
+{
+"path": "$.",
+"error": "[INVALID_VARIANT_GET_PATH] The path `$.` is not a valid variant extraction path in ``try_variant_get``."
+},
+{
+"path": "$[",
+"error": "[INVALID_VARIANT_GET_PATH] The path `$[` is not a valid variant extraction path in ``try_variant_get``."
+},
+{
+"path": "$[a]",
+"error": "[INVALID_VARIANT_GET_PATH] The path `$[a]` is not a valid variant extraction path in ``try_variant_get``."
+},
+{
+"path": "$['a",
+"error": "[INVALID_VARIANT_GET_PATH] The path `$['a` is not a valid variant extraction path in ``try_variant_get``."
+},
+{
+"path": "$..a",
+"error": "[INVALID_VARIANT_GET_PATH] The path `$..a` is not a valid variant extraction path in ``try_variant_get``."
+},
+{
+"path": "$.a b",
+"error": null
+},
+{
+"path": "$[1.5]",
+"error": "[INVALID_VARIANT_GET_PATH] The path `$[1.5]` is not a valid variant extraction path in ``try_variant_get``."
+},
+{
+"path": " $.a",
+"error": "[INVALID_VARIANT_GET_PATH] The path ` $.a` is not a valid variant extraction path in ``try_variant_get``."
+}
+]
+}

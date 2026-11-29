@@ -90,6 +90,8 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
             throw new ArgumentException("Row groups are numbered per file: a dataset reads them all (select rows per file with ParquetDatasetFile.Rows).", nameof(options));
         if (options.Rows is not null)
             throw new ArgumentException("Rows are numbered per file: select them with ParquetDatasetFile.Rows.", nameof(options));
+        if (options.VariantFields is { Count: > 0 })
+            throw new ArgumentException("VariantFields are read from single files (ParquetFile.OpenReader), not from datasets.", nameof(options));
         if (options.Filter is { } given) options = options with { Filter = FilterShapes.normalize(given) };
         _dataset = dataset;
         _options = options;

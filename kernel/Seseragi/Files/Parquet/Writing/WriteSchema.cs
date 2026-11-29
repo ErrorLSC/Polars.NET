@@ -7,6 +7,8 @@ using Apache.Arrow.Types;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Geo;
+using Kaminari.Sazanami.Variant;
 
 namespace Kaminari.Seseragi.Files.Parquet.Writing;
 
@@ -68,12 +70,15 @@ internal static class WriteSchema
     /// The Parquet schema of an Arrow schema (depth first, without the root) and its leaf columns. Structs become
     /// groups; lists of every layout three-level LIST groups (<c>list</c> / <c>element</c>); maps MAP groups
     /// (<c>key_value</c> / <c>key</c> / <c>value</c>, keys required); dictionaries of nested values and run-end encoded
-    /// arrays the type of their values. Field ids come from the Arrow fields' <c>PARQUET:field_id</c>.
+    /// arrays the type of their values. Field ids come from the Arrow fields' <c>PARQUET:field_id</c>. A struct tagged
+    /// <c>arrow.parquet.variant</c> becomes a VARIANT group (its layout checked: <see cref="VariantColumns"/>), a binary
+    /// tagged <c>geoarrow.wkb</c> a GEOMETRY or GEOGRAPHY leaf (<see cref="GeoLeaf"/>).
     /// </summary>
     public static (SchemaElement[] Elements, ColumnPlan[] Columns) Plan(Apache.Arrow.Schema schema, ParquetWriteOptions options)
     {
         List<SchemaElement> elements = [];
         List<ColumnPlan> columns = [];
+        List<string> variants = []; // the VARIANT groups met, by path: a fixed 16 bytes below their typed values is a UUID
         for (int f = 0; f < schema.FieldsList.Count; f++)
         {
             Field field = schema.FieldsList[f];
@@ -91,7 +96,17 @@ internal static class WriteSchema
                 case StructType st:
                     if (st.Fields.Count == 0)
                         throw new NotSupportedException($"Column '{where}' is a struct without fields, which Parquet cannot hold (a group needs a field).");
-                    elements.Add(new SchemaElement { Name = name, Repetition = repetition, NumChildren = st.Fields.Count, FieldId = id });
+                    bool variant = field.Metadata?.GetValueOrDefault("ARROW:extension:name") == VariantColumns.ExtensionName;
+                    if (variant)
+                    {
+                        VariantColumns.CheckLayout(st, where);
+                        variants.Add(where);
+                    }
+                    elements.Add(new SchemaElement
+                    {
+                        Name = name, Repetition = repetition, NumChildren = st.Fields.Count, FieldId = id,
+                        LogicalType = variant ? new LogicalType(LogicalTypeKind.Variant) { SpecificationVersion = 1 } : null,
+                    });
                     for (int c = 0; c < st.Fields.Count; c++)
                     {
                         Field child = st.Fields[c];
@@ -147,9 +162,12 @@ internal static class WriteSchema
                     throw new NotSupportedException($"Column '{where}' is a union, which Parquet cannot hold.");
                 default:
                 {
+                    string? extension = field.Metadata?.GetValueOrDefault("ARROW:extension:name");
                     bool uuid = type is FixedSizeBinaryType { ByteWidth: 16 }
-                        && field.Metadata?.GetValueOrDefault("ARROW:extension:name") == "arrow.uuid";
-                    LeafPlan leaf = Leaf(name, type, optional, id, below, rep, options, where, uuid, WideIntegers.KindOf(field));
+                        && (extension == "arrow.uuid" || variants.Exists(v => where.StartsWith(v + ".typed_value", StringComparison.Ordinal)));
+                    LeafPlan leaf = extension == GeoArrowWkb.ExtensionName && type.TypeId is ArrowTypeId.Binary or ArrowTypeId.LargeBinary or ArrowTypeId.BinaryView
+                        ? GeoLeaf(name, type, optional, id, below, rep, where, field.Metadata?.GetValueOrDefault(GeoArrowWkb.MetadataKey))
+                        : Leaf(name, type, optional, id, below, rep, options, where, uuid, WideIntegers.KindOf(field));
                     elements.Add(leaf.Element);
                     columns.Add(new ColumnPlan(top, path, steps.Length == 0 ? null : [.. steps, new LeafStep(optional, where)], leaf));
                     return;
@@ -172,6 +190,57 @@ internal static class WriteSchema
                     [.. path, "key_value", "value"], [.. steps, entries, new StructStep(1, false, where)], where + ".value");
             }
         }
+    }
+
+    /// <summary>
+    /// A GEOMETRY leaf of well-known binaries, or GEOGRAPHY when the metadata names edges: the CRS written as the
+    /// specification spells it (an SRID as <c>srid:N</c>, a PROJJSON object inline, OGC:CRS84 left out as the default,
+    /// any other text as it is), statistics of null counts and geospatial bounds (a geometry's box and types, a
+    /// geography's types: its box would need the edges on the sphere), no min / max (their order is undefined).
+    /// </summary>
+    private static LeafPlan GeoLeaf(string name, IArrowType type, bool optional, int? id, int maxDef, int maxRep, string where, string? metadata)
+    {
+        GeoCrs? crs;
+        string? edges;
+        try
+        {
+            (crs, edges) = GeoArrowWkb.Parse(metadata);
+        }
+        catch (FormatException e)
+        {
+            throw new ArgumentException($"Column '{where}': {e.Message}", e);
+        }
+        EdgeInterpolationAlgorithm? algorithm = edges?.ToLowerInvariant() switch
+        {
+            null => null,
+            "spherical" => EdgeInterpolationAlgorithm.Spherical,
+            "vincenty" => EdgeInterpolationAlgorithm.Vincenty,
+            "thomas" => EdgeInterpolationAlgorithm.Thomas,
+            "andoyer" => EdgeInterpolationAlgorithm.Andoyer,
+            "karney" => EdgeInterpolationAlgorithm.Karney,
+            _ => throw new ArgumentException($"Column '{where}' has edges '{edges}', which Parquet names no algorithm for (spherical, vincenty, thomas, andoyer, karney)."),
+        };
+        string? text = crs switch
+        {
+            null => null,
+            { IsJson: true } => crs.Value,
+            { CrsType: GeoCrs.SridType } => "srid:" + crs.Value,
+            { Value: "OGC:CRS84" } => null,
+            _ => crs.Value,
+        };
+        var logical = new LogicalType(algorithm is null ? LogicalTypeKind.Geometry : LogicalTypeKind.Geography) { Crs = text, Algorithm = algorithm };
+        var element = new SchemaElement
+        {
+            Name = name, Type = ParquetType.ByteArray, Repetition = optional ? FieldRepetition.Optional : FieldRepetition.Required, LogicalType = logical, FieldId = id,
+        };
+        GeoColumn geo = algorithm is null ? GeoColumn.Geometry : GeoColumn.Geography;
+        BytesSource source = type.TypeId switch
+        {
+            ArrowTypeId.Binary => static (a, i, _) => ((BinaryArray)a).GetBytes(i),
+            ArrowTypeId.LargeBinary => static (a, i, _) => ((LargeBinaryArray)a).GetBytes(i),
+            _ => static (a, i, _) => ((BinaryViewArray)a).GetBytes(i),
+        };
+        return new LeafPlan(element, s => new BytesColumnWriter(s, maxDef, maxRep, source, 0, BytesOrder.None, false, where, direct: true, geo));
     }
 
     /// <summary>A leaf of <paramref name="fieldType"/> (a dictionary column by its values), at levels <paramref name="maxDef"/> / <paramref name="maxRep"/>.</summary>

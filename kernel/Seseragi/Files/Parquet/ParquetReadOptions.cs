@@ -18,6 +18,15 @@ public sealed record ParquetReadOptions
     /// </summary>
     public IReadOnlyList<string[]>? ColumnPaths { get; init; }
 
+    /// <summary>
+    /// Values taken out of top-level VARIANT columns as columns of their own, after the selected columns in the order
+    /// given (Spark's <c>try_variant_get</c>: see <see cref="VariantField"/>). Of a shredded column only the leaves the
+    /// path needs are read: following its shredded fields and elements, a level's <c>value</c> only where the path may
+    /// go on in it, the whole group where the path ends. The variant column itself is read only when selected too.
+    /// Single files only: a dataset refuses them.
+    /// </summary>
+    public IReadOnlyList<VariantField>? VariantFields { get; init; }
+
     /// <summary>The row groups to read, by index, in the order given; null reads all of them.</summary>
     public IReadOnlyList<int>? RowGroups { get; init; }
 
@@ -216,3 +225,13 @@ public enum ParquetMemoryMap
     /// </summary>
     Auto,
 }
+
+/// <summary>A value taken out of a VARIANT column (<see cref="ParquetReadOptions.VariantFields"/>).</summary>
+/// <param name="Name">The name of the column it becomes.</param>
+/// <param name="Column">The top-level VARIANT column it is taken from.</param>
+/// <param name="Path">Where in each value, in Spark's syntax: <c>$</c>, <c>.name</c>, <c>['name']</c>, <c>[n]</c>
+/// (<see cref="Kaminari.Sazanami.Variant.VariantPath"/>).</param>
+/// <param name="Type">The type to convert to as Spark's <c>try_variant_get</c> does (null where the path finds
+/// nothing or the value does not convert): boolean, 8- to 64-bit integers, float, double, decimal, string, binary,
+/// date, timestamp of microseconds (with a zone: an instant; without: a wall time). Null: the value as a variant.</param>
+public sealed record VariantField(string Name, string Column, string Path, IArrowType? Type = null);

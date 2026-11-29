@@ -50,7 +50,7 @@ internal abstract class FileProjection
         Name(own, columns, names);
         SchemaElement[] renamed = [.. own.Elements.Select(e => names.TryGetValue(e, out string? name) ? Renamed(e, name) : e)];
         Apache.Arrow.Schema? stored = own.StoredSchema is { } s ? new Apache.Arrow.Schema([.. s.FieldsList.Select(Stored)], s.Metadata) : null;
-        return SchemaShape.WithStored(renamed, stored);
+        return SchemaShape.WithStored(renamed, stored, own.Geo);
 
         // The stored Arrow schema renamed as the elements are: its top-level fields and struct fields by their names
         // in the file (they refine the elements of those names).

@@ -72,6 +72,13 @@ public class ParquetValueTests
         }
         using var file = ParquetFile.Open(ParquetFixtures.FullPath(name));
         var (schema, columns) = ReadAll(name, batchSize: 65_536);
+        if (schema.FieldsList.Any(IsVariant))
+        {
+            // The oracles read a variant as the struct it is stored in: so is it read without its annotation; read with
+            // it, the values are those put together (ShreddedVariantTests checks them against the specification's).
+            AssertVariantsPutTogether(name);
+            (schema, columns) = ReadAll(name, batchSize: 65_536, storedVariants: true);
+        }
         List<string> diffs = [];
         for (int c = 0; c < schema.FieldsList.Count; c++)
         {
@@ -255,11 +262,13 @@ public class ParquetValueTests
         JsonElement expected = Oracle.Value.RootElement.GetProperty("files").GetProperty(name);
         if (expected.TryGetProperty("skipped", out _) || !expected.GetProperty("pyarrow").TryGetProperty("columns", out JsonElement columns)) return;
         using var file = ParquetFile.Open(ParquetFixtures.FullPath(name));
+        using var stored = ParquetFile.Open(ShreddedVariantTests.WithoutVariants(File.ReadAllBytes(ParquetFixtures.FullPath(name)))); // variants as stored, as pyarrow reads them
         List<string> diffs = [];
         foreach (JsonElement column in columns.EnumerateArray())
         {
             string columnName = column.GetProperty("name").GetString()!;
             Field field = file.Schema.FieldsList.Single(f => f.Name == columnName);
+            if (IsVariant(field)) field = stored.Schema.FieldsList.Single(f => f.Name == columnName);
             if (field.DataType is not (ListType or StructType or MapType or FixedSizeListType)) continue; // flat ones: in File_ReadsLikeTheOracles
             string pyarrow = System.Text.RegularExpressions.Regex.Replace(column.GetProperty("type").GetString()!, @" \('[^']*'\)", "");
             pyarrow = pyarrow.Replace("large_list<", "list<", StringComparison.Ordinal).Replace("large_string", "string", StringComparison.Ordinal);
@@ -314,9 +323,11 @@ public class ParquetValueTests
 
     /// <summary>The columns of a file, each rendered row by row.</summary>
     internal static (Apache.Arrow.Schema Schema, List<string>[] Columns) ReadAll(string name, int batchSize, bool viewTypes = true, int? parallelism = null,
-        ChunkReading reading = ChunkReading.Auto, bool fromMemory = false, bool levelsAsBits = true, ParquetMemoryMap memoryMap = ParquetMemoryMap.Off)
+        ChunkReading reading = ChunkReading.Auto, bool fromMemory = false, bool levelsAsBits = true, ParquetMemoryMap memoryMap = ParquetMemoryMap.Off,
+        bool storedVariants = false)
     {
-        using var file = fromMemory ? ParquetFile.Open(new MemoryStream(File.ReadAllBytes(ParquetFixtures.FullPath(name)), 0, (int)new FileInfo(ParquetFixtures.FullPath(name)).Length, false, publiclyVisible: true))
+        using var file = storedVariants ? ParquetFile.Open(ShreddedVariantTests.WithoutVariants(File.ReadAllBytes(ParquetFixtures.FullPath(name))))
+            : fromMemory ? ParquetFile.Open(new MemoryStream(File.ReadAllBytes(ParquetFixtures.FullPath(name)), 0, (int)new FileInfo(ParquetFixtures.FullPath(name)).Length, false, publiclyVisible: true))
             : memoryMap != ParquetMemoryMap.Off ? ParquetFile.OpenOnSource(ParquetFixtures.FullPath(name))
             : ParquetFile.Open(ParquetFixtures.FullPath(name));
         using var reader = file.OpenReader(new()
@@ -335,6 +346,30 @@ public class ParquetValueTests
             batch.Dispose();
         }
         return (reader.Schema, columns);
+    }
+
+    private static bool IsVariant(Field field) => field.Metadata?.GetValueOrDefault("ARROW:extension:name") == "arrow.parquet.variant";
+
+    /// <summary>Each variant column read is its stored struct put together (<see cref="VariantShredding.Unshred"/>).</summary>
+    private static void AssertVariantsPutTogether(string name)
+    {
+        using var file = ParquetFile.Open(ParquetFixtures.FullPath(name));
+        using var raw = ParquetFile.Open(ShreddedVariantTests.WithoutVariants(File.ReadAllBytes(ParquetFixtures.FullPath(name))));
+        using var reader = file.OpenReader();
+        using var rawReader = raw.OpenReader();
+        foreach (var (batch, stored) in reader.ReadBatches().Zip(rawReader.ReadBatches()))
+        {
+            using (batch)
+            using (stored)
+            {
+                for (int c = 0; c < batch.ColumnCount; c++)
+                {
+                    if (!IsVariant(batch.Schema.FieldsList[c])) continue;
+                    using StructArray together = Kaminari.Sazanami.Variant.VariantShredding.Unshred((StructArray)stored.Column(c), views: true);
+                    for (int i = 0; i < batch.Length; i++) Assert.Equal(CanonicalRender.Value(together, i), CanonicalRender.Value(batch.Column(c), i));
+                }
+            }
+        }
     }
 
     private static JsonElement Column(JsonElement oracle, string name) =>

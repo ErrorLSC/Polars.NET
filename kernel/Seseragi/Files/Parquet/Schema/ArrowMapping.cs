@@ -2,7 +2,9 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Ipc;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Geo;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
+using Kaminari.Seseragi.Files.Parquet.Reading;
 
 namespace Kaminari.Seseragi.Files.Parquet.Schema;
 
@@ -14,7 +16,12 @@ internal sealed record ColumnMapping(Field Field, SchemaNode Node, ReadNode Read
 }
 
 /// <summary>How a node of the Arrow schema is read.</summary>
-internal enum ReadKind { Leaf, Struct, List, FixedSizeList, Map }
+/// <remarks>
+/// A <see cref="Variant"/> is built as the struct of its Parquet fields (shredded or not) and handed out as
+/// <c>struct&lt;metadata, value&gt;</c> (<see cref="VariantReads"/>): its <see cref="ReadNode.BuildType"/> differs from
+/// its field's type, and so do its ancestors'.
+/// </remarks>
+internal enum ReadKind { Leaf, Struct, List, FixedSizeList, Map, Variant }
 
 /// <summary>
 /// A node of the Arrow schema with how it is assembled from Dremel levels. Each entry of a leaf (one value, null, or
@@ -45,7 +52,37 @@ internal sealed class ReadNode
     /// <summary>A map key: a null is an error (Arrow keys are never null).</summary>
     public bool RejectNulls { get; init; }
 
+    /// <summary>
+    /// For a <see cref="ReadKind.Variant"/> read for <see cref="ParquetReadOptions.VariantFields"/>: the path whose
+    /// values the column is, converted to the type (null: as variants), and the variant column it is taken from; its
+    /// children are the leaves the path needs.
+    /// </summary>
+    public (Kaminari.Sazanami.Variant.VariantPath Path, IArrowType? Type, string Column)? Extract { get; init; }
+
     public int ListSize => (Field.DataType as FixedSizeListType)?.ListSize ?? 0;
+
+    private IArrowType? _buildType;
+
+    /// <summary>Whether a variant is at or below this node.</summary>
+    public bool ContainsVariant => Kind == ReadKind.Variant || Children.Any(static c => c.ContainsVariant);
+
+    /// <summary>
+    /// The type the column is assembled in: the field's type, but where variants are, their Parquet fields as they
+    /// are (the struct <see cref="VariantReads"/> puts together).
+    /// </summary>
+    public IArrowType BuildType => _buildType ??= Kind switch
+    {
+        ReadKind.Leaf => Field.DataType,
+        ReadKind.Variant => new StructType([.. Children.Select(BuildField)]),
+        _ when !ContainsVariant => Field.DataType,
+        ReadKind.Struct => new StructType([.. Children.Select(BuildField)]),
+        ReadKind.FixedSizeList => new FixedSizeListType(BuildField(Children[0]), ListSize),
+        ReadKind.Map => new MapType(BuildField(Children[0].Children[0]), BuildField(Children[0].Children[1]), ((MapType)Field.DataType).KeySorted),
+        _ => new ListType(BuildField(Children[0])),
+    };
+
+    private static Field BuildField(ReadNode child) =>
+        new(child.Field.Name, child.BuildType, child.Field.IsNullable, child.Field.Metadata);
 
     /// <summary>The leaves under this node, in column order.</summary>
     public IEnumerable<ReadNode> Leaves() => Kind == ReadKind.Leaf ? [this] : Children.SelectMany(c => c.Leaves());
@@ -56,7 +93,7 @@ internal sealed class ReadNode
     public ReadNode With(Field field, ReadNode[] children) => new()
     {
         Field = field, Kind = Kind, Children = children, Leaf = Leaf, Node = Node, LeafType = LeafType, SlotDef = SlotDef, SlotRep = SlotRep,
-        NullDef = NullDef, ElementDef = ElementDef, ElementRep = ElementRep, RejectNulls = RejectNulls,
+        NullDef = NullDef, ElementDef = ElementDef, ElementRep = ElementRep, RejectNulls = RejectNulls, Extract = Extract,
     };
 }
 
@@ -65,7 +102,9 @@ internal sealed class ReadNode
 /// maps by the rules of LogicalTypes.md (backward compatibility included), refined by the Arrow schema a writer stored
 /// in the <c>ARROW:schema</c> key (time zones, durations, INT96 units, fixed-size lists, dictionary columns, field
 /// metadata). Where that schema disagrees with the Parquet types, the Parquet types win, as in pyarrow: a timestamp
-/// keeps its stored unit, an unannotated integer its physical width.
+/// keeps its stored unit, an unannotated integer its physical width. GEOMETRY and GEOGRAPHY binaries, and the WKB
+/// columns a GeoParquet <c>geo</c> key lists, are tagged <c>geoarrow.wkb</c> (see <see cref="GeoColumns"/>): the
+/// logical type over the <c>geo</c> key over the stored schema's field metadata.
 /// </summary>
 internal static class ArrowMapping
 {
@@ -74,14 +113,18 @@ internal static class ArrowMapping
     /// <param name="tree">The file's schema tree.</param>
     /// <param name="stored">The Arrow schema the writer stored (see <see cref="StoredArrowSchema"/>), or null.</param>
     /// <param name="options">The options that shape types.</param>
-    public static (Apache.Arrow.Schema Schema, ColumnMapping[] Columns) Map(ParquetSchemaTree tree, Apache.Arrow.Schema? stored, ParquetReadOptions options)
+    /// <param name="geo">What the file's key-value metadata says of geospatial columns, or null.</param>
+    public static (Apache.Arrow.Schema Schema, ColumnMapping[] Columns) Map(ParquetSchemaTree tree, Apache.Arrow.Schema? stored, ParquetReadOptions options,
+        GeoColumns? geo = null)
     {
         var columns = new ColumnMapping[tree.Root.Children.Length];
         for (int i = 0; i < columns.Length; i++)
         {
             SchemaNode node = tree.Root.Children[i];
             Field? hint = stored?.FieldsList.FirstOrDefault(f => f.Name == node.Name);
-            ReadNode read = NodeRead(node, hint, options);
+            ReadNode read = NodeRead(node, hint, options, geo);
+            if (read.Kind == ReadKind.Leaf && GeoColumns.Native(node.Element, geo) is null && geo?.GeoParquet(i) is { } wkb && IsBinary(read.Field.DataType))
+                read = read.With(GeoTagged(read.Field, wkb), read.Children);
             LeafType? leaf = read.Kind == ReadKind.Leaf ? read.LeafType : null;
             columns[i] = new ColumnMapping(read.Field, node, read, leaf);
         }
@@ -178,11 +221,11 @@ internal static class ArrowMapping
     }
 
     /// <summary>Any node; a repeated node outside a LIST or MAP is a required list of required elements.</summary>
-    private static ReadNode NodeRead(SchemaNode node, Field? hint, ParquetReadOptions options)
+    private static ReadNode NodeRead(SchemaNode node, Field? hint, ParquetReadOptions options, GeoColumns? geo)
     {
         if (node.Repetition == FieldRepetition.Repeated)
         {
-            ReadNode element = TypeRead(node, node.Name, hint is { DataType: ListType l } ? l.ValueField : null, options, asElement: true, nullable: false);
+            ReadNode element = TypeRead(node, node.Name, hint is { DataType: ListType l } ? l.ValueField : null, options, geo, asElement: true, nullable: false);
             int ancestor = AncestorDef(node);
             return new ReadNode
             {
@@ -194,42 +237,44 @@ internal static class ArrowMapping
                 ElementDef = node.MaxDefinition, ElementRep = node.MaxRepetition,
             };
         }
-        return TypeRead(node, node.Name, hint, options, asElement: false, nullable: node.Repetition != FieldRepetition.Required);
+        return TypeRead(node, node.Name, hint, options, geo, asElement: false, nullable: node.Repetition != FieldRepetition.Required);
     }
 
     /// <summary>
     /// A node read once: a leaf, a list or map when annotated so, else a struct. As a list element (a repeated node
     /// standing for the element itself), its slots are the entries where the element exists, never null.
     /// </summary>
-    private static ReadNode TypeRead(SchemaNode node, string name, Field? hint, ParquetReadOptions options, bool asElement, bool nullable)
+    private static ReadNode TypeRead(SchemaNode node, string name, Field? hint, ParquetReadOptions options, GeoColumns? geo, bool asElement, bool nullable)
     {
         int slotDef = asElement ? node.MaxDefinition : AncestorDef(node);
         int nullDef = asElement ? node.MaxDefinition : node.MaxDefinition;
         if (node.IsLeaf)
         {
             LeafType leaf = Leaf(node, hint, options);
+            Field leafField = MakeField(name, leaf.ArrowType, nullable, node, hint);
+            if (GeoColumns.Native(node.Element, geo) is { } wkb && IsBinary(leaf.ArrowType)) leafField = GeoTagged(leafField, wkb);
             return new ReadNode
             {
-                Field = MakeField(name, leaf.ArrowType, nullable, node, hint),
+                Field = leafField,
                 Kind = ReadKind.Leaf, Leaf = node, Node = node, LeafType = leaf,
                 SlotDef = slotDef, SlotRep = node.MaxRepetition, NullDef = nullDef,
             };
         }
         SchemaElement e = node.Element;
+        if (e.LogicalType?.Kind == LogicalTypeKind.Variant) return VariantRead(node, name, hint, options, geo, slotDef, nullDef, nullable);
         bool isList = e.LogicalType?.Kind is LogicalTypeKind.List or LogicalTypeKind.FiniteVector
                       || (e.LogicalType is null && e.ConvertedType == ConvertedType.List);
         bool isMap = e.LogicalType?.Kind == LogicalTypeKind.Map
                      || (e.LogicalType is null && e.ConvertedType == ConvertedType.Map)
                      || (e.ConvertedType == ConvertedType.MapKeyValue && node.Parent?.Element.ConvertedType != ConvertedType.Map);
-        if (isList && ListRead(node, name, hint, options, slotDef, nullDef, nullable) is { } list) return list;
-        if (isMap && MapRead(node, name, hint, options, slotDef, nullDef, nullable) is { } map) return map;
+        if (isList && ListRead(node, name, hint, options, geo, slotDef, nullDef, nullable) is { } list) return list;
+        if (isMap && MapRead(node, name, hint, options, geo, slotDef, nullDef, nullable) is { } map) return map;
 
         if (node.Children.Length == 0)
             throw new ParquetFormatException($"The Parquet group '{string.Join('.', node.Path)}' has no fields, which an Arrow struct cannot hold.");
         var hints = hint?.DataType as StructType;
-        ReadNode[] children = [.. node.Children.Select(c => NodeRead(c, hints?.Fields.FirstOrDefault(f => f.Name == c.Name), options))];
+        ReadNode[] children = [.. node.Children.Select(c => NodeRead(c, hints?.Fields.FirstOrDefault(f => f.Name == c.Name), options, geo))];
         Field field = MakeField(name, new StructType([.. children.Select(c => c.Field)]), nullable, node, hint);
-        if (e.LogicalType?.Kind == LogicalTypeKind.Variant) field = WithMetadata(field, "ARROW:extension:name", "arrow.parquet.variant");
         return new ReadNode
         {
             Field = field, Kind = ReadKind.Struct, Children = children, Node = node,
@@ -237,8 +282,30 @@ internal static class ArrowMapping
         };
     }
 
+    /// <summary>
+    /// A VARIANT-annotated group: its fields read as they are (binaries whatever the options say of them), checked
+    /// against the Variant layout (<see cref="VariantReads.Check"/>), handed out as <c>struct&lt;metadata, value&gt;</c>
+    /// tagged <c>arrow.parquet.variant</c>.
+    /// </summary>
+    private static ReadNode VariantRead(SchemaNode node, string name, Field? hint, ParquetReadOptions options, GeoColumns? geo, int slotDef, int nullDef, bool nullable)
+    {
+        VariantReads.Check(node);
+        ParquetReadOptions binaries = options.BinaryAsString ? options with { BinaryAsString = false } : options;
+        ReadNode[] children = [.. node.Children.Select(c => NodeRead(c, null, binaries, geo))];
+        IArrowType binary = options.ViewTypes ? BinaryViewType.Default : BinaryType.Default;
+        var type = new StructType([new Field("metadata", binary, false), new Field("value", binary, false)]);
+        Field field = WithMetadata(MakeField(name, type, nullable, node, hint), "ARROW:extension:name", VariantReads.ExtensionName);
+        var read = new ReadNode
+        {
+            Field = field, Kind = ReadKind.Variant, Children = children, Node = node,
+            SlotDef = slotDef, SlotRep = node.MaxRepetition, NullDef = nullDef,
+        };
+        VariantReads.CheckArrow(read); // the shredded types, as the reassembly takes them
+        return read;
+    }
+
     /// <summary>A LIST-annotated group: its single repeated child, read by the backward-compatibility rules.</summary>
-    private static ReadNode? ListRead(SchemaNode node, string name, Field? hint, ParquetReadOptions options, int slotDef, int nullDef, bool nullable)
+    private static ReadNode? ListRead(SchemaNode node, string name, Field? hint, ParquetReadOptions options, GeoColumns? geo, int slotDef, int nullDef, bool nullable)
     {
         if (node.Children is not [{ Repetition: FieldRepetition.Repeated } repeated]) return null; // not a list after all: a struct
         Field? elementHint = hint?.DataType switch
@@ -252,9 +319,9 @@ internal static class ArrowMapping
             || repeated.Children.Length != 1                                                 // rule 2 (and empty groups)
             || repeated.Children is [{ Repetition: FieldRepetition.Repeated }]               // rule 3
             || repeated.Name == "array" || repeated.Name == node.Name + "_tuple")            // rule 4
-            element = TypeRead(repeated, repeated.Name, elementHint, options, asElement: true, nullable: false); // rule 1 for a leaf
+            element = TypeRead(repeated, repeated.Name, elementHint, options, geo, asElement: true, nullable: false); // rule 1 for a leaf
         else
-            element = NodeRead(repeated.Children[0], elementHint, options);                  // rule 5: three levels
+            element = NodeRead(repeated.Children[0], elementHint, options, geo);             // rule 5: three levels
 
         int size = node.Element.LogicalType is { Kind: LogicalTypeKind.FiniteVector, NumElements: > 0 } vector ? vector.NumElements
             : hint?.DataType is FixedSizeListType fixedSize ? fixedSize.ListSize : 0;
@@ -273,13 +340,13 @@ internal static class ArrowMapping
     }
 
     /// <summary>A MAP-annotated group: one repeated group of a key and, optionally, a value (by position).</summary>
-    private static ReadNode? MapRead(SchemaNode node, string name, Field? hint, ParquetReadOptions options, int slotDef, int nullDef, bool nullable)
+    private static ReadNode? MapRead(SchemaNode node, string name, Field? hint, ParquetReadOptions options, GeoColumns? geo, int slotDef, int nullDef, bool nullable)
     {
         if (node.Children is not [{ Repetition: FieldRepetition.Repeated, IsLeaf: false } keyValue] || keyValue.Children.Length is < 1 or > 2) return null;
         if (keyValue.Children[0].Repetition == FieldRepetition.Repeated) return null;
         var hints = hint?.DataType as MapType;
         SchemaNode keyNode = keyValue.Children[0];
-        ReadNode key = TypeRead(keyNode, "key", hints?.KeyField, options, asElement: false, nullable: false);
+        ReadNode key = TypeRead(keyNode, "key", hints?.KeyField, options, geo, asElement: false, nullable: false);
         key = key.With(key.Field, key.Children).WithRejectNulls();
         if (keyValue.Children.Length == 1)
         {
@@ -293,7 +360,7 @@ internal static class ArrowMapping
                 ElementDef = keyValue.MaxDefinition, ElementRep = keyValue.MaxRepetition,
             };
         }
-        ReadNode value = NodeRead(keyValue.Children[1], hints?.ValueField, options);
+        ReadNode value = NodeRead(keyValue.Children[1], hints?.ValueField, options, geo);
         value = value.With(Renamed(value.Field, "value"), value.Children);
         var mapType = new MapType(key.Field, value.Field, hints?.KeySorted ?? false);
         var entries = new ReadNode
@@ -359,6 +426,8 @@ internal static class ArrowMapping
                 ReadNode newEntries = entries.With(new Field("entries", type.KeyValueType, false), [key, value]);
                 return node.With(Retyped(node.Field, type), [newEntries]);
             }
+            case ReadKind.Variant:
+                throw new ArgumentException($"'{where}' is a variant: its fields cannot be selected (select the whole column).");
             default:
                 throw new ArgumentException($"'{where}' is not a struct, list or map: no field below it can be selected.");
         }
@@ -367,6 +436,13 @@ internal static class ArrowMapping
     private static Field Retyped(Field f, IArrowType type) => new(f.Name, type, f.IsNullable, f.Metadata);
 
     private static Field Renamed(Field f, string name) => new(name, f.DataType, f.IsNullable, f.Metadata);
+
+    /// <summary>A binary storage type <c>geoarrow.wkb</c> may extend.</summary>
+    private static bool IsBinary(IArrowType type) => type.TypeId is ArrowTypeId.Binary or ArrowTypeId.LargeBinary or ArrowTypeId.BinaryView;
+
+    /// <summary>The field tagged <c>geoarrow.wkb</c> with this metadata (replacing what the stored schema gave).</summary>
+    private static Field GeoTagged(Field f, string metadata) =>
+        WithMetadata(WithMetadata(f, GeoArrowWkb.NameKey, GeoArrowWkb.ExtensionName), GeoArrowWkb.MetadataKey, metadata);
 
     private static Field WithMetadata(Field f, string key, string value)
     {

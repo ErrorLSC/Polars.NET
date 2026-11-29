@@ -26,6 +26,11 @@
     <!-- A DuckDB-written file with an INTERVAL column, shared with the Seseragi.Files tests. -->
     <None Include="..\Seseragi.Files.Tests\TestData\parquet\matrix\duckdb_zstd.parquet" Link="TestData\parquet\duckdb_zstd.parquet" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\Seseragi.Files.Tests\TestData\parquet-pushdown\indexed_v1.parquet" Link="TestData\parquet\indexed_v1.parquet" CopyToOutputDirectory="PreserveNewest" />
+    <!-- VARIANT columns put together after export (VariantMemoryTests). -->
+    <None Include="..\Seseragi.Files.Tests\TestData\parquet\variant\nested_case-083.parquet" Link="TestData\parquet\variant\nested_case-083.parquet" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\Seseragi.Files.Tests\TestData\parquet\variant\nested_pair.parquet" Link="TestData\parquet\variant\nested_pair.parquet" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\Seseragi.Files.Tests\TestData\parquet\variant\spark_nested.parquet" Link="TestData\parquet\variant\spark_nested.parquet" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\Seseragi.Files.Tests\TestData\parquet\variant\spark_shredded.parquet" Link="TestData\parquet\variant\spark_shredded.parquet" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

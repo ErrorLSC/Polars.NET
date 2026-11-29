@@ -46,7 +46,7 @@ internal sealed class FieldIdProjection : FileProjection
                     throw new ArgumentException($"The schema's field '{path}' has no field id (PARQUET:field_id): matching by field id needs one on every column and struct field.", "options");
                 if (!ids.Add(id)) throw new ArgumentException($"The schema's field '{path}' has the field id {id}, which another field has too.", "options");
                 level[id] = new Target(field.Name, field.DataType);
-                Nested(field.DataType, path);
+                if (!Variant(field)) Nested(field.DataType, path); // a variant matches as a whole: its own fields carry no ids
             }
             return level;
         }
@@ -58,21 +58,23 @@ internal sealed class FieldIdProjection : FileProjection
                 case StructType s:
                     _structs[s] = Level(s.Fields, path);
                     break;
-                case ListType l:
+                case ListType l when !Variant(l.ValueField):
                     Nested(l.ValueDataType, path + "[]");
                     break;
-                case LargeListType l:
+                case LargeListType l when !Variant(l.ValueField):
                     Nested(l.ValueDataType, path + "[]");
                     break;
-                case FixedSizeListType l:
+                case FixedSizeListType l when !Variant(l.ValueField):
                     Nested(l.ValueDataType, path + "[]");
                     break;
                 case MapType m:
                     Nested(m.KeyField.DataType, path + "{key}");
-                    Nested(m.ValueField.DataType, path + "{value}");
+                    if (!Variant(m.ValueField)) Nested(m.ValueField.DataType, path + "{value}");
                     break;
             }
         }
+
+        static bool Variant(Field field) => field.Metadata?.GetValueOrDefault("ARROW:extension:name") == Reading.VariantReads.ExtensionName;
     }
 
     /// <exception cref="ParquetFormatException">The file has no field ids and there is no name mapping.</exception>

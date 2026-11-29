@@ -196,6 +196,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         public static Selection Of(ColumnMapping[] all, ParquetReadOptions options)
         {
             ColumnMapping[] columns = Select(all, options.Columns, options.ColumnPaths);
+            if (options.VariantFields is { Count: > 0 } extracts) columns = [.. columns, .. VariantReads.Extractions(all, columns, extracts, options.ViewTypes)];
             Field[] fields = [.. columns.Select(c => c.Field)];
             if (options.RowIndexColumn is { } rowIndex)
             {
@@ -1404,7 +1405,20 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 if (builder.Length != expected)
                     throw new ParquetFormatException($"Column '{column.Field.Name}' holds {builder.Length} rows of the {expected} read.");
                 batch++;
-                arrays.Add(builder.ExportArray());
+                IArrowArray exported = builder.ExportArray();
+                if (column.Read.ContainsVariant)
+                {
+                    try
+                    {
+                        exported = VariantReads.Finish(exported, column.Read, column.Field.Name);
+                    }
+                    catch
+                    {
+                        exported.Dispose();
+                        throw;
+                    }
+                }
+                arrays.Add(exported);
                 foreach (LeafReader r in leaves) r.BatchExported();
                 n = 0;
             }

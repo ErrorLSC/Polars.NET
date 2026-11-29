@@ -15,12 +15,13 @@ namespace Kaminari.Seseragi.Files.Parquet.Reading;
 internal static class NestedAssembler
 {
     /// <summary>The builder tree of a column, its leaves the readers' builders.</summary>
+    /// <remarks>Built in <see cref="ReadNode.BuildType"/>: variants as their Parquet fields (put together after export).</remarks>
     public static NativeColumnBuilder CreateBuilder(ReadNode node, IReadOnlyDictionary<ReadNode, LeafReader> readers) => node.Kind switch
     {
         ReadKind.Leaf => readers[node].Builder,
-        ReadKind.Struct => new NativeStructBuilder((StructType)node.Field.DataType, [.. node.Children.Select(c => CreateBuilder(c, readers))]),
-        ReadKind.FixedSizeList => new NativeFixedSizeListBuilder((FixedSizeListType)node.Field.DataType, CreateBuilder(node.Children[0], readers)),
-        _ => new NativeListBuilder(node.Field.DataType, CreateBuilder(node.Children[0], readers)), // lists and maps
+        ReadKind.Struct or ReadKind.Variant => new NativeStructBuilder((StructType)node.BuildType, [.. node.Children.Select(c => CreateBuilder(c, readers))]),
+        ReadKind.FixedSizeList => new NativeFixedSizeListBuilder((FixedSizeListType)node.BuildType, CreateBuilder(node.Children[0], readers)),
+        _ => new NativeListBuilder(node.BuildType, CreateBuilder(node.Children[0], readers)), // lists and maps
     };
 
     /// <summary>Assembles the batch read by the leaves into the builders of <paramref name="node"/>.</summary>
@@ -37,7 +38,7 @@ internal static class NestedAssembler
             int slots = 0, nulls = 0;
             switch (node.Kind)
             {
-                case ReadKind.Struct:
+                case ReadKind.Struct or ReadKind.Variant:
                     for (int i = 0; i < def.Length; i++)
                     {
                         if (rep[i] > node.SlotRep || def[i] < node.SlotDef) continue;

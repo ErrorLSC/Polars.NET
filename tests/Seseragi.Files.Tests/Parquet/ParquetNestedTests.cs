@@ -234,11 +234,17 @@ public class ParquetNestedTests
     }
 
     [Fact]
-    public void Variants_AreStructsMarkedAsVariant_ShreddedAsStored()
+    public void Variants_AreStructsMarkedAsVariant_PutTogether()
     {
+        // A shredded variant reads as its metadata and the value put together (ShreddedVariantTests checks the values).
         using var file = ParquetFile.Open(ParquetFixtures.FullPath("nested/spark_variant.parquet"));
         Field v = file.Schema.FieldsList.Single(f => f.Name == "v");
         Assert.Contains(v.Metadata, kv => kv is { Key: "ARROW:extension:name", Value: "arrow.parquet.variant" });
-        Assert.Equal(["metadata", "value", "typed_value"], ((StructType)v.DataType).Fields.Select(f => f.Name));
+        Assert.Equal(["metadata", "value"], ((StructType)v.DataType).Fields.Select(f => f.Name));
+        using var reader = file.OpenReader();
+        foreach (RecordBatch batch in reader.ReadBatches())
+        {
+            using (batch) Assert.Equal(v.DataType.ToString(), batch.Column("v").Data.DataType.ToString());
+        }
     }
 }

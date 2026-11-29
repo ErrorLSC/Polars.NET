@@ -188,7 +188,7 @@ converted type, else their physical type (an annotation that does not fit the ph
 specification asks): integers of every width and sign, decimals (INT32, INT64, fixed or variable big-endian bytes;
 Decimal128, Decimal256 above 38 digits), dates, times, timestamps (UTC-adjusted ones with the zone `UTC`; INT96 and
 12-byte carriers too), FLOAT16, INTERVAL (month-day-nanosecond), UUID and other fixed-length bytes, strings (STRING,
-ENUM, JSON), binaries (BSON, GEOMETRY, GEOGRAPHY), UNKNOWN as null. Groups map to structs, lists and maps, with the
+ENUM, JSON), binaries (BSON; GEOMETRY and GEOGRAPHY: see Geospatial), UNKNOWN as null. Groups map to structs, lists and maps, with the
 backward-compatibility rules for old list and map layouts. An Arrow schema stored by the writer (`ARROW:schema`)
 refines the mapping where Parquet cannot say it: time zone names of UTC-adjusted timestamps, durations, the unit and
 zone of INT96 timestamps, fixed-size lists, dictionary-encoded columns and field metadata. Where it disagrees with the
@@ -196,6 +196,23 @@ Parquet types, they win, as in pyarrow: a timestamp keeps the unit it is stored 
 read as milliseconds, nanoseconds of format 1.0 as microseconds), an unannotated INT64 or INT32 stays a 64- or 32-bit
 signed integer; a local timestamp never becomes an instant nor an instant local. Parquet field ids become
 `PARQUET:field_id` field metadata.
+
+**Variants** (VARIANT groups, the Parquet Variant encoding and shredding specifications): read as
+`struct<metadata, value>` tagged `arrow.parquet.variant`, the same type whether a file shreds its values or how;
+shredded values are put back together (Sazanami `Variant/VariantShredding`), data the shredding specification forbids
+refused with the column and row. `ParquetReadOptions.VariantFields` (`VariantField`) takes values out at a path in
+Spark's syntax (`$.a['b c'][0]`), as variants or converted to a type as Spark's `try_variant_get` converts them
+(Sazanami `Variant/VariantGet`); of a shredded column only the leaves the path needs are read. Written from structs
+tagged `arrow.parquet.variant`, unshredded or shredded (`VariantShredder.Shred` lays values out in a shredding layout),
+the layout and each batch's rows checked against the specification.
+
+**Geospatial** (GEOMETRY, GEOGRAPHY, and the WKB columns of GeoParquet's `geo` key): read as binaries tagged
+`geoarrow.wkb`, the CRS and edges in the extension metadata (mapped as Arrow C++ maps them; PROJJSON keys resolved
+through the file's key-value metadata); `ParquetSchemaElement.Geo` names the annotation. The chunks' geospatial
+statistics (`ParquetColumnChunk.Geospatial`: a bounding box that may wrap around the antimeridian, the geometry
+types) prune row groups for a box (`ParquetMetadata.RowGroupsIntersecting`, Sazanami `Geo/GeoBox`, `Geo/WkbBounds`).
+Written from binaries tagged `geoarrow.wkb`: GEOMETRY, or GEOGRAPHY when the metadata names edges, with null counts
+and geospatial statistics (a geography's types only), no min / max.
 
 **Reading** (`ParquetFile.OpenReader`, `ParquetReader`, `ParquetReadOptions`): every column, flat or nested, as record
 batches of `BatchSize` rows in native memory, synchronously or asynchronously, in row group order. The unit of work is

@@ -34,6 +34,9 @@ internal readonly record struct FinishedChunk(
     ParquetEncoding[] Encodings, PageEncodingStats[] EncodingStats, Statistics? Statistics, long Values, ColumnIndex? ColumnIndex,
     OffsetIndex? OffsetIndex, SizeStatistics? SizeStatistics, NativeBufferWriter? BloomFilter, PageJob[] Pages, int SealedGroup)
 {
+    /// <summary>The bounds and types of a GEOMETRY or GEOGRAPHY chunk's values; null for other columns.</summary>
+    public GeospatialStatistics? Geospatial { get; init; }
+
     public long CompressedSize => DictionaryPage.Length + DataPagesLength;
 
     /// <summary>Returns the pages' buffers to the pool, once they are in the file (the chunk owns them; the writer moved on).</summary>
@@ -351,7 +354,7 @@ internal abstract class ColumnWriter : IDisposable
             _dictionaryPage = new NativeBufferWriter(256);
         }
         return new FinishedChunk(dictionary?.WrittenMemory ?? default, dictionary, pages, _committedBytes, _uncompressed, [.. encodings], [.. stats], statistics, _chunkLevels,
-            columnIndex, offsetIndex, sizeStatistics, Bloom?.Finish(), owned, _encryptor is null ? -1 : RowGroup);
+            columnIndex, offsetIndex, sizeStatistics, Bloom?.Finish(), owned, _encryptor is null ? -1 : RowGroup) { Geospatial = TakeGeospatial() };
 
         static bool Listed(List<PageEncodingStats> stats, PageType type, ParquetEncoding encoding)
         {
@@ -951,6 +954,9 @@ internal abstract class ColumnWriter : IDisposable
     protected virtual long PageUnencodedBytes => 0;
 
     protected abstract Statistics? ChunkStatistics(long nullCount);
+
+    /// <summary>The chunk's geospatial statistics (a GEOMETRY or GEOGRAPHY column), cleared for the next chunk; null for others.</summary>
+    protected virtual GeospatialStatistics? TakeGeospatial() => null;
 
     protected abstract void ResetStatistics();
 }

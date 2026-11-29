@@ -455,6 +455,9 @@ internal sealed class FixedColumnWriter<T, TOrder>(PageSettings settings, int ma
 }
 
 /// <summary>How byte-array statistics order their values.</summary>
+/// <summary>Whether a byte array column holds geometries (GEOMETRY: bounds and types; GEOGRAPHY: types).</summary>
+internal enum GeoColumn { None, Geometry, Geography }
+
 internal enum BytesOrder
 {
     /// <summary>No bounds (INTERVAL, whose order is undefined).</summary>
@@ -499,9 +502,37 @@ internal sealed class ByteBounds
 /// value through <paramref name="source"/>.
 /// </summary>
 internal sealed class BytesColumnWriter(PageSettings settings, int maxDef, int maxRep, BytesSource source, int fixedLength, BytesOrder order, bool utf8, string column,
-    bool direct = false)
+    bool direct = false, GeoColumn geo = GeoColumn.None)
     : ColumnWriter(settings, maxDef, maxRep, dictionary: true)
 {
+    // A GEOMETRY / GEOGRAPHY column: the chunk's well-known binaries bounded as they come (a geography's types only);
+    // such a column is direct: its values all arrive through AppendRun.
+    private Kaminari.Sazanami.Geo.GeoBoundsBuilder _geo;
+
+    private void Track(ReadOnlySpan<byte> value)
+    {
+        if (geo == GeoColumn.None) return;
+        try
+        {
+            _geo.Add(value);
+        }
+        catch (InvalidDataException e)
+        {
+            throw new ArgumentException($"Column '{column}' holds a value that is no well-known binary geometry: {e.Message}", e);
+        }
+    }
+
+    protected override GeospatialStatistics? TakeGeospatial()
+    {
+        if (geo == GeoColumn.None) return null;
+        Kaminari.Sazanami.Geo.GeoBoundsBuilder bounds = _geo;
+        _geo = default;
+        BoundingBox? box = geo == GeoColumn.Geometry && bounds.Box is { } b
+            ? new BoundingBox(b.XMin, b.XMax, b.YMin, b.YMax) { ZMin = b.ZMin, ZMax = b.ZMax, MMin = b.MMin, MMax = b.MMax }
+            : null;
+        return new GeospatialStatistics { BoundingBox = box, GeospatialTypes = [.. bounds.Types.Select(static t => t.Code)] };
+    }
+
     /// <summary>
     /// A page's values back to back, value i at Offsets[i] .. [i + 1] (Offsets[0] stays 0), in native memory; its bounds
     /// (gathered when it is prepared) and its own dictionary.
@@ -739,6 +770,10 @@ internal sealed class BytesColumnWriter(PageSettings settings, int maxDef, int m
         if (Bloom is { } bloom)
         {
             for (int v = first; v < open.Length; v++) bloom.Add(open.Value(v));
+        }
+        if (geo != GeoColumn.None)
+        {
+            for (int v = first; v < open.Length; v++) Track(open.Value(v));
         }
 
         static void CopyBytes(Page open, ReadOnlySpan<byte> bytes)

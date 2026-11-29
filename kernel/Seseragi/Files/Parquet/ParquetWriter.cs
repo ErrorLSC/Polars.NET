@@ -1151,7 +1151,12 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     /// <summary>The rows checked before the order check's last start (an explicit row group end): rows count from the file's first.</summary>
     private long _totalRowsChecked;
 
-    /// <summary>The batch fits the writer schema, and rows <paramref name="start"/> .. +<paramref name="count"/> its nullability.</summary>
+    private bool[]? _variants; // per top-level field: whether it holds a variant (at any depth)
+
+    /// <summary>
+    /// The batch fits the writer schema, and rows <paramref name="start"/> .. +<paramref name="count"/> its nullability
+    /// and, in variant columns, the Variant shredding specification (<see cref="VariantColumns.CheckRows"/>).
+    /// </summary>
     private void CheckBatch(RecordBatch batch, int start, int count)
     {
         int fields = Schema.FieldsList.Count;
@@ -1167,6 +1172,21 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                 throw new ArgumentException($"Column {f} ('{field.Name}') is {column.Data.DataType.Name} in the batch but {field.DataType.Name} in the writer schema.", nameof(batch));
             if (Mismatch(field.DataType, column.Data, field.Name) is { } where)
                 throw new ArgumentException($"The arrays of column {f} ('{field.Name}') do not have the types its type declares: {where}.", nameof(batch));
+        }
+        _variants ??= [.. Schema.FieldsList.Select(VariantColumns.Contains)];
+        for (int f = 0; f < fields; f++)
+        {
+            if (!_variants[f] || count == 0) continue;
+            IArrowArray column = batch.Column(f);
+            IArrowArray rows = start == 0 && count == column.Length ? column : ArrowArrayFactory.Slice(column, start, count); // a view: not disposed
+            try
+            {
+                VariantColumns.CheckRows(rows, Schema.FieldsList[f], Schema.FieldsList[f].Name);
+            }
+            catch (ArgumentException e)
+            {
+                throw new ArgumentException(e.Message, nameof(batch), e);
+            }
         }
         for (int c = 0; c < _columns.Length; c++)
         {
@@ -1346,6 +1366,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                 Statistics = chunk.Statistics,
                 EncodingStats = chunk.EncodingStats,
                 SizeStatistics = chunk.SizeStatistics,
+                GeospatialStatistics = chunk.Geospatial,
             };
             int placed = _footer.AddChunk(start, meta, chunk.BloomFilter is not null, chunk.ColumnIndex, offsetIndex, meta.DataPageOffset,
                 encryptor, _encryptor?.CryptoMetaData(_paths[c], _plans[c].Path), _encryptor?.SeparatesMetadata(_paths[c]) ?? false,
