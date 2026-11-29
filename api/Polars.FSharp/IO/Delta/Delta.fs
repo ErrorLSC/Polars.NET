@@ -469,14 +469,14 @@ type Delta =
     /// <param name="sourcePath">The table to clone.</param>
     /// <param name="targetPath">Where the clone goes.</param>
     /// <param name="version">The source version to clone; its latest when omitted.</param>
-    /// <param name="timestamp">The source version current at this time (not with version).</param>
+    /// <param name="asOf">The source version current at this time (not with version).</param>
     /// <param name="properties">Table properties set on the clone, over the source's.</param>
     /// <param name="cloudOptions">Cloud storage configuration, for both tables.</param>
-    static member Clone(sourcePath: string, targetPath: string, ?version: int64, ?timestamp: DateTimeOffset, ?properties: seq<string * string>, ?cloudOptions: CloudOptions) =
+    static member Clone(sourcePath: string, targetPath: string, ?version: int64, ?asOf: DateTimeOffset, ?properties: seq<string * string>, ?cloudOptions: CloudOptions) =
         let props = defaultArg properties Seq.empty |> Seq.toArray
         let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
         PolarsWrapper.DeltaClone(
-            sourcePath, targetPath, Option.toNullable version, Option.toNullable timestamp,
+            sourcePath, targetPath, Option.toNullable version, Option.toNullable asOf,
             (props |> Array.map fst), (props |> Array.map snd), cKeys, cVals)
 
     /// <summary>
@@ -743,66 +743,36 @@ type Delta =
         )
 
     /// <summary>
-    /// Restores the Delta table to a previous state defined by a specific version or timestamp.
+    /// Restores the Delta table to a previous state: a version, or the version current at a time.
     /// <para>Note: This operation creates a new commit (version) that reflects the state of the table at the target point.</para>
     /// </summary>
     /// <param name="path">The root URI of the Delta table.</param>
-    /// <param name="version">The specific version number to restore to. Set to null if restoring by timestamp.</param>
-    /// <param name="timestamp">The timestamp to restore to. Set to null if restoring by version.</param>
+    /// <param name="version">The version to restore to (not with asOf).</param>
+    /// <param name="asOf">Restore to the latest version committed at or before this time (not with version).</param>
     /// <param name="ignoreMissingFiles">
-    /// If true, the restore operation will ignore missing files (e.g., those deleted by Vacuum). 
+    /// If true, the restore operation will ignore missing files (e.g., those deleted by Vacuum).
     /// If false, it will fail if any required files are missing.
     /// </param>
     /// <param name="protocolDowngradeAllowed">Whether to allow downgrading the Delta Protocol version during restore (rarely needed).</param>
     /// <param name="cloudOptions">Cloud storage credentials.</param>
-    /// <returns>The new version number of the table after the restore operation.</returns>
+    /// <returns>The new version number of the table after the restore operation (the current one when the table is already as the target).</returns>
     static member Restore(
         path: string,
-        ?version: uint64,
-        ?timestamp: System.DateTime,
+        ?version: int64,
+        ?asOf: DateTimeOffset,
         ?ignoreMissingFiles: bool,
         ?protocolDowngradeAllowed: bool,
         ?cloudOptions: CloudOptions
-    ) : uint64 =
-        // 1. Validation: Version and Timestamp are mutually exclusive
-        if version.IsSome && timestamp.IsSome then
-            invalidArg "version/timestamp" "Cannot specify both 'version' and 'timestamp' for Restore."
-        
-        if version.IsNone && timestamp.IsNone then
-            invalidArg "version/timestamp" "Must specify either 'version' or 'timestamp' for Restore."
-
-        // 2. Prepare Parameters
-        // Rust uses -1 to indicate "not set" for timestamp, and 0 for version
-        let targetVer = defaultArg version 0UL
-        
-        let targetTs = 
-            match timestamp with
-            | Some dt -> 
-                // Convert DateTime to Unix Milliseconds
-                let utcTime = dt.ToUniversalTime()
-                let ts = System.DateTimeOffset(utcTime).ToUnixTimeMilliseconds()
-                
-                // FFI Defense: Unix timestamp could theoretically be negative (pre-1970).
-                // Since we use -1 as a sentinel, we must disallow timestamps before 1970-01-01 00:00:00.000 UTC.
-                if ts < 0L then
-                    invalidArg "timestamp" "Restore timestamp must be >= 1970-01-01T00:00:00.000Z"
-                ts
-            | None -> -1L
-
-        let pIgnore = defaultArg ignoreMissingFiles false
-        let pDowngrade = defaultArg protocolDowngradeAllowed false
-
-        // 3. Parse Cloud Options
-        // We only need keys/values for the Delta Lake object store
+    ) : int64 =
+        if version.IsSome = asOf.IsSome then
+            invalidArg "version/asOf" "Give a version or a time to restore to (one of them)."
         let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
-
-        // 4. Call Wrapper
         PolarsWrapper.Restore(
             path,
-            targetVer,
-            targetTs,
-            pIgnore,
-            pDowngrade,
+            Option.toNullable version,
+            Option.toNullable asOf,
+            defaultArg ignoreMissingFiles false,
+            defaultArg protocolDowngradeAllowed false,
             cKeys,
             cVals
         )
@@ -1102,25 +1072,25 @@ type Delta =
     /// The table must have 'delta.enableChangeDataFeed' set to 'true'.
     /// </summary>
     /// <param name="path">The URI or local path of the Delta table.</param>
-    /// <param name="startTimestamp">The starting datetime (inclusive).</param>
-    /// <param name="endTimestamp">Optional. The ending datetime (inclusive). Defaults to DateTime.UtcNow if null.</param>
+    /// <param name="startTimestamp">The starting time (inclusive), in any offset.</param>
+    /// <param name="endTimestamp">Optional. The ending time (inclusive). Defaults to now if null.</param>
     /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
     /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
     /// <returns>A LazyFrame containing the change data stream filtered by the exact milliseconds.</returns>
     static member ReadChangeDataFeed(
         path: string,
-        startTimestamp: System.DateTime,
-        ?endTimestamp: System.DateTime,
+        startTimestamp: System.DateTimeOffset,
+        ?endTimestamp: System.DateTimeOffset,
         ?cloudOptions: CloudOptions,
         ?allowSchemaChanges: bool
     ) : LazyFrame =
-        let actualEnd = defaultArg endTimestamp System.DateTime.UtcNow
+        let actualEnd = defaultArg endTimestamp System.DateTimeOffset.UtcNow
 
         if startTimestamp > actualEnd then
             invalidArg "startTimestamp" "startTimestamp cannot be greater than endTimestamp."
 
-        let startMs = System.DateTimeOffset(startTimestamp.ToUniversalTime()).ToUnixTimeMilliseconds()
-        let endMs = System.DateTimeOffset(actualEnd.ToUniversalTime()).ToUnixTimeMilliseconds()
+        let startMs = startTimestamp.ToUnixTimeMilliseconds()
+        let endMs = actualEnd.ToUnixTimeMilliseconds()
 
         let provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values =
             CloudOptions.ParseCloudOptions cloudOptions
@@ -1190,44 +1160,29 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
         catalogName: string,
         schemaName: string,
         tableName: string,
-        ?version: uint64,
-        ?datetime: string,
+        ?version: int64,
+        ?asOf: DateTimeOffset,
         ?nRows: uint64,
         ?parallelStrategy: ParallelStrategy,
         ?lowMemory: bool,
         ?useStatistics: bool,
-        ?glob: bool,
         ?rechunk: bool,
         ?cache: bool,
         ?rowIndexName: string,
         ?rowIndexOffset: uint32,
         ?includePathColumn: string,
         ?schema: PolarsSchema,
-        ?hivePartitioning: bool,
-        ?hivePartitionSchema: PolarsSchema,
-        ?tryParseHiveDates: bool,
         ?cloudOptions: CloudOptions,
         ?rowIdColumn: string,
         ?rowCommitVersionColumn: string,
         ?variantAsJson: bool) =
 
-        if version.IsSome && datetime.IsSome then
-            invalidArg "version" "Cannot specify both 'version' and 'datetime' for Delta Time Travel."
-
-        let parallelStrat = defaultArg parallelStrategy ParallelStrategy.Auto
-        let lowMem = defaultArg lowMemory false
-        let useStats = defaultArg useStatistics true
-        let useGlob = defaultArg glob true
-        let doRechunk = defaultArg rechunk false
-        let doCache = defaultArg cache true
-        let rowIdxOffset = defaultArg rowIndexOffset 0u
-        let useHivePart = defaultArg hivePartitioning true
-        let parseHiveDates = defaultArg tryParseHiveDates true
+        if version.IsSome && asOf.IsSome then
+            invalidArg "version/asOf" "Give a version or a time to read the table at, not both."
 
         let schemaHandle = match schema with Some s -> s.Handle | None -> null
-        let hiveSchemaHandle = match hivePartitionSchema with Some s -> s.Handle | None -> null
 
-        let provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys, values = 
+        let provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys, values =
             CloudOptions.ParseCloudOptions cloudOptions
 
         let h = PolarsWrapper.ScanCatalogTable(
@@ -1236,22 +1191,18 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
             schemaName,
             tableName,
             Option.toNullable version,
-            Option.toObj datetime,
+            Option.toNullable asOf,
             Option.toNullable nRows,
-            parallelStrat.ToNative(),
-            lowMem,
-            useStats,
-            useGlob,
-            doRechunk, 
-            doCache,   
+            (defaultArg parallelStrategy ParallelStrategy.Auto).ToNative(),
+            defaultArg lowMemory false,
+            defaultArg useStatistics true,
+            defaultArg rechunk false,
+            defaultArg cache true,
             Option.toObj rowIndexName,
-            rowIdxOffset,
+            defaultArg rowIndexOffset 0u,
             Option.toObj includePathColumn,
-            schemaHandle,     
-            useHivePart,
-            hiveSchemaHandle, 
-            parseHiveDates,
-            provider, 
+            schemaHandle,
+            provider,
             retries,
             retryTimeoutMs,
             retryInitBackoffMs,
@@ -1954,79 +1905,49 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="schemaName">The name of the schema/database (e.g., "default").</param>
     /// <param name="tableName">The name of the table to restore.</param>
     /// <param name="version">
-    /// The specific Delta table version to restore to. 
-    /// Mutually exclusive with <paramref name="timestamp"/>.
+    /// The specific Delta table version to restore to.
+    /// Mutually exclusive with <paramref name="asOf"/>.
     /// </param>
-    /// <param name="timestamp">
-    /// The specific <see cref="DateTime"/> to restore the table state to. 
+    /// <param name="asOf">
+    /// Restore the table to the latest version committed at or before this time.
     /// Mutually exclusive with <paramref name="version"/>.
     /// </param>
     /// <param name="ignoreMissingFiles">
-    /// If true, allows the restore to proceed even if some underlying data files are missing from storage. 
+    /// If true, allows the restore to proceed even if some underlying data files are missing from storage.
     /// Use with caution as this may result in a partial restoration.
     /// </param>
     /// <param name="protocolDowngradeAllowed">
-    /// If true, allows the table to be restored to a version that requires a lower protocol reader/writer version 
+    /// If true, allows the table to be restored to a version that requires a lower protocol reader/writer version
     /// than the current one.
     /// </param>
     /// <param name="cloudOptions">Cloud-specific configurations and credentials resolved via Unity Catalog.</param>
-    /// <returns>The new version number of the table after the restore operation is committed.</returns>
+    /// <returns>The new version number of the table after the restore operation is committed (the current one when the table is already as the target).</returns>
     /// <exception cref="ArgumentException">
-    /// Thrown when both <paramref name="version"/> and <paramref name="timestamp"/> are provided, 
+    /// Thrown when both <paramref name="version"/> and <paramref name="asOf"/> are provided,
     /// or when neither is provided.
     /// </exception>
     member this.DeltaRestore(
         catalogName: string,
         schemaName: string,
         tableName: string,
-        ?version: uint64,
-        ?timestamp: System.DateTime,
+        ?version: int64,
+        ?asOf: DateTimeOffset,
         ?ignoreMissingFiles: bool,
         ?protocolDowngradeAllowed: bool,
         ?cloudOptions: CloudOptions
-    ) =
-        // 1. Validation: Version and Timestamp are mutually exclusive
-        if version.IsSome && timestamp.IsSome then
-            invalidArg "version/timestamp" "Cannot specify both 'version' and 'timestamp' for DeltaRestore."
-        
-        if version.IsNone && timestamp.IsNone then
-            invalidArg "version/timestamp" "Must specify either 'version' or 'timestamp' for DeltaRestore."
-
-        // 2. Prepare Parameters
-        // Rust uses 0 to indicate "not set" for version
-        let targetVer = defaultArg version 0UL
-        
-        // Rust uses -1 to indicate "not set" for timestamp
-        let targetTs = 
-            match timestamp with
-            | Some dt -> 
-                // Convert DateTime to Unix Milliseconds
-                let utcTime = dt.ToUniversalTime()
-                let ts = System.DateTimeOffset(utcTime).ToUnixTimeMilliseconds()
-                
-                // FFI Defense: Unix timestamp could theoretically be negative (pre-1970).
-                // Since we use -1 as a sentinel, we must disallow timestamps before 1970-01-01 00:00:00.000 UTC.
-                if ts < 0L then
-                    invalidArg "timestamp" "DeltaRestore timestamp must be >= 1970-01-01T00:00:00.000Z"
-                ts
-            | None -> -1L
-
-        let ignoreMissing = defaultArg ignoreMissingFiles false
-        let protocolDowngrade = defaultArg protocolDowngradeAllowed false
-
-        // 3. Parse Cloud Options
+    ) : int64 =
+        if version.IsSome = asOf.IsSome then
+            invalidArg "version/asOf" "Give a version or a time to restore to (one of them)."
         let _, _, _, _, _, _, keys, values = CloudOptions.ParseCloudOptions cloudOptions
-
-        // 4. Call Wrapper
         PolarsWrapper.CatalogRestore(
             this.Handle,
             catalogName,
             schemaName,
             tableName,
-            targetVer,
-            targetTs,
-            ignoreMissing,
-            protocolDowngrade,
+            Option.toNullable version,
+            Option.toNullable asOf,
+            defaultArg ignoreMissingFiles false,
+            defaultArg protocolDowngradeAllowed false,
             keys,
             values
         )
@@ -2222,8 +2143,8 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// <param name="catalogName">The name of the catalog.</param>
     /// <param name="schemaName">The name of the schema/database.</param>
     /// <param name="tableName">The name of the table.</param>
-    /// <param name="startTimestamp">The starting datetime (inclusive).</param>
-    /// <param name="endTimestamp">Optional. The ending datetime (inclusive). Defaults to DateTime.UtcNow if null.</param>
+    /// <param name="startTimestamp">The starting time (inclusive), in any offset.</param>
+    /// <param name="endTimestamp">Optional. The ending time (inclusive). Defaults to now if null.</param>
     /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
     /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
     /// <returns>A LazyFrame containing the change data stream filtered by the exact milliseconds.</returns>
@@ -2231,18 +2152,18 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
         catalogName: string,
         schemaName: string,
         tableName: string,
-        startTimestamp: System.DateTime,
-        ?endTimestamp: System.DateTime,
+        startTimestamp: System.DateTimeOffset,
+        ?endTimestamp: System.DateTimeOffset,
         ?cloudOptions: CloudOptions,
         ?allowSchemaChanges: bool
     ) : LazyFrame =
-        let actualEnd = defaultArg endTimestamp System.DateTime.UtcNow
+        let actualEnd = defaultArg endTimestamp System.DateTimeOffset.UtcNow
 
         if startTimestamp > actualEnd then
             invalidArg "startTimestamp" "startTimestamp cannot be greater than endTimestamp."
 
-        let startMs = System.DateTimeOffset(startTimestamp.ToUniversalTime()).ToUnixTimeMilliseconds()
-        let endMs = System.DateTimeOffset(actualEnd.ToUniversalTime()).ToUnixTimeMilliseconds()
+        let startMs = startTimestamp.ToUnixTimeMilliseconds()
+        let endMs = actualEnd.ToUnixTimeMilliseconds()
 
         let provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values =
             CloudOptions.ParseCloudOptions cloudOptions

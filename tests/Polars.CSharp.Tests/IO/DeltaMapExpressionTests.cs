@@ -34,7 +34,7 @@ public class DeltaMapExpressionTests
     }
 
     private static DeltaConstraintViolationException Violation(Action write) =>
-        Assert.IsType<DeltaConstraintViolationException>(Assert.Throws<PolarsException>(write).InnerException);
+        Assert.Throws<DeltaConstraintViolationException>(write);
 
     [Fact]
     public void A_check_reads_a_maps_value_and_a_missing_key_violates() => InTable("check", path =>

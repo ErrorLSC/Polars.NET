@@ -95,7 +95,7 @@ public sealed record ParquetWriteOptions
     /// The order the rows are sorted in, declared in every row group (<c>sorting_columns</c>), its keys in order: each a
     /// leaf column by its path in the Parquet schema (<c>["id"]</c>, <c>["s", "x"]</c> for a struct field), not inside a
     /// list or a map, not INT96 or INTERVAL, none twice; refused otherwise when the writer is created. Readers that
-    /// use the declaration believe it (Polars marks the first key's column sorted, engines skip sorts): unless
+    /// use the declaration believe it (query engines mark the first key's column sorted and skip sorts): unless
     /// <see cref="VerifySortingColumns"/> is on, the writer does not check it, as pyarrow and arrow-rs do not. A
     /// declaration orders the rows within each row group. Null (the default) declares none.
     /// </summary>
@@ -106,7 +106,7 @@ public sealed record ParquetWriteOptions
     /// (from one batch to the next, until <see cref="ParquetWriter.EndRowGroup"/> starts over), values compared as
     /// Arrow orders them (numbers by value, NaN above every number; strings and binary by their bytes; dictionary
     /// values by their values). The first row out of order fails the write and gives the file up, naming the row,
-    /// the key and both values. NaN is above every number in either direction, as Polars, DuckDB and Spark sort it
+    /// the key and both values. NaN is above every number in either direction, as DuckDB and Spark sort it
     /// (pyarrow sorts it beside the nulls). Off by default.
     /// </summary>
     public bool VerifySortingColumns { get; init; }

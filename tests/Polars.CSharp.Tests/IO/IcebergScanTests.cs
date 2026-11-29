@@ -1,6 +1,7 @@
 #nullable enable
 using System.Globalization;
 using System.Text.Json;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 using Polars.NET.Core.Delta;
@@ -133,7 +134,7 @@ public sealed class IcebergScanTests
             using DataFrame only = alone.Collect();
             Assert.Equal(df.Height, only.Height);
         }
-        var error = Assert.Throws<PolarsException>(() => Open(table, "current", pathColumn: scan.ArrowSchema.FieldsList[0].Name));
+        var error = Assert.Throws<IcebergException>(() => Open(table, "current", pathColumn: scan.ArrowSchema.FieldsList[0].Name));
         Assert.Contains($"has a column named '{scan.ArrowSchema.FieldsList[0].Name}'", error.Message);
     }
 
@@ -156,6 +157,24 @@ public sealed class IcebergScanTests
             List<string> rows = Rows(head, eager: true);
             Assert.Equal(2, rows.Count);
             Assert.All(rows, r => Assert.Contains(r, expected));
+        }
+    }
+
+    [Fact]
+    public void AFileThatFailsWhenTheFrameRunsFailsWithTheKernelsException()
+    {
+        // The delete files are read on the first run: a missing one fails the run (lazy and eager) as the kernel says.
+        TableMetadata metadata = MetadataFiles.Load(IcebergCorpus.Storage("del_mor_v2")).Metadata;
+        TableScan scan = TableScan.Plan(IcebergCorpus.Storage("del_mor_v2"), metadata);
+        HashSet<string> deletes = [.. scan.Tasks.SelectMany(t => t.PositionDeletes).Select(d => d.FilePath)];
+        Assert.NotEmpty(deletes);
+        string Resolve(string path) => deletes.Contains(path) ? IcebergCorpus.Map(path) + ".gone" : IcebergCorpus.Map(path);
+        using var lf = new LazyFrame(IcebergKernelScan.Scan(IcebergCorpus.Storage("del_mor_v2"), null, null, null, null, null, Resolve, CloudArgs.Local, "del_mor_v2"));
+        foreach (Func<DataFrame> run in (Func<DataFrame>[])[() => lf.Collect(), lf.CollectEagerRead])
+        {
+            var error = Assert.Throws<IcebergException>(() => run().Dispose());
+            Assert.Contains("The position delete file", error.Message);
+            Assert.Contains("cannot be read", error.Message);
         }
     }
 
@@ -227,7 +246,7 @@ public sealed class IcebergScanTests
     [InlineData("avrodata_v2", "AVRO")]
     public void TablesWhoseDataFilesAreNotParquetAreRefusedWhenScanned(string table, string format)
     {
-        var error = Assert.Throws<PolarsException>(() => Open(table, "current"));
+        var error = Assert.Throws<IcebergException>(() => Open(table, "current"));
         Assert.Contains($"is {format}: this kernel reads Iceberg tables whose data files are Parquet", error.Message);
     }
 
@@ -257,10 +276,10 @@ public sealed class IcebergScanTests
         Assert.Throws<ArgumentException>(() => LazyFrame.ScanIceberg(table, snapshotId: 1, reference: "main"));
         Assert.Throws<ArgumentException>(() => LazyFrame.ScanIceberg(table, reference: "b", asOf: DateTimeOffset.UnixEpoch));
         Assert.Throws<ArgumentException>(() => LazyFrame.ScanIceberg(table, includePathColumn: " "));
-        Assert.Contains("no snapshot 42", Assert.Throws<PolarsException>(() => LazyFrame.ScanIceberg(table, snapshotId: 42)).Message);
-        Assert.Contains("no branch or tag 'nope'", Assert.Throws<PolarsException>(() => LazyFrame.ScanIceberg(table, reference: "nope")).Message);
+        Assert.Contains("no snapshot 42", Assert.Throws<IcebergException>(() => LazyFrame.ScanIceberg(table, snapshotId: 42)).Message);
+        Assert.Contains("no branch or tag 'nope'", Assert.Throws<IcebergException>(() => LazyFrame.ScanIceberg(table, reference: "nope")).Message);
         string missing = Path.Combine(Path.GetTempPath(), "iceberg-missing-" + Guid.NewGuid().ToString("N"));
-        Assert.Throws<PolarsException>(() => LazyFrame.ScanIceberg(missing));
+        Assert.Throws<IcebergTableNotFoundException>(() => LazyFrame.ScanIceberg(missing));
     }
 
     [Theory]

@@ -154,10 +154,6 @@ internal static class DeltaKernelMerge
                 version, sourceCount, counts.Inserted, counts.Updated, counts.Deleted, plan.CopiedRows,
                 plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, plan.ChangeFiles.Count, newMetadata is not null);
         }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
         finally
         {
             source?.Dispose();
@@ -180,8 +176,8 @@ internal static class DeltaKernelMerge
         StructType table = snapshot.Schema;
         foreach (string key in keys)
         {
-            if (table.Field(key) is null) throw new PolarsException($"The merge key '{key}' is not a column of the table.");
-            if (source.Field(key) is null) throw new PolarsException($"The merge key '{key}' is not a column of the source.");
+            if (table.Field(key) is null) throw new DeltaException($"The merge key '{key}' is not a column of the table.");
+            if (source.Field(key) is null) throw new DeltaException($"The merge key '{key}' is not a column of the source.");
         }
         // Shared scalar columns that would not widen are taken in the table's type: the merge casts them. Nested
         // columns are merged field by field (new nested fields added with evolution).
@@ -197,7 +193,7 @@ internal static class DeltaKernelMerge
         }
         catch (DeltaException e) when (e.Message.Contains("Allow schema evolution", StringComparison.Ordinal))
         {
-            throw new PolarsException(e.Message.Replace("the data has", "the source has", StringComparison.Ordinal), e);
+            throw new DeltaException(e.Message.Replace("the data has", "the source has", StringComparison.Ordinal), e);
         }
     }
 
@@ -451,7 +447,7 @@ internal static class DeltaKernelMerge
         if (!distinct)
         {
             result.Dispose();
-            throw new PolarsException(
+            throw new DeltaException(
                 "The merge matched a target row with more than one source row and would update or delete it more than once. " +
                 "Make the source's merge keys unique among the rows that match.");
         }
@@ -478,14 +474,7 @@ internal static class DeltaKernelMerge
     {
         var generate = new List<IdentityColumn>();
         IReadOnlyList<IdentityColumn> identity;
-        try
-        {
-            identity = IdentityColumns.Of(tableSchema);
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
+        identity = IdentityColumns.Of(tableSchema);
         bool updates = clauses.Any(c => c.Kind == MergeClauseKind.MatchedUpdate);
         bool inserts = clauses.Any(c => c.Kind == MergeClauseKind.NotMatchedInsert);
         foreach (IdentityColumn column in identity)

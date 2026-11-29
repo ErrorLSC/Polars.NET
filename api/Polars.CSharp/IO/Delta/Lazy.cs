@@ -14,14 +14,10 @@ public partial class LazyFrame : IDisposable
     /// </summary>
     /// <param name="path">Path to the Delta Lake table (folder containing _delta_log).</param>
     /// <param name="cloudOptions">Options for cloud storage authentication (AWS S3, Azure, GCP, etc).</param>
-    /// <param name="version">The version of the table to read (e.g., 0, 1). Mutually exclusive with <paramref name="datetime"/>.</param>
-    /// <param name="datetime">The timestamp to read (ISO-8601 string, e.g., "2026-02-09T12:00:00Z"). Mutually exclusive with <paramref name="version"/>.</param>
+    /// <param name="version">The version of the table to read (e.g., 0, 1); null for the latest. Not together with <paramref name="asOf"/>.</param>
+    /// <param name="asOf">Read the latest version committed at or before this time; null for the latest. Not together with <paramref name="version"/>.</param>
     /// <inheritdoc cref="ScanParquet(string, ulong?, ParallelStrategy, bool, bool, bool, bool, bool, bool, string?, uint, string?, IntoSchema?, bool, IntoSchema?, bool, CloudOptions?, bool, ScanCastOptions?, string[], ParquetDecryption?)"/>
     /// <param name="schema">Return these columns of the table, cast to these types; a column the table does not have is an error.</param>
-    /// <param name="glob">Ignored since 1.2.0 (the managed Delta kernel takes the data files from the log); removed in 2.0.</param>
-    /// <param name="hivePartitioning">Ignored since 1.2.0 (the managed Delta kernel takes partition values from the log, not from paths); removed in 2.0.</param>
-    /// <param name="hivePartitionSchema">Ignored since 1.2.0 (the managed Delta kernel types partition values by the table schema); removed in 2.0.</param>
-    /// <param name="tryParseHiveDates">Ignored since 1.2.0 (the managed Delta kernel types partition values by the table schema); removed in 2.0.</param>
     /// <param name="rowIdColumn">Adds each row's row id (Int64) under this name: stable across updates, merges and
     /// optimize (Spark's <c>_metadata.row_id</c>). The table must have row tracking on (<c>delta.enableRowTracking</c>).</param>
     /// <param name="rowCommitVersionColumn">Adds the version that last changed each row (Int64) under this name
@@ -31,57 +27,46 @@ public partial class LazyFrame : IDisposable
     /// A table with variant columns is read by Polars.NET's own Parquet reader (the engine cannot open its files yet), only the
     /// columns and leading rows a query uses.</param>
     /// <returns>A new LazyFrame.</returns>
+    /// <exception cref="ArgumentException">Both <paramref name="version"/> and <paramref name="asOf"/> are given.</exception>
     public static LazyFrame ScanDelta(
         string path,
-        ulong? version = null,
-        string? datetime = null,
+        long? version = null,
+        DateTimeOffset? asOf = null,
         ulong? nRows = null,
         ParallelStrategy parallel = ParallelStrategy.Auto,
         bool lowMemory = false,
         bool useStatistics = true,
-        bool glob = true,
         bool rechunk = false,
         bool cache = true,
         string? rowIndexName = null,
         uint rowIndexOffset = 0,
         string? includePathColumn = null,
         IntoSchema? schema = null,
-        bool hivePartitioning = true,
-        IntoSchema? hivePartitionSchema = null,
-        bool tryParseHiveDates = true,
         CloudOptions? cloudOptions = null,
         string? rowIdColumn = null,
         string? rowCommitVersionColumn = null,
         bool variantAsJson = false)
     {
-        if (version.HasValue && datetime != null)
-        {
-            throw new ArgumentException("Cannot specify both 'version' and 'datetime' for Delta Time Travel.");
-        }
+        if (version.HasValue && asOf.HasValue)
+            throw new ArgumentException("Give a version or a time to read the table at, not both.");
 
         var schemaHandle = schema?.Consume().Handle;
-        var hiveSchemaHandle = hivePartitionSchema?.Consume().Handle;
-
         var (provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
 
         var h = PolarsWrapper.ScanDelta(
             path,
             version,
-            datetime,
+            asOf,
             nRows,
             parallel.ToNative(),
             lowMemory,
             useStatistics,
-            glob,
             rechunk,
             cache,
             rowIndexName,
             rowIndexOffset,
             includePathColumn,
             schemaHandle,
-            hivePartitioning,
-            hiveSchemaHandle,
-            tryParseHiveDates,
             provider.ToNative(),
             retries,
             retryTimeoutMs,

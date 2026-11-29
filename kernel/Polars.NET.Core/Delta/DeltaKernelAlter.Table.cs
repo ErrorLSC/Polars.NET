@@ -40,20 +40,16 @@ internal static partial class DeltaKernelAlter
     /// <summary>What Spark's <c>DESCRIBE DETAIL</c> tells about the table (read only: any table that can be read).</summary>
     /// <param name="tablePath">The table location: a local directory or a cloud URL.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    /// <exception cref="PolarsException">There is no table at the path.</exception>
+    /// <exception cref="DeltaTableNotFoundException">There is no table at the path.</exception>
     public static TableDetail Detail(string tablePath, CloudArgs? cloud = null)
     {
         var (fileSystem, _) = TableStorage.Open(tablePath, cloud);
         try
         {
             Snapshot table = DeltaKernelWrite.TryLoad(fileSystem, tablePath, cloud)
-                ?? throw new PolarsException($"No Delta table at {tablePath}.");
+                ?? throw new DeltaTableNotFoundException($"No Delta table at {tablePath}.");
             string location = ManagedStores.IsUrl(tablePath) ? tablePath.TrimEnd('/') : Path.GetFullPath(tablePath).TrimEnd(Path.DirectorySeparatorChar);
             return TableDetail.Of(fileSystem, table, location);
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
         }
         finally
         {

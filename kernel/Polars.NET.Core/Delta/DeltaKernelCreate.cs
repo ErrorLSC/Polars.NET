@@ -34,7 +34,7 @@ internal static class DeltaKernelCreate
     /// <param name="clusterBy">Liquid clustering columns (dotted for nested fields); null for none.</param>
     /// <param name="generated">Generated columns; null for none.</param>
     /// <param name="defaults">Column defaults; null for none.</param>
-    /// <exception cref="PolarsException">A table exists at the path, or the declaration is not valid.</exception>
+    /// <exception cref="DeltaException">A table exists at the path, or the declaration is not valid.</exception>
     public static long Create(
         string tablePath, StructType schema, string[]? partitionBy = null, IReadOnlyDictionary<string, string>? configuration = null,
         IReadOnlyList<KernelIdentityColumn>? identity = null, CloudArgs? cloud = null, string[]? clusterBy = null,
@@ -49,8 +49,8 @@ internal static class DeltaKernelCreate
     /// the version committed.
     /// </summary>
     /// <param name="orCreate">Create the table when there is none; otherwise that is refused.</param>
-    /// <exception cref="PolarsException">There is no table to replace (without <paramref name="orCreate"/>), or the
-    /// declaration is not valid.</exception>
+    /// <exception cref="DeltaTableNotFoundException">There is no table to replace (without <paramref name="orCreate"/>).</exception>
+    /// <exception cref="DeltaException">The declaration is not valid.</exception>
     public static long Replace(
         string tablePath, StructType schema, string[]? partitionBy, IReadOnlyDictionary<string, string>? configuration,
         IReadOnlyList<KernelIdentityColumn>? identity, CloudArgs? cloud, string[]? clusterBy,
@@ -77,7 +77,7 @@ internal static class DeltaKernelCreate
     /// <param name="generated">Generated columns; null for none.</param>
     /// <param name="defaults">Column defaults; null for none.</param>
     /// <param name="orReplace">Created by <c>CREATE OR REPLACE TABLE</c> (the operation version 0 records).</param>
-    /// <exception cref="PolarsException">A table exists at the location, or the declaration is not valid.</exception>
+    /// <exception cref="DeltaException">A table exists at the location, or the declaration is not valid.</exception>
     public static CreatedTable CreateCatalogManaged(
         string location, StructType schema, string[]? partitionBy, IReadOnlyDictionary<string, string> configuration,
         IReadOnlyList<KernelIdentityColumn>? identity, CloudArgs? cloud, string[]? clusterBy, IReadOnlyList<string> features,
@@ -96,13 +96,13 @@ internal static class DeltaKernelCreate
         try
         {
             IReadOnlyList<DeltaAction> actions = ActionParser.ParseFile(store, LogFile.CommitPath(0))
-                ?? throw new PolarsException($"Version 0 of the table at {location} was not written.");
+                ?? throw new DeltaException($"Version 0 of the table at {location} was not written.");
             CommitInfoAction info = actions.OfType<CommitInfoAction>().Single();
             return new CreatedTable(
                 actions.OfType<MetadataAction>().Single(),
                 actions.OfType<ProtocolAction>().Single(),
                 [.. actions.OfType<DomainMetadataAction>()],
-                info.InCommitTimestamp ?? throw new PolarsException("Version 0 of a catalog-managed table has no in-commit timestamp."));
+                info.InCommitTimestamp ?? throw new DeltaException("Version 0 of a catalog-managed table has no in-commit timestamp."));
         }
         finally
         {
@@ -116,7 +116,7 @@ internal static class DeltaKernelCreate
         IReadOnlyList<DeltaGeneratedColumn>? generated, IReadOnlyList<DeltaColumnDefault>? defaults, Replacing replacing = Replacing.No)
     {
         ArgumentNullException.ThrowIfNull(schema);
-        if (schema.Fields.Count == 0) throw new PolarsException("A table needs at least one column.");
+        if (schema.Fields.Count == 0) throw new DeltaException("A table needs at least one column.");
         string[] partitions = partitionBy ?? [];
         identity ??= [];
         IWritableFileSystem store = TableStorage.Open(tablePath, cloud).Store;
@@ -124,11 +124,11 @@ internal static class DeltaKernelCreate
         {
             Snapshot? existing = DeltaKernelWrite.TryLoad(store, tablePath, cloud);
             if (existing is not null && replacing == Replacing.No)
-                throw new PolarsException($"Table already exists at {tablePath} (a Delta table).");
+                throw new DeltaException($"Table already exists at {tablePath} (a Delta table).");
             if (existing is null && replacing == Replacing.Replace)
-                throw new PolarsException($"No Delta table at {tablePath} to replace; use orCreate to create one.");
+                throw new DeltaTableNotFoundException($"No Delta table at {tablePath} to replace; use orCreate to create one.");
             // A catalog stages an empty location for a new table.
-            if (existing is not null && features is not null) throw new PolarsException($"Table already exists at {tablePath} (a Delta table).");
+            if (existing is not null && features is not null) throw new DeltaException($"Table already exists at {tablePath} (a Delta table).");
             // Replaced, the table keeps the properties Spark keeps (the given ones win); a catalog-managed table also
             // keeps its id, as Spark keeps it.
             bool catalogOwned = existing is not null && CatalogManaged.IsCatalogManaged(existing.Protocol);
@@ -142,9 +142,9 @@ internal static class DeltaKernelCreate
             var declared = new Dictionary<string, KernelIdentityColumn>(StringComparer.Ordinal);
             foreach (KernelIdentityColumn column in identity)
             {
-                if (schema.Field(column.Column) is null) throw new PolarsException($"The identity column '{column.Column}' is not in the schema.");
-                if (partitions.Contains(column.Column)) throw new PolarsException($"The identity column '{column.Column}' cannot be a partition column.");
-                if (!declared.TryAdd(column.Column, column)) throw new PolarsException($"The identity column '{column.Column}' is declared twice.");
+                if (schema.Field(column.Column) is null) throw new DeltaException($"The identity column '{column.Column}' is not in the schema.");
+                if (partitions.Contains(column.Column)) throw new DeltaException($"The identity column '{column.Column}' cannot be a partition column.");
+                if (!declared.TryAdd(column.Column, column)) throw new DeltaException($"The identity column '{column.Column}' is declared twice.");
             }
             var fields = schema.Fields.Select(f => declared.TryGetValue(f.Name, out KernelIdentityColumn? c)
                 ? IdentityColumns.Declare(f, c.Start, c.Step, allowExplicitInsert: !c.GeneratedAlways)
@@ -203,10 +203,6 @@ internal static class DeltaKernelCreate
             if (clustered.Count > 0) transaction.Add(Clustering.DomainFor(clustered.Select(Clustering.PhysicalPath)));
             return transaction.Commit();
         }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
         finally
         {
             (store as IDisposable)?.Dispose();
@@ -242,7 +238,7 @@ internal static class DeltaKernelCreate
         foreach (var (key, expression) in configuration.Where(p => p.Key.StartsWith(Constraints.ConfigurationPrefix, StringComparison.Ordinal)))
         {
             if (DeltaConstraintCheck.Unenforceable(schema, expression) is { } reason)
-                throw new PolarsException(
+                throw new DeltaException(
                     $"The table keeps its CHECK constraint '{key[Constraints.ConfigurationPrefix.Length..]}' ({expression}), which does not hold " +
                     $"over the new schema: {reason}. Drop it first (DropConstraint), then replace the table.");
         }
@@ -266,7 +262,7 @@ internal static class DeltaKernelCreate
         List<string> dropped = [];
         Walk(existing.Schema, "", (field, path) => { if (!kept.Contains(field.PhysicalName)) dropped.Add(path); });
         if (dropped.Count == 0) return;
-        throw new PolarsException(
+        throw new DeltaException(
             $"Operation \"{operation}\" is not allowed when the table has enabled change data feed (CDF) and has undergone schema changes " +
             $"using DROP COLUMN or RENAME COLUMN: the new schema drops or renames {string.Join(", ", dropped.Select(p => $"'{p}'"))} " +
             "(a column whose name or type changes counts as dropped). Keep those columns as they are, or delete the table's rows first.");
@@ -314,7 +310,7 @@ internal static class DeltaKernelCreate
     /// identity column, not both generated and defaulted; a generation expression deterministic, reading neither
     /// itself nor another generated column, of the column's type; a default a constant that can be stored in the column.
     /// </summary>
-    /// <exception cref="PolarsException">A declaration is not valid.</exception>
+    /// <exception cref="DeltaException">A declaration is not valid.</exception>
     private static StructType DeclareExpressions(
         StructType schema, IEnumerable<string> identity, IReadOnlyList<DeltaGeneratedColumn> generated, IReadOnlyList<DeltaColumnDefault> defaults)
     {
@@ -325,29 +321,22 @@ internal static class DeltaKernelCreate
         {
             ArgumentNullException.ThrowIfNull(column);
             if (schema.Field(column) is null)
-                throw new PolarsException(column.Contains('.', StringComparison.Ordinal)
+                throw new DeltaException(column.Contains('.', StringComparison.Ordinal)
                     ? $"The {what} '{column}' is not a top-level column of the schema: only top-level columns can be one."
                     : $"The {what} '{column}' is not in the schema.");
-            if (string.IsNullOrWhiteSpace(expression)) throw new PolarsException($"The {what} '{column}' has no expression.");
-            if (identityColumns.Contains(column)) throw new PolarsException($"The {what} '{column}' is an identity column, which cannot also be one.");
+            if (string.IsNullOrWhiteSpace(expression)) throw new DeltaException($"The {what} '{column}' has no expression.");
+            if (identityColumns.Contains(column)) throw new DeltaException($"The {what} '{column}' is an identity column, which cannot also be one.");
             Dictionary<string, string> declared = expressions.TryGetValue(column, out var d) ? d : expressions[column] = [];
-            if (declared.ContainsKey(key)) throw new PolarsException($"The {what} '{column}' is declared twice.");
+            if (declared.ContainsKey(key)) throw new DeltaException($"The {what} '{column}' is declared twice.");
             declared[key] = expression.Trim();
             if (declared.Count > 1)
-                throw new PolarsException($"The column '{column}' cannot have both a default value and a generation expression.");
+                throw new DeltaException($"The column '{column}' cannot have both a default value and a generation expression.");
         }
         foreach (DeltaGeneratedColumn g in generated) Declare(g.Column, g.Expression, "generated column", Constraints.GenerationExpressionKey);
         foreach (DeltaColumnDefault d in defaults) Declare(d.Column, d.Expression, "column with a default", Constraints.CurrentDefaultKey);
 
         var result = new StructType([.. schema.Fields.Select(f => expressions.TryGetValue(f.Name, out var added) ? WithMetadata(f, added) : f)]);
-        try
-        {
-            DeltaGeneratedColumns.Of(result, declaring: true);
-        }
-        catch (DeltaProtocolException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
+        DeltaGeneratedColumns.Of(result, declaring: true);
         foreach (var (column, added) in expressions)
             if (added.TryGetValue(Constraints.CurrentDefaultKey, out string? expression)) DeltaColumnDefaults.Validate(result, column, expression);
         return result;

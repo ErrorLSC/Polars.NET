@@ -1,4 +1,3 @@
-using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Iceberg;
 
 namespace Polars.CSharp;
@@ -24,7 +23,9 @@ public partial class LazyFrame : IDisposable
     /// <param name="cloudOptions">Options for cloud storage authentication (AWS S3, Azure, GCP, etc).</param>
     /// <returns>A new LazyFrame.</returns>
     /// <exception cref="ArgumentException">More than one of <paramref name="snapshotId"/>, <paramref name="reference"/> and <paramref name="asOf"/> is given.</exception>
-    /// <exception cref="PolarsException">The table cannot be read.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table cannot be read (a snapshot it lacks, a
+    /// file it cannot read), when the frame is made or when it runs.</exception>
     public static LazyFrame ScanIceberg(
         string location,
         long? snapshotId = null,

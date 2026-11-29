@@ -142,7 +142,7 @@ public class DeltaColumnDefaultTests
     {
         Write(path, [First]);
         Defaults(path, ("B", text));
-        var e = Assert.IsType<DeltaProtocolException>(Assert.Throws<PolarsException>(() => Write(path, [new Source(1)])).InnerException);
+        var e = Assert.Throws<DeltaProtocolException>(() => Write(path, [new Source(1)]));
         Assert.StartsWith($"The default of the column B ({text}) cannot be computed by this kernel: {why}", e.Message);
         Assert.Single(Rows(path));
     });

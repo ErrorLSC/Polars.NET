@@ -205,7 +205,7 @@ let ``Delete on an append-only table is refused`` () =
     withTable "delete_append_only" (fun path ->
         use df = frame [ 1; 2 ] "east"
         create path df [||] [ (TableFeatures.AppendOnlyKey, "true") ]
-        let e = Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> delete path (pl.col "id" .== pl.lit 1) |> ignore)
+        let e = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaProtocolException>(fun () -> delete path (pl.col "id" .== pl.lit 1) |> ignore)
         Assert.Contains("append-only", e.Message)
         Assert.Equal<int list>([ 1; 2 ], ids path))
 
@@ -235,11 +235,14 @@ let ``Writes reject nulls in NOT NULL columns, nested fields included`` () =
         use ok = rows [ Nullable 1; Nullable 2 ] [ "a"; null ] [ false; true ]
         append path ok
         use nullId = rows [ Nullable(); Nullable 3 ] [ "a"; "b" ] [ false; false ]
-        let e1 = Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> append path nullId)
+        let e1 = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaNotNullViolationException>(fun () -> append path nullId)
         Assert.Contains("NOT NULL: id", e1.Message)
+        Assert.Equal<string list>([ "id" ], List.ofSeq e1.Columns)
         use nullKey = rows [ Nullable 4 ] [ null ] [ false ]
-        let e2 = Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> append path nullKey)
-        Assert.Contains("s.k", e2.Message)
+        let e2 = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaNotNullViolationException>(fun () -> append path nullKey)
+        Assert.Equal<string list>([ "s.k" ], List.ofSeq e2.Columns)
+        // One catch takes every row rule the table sets (CHECK constraints and NOT NULL columns), as Spark's one class does.
+        Assert.IsAssignableFrom<Kaminari.Seseragi.Lakehouse.Delta.DeltaInvariantViolationException>(e2) |> ignore
         Assert.Equal(1L, Snapshot.Load(fs).Version))
 
 // ---- update ----
@@ -318,7 +321,7 @@ let ``Update without a predicate sets every row; unknown columns and values that
         Assert.Equal(3L, r.UpdatedRows)
         Assert.All(rowsOf path, fun (_, _, p) -> Assert.Equal(1.0, p))
 
-        let unknown = Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> update path None [ ("nope", pl.lit 1) ] |> ignore)
+        let unknown = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> update path None [ ("nope", pl.lit 1) ] |> ignore)
         Assert.Contains("nope", unknown.Message)
         // Values that do not fit the column type fail instead of being changed.
         Assert.ThrowsAny<exn>(fun () -> update path None [ ("id", pl.lit "x") ] |> ignore) |> ignore
@@ -391,7 +394,7 @@ let ``Merge takes the first clause that holds, and not-matched-by-source sees th
               MergeClauseKind.NotMatchedInsert, src "price" .> pl.lit 0.0
               MergeClauseKind.NotMatchedBySourceDelete, pl.col "category" .== pl.lit "seasonal" ]
         // discontinued is not a table column: refused without evolution.
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> merge path source [ "id" ] clauses false |> ignore) |> ignore
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> merge path source [ "id" ] clauses false |> ignore) |> ignore
         use narrow = source.Drop("discontinued")
         let clausesNarrow =
             [ MergeClauseKind.MatchedDelete, src "price" .< pl.lit 6.0
@@ -425,8 +428,11 @@ let ``Merge keys: null keys match nothing, and a target row matched twice is an 
         Assert.Equal(3L, all.Height)
 
         use twice = products [ 2; 2 ] [ 21.0; 22.0 ] [ "a"; "a" ]
-        let e = Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> merge path twice [ "id" ] [] false |> ignore)
+        let e = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> merge path twice [ "id" ] [] false |> ignore)
         Assert.Contains("more than one source row", e.Message)
+        // A merge key the table or the source lacks.
+        let missing = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> merge path twice [ "nope" ] [] false |> ignore)
+        Assert.Contains("The merge key 'nope' is not a column of the table", missing.Message)
 
         // Duplicate keys among rows that only insert are fine.
         use newTwice = products [ 7; 7 ] [ 1.0; 2.0 ] [ "n"; "n" ]
@@ -446,7 +452,7 @@ let ``Merge evolves the schema, and keeps target values of columns the source la
                 Series.create("price", [ 25.0; 30.0 ])
                 Series.create("stock", [ 5L; 6L ])
             |]
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> merge path source [ "id" ] [] false |> ignore) |> ignore
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> merge path source [ "id" ] [] false |> ignore) |> ignore
         let r = merge path source [ "id" ] [] true
 
         Assert.True(r.SchemaEvolved)
@@ -591,7 +597,7 @@ let ``Optimize Z-orders rows so files cluster on every column`` () =
         let info = commitInfo path r.Version.Value
         Assert.Equal("[\"x\",\"y\"]", info.GetProperty("operationParameters").GetProperty("zOrderBy").GetString())
 
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> optimize path 1000L [] [ "nope" ] |> ignore) |> ignore)
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> optimize path 1000L [] [ "nope" ] |> ignore) |> ignore)
 
 // ---- vacuum ----
 
@@ -615,7 +621,7 @@ let ``Vacuum deletes replaced and orphan files on disk, and the table reads the 
         // retention needs the check off.
         Assert.Equal<string seq>([ "region=west/orphan.parquet" ], (DeltaKernelVacuum.Vacuum(path, dryRun = true, full = true)).Files)
         Assert.Empty((DeltaKernelVacuum.Vacuum(path)).Files)
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> DeltaKernelVacuum.Vacuum(path, 0.0) |> ignore) |> ignore
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> DeltaKernelVacuum.Vacuum(path, 0.0) |> ignore) |> ignore
 
         let dry = DeltaKernelVacuum.Vacuum(path, 0.0, enforceRetention = false, dryRun = true, full = true)
         let r = DeltaKernelVacuum.Vacuum(path, 0.0, enforceRetention = false, full = true)
@@ -696,8 +702,9 @@ let ``A failed operation deletes the files it wrote`` () =
 
         let before = files ()
         // The deletion vector of the old row is written first; then the new row fails the NOT NULL check.
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () ->
-            update path (Some(pl.col "v" .== pl.lit 1)) [ ("id", pl.litNull () ) ] |> ignore) |> ignore
+        let e = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaNotNullViolationException>(fun () ->
+            update path (Some(pl.col "v" .== pl.lit 1)) [ ("id", pl.litNull () ) ] |> ignore)
+        Assert.Equal<string list>([ "id" ], List.ofSeq e.Columns)
 
         Assert.Equal<string[]>(before, files ())
         Assert.Equal(1L, Snapshot.Load(fs).Version)
@@ -721,7 +728,7 @@ let ``Appends cast up and fill missing columns; evolution adds columns and widen
         writeWith path narrow KernelWriteMode.Append null false
         // A new column without evolution is refused; with it, added.
         use wider = DataFrame.create [| Series.create("id", [ 4L ]); Series.create("name", [ "d" ]); Series.create("score", [ 1.5 ]) |]
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> writeWith path wider KernelWriteMode.Append null false) |> ignore
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> writeWith path wider KernelWriteMode.Append null false) |> ignore
         writeWith path wider KernelWriteMode.Append null true
 
         use df = (new LazyFrame(DeltaKernelScan.Scan path)).Collect().Sort(pl.col "id")
@@ -735,7 +742,7 @@ let ``Appends cast up and fill missing columns; evolution adds columns and widen
             create widePath small [||] [ (SchemaEvolution.EnableTypeWideningKey, "true") ]
             let wfs = LocalFileSystem widePath
             use big = DataFrame.create [| Series.create("v", [ 5_000_000_000L ]) |]
-            Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> writeWith widePath big KernelWriteMode.Append null false) |> ignore
+            Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> writeWith widePath big KernelWriteMode.Append null false) |> ignore
             writeWith widePath big KernelWriteMode.Append null true
             let field = Snapshot.Load(wfs).Schema.Field("v")
             Assert.Equal("long", field.Type.ToString())
@@ -750,7 +757,7 @@ let ``Overwrite with evolution replaces the schema and the partitioning`` () =
         create path first [| "region" |] []
         use other = DataFrame.create [| Series.create("key", [ "x"; "y" ]); Series.create("day", [ 1; 2 ]) |]
 
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> writeWith path other KernelWriteMode.Overwrite [| "day" |] false) |> ignore
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> writeWith path other KernelWriteMode.Overwrite [| "day" |] false) |> ignore
         writeWith path other KernelWriteMode.Overwrite [| "day" |] true
         // Overwriting again with the same shape and evolution on changes no metadata.
         use same = DataFrame.create [| Series.create("key", [ "z" ]); Series.create("day", [ 3 ]) |]
@@ -805,7 +812,7 @@ let ``Evolution adds nested fields, in structs and in arrays of structs, as Spar
         create path first [||] []
 
         use wider = rows [ 2 ] true
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () -> writeWith path wider KernelWriteMode.Append null false) |> ignore
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> writeWith path wider KernelWriteMode.Append null false) |> ignore
         writeWith path wider KernelWriteMode.Append null true
         // Data of the old shape still goes in: the new nested fields are null.
         use older = rows [ 3 ] false

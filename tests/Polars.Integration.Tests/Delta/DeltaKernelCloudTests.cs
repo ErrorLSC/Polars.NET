@@ -49,15 +49,15 @@ public class DeltaKernelCloudTests(MinioFixture minio) : IClassFixture<MinioFixt
         using var latestEngine = LazyFrame.ScanDelta(url, cloudOptions: options).Collect();
         Assert.Equal(4, latestEngine.Height);
 
-        ulong latestVersion = 0;
-        for (ulong v = 0; v < 10; v++)
+        long latestVersion = 0;
+        for (long v = 0; v < 10; v++)
         {
             DataFrame expected;
             try
             {
                 expected = LazyFrame.ScanDelta(url, version: v, cloudOptions: options).Collect();
             }
-            catch (Polars.NET.Core.Exceptions.PolarsException)
+            catch (Kaminari.Seseragi.Lakehouse.Delta.DeltaException)
             {
                 break; // past the latest version
             }

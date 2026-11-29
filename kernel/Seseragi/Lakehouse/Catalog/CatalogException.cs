@@ -26,4 +26,13 @@ public class CatalogException : Exception
         StatusCode = statusCode;
         ResponseBody = responseBody;
     }
+
+    private CatalogException(string message, HttpStatusCode? statusCode, string? responseBody, Exception inner) : base(message, inner)
+    {
+        StatusCode = statusCode;
+        ResponseBody = responseBody;
+    }
+
+    /// <summary>This failure told in the words of the operation it failed (its response kept; this exception inside).</summary>
+    public CatalogException Explained(string message) => new(message, StatusCode, ResponseBody, this);
 }

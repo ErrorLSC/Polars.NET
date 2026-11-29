@@ -382,7 +382,7 @@ public static class Delta
     /// <param name="targetPath">Where the clone goes: an empty location on the same store (both local, or in the same
     /// bucket or container, reached with the same <paramref name="cloudOptions"/>).</param>
     /// <param name="version">The source version to clone; null for its latest.</param>
-    /// <param name="timestamp">The source version current at this time; null for its latest. Not with <paramref name="version"/>.</param>
+    /// <param name="asOf">The source version current at this time; null for its latest. Not with <paramref name="version"/>.</param>
     /// <param name="properties">Table properties set on the clone, over the source's.</param>
     /// <param name="cloudOptions">Cloud storage configuration, for both tables.</param>
     /// <remarks>The clone reads the source's files: a <see cref="Vacuum"/> of the source that deletes files the clone
@@ -391,12 +391,12 @@ public static class Delta
         string sourcePath,
         string targetPath,
         long? version = null,
-        DateTimeOffset? timestamp = null,
+        DateTimeOffset? asOf = null,
         Dictionary<string, string>? properties = null,
         CloudOptions? cloudOptions = null)
     {
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DeltaClone(sourcePath, targetPath, version, timestamp, properties?.Keys.ToArray(), properties?.Values.ToArray(), keys, values);
+        PolarsWrapper.DeltaClone(sourcePath, targetPath, version, asOf, properties?.Keys.ToArray(), properties?.Values.ToArray(), keys, values);
     }
 
     /// <summary>
@@ -747,71 +747,33 @@ public static class Delta
         );
     }
     /// <summary>
-    /// Restores the Delta table to a previous state defined by a specific version or timestamp.
+    /// Restores the Delta table to a previous state: a version, or the version current at a time.
     /// <para>Note: This operation creates a new commit (version) that reflects the state of the table at the target point.</para>
     /// </summary>
     /// <param name="path">The root URI of the Delta table.</param>
-    /// <param name="version">The specific version number to restore to. Set to null if restoring by timestamp.</param>
-    /// <param name="timestamp">The timestamp to restore to. Set to null if restoring by version.</param>
+    /// <param name="version">The version to restore to; null when restoring by time.</param>
+    /// <param name="asOf">Restore to the latest version committed at or before this time; null when restoring by version.</param>
     /// <param name="ignoreMissingFiles">
-    /// If true, the restore operation will ignore missing files (e.g., those deleted by Vacuum). 
+    /// If true, the restore operation will ignore missing files (e.g., those deleted by Vacuum).
     /// If false, it will fail if any required files are missing.
     /// </param>
     /// <param name="protocolDowngradeAllowed">Whether to allow downgrading the Delta Protocol version during restore (rarely needed).</param>
     /// <param name="cloudOptions">Cloud storage credentials.</param>
-    /// <returns>The new version number of the table after the restore operation.</returns>
-    /// <exception cref="ArgumentException">Thrown if neither or both version and timestamp are provided.</exception>
-    public static ulong Restore(
+    /// <returns>The new version number of the table after the restore operation (the current one when the table is
+    /// already as the target).</returns>
+    /// <exception cref="ArgumentException">Thrown if neither or both of version and asOf are provided.</exception>
+    public static long Restore(
         string path,
-        ulong? version = null,
-        DateTime? timestamp = null,
+        long? version = null,
+        DateTimeOffset? asOf = null,
         bool ignoreMissingFiles = false,
         bool protocolDowngradeAllowed = false,
         CloudOptions? cloudOptions = null)
     {
-        // 1. Validation: Version and Timestamp are mutually exclusive
-        if (version.HasValue && timestamp.HasValue)
-            throw new ArgumentException("Cannot specify both 'version' and 'timestamp' for Restore.");
-
-        if (!version.HasValue && !timestamp.HasValue)
-            throw new ArgumentException("Must specify either 'version' or 'timestamp' for Restore.");
-
-        // 2. Prepare Parameters
-        // Rust uses -1 to indicate "not set"
-        long targetTs = -1;
-        ulong targetVer = 0;
-        if (timestamp.HasValue)
-        {
-            // Convert DateTime to Unix Milliseconds
-            DateTime utcTime = timestamp.Value.ToUniversalTime();
-            targetTs = new DateTimeOffset(utcTime).ToUnixTimeMilliseconds();
-
-            // FFI Defense: Unix timestamp could theoretically be negative (pre-1970).
-            // Since we use -1 as a sentinel, we must disallow timestamps before 1970-01-01 00:00:00.000 UTC.
-            if (targetTs < 0)
-            {
-                throw new ArgumentException("Restore timestamp must be >= 1970-01-01T00:00:00.000Z");
-            }
-        }
-        else if (version.HasValue)
-        {
-            targetVer = version.Value;
-        }
-
-        // 3. Parse Cloud Options
-        // We only need keys/values for the Delta Lake object store
+        if (version.HasValue == asOf.HasValue)
+            throw new ArgumentException("Give a version or a time to restore to (one of them).");
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-
-        // 4. Call Wrapper
-        return PolarsWrapper.Restore(
-            path,
-            targetVer,
-            targetTs,
-            ignoreMissingFiles,
-            protocolDowngradeAllowed,
-            keys,
-            values
-        );
+        return PolarsWrapper.Restore(path, version, asOf, ignoreMissingFiles, protocolDowngradeAllowed, keys, values);
     }
     /// <summary>
     /// Returns provenance information, including the operation, user, timestamp, etc., for each write to a table.
@@ -1120,27 +1082,27 @@ public static class Delta
     /// The table must have 'delta.enableChangeDataFeed' set to 'true'.
     /// </summary>
     /// <param name="path">The URI or local path of the Delta table.</param>
-    /// <param name="startTimestamp">The starting datetime (inclusive).</param>
-    /// <param name="endTimestamp">Optional. The ending datetime (inclusive). Defaults to DateTime.UtcNow if null.</param>
+    /// <param name="startTimestamp">The starting time (inclusive), in any offset.</param>
+    /// <param name="endTimestamp">Optional. The ending time (inclusive). Defaults to now if null.</param>
     /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
     /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
     /// <returns>A LazyFrame containing the change data stream filtered by the exact milliseconds.</returns>
     public static LazyFrame ReadChangeDataFeed(
         string path,
-        DateTime startTimestamp,
-        DateTime? endTimestamp = null,
+        DateTimeOffset startTimestamp,
+        DateTimeOffset? endTimestamp = null,
         CloudOptions? cloudOptions = null,
         bool allowSchemaChanges = false)
     {
-        DateTime actualEnd = endTimestamp ?? DateTime.UtcNow;
+        DateTimeOffset actualEnd = endTimestamp ?? DateTimeOffset.UtcNow;
 
         if (startTimestamp > actualEnd)
         {
             throw new ArgumentException("startTimestamp cannot be greater than endTimestamp.");
         }
 
-        long startMs = new DateTimeOffset(startTimestamp.ToUniversalTime()).ToUnixTimeMilliseconds();
-        long endMs = new DateTimeOffset(actualEnd.ToUniversalTime()).ToUnixTimeMilliseconds();
+        long startMs = startTimestamp.ToUnixTimeMilliseconds();
+        long endMs = actualEnd.ToUnixTimeMilliseconds();
 
         var (provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values) =
             CloudOptions.ParseCloudOptions(cloudOptions);

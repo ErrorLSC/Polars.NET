@@ -110,7 +110,7 @@ let ``A write that fails after its files are written leaves no files`` () =
                 Series.create("region", [ "a"; "b"; "c" ])
                 Series.create("price", [ 1.0; 2.0; 3.0 ])
             |]
-        let error = Assert.ThrowsAny<Exception>(fun () -> write path bad KernelWriteMode.Append null (KernelWriteOptions(MaxRowsPerFile = 1UL)) [] |> ignore)
+        let error = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaNotNullViolationException>(fun () -> write path bad KernelWriteMode.Append null (KernelWriteOptions(MaxRowsPerFile = 1UL)) [] |> ignore)
         Assert.Contains("NOT NULL", error.Message)
         Assert.Empty(dataFiles path)
         Assert.Equal(0L, (snapshot path).Version)
@@ -126,7 +126,8 @@ let ``A write that fails after its files are written leaves no files`` () =
                 Series.create("region", [ Some "a"; None ])
                 Series.create("price", [ 1.0; 2.0 ])
             |]
-        Assert.ThrowsAny<Exception>(fun () -> write partitioned nullRegion KernelWriteMode.Append null KernelWriteOptions.Default [] |> ignore) |> ignore
+        let nullPartition = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaNotNullViolationException>(fun () -> write partitioned nullRegion KernelWriteMode.Append null KernelWriteOptions.Default [] |> ignore)
+        Assert.Equal<string list>([ "region" ], List.ofSeq nullPartition.Columns)
         Assert.Empty(dataFiles partitioned))
 
 [<Fact>]

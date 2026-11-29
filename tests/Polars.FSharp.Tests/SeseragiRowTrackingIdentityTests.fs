@@ -240,7 +240,7 @@ let ``A scan returns each row's id and commit version under the names asked for`
         // A table without row tracking has no stable ids to give.
         let plain = Path.Combine(path, "plain")
         write plain df KernelWriteMode.ErrorIfExists [] |> ignore
-        let e = Assert.ThrowsAny<exn>(fun () -> DeltaKernelScan.Scan(plain, options = old) |> ignore)
+        let e = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> DeltaKernelScan.Scan(plain, options = old) |> ignore)
         Assert.Contains("row tracking", e.Message))
 
 [<Fact>]

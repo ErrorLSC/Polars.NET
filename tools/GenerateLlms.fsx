@@ -170,7 +170,7 @@ sb.AppendLine("   - `.SemiJoin` and `.AntiJoin` do not exist on `IQueryable`; us
 sb.AppendLine("   - To extract back to DataFrame: `.ToDataFrame()` or `.ToLazyFrame()`.") |> ignore
 sb.AppendLine() |> ignore
 sb.AppendLine("7. **Delta Lake Storage**:") |> ignore
-sb.AppendLine("   - Read: `DataFrame.ReadDelta(path, version = 2UL)` or `LazyFrame.ScanDelta(path)`.") |> ignore
+sb.AppendLine("   - Read: `DataFrame.ReadDelta(path, version = 2L)`, `DataFrame.ReadDelta(path, asOf = DateTimeOffset(...))` or `LazyFrame.ScanDelta(path)`.") |> ignore
 sb.AppendLine("   - Write: `df.WriteDelta(path, mode = DeltaSaveMode.Append)`.") |> ignore
 sb.AppendLine("   - Maintenance: `Delta.History(path)`, `Delta.Optimize(path)`, `Delta.Vacuum(path, retentionHours = 168)`.") |> ignore
 sb.AppendLine("   - Change Data Feed: writers feed it on tables with `delta.enableChangeDataFeed`; `Delta.ReadChangeDataFeed` reads only versions where it was on (as Spark). A new table's first write is version 0.") |> ignore

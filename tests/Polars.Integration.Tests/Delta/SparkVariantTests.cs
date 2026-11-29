@@ -81,7 +81,7 @@ public class SparkVariantTests
             LocalSpark.Run("sql", table, "DELETE FROM {table} WHERE id = 2");
             string[] before = Files(table);
 
-            Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(() =>
+            Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaProtocolException>(() =>
             {
                 switch (operation)
                 {

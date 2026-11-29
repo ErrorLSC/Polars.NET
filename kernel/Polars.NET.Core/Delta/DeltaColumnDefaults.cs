@@ -62,7 +62,7 @@ internal sealed class DeltaColumnDefaults
     /// <param name="schema">The table's columns.</param>
     /// <param name="column">The column, a top-level column of the schema.</param>
     /// <param name="expression">The default.</param>
-    /// <exception cref="PolarsException">The default is not valid for the column.</exception>
+    /// <exception cref="DeltaException">The default is not valid for the column.</exception>
     public static void Validate(StructType schema, string column, string expression)
     {
         DeltaType type = schema.Field(column)!.Type;
@@ -78,10 +78,10 @@ internal sealed class DeltaColumnDefaults
         }
         catch (SqlException e)
         {
-            throw new PolarsException(Refused(e.Reason), e);
+            throw new DeltaException(Refused(e.Reason), e);
         }
         if (!CanStoreAssign(value.Type, declared))
-            throw new PolarsException(Refused(
+            throw new DeltaException(Refused(
                 $"a value of type {SqlFrontend.SparkTypeName(value.Type)} cannot be stored in a column of type {SqlFrontend.SparkTypeName(declared)}."));
         try
         {
@@ -89,7 +89,7 @@ internal sealed class DeltaColumnDefaults
         }
         catch (SqlException e)
         {
-            throw new PolarsException(Refused(e.Reason), e);
+            throw new DeltaException(Refused(e.Reason), e);
         }
 
         // Computed once, as the column's type: a value that does not fit fails here rather than at the first write.
@@ -104,7 +104,7 @@ internal sealed class DeltaColumnDefaults
         // The engine relays a failing conversion or arithmetic as .NET's own exception (see ManagedErrorRelay).
         catch (Exception e) when (e is PolarsException or ArithmeticException or InvalidCastException or FormatException)
         {
-            throw new PolarsException(Refused($"its value cannot be stored in the column: {(e is PolarsException { InnerException: { } inner } ? inner : e).Message}"), e);
+            throw new DeltaException(Refused($"its value cannot be stored in the column: {(e is PolarsException { InnerException: { } inner } ? inner : e).Message}"), e);
         }
     }
 

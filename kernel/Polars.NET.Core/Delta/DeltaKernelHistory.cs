@@ -17,21 +17,14 @@ internal static class DeltaKernelHistory
         bool protocolDowngradeAllowed = false, CloudArgs? cloud = null)
     {
         if (version.HasValue == timestamp.HasValue) throw new ArgumentException("Give a version or a time to restore to, not both.");
-        try
-        {
-            using DmlTable table = DmlTable.Open(tablePath, cloud);
-            Snapshot target = version is long v
-                ? Snapshot.Load(table.FileSystem, v)
-                : Snapshot.LoadAsOf(table.FileSystem, timestamp!.Value);
-            RestoreResult result = Kaminari.Seseragi.Lakehouse.Delta.Restore.Run(
-                table.FileSystem, table.Snapshot, target, ignoreMissingFiles, protocolDowngradeAllowed);
-            if (result.Version is long committed) DeltaKernelWrite.TryCheckpoint(table.FileSystem, tablePath, committed, cloud);
-            return result;
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
+        using DmlTable table = DmlTable.Open(tablePath, cloud);
+        Snapshot target = version is long v
+            ? Snapshot.Load(table.FileSystem, v)
+            : Snapshot.LoadAsOf(table.FileSystem, timestamp!.Value);
+        RestoreResult result = Kaminari.Seseragi.Lakehouse.Delta.Restore.Run(
+            table.FileSystem, table.Snapshot, target, ignoreMissingFiles, protocolDowngradeAllowed);
+        if (result.Version is long committed) DeltaKernelWrite.TryCheckpoint(table.FileSystem, tablePath, committed, cloud);
+        return result;
     }
 
     /// <summary>The newest <paramref name="limit"/> commits (0: all), newest first.</summary>
@@ -41,10 +34,6 @@ internal static class DeltaKernelHistory
         try
         {
             return History.Read(fileSystem, limit);
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
         }
         finally
         {

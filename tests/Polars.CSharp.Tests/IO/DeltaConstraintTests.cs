@@ -43,7 +43,7 @@ public class DeltaConstraintTests
 
     /// <summary>The violation a write fails with (the kernel's errors reach the caller as PolarsException).</summary>
     private static DeltaConstraintViolationException Violation(Action write) =>
-        Assert.IsType<DeltaConstraintViolationException>(Assert.Throws<PolarsException>(write).InnerException);
+        Assert.Throws<DeltaConstraintViolationException>(write);
 
     /// <summary>Commits a CHECK constraint as Spark's ALTER TABLE ADD CONSTRAINT does (writer version 3 at least).</summary>
     private static void AddConstraint(string path, string name, string expression)
@@ -184,7 +184,7 @@ public class DeltaConstraintTests
         Write(path, [new Plain(1, 1)]);
         AddConstraint(path, "r", "rand() < 2");
         int files = Directory.GetFiles(path, "*.parquet", SearchOption.AllDirectories).Length;
-        var e = Assert.IsType<DeltaProtocolException>(Assert.Throws<PolarsException>(() => Write(path, [new Plain(2, 2)])).InnerException);
+        var e = Assert.Throws<DeltaProtocolException>(() => Write(path, [new Plain(2, 2)]));
         Assert.StartsWith("The table's CHECK constraint r (rand() < 2) cannot be enforced by this kernel: rand() is not allowed in a CHECK constraint", e.Message);
         Assert.Equal(files, Directory.GetFiles(path, "*.parquet", SearchOption.AllDirectories).Length);
     });

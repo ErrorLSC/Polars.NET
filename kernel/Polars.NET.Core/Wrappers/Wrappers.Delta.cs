@@ -23,10 +23,11 @@ public readonly partial struct PolarsWrapper
             vacuumModeFull, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues));
         return result.Files.Count;
     }
-    public static ulong Restore(
+    /// <summary>Restores a table to a version or to the version current at a time (exactly one given); returns the version committed (the current one when nothing changes).</summary>
+    public static long Restore(
         string path,
-        ulong targetVersion,
-        long targetTimestamp,
+        long? version,
+        DateTimeOffset? asOf,
         bool ignoreMissingFiles,
         bool protocolDowngradeAllowed,
         // Delta Cloud Options
@@ -34,16 +35,11 @@ public readonly partial struct PolarsWrapper
         string[]? cloudValues
     )
     {
-        // targetTimestamp < 0: restore by version.
         var cloud = Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues);
-        var result = targetTimestamp >= 0
-            ? Delta.DeltaKernelHistory.Restore(path, timestamp: DateTimeOffset.FromUnixTimeMilliseconds(targetTimestamp),
-                ignoreMissingFiles: ignoreMissingFiles, protocolDowngradeAllowed: protocolDowngradeAllowed, cloud: cloud)
-            : Delta.DeltaKernelHistory.Restore(path, version: checked((long)targetVersion),
-                ignoreMissingFiles: ignoreMissingFiles, protocolDowngradeAllowed: protocolDowngradeAllowed, cloud: cloud);
+        var result = Delta.DeltaKernelHistory.Restore(path, version: version, timestamp: asOf,
+            ignoreMissingFiles: ignoreMissingFiles, protocolDowngradeAllowed: protocolDowngradeAllowed, cloud: cloud);
         // Nothing to restore (the table is already as the target): the current version.
-        long version = result.Version ?? Delta.DeltaKernelHistory.Read(path, 1, cloud)[0].Version;
-        return checked((ulong)version);
+        return result.Version ?? Delta.DeltaKernelHistory.Read(path, 1, cloud)[0].Version;
     }
     public static string History(
         string path,
@@ -195,11 +191,11 @@ public readonly partial struct PolarsWrapper
     /// <summary>What DESCRIBE DETAIL tells about a table.</summary>
     public static Kaminari.Seseragi.Lakehouse.Delta.TableDetail DeltaDetail(string path, string[]? cloudKeys, string[]? cloudValues) =>
         Delta.DeltaKernelAlter.Detail(path, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues));
-    /// <summary>Shallow-clones a table (CREATE TABLE … SHALLOW CLONE); version below 0: the latest (or the one the timestamp picks).</summary>
+    /// <summary>Shallow-clones a table (CREATE TABLE … SHALLOW CLONE) at the latest version, a version, or the version current at a time.</summary>
     public static void DeltaClone(
-        string sourcePath, string targetPath, long? version, DateTimeOffset? timestamp, string[]? propertyKeys, string[]? propertyValues,
+        string sourcePath, string targetPath, long? version, DateTimeOffset? asOf, string[]? propertyKeys, string[]? propertyValues,
         string[]? cloudKeys, string[]? cloudValues) =>
-        Delta.DeltaKernelClone.Clone(sourcePath, targetPath, version, timestamp, Properties(propertyKeys, propertyValues),
+        Delta.DeltaKernelClone.Clone(sourcePath, targetPath, version, asOf, Properties(propertyKeys, propertyValues),
             Delta.CloudArgs.ForLocation(sourcePath, cloudKeys, cloudValues));
     /// <summary>Converts a directory of Parquet files into a Delta table (CONVERT TO DELTA); the partition schema is borrowed.</summary>
     public static void DeltaConvertToDelta(string path, SchemaHandle? partitionSchema, bool collectStatistics, string[]? cloudKeys, string[]? cloudValues)
@@ -235,23 +231,18 @@ public readonly partial struct PolarsWrapper
     // ---------------------------------------------------------
     public static LazyFrameHandle ScanDelta(
         string path,
-        ulong? version,
-        string? datetime,
+        long? version,
+        DateTimeOffset? asOf,
         ulong? nRows,
         PlParallelStrategy parallel,
         bool lowMemory,
         bool useStatistics,
-        bool glob,
-        // bool allowMissingColumns,
         bool rechunk,
         bool cache,
         string? rowIndexName,
         uint rowIndexOffset,
         string? includePathColumn,
         SchemaHandle? schema,
-        bool hivePartitioning,
-        SchemaHandle? hivePartitionSchema,
-        bool tryParseHiveDates,
         PlCloudProvider cloudProvider,
         nuint cloudRetries,
         ulong cloudRetryTimeoutMs,
@@ -266,16 +257,11 @@ public readonly partial struct PolarsWrapper
         Kaminari.Samidare.IR.ScalarExpr? rowFilter = null,
         Action<int>? scannedFiles = null)
     {
-        // The managed Delta kernel resolves the table; partition values come from the log, so the glob and Hive
-        // options do not apply.
-        _ = glob; _ = hivePartitioning; _ = hivePartitionSchema; _ = tryParseHiveDates;
         var cloud = new Delta.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
             cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues).WithProviderFrom(path);
-        DateTimeOffset? asOf = datetime is null ? null : Delta.DeltaKernelScan.ParseAsOf(datetime);
-        long? atVersion = version is ulong v ? checked((long)v) : null;
         var options = new Delta.KernelScanOptions(nRows, rowIndexName, rowIndexOffset, includePathColumn, parallel, lowMemory,
             useStatistics, rechunk, cache, schema, rowIdColumn, rowCommitVersionColumn, variantAsJson);
-        LazyFrameHandle lf = Delta.DeltaKernelScan.ScanPath(path, atVersion, asOf, null, cloud, scannedFiles, options, rowFilter,
+        LazyFrameHandle lf = Delta.DeltaKernelScan.ScanPath(path, version, asOf, null, cloud, scannedFiles, options, rowFilter,
             out long read, out bool castsTypes);
         // A query over this frame (LINQ) may scan it again at the same version, leaving out the files its filter rules
         // out: not when a given schema changes a column's type (the filter then reads values other than the
@@ -285,9 +271,9 @@ public readonly partial struct PolarsWrapper
             // The given schema is the caller's, released after this call: the origin keeps its own copy (the
             // collector releases it with the origin).
             SchemaHandle? ownSchema = schema is null ? null : SchemaClone(schema);
-            lf.DeltaOrigin = new Delta.DeltaScanOrigin(read, (filter, scanned) => ScanDelta(path, (ulong)read, null, nRows, parallel, lowMemory,
-                useStatistics, glob, rechunk, cache, rowIndexName, rowIndexOffset, includePathColumn, ownSchema, hivePartitioning,
-                null, tryParseHiveDates, cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
+            lf.DeltaOrigin = new Delta.DeltaScanOrigin(read, (filter, scanned) => ScanDelta(path, read, null, nRows, parallel, lowMemory,
+                useStatistics, rechunk, cache, rowIndexName, rowIndexOffset, includePathColumn, ownSchema,
+                cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
                 cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, rowIdColumn, rowCommitVersionColumn, variantAsJson,
                 filter, scanned));
         }

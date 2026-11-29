@@ -75,7 +75,7 @@ internal static class DeltaKernelUpdate
             foreach (var (column, _) in assignments)
             {
                 if (snapshot.Schema.Field(column) is null)
-                    throw new PolarsException($"The table has no column '{column}'.");
+                    throw new DeltaException($"The table has no column '{column}'.");
                 if (identity.Contains(column)) throw DeltaKernelIdentity.UpdateNotSupported(column);
             }
 
@@ -101,10 +101,6 @@ internal static class DeltaKernelUpdate
             DeltaKernelWrite.TryCheckpoint(table.FileSystem, tablePath, version, cloud);
             return new DeltaUpdateResult(
                 version, updated, plan.CopiedRows, plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, plan.Rewritten, plan.ChangeFiles.Count);
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
         }
         finally
         {

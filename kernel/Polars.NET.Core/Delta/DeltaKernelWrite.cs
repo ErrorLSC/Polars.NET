@@ -93,9 +93,9 @@ internal static class DeltaKernelWrite
         {
             Snapshot? existing = TryLoad(fileSystem, tablePath, cloud);
             if (existing is not null && catalogFeatures is not null)
-                throw new PolarsException($"A table already exists at {tablePath}, the location the catalog staged for a new table.");
+                throw new DeltaException($"A table already exists at {tablePath}, the location the catalog staged for a new table.");
             if (existing is not null && mode == KernelWriteMode.ErrorIfExists)
-                throw new PolarsException($"Table already exists at {tablePath} (a Delta table; the save mode is ErrorIfExists).");
+                throw new DeltaException($"Table already exists at {tablePath} (a Delta table; the save mode is ErrorIfExists).");
 
             if (existing is not null && mode == KernelWriteMode.Ignore) return existing.Version;
 
@@ -142,9 +142,9 @@ internal static class DeltaKernelWrite
                     partitions = partitionBy ?? [];
                     foreach (string column in partitions)
                     {
-                        StructField field = incoming.Field(column) ?? throw new PolarsException($"The partition column '{column}' is not in the data.");
+                        StructField field = incoming.Field(column) ?? throw new DeltaException($"The partition column '{column}' is not in the data.");
                         if (!IsPartitionable(field.Type))
-                            throw new PolarsException($"The column '{column}' of type {field.Type} cannot be a partition column.");
+                            throw new DeltaException($"The column '{column}' of type {field.Type} cannot be a partition column.");
                     }
                     changed = SchemaEvolution.Replace(existing.Metadata, incoming, partitions);
                     schema = StructType.Parse(changed.SchemaString);
@@ -158,7 +158,7 @@ internal static class DeltaKernelWrite
                 {
                     partitions = [.. existing.PartitionColumns];
                     if (partitionBy is not null && !partitionBy.SequenceEqual(partitions))
-                        throw new PolarsException(
+                        throw new DeltaException(
                             $"The table is partitioned by [{string.Join(", ", partitions)}], not [{string.Join(", ", partitionBy)}]" +
                             (mode == KernelWriteMode.Overwrite ? "; overwrite with schema evolution to change it." : "."));
                     schema = SchemaEvolution.Merge(existing.Metadata, existing.Protocol, incoming, canEvolve, out changed);
@@ -166,7 +166,7 @@ internal static class DeltaKernelWrite
             }
             if (existing is not null && clusterBy is { Length: > 0 }
                 && !(ClusteringNames(existing) ?? []).SequenceEqual(clusterBy, StringComparer.OrdinalIgnoreCase))
-                throw new PolarsException(
+                throw new DeltaException(
                     $"The table is clustered by [{string.Join(", ", ClusteringNames(existing) ?? [])}], not [{string.Join(", ", clusterBy)}]; " +
                     "change the clustering columns with Delta.ClusterBy.");
             transaction.WithParameter("mode", mode switch
@@ -214,10 +214,6 @@ internal static class DeltaKernelWrite
             long version = transaction.Commit();
             TryCheckpoint(fileSystem, tablePath, version, cloud);
             return version;
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
         }
         finally
         {
@@ -332,9 +328,9 @@ internal static class DeltaKernelWrite
         if (replaced is null) RefuseConstraintProperties(configuration);
         foreach (string column in partitions)
         {
-            StructField field = schema.Field(column) ?? throw new PolarsException($"The partition column '{column}' is not in the data.");
+            StructField field = schema.Field(column) ?? throw new DeltaException($"The partition column '{column}' is not in the data.");
             if (!IsPartitionable(field.Type))
-                throw new PolarsException($"The column '{column}' of type {field.Type} cannot be a partition column.");
+                throw new DeltaException($"The column '{column}' of type {field.Type} cannot be a partition column.");
         }
         var metadata = new MetadataAction
         {
@@ -364,7 +360,7 @@ internal static class DeltaKernelWrite
     internal static void RefuseConstraintProperties(IReadOnlyDictionary<string, string>? configuration)
     {
         if (configuration?.Keys.FirstOrDefault(k => k.StartsWith(Constraints.ConfigurationPrefix, StringComparison.OrdinalIgnoreCase)) is { } constraint)
-            throw new PolarsException(AlterTable.ConstraintPropertyRefused(constraint));
+            throw new DeltaException(AlterTable.ConstraintPropertyRefused(constraint));
     }
 
     /// <summary>A new table's properties: with row tracking on, the names of its materialized columns too (as Spark).</summary>
@@ -427,7 +423,7 @@ internal static class DeltaKernelWrite
             case PlDataType.Decimal:
             {
                 PolarsWrapper.GetDecimalInfo(type, out int precision, out int scale);
-                if (precision > 38) throw new PolarsException($"The column '{column}' has decimal precision {precision}; Delta allows up to 38.");
+                if (precision > 38) throw new DeltaException($"The column '{column}' has decimal precision {precision}; Delta allows up to 38.");
                 return new DecimalType(precision, scale);
             }
             case PlDataType.List or PlDataType.Array:
@@ -454,7 +450,7 @@ internal static class DeltaKernelWrite
                 return new StructType(fields);
             }
             default:
-                throw new PolarsException(
+                throw new DeltaException(
                     $"The column '{column}' has the type {PolarsWrapper.GetDataTypeString(type)}, which no Delta type holds.");
         }
     }
@@ -474,8 +470,7 @@ internal static class DeltaKernelWrite
         using JsonDocument row = OneRow(df, exprs);
         string[] violated = [.. checks.Where((_, i) => row.RootElement.GetProperty($"c{i}").ValueKind == JsonValueKind.True).Select(c => c.Path)];
         if (violated.Length > 0)
-            throw new PolarsException(
-                $"The data has null values in columns the table declares NOT NULL: {string.Join(", ", violated)}.");
+            throw new DeltaNotNullViolationException(violated);
 
         void Collect(StructField field, string[] path, Func<ExprHandle>? parentsPresent)
         {
@@ -641,7 +636,7 @@ internal static class DeltaKernelWrite
                     Dictionary<string, long> nulls = FileStatistics.NullCounts(file.Footer, indexed);
                     string[] violated = [.. notNullLeaves.Where(f => !nulls.TryGetValue(f.PhysicalName, out long n) || n > 0).Select(f => f.Name)];
                     if (violated.Length > 0)
-                        throw new PolarsException($"The data has null values in columns the table declares NOT NULL: {string.Join(", ", violated)}.");
+                        throw new DeltaNotNullViolationException(violated);
                 }
                 adds.Add(new AddAction
                 {
@@ -722,7 +717,7 @@ internal static class DeltaKernelWrite
             foreach (string p in notNullPartitions)
             {
                 if (values[p] is null)
-                    throw new PolarsException($"The data has null values in columns the table declares NOT NULL: {p}.");
+                    throw new DeltaNotNullViolationException([p]);
             }
             return values;
         }
@@ -846,7 +841,7 @@ internal static class DeltaKernelWrite
     /// The file size the table aims at: <c>delta.targetFileSize</c> as a byte count (delta-rs) or a size such as
     /// <c>128mb</c> (Databricks; b, k, m, g, t with an optional b, 1024-based), else 128 MiB.
     /// </summary>
-    /// <exception cref="PolarsException">The property is set to something that is not a positive size.</exception>
+    /// <exception cref="DeltaException">The property is set to something that is not a positive size.</exception>
     internal static ulong TargetFileSize(IReadOnlyDictionary<string, string>? properties)
     {
         if (properties is null || !properties.TryGetValue("delta.targetFileSize", out string? text))
@@ -865,7 +860,7 @@ internal static class DeltaKernelWrite
         };
         if (digits == 0 || unit == 0 || !ulong.TryParse(value.AsSpan(0, digits), NumberStyles.None, CultureInfo.InvariantCulture, out ulong count)
             || count == 0 || count > ulong.MaxValue / unit)
-            throw new PolarsException($"The table property delta.targetFileSize is '{text}', which is not a size (such as 134217728 or 128mb).");
+            throw new DeltaException($"The table property delta.targetFileSize is '{text}', which is not a size (such as 134217728 or 128mb).");
         return count * unit;
     }
 

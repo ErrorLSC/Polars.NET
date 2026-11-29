@@ -21,7 +21,7 @@ internal static partial class DeltaKernelAlter
     /// <param name="name">The constraint's name, any case (kept lower-cased, as Spark).</param>
     /// <param name="expression">A Boolean Spark SQL expression over the table's columns.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    /// <exception cref="PolarsException">The name is taken or empty, the expression cannot be a constraint, or rows violate it.</exception>
+    /// <exception cref="DeltaException">The name is taken or empty, the expression cannot be a constraint, or rows violate it.</exception>
     public static long AddConstraint(string tablePath, string name, string expression, CloudArgs? cloud = null)
     {
         ArgumentNullException.ThrowIfNull(name);

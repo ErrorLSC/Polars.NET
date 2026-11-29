@@ -109,7 +109,7 @@ public sealed record ParquetReadOptions
     /// row read against the one read before it in its row group, values compared as Arrow orders them (numbers by value,
     /// NaN above every number; strings and binary by their bytes; dictionary values by their values). The first row
     /// out of order fails the read, naming the row group, the row (numbered in its row group), the key and both values.
-    /// Off by default: readers that use declarations believe them (Polars marks the first key's column sorted).
+    /// Off by default: readers that use declarations believe them (query engines mark the first key's column sorted).
     /// </summary>
     /// <remarks>
     /// The rows checked are the rows read: with <see cref="Rows"/>, page pruning or <see cref="FilterRows"/> they are
@@ -119,7 +119,7 @@ public sealed record ParquetReadOptions
     /// list, a map or a variant, columns the file lacks or whose key was not given, and a key named twice. Row groups
     /// without a declaration are not checked, nor the order of row groups among themselves (see
     /// <see cref="ParquetMetadata.FileOrder"/>).
-    /// NaN is above every number in either direction, as Polars, DuckDB and Spark sort it: descending it comes first.
+    /// NaN is above every number in either direction, as DuckDB and Spark sort it: descending it comes first.
     /// pyarrow sorts NaN beside the nulls instead, so its float keys holding NaN, sorted descending or with nulls first,
     /// fail the check. With <see cref="FilterRows"/> and <see cref="MaxRows"/>, the rows a row group's filter keeps are
     /// checked whole, also those after the last row delivered.

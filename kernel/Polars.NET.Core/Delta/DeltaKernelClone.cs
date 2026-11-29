@@ -21,8 +21,9 @@ internal static class DeltaKernelClone
     /// <param name="timestamp">The source version current at this time; null for the latest.</param>
     /// <param name="properties">Table properties set on the clone, over the source's.</param>
     /// <param name="cloud">Cloud settings, for both tables.</param>
-    /// <exception cref="PolarsException">The source is missing or cannot be read, the target is not empty, or the two
-    /// are on different stores.</exception>
+    /// <exception cref="DeltaTableNotFoundException">There is no source table.</exception>
+    /// <exception cref="DeltaException">The source cannot be read or is catalog-managed, the target is not empty or lies
+    /// inside the source, the two are on different stores, or the clone cannot be committed.</exception>
     public static long Clone(
         string sourcePath, string targetPath, long? version, DateTimeOffset? timestamp, IReadOnlyDictionary<string, string>? properties,
         CloudArgs? cloud = null)
@@ -32,23 +33,23 @@ internal static class DeltaKernelClone
         if (version is not null && timestamp is not null) throw new ArgumentException("Give a version or a timestamp, not both.");
         string sourceRoot = Root(sourcePath), targetRoot = Root(targetPath);
         if (Store(sourceRoot) != Store(targetRoot))
-            throw new PolarsException($"Cannot clone {sourcePath} into {targetPath}: a clone refers to the source's files, so both must be on one store (both local, or in the same bucket).");
+            throw new DeltaException($"Cannot clone {sourcePath} into {targetPath}: a clone refers to the source's files, so both must be on one store (both local, or in the same bucket).");
         if (sourceRoot == targetRoot || targetRoot.StartsWith(sourceRoot + "/", StringComparison.Ordinal))
-            throw new PolarsException($"Cannot clone {sourcePath} into {targetPath}: the clone cannot be inside the source table.");
+            throw new DeltaException($"Cannot clone {sourcePath} into {targetPath}: the clone cannot be inside the source table.");
 
         var (source, _) = TableStorage.Open(sourcePath, cloud);
         IWritableFileSystem target = TableStorage.Open(targetPath, cloud).Store;
         try
         {
-            Snapshot latest = DeltaKernelWrite.TryLoad(source, sourcePath, cloud) ?? throw new PolarsException($"No Delta table at {sourcePath}.");
+            Snapshot latest = DeltaKernelWrite.TryLoad(source, sourcePath, cloud) ?? throw new DeltaTableNotFoundException($"No Delta table at {sourcePath}.");
             if (CatalogManaged.IsCatalogManaged(latest.Protocol))
-                throw new PolarsException($"Cannot clone {sourcePath}: it is a catalog-managed table, read through its catalog only.");
+                throw new DeltaException($"Cannot clone {sourcePath}: it is a catalog-managed table, read through its catalog only.");
             Snapshot snapshot = version is long v ? Snapshot.Load(source, v)
                 : timestamp is DateTimeOffset t ? Snapshot.LoadAsOf(source, t)
                 : latest;
             TableFeatures.EnsureReadable(snapshot.Protocol, snapshot.Metadata);
             if (target.ListAll("").Count > 0)
-                throw new PolarsException($"Cannot clone into {targetPath}: the location is not empty.");
+                throw new DeltaException($"Cannot clone into {targetPath}: the location is not empty.");
 
             // In-commit timestamps of the source start at a version of its own: the clone has them from version 0.
             var configuration = snapshot.Metadata.Configuration
@@ -57,7 +58,7 @@ internal static class DeltaKernelClone
             foreach (var (key, value) in properties ?? new Dictionary<string, string>())
             {
                 if (key.StartsWith(Constraints.ConfigurationPrefix, StringComparison.OrdinalIgnoreCase))
-                    throw new PolarsException(AlterTable.ConstraintPropertyRefused(key));
+                    throw new DeltaException(AlterTable.ConstraintPropertyRefused(key));
                 configuration[key] = value;
             }
             MetadataAction metadata = new()
@@ -83,10 +84,6 @@ internal static class DeltaKernelClone
             foreach (DomainMetadataAction domain in snapshot.DomainMetadata.Values) transaction.Add(domain);
             foreach (AddAction file in snapshot.Files) transaction.Add(Referenced(file, sourceRoot));
             return transaction.Commit();
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
         }
         finally
         {
@@ -150,10 +147,6 @@ internal static class DeltaKernelConvert
             long? version = ConvertToDelta.Convert(store, partitionSchema, collectStatistics);
             if (version is long committed) DeltaKernelWrite.TryCheckpoint(store, path, committed, cloud);
             return version;
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
         }
         finally
         {

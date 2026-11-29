@@ -5,7 +5,6 @@ open System
 open System.IO
 open Xunit
 open Polars.FSharp
-open Polars.NET.Core.Exceptions
 
 /// A table without snapshots (columns a long, b string), in a new directory.
 let private emptyTable () =
@@ -34,5 +33,5 @@ let ``ScanIceberg refuses two snapshot selectors and a snapshot the table lacks`
     let table = emptyTable ()
     Assert.Throws<ArgumentException>(fun () -> LazyFrame.ScanIceberg(table, snapshotId = 1L, reference = "main") |> ignore) |> ignore
     Assert.Throws<ArgumentException>(fun () -> LazyFrame.ScanIceberg(table, snapshotId = 1L, asOf = DateTimeOffset.UnixEpoch) |> ignore) |> ignore
-    let error = Assert.Throws<PolarsException>(fun () -> LazyFrame.ScanIceberg(table, snapshotId = 42L) |> ignore)
+    let error = Assert.Throws<Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException>(fun () -> LazyFrame.ScanIceberg(table, snapshotId = 42L) |> ignore)
     Assert.Contains("no snapshot 42", error.Message)

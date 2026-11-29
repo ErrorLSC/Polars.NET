@@ -53,7 +53,7 @@ public sealed class DeltaSessionTimeZoneTests
         InZone("UTC", path =>
         {
             GeneratedDate(path);
-            Assert.StartsWith("1 rows in ", Assert.Throws<PolarsException>(() => Delta.AddConstraint(path, "evening", "hour(Ts) = 20")).Message);
+            Assert.StartsWith("1 rows in ", Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(() => Delta.AddConstraint(path, "evening", "hour(Ts) = 20")).Message);
         });
     }
 

@@ -20,17 +20,10 @@ internal static class DeltaKernelVacuum
         CloudArgs? cloud = null)
     {
         if (retentionHours < 0) throw new ArgumentOutOfRangeException(nameof(retentionHours), "The retention cannot be negative.");
-        try
-        {
-            using DmlTable table = DmlTable.Open(tablePath, cloud);
-            return Kaminari.Seseragi.Lakehouse.Delta.Vacuum.Run(
-                table.FileSystem, table.Snapshot,
-                retentionHours is double hours ? TimeSpan.FromHours(hours) : null,
-                enforceRetention, dryRun, full ? VacuumMode.Full : VacuumMode.Lite);
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
+        using DmlTable table = DmlTable.Open(tablePath, cloud);
+        return Kaminari.Seseragi.Lakehouse.Delta.Vacuum.Run(
+            table.FileSystem, table.Snapshot,
+            retentionHours is double hours ? TimeSpan.FromHours(hours) : null,
+            enforceRetention, dryRun, full ? VacuumMode.Full : VacuumMode.Lite);
     }
 }

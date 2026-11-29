@@ -22,7 +22,7 @@ internal static class DeltaKernelIdentity
     /// produces them; <paramref name="generated"/> are those columns.
     /// </summary>
     /// <param name="present">The columns the rows have.</param>
-    /// <exception cref="PolarsException">The rows bring values for a GENERATED ALWAYS column.</exception>
+    /// <exception cref="DeltaException">The rows bring values for a GENERATED ALWAYS column.</exception>
     public static LazyFrameHandle Fill(
         LazyFrameHandle rows, IReadOnlyList<IdentityColumn> columns, StructType present, out List<IdentityColumn> generated)
     {
@@ -52,35 +52,28 @@ internal static class DeltaKernelIdentity
     }
 
     /// <summary>The high water marks after <paramref name="count"/> rows got generated values.</summary>
-    /// <exception cref="PolarsException">The values ran beyond the range of a long.</exception>
+    /// <exception cref="DeltaException">The values ran beyond the range of a long.</exception>
     public static Dictionary<string, long> Marks(IEnumerable<IdentityColumn> generated, long count)
     {
         var marks = new Dictionary<string, long>(StringComparer.Ordinal);
         if (count == 0) return marks;
-        try
-        {
-            foreach (IdentityColumn column in generated) marks[column.Name] = column.Advance(column.NextValue, count - 1);
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
+        foreach (IdentityColumn column in generated) marks[column.Name] = column.Advance(column.NextValue, count - 1);
         return marks;
     }
 
     /// <summary>The rows the data files of <paramref name="adds"/> hold, from their statistics.</summary>
     public static long RowsOf(IEnumerable<AddAction> adds) =>
-        adds.Sum(a => a.ParsedStats?.NumRecords ?? throw new PolarsException($"The file {a.Path} has no row count."));
+        adds.Sum(a => a.ParsedStats?.NumRecords ?? throw new DeltaException($"The file {a.Path} has no row count."));
 
     /// <summary>The metadata with new high water marks, or null when there are none to record (and no other change).</summary>
     public static MetadataAction? WithMarks(MetadataAction? changed, MetadataAction current, IReadOnlyDictionary<string, long> marks) =>
         marks.Count == 0 ? changed : IdentityColumns.WithHighWaterMarks(changed ?? current, marks);
 
     /// <summary>Spark's error for values given to a GENERATED ALWAYS column.</summary>
-    public static PolarsException ExplicitInsert(string column) =>
+    public static DeltaException ExplicitInsert(string column) =>
         new($"Providing values for GENERATED ALWAYS AS IDENTITY column {column} is not supported.");
 
     /// <summary>Spark's error for changing an identity column's values.</summary>
-    public static PolarsException UpdateNotSupported(string column) =>
+    public static DeltaException UpdateNotSupported(string column) =>
         new($"UPDATE on IDENTITY column {column} is not supported.");
 }

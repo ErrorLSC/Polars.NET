@@ -30,7 +30,7 @@ let private assertKernelAgrees (path: string) (partitionColumns: string list) =
 
     for v in 0L .. latest.Version do
         let snapshot = Snapshot.Load(fs, Nullable v)
-        use expected = LazyFrame.ScanDelta(path, version = uint64 v).Collect()
+        use expected = LazyFrame.ScanDelta(path, version = v).Collect()
 
         Assert.Equal(v, snapshot.Version)
         Assert.Equal(expected.Height, liveRows snapshot)
@@ -522,7 +522,7 @@ let ``Change feed needs the feature unless waived`` () =
         (frame [4] "west").WriteDelta(path, mode = DeltaSaveMode.Append)
         Delta.Delete(path, pl.col "id" .< pl.lit 3)
 
-        let ex = Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () ->
+        let ex = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () ->
             Polars.NET.Core.Delta.DeltaKernelScan.ReadChangeFeed(path, 0L) |> ignore)
         Assert.Contains("not enabled", ex.Message)
         // The public API is the kernel: it refuses too (the old engine read such a table).
@@ -687,7 +687,7 @@ let ``Tables the kernel commits are read by the engine at every version`` () =
 
         let expected = [ [ 1; 2; 3 ]; [ 1; 2; 3; 4; 5 ]; [ 4; 5 ] ]
         for version, ids in List.indexed expected do
-            use viaEngine = LazyFrame.ScanDelta(path, version = uint64 version).Collect()
+            use viaEngine = LazyFrame.ScanDelta(path, version = int64 version).Collect()
             use sorted = viaEngine.Sort(pl.col "id")
             Assert.Equal<int list>(ids, sorted.["id"].ToArray<int>() |> List.ofArray)
             Assert.Equal<string list>([ "id"; "region"; "price" ] |> List.sort, viaEngine.ColumnNames |> Seq.sort |> List.ofSeq)
@@ -752,13 +752,13 @@ let ``Kernel writes tables the engine reads: create, append, overwrite`` () =
         use third = typedFrame [ 6 ] "north"
         Assert.Equal(0L, kernelWrite path first Polars.NET.Core.Delta.KernelWriteMode.ErrorIfExists [| "region" |])
         Assert.Equal(1L, kernelWrite path second Polars.NET.Core.Delta.KernelWriteMode.Append null)
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () ->
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () ->
             kernelWrite path third Polars.NET.Core.Delta.KernelWriteMode.ErrorIfExists null |> ignore) |> ignore
         Assert.Equal(2L, kernelWrite path third Polars.NET.Core.Delta.KernelWriteMode.Overwrite null)
 
         // The engine reads every version with the values written, types included.
         for version, expected in [ 0, [ first ]; 1, [ first; second ]; 2, [ third ] ] do
-            use viaEngine = LazyFrame.ScanDelta(path, version = uint64 version).Collect()
+            use viaEngine = LazyFrame.ScanDelta(path, version = int64 version).Collect()
             let columns = first.ColumnNames |> Seq.map pl.col |> List.ofSeq
             use actual = viaEngine.Select(columns).Sort(pl.col "id")
             use wanted = DataFrame.ConcatVertical(expected |> Seq.map (fun d -> d.Clone())).Sort(pl.col "id")
@@ -894,7 +894,7 @@ let ``Kernel cleans up the expired log after a checkpoint, and the table stays r
         use atSix = (new LazyFrame(Polars.NET.Core.Delta.DeltaKernelScan.Scan(path, Nullable 6L))).Collect()
         Assert.Equal(7L, atSix.Height)
         // A version whose log is gone cannot be read any more.
-        Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(fun () ->
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () ->
             Polars.NET.Core.Delta.DeltaKernelScan.Scan(path, Nullable 2L) |> ignore) |> ignore
         // The current engine reads the cleaned table too.
         use viaEngine = LazyFrame.ScanDelta(path).Collect()

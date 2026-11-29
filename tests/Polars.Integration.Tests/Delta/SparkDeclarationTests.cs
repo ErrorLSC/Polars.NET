@@ -89,6 +89,6 @@ public class SparkDeclarationTests
             Assert.Equal("""1|3|"y"|null 2|-9|null|null""", Rows(table));
         });
 
-        static string Record(Action action) => Assert.Throws<PolarsException>(action).Message;
+        static string Record(Action action) => Refusals.Of(action).Message;
     }
 }

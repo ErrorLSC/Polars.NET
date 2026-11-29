@@ -92,19 +92,6 @@ public static class DeltaKernelScan
         KernelScanOptions? options = null) =>
         ScanPath(tablePath, version, asOf, filter, cloud, scannedFiles: null, options);
 
-    /// <summary>
-    /// The time of a time-travel read given as text: ISO-8601 (RFC 3339), such as <c>2026-02-09T12:00:00Z</c>; a time
-    /// without an offset is UTC.
-    /// </summary>
-    /// <exception cref="ArgumentException">The text is not such a time.</exception>
-    public static DateTimeOffset ParseAsOf(string text)
-    {
-        ArgumentNullException.ThrowIfNull(text);
-        if (DateTimeOffset.TryParse(text.Trim(), System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AllowWhiteSpaces, out DateTimeOffset time))
-            return time;
-        throw new ArgumentException($"'{text}' is not an ISO-8601 time such as 2026-02-09T12:00:00Z.", nameof(text));
-    }
 
     /// <summary>As <see cref="Scan"/>, reporting how many data files are scanned.</summary>
     /// <param name="rowFilter">Rows a query keeps (the query compiler's IR, by logical column name): leaves out files
@@ -137,10 +124,6 @@ public static class DeltaKernelScan
             if (options.VariantAsJson) scanned = VariantColumns.AsJson(scanned, snapshot.Schema);
             castsTypes = options.Schema is SchemaHandle wanted && CastsTypes(wanted, scanned);
             return ApplyOptions(scanned, snapshot.Schema, options);
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
         }
         finally
         {
@@ -195,10 +178,6 @@ public static class DeltaKernelScan
         {
             return body(fileSystem, root);
         }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
         finally
         {
             (fileSystem as IDisposable)?.Dispose();
@@ -219,7 +198,7 @@ public static class DeltaKernelScan
             foreach (ChangeFile change in changes)
             {
                 if (partitionColumns.Count > 0 && change.PartitionValues is null)
-                    throw new PolarsException(
+                    throw new DeltaException(
                         $"The commit of version {change.Version} removed '{change.Path}' without recording its partition values, so its rows cannot be reported.");
 
                 string path = Combine(tableRoot, change.DecodedPath);
@@ -275,10 +254,6 @@ public static class DeltaKernelScan
             if (all.Length == 1) return all[0];
             // Keep the order of the commits.
             return PolarsWrapper.LazyConcat(all, PlConcatType.Vertical, rechunk: false, parallel: true, toSupertypes: false, maintainOrder: true);
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
         }
         finally
         {
@@ -354,7 +329,7 @@ public static class DeltaKernelScan
                     {
                         foreach (ExprHandle e in exprs.Take((int)i)) e.Dispose();
                         lf.Dispose();
-                        throw new PolarsException($"The schema names the column '{name}', which the Delta table does not have.");
+                        throw new DeltaException($"The schema names the column '{name}', which the Delta table does not have.");
                     }
                     exprs[i] = PolarsWrapper.Alias(
                         PolarsWrapper.ExprCast(PolarsWrapper.Col(name), PolarsWrapper.DataTypeExprFromDataType(type), strict: true, wrapNumerical: false),
@@ -462,10 +437,6 @@ public static class DeltaKernelScan
             if (all.Length == 1) return all[0];
             return PolarsWrapper.LazyConcat(all, PlConcatType.Vertical, rechunk: options?.Rechunk ?? false, parallel: true, toSupertypes: false, maintainOrder: false);
         }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
         finally
         {
             foreach (LazyFrameHandle frame in frames) frame.Dispose();
@@ -529,11 +500,11 @@ public static class DeltaKernelScan
     }
 
     /// <summary>The materialized row tracking columns of a table whose rows' ids are asked for.</summary>
-    /// <exception cref="PolarsException">The table does not have row tracking on.</exception>
+    /// <exception cref="DeltaException">The table does not have row tracking on.</exception>
     private static (string RowId, string CommitVersion) RowTrackingColumns(Snapshot snapshot) =>
         RowTracking.IsEnabled(snapshot.Protocol, snapshot.Metadata) && RowTracking.MaterializedColumns(snapshot.Metadata) is { } columns
             ? columns
-            : throw new PolarsException(
+            : throw new DeltaException(
                 $"Row ids and row commit versions need row tracking, which the table does not have on; turn it on with the table property {RowTracking.EnableKey}.");
 
     private static readonly IReadOnlyDictionary<string, DeltaType> NoOldTypes = new Dictionary<string, DeltaType>();
@@ -885,7 +856,7 @@ public static class DeltaKernelScan
                     PrimitiveType.Boolean when bool.TryParse(value, out bool flag) => flag,
                     PrimitiveType.Float or PrimitiveType.Double when double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double real) => real,
                     PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz or PrimitiveType.Boolean or PrimitiveType.Float or PrimitiveType.Double =>
-                        throw new PolarsException($"The partition value '{value}' of column '{field.Name}' is not a valid {((PrimitiveType)field.Type).Name}."),
+                        throw new DeltaException($"The partition value '{value}' of column '{field.Name}' is not a valid {((PrimitiveType)field.Type).Name}."),
                     _ => value,
                 };
             }
@@ -1069,7 +1040,7 @@ public static class DeltaKernelScan
                 case PrimitiveType.Boolean when bool.TryParse(value, out bool flag):
                     return PolarsWrapper.Lit(flag);
                 case PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz or PrimitiveType.Boolean:
-                    throw new PolarsException($"The partition value '{value}' of column '{field.Name}' is not a valid {primitive.Name}.");
+                    throw new DeltaException($"The partition value '{value}' of column '{field.Name}' is not a valid {primitive.Name}.");
             }
         }
         return PolarsWrapper.Lit(value);
@@ -1251,7 +1222,7 @@ public static class DeltaKernelScan
                     PrimitiveType.Timestamp => PolarsWrapper.NewDateTimeType((byte)PlTimeUnit.Microseconds, "UTC"),
                     PrimitiveType.TimestampNtz => PolarsWrapper.NewDateTimeType((byte)PlTimeUnit.Microseconds, null),
                     PrimitiveType.Variant => variantAsJson ? PolarsWrapper.NewPrimitiveType((int)PlDataType.String) : VariantType(),
-                    _ => throw new PolarsException($"The Delta type '{p.Name}' cannot be read yet."),
+                    _ => throw new DeltaProtocolException($"The Delta type '{p.Name}' cannot be read yet."),
                 };
 
             case DecimalType d:
@@ -1292,7 +1263,7 @@ public static class DeltaKernelScan
             }
 
             default:
-                throw new PolarsException($"The Delta type '{type}' cannot be read yet.");
+                throw new DeltaProtocolException($"The Delta type '{type}' cannot be read yet.");
         }
     }
 }

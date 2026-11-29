@@ -33,7 +33,7 @@ public class SparkConstraintTests
         string.Join(" ", LocalSpark.Run("read", table)[0].RootElement.GetProperty("rows").EnumerateArray().Select(r => r.GetRawText()));
 
     private static DeltaConstraintViolationException Violation(Action write) =>
-        Assert.IsType<DeltaConstraintViolationException>(Assert.Throws<PolarsException>(write).InnerException);
+        Assert.Throws<DeltaConstraintViolationException>(write);
 
     private static void Append(string table, params Row[] rows)
     {

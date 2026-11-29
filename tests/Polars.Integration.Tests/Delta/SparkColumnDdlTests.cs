@@ -277,7 +277,7 @@ public partial class SparkColumnDdlTests
             string rows = string.Join(" ", Enumerable.Range(0, (int)changes.Height).Select(i => $"{versions[i]}:{ids[i]}:{types[i]}").Order(StringComparer.Ordinal));
             return rows + " | " + (changes.Height == 0 ? "" : string.Join(",", changes.Columns.Where(c => c != "_commit_timestamp")));
         }
-        catch (Polars.NET.Core.Exceptions.PolarsException e) when (e.Message.Contains("schema", StringComparison.Ordinal))
+        catch (Kaminari.Seseragi.Lakehouse.Delta.DeltaException e) when (e.Message.Contains("schema", StringComparison.Ordinal))
         {
             return "refused";
         }

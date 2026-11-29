@@ -45,7 +45,7 @@ public class DeltaTableOperationTests
         df.WriteDelta(path, mode: DeltaSaveMode.Append, mkdir: true);
     }
 
-    private static List<T> Rows<T>(string path, ulong? version = null)
+    private static List<T> Rows<T>(string path, long? version = null)
     {
         using DataFrame read = DataFrame.ReadDelta(path, version: version).Sort("Id");
         return [.. read.AsEnumerable<T>()];
@@ -71,7 +71,8 @@ public class DeltaTableOperationTests
     private static string Parameter(JsonElement info, string name) =>
         info.GetProperty("operationParameters").GetProperty(name) is { ValueKind: JsonValueKind.String } text ? text.GetString()! : info.GetProperty("operationParameters").GetProperty(name).GetRawText();
 
-    private static string Refusal(Action action) => Assert.Throws<PolarsException>(action).Message;
+    // Refused as Delta refuses it: a DeltaException of some kind.
+    private static string Refusal(Action action) => Assert.ThrowsAny<DeltaException>(action).Message;
 
     // ---- ADD COLUMNS ----
 
@@ -402,7 +403,7 @@ public class DeltaTableOperationTests
         Assert.Equal($"Cannot clone into {taken}: the location is not empty.", Refusal(() => Delta.Clone(source, taken)));
         Assert.StartsWith("Cannot clone", Refusal(() => Delta.Clone(source, Path.Combine(source, "inner"))));
         Assert.StartsWith("Cannot clone", Refusal(() => Delta.Clone(source, "s3://bucket/clone")));
-        Assert.Throws<ArgumentException>(() => Delta.Clone(source, Path.Combine(root, "both"), version: 0, timestamp: DateTimeOffset.UtcNow));
+        Assert.Throws<ArgumentException>(() => Delta.Clone(source, Path.Combine(root, "both"), version: 0, asOf: DateTimeOffset.UtcNow));
     });
 
     // ---- CONVERT TO DELTA ----

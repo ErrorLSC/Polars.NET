@@ -12,14 +12,7 @@ public readonly partial struct PolarsWrapper
 {
     public static CatalogHandle InitUnityCatalog(string workspaceUrl, string bearerToken)
     {
-        try
-        {
-            return new CatalogHandle(new UnityCatalogClient(workspaceUrl, bearerToken));
-        }
-        catch (ArgumentException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
+        return new CatalogHandle(new UnityCatalogClient(workspaceUrl, bearerToken));
     }
 
     /// <summary>
@@ -70,7 +63,7 @@ public readonly partial struct PolarsWrapper
         }
         catch (CatalogException e)
         {
-            throw new PolarsException($"Failed to resolve catalog table {catalogName}.{schemaName}.{tableName}: {e.Message}", e);
+            throw e.Explained($"Failed to resolve catalog table {catalogName}.{schemaName}.{tableName}: {e.Message}");
         }
 
         int baseLen = Math.Min(cloudKeys?.Length ?? 0, cloudValues?.Length ?? 0);
@@ -89,7 +82,7 @@ public readonly partial struct PolarsWrapper
 
         if (!IsCatalogManaged(access.Table)) return new CatalogTable(access, null);
         if (refusedWhenManaged is not null)
-            throw new PolarsException(
+            throw new Kaminari.Seseragi.Lakehouse.Delta.DeltaException(
                 $"{refusedWhenManaged} is not supported on the catalog-managed table {catalogName}.{schemaName}.{tableName} (Delta Spark refuses it too).");
         var catalog = new UnityCatalogCommitter(handle.Client, catalogName, schemaName, tableName);
         return new CatalogTable(access, CatalogScope.Enter(access.Location, catalog));
@@ -117,23 +110,18 @@ public readonly partial struct PolarsWrapper
         string catalogName,
         string schemaName,
         string tableName,
-        ulong? version,
-        string? datetime,
+        long? version,
+        DateTimeOffset? asOf,
         ulong? nRows,
         PlParallelStrategy parallel,
         bool lowMemory,
         bool useStatistics,
-        bool glob,
-        // bool allowMissingColumns,
         bool rechunk,
         bool cache,
         string? rowIndexName,
         uint rowIndexOffset,
         string? includePathColumn,
         SchemaHandle? schema,
-        bool hivePartitioning,
-        SchemaHandle? hivePartitionSchema,
-        bool tryParseHiveDates,
         PlCloudProvider cloudProvider,
         nuint cloudRetries,
         ulong cloudRetryTimeoutMs,
@@ -154,28 +142,24 @@ public readonly partial struct PolarsWrapper
 
         string? format = access.Table.DataSourceFormat;
         if (format is null)
-            throw new PolarsException("Data source format is missing from Unity Catalog response");
+            throw new CatalogException("Data source format is missing from Unity Catalog response");
         if (!string.Equals(format, UnityDataSourceFormats.Delta, StringComparison.OrdinalIgnoreCase))
-            throw new PolarsException($"Unsupported data source format: {format}");
+            throw new CatalogException($"Unsupported data source format: {format}");
 
         LazyFrameHandle lf = ScanDelta(
             access.Location,
             version,
-            datetime,
+            asOf,
             nRows,
             parallel,
             lowMemory,
             useStatistics,
-            glob,
             rechunk,
             cache,
             rowIndexName,
             rowIndexOffset,
             includePathColumn,
             schema,
-            hivePartitioning,
-            hivePartitionSchema,
-            tryParseHiveDates,
             cloudProvider,
             cloudRetries,
             cloudRetryTimeoutMs,
@@ -194,8 +178,8 @@ public readonly partial struct PolarsWrapper
         {
             SchemaHandle? ownSchema = schema is null ? null : SchemaClone(schema); // the caller's is released after this call
             lf.DeltaOrigin = new Delta.DeltaScanOrigin(origin.Version, (filter, scanned) => ScanCatalogTable(handle, catalogName, schemaName,
-                tableName, (ulong)origin.Version, null, nRows, parallel, lowMemory, useStatistics, glob, rechunk, cache, rowIndexName,
-                rowIndexOffset, includePathColumn, ownSchema, hivePartitioning, null, tryParseHiveDates, cloudProvider,
+                tableName, origin.Version, null, nRows, parallel, lowMemory, useStatistics, rechunk, cache, rowIndexName,
+                rowIndexOffset, includePathColumn, ownSchema, cloudProvider,
                 cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, givenKeys, givenValues,
                 rowIdColumn, rowCommitVersionColumn, variantAsJson, filter, scanned));
         }
@@ -254,10 +238,9 @@ public readonly partial struct PolarsWrapper
             {
                 staged = StageManagedTable(handle, catalogName, schemaName, tableName, null, callerKeys, callerValues);
             }
-            catch (PolarsException e)
+            catch (CatalogException e)
             {
-                throw new PolarsException(
-                    $"The catalog table {catalogName}.{schemaName}.{tableName} does not exist, and it could not be created: {e.Message}", e);
+                throw e.Explained($"The catalog table {catalogName}.{schemaName}.{tableName} does not exist, and it could not be created: {e.Message}");
             }
             Sink(staged.Staging.Location, staged.Cloud.Keys, staged.Cloud.Values, staged.Configuration, staged.Features);
             RegisterManagedTable(handle, catalogName, schemaName, tableName, staged);
@@ -603,7 +586,7 @@ public readonly partial struct PolarsWrapper
         if (tableType != PlCatalogTableType.External) throw new PolarsException("Invalid table_type");
         if (partitionBy is { Length: > 0 } || clusterBy is { Length: > 0 } || propertyKeys is { Length: > 0 } || identityColumns is { Length: > 0 }
             || generatedColumns is { Length: > 0 } || defaultColumns is { Length: > 0 })
-            throw new PolarsException(
+            throw new ArgumentException(
                 "Partitioning, clustering, properties, identity and generated columns and column defaults are declared when a managed table is created; " +
                 "for an external table, create the Delta table at its location (Delta.CreateTable), then register it.");
 
@@ -631,7 +614,7 @@ public readonly partial struct PolarsWrapper
         }
         catch (CatalogException e)
         {
-            throw new PolarsException($"Failed to create table: {e.Message}", e);
+            throw e.Explained($"Failed to create table: {e.Message}");
         }
     }
 
@@ -650,11 +633,11 @@ public readonly partial struct PolarsWrapper
         try
         {
             if (handle.Client.DeltaTableExists(catalogName, schemaName, tableName))
-                throw new PolarsException($"The catalog table {catalogName}.{schemaName}.{tableName} already exists.");
+                throw new CatalogException($"The catalog table {catalogName}.{schemaName}.{tableName} already exists.");
         }
         catch (CatalogException e)
         {
-            throw new PolarsException($"Failed to create the catalog table {catalogName}.{schemaName}.{tableName}: {e.Message}", e);
+            throw e.Explained($"Failed to create the catalog table {catalogName}.{schemaName}.{tableName}: {e.Message}");
         }
         StagedTable staged = StageManagedTable(handle, catalogName, schemaName, tableName, properties, cloudKeys, cloudValues);
         Delta.DeltaKernelCreate.CreateCatalogManaged(
@@ -710,7 +693,7 @@ public readonly partial struct PolarsWrapper
             if (access is not null)
             {
                 if (!access.IsCatalogManaged)
-                    throw new PolarsException(
+                    throw new Kaminari.Seseragi.Lakehouse.Delta.DeltaException(
                         $"Only a managed, catalog-managed table can be replaced; {name} is not one (Delta Spark refuses it too). " +
                         "Delete it from the catalog and create it again.");
                 Delta.DeltaKernelCreate.Replace(
@@ -719,7 +702,7 @@ public readonly partial struct PolarsWrapper
                 return;
             }
         }
-        if (!orCreate) throw new PolarsException($"The catalog table {name} does not exist; use orCreate to create it.");
+        if (!orCreate) throw new CatalogException($"The catalog table {name} does not exist; use orCreate to create it.");
         CreateManagedTable(handle, catalogName, schemaName, tableName, tableSchema, partitions, clustering, properties, identity, generated, defaults,
             callerKeys, callerValues, orReplace: true);
     }
@@ -747,7 +730,7 @@ public readonly partial struct PolarsWrapper
         }
         catch (CatalogException e)
         {
-            throw new PolarsException($"Failed to create the catalog table {catalogName}.{schemaName}.{tableName}: {e.Message}", e);
+            throw e.Explained($"Failed to create the catalog table {catalogName}.{schemaName}.{tableName}: {e.Message}");
         }
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (int i = 0; i < Math.Min(cloudKeys?.Length ?? 0, cloudValues?.Length ?? 0); i++) options[cloudKeys![i]] = cloudValues![i];
@@ -773,9 +756,9 @@ public readonly partial struct PolarsWrapper
         catch (CatalogException e)
         {
             string name = $"{catalogName}.{schemaName}.{tableName}";
-            throw new PolarsException(e.StatusCode is null
+            throw e.Explained(e.StatusCode is null
                 ? $"Version 0 of {name} was written at {location}, but whether the catalog registered the table is not known (no answer): {e.Message}"
-                : $"Version 0 of {name} was written at {location}, but the catalog did not register the table: {e.Message}", e);
+                : $"Version 0 of {name} was written at {location}, but the catalog did not register the table: {e.Message}");
         }
     }
 
@@ -856,7 +839,7 @@ public readonly partial struct PolarsWrapper
             }
         }
 
-        throw new PolarsException($"Unsupported type for a Unity Catalog column: {GetDataTypeString(dtype)}");
+        throw new CatalogException($"Unsupported type for a Unity Catalog column: {GetDataTypeString(dtype)}");
     }
 
     public static void DeleteCatalogTable
@@ -874,7 +857,7 @@ public readonly partial struct PolarsWrapper
         }
         catch (CatalogException e)
         {
-            throw new PolarsException($"Failed to delete table: {e.Message}", e);
+            throw e.Explained($"Failed to delete table: {e.Message}");
         }
     }
 
@@ -896,13 +879,13 @@ public readonly partial struct PolarsWrapper
         return Vacuum(access.Location, retentionHours, enforceRetention, dryRun, vacuumModeFull, cloudKeys, cloudValues);
     }
 
-    public static ulong CatalogRestore(
+    public static long CatalogRestore(
         CatalogHandle handle,
         string catalogName,
         string schemaName,
         string tableName,
-        ulong targetVersion,
-        long targetTimestamp,
+        long? version,
+        DateTimeOffset? asOf,
         bool ignoreMissingFiles,
         bool protocolDowngradeAllowed,
         // Delta Cloud Options
@@ -911,7 +894,7 @@ public readonly partial struct PolarsWrapper
     )
     {
         using CatalogTable access = ResolveCatalogTable(handle, catalogName, schemaName, tableName, true, ref cloudKeys, ref cloudValues);
-        return Restore(access.Location, targetVersion, targetTimestamp, ignoreMissingFiles, protocolDowngradeAllowed, cloudKeys, cloudValues);
+        return Restore(access.Location, version, asOf, ignoreMissingFiles, protocolDowngradeAllowed, cloudKeys, cloudValues);
     }
 
     public static string CatalogHistory(

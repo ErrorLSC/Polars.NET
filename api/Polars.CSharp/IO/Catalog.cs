@@ -40,39 +40,32 @@ public class UnityCatalog(string workspaceUrl, string bearerToken) : IDisposable
     /// A table with variant columns is read by Polars.NET's own Parquet reader (the engine cannot open its files yet), only the
     /// columns and leading rows a query uses.</param>
     /// <returns>A <see cref="LazyFrame"/> for lazy execution of the catalog table scan.</returns>
-    /// <exception cref="ArgumentException">Thrown when both <paramref name="version"/> and <paramref name="datetime"/> are provided.</exception>
+    /// <exception cref="ArgumentException">Thrown when both <paramref name="version"/> and <paramref name="asOf"/> are provided.</exception>
     public LazyFrame ScanCatalogTable(
         string catalogName,
         string schemaName,
         string tableName,
-        ulong? version = null,
-        string? datetime = null,
+        long? version = null,
+        DateTimeOffset? asOf = null,
         ulong? nRows = null,
         ParallelStrategy parallel = ParallelStrategy.Auto,
         bool lowMemory = false,
         bool useStatistics = true,
-        bool glob = true,
         bool rechunk = false,
         bool cache = true,
         string? rowIndexName = null,
         uint rowIndexOffset = 0,
         string? includePathColumn = null,
         IntoSchema? schema = null,
-        bool hivePartitioning = true,
-        IntoSchema? hivePartitionSchema = null,
-        bool tryParseHiveDates = true,
         CloudOptions? cloudOptions = null,
         string? rowIdColumn = null,
         string? rowCommitVersionColumn = null,
         bool variantAsJson = false)
     {
-        if (version.HasValue && datetime != null)
-        {
-            throw new ArgumentException("Cannot specify both 'version' and 'datetime' for Delta Time Travel.");
-        }
+        if (version.HasValue && asOf.HasValue)
+            throw new ArgumentException("Give a version or a time to read the table at, not both.");
 
         var schemaHandle = schema?.Consume().Handle;
-        var hiveSchemaHandle = hivePartitionSchema?.Consume().Handle;
 
         var (provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
 
@@ -82,21 +75,17 @@ public class UnityCatalog(string workspaceUrl, string bearerToken) : IDisposable
             schemaName,
             tableName,
             version,
-            datetime,
+            asOf,
             nRows,
             parallel.ToNative(),
             lowMemory,
             useStatistics,
-            glob,
             rechunk,
             cache,
             rowIndexName,
             rowIndexOffset,
             includePathColumn,
             schemaHandle,
-            hivePartitioning,
-            hiveSchemaHandle,
-            tryParseHiveDates,
             provider.ToNative(),
             retries,
             retryTimeoutMs,
@@ -855,10 +844,10 @@ public class UnityCatalog(string workspaceUrl, string bearerToken) : IDisposable
     /// <param name="tableName">The name of the table to restore.</param>
     /// <param name="version">
     /// The specific Delta table version to restore to.
-    /// Mutually exclusive with <paramref name="timestamp"/>.
+    /// Mutually exclusive with <paramref name="asOf"/>.
     /// </param>
-    /// <param name="timestamp">
-    /// The specific <see cref="DateTime"/> to restore the table state to.
+    /// <param name="asOf">
+    /// Restore the table to the latest version committed at or before this time.
     /// Mutually exclusive with <paramref name="version"/>.
     /// </param>
     /// <param name="ignoreMissingFiles">
@@ -870,55 +859,27 @@ public class UnityCatalog(string workspaceUrl, string bearerToken) : IDisposable
     /// than the current one.
     /// </param>
     /// <param name="cloudOptions">Cloud-specific configurations and credentials resolved via Unity Catalog.</param>
-    /// <returns>The new version number of the table after the restore operation is committed.</returns>
+    /// <returns>The new version number of the table after the restore operation is committed (the current one when
+    /// the table is already as the target).</returns>
     /// <exception cref="ArgumentException">
-    /// Thrown when both <paramref name="version"/> and <paramref name="timestamp"/> are provided,
+    /// Thrown when both <paramref name="version"/> and <paramref name="asOf"/> are provided,
     /// or when neither is provided.
     /// </exception>
-    public ulong DeltaRestore(
+    public long DeltaRestore(
         string catalogName,
         string schemaName,
         string tableName,
-        ulong? version = null,
-        DateTime? timestamp = null,
+        long? version = null,
+        DateTimeOffset? asOf = null,
         bool ignoreMissingFiles = false,
         bool protocolDowngradeAllowed = false,
         CloudOptions? cloudOptions = null)
     {
-        if (version.HasValue && timestamp.HasValue)
-            throw new ArgumentException("Cannot specify both 'version' and 'timestamp'.");
-
-        if (!version.HasValue && !timestamp.HasValue)
-            throw new ArgumentException("Must specify either 'version' or 'timestamp'.");
-
-        long targetTs = -1;
-        ulong targetVer = 0;
-
-        if (timestamp.HasValue)
-        {
-            targetTs = new DateTimeOffset(timestamp.Value.ToUniversalTime()).ToUnixTimeMilliseconds();
-            if (targetTs < 0)
-                throw new ArgumentException("Restore timestamp must be >= 1970-01-01T00:00:00.000Z");
-        }
-        else if (version.HasValue)
-        {
-            targetVer = version.Value;
-        }
-
+        if (version.HasValue == asOf.HasValue)
+            throw new ArgumentException("Give a version or a time to restore to (one of them).");
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-
-        return PolarsWrapper.CatalogRestore(
-            Handle,
-            catalogName,
-            schemaName,
-            tableName,
-            targetVer,
-            targetTs,
-            ignoreMissingFiles,
-            protocolDowngradeAllowed,
-            keys,
-            values
-        );
+        return PolarsWrapper.CatalogRestore(Handle, catalogName, schemaName, tableName, version, asOf, ignoreMissingFiles,
+            protocolDowngradeAllowed, keys, values);
     }
 
     /// <summary>
@@ -1121,8 +1082,8 @@ public class UnityCatalog(string workspaceUrl, string bearerToken) : IDisposable
     /// <param name="catalogName">The name of the catalog.</param>
     /// <param name="schemaName">The name of the schema/database.</param>
     /// <param name="tableName">The name of the table.</param>
-    /// <param name="startTimestamp">The starting datetime (inclusive).</param>
-    /// <param name="endTimestamp">Optional. The ending datetime (inclusive). Defaults to DateTime.UtcNow if null.</param>
+    /// <param name="startTimestamp">The starting time (inclusive), in any offset.</param>
+    /// <param name="endTimestamp">Optional. The ending time (inclusive). Defaults to now if null.</param>
     /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
     /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
     /// <returns>A LazyFrame containing the change data stream filtered by the exact milliseconds.</returns>
@@ -1130,20 +1091,20 @@ public class UnityCatalog(string workspaceUrl, string bearerToken) : IDisposable
         string catalogName,
         string schemaName,
         string tableName,
-        DateTime startTimestamp,
-        DateTime? endTimestamp = null,
+        DateTimeOffset startTimestamp,
+        DateTimeOffset? endTimestamp = null,
         CloudOptions? cloudOptions = null,
         bool allowSchemaChanges = false)
     {
-        DateTime actualEnd = endTimestamp ?? DateTime.UtcNow;
+        DateTimeOffset actualEnd = endTimestamp ?? DateTimeOffset.UtcNow;
 
         if (startTimestamp > actualEnd)
         {
             throw new ArgumentException("startTimestamp cannot be greater than endTimestamp.");
         }
 
-        long startMs = new DateTimeOffset(startTimestamp.ToUniversalTime()).ToUnixTimeMilliseconds();
-        long endMs = new DateTimeOffset(actualEnd.ToUniversalTime()).ToUnixTimeMilliseconds();
+        long startMs = startTimestamp.ToUnixTimeMilliseconds();
+        long endMs = actualEnd.ToUnixTimeMilliseconds();
 
         var (provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values) =
             CloudOptions.ParseCloudOptions(cloudOptions);

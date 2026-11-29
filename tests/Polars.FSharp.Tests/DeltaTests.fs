@@ -93,14 +93,24 @@ let ``Scenario 2: Delta Lake Time Travel (History & Restore)`` () =
         let currentDf = LazyFrame.ScanDelta(testPath).Collect()
         Assert.Equal(5L, currentDf.Height)
 
-        let v0Df = LazyFrame.ScanDelta(testPath, version = 0UL).Collect()
+        let v0Df = LazyFrame.ScanDelta(testPath, version = 0L).Collect()
         Assert.Equal(3L, v0Df.Height) 
+
+        // As of the time version 0 was committed (a DateTimeOffset, in any offset).
+        let committed =
+            Polars.NET.Core.Delta.DeltaKernelHistory.Read(testPath)
+            |> Seq.sortBy (fun e -> e.Version) |> Seq.map (fun e -> e.Timestamp) |> Array.ofSeq
+        use asOfDf = LazyFrame.ScanDelta(testPath, asOf = committed[0].ToOffset(System.TimeSpan.FromHours -5.0)).Collect()
+        Assert.Equal(3L, asOfDf.Height)
+        use eagerAsOf = DataFrame.ReadDelta(testPath, asOf = committed[0])
+        Assert.Equal(3L, eagerAsOf.Height)
+        Assert.Throws<System.ArgumentException>(fun () -> LazyFrame.ScanDelta(testPath, version = 0L, asOf = committed[0]) |> ignore) |> ignore
         
         // ==========================================
         // Restore to Version 0
         // ==========================================
-        let restoredVersion = Delta.Restore(testPath, version = 0UL)
-        Assert.Equal(2UL, restoredVersion)
+        let restoredVersion = Delta.Restore(testPath, version = 0L)
+        Assert.Equal(2L, restoredVersion)
 
         let restoredDf = LazyFrame.ScanDelta(testPath).Collect()
         

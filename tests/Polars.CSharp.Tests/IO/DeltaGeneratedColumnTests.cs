@@ -78,7 +78,7 @@ public class DeltaGeneratedColumnTests
     }
 
     private static DeltaConstraintViolationException Violation(Action write) =>
-        Assert.IsType<DeltaConstraintViolationException>(Assert.Throws<PolarsException>(write).InnerException);
+        Assert.Throws<DeltaConstraintViolationException>(write);
 
     private static List<Full> Rows(string path)
     {
@@ -180,7 +180,7 @@ public class DeltaGeneratedColumnTests
         {
             Write(path, [new Full(1, "ab", "AB", 4)]);
             Generate(path, other is null ? [(column, expression)] : [(column, expression), (other, otherExpression!)]);
-            var e = Assert.IsType<DeltaProtocolException>(Assert.Throws<PolarsException>(() => Write(path, [new Source(2, "x")])).InnerException);
+            var e = Assert.Throws<DeltaProtocolException>(() => Write(path, [new Source(2, "x")]));
             Assert.Contains(why, e.Message);
             Assert.Single(Rows(path));
         });

@@ -64,47 +64,40 @@ internal static class DeltaKernelOptimize
     {
         if (targetFileSize <= 0) throw new ArgumentOutOfRangeException(nameof(targetFileSize), "The target file size must be positive.");
         if (zOrderColumns is { Length: 0 }) zOrderColumns = null;
-        try
+        using DmlTable table = DmlTable.Open(tablePath, cloud);
+        Snapshot snapshot = table.Snapshot;
+        if (Clustering.PhysicalColumns(snapshot.DomainMetadata) is { Count: > 0 } clustering)
         {
-            using DmlTable table = DmlTable.Open(tablePath, cloud);
-            Snapshot snapshot = table.Snapshot;
-            if (Clustering.PhysicalColumns(snapshot.DomainMetadata) is { Count: > 0 } clustering)
-            {
-                if (zOrderColumns is not null)
-                    throw new PolarsException(
-                        $"OPTIMIZE for a Delta table with clustering cannot specify ZORDER BY. Please remove ZORDER BY ({string.Join(", ", zOrderColumns)}).");
-                if (partitionFilters is { Count: > 0 }) PartitionFilters(snapshot, partitionFilters); // no partitions: always refused
-                return Cluster(table, tablePath, Clustering.Fields(snapshot.Schema, clustering), targetFileSize, full, cubeSizes, cloud);
-            }
-            if (full) throw new PolarsException("OPTIMIZE FULL is only supported for clustered tables.");
-            List<(string Column, string? Value)> filters = PartitionFilters(snapshot, partitionFilters);
-            Check(snapshot, zOrderColumns);
-
-            // Files of the chosen partitions, by partition.
-            List<List<AddAction>> partitions = [.. ByPartition(snapshot, snapshot.Files.Where(file => InPartitions(snapshot, file, filters)))];
-
-            List<List<AddAction>> bins = zOrderColumns is null
-                ? [.. partitions.SelectMany(files => CompactionBins(files, targetFileSize))]
-                : partitions; // Z-ordering rewrites every file of a chosen partition
-            if (bins.Count == 0) return new DeltaOptimizeResult(null, 0, 0, 0, 0, 0);
-
-            var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            foreach (List<AddAction> bin in bins)
-                Rewrite(table, bin, zOrderColumns, targetFileSize, plan);
-
-            var transaction = Transaction.Start(table.FileSystem, snapshot, "OPTIMIZE");
-            // Rewriting reads the files: a concurrent change to one of them is a conflict; new files are not.
-            transaction.ReadFiles(bins.SelectMany(b => b));
-            transaction.WithParameter("predicate", WherePredicate(partitionFilters))
-                .WithParameter("zOrderBy", JsonText.StringArray(zOrderColumns ?? []))
-                .WithParameter("clusterBy", "[]")
-                .WithParameter("auto", false);
-            return Commit(table, tablePath, transaction, plan, partitions.Sum(p => p.Count), cloud);
+            if (zOrderColumns is not null)
+                throw new DeltaException(
+                    $"OPTIMIZE for a Delta table with clustering cannot specify ZORDER BY. Please remove ZORDER BY ({string.Join(", ", zOrderColumns)}).");
+            if (partitionFilters is { Count: > 0 }) PartitionFilters(snapshot, partitionFilters); // no partitions: always refused
+            return Cluster(table, tablePath, Clustering.Fields(snapshot.Schema, clustering), targetFileSize, full, cubeSizes, cloud);
         }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
+        if (full) throw new DeltaException("OPTIMIZE FULL is only supported for clustered tables.");
+        List<(string Column, string? Value)> filters = PartitionFilters(snapshot, partitionFilters);
+        Check(snapshot, zOrderColumns);
+
+        // Files of the chosen partitions, by partition.
+        List<List<AddAction>> partitions = [.. ByPartition(snapshot, snapshot.Files.Where(file => InPartitions(snapshot, file, filters)))];
+
+        List<List<AddAction>> bins = zOrderColumns is null
+            ? [.. partitions.SelectMany(files => CompactionBins(files, targetFileSize))]
+            : partitions; // Z-ordering rewrites every file of a chosen partition
+        if (bins.Count == 0) return new DeltaOptimizeResult(null, 0, 0, 0, 0, 0);
+
+        var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        foreach (List<AddAction> bin in bins)
+            Rewrite(table, bin, zOrderColumns, targetFileSize, plan);
+
+        var transaction = Transaction.Start(table.FileSystem, snapshot, "OPTIMIZE");
+        // Rewriting reads the files: a concurrent change to one of them is a conflict; new files are not.
+        transaction.ReadFiles(bins.SelectMany(b => b));
+        transaction.WithParameter("predicate", WherePredicate(partitionFilters))
+            .WithParameter("zOrderBy", JsonText.StringArray(zOrderColumns ?? []))
+            .WithParameter("clusterBy", "[]")
+            .WithParameter("auto", false);
+        return Commit(table, tablePath, transaction, plan, partitions.Sum(p => p.Count), cloud);
     }
 
     /// <summary>Commits an optimize's plan with Spark's metrics, then a checkpoint when due.</summary>
@@ -139,13 +132,13 @@ internal static class DeltaKernelOptimize
     {
         foreach (string column in zOrderColumns ?? [])
         {
-            StructField field = snapshot.Schema.Field(column) ?? throw new PolarsException($"The table has no column '{column}' to Z-order by.");
+            StructField field = snapshot.Schema.Field(column) ?? throw new DeltaException($"The table has no column '{column}' to Z-order by.");
             if (snapshot.PartitionColumns.Contains(column))
-                throw new PolarsException($"'{column}' is a partition column: every row of a partition has the same value, so Z-ordering by it does nothing.");
+                throw new DeltaException($"'{column}' is a partition column: every row of a partition has the same value, so Z-ordering by it does nothing.");
             if (field.Type is not (PrimitiveType or DecimalType) || field.Type is PrimitiveType { Name: PrimitiveType.Binary or PrimitiveType.Variant })
-                throw new PolarsException($"The column '{column}' of type {field.Type} cannot be Z-ordered by.");
+                throw new DeltaException($"The column '{column}' of type {field.Type} cannot be Z-ordered by.");
         }
-        if (zOrderColumns is { Length: > 63 }) throw new PolarsException("Z-ordering takes at most 63 columns.");
+        if (zOrderColumns is { Length: > 63 }) throw new DeltaException("Z-ordering takes at most 63 columns.");
     }
 
     /// <summary>
@@ -205,40 +198,33 @@ internal static class DeltaKernelOptimize
         string predicate = "[]") =>
         ConflictRetry.Run(() =>
         {
-            try
-            {
-                // Its own table and rollback: the files it writes are deleted again only if its own commit fails.
-                using DmlTable table = DmlTable.Open(tablePath, cloud);
-                Snapshot snapshot = table.Snapshot;
-                IReadOnlyList<AddAction> files = choose(table);
-                if (files.Count == 0) return (DeltaOptimizeResult?)null;
+            // Its own table and rollback: the files it writes are deleted again only if its own commit fails.
+            using DmlTable table = DmlTable.Open(tablePath, cloud);
+            Snapshot snapshot = table.Snapshot;
+            IReadOnlyList<AddAction> files = choose(table);
+            if (files.Count == 0) return (DeltaOptimizeResult?)null;
 
-                var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                if (Clustering.PhysicalColumns(snapshot.DomainMetadata) is { Count: > 0 } clustering)
-                {
-                    // On a clustered table Spark rewrites through clustering: the files become new cubes of the
-                    // current clustering columns.
-                    List<StructField[]> columns = Clustering.Fields(snapshot.Schema, clustering);
-                    string cubeColumns = JsonText.StringArray([.. columns.Select(Clustering.LogicalName)]);
-                    foreach (List<AddAction> cube in CubeBins([.. files], CubeSizes.Default))
-                        ClusterCube(table, cube, columns, targetFileSize, cubeColumns, plan);
-                    foreach (AddAction file in files) plan.Remove(file, dataChange: false);
-                }
-                else
-                {
-                    foreach (List<AddAction> bin in ByPartition(snapshot, files).SelectMany(p => Pack(p, targetFileSize)))
-                        Rewrite(table, bin, null, targetFileSize, plan);
-                }
-
-                var transaction = Transaction.Start(table.FileSystem, snapshot, "REORG");
-                transaction.ReadFiles(files);
-                transaction.WithParameter("predicate", predicate).WithParameter("applyPurge", true);
-                return Commit(table, tablePath, transaction, plan, files.Count, cloud);
-            }
-            catch (DeltaException e)
+            var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            if (Clustering.PhysicalColumns(snapshot.DomainMetadata) is { Count: > 0 } clustering)
             {
-                throw new PolarsException(e.Message, e);
+                // On a clustered table Spark rewrites through clustering: the files become new cubes of the
+                // current clustering columns.
+                List<StructField[]> columns = Clustering.Fields(snapshot.Schema, clustering);
+                string cubeColumns = JsonText.StringArray([.. columns.Select(Clustering.LogicalName)]);
+                foreach (List<AddAction> cube in CubeBins([.. files], CubeSizes.Default))
+                    ClusterCube(table, cube, columns, targetFileSize, cubeColumns, plan);
+                foreach (AddAction file in files) plan.Remove(file, dataChange: false);
             }
+            else
+            {
+                foreach (List<AddAction> bin in ByPartition(snapshot, files).SelectMany(p => Pack(p, targetFileSize)))
+                    Rewrite(table, bin, null, targetFileSize, plan);
+            }
+
+            var transaction = Transaction.Start(table.FileSystem, snapshot, "REORG");
+            transaction.ReadFiles(files);
+            transaction.WithParameter("predicate", predicate).WithParameter("applyPurge", true);
+            return Commit(table, tablePath, transaction, plan, files.Count, cloud);
         });
 
     /// <summary>
@@ -268,7 +254,7 @@ internal static class DeltaKernelOptimize
     private static List<(string Column, string? Value)> PartitionFilters(Snapshot snapshot, IReadOnlyDictionary<string, string?>? filters) =>
         [.. (filters ?? new Dictionary<string, string?>()).Select(f => (
             snapshot.PartitionColumns.FirstOrDefault(c => string.Equals(c, f.Key, StringComparison.OrdinalIgnoreCase))
-                ?? throw new PolarsException(
+                ?? throw new DeltaException(
                     $"Predicate references non-partition column '{f.Key}'. Only the partition columns may be referenced: [{string.Join(", ", snapshot.PartitionColumns)}]"),
             f.Value))];
 

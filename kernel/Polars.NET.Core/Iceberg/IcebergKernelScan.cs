@@ -31,7 +31,9 @@ public static class IcebergKernelScan
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
     /// <exception cref="ArgumentException">More than one of <paramref name="snapshotId"/>, <paramref name="reference"/>
     /// and <paramref name="asOf"/> is given.</exception>
-    /// <exception cref="PolarsException">The table cannot be read (no table there, a snapshot it lacks, a file it cannot read).</exception>
+    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="IcebergException">The table cannot be read (a snapshot it lacks, a file it cannot read); a file read
+    /// later, when the frame runs, fails with the same exception.</exception>
     public static LazyFrameHandle Scan(
         string location, long? snapshotId = null, string? reference = null, DateTimeOffset? asOf = null,
         string? includePathColumn = null, CloudArgs? cloud = null)
@@ -63,17 +65,9 @@ public static class IcebergKernelScan
         string? includePathColumn, Func<string, string> resolve, CloudArgs cloud, string shown)
     {
         CheckOptions(snapshotId, reference, asOf, includePathColumn);
-        TableScan scan;
-        try
-        {
-            TableMetadata metadata = MetadataFiles.Load(fileSystem, metadataFile).Metadata;
-            scan = TableScan.Plan(fileSystem, metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds()));
-            scan.CheckDataFormats();
-        }
-        catch (IcebergException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
+        TableMetadata metadata = MetadataFiles.Load(fileSystem, metadataFile).Metadata;
+        TableScan scan = TableScan.Plan(fileSystem, metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds()));
+        scan.CheckDataFormats();
 
         // Every file a run reads, data and deletes, from one store (the bucket of the first).
         string[] paths = [.. scan.Tasks
@@ -100,11 +94,6 @@ public static class IcebergKernelScan
                 streamSchema = reader.Schema;
             }
             state = new ScanState(scan, storage, resolve, includePathColumn, options);
-        }
-        catch (IcebergException e)
-        {
-            storage.Dispose();
-            throw new PolarsException(e.Message, e);
         }
         catch
         {

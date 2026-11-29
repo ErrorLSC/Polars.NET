@@ -139,20 +139,13 @@ internal static partial class DeltaKernelAlter
     public static long DropFeature(string tablePath, string feature, CloudArgs? cloud = null, bool truncateHistory = false)
     {
         ArgumentException.ThrowIfNullOrEmpty(feature);
-        try
-        {
-            // The drop itself writes log files only; each data rewrite opens the table on its own, so its rollback
-            // covers its own commit and never the drop's other commits.
-            using DmlTable table = DmlTable.Open(tablePath, cloud);
-            return Kaminari.Seseragi.Lakehouse.Delta.DropFeature.Run(
-                table.FileSystem, () => Snapshot.Load(table.FileSystem), feature, new EngineRewriter(tablePath, cloud),
-                truncateHistory: truncateHistory, snapshotAt: version => Snapshot.Load(table.FileSystem, version),
-                afterCommit: version => DeltaKernelWrite.TryCheckpoint(table.FileSystem, tablePath, version, cloud));
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
+        // The drop itself writes log files only; each data rewrite opens the table on its own, so its rollback
+        // covers its own commit and never the drop's other commits.
+        using DmlTable table = DmlTable.Open(tablePath, cloud);
+        return Kaminari.Seseragi.Lakehouse.Delta.DropFeature.Run(
+            table.FileSystem, () => Snapshot.Load(table.FileSystem), feature, new EngineRewriter(tablePath, cloud),
+            truncateHistory: truncateHistory, snapshotAt: version => Snapshot.Load(table.FileSystem, version),
+            afterCommit: version => DeltaKernelWrite.TryCheckpoint(table.FileSystem, tablePath, version, cloud));
     }
 
     /// <summary>The data rewrites of a drop, through the engine; each one opens the table at its latest version.</summary>
@@ -169,40 +162,33 @@ internal static partial class DeltaKernelAlter
         /// </summary>
         public long? RemoveColumnMapping() => ConflictRetry.Run(() =>
         {
-            try
-            {
-                using DmlTable dml = DmlTable.Open(tablePath, cloud);
-                Snapshot snapshot = dml.Snapshot;
-                if (snapshot.ColumnMappingMode == ColumnMappingMode.None) return (long?)null;
-                var (metadata, clustering) = Kaminari.Seseragi.Lakehouse.Delta.DropFeature.WithoutColumnMapping(snapshot);
-                StructType schema = StructType.Parse(metadata.SchemaString);
+            using DmlTable dml = DmlTable.Open(tablePath, cloud);
+            Snapshot snapshot = dml.Snapshot;
+            if (snapshot.ColumnMappingMode == ColumnMappingMode.None) return (long?)null;
+            var (metadata, clustering) = Kaminari.Seseragi.Lakehouse.Delta.DropFeature.WithoutColumnMapping(snapshot);
+            StructType schema = StructType.Parse(metadata.SchemaString);
 
-                var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                foreach (AddAction file in snapshot.Files)
-                {
-                    // Placed and given statistics as the new metadata says: without column mapping, files go back to
-                    // partition directories unless the table randomizes file prefixes (as Spark).
-                    foreach (AddAction add in DeltaKernelWrite.WriteFiles(
-                        dml, dml.ScanFile(file), schema, plan.Now, checkNotNull: false, properties: metadata.Configuration))
-                        plan.Adds.Add(DeltaKernelOptimize.Rearranged(add));
-                    plan.Remove(file, dataChange: false);
-                }
-
-                Transaction transaction = Transaction.Start(dml.FileSystem, snapshot, "REMOVE COLUMN MAPPING")
-                    .ReadFiles(snapshot.Files)
-                    .SetMetadata(metadata)
-                    .WithMetric("numOutputBytes", plan.Adds.Sum(a => a.Size));
-                if (clustering is not null) transaction.Add(clustering);
-                foreach (RemoveAction remove in plan.Removes) transaction.Add(remove);
-                foreach (AddAction add in plan.Adds) transaction.Add(add);
-                long version = transaction.Commit();
-                DeltaKernelWrite.TryCheckpoint(dml.FileSystem, tablePath, version, cloud);
-                return version;
-            }
-            catch (DeltaException e)
+            var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            foreach (AddAction file in snapshot.Files)
             {
-                throw new PolarsException(e.Message, e);
+                // Placed and given statistics as the new metadata says: without column mapping, files go back to
+                // partition directories unless the table randomizes file prefixes (as Spark).
+                foreach (AddAction add in DeltaKernelWrite.WriteFiles(
+                    dml, dml.ScanFile(file), schema, plan.Now, checkNotNull: false, properties: metadata.Configuration))
+                    plan.Adds.Add(DeltaKernelOptimize.Rearranged(add));
+                plan.Remove(file, dataChange: false);
             }
+
+            Transaction transaction = Transaction.Start(dml.FileSystem, snapshot, "REMOVE COLUMN MAPPING")
+                .ReadFiles(snapshot.Files)
+                .SetMetadata(metadata)
+                .WithMetric("numOutputBytes", plan.Adds.Sum(a => a.Size));
+            if (clustering is not null) transaction.Add(clustering);
+            foreach (RemoveAction remove in plan.Removes) transaction.Add(remove);
+            foreach (AddAction add in plan.Adds) transaction.Add(add);
+            long version = transaction.Commit();
+            DeltaKernelWrite.TryCheckpoint(dml.FileSystem, tablePath, version, cloud);
+            return version;
         });
 
         /// <summary>The files holding a column in a type older than the table's, found by their footers.</summary>
@@ -217,16 +203,9 @@ internal static partial class DeltaKernelAlter
 
     private static long? Run(string tablePath, CloudArgs? cloud, Func<DmlTable, long?> alter)
     {
-        try
-        {
-            using DmlTable table = DmlTable.Open(tablePath, cloud);
-            long? version = alter(table);
-            if (version is long committed) DeltaKernelWrite.TryCheckpoint(table.FileSystem, tablePath, committed, cloud);
-            return version;
-        }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
+        using DmlTable table = DmlTable.Open(tablePath, cloud);
+        long? version = alter(table);
+        if (version is long committed) DeltaKernelWrite.TryCheckpoint(table.FileSystem, tablePath, committed, cloud);
+        return version;
     }
 }

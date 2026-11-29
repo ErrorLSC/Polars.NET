@@ -156,7 +156,7 @@ public partial class SparkDropFeatureTests
             LocalSpark.Run("sql", kernel, "INSERT INTO {table} VALUES (3, 'c')");
             Assert.Equal("""{"id": 1, "v": "a"} {"id": 2, "v": "b"} {"id": 3, "v": "c"}""", SparkRows(kernel));
             // A second drop is refused, as Spark refuses it.
-            Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(() => Delta.DropFeature(kernel, feature));
+            Refusals.Of(() => Delta.DropFeature(kernel, feature));
         });
     }
 
@@ -712,7 +712,7 @@ public partial class SparkDropFeatureTests
             LocalSpark.Run("sql", table, $"CREATE TABLE {{table}} {definition} TBLPROPERTIES ({properties})");
             foreach (string statement in setup) LocalSpark.Run("sql", table, statement);
             string[] before = LogNames(table);
-            Assert.Throws<Polars.NET.Core.Exceptions.PolarsException>(() => Delta.DropFeature(table, feature));
+            Refusals.Of(() => Delta.DropFeature(table, feature));
             Assert.Equal(before, LogNames(table));
         });
     }

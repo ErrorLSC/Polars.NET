@@ -133,28 +133,28 @@ let high =
 
 ## 2. Time Travel & Point-in-Time Auditing
 
-Every commit to a Delta table records a discrete snapshot in the transaction log; the first write to a new table is version 0. You can query any prior snapshot by **Version** or by ISO-8601 **Timestamp** (a time without an offset is UTC; a commit's time is the time its log file was written, or its in-commit timestamp when the table has them):
+Every commit to a Delta table records a discrete snapshot in the transaction log; the first write to a new table is version 0. You can query any prior snapshot by **Version** or **as of a time** (`asOf`, a `DateTimeOffset`; a commit's time is the time its log file was written, or its in-commit timestamp when the table has them):
 
 ::: code-group
 
 ```csharp [C# (Fluent)]
 // 1. Query by table commit version (e.g., Version 1 snapshot)
-var v1Df = LazyFrame.ScanDelta("./lake/devices", version: 1UL).Collect();
+var v1Df = LazyFrame.ScanDelta("./lake/devices", version: 1).Collect();
 
 // 2. Query point-in-time snapshot by timestamp
 var snapshotDf = LazyFrame.ScanDelta(
     "./lake/devices",
-    datetime: "2026-02-09T12:00:00Z"
+    asOf: new DateTimeOffset(2026, 2, 9, 12, 0, 0, TimeSpan.Zero)
 ).Collect();
 ```
 
 ```fsharp [F# (Pipeline)]
 // 1. Query Version 1 snapshot
-let v1Df = LazyFrame.ScanDelta("./lake/devices", version = 1UL).Collect()
+let v1Df = LazyFrame.ScanDelta("./lake/devices", version = 1L).Collect()
 
 // 2. Query point-in-time snapshot
 let snapshotDf =
-    LazyFrame.ScanDelta("./lake/devices", datetime = "2026-02-09T12:00:00Z").Collect()
+    LazyFrame.ScanDelta("./lake/devices", asOf = DateTimeOffset(2026, 2, 9, 12, 0, 0, TimeSpan.Zero)).Collect()
 ```
 
 :::
@@ -178,7 +178,7 @@ If erroneous data is committed, `Delta.Restore` rolls back the table to any vali
 var historyDf = Delta.History("./lake/devices");
 
 // 2. Roll back table to Version 1 (records a new legitimate Restore commit)
-ulong newVersion = Delta.Restore("./lake/devices", version: 1UL);
+long newVersion = Delta.Restore("./lake/devices", version: 1);
 ```
 
 ```fsharp [F# (Pipeline)]
@@ -186,7 +186,7 @@ ulong newVersion = Delta.Restore("./lake/devices", version: 1UL);
 let historyDf = Delta.History "./lake/devices"
 
 // 2. Roll back to Version 1
-let newVersion = Delta.Restore("./lake/devices", version = 1UL)
+let newVersion = Delta.Restore("./lake/devices", version = 1L)
 ```
 
 :::

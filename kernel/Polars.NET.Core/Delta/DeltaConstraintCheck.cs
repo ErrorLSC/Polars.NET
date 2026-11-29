@@ -50,7 +50,7 @@ internal static class DeltaConstraintCheck
     /// A new CHECK constraint bound over the table's columns, as a write will bind it: refused when it is not a
     /// Boolean expression this kernel can enforce.
     /// </summary>
-    /// <exception cref="PolarsException">The expression cannot be a CHECK constraint of the table.</exception>
+    /// <exception cref="DeltaException">The expression cannot be a CHECK constraint of the table.</exception>
     public static BoundSparkExpression BindNew(DeltaStructType schema, string name, string expression)
     {
         (string, LogicalType)[] columns = [.. schema.Fields.Select(f => (f.Name, LogicalTypeOf(f.Type)))];
@@ -60,7 +60,7 @@ internal static class DeltaConstraintCheck
         }
         catch (SqlException e)
         {
-            throw new PolarsException($"The CHECK constraint '{name}' ({expression}) cannot be added: {e.Reason}", e);
+            throw new DeltaException($"The CHECK constraint '{name}' ({expression}) cannot be added: {e.Reason}", e);
         }
     }
 

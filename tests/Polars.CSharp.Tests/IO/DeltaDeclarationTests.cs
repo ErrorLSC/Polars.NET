@@ -64,7 +64,8 @@ public class DeltaDeclarationTests
 
     private static string Parameter(JsonElement info, string name) => info.GetProperty("operationParameters").GetProperty(name).GetString()!;
 
-    private static string Refusal(Action action) => Assert.Throws<PolarsException>(action).Message;
+    // Refused as Delta refuses it: a DeltaException of some kind.
+    private static string Refusal(Action action) => Assert.ThrowsAny<DeltaException>(action).Message;
 
     // ---- ADD / DROP CONSTRAINT ----
 
@@ -84,8 +85,7 @@ public class DeltaDeclarationTests
         Assert.Equal(("Positive A", "a > -5 AND s <> 'it''s'"), (Parameter(info, "name"), Parameter(info, "expr")));
 
         Write(path, [new Row(2, 0, "b")]);
-        var violation = Assert.IsType<DeltaConstraintViolationException>(
-            Assert.Throws<PolarsException>(() => Write(path, [new Row(3, 1, "it's")])).InnerException);
+        var violation = Assert.Throws<DeltaConstraintViolationException>(() => Write(path, [new Row(3, 1, "it's")]));
         Assert.Equal("positive a", violation.Constraint);
         Assert.Equal(2, Latest(path).Version);
     });
@@ -276,8 +276,7 @@ public class DeltaDeclarationTests
         Write(path, [new IdOnly(1)]);
         Write(path, [new IdA(2, 5)]);
         Assert.Equal([new Generated(1, 41, 42), new Generated(2, 5, 6)], Rows<Generated>(path));
-        Assert.IsType<DeltaConstraintViolationException>(
-            Assert.Throws<PolarsException>(() => Write(path, [new Generated(3, 1, 9)])).InnerException);
+        Assert.Throws<DeltaConstraintViolationException>(() => Write(path, [new Generated(3, 1, 9)]));
     });
 
     [Fact]

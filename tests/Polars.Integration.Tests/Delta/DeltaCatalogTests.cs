@@ -328,7 +328,7 @@ public class CatalogIntegrationTests(MinioFixture _minio) : IAsyncLifetime, ICla
 
         using (var dfError = DataFrame.FromColumns(new { Id = new[] { 5 }, Region = new[] { "West" } }))
         {
-            var ex = Assert.Throws<PolarsException>(() =>
+            var ex = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(() =>
             {
                 dfError.WriteCatalogTable(
                     uc, catalog, schema, table,
@@ -969,7 +969,7 @@ public class CatalogIntegrationTests(MinioFixture _minio) : IAsyncLifetime, ICla
         Assert.Contains(201, remainingIds);
         Assert.Contains(250, remainingIds);
 
-        ulong newVersion = uc.DeltaRestore(
+        long newVersion = uc.DeltaRestore(
             catalog, schema, table,
             version: 0,
             cloudOptions: cloudOptions
@@ -1543,18 +1543,36 @@ public class CatalogIntegrationTests(MinioFixture _minio) : IAsyncLifetime, ICla
 
         Assert.True(historyDf.Height >= 2);
 
-        ulong newVersion = uc.DeltaRestore(
+        // As of the time version 1 was committed (given in another offset): version 1's rows.
+        long[] versions = historyDf["version"].ToArray<long>();
+        DateTime[] times = historyDf["timestamp"].ToArray<DateTime>();
+        DateTimeOffset AsOf(long version) =>
+            new DateTimeOffset(DateTime.SpecifyKind(times[Array.IndexOf(versions, version)], DateTimeKind.Utc)).ToOffset(TimeSpan.FromHours(2));
+        using (var v1Lf = uc.ScanCatalogTable(catalog, schema, table, version: 1, cloudOptions: cloudOptions))
+        using (var asOfLf = uc.ScanCatalogTable(catalog, schema, table, asOf: AsOf(1), cloudOptions: cloudOptions))
+            Assert.Equal(v1Lf.Collect().Height, asOfLf.Collect().Height);
+        Assert.Throws<ArgumentException>(() => uc.ScanCatalogTable(catalog, schema, table, version: 1, asOf: AsOf(1), cloudOptions: cloudOptions));
+
+        long newVersion = uc.DeltaRestore(
             catalog, schema, table,
             version: 0,
             cloudOptions: cloudOptions
         );
 
-        Assert.Equal(2UL, newVersion);
+        Assert.Equal(2L, newVersion);
 
         using var restoredLf = uc.ScanCatalogTable(catalog, schema, table, cloudOptions: cloudOptions);
         using var restoredDf = restoredLf.Collect().Sort("Id");
 
         Assert.Equal(3, restoredDf.Height);
+
+        // Back to version 1's state (five rows), as of its time: a new commit.
+        Assert.Equal(3L, uc.DeltaRestore(catalog, schema, table, asOf: AsOf(1), cloudOptions: cloudOptions));
+        using (var againLf = uc.ScanCatalogTable(catalog, schema, table, cloudOptions: cloudOptions))
+            Assert.Equal(5, againLf.Collect().Height);
+        Assert.Throws<ArgumentException>(() => uc.DeltaRestore(catalog, schema, table, cloudOptions: cloudOptions));
+        // And to version 0 again: the files version 1 added are no longer referenced, for the vacuum below.
+        Assert.Equal(4L, uc.DeltaRestore(catalog, schema, table, version: 0, cloudOptions: cloudOptions));
 
         long deletedFiles = uc.DeltaVacuum(
             catalog, schema, table,

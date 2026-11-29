@@ -11,7 +11,7 @@ internal static class SortOrders
 {
     /// <summary>
     /// The keys row group <paramref name="group"/> declares, by leaf path. <c>column_idx</c> is the column chunk's
-    /// ordinal (the leaf's, as pyarrow, arrow-rs and Polars take it). A declaration naming no leaf, a repeated leaf
+    /// ordinal (the leaf's, as pyarrow and arrow-rs take it). A declaration naming no leaf, a repeated leaf
     /// (inside a list or a map: no order of rows) or one leaf twice says nothing: it reads as none.
     /// </summary>
     public static ParquetSortingColumn[] Declared(RowGroup group, ParquetSchemaTree tree)

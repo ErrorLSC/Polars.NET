@@ -70,7 +70,7 @@ internal sealed class DmlTable : IDisposable
     public string[] PartitionColumns => [.. Snapshot.PartitionColumns];
 
     /// <summary>Opens the table at its latest version.</summary>
-    /// <exception cref="PolarsException">There is no table at the path.</exception>
+    /// <exception cref="DeltaTableNotFoundException">There is no table at the path.</exception>
     public static DmlTable Open(string tablePath, CloudArgs? cloud)
     {
         var (store, root) = TableStorage.Open(tablePath, cloud);
@@ -79,17 +79,10 @@ internal sealed class DmlTable : IDisposable
         try
         {
             Snapshot snapshot = DeltaKernelWrite.TryLoad(fileSystem, tablePath, cloud)
-                ?? throw new PolarsException($"No Delta table at {tablePath}.");
+                ?? throw new DeltaTableNotFoundException($"No Delta table at {tablePath}.");
             // Every operation through here writes: refused before it reads or writes any data file, as Spark checks a
             // write when it starts (one with nothing to do would otherwise never reach the commit's check).
-            try
-            {
-                TableFeatures.EnsureWritable(snapshot.Protocol, snapshot.Metadata);
-            }
-            catch (DeltaException e)
-            {
-                throw new PolarsException(e.Message, e);
-            }
+            TableFeatures.EnsureWritable(snapshot.Protocol, snapshot.Metadata);
             return new DmlTable(tablePath, fileSystem, root, cloud, snapshot);
         }
         catch

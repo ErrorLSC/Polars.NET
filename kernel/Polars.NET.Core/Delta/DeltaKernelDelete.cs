@@ -90,10 +90,6 @@ internal static class DeltaKernelDelete
             return new DeltaDeleteResult(
                 version, deleted, plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, plan.Rewritten, plan.ChangeFiles.Count);
         }
-        catch (DeltaException e)
-        {
-            throw new PolarsException(e.Message, e);
-        }
         finally
         {
             predicate?.Dispose();

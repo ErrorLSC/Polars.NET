@@ -8,55 +8,28 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
     /// <summary>
     /// Read a delta table into a new DataFrame
     /// </summary>
-    /// <inheritdoc cref="LazyFrame.ScanDelta(string, ulong?, string?, ulong?, ParallelStrategy, bool, bool, bool, bool, bool, string?, uint, string?, IntoSchema?, bool, IntoSchema?, bool, CloudOptions?, string?, string?, bool)"/>
+    /// <inheritdoc cref="LazyFrame.ScanDelta(string, long?, DateTimeOffset?, ulong?, ParallelStrategy, bool, bool, bool, bool, string?, uint, string?, IntoSchema?, CloudOptions?, string?, string?, bool)"/>
     public static DataFrame ReadDelta(
         string path,
-        ulong? version = null,
-        string? datetime = null,
+        long? version = null,
+        DateTimeOffset? asOf = null,
         ulong? nRows = null,
         ParallelStrategy parallel = ParallelStrategy.Auto,
         bool lowMemory = false,
         bool useStatistics = true,
-        bool glob = true,
         bool rechunk = false,
         bool cache = true,
         string? rowIndexName = null,
         uint rowIndexOffset = 0,
         string? includePathColumn = null,
         IntoSchema? schema = null,
-        bool hivePartitioning = true,
-        IntoSchema? hivePartitionSchema = null,
-        bool tryParseHiveDates = true,
         CloudOptions? cloudOptions = null,
         string? rowIdColumn = null,
         string? rowCommitVersionColumn = null,
         bool variantAsJson = false)
     {
-
-        var lf = LazyFrame.ScanDelta(
-            path,
-            version,
-            datetime,
-            nRows,
-            parallel,
-            lowMemory,
-            useStatistics,
-            glob,
-            rechunk,
-            cache,
-            rowIndexName,
-            rowIndexOffset,
-            includePathColumn,
-            schema,
-            hivePartitioning,
-            hivePartitionSchema,
-            tryParseHiveDates,
-            cloudOptions,
-            rowIdColumn,
-            rowCommitVersionColumn,
-            variantAsJson
-        );
-
+        using var lf = LazyFrame.ScanDelta(path, version, asOf, nRows, parallel, lowMemory, useStatistics, rechunk, cache, rowIndexName,
+            rowIndexOffset, includePathColumn, schema, cloudOptions, rowIdColumn, rowCommitVersionColumn, variantAsJson);
         return lf.CollectEagerRead();
     }
 

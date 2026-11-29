@@ -79,10 +79,3 @@ let ``An empty table keeps the path column, and engine options pass through`` ()
         table other
         use tuned = scan other (KernelScanOptions(Parallel = Polars.NET.Core.Enums.PlParallelStrategy.None, LowMemory = true, UseStatistics = false, Rechunk = true, Cache = false))
         Assert.Equal(9L, tuned.Height))
-
-[<Fact>]
-let ``Time travel times parse as ISO-8601, UTC without an offset`` () =
-    Assert.Equal(DateTimeOffset(2026, 2, 9, 12, 0, 0, TimeSpan.Zero), DeltaKernelScan.ParseAsOf "2026-02-09T12:00:00Z")
-    Assert.Equal(DateTimeOffset(2026, 2, 9, 12, 0, 0, TimeSpan.Zero), DeltaKernelScan.ParseAsOf "2026-02-09T12:00:00")
-    Assert.Equal(DateTimeOffset(2026, 2, 9, 3, 0, 0, TimeSpan.Zero), (DeltaKernelScan.ParseAsOf "2026-02-09T12:00:00+09:00").ToUniversalTime())
-    Assert.ThrowsAny<ArgumentException>(fun () -> DeltaKernelScan.ParseAsOf "yesterday" |> ignore) |> ignore
