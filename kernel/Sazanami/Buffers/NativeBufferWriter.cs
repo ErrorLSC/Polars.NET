@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Text;
 
 namespace Kaminari.Sazanami.Buffers;
 
@@ -69,6 +70,13 @@ internal sealed class NativeBufferWriter(int initialCapacity = 4096) : IBufferWr
         if (count == 0) return;
         if (_buffer is null || _length + count > _buffer.Capacity) throw new InvalidOperationException("Advanced past the memory handed out.");
         _length += count;
+    }
+
+    /// <summary>Appends <paramref name="text"/> as UTF-8.</summary>
+    public void WriteUtf8(ReadOnlySpan<char> text)
+    {
+        if (text.IsEmpty) return;
+        Advance(Encoding.UTF8.GetBytes(text, GetSpan(Encoding.UTF8.GetMaxByteCount(text.Length))));
     }
 
     public Memory<byte> GetMemory(int sizeHint = 0)

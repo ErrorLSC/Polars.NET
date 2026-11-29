@@ -16,6 +16,7 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     private readonly string _baseUrl;
     private readonly CatalogTransport _transport;
+    private volatile bool _disposed;
 
     /// <summary>Creates a client for one workspace.</summary>
     /// <param name="workspaceUrl">The workspace or server URL, for example <c>https://adb-123.azuredatabricks.net</c>.</param>
@@ -189,15 +190,20 @@ public sealed partial class UnityCatalogClient : IDisposable
     public Task<TableAccess> ResolveTableAccessAsync(string catalogName, string schemaName, string tableName, bool write, CancellationToken cancellationToken = default) =>
         ResolveTableAccessCore(catalogName, schemaName, tableName, write, true, cancellationToken).AsTask();
 
-    /// <summary>Nothing to release: requests go through the caller's HTTP client or one shared by all catalog clients.</summary>
-    public void Dispose() { }
+    /// <summary>
+    /// Closes the client: every later call throws <see cref="ObjectDisposedException"/>. Connections stay with the HTTP
+    /// client they belong to (the caller's, or the one shared by all catalog clients), for other clients to use.
+    /// </summary>
+    public void Dispose() => _disposed = true;
 
     // ------------------------------------------------------------------
     // Cores
     // ------------------------------------------------------------------
 
     private ValueTask<HttpAnswer> SendCore(HttpMethod method, string pathAndQuery, ReadOnlyMemory<byte>? body, bool async, CancellationToken ct) =>
-        _transport.SendAsync(method, _baseUrl + pathAndQuery, body, async, ct);
+        _disposed
+            ? throw new ObjectDisposedException(nameof(UnityCatalogClient), "This Unity Catalog client is disposed: create a new one to reach the catalog.")
+            : _transport.SendAsync(method, _baseUrl + pathAndQuery, body, async, ct);
 
     /// <summary>Sends a request whose answer is not read.</summary>
     private async ValueTask SendOnly(HttpMethod method, string pathAndQuery, ReadOnlyMemory<byte>? body, bool async, CancellationToken ct)
@@ -347,23 +353,7 @@ public sealed partial class UnityCatalogClient : IDisposable
     internal delegate T SlotReader<out T>(ReadOnlySpan<byte> source, JsonSlot value);
 
     /// <summary>A JSON object with the properties <paramref name="writeProperties"/> writes, in native memory (the caller disposes it).</summary>
-    internal static NativeBufferWriter WriteJson(Action<Utf8JsonWriter> writeProperties)
-    {
-        var buffer = new NativeBufferWriter(256);
-        try
-        {
-            using var writer = new Utf8JsonWriter(buffer);
-            writer.WriteStartObject();
-            writeProperties(writer);
-            writer.WriteEndObject();
-        }
-        catch
-        {
-            buffer.Dispose();
-            throw;
-        }
-        return buffer;
-    }
+    internal static NativeBufferWriter WriteJson(Action<Utf8JsonWriter> writeProperties) => CatalogJson.Write(writeProperties);
 
     private static void WriteNullableInt(Utf8JsonWriter writer, string name, int? value)
     {

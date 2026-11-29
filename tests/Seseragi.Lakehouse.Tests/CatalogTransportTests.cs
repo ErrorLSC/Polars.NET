@@ -71,8 +71,8 @@ public class CatalogTransportTests
     }
 
     private static HttpAnswer Send(CatalogTransport transport, HttpMethod method, bool async, ReadOnlyMemory<byte>? body = null, bool idempotent = false,
-        IReadOnlyList<KeyValuePair<string, string>>? headers = null) =>
-        transport.SendAsync(method, Url, body, async, default, idempotent, headers).AsTask().GetAwaiter().GetResult();
+        IReadOnlyList<KeyValuePair<string, string>>? headers = null, string url = Url) =>
+        transport.SendAsync(method, url, body, async, default, idempotent, headers).AsTask().GetAwaiter().GetResult();
 
     [Theory]
     [InlineData(false)]
@@ -220,7 +220,18 @@ public class CatalogTransportTests
         Assert.Equal("application/json", request.Headers.Accept.ToString());
         Assert.Equal(CatalogTransport.UserAgent, request.Headers.UserAgent.ToString());
         Assert.Equal("vended-credentials", Assert.Single(request.Headers.GetValues("X-Iceberg-Access-Delegation")));
-        Assert.Equal(new Uri(Url), request.RequestUri);
+        Assert.Equal(Url, request.RequestUri!.ToString());
+    }
+
+    [Fact]
+    public void Escapes_in_the_url_are_sent_as_written()
+    {
+        var (transport, handler) = Make(_ => Answer(HttpStatusCode.OK));
+
+        const string url = "http://catalog.test/v1/namespaces/sales%2Eeu/tables/a%2Fb?parent=x%2Ey&k=%7E";
+        using (Send(transport, HttpMethod.Get, async: false, url: url)) { }
+
+        Assert.Equal("/v1/namespaces/sales%2Eeu/tables/a%2Fb?parent=x%2Ey&k=%7E", Assert.Single(handler.Seen).Request.RequestUri!.PathAndQuery);
     }
 
     [Fact]

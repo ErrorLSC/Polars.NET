@@ -309,6 +309,23 @@ public class UnityCatalogClientTests
     }
 
     [Fact]
+    public async Task A_disposed_client_refuses_every_call_and_sends_nothing()
+    {
+        var (client, handler) = Make(_ => (HttpStatusCode.OK, TableJson));
+        client.Dispose();
+        client.Dispose(); // twice is fine
+
+        var e = Assert.Throws<ObjectDisposedException>(() => client.GetTable("main", "default", "t"));
+        Assert.Contains("create a new one", e.Message);
+        Assert.Throws<ObjectDisposedException>(() => client.DeleteTable("main", "default", "t"));
+        Assert.Throws<ObjectDisposedException>(() => client.ListCatalogs());
+        Assert.Throws<ObjectDisposedException>(() => client.LoadDeltaTable("main", "default", "t"));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => client.GetTableAsync("main", "default", "t"));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => client.CreateCatalogAsync("c"));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
     public void NoToken_SendsNoAuthorizationHeader()
     {
         var handler = new StubHandler(_ => (HttpStatusCode.OK, TableJson));

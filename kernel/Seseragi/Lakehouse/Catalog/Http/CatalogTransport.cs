@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using Kaminari.Sazanami.Buffers;
@@ -10,7 +11,19 @@ internal interface ICatalogAuth
 {
     /// <summary>Adds the authorization of <paramref name="request"/>, whose body is <paramref name="body"/> (empty for none).</summary>
     void Authorize(HttpRequestMessage request, ReadOnlySpan<byte> body);
+
+    /// <summary>
+    /// The server refused the authorization (401): forgets what it holds, so the next one is fresh. True when the
+    /// request is worth sending again (a token it can ask for anew), false for a fixed one.
+    /// </summary>
+    bool Refused() => false;
 }
+
+/// <summary>
+/// What an error answer's body says, in a few words (the service's error type and message), or null to show the body
+/// itself.
+/// </summary>
+internal delegate string? ErrorExplainer(ReadOnlySpan<byte> body);
 
 /// <summary>A fixed bearer token.</summary>
 internal sealed class BearerAuth(string token) : ICatalogAuth
@@ -45,17 +58,27 @@ internal sealed class CatalogTransport
 
     private static readonly RetrySettings Once = new(0, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero);
 
+    /// <summary>
+    /// URLs are sent as written: callers escape each part themselves, and canonicalization would undo escapes that
+    /// carry meaning (an Iceberg namespace separator <c>%2E</c> would become a plain dot, which the server does not split
+    /// on).
+    /// </summary>
+    private static readonly UriCreationOptions AsWritten = new() { DangerousDisablePathAndQueryCanonicalization = true };
+
     private readonly ICatalogAuth? _auth;
+    private readonly ErrorExplainer? _explain;
     private readonly HttpSender _retrying;
     private readonly HttpSender _once;
 
     /// <param name="auth">How requests are authorized; null for none.</param>
     /// <param name="httpClient">The client to send through (the caller keeps ownership); null for the shared one.</param>
     /// <param name="retry">How safe requests are retried; null for <see cref="RetrySettings.Default"/>.</param>
-    public CatalogTransport(ICatalogAuth? auth, HttpClient? httpClient, RetrySettings? retry = null)
+    /// <param name="explain">Tells what an error answer says, for the exception's message; null shows the body.</param>
+    public CatalogTransport(ICatalogAuth? auth, HttpClient? httpClient, RetrySettings? retry = null, ErrorExplainer? explain = null)
     {
         HttpClient client = httpClient ?? SharedClient.Value;
         _auth = auth;
+        _explain = explain;
         _retrying = new HttpSender(client, retry ?? RetrySettings.Default);
         _once = new HttpSender(client, Once);
     }
@@ -65,16 +88,34 @@ internal sealed class CatalogTransport
     /// </summary>
     /// <param name="method">The method.</param>
     /// <param name="url">The absolute URL.</param>
-    /// <param name="body">The JSON body; null for none. It must stay unchanged until the call returns.</param>
+    /// <param name="body">The body (JSON unless <paramref name="contentType"/> says otherwise); null for none. It must
+    /// stay unchanged until the call returns.</param>
     /// <param name="async">Whether to run asynchronously.</param>
     /// <param name="cancellationToken">Cancels an asynchronous call.</param>
     /// <param name="idempotent">Whether sending the request again is safe although its method is not (the server
     /// deduplicates it, by an idempotency key).</param>
     /// <param name="headers">Further headers.</param>
+    /// <param name="contentType">The body's media type; null for JSON (UTF-8).</param>
     /// <exception cref="CatalogException">The answer is an error, or no answer came.</exception>
+    /// <remarks>A request refused as unauthorized (401) is sent once more when the authorization can be renewed.</remarks>
     public async ValueTask<HttpAnswer> SendAsync(
         HttpMethod method, string url, ReadOnlyMemory<byte>? body, bool async, CancellationToken cancellationToken,
-        bool idempotent = false, IReadOnlyList<KeyValuePair<string, string>>? headers = null)
+        bool idempotent = false, IReadOnlyList<KeyValuePair<string, string>>? headers = null, string? contentType = null)
+    {
+        try
+        {
+            return await SendOnceAsync(method, url, body, async, cancellationToken, idempotent, headers, contentType).ConfigureAwait(false);
+        }
+        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.Unauthorized && _auth is { } auth && auth.Refused())
+        {
+            // Refused before it was worked on: safe to send again, with a fresh authorization.
+            return await SendOnceAsync(method, url, body, async, cancellationToken, idempotent, headers, contentType).ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask<HttpAnswer> SendOnceAsync(
+        HttpMethod method, string url, ReadOnlyMemory<byte>? body, bool async, CancellationToken cancellationToken,
+        bool idempotent, IReadOnlyList<KeyValuePair<string, string>>? headers, string? contentType)
     {
         HttpSender sender = idempotent || method == HttpMethod.Get || method == HttpMethod.Head ? _retrying : _once;
         try
@@ -105,8 +146,9 @@ internal sealed class CatalogTransport
             {
                 string text = Encoding.UTF8.GetString(answer.Body);
                 if (text.Length > MaxErrorBodyChars) text = text[..MaxErrorBodyChars] + "...";
+                string failed = $"{method} {Path(url)} failed with status {(int)response.StatusCode} ({response.ReasonPhrase})";
                 throw new CatalogException(
-                    $"{method} {Path(url)} failed with status {(int)response.StatusCode} ({response.ReasonPhrase}), response body: {text}",
+                    _explain?.Invoke(answer.Body) is { } said ? $"{failed}: {said}" : $"{failed}, response body: {text}",
                     response.StatusCode,
                     text);
             }
@@ -114,7 +156,7 @@ internal sealed class CatalogTransport
 
         HttpRequestMessage Build()
         {
-            var request = new HttpRequestMessage(method, url);
+            var request = new HttpRequestMessage(method, new Uri(url, AsWritten));
             request.Headers.UserAgent.ParseAdd(UserAgent);
             request.Headers.Accept.ParseAdd("application/json");
             if (headers is not null)
@@ -124,7 +166,9 @@ internal sealed class CatalogTransport
             if (body is { } content)
             {
                 request.Content = new ReadOnlyMemoryContent(content);
-                request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" };
+                request.Content.Headers.ContentType = contentType is null
+                    ? new MediaTypeHeaderValue("application/json") { CharSet = "utf-8" }
+                    : MediaTypeHeaderValue.Parse(contentType);
             }
             _auth?.Authorize(request, body is { } b ? b.Span : []);
             return request;

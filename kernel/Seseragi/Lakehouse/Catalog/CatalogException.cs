@@ -27,7 +27,8 @@ public class CatalogException : Exception
         ResponseBody = responseBody;
     }
 
-    private CatalogException(string message, HttpStatusCode? statusCode, string? responseBody, Exception inner) : base(message, inner)
+    /// <summary>Creates an exception with the answer of <paramref name="inner"/> (its status and body), told in other words.</summary>
+    protected CatalogException(string message, HttpStatusCode? statusCode, string? responseBody, Exception inner) : base(message, inner)
     {
         StatusCode = statusCode;
         ResponseBody = responseBody;
@@ -35,4 +36,18 @@ public class CatalogException : Exception
 
     /// <summary>This failure told in the words of the operation it failed (its response kept; this exception inside).</summary>
     public CatalogException Explained(string message) => new(message, StatusCode, ResponseBody, this);
+}
+
+/// <summary>
+/// The catalog gave no authorization for the client's credentials: its token endpoint refused them (its status and
+/// body kept) or could not be reached.
+/// </summary>
+public sealed class CatalogAuthorizationException : CatalogException
+{
+    /// <summary>Creates an exception for a failure of the token endpoint, keeping its answer.</summary>
+    public CatalogAuthorizationException(string message, CatalogException inner)
+        : base(message, (inner ?? throw new ArgumentNullException(nameof(inner))).StatusCode, inner.ResponseBody, inner) { }
+
+    /// <summary>Creates an exception for a token answer that cannot be used.</summary>
+    public CatalogAuthorizationException(string message) : base(message) { }
 }

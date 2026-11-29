@@ -4,7 +4,8 @@
 #   scripts/regress.sh quick [filter]   unit tests of the Delta kernel and the Delta tests of the C# and F# APIs (minutes);
 #                                       [filter] adds an integration test run, e.g. "FullyQualifiedName~SparkMapColumnTests"
 #   scripts/regress.sh delta [filter]   quick, plus the Delta integration tests: Spark interop, kernel on object stores,
-#                                       DeltaLakeTests, Unity Catalog, file system contract (starts containers)
+#                                       DeltaLakeTests, Unity Catalog, the Iceberg REST catalog, file system contract
+#                                       (starts containers)
 #   scripts/regress.sh full             every test project of the library (Seseragi.Files and the net11 LINQ suite
 #                                       included), plus the delta tier's integration tests
 #                                       (not: real-cloud, ML, MSSQL, ADBC, LINQ integration, the SQL frontend's
@@ -102,6 +103,7 @@ if [ "$tier" != quick ]; then
     test_run "DeltaLakeTests" "$integration" "FullyQualifiedName~DeltaLakeTests"
     test_run "Unity Catalog" "$integration" "FullyQualifiedName~CatalogIntegrationTests"
     test_run "UC managed tables" "$integration" "DeltaKernel=UnityManaged"
+    test_run "Iceberg REST catalog" "$integration" "Iceberg=Rest"
     test_run "file system contract" "$integration" "FileSystemContract=Local|FileSystemContract=Cloud"
 fi
 

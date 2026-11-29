@@ -101,6 +101,25 @@ internal static class CatalogJson
         return map;
     }
 
+    /// <summary>A JSON object with the members <paramref name="writeMembers"/> writes, in native memory (the caller disposes it).</summary>
+    public static NativeBufferWriter Write(Action<Utf8JsonWriter> writeMembers)
+    {
+        var buffer = new NativeBufferWriter(256);
+        try
+        {
+            using var writer = new Utf8JsonWriter(buffer);
+            writer.WriteStartObject();
+            writeMembers(writer);
+            writer.WriteEndObject();
+        }
+        catch
+        {
+            buffer.Dispose();
+            throw;
+        }
+        return buffer;
+    }
+
     /// <summary>
     /// Writes the members of the JSON object <paramref name="json"/> but <paramref name="except"/> into the object
     /// <paramref name="writer"/> is in, their values as written.
@@ -109,7 +128,7 @@ internal static class CatalogJson
     public static void CopyMembers(Utf8JsonWriter writer, string json, string except)
     {
         using var utf8 = new NativeBufferWriter(Encoding.UTF8.GetMaxByteCount(json.Length));
-        utf8.Advance(Encoding.UTF8.GetBytes(json, utf8.GetSpan(Encoding.UTF8.GetMaxByteCount(json.Length))));
+        utf8.WriteUtf8(json);
         ReadOnlySpan<byte> source = utf8.WrittenSpan;
         foreach (var (name, value) in JsonFields.Members(source, JsonFields.Root(source), "The configuration"))
         {
