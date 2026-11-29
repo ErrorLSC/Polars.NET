@@ -750,8 +750,9 @@ public readonly partial struct PolarsWrapper
         Delta.DeltaKernelCreate.CreatedTable created = Delta.DeltaKernelCreate.Version0(location, staged.Cloud);
         try
         {
-            handle.Client.CreateDeltaTable(catalogName, schemaName, UnityManagedTables.CreateRequest(
-                tableName, location, created.Metadata, created.Protocol, created.Domains, created.Timestamp));
+            using var request = UnityManagedTables.CreateRequest(
+                tableName, location, created.Metadata, created.Protocol, created.Domains, created.Timestamp);
+            handle.Client.CreateDeltaTable(catalogName, schemaName, request.WrittenMemory);
         }
         catch (CatalogException e)
         {

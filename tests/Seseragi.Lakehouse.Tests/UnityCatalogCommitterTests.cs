@@ -59,11 +59,11 @@ public class UnityCatalogCommitterTests
     [Fact]
     public void AnAppend_SendsTheCommitAndHowFarTheLogIsPublished_AsSparkDoes()
     {
-        byte[] request = UnityCatalogCommitter.UpdateRequest("267b000a-169e-46a5-8bc7-18be1468efcc", Commit(2));
+        using var request = UnityCatalogCommitter.UpdateRequest("267b000a-169e-46a5-8bc7-18be1468efcc", Commit(2));
         // As captured from Delta Spark 4.4.1 (file name and numbers aside).
         Assert.Equal(
             """{"requirements":[{"type":"assert-table-uuid","uuid":"267b000a-169e-46a5-8bc7-18be1468efcc"}],"updates":[{"action":"add-commit","commit":{"version":2,"timestamp":1794455332145,"file-name":"00000000000000000002.0e0e0e0e-0000-0000-0000-000000000000.json","file-size":1759,"file-modification-timestamp":1794455332158}},{"action":"set-latest-backfilled-version","latest-published-version":1}]}""",
-            Encoding.UTF8.GetString(request));
+            Encoding.UTF8.GetString(request.WrittenSpan));
     }
 
     [Fact]
@@ -81,7 +81,8 @@ public class UnityCatalogCommitterTests
         };
         CatalogCommit commit = Commit(5, Metadata(wider, ("a", "2"), ("new", "y")), clustered, [clustering]);
 
-        using JsonDocument doc = JsonDocument.Parse(UnityCatalogCommitter.UpdateRequest("u", commit));
+        using var request = UnityCatalogCommitter.UpdateRequest("u", commit);
+        using JsonDocument doc = JsonDocument.Parse(request.WrittenMemory);
         Dictionary<string, string> updates = doc.RootElement.GetProperty("updates").EnumerateArray()
             .ToDictionary(u => u.GetProperty("action").GetString()!, u => u.GetRawText());
 
@@ -98,7 +99,8 @@ public class UnityCatalogCommitterTests
     public void AnUnchangedProtocolOrMetadata_SendsNoUpdateForThem()
     {
         MetadataAction same = Metadata(Schema, ("a", "1"), ("gone", "x"));
-        using JsonDocument doc = JsonDocument.Parse(UnityCatalogCommitter.UpdateRequest("u", Commit(2, same, Protocol, read: same)));
+        using var request = UnityCatalogCommitter.UpdateRequest("u", Commit(2, same, Protocol, read: same));
+        using JsonDocument doc = JsonDocument.Parse(request.WrittenMemory);
         Assert.Equal(2, doc.RootElement.GetProperty("updates").GetArrayLength());
     }
 

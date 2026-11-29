@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Catalog;
+using Kaminari.Seseragi.Lakehouse.Catalog.Http;
 using Kaminari.Seseragi.Lakehouse.Catalog.Unity;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
@@ -27,8 +28,8 @@ public class UnityManagedTablesTests
 
     private static UnityStagingTable Staging(string json = StagingResponse)
     {
-        using JsonDocument doc = JsonDocument.Parse(json);
-        return UnityCatalogClient.ReadStagingTable(doc.RootElement);
+        ReadOnlySpan<byte> s = System.Text.Encoding.UTF8.GetBytes(json);
+        return UnityCatalogClient.ReadStagingTable(s, CatalogJson.Root(s));
     }
 
     [Fact]
@@ -123,9 +124,9 @@ public class UnityManagedTablesTests
             new() { Domain = "custom", Configuration = "{}" },
         ];
 
-        byte[] request = UnityManagedTables.CreateRequest("plain", "file:///uc/t", metadata, protocol, domains, 1794461521171);
+        using var request = UnityManagedTables.CreateRequest("plain", "file:///uc/t", metadata, protocol, domains, 1794461521171);
 
-        using JsonDocument doc = JsonDocument.Parse(request);
+        using JsonDocument doc = JsonDocument.Parse(request.WrittenMemory);
         JsonElement r = doc.RootElement;
         Assert.Equal(["name", "location", "table-type", "columns", "partition-columns", "protocol", "properties", "domain-metadata", "last-commit-timestamp-ms"],
             r.EnumerateObject().Select(p => p.Name));
@@ -138,7 +139,8 @@ public class UnityManagedTablesTests
         Assert.Equal(1794461521171, r.GetProperty("last-commit-timestamp-ms").GetInt64());
 
         // Without such domains, no domain-metadata (as Spark's plain CREATE TABLE).
-        using JsonDocument plain = JsonDocument.Parse(UnityManagedTables.CreateRequest("plain", "file:///uc/t", metadata, protocol, [], 1));
+        using var plainRequest = UnityManagedTables.CreateRequest("plain", "file:///uc/t", metadata, protocol, [], 1);
+        using JsonDocument plain = JsonDocument.Parse(plainRequest.WrittenMemory);
         Assert.False(plain.RootElement.TryGetProperty("domain-metadata", out _));
     }
 

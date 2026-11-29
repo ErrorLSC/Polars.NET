@@ -41,7 +41,9 @@ internal static class JsonFields
         var reader = JsonTokenReader.Value(text);
         if (!reader.Read()) throw new JsonSyntaxException("The text holds no JSON value.", 0);
         JsonSlot slot = Here(ref reader);
-        while (reader.Read()) { } // nothing after the value (the reader refuses it)
+        int after = reader.BytesConsumed;
+        int extra = text[after..].IndexOfAnyExcept(" \t\r\n"u8);
+        if (extra >= 0) throw new JsonSyntaxException("Only whitespace may follow the JSON value.", after + extra);
         return slot;
     }
 

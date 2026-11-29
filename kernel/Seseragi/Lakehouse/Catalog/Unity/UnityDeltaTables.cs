@@ -1,5 +1,9 @@
 using System.Net;
 using System.Text.Json;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Json;
+using Kaminari.Sazanami.Network;
+using Kaminari.Seseragi.Lakehouse.Catalog.Http;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 
@@ -20,43 +24,45 @@ public sealed partial class UnityCatalogClient
     /// <summary>Loads a Delta table through the Delta API: its id, latest version and the commits the catalog holds.</summary>
     public UnityDeltaTable LoadDeltaTable(string catalogName, string schemaName, string tableName)
     {
-        byte[] bytes = SendCore(HttpMethod.Get, DeltaTablePath(catalogName, schemaName, tableName), null, false, default).GetAwaiter().GetResult();
-        using JsonDocument doc = Parse(bytes);
-        return ReadDeltaTable(doc.RootElement);
+        using HttpAnswer answer = SendCore(HttpMethod.Get, DeltaTablePath(catalogName, schemaName, tableName), null, false, default).GetAwaiter().GetResult();
+        return Read(answer, ReadDeltaTable);
     }
 
     /// <summary>Sends a Delta API table update (<c>requirements</c> and <c>updates</c>, as JSON).</summary>
     /// <exception cref="CatalogException">The catalog refused it (with its status code) or could not be reached.</exception>
-    public void UpdateDeltaTable(string catalogName, string schemaName, string tableName, byte[] update) =>
-        SendCore(HttpMethod.Post, DeltaTablePath(catalogName, schemaName, tableName), update, false, default).GetAwaiter().GetResult();
+    public void UpdateDeltaTable(string catalogName, string schemaName, string tableName, ReadOnlyMemory<byte> update) =>
+        SendOnly(HttpMethod.Post, DeltaTablePath(catalogName, schemaName, tableName), update, false, default).GetAwaiter().GetResult();
 
     private static string DeltaTablePath(string catalogName, string schemaName, string tableName) =>
         $"/delta/v1/catalogs/{Escape(catalogName)}/schemas/{Escape(schemaName)}/tables/{Escape(tableName)}";
 
-    private static UnityDeltaTable ReadDeltaTable(JsonElement root)
-    {
-        JsonElement metadata = root.TryGetProperty("metadata", out JsonElement m) && m.ValueKind == JsonValueKind.Object
-            ? m
-            : throw new CatalogException("The catalog response has no 'metadata' object.");
-        long latest = root.TryGetProperty("latest-table-version", out JsonElement v) && v.TryGetInt64(out long version)
-            ? version
-            : throw new CatalogException("The catalog response has no 'latest-table-version'.");
-        List<RatifiedCommit> commits = [];
-        if (root.TryGetProperty("commits", out JsonElement list) && list.ValueKind == JsonValueKind.Array)
-        {
-            foreach (JsonElement c in list.EnumerateArray())
-            {
-                commits.Add(new RatifiedCommit(
-                    Long(c, "version"), Required(c, "file-name"), Long(c, "file-size"),
-                    DateTimeOffset.FromUnixTimeMilliseconds(Long(c, "file-modification-timestamp"))));
-            }
-        }
-        return new UnityDeltaTable(Required(metadata, "table-uuid"), latest, commits);
+    private static readonly byte[][] DeltaTableNames = JsonFields.Names("metadata", "latest-table-version", "commits");
 
-        static long Long(JsonElement obj, string name) =>
-            obj.TryGetProperty(name, out JsonElement value) && value.TryGetInt64(out long n)
-                ? n
-                : throw new CatalogException($"The catalog response has no '{name}' number.");
+    private static readonly byte[][] DeltaMetadataNames = JsonFields.Names("table-uuid");
+
+    private static readonly byte[][] CommitNames = JsonFields.Names("version", "file-name", "file-size", "file-modification-timestamp");
+
+    private static UnityDeltaTable ReadDeltaTable(ReadOnlySpan<byte> s, JsonSlot root)
+    {
+        Span<JsonSlot> f = stackalloc JsonSlot[DeltaTableNames.Length];
+        CatalogJson.Fields(s, root, DeltaTableNames, f);
+        if (!CatalogJson.IsObject(f[0])) throw new CatalogException("The catalog response has no 'metadata' object.");
+        long latest = CatalogJson.Long(s, f[1]) ?? throw new CatalogException("The catalog response has no 'latest-table-version'.");
+        List<RatifiedCommit> commits = [];
+        Span<JsonSlot> c = stackalloc JsonSlot[CommitNames.Length];
+        foreach (JsonSlot commit in CatalogJson.Items(s, f[2]))
+        {
+            CatalogJson.Fields(s, commit, CommitNames, c);
+            commits.Add(new RatifiedCommit(
+                Long(s, c[0], "version"), CatalogJson.Required(s, c[1], "file-name"), Long(s, c[2], "file-size"),
+                DateTimeOffset.FromUnixTimeMilliseconds(Long(s, c[3], "file-modification-timestamp"))));
+        }
+        Span<JsonSlot> m = stackalloc JsonSlot[1];
+        CatalogJson.Fields(s, f[0], DeltaMetadataNames, m);
+        return new UnityDeltaTable(CatalogJson.Required(s, m[0], "table-uuid"), latest, commits);
+
+        static long Long(ReadOnlySpan<byte> s, JsonSlot slot, string name) =>
+            CatalogJson.Long(s, slot) ?? throw new CatalogException($"The catalog response has no '{name}' number.");
     }
 }
 
@@ -101,12 +107,12 @@ public sealed class UnityCatalogCommitter(UnityCatalogClient client, string cata
         if (commit.Metadata is { } metadata && UnityManagedTables.BrokenRequirement(commit.ReadMetadata.Configuration, metadata.Configuration) is { } broken)
             throw new CatalogCommitRejectedException(
                 $"The commit of version {commit.Version} of {catalogName}.{schemaName}.{tableName} is refused: {broken}");
-        byte[] request = UpdateRequest(_tableUuid ?? Load().TableUuid, commit);
+        using NativeBufferWriter request = UpdateRequest(_tableUuid ?? Load().TableUuid, commit);
         for (int attempt = 0; ; attempt++)
         {
             try
             {
-                client.UpdateDeltaTable(catalogName, schemaName, tableName, request);
+                client.UpdateDeltaTable(catalogName, schemaName, tableName, request.WrittenMemory);
                 return CatalogCommitOutcome.Ratified;
             }
             catch (CatalogException e) when (e.StatusCode == HttpStatusCode.Conflict)
@@ -134,12 +140,9 @@ public sealed class UnityCatalogCommitter(UnityCatalogClient client, string cata
     /// The Delta API update that ratifies the commit: the commit, how far the log is published, and what the commit
     /// changes of what the catalog keeps (properties, columns, partitioning, comment, protocol, clustering).
     /// </summary>
-    internal static byte[] UpdateRequest(string tableUuid, CatalogCommit commit)
-    {
-        using var stream = new MemoryStream();
-        using (var w = new Utf8JsonWriter(stream))
+    internal static NativeBufferWriter UpdateRequest(string tableUuid, CatalogCommit commit) =>
+        UnityCatalogClient.WriteJson(w =>
         {
-            w.WriteStartObject();
             w.WriteStartArray("requirements");
             w.WriteStartObject();
             w.WriteString("type", "assert-table-uuid");
@@ -170,10 +173,7 @@ public sealed class UnityCatalogCommitter(UnityCatalogClient client, string cata
             if (commit.Protocol is { } protocol && !SameProtocol(commit.ReadProtocol, protocol)) WriteProtocol(w, protocol);
             WriteDomainChanges(w, commit.Domains);
             w.WriteEndArray();
-            w.WriteEndObject();
-        }
-        return stream.ToArray();
-    }
+        });
 
     private static void WriteMetadataChanges(Utf8JsonWriter w, MetadataAction before, MetadataAction after)
     {
@@ -263,11 +263,7 @@ public sealed class UnityCatalogCommitter(UnityCatalogClient client, string cata
             w.WriteString("action", "set-domain-metadata");
             w.WriteStartObject("updates");
             w.WriteStartObject(ClusteringDomain);
-            using JsonDocument config = JsonDocument.Parse(clustering.Configuration);
-            foreach (JsonProperty property in config.RootElement.EnumerateObject())
-            {
-                if (property.Name != "domainName") property.WriteTo(w);
-            }
+            CatalogJson.CopyMembers(w, clustering.Configuration, except: "domainName");
             w.WriteEndObject();
             w.WriteEndObject();
         }

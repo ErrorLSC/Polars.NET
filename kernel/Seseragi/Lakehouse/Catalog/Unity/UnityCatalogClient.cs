@@ -1,5 +1,7 @@
-using System.Buffers;
 using System.Text.Json;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Json;
+using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Catalog.Http;
 
 namespace Kaminari.Seseragi.Lakehouse.Catalog.Unity;
@@ -13,7 +15,7 @@ public sealed partial class UnityCatalogClient : IDisposable
     private const string ApiRoot = "/api/2.1/unity-catalog";
 
     private readonly string _baseUrl;
-    private readonly JsonHttpTransport _transport;
+    private readonly CatalogTransport _transport;
 
     /// <summary>Creates a client for one workspace.</summary>
     /// <param name="workspaceUrl">The workspace or server URL, for example <c>https://adb-123.azuredatabricks.net</c>.</param>
@@ -25,7 +27,7 @@ public sealed partial class UnityCatalogClient : IDisposable
             throw new ArgumentException("The workspace URL is required.", nameof(workspaceUrl));
 
         _baseUrl = workspaceUrl.TrimEnd('/') + ApiRoot;
-        _transport = new JsonHttpTransport(bearerToken, httpClient);
+        _transport = new CatalogTransport(string.IsNullOrEmpty(bearerToken) ? null : new BearerAuth(bearerToken), httpClient);
     }
 
     // ------------------------------------------------------------------
@@ -50,11 +52,11 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     /// <summary>Deletes a catalog. With <paramref name="force"/> it is deleted even when not empty.</summary>
     public void DeleteCatalog(string catalogName, bool force = false) =>
-        SendCore(HttpMethod.Delete, $"/catalogs/{Escape(catalogName)}?force={Bool(force)}", null, false, default).GetAwaiter().GetResult();
+        SendOnly(HttpMethod.Delete, $"/catalogs/{Escape(catalogName)}?force={Bool(force)}", null, false, default).GetAwaiter().GetResult();
 
     /// <inheritdoc cref="DeleteCatalog(string, bool)"/>
     public Task DeleteCatalogAsync(string catalogName, bool force = false, CancellationToken cancellationToken = default) =>
-        SendCore(HttpMethod.Delete, $"/catalogs/{Escape(catalogName)}?force={Bool(force)}", null, true, cancellationToken).AsTask();
+        SendOnly(HttpMethod.Delete, $"/catalogs/{Escape(catalogName)}?force={Bool(force)}", null, true, cancellationToken).AsTask();
 
     // ------------------------------------------------------------------
     // Schemas
@@ -78,11 +80,11 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     /// <summary>Deletes a schema. With <paramref name="force"/> it is deleted even when not empty.</summary>
     public void DeleteSchema(string catalogName, string schemaName, bool force = false) =>
-        SendCore(HttpMethod.Delete, $"/schemas/{FullName(catalogName, schemaName)}?force={Bool(force)}", null, false, default).GetAwaiter().GetResult();
+        SendOnly(HttpMethod.Delete, $"/schemas/{FullName(catalogName, schemaName)}?force={Bool(force)}", null, false, default).GetAwaiter().GetResult();
 
     /// <inheritdoc cref="DeleteSchema(string, string, bool)"/>
     public Task DeleteSchemaAsync(string catalogName, string schemaName, bool force = false, CancellationToken cancellationToken = default) =>
-        SendCore(HttpMethod.Delete, $"/schemas/{FullName(catalogName, schemaName)}?force={Bool(force)}", null, true, cancellationToken).AsTask();
+        SendOnly(HttpMethod.Delete, $"/schemas/{FullName(catalogName, schemaName)}?force={Bool(force)}", null, true, cancellationToken).AsTask();
 
     // ------------------------------------------------------------------
     // Tables
@@ -140,11 +142,11 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     /// <summary>Removes a table from the catalog.</summary>
     public void DeleteTable(string catalogName, string schemaName, string tableName) =>
-        SendCore(HttpMethod.Delete, $"/tables/{FullName(catalogName, schemaName, tableName)}", null, false, default).GetAwaiter().GetResult();
+        SendOnly(HttpMethod.Delete, $"/tables/{FullName(catalogName, schemaName, tableName)}", null, false, default).GetAwaiter().GetResult();
 
     /// <inheritdoc cref="DeleteTable(string, string, string)"/>
     public Task DeleteTableAsync(string catalogName, string schemaName, string tableName, CancellationToken cancellationToken = default) =>
-        SendCore(HttpMethod.Delete, $"/tables/{FullName(catalogName, schemaName, tableName)}", null, true, cancellationToken).AsTask();
+        SendOnly(HttpMethod.Delete, $"/tables/{FullName(catalogName, schemaName, tableName)}", null, true, cancellationToken).AsTask();
 
     // ------------------------------------------------------------------
     // Credentials
@@ -187,20 +189,27 @@ public sealed partial class UnityCatalogClient : IDisposable
     public Task<TableAccess> ResolveTableAccessAsync(string catalogName, string schemaName, string tableName, bool write, CancellationToken cancellationToken = default) =>
         ResolveTableAccessCore(catalogName, schemaName, tableName, write, true, cancellationToken).AsTask();
 
-    /// <summary>Releases the HTTP client when this client made it.</summary>
-    public void Dispose() => _transport.Dispose();
+    /// <summary>Nothing to release: requests go through the caller's HTTP client or one shared by all catalog clients.</summary>
+    public void Dispose() { }
 
     // ------------------------------------------------------------------
     // Cores
     // ------------------------------------------------------------------
 
-    private ValueTask<byte[]> SendCore(HttpMethod method, string pathAndQuery, byte[]? body, bool async, CancellationToken ct) =>
+    private ValueTask<HttpAnswer> SendCore(HttpMethod method, string pathAndQuery, ReadOnlyMemory<byte>? body, bool async, CancellationToken ct) =>
         _transport.SendAsync(method, _baseUrl + pathAndQuery, body, async, ct);
 
-    private async ValueTask<List<T>> ListCore<T>(
-        string pathAndQuery, string arrayName, Func<JsonElement, T> read, bool async, CancellationToken ct)
+    /// <summary>Sends a request whose answer is not read.</summary>
+    private async ValueTask SendOnly(HttpMethod method, string pathAndQuery, ReadOnlyMemory<byte>? body, bool async, CancellationToken ct)
     {
-        var result = new List<T>();
+        using HttpAnswer answer = await SendCore(method, pathAndQuery, body, async, ct).ConfigureAwait(false);
+    }
+
+    private async ValueTask<List<T>> ListCore<T>(
+        string pathAndQuery, string arrayName, SlotReader<T> read, bool async, CancellationToken ct)
+    {
+        List<T> result = [];
+        byte[][] names = JsonFields.Names(arrayName, "next_page_token");
         string? pageToken = null;
         do
         {
@@ -208,54 +217,53 @@ public sealed partial class UnityCatalogClient : IDisposable
                 ? pathAndQuery
                 : $"{pathAndQuery}{(pathAndQuery.Contains('?') ? '&' : '?')}page_token={Escape(pageToken)}";
 
-            byte[] bytes = await SendCore(HttpMethod.Get, url, null, async, ct).ConfigureAwait(false);
-            using JsonDocument doc = Parse(bytes);
-            JsonElement root = doc.RootElement;
-
-            if (root.TryGetProperty(arrayName, out JsonElement items) && items.ValueKind == JsonValueKind.Array)
-            {
-                foreach (JsonElement item in items.EnumerateArray()) result.Add(read(item));
-            }
-
-            pageToken = Str(root, "next_page_token");
+            using HttpAnswer answer = await SendCore(HttpMethod.Get, url, null, async, ct).ConfigureAwait(false);
+            pageToken = ReadPage(answer, names, read, result);
         }
         while (!string.IsNullOrEmpty(pageToken));
 
         return result;
+
+        // The page's items into the result; the token of the next page.
+        static string? ReadPage(HttpAnswer answer, byte[][] names, SlotReader<T> read, List<T> result)
+        {
+            ReadOnlySpan<byte> s = answer.Body;
+            Span<JsonSlot> f = stackalloc JsonSlot[2];
+            CatalogJson.Fields(s, CatalogJson.Root(s), names, f);
+            foreach (JsonSlot item in CatalogJson.Items(s, f[0])) result.Add(read(s, item));
+            return CatalogJson.Str(s, f[1]);
+        }
     }
 
     private async ValueTask<CatalogInfo> CreateCatalogCore(string catalogName, string? comment, string? storageRoot, bool async, CancellationToken ct)
     {
-        byte[] body = WriteJson(w =>
+        using NativeBufferWriter body = WriteJson(w =>
         {
             w.WriteString("name", catalogName);
             w.WriteString("comment", comment);
             w.WriteString("storage_root", storageRoot);
         });
-        byte[] bytes = await SendCore(HttpMethod.Post, "/catalogs", body, async, ct).ConfigureAwait(false);
-        using JsonDocument doc = Parse(bytes);
-        return ReadCatalog(doc.RootElement);
+        using HttpAnswer answer = await SendCore(HttpMethod.Post, "/catalogs", body.WrittenMemory, async, ct).ConfigureAwait(false);
+        return Read(answer, ReadCatalog);
     }
 
     private async ValueTask<SchemaInfo> CreateSchemaCore(string catalogName, string schemaName, string? comment, string? storageRoot, bool async, CancellationToken ct)
     {
-        byte[] body = WriteJson(w =>
+        using NativeBufferWriter body = WriteJson(w =>
         {
             w.WriteString("name", schemaName);
             w.WriteString("catalog_name", catalogName);
             w.WriteString("comment", comment);
             w.WriteString("storage_root", storageRoot);
         });
-        byte[] bytes = await SendCore(HttpMethod.Post, "/schemas", body, async, ct).ConfigureAwait(false);
-        using JsonDocument doc = Parse(bytes);
-        return ReadSchema(doc.RootElement);
+        using HttpAnswer answer = await SendCore(HttpMethod.Post, "/schemas", body.WrittenMemory, async, ct).ConfigureAwait(false);
+        return Read(answer, ReadSchema);
     }
 
     private async ValueTask<TableInfo> GetTableCore(string catalogName, string schemaName, string tableName, bool async, CancellationToken ct)
     {
-        byte[] bytes = await SendCore(HttpMethod.Get, $"/tables/{FullName(catalogName, schemaName, tableName)}", null, async, ct).ConfigureAwait(false);
-        using JsonDocument doc = Parse(bytes);
-        return ReadTable(doc.RootElement);
+        using HttpAnswer answer = await SendCore(HttpMethod.Get, $"/tables/{FullName(catalogName, schemaName, tableName)}", null, async, ct).ConfigureAwait(false);
+        return Read(answer, ReadTable);
     }
 
     private async ValueTask<TableInfo> CreateTableCore(
@@ -264,7 +272,7 @@ public sealed partial class UnityCatalogClient : IDisposable
         string? storageLocation, string? comment, IEnumerable<KeyValuePair<string, string>>? properties,
         bool async, CancellationToken ct)
     {
-        byte[] body = WriteJson(w =>
+        using NativeBufferWriter body = WriteJson(w =>
         {
             w.WriteString("name", tableName);
             w.WriteString("catalog_name", catalogName);
@@ -304,21 +312,19 @@ public sealed partial class UnityCatalogClient : IDisposable
             }
             w.WriteEndObject();
         });
-        byte[] bytes = await SendCore(HttpMethod.Post, "/tables", body, async, ct).ConfigureAwait(false);
-        using JsonDocument doc = Parse(bytes);
-        return ReadTable(doc.RootElement);
+        using HttpAnswer answer = await SendCore(HttpMethod.Post, "/tables", body.WrittenMemory, async, ct).ConfigureAwait(false);
+        return Read(answer, ReadTable);
     }
 
     private async ValueTask<TemporaryCredentials> GetTableCredentialsCore(string tableId, bool write, bool async, CancellationToken ct)
     {
-        byte[] body = WriteJson(w =>
+        using NativeBufferWriter body = WriteJson(w =>
         {
             w.WriteString("table_id", tableId);
             w.WriteString("operation", write ? "READ_WRITE" : "READ");
         });
-        byte[] bytes = await SendCore(HttpMethod.Post, "/temporary-table-credentials", body, async, ct).ConfigureAwait(false);
-        using JsonDocument doc = Parse(bytes);
-        return ReadCredentials(doc.RootElement);
+        using HttpAnswer answer = await SendCore(HttpMethod.Post, "/temporary-table-credentials", body.WrittenMemory, async, ct).ConfigureAwait(false);
+        return Read(answer, ReadCredentials);
     }
 
     private async ValueTask<TableAccess> ResolveTableAccessCore(string catalogName, string schemaName, string tableName, bool write, bool async, CancellationToken ct)
@@ -337,16 +343,26 @@ public sealed partial class UnityCatalogClient : IDisposable
     // JSON
     // ------------------------------------------------------------------
 
-    private static byte[] WriteJson(Action<Utf8JsonWriter> writeProperties)
+    /// <summary>Reads a JSON value: the source and the value's slot of it.</summary>
+    internal delegate T SlotReader<out T>(ReadOnlySpan<byte> source, JsonSlot value);
+
+    /// <summary>A JSON object with the properties <paramref name="writeProperties"/> writes, in native memory (the caller disposes it).</summary>
+    internal static NativeBufferWriter WriteJson(Action<Utf8JsonWriter> writeProperties)
     {
-        var buffer = new ArrayBufferWriter<byte>();
-        using (var writer = new Utf8JsonWriter(buffer))
+        var buffer = new NativeBufferWriter(256);
+        try
         {
+            using var writer = new Utf8JsonWriter(buffer);
             writer.WriteStartObject();
             writeProperties(writer);
             writer.WriteEndObject();
         }
-        return buffer.WrittenSpan.ToArray();
+        catch
+        {
+            buffer.Dispose();
+            throw;
+        }
+        return buffer;
     }
 
     private static void WriteNullableInt(Utf8JsonWriter writer, string name, int? value)
@@ -355,154 +371,159 @@ public sealed partial class UnityCatalogClient : IDisposable
         else writer.WriteNull(name);
     }
 
-    private static JsonDocument Parse(byte[] bytes)
+    /// <summary>The response object of an answer, read by <paramref name="read"/>.</summary>
+    /// <exception cref="CatalogException">The answer is not a JSON object, or <paramref name="read"/> misses what it needs.</exception>
+    private static T Read<T>(HttpAnswer answer, SlotReader<T> read)
     {
-        try
-        {
-            JsonDocument doc = JsonDocument.Parse(bytes);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                doc.Dispose();
-                throw new CatalogException("The catalog response is not a JSON object.");
-            }
-            return doc;
-        }
-        catch (JsonException e)
-        {
-            throw new CatalogException($"The catalog response is not valid JSON: {e.Message}", e);
-        }
+        ReadOnlySpan<byte> s = answer.Body;
+        return read(s, CatalogJson.Root(s));
     }
 
-    private static string? Str(JsonElement obj, string name) =>
-        obj.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+    private static readonly byte[][] CatalogNames = JsonFields.Names(
+        "name", "comment", "storage_location", "properties", "options", "created_at", "created_by", "updated_at", "updated_by");
 
-    private static string Required(JsonElement obj, string name) =>
-        Str(obj, name) ?? throw new CatalogException($"The catalog response has no '{name}' field.");
-
-    private static int? Int(JsonElement obj, string name) =>
-        obj.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out int n) ? n : null;
-
-    private static DateTimeOffset? Millis(JsonElement obj, string name) =>
-        obj.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out long ms)
-            ? DateTimeOffset.FromUnixTimeMilliseconds(ms)
-            : null;
-
-    private static IReadOnlyDictionary<string, string> Map(JsonElement obj, string name)
+    private static CatalogInfo ReadCatalog(ReadOnlySpan<byte> s, JsonSlot e)
     {
-        if (!obj.TryGetProperty(name, out JsonElement value) || value.ValueKind != JsonValueKind.Object)
-            return EmptyMap.Instance;
-
-        var map = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (JsonProperty property in value.EnumerateObject())
+        Span<JsonSlot> f = stackalloc JsonSlot[CatalogNames.Length];
+        CatalogJson.Fields(s, e, CatalogNames, f);
+        return new CatalogInfo
         {
-            map[property.Name] = property.Value.ValueKind == JsonValueKind.String
-                ? property.Value.GetString()!
-                : property.Value.GetRawText();
-        }
-        return map;
+            Name = CatalogJson.Required(s, f[0], "name"),
+            Comment = CatalogJson.Str(s, f[1]),
+            StorageLocation = CatalogJson.Str(s, f[2]),
+            Properties = CatalogJson.Map(s, f[3]) ?? EmptyMap.Instance,
+            Options = CatalogJson.Map(s, f[4]) ?? EmptyMap.Instance,
+            CreatedAt = CatalogJson.Millis(s, f[5]),
+            CreatedBy = CatalogJson.Str(s, f[6]),
+            UpdatedAt = CatalogJson.Millis(s, f[7]),
+            UpdatedBy = CatalogJson.Str(s, f[8]),
+        };
     }
 
-    private static CatalogInfo ReadCatalog(JsonElement e) => new()
-    {
-        Name = Required(e, "name"),
-        Comment = Str(e, "comment"),
-        StorageLocation = Str(e, "storage_location"),
-        Properties = Map(e, "properties"),
-        Options = Map(e, "options"),
-        CreatedAt = Millis(e, "created_at"),
-        CreatedBy = Str(e, "created_by"),
-        UpdatedAt = Millis(e, "updated_at"),
-        UpdatedBy = Str(e, "updated_by"),
-    };
+    private static readonly byte[][] SchemaNames = JsonFields.Names(
+        "name", "comment", "storage_location", "properties", "created_at", "created_by", "updated_at", "updated_by");
 
-    private static SchemaInfo ReadSchema(JsonElement e) => new()
+    private static SchemaInfo ReadSchema(ReadOnlySpan<byte> s, JsonSlot e)
     {
-        Name = Required(e, "name"),
-        Comment = Str(e, "comment"),
-        StorageLocation = Str(e, "storage_location"),
-        Properties = Map(e, "properties"),
-        CreatedAt = Millis(e, "created_at"),
-        CreatedBy = Str(e, "created_by"),
-        UpdatedAt = Millis(e, "updated_at"),
-        UpdatedBy = Str(e, "updated_by"),
-    };
+        Span<JsonSlot> f = stackalloc JsonSlot[SchemaNames.Length];
+        CatalogJson.Fields(s, e, SchemaNames, f);
+        return new SchemaInfo
+        {
+            Name = CatalogJson.Required(s, f[0], "name"),
+            Comment = CatalogJson.Str(s, f[1]),
+            StorageLocation = CatalogJson.Str(s, f[2]),
+            Properties = CatalogJson.Map(s, f[3]) ?? EmptyMap.Instance,
+            CreatedAt = CatalogJson.Millis(s, f[4]),
+            CreatedBy = CatalogJson.Str(s, f[5]),
+            UpdatedAt = CatalogJson.Millis(s, f[6]),
+            UpdatedBy = CatalogJson.Str(s, f[7]),
+        };
+    }
 
-    private static TableInfo ReadTable(JsonElement e)
+    private static readonly byte[][] TableNames = JsonFields.Names(
+        "name", "table_id", "table_type", "comment", "storage_location", "data_source_format", "columns", "properties",
+        "created_at", "created_by", "updated_at", "updated_by");
+
+    private static readonly byte[][] ColumnNames = JsonFields.Names(
+        "name", "type_name", "type_text", "type_json", "position", "comment", "partition_index");
+
+    private static TableInfo ReadTable(ReadOnlySpan<byte> s, JsonSlot e)
     {
+        Span<JsonSlot> f = stackalloc JsonSlot[TableNames.Length];
+        CatalogJson.Fields(s, e, TableNames, f);
+
         List<ColumnInfo>? columns = null;
-        if (e.TryGetProperty("columns", out JsonElement cols) && cols.ValueKind == JsonValueKind.Array)
+        if (f[6].Type == JsonTokenType.StartArray)
         {
             columns = [];
-            foreach (JsonElement c in cols.EnumerateArray())
+            Span<JsonSlot> c = stackalloc JsonSlot[ColumnNames.Length];
+            foreach (JsonSlot column in CatalogJson.Items(s, f[6]))
             {
+                CatalogJson.Fields(s, column, ColumnNames, c);
                 columns.Add(new ColumnInfo
                 {
-                    Name = Required(c, "name"),
-                    TypeName = Str(c, "type_name") ?? "",
-                    TypeText = Str(c, "type_text") ?? "",
-                    TypeJson = Str(c, "type_json") ?? "",
-                    Position = Int(c, "position"),
-                    Comment = Str(c, "comment"),
-                    PartitionIndex = Int(c, "partition_index"),
+                    Name = CatalogJson.Required(s, c[0], "name"),
+                    TypeName = CatalogJson.Str(s, c[1]) ?? "",
+                    TypeText = CatalogJson.Str(s, c[2]) ?? "",
+                    TypeJson = CatalogJson.Str(s, c[3]) ?? "",
+                    Position = CatalogJson.Int(s, c[4]),
+                    Comment = CatalogJson.Str(s, c[5]),
+                    PartitionIndex = CatalogJson.Int(s, c[6]),
                 });
             }
         }
 
         return new TableInfo
         {
-            Name = Required(e, "name"),
-            TableId = Required(e, "table_id"),
-            TableType = Required(e, "table_type"),
-            Comment = Str(e, "comment"),
-            StorageLocation = Str(e, "storage_location"),
-            DataSourceFormat = Str(e, "data_source_format"),
+            Name = CatalogJson.Required(s, f[0], "name"),
+            TableId = CatalogJson.Required(s, f[1], "table_id"),
+            TableType = CatalogJson.Required(s, f[2], "table_type"),
+            Comment = CatalogJson.Str(s, f[3]),
+            StorageLocation = CatalogJson.Str(s, f[4]),
+            DataSourceFormat = CatalogJson.Str(s, f[5]),
             Columns = columns,
-            Properties = Map(e, "properties"),
-            CreatedAt = Millis(e, "created_at"),
-            CreatedBy = Str(e, "created_by"),
-            UpdatedAt = Millis(e, "updated_at"),
-            UpdatedBy = Str(e, "updated_by"),
+            Properties = CatalogJson.Map(s, f[7]) ?? EmptyMap.Instance,
+            CreatedAt = CatalogJson.Millis(s, f[8]),
+            CreatedBy = CatalogJson.Str(s, f[9]),
+            UpdatedAt = CatalogJson.Millis(s, f[10]),
+            UpdatedBy = CatalogJson.Str(s, f[11]),
         };
     }
 
-    private static TemporaryCredentials ReadCredentials(JsonElement e)
-    {
-        DateTimeOffset? expiresAt = Millis(e, "expiration_time");
+    private static readonly byte[][] CredentialNames = JsonFields.Names(
+        "expiration_time", "aws_temp_credentials", "azure_user_delegation_sas", "gcp_oauth_token", "url");
 
-        if (e.TryGetProperty("aws_temp_credentials", out JsonElement aws) && aws.ValueKind == JsonValueKind.Object)
+    private static readonly byte[][] AwsNames = JsonFields.Names("access_key_id", "secret_access_key", "session_token");
+
+    private static readonly byte[][] SasNames = JsonFields.Names("sas_token");
+
+    private static readonly byte[][] OauthNames = JsonFields.Names("oauth_token");
+
+    private static TemporaryCredentials ReadCredentials(ReadOnlySpan<byte> s, JsonSlot e)
+    {
+        Span<JsonSlot> f = stackalloc JsonSlot[CredentialNames.Length];
+        CatalogJson.Fields(s, e, CredentialNames, f);
+        DateTimeOffset? expiresAt = CatalogJson.Millis(s, f[0]);
+
+        if (CatalogJson.IsObject(f[1]))
         {
+            Span<JsonSlot> aws = stackalloc JsonSlot[AwsNames.Length];
+            CatalogJson.Fields(s, f[1], AwsNames, aws);
             return new TemporaryCredentials
             {
                 Kind = CredentialKind.Aws,
-                AwsAccessKeyId = Required(aws, "access_key_id"),
-                AwsSecretAccessKey = Required(aws, "secret_access_key"),
-                AwsSessionToken = Str(aws, "session_token"),
+                AwsAccessKeyId = CatalogJson.Required(s, aws[0], "access_key_id"),
+                AwsSecretAccessKey = CatalogJson.Required(s, aws[1], "secret_access_key"),
+                AwsSessionToken = CatalogJson.Str(s, aws[2]),
                 ExpiresAt = expiresAt,
             };
         }
 
-        if (e.TryGetProperty("azure_user_delegation_sas", out JsonElement azure) && azure.ValueKind == JsonValueKind.Object)
+        Span<JsonSlot> one = stackalloc JsonSlot[1];
+        if (CatalogJson.IsObject(f[2]))
         {
+            CatalogJson.Fields(s, f[2], SasNames, one);
             return new TemporaryCredentials
             {
                 Kind = CredentialKind.Azure,
-                AzureSasToken = Required(azure, "sas_token"),
+                AzureSasToken = CatalogJson.Required(s, one[0], "sas_token"),
                 ExpiresAt = expiresAt,
             };
         }
 
-        if (e.TryGetProperty("gcp_oauth_token", out JsonElement gcp) && gcp.ValueKind == JsonValueKind.Object)
+        if (CatalogJson.IsObject(f[3]))
         {
+            CatalogJson.Fields(s, f[3], OauthNames, one);
             return new TemporaryCredentials
             {
                 Kind = CredentialKind.Gcp,
-                GcpOauthToken = Required(gcp, "oauth_token"),
+                GcpOauthToken = CatalogJson.Required(s, one[0], "oauth_token"),
                 ExpiresAt = expiresAt,
             };
         }
 
         // Local storage needs no credentials, and the catalog vends none for it; anywhere else they must be there.
-        if (Str(e, "url") is string url && url.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+        if (CatalogJson.Str(s, f[4]) is string url && url.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
             return new TemporaryCredentials { Kind = CredentialKind.None, ExpiresAt = expiresAt };
         throw new CatalogException("Unsupported or missing credentials in the catalog response.");
     }
