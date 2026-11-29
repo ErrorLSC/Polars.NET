@@ -4,6 +4,8 @@
   write <dir>       create Spark tables that use Delta features under <dir>, then read them as above
   append <table> n  append n rows, one commit each, then read the table as above
   create_v2 <table> create an empty table with V2 checkpoints every two commits
+  statements <sql>... run the statements in order, in one session (state such as a catalog table lasts only as
+                    long as its process: a pooled server takes each command on any of its processes)
   serve             read commands as JSON arrays from stdin, one per line, with one Spark session for all
 
 Values are canonical so that another engine can compare: dates as days since the epoch, timestamps as
@@ -267,6 +269,9 @@ def run(spark, command, args):
         path, statement = args[0], args[1]
         spark.sql(statement.replace("{table}", f"delta.`{path}`"))
         read(spark, path)
+    elif command == "statements":
+        for statement in args:
+            spark.sql(statement)
     elif command == "optimize_cubes":
         # OPTIMIZE (FULL when the last argument is "full") with the given small-cube and target cube sizes, put back
         # afterwards: the session serves every test.

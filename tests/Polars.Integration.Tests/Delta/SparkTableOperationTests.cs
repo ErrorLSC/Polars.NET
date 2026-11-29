@@ -119,14 +119,15 @@ public class SparkTableOperationTests
         {
             string written = Path.Combine(root, "written");
             string name = "parquet_" + Guid.NewGuid().ToString("N");
-            LocalSpark.Run("query", written, $"""
+            // One command: the table is in the catalog of the Spark process that made it, and the pool may hand a
+            // later command to another one. Dropping it leaves the files: the table is external.
+            LocalSpark.Run("statements", $"""
                 CREATE TABLE {name} USING parquet PARTITIONED BY (p) LOCATION '{written}' AS
                 SELECT id, CAST(id AS STRING) AS s, map('k', id) AS m, array(id, NULL) AS a, named_struct('x', id) AS st,
                        TIMESTAMP '2021-03-05 04:00:00' + make_interval(0, 0, 0, 0, 0, 0, id) AS ts, CAST(id AS DECIMAL(5, 2)) AS d,
                        CASE WHEN id = 3 THEN NULL ELSE CONCAT('a b/', id % 2) END AS p
                 FROM range(4)
-                """);
-            LocalSpark.Run("query", written, $"DROP TABLE {name}"); // the files stay: the table is external
+                """, $"DROP TABLE {name}");
             string bySpark = Path.Combine(root, "bySpark"), byUs = Path.Combine(root, "byUs");
             Copy(written, bySpark);
             Copy(written, byUs);
