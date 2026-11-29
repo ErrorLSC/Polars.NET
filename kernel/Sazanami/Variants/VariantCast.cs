@@ -110,7 +110,7 @@ internal static class VariantCast
                 result = v.GetFloat(); // widened exactly: 1.1f is 1.100000023841858
                 return true;
             case VariantKind.Decimal4 or VariantKind.Decimal8 or VariantKind.Decimal16:
-                result = double.Parse(DecimalText(v.GetDecimal(out int scale), scale, strip: false), CultureInfo.InvariantCulture);
+                result = double.Parse(DecimalBytes(v, stackalloc byte[JavaNumbers.MaxDecimalBytes]), CultureInfo.InvariantCulture);
                 return true;
             case VariantKind.String:
                 return TryParseFloating(Trimmed(v), out result);
@@ -141,7 +141,7 @@ internal static class VariantCast
                 result = v.GetInt64(); // rounded once, as Java's long to float
                 return true;
             case VariantKind.Decimal4 or VariantKind.Decimal8 or VariantKind.Decimal16:
-                result = float.Parse(DecimalText(v.GetDecimal(out int scale), scale, strip: false), CultureInfo.InvariantCulture);
+                result = float.Parse(DecimalBytes(v, stackalloc byte[JavaNumbers.MaxDecimalBytes]), CultureInfo.InvariantCulture);
                 return true;
         }
         if (!TryDouble(v, out double d)) return false;
@@ -273,18 +273,11 @@ internal static class VariantCast
     }
 
     /// <summary>A decimal's text: all digits, no exponent; with <paramref name="strip"/> no zeros at the end of the fraction.</summary>
-    internal static string DecimalText(Int128 unscaled, int scale, bool strip)
-    {
-        string digits = Int128.Abs(unscaled).ToString(CultureInfo.InvariantCulture);
-        if (scale > 0)
-        {
-            digits = digits.PadLeft(scale + 1, '0');
-            string fraction = digits[^scale..];
-            if (strip) fraction = fraction.TrimEnd('0');
-            digits = fraction.Length == 0 ? digits[..^scale] : digits[..^scale] + "." + fraction;
-        }
-        return unscaled < 0 && digits.Any(static c => c is not ('0' or '.')) ? "-" + digits : digits;
-    }
+    internal static string DecimalText(Int128 unscaled, int scale, bool strip) => JavaNumbers.Decimal(unscaled, scale, strip);
+
+    // A decimal variant's digits (scale kept) in the room given.
+    private static ReadOnlySpan<byte> DecimalBytes(in VariantValue v, Span<byte> room) =>
+        room[..JavaNumbers.Decimal(v.GetDecimal(out int scale), scale, strip: false, room)];
 
     // ---- text and bytes ----------------------------------------------------------------------------------------------
 
@@ -299,7 +292,9 @@ internal static class VariantCast
                 Write(output, v.GetBytes());
                 return true;
             case VariantKind.Binary:
-                Write(output, Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(v.GetBytes()))); // invalid sequences replaced, as Java's new String does
+                ReadOnlySpan<byte> bytes = v.GetBytes();
+                if (System.Text.Unicode.Utf8.IsValid(bytes)) Write(output, bytes);
+                else Write(output, Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(bytes))); // invalid sequences replaced, as Java's new String does
                 return true;
             case VariantKind.Boolean:
                 Write(output, v.GetBoolean() ? "true"u8 : "false"u8);
@@ -309,25 +304,25 @@ internal static class VariantCast
                 output.Advance(digits);
                 return true;
             case VariantKind.Double:
-                Write(output, JavaNumbers.Double(v.GetDouble()));
+                output.Advance(JavaNumbers.Double(v.GetDouble(), output.GetSpan(JavaNumbers.MaxBytes)));
                 return true;
             case VariantKind.Float:
-                Write(output, JavaNumbers.Float(v.GetFloat()));
+                output.Advance(JavaNumbers.Float(v.GetFloat(), output.GetSpan(JavaNumbers.MaxBytes)));
                 return true;
             case VariantKind.Decimal4 or VariantKind.Decimal8 or VariantKind.Decimal16:
-                Write(output, DecimalText(v.GetDecimal(out int scale), scale, strip: true));
+                output.Advance(JavaNumbers.Decimal(v.GetDecimal(out int scale), scale, strip: true, output.GetSpan(JavaNumbers.MaxDecimalBytes)));
                 return true;
             case VariantKind.Date:
-                Write(output, JavaTime.Date(v.GetDate()));
+                output.Advance(JavaTime.Date(v.GetDate(), output.GetSpan(JavaTime.MaxBytes)));
                 return true;
             case VariantKind.Timestamp or VariantKind.TimestampNtz:
-                Write(output, JavaTime.DateTime(v.GetTemporal()));
+                output.Advance(JavaTime.DateTime(v.GetTemporal(), output.GetSpan(JavaTime.MaxBytes)));
                 return true;
             case VariantKind.TimestampNanos or VariantKind.TimestampNtzNanos:
-                Write(output, JavaTime.DateTimeNanos(v.GetTemporal()));
+                output.Advance(JavaTime.DateTimeNanos(v.GetTemporal(), output.GetSpan(JavaTime.MaxBytes)));
                 return true;
             case VariantKind.Time:
-                Write(output, JavaTime.Time(v.GetTemporal()));
+                output.Advance(JavaTime.Time(v.GetTemporal(), output.GetSpan(JavaTime.MaxBytes)));
                 return true;
             case VariantKind.Uuid:
                 v.GetUuid().TryFormat(output.GetSpan(36), out int written, "D");

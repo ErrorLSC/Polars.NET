@@ -1,8 +1,9 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Buffers.Text;
 using System.Globalization;
-using System.Numerics;
 using System.Text;
+using Kaminari.Sazanami.Buffers;
 
 namespace Kaminari.Sazanami.Variants;
 
@@ -22,7 +23,7 @@ public static class VariantJson
     /// <exception cref="InvalidDataException">The bytes do not follow the encoding.</exception>
     public static string ToJson(ReadOnlySpan<byte> metadata, ReadOnlySpan<byte> value)
     {
-        var buffer = new ArrayBufferWriter<byte>(value.Length * 2 + 16);
+        using var buffer = new NativeBufferWriter(value.Length * 2 + 16); // the text in native memory: the string the one copy
         Write(metadata, value, buffer);
         return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
@@ -119,6 +120,7 @@ public static class VariantJson
         static void Scalar(ReadOnlySpan<byte> value, int type, IBufferWriter<byte> output)
         {
             ReadOnlySpan<byte> data = value[1..];
+            Span<byte> temporal = stackalloc byte[JavaTime.MaxBytes];
             switch (type)
             {
                 case Null:
@@ -131,60 +133,69 @@ public static class VariantJson
                     Raw(output, "false"u8);
                     break;
                 case Int8:
-                    Text(output, ((sbyte)data[0]).ToString(CultureInfo.InvariantCulture));
+                    Integer(output, (sbyte)data[0]);
                     break;
                 case Int16:
-                    Text(output, BinaryPrimitives.ReadInt16LittleEndian(data).ToString(CultureInfo.InvariantCulture));
+                    Integer(output, BinaryPrimitives.ReadInt16LittleEndian(data));
                     break;
                 case Int32:
-                    Text(output, BinaryPrimitives.ReadInt32LittleEndian(data).ToString(CultureInfo.InvariantCulture));
+                    Integer(output, BinaryPrimitives.ReadInt32LittleEndian(data));
                     break;
                 case Int64:
-                    Text(output, BinaryPrimitives.ReadInt64LittleEndian(data).ToString(CultureInfo.InvariantCulture));
+                    Integer(output, BinaryPrimitives.ReadInt64LittleEndian(data));
                     break;
                 case Double:
                 {
                     double d = BinaryPrimitives.ReadDoubleLittleEndian(data);
-                    Number(output, JavaNumbers.Double(d), double.IsFinite(d));
+                    if (!double.IsFinite(d)) Raw(output, "\""u8); // Spark quotes NaN and the infinities
+                    output.Advance(JavaNumbers.Double(d, output.GetSpan(JavaNumbers.MaxBytes)));
+                    if (!double.IsFinite(d)) Raw(output, "\""u8);
                     break;
                 }
                 case Float:
                 {
                     float f = BinaryPrimitives.ReadSingleLittleEndian(data);
-                    Number(output, JavaNumbers.Float(f), float.IsFinite(f));
+                    if (!float.IsFinite(f)) Raw(output, "\""u8);
+                    output.Advance(JavaNumbers.Float(f, output.GetSpan(JavaNumbers.MaxBytes)));
+                    if (!float.IsFinite(f)) Raw(output, "\""u8);
                     break;
                 }
                 case Decimal4:
-                    Text(output, PlainDecimal(BinaryPrimitives.ReadInt32LittleEndian(data[1..]), data[0]));
+                    output.Advance(JavaNumbers.Decimal(BinaryPrimitives.ReadInt32LittleEndian(data[1..]), data[0], strip: true, output.GetSpan(JavaNumbers.MaxDecimalBytes)));
                     break;
                 case Decimal8:
-                    Text(output, PlainDecimal(BinaryPrimitives.ReadInt64LittleEndian(data[1..]), data[0]));
+                    output.Advance(JavaNumbers.Decimal(BinaryPrimitives.ReadInt64LittleEndian(data[1..]), data[0], strip: true, output.GetSpan(JavaNumbers.MaxDecimalBytes)));
                     break;
                 case Decimal16:
-                    Text(output, PlainDecimal(new BigInteger(data.Slice(1, 16), isUnsigned: false, isBigEndian: false), data[0]));
+                    output.Advance(JavaNumbers.Decimal(BinaryPrimitives.ReadInt128LittleEndian(data[1..]), data[0], strip: true, output.GetSpan(JavaNumbers.MaxDecimalBytes)));
                     break;
                 case Date:
-                    Quoted(output, JavaTime.Date(BinaryPrimitives.ReadInt32LittleEndian(data)));
+                    Temporal(output, temporal[..JavaTime.Date(BinaryPrimitives.ReadInt32LittleEndian(data), temporal)], offset: false);
                     break;
                 case Timestamp:
-                    Quoted(output, JavaTime.DateTime(BinaryPrimitives.ReadInt64LittleEndian(data)) + "+00:00");
+                    Temporal(output, temporal[..JavaTime.DateTime(BinaryPrimitives.ReadInt64LittleEndian(data), temporal)], offset: true);
                     break;
                 case TimestampNtz:
-                    Quoted(output, JavaTime.DateTime(BinaryPrimitives.ReadInt64LittleEndian(data)));
+                    Temporal(output, temporal[..JavaTime.DateTime(BinaryPrimitives.ReadInt64LittleEndian(data), temporal)], offset: false);
                     break;
                 case Time:
-                    Quoted(output, JavaTime.Time(BinaryPrimitives.ReadInt64LittleEndian(data)));
+                    Temporal(output, temporal[..JavaTime.Time(BinaryPrimitives.ReadInt64LittleEndian(data), temporal)], offset: false);
                     break;
                 case TimestampNanos:
-                    Quoted(output, JavaTime.DateTimeNanos(BinaryPrimitives.ReadInt64LittleEndian(data)) + "+00:00");
+                    Temporal(output, temporal[..JavaTime.DateTimeNanos(BinaryPrimitives.ReadInt64LittleEndian(data), temporal)], offset: true);
                     break;
                 case TimestampNtzNanos:
-                    Quoted(output, JavaTime.DateTimeNanos(BinaryPrimitives.ReadInt64LittleEndian(data)));
+                    Temporal(output, temporal[..JavaTime.DateTimeNanos(BinaryPrimitives.ReadInt64LittleEndian(data), temporal)], offset: false);
                     break;
                 case Binary:
                 {
                     int length = BinaryPrimitives.ReadInt32LittleEndian(data);
-                    Quoted(output, Convert.ToBase64String(data.Slice(4, length)));
+                    ReadOnlySpan<byte> bytes = data.Slice(4, length);
+                    Span<byte> room = output.GetSpan(Base64.GetMaxEncodedToUtf8Length(length) + 2);
+                    room[0] = (byte)'"';
+                    Base64.EncodeToUtf8(bytes, room[1..], out _, out int written);
+                    room[1 + written] = (byte)'"';
+                    output.Advance(written + 2);
                     break;
                 }
                 case String:
@@ -194,32 +205,39 @@ public static class VariantJson
                     break;
                 }
                 case Uuid:
-                    Quoted(output, new Guid(data[..16], bigEndian: true).ToString("D"));
+                {
+                    Span<byte> room = output.GetSpan(38);
+                    room[0] = (byte)'"';
+                    new Guid(data[..16], bigEndian: true).TryFormat(room[1..], out int written, "D");
+                    room[1 + written] = (byte)'"';
+                    output.Advance(written + 2);
                     break;
+                }
                 default:
                     throw new InvalidDataException($"The variant primitive type {type} is not supported.");
             }
         }
 
-        // A number, or its text quoted when it is not finite (Spark's rendering of NaN and the infinities).
-        static void Number(IBufferWriter<byte> output, string text, bool finite)
+        static void Integer(IBufferWriter<byte> output, long value)
         {
-            if (finite) Text(output, text);
-            else Quoted(output, text);
+            value.TryFormat(output.GetSpan(20), out int written, default, CultureInfo.InvariantCulture);
+            output.Advance(written);
         }
 
-        // A decimal as Spark renders it: Java's BigDecimal.stripTrailingZeros().toPlainString(), every digit, no
-        // exponent, no zeros at the end of the fraction (no point when none is left).
-        static string PlainDecimal(BigInteger unscaled, int scale)
+        // A date or time quoted, with Spark's "+00:00" after an instant.
+        static void Temporal(IBufferWriter<byte> output, ReadOnlySpan<byte> text, bool offset)
         {
-            string digits = BigInteger.Abs(unscaled).ToString(CultureInfo.InvariantCulture);
-            if (scale > 0)
+            Span<byte> room = output.GetSpan(text.Length + 8);
+            room[0] = (byte)'"';
+            text.CopyTo(room[1..]);
+            int at = 1 + text.Length;
+            if (offset)
             {
-                digits = digits.PadLeft(scale + 1, '0');
-                string fraction = digits[^scale..].TrimEnd('0');
-                digits = fraction.Length == 0 ? digits[..^scale] : digits[..^scale] + "." + fraction;
+                "+00:00"u8.CopyTo(room[at..]);
+                at += 6;
             }
-            return unscaled.Sign < 0 && digits.Any(c => c is not ('0' or '.')) ? "-" + digits : digits;
+            room[at++] = (byte)'"';
+            output.Advance(at);
         }
     }
 
@@ -264,19 +282,6 @@ public static class VariantJson
     }
 
     private static ReadOnlySpan<byte> HexDigits => "0123456789ABCDEF"u8;
-
-    private static void Quoted(IBufferWriter<byte> output, string text)
-    {
-        Raw(output, "\""u8);
-        Text(output, text);
-        Raw(output, "\""u8);
-    }
-
-    private static void Text(IBufferWriter<byte> output, string text)
-    {
-        Span<byte> span = output.GetSpan(Encoding.UTF8.GetMaxByteCount(text.Length));
-        output.Advance(Encoding.UTF8.GetBytes(text, span));
-    }
 
     private static void Raw(IBufferWriter<byte> output, ReadOnlySpan<byte> bytes)
     {
