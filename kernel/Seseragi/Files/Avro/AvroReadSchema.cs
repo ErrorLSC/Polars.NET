@@ -109,8 +109,11 @@ internal static class AvroReadSchema
             };
         }
 
-        StructType Record(AvroRecordSchema record)
+        IArrowType Record(AvroRecordSchema record)
         {
+            // A record without fields (Iceberg's partition tuple of an unpartitioned table): Apache.Arrow has no struct
+            // of no fields, and the record holds nothing (it takes no bytes): a null column.
+            if (record.Fields.Count == 0) return NullType.Default;
             if (!inProgress.Add(record))
                 throw new NotSupportedException(
                     $"The Avro record '{record.FullName}' is recursive, which Arrow cannot represent; project it away to read the other columns.");

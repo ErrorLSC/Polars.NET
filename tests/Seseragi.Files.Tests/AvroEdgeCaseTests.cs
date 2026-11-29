@@ -167,6 +167,33 @@ public class AvroEdgeCaseTests
     }
 
     [Fact]
+    public async Task A_record_without_fields_reads_as_nulls()
+    {
+        // Iceberg's partition tuple of an unpartitioned table: {"type":"record","name":"r102","fields":[]} beside other
+        // fields. It takes no bytes; Apache.Arrow has no struct of no fields, so it reads as a null column.
+        const string schema = """
+            {"type":"record","name":"r","fields":[
+              {"name":"a","type":"long","field-id":1},
+              {"name":"partition","type":{"type":"record","name":"r102","fields":[]},"field-id":102},
+              {"name":"z","type":"string","field-id":3}]}
+            """;
+        var rows = new Bytes().Long(7).Long(2).Raw("hi"u8.ToArray()).Long(-1).Long(0);
+        byte[] file = Container(schema, [(2, [.. rows.Data])]);
+        await using (var reader = AvroReader.Open(file))
+        {
+            Field partition = reader.Schema.GetFieldByName("partition");
+            Assert.IsType<NullType>(partition.DataType);
+            Assert.Equal("102", partition.Metadata["PARQUET:field_id"]);
+        }
+        Assert.Equal(["7 | null | \"hi\"", "-1 | null | \"\""], await Read(file));
+        Assert.Equal(["\"hi\"", "\"\""], await Read(file, new() { Columns = ["z"] }));
+        // Resolved against a reader schema (by name and by field id): the same.
+        AvroSchema given = AvroSchema.Parse(schema);
+        Assert.Equal(["7 | null | \"hi\"", "-1 | null | \"\""], await Read(file, new() { ReaderSchema = given }));
+        Assert.Equal(["7 | null | \"hi\"", "-1 | null | \"\""], await Read(file, new() { ReaderSchema = given, FieldMatching = AvroFieldMatching.ByFieldId }));
+    }
+
+    [Fact]
     public async Task Missing_codec_means_null()
     {
         var file = Container(ArrayMapSchema, [(2, NegativeBlockRows())], includeCodec: false);

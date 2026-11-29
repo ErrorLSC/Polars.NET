@@ -200,6 +200,12 @@ public abstract record DatasetFile(string Path, long? Size = null, IReadOnlyDict
 {
     /// <summary>The file as the store listed it (its version, when the listing tells one): what a footer cache checks.</summary>
     internal StoredFile? Listed { get; init; }
+
+    /// <summary>
+    /// Rows of this file left out by their key values (Iceberg's equality deletes), after its rows are converted to
+    /// the dataset's columns; null leaves none out. Parquet datasets apply it.
+    /// </summary>
+    internal RowExclusion? Exclude { get; init; }
 }
 
 /// <summary>Whether the <c>key=value</c> directories of a dataset's paths give partition columns.</summary>

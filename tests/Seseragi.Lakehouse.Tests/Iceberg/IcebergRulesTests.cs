@@ -1,0 +1,282 @@
+using Kaminari.Seseragi.Files;
+using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
+
+namespace Seseragi.Lakehouse.Tests.Iceberg;
+
+/// <summary>
+/// The spec's rules where the corpus's writers never go: v1 metadata without partition field ids, refs or a current
+/// snapshot (-1); a version hint lagging the files; time travel at a commit's exact time; which delete files apply to
+/// which data files (sequence numbers equal or not, partitions, unpartitioned specs, referenced files, deletion
+/// vectors over position files); deletion vector blobs damaged; identity partition values of every temporal type.
+/// </summary>
+public sealed class IcebergRulesTests
+{
+    private static TableMetadata Parse(string json) => MetadataParser.Parse(System.Text.Encoding.UTF8.GetBytes(json));
+
+    private const string V1Schema = """
+        "schema": {"type": "struct", "fields": [{"id": 1, "name": "a", "required": false, "type": "int"}, {"id": 2, "name": "d", "required": false, "type": "date"}]},
+        "partition-spec": [{"name": "a_bucket", "transform": "bucket[4]", "source-id": 1}, {"name": "d", "transform": "identity", "source-id": 2}]
+        """;
+
+    [Fact]
+    public void V1MetadataWithoutIdsRefsOrSnapshots()
+    {
+        TableMetadata none = Parse($$"""{"format-version": 1, "location": "file:/t", "last-updated-ms": 1, "last-column-id": 2, {{V1Schema}}, "current-snapshot-id": -1}""");
+        Assert.Null(none.CurrentSnapshotId);
+        Assert.Empty(none.Refs);
+        Assert.Equal([1000, 1001], none.Spec(0).Fields.Select(f => f.FieldId));
+        Assert.Equal(1001, none.LastPartitionId);
+        Assert.Equal(0, none.CurrentSchemaId);
+
+        TableMetadata one = Parse($$"""
+            {"format-version": 1, "location": "file:/t", "last-updated-ms": 1, "last-column-id": 2, {{V1Schema}}, "current-snapshot-id": 5,
+             "snapshots": [{"snapshot-id": 5, "timestamp-ms": 10, "manifests": ["file:/t/m.avro"]}]}
+            """);
+        Assert.Equal(5, one.Refs["main"].SnapshotId);
+        Assert.False(one.Refs["main"].IsTag);
+        Assert.Equal(0, one.CurrentSnapshot!.SequenceNumber); // v1: no sequence numbers
+        Assert.Equal(["file:/t/m.avro"], one.CurrentSnapshot.Manifests!);
+    }
+
+    [Fact]
+    public void ALaggingHintIsFollowedToTheLastVersionThatFollowsIt()
+    {
+        string copy = Directory.CreateTempSubdirectory("iceberg-hint-").FullName;
+        string metadata = Path.Combine(copy, "metadata");
+        Directory.CreateDirectory(metadata);
+        foreach (string f in Directory.GetFiles(Path.Combine(IcebergCorpus.Root, "warehouse/db/travel_v2/metadata")))
+            File.Copy(f, Path.Combine(metadata, Path.GetFileName(f)));
+        int last = Directory.GetFiles(metadata, "v*.metadata.json").Length;
+        Assert.True(last >= 5);
+        File.WriteAllText(Path.Combine(metadata, "version-hint.text"), "2");
+        Assert.Equal($"metadata/v{last}.metadata.json", MetadataFiles.Load(new LocalFileSystem(copy)).Path);
+        // Versions must follow each other: with v4 gone, the hint's v2 is followed to v3 only (not the highest).
+        File.Delete(Path.Combine(metadata, "v4.metadata.json"));
+        Assert.Equal("metadata/v3.metadata.json", MetadataFiles.Load(new LocalFileSystem(copy)).Path);
+    }
+
+    [Fact]
+    public void TimeTravelAtACommitsTimeReadsThatCommit()
+    {
+        TableMetadata m = MetadataFiles.Load(IcebergCorpus.Storage("travel_v2")).Metadata;
+        for (int i = 0; i < m.SnapshotLog.Count; i++)
+        {
+            SnapshotLogEntry e = m.SnapshotLog[i];
+            Assert.Equal(e.SnapshotId, TableScan.Choose(m, new SnapshotSelector(AsOfMs: e.TimestampMs)).Item1!.SnapshotId);
+            if (i > 0) Assert.Equal(m.SnapshotLog[i - 1].SnapshotId, TableScan.Choose(m, new SnapshotSelector(AsOfMs: e.TimestampMs - 1)).Item1!.SnapshotId);
+        }
+        Assert.Throws<IcebergException>(() => TableScan.Choose(m, new SnapshotSelector(AsOfMs: m.SnapshotLog[0].TimestampMs - 1)));
+        // Tags read their snapshot's schema, branches the current one.
+        Assert.True(TableScan.Choose(m, new SnapshotSelector(Reference: "t1")).Item2);
+        Assert.False(TableScan.Choose(m, new SnapshotSelector(Reference: "b1")).Item2);
+    }
+
+    // ------------------------------------------------------------------ which deletes apply
+
+    private static readonly TableMetadata TwoSpecs = Parse("""
+        {"format-version": 2, "table-uuid": "u", "location": "file:/t", "last-sequence-number": 9, "last-updated-ms": 1, "last-column-id": 2,
+         "schemas": [{"schema-id": 0, "type": "struct", "fields": [{"id": 1, "name": "a", "required": false, "type": "int"}, {"id": 2, "name": "x", "required": false, "type": "float"}]}],
+         "current-schema-id": 0, "default-spec-id": 1, "last-partition-id": 1001,
+         "partition-specs": [{"spec-id": 0, "fields": []}, {"spec-id": 1, "fields": [{"source-id": 1, "field-id": 1000, "name": "a", "transform": "identity"}]},
+                             {"spec-id": 2, "fields": [{"source-id": 2, "field-id": 1001, "name": "x", "transform": "identity"}]}]}
+        """);
+
+    private static ContentFile Content(string path, FileContent content, int spec, object?[] partition, long seq, string? referenced = null, string format = "PARQUET") => new()
+    {
+        Status = EntryStatus.Added, DataSequenceNumber = seq, FileSequenceNumber = seq, Content = content, FilePath = path, FileFormat = format, SpecId = spec,
+        Partition = partition, RecordCount = 10, FileSizeInBytes = 100, ReferencedDataFile = referenced,
+    };
+
+    [Fact]
+    public void EqualityDeletesApplyToOlderDataOfTheirPartitionOrToAllWhenUnpartitioned()
+    {
+        ContentFile data = Content("a", FileContent.Data, 1, [1], 5);
+        List<ContentFile> deletes =
+        [
+            Content("e-same-seq", FileContent.EqualityDeletes, 1, [1], 5),     // same commit: not applied
+            Content("e-later", FileContent.EqualityDeletes, 1, [1], 6),
+            Content("e-other-partition", FileContent.EqualityDeletes, 1, [2], 9),
+            Content("e-global", FileContent.EqualityDeletes, 0, [], 9),        // unpartitioned spec: every partition
+            Content("e-older", FileContent.EqualityDeletes, 1, [1], 4),
+        ];
+        ScanTask task = TableScan.Assign(TwoSpecs, [data], deletes).Single();
+        Assert.Equal(["e-later", "e-global"], task.EqualityDeletes.Select(d => d.FilePath));
+    }
+
+    [Fact]
+    public void PositionDeletesApplyToDataOfTheirPartitionNoNewerThanThem()
+    {
+        ContentFile data = Content("a", FileContent.Data, 1, [1], 5);
+        List<ContentFile> deletes =
+        [
+            Content("p-same-seq", FileContent.PositionDeletes, 1, [1], 5),     // same commit: applied
+            Content("p-older", FileContent.PositionDeletes, 1, [1], 4),
+            Content("p-for-b", FileContent.PositionDeletes, 1, [1], 6, referenced: "b"),
+            Content("p-for-a", FileContent.PositionDeletes, 1, [1], 6, referenced: "a"),
+            Content("p-other-partition", FileContent.PositionDeletes, 1, [2], 6),
+            Content("p-unpartitioned", FileContent.PositionDeletes, 0, [], 6), // position deletes are never global
+        ];
+        ScanTask task = TableScan.Assign(TwoSpecs, [data], deletes).Single();
+        Assert.Equal(["p-same-seq", "p-for-a"], task.PositionDeletes.Select(d => d.FilePath));
+        Assert.Null(task.DeletionVector);
+    }
+
+    [Fact]
+    public void ADeletionVectorReplacesPositionDeleteFiles()
+    {
+        ContentFile data = Content("a", FileContent.Data, 1, [1], 5);
+        ContentFile position = Content("p", FileContent.PositionDeletes, 1, [1], 6);
+        ContentFile vector = Content("v.puffin", FileContent.PositionDeletes, 1, [1], 7, referenced: "a", format: "PUFFIN");
+        ScanTask task = TableScan.Assign(TwoSpecs, [data], [position, vector]).Single();
+        Assert.Same(vector, task.DeletionVector);
+        Assert.Empty(task.PositionDeletes);
+        // A vector older than the data file does not apply: the position file does.
+        ContentFile old = Content("old.puffin", FileContent.PositionDeletes, 1, [1], 4, referenced: "a", format: "PUFFIN");
+        ScanTask later = TableScan.Assign(TwoSpecs, [data], [position, old]).Single();
+        Assert.Null(later.DeletionVector);
+        Assert.Equal(["p"], later.PositionDeletes.Select(d => d.FilePath));
+    }
+
+    [Fact]
+    public void FloatPartitionsAreEqualByTheirBitsWithNaNNormalized()
+    {
+        ContentFile data = Content("a", FileContent.Data, 2, [float.NaN], 5);
+        ContentFile otherNaN = Content("e", FileContent.EqualityDeletes, 2, [BitConverter.Int32BitsToSingle(unchecked((int)0xFFC00001))], 6);
+        ContentFile negativeZero = Content("z", FileContent.EqualityDeletes, 2, [-0.0f], 6);
+        Assert.Equal(["e"], TableScan.Assign(TwoSpecs, [data], [otherNaN, negativeZero]).Single().EqualityDeletes.Select(d => d.FilePath));
+        ContentFile zero = Content("b", FileContent.Data, 2, [0.0f], 5);
+        Assert.Empty(TableScan.Assign(TwoSpecs, [zero], [negativeZero]).Single().EqualityDeletes); // -0.0 is not 0.0 by bits
+    }
+
+    [Fact]
+    public void V1SnapshotsListingTheirManifestsInlineRead()
+    {
+        // types_v1 rewritten as a v1 writer without manifest lists writes it: each snapshot lists its manifests.
+        TableMetadata m = MetadataFiles.Load(IcebergCorpus.Storage("types_v1")).Metadata;
+        IReadOnlyList<ManifestFile> manifests = ManifestReader.ReadList(IcebergCorpus.Storage("types_v1"), m.CurrentSnapshot!.ManifestList!);
+        TableMetadata inline = m with { Snapshots = [.. m.Snapshots.Select(s => s.SnapshotId == m.CurrentSnapshotId
+            ? s with { ManifestList = null, Manifests = [.. manifests.Select(f => f.Path)] } : s)] };
+        Assert.Equal(0, ManifestReader.HeaderSpecId(IcebergCorpus.Storage("types_v1"), manifests[0].Path));
+        TableScan scan = TableScan.Plan(IcebergCorpus.Storage("types_v1"), inline);
+        Assert.Equal(TableScan.Plan(IcebergCorpus.Storage("types_v1"), m).Tasks.Select(t => t.File.FilePath).Order(),
+            scan.Tasks.Select(t => t.File.FilePath).Order());
+        Assert.All(scan.Tasks, t => Assert.Equal(0, t.File.DataSequenceNumber)); // v1: no sequence numbers
+    }
+
+    [Fact]
+    public void V3DataFilesInheritTheirFirstRowIds()
+    {
+        TableMetadata m = MetadataFiles.Load(IcebergCorpus.Storage("del_mor_v3")).Metadata;
+        IFileSystem storage = IcebergCorpus.Storage("del_mor_v3");
+        foreach (ManifestFile manifest in ManifestReader.ReadList(storage, m.CurrentSnapshot!.ManifestList!))
+        {
+            IReadOnlyList<ContentFile> files = ManifestReader.ReadEntries(storage, manifest);
+            if (manifest.Content == ManifestContent.Deletes) Assert.All(files, f => Assert.Null(f.FirstRowId)); // never for delete files
+            else Assert.All(files, f => Assert.NotNull(f.FirstRowId));
+        }
+        // The first snapshot's data files were added (first_row_id null in the entries): from the manifest's first row
+        // id, each starts where the files before it end.
+        ManifestFile added = ManifestReader.ReadList(storage, m.Snapshots[0].ManifestList!).Single(f => f.Content == ManifestContent.Data);
+        IReadOnlyList<ContentFile> entries = ManifestReader.ReadEntries(storage, added with { FirstRowId = 1000 });
+        long next = 1000;
+        foreach (ContentFile f in entries)
+        {
+            Assert.Equal(next, f.FirstRowId);
+            next += f.RecordCount;
+        }
+        Assert.Equal(added.FirstRowId, ManifestReader.ReadEntries(storage, added)[0].FirstRowId);
+    }
+
+    // ------------------------------------------------------------------ equality deletes refused
+
+    [Fact]
+    public void EqualityDeletesThatCannotBeAppliedAreRefused()
+    {
+        (TableScan scan, var opened) = IcebergReadTests.Open("eqdel_v2", SnapshotSelector.Current);
+        opened.Dispose();
+        ContentFile data = scan.Tasks[0].File;
+        ContentFile delete = scan.Tasks.SelectMany(t => t.EqualityDeletes).First();
+        using var deletes = new EqualityDeletes(scan, new Kaminari.Seseragi.Files.IO.LocalFileStore(), IcebergCorpus.Map);
+        IcebergException Refused(ContentFile d) => Assert.Throws<IcebergException>(() => deletes.For(new ScanTask(data, [], null, [d])));
+        Assert.Contains("deletes by field 99, which the table's schema read no longer has", Refused(delete with { EqualityIds = [99] }).Message);
+        Assert.Contains("names no equality columns", Refused(delete with { EqualityIds = [] }).Message);
+        Assert.Contains("is AVRO: this kernel reads Parquet delete files", Refused(delete with { FileFormat = "AVRO", FilePath = delete.FilePath + ".avro" }).Message);
+    }
+
+    // ------------------------------------------------------------------ deletion vector blobs
+
+    [Theory]
+    [InlineData("checksum", "fails its checksum")]
+    [InlineData("magic", "does not start with the magic number of deletion-vector-v1")]
+    [InlineData("length", "does not match its size")]
+    public void DamagedDeletionVectorsAreRefused(string damage, string message)
+    {
+        (TableScan scan, var dataset) = IcebergReadTests.Open("del_mor_v3", SnapshotSelector.Current);
+        dataset.Dispose();
+        ContentFile vector = scan.Tasks.First(t => t.DeletionVector is not null).DeletionVector!;
+        string copy = Path.Combine(Directory.CreateTempSubdirectory("iceberg-dv-").FullName, "v.puffin");
+        File.Copy(IcebergCorpus.Map(vector.FilePath), copy);
+        byte[] bytes = File.ReadAllBytes(copy);
+        int at = (int)vector.ContentOffset!.Value;
+        switch (damage)
+        {
+            case "checksum": bytes[at + 12] ^= 0x01; break;   // inside the bitmap
+            case "magic": bytes[at + 4] ^= 0xFF; break;
+            case "length": bytes[at + 3] ^= 0x01; break;
+        }
+        File.WriteAllBytes(copy, bytes);
+        var deletes = new PositionDeletes(new LocalFileSystem(Path.GetDirectoryName(copy)!));
+        var error = Assert.Throws<IcebergException>(() => deletes.ReadVector(vector with { FilePath = copy }));
+        Assert.Contains(message, error.Message);
+        // Undamaged, it reads.
+        using var bitmap = new PositionDeletes(IcebergCorpus.Storage("del_mor_v3")).ReadVector(vector);
+        Assert.True(bitmap.Cardinality > 0);
+    }
+
+    // ------------------------------------------------------------------ identity partition values as defaults
+
+    [Fact]
+    public void IdentityPartitionValuesOfEveryTemporalTypeAreExact()
+    {
+        IcebergSchema schema = Parse("""
+            {"format-version": 2, "table-uuid": "u", "location": "file:/t", "last-sequence-number": 0, "last-updated-ms": 1, "last-column-id": 6,
+             "schemas": [{"schema-id": 0, "type": "struct", "fields": [
+               {"id": 1, "name": "d", "required": false, "type": "date"}, {"id": 2, "name": "ts", "required": false, "type": "timestamp"},
+               {"id": 3, "name": "tz", "required": false, "type": "timestamptz"}, {"id": 4, "name": "ns", "required": false, "type": "timestamp_ns"},
+               {"id": 5, "name": "t", "required": false, "type": "time"}, {"id": 6, "name": "s", "required": false, "type": {"type": "struct", "fields": [
+                 {"id": 7, "name": "dec", "required": false, "type": "decimal(38, 10)"}]}}]}],
+             "current-schema-id": 0, "default-spec-id": 0, "last-partition-id": 1005, "partition-specs": [{"spec-id": 0, "fields": []}]}
+            """).CurrentSchema;
+        PartitionSpec spec = new(0, [.. new[] { 1, 2, 3, 4, 5, 7 }.Select((id, i) => new PartitionField([id], 1000 + i, $"p{i}", MetadataParser.ParseTransform("identity")))]);
+        long micros = 1_709_210_096_123_456; // 2024-02-29T12:34:56.123456
+        Int128 dec = Int128.Parse("-12345678901234567890123456789012345678");
+        ContentFile file = Content("f", FileContent.Data, 0, [19782, micros, micros, micros * 1000 + 789, 45_296_000_001L, new IcebergDecimal(dec, 10)], 1);
+        ColumnDefault[] defaults = [.. IcebergDefaults.Identity(file, spec, schema)];
+        Assert.Equal(new DateOnly(2024, 2, 29), defaults[0].Value);
+        Assert.Equal(new DateTime(2024, 2, 29, 12, 34, 56, DateTimeKind.Utc).AddTicks(1_234_560), defaults[1].Value);
+        Assert.Equal(new DateTimeOffset(2024, 2, 29, 12, 34, 56, TimeSpan.Zero).AddTicks(1_234_560), defaults[2].Value);
+        Assert.Equal("2024-02-29T12:34:56.123456789", defaults[3].Value);
+        Assert.Equal(new TimeSpan(0, 12, 34, 56).Add(TimeSpan.FromTicks(10)), defaults[4].Value);
+        Assert.Equal(["s", "dec"], defaults[5].Path);
+        Assert.Equal("-1234567890123456789012345678.9012345678", defaults[5].Value);
+    }
+
+    [Fact]
+    public void InitialDefaultsOfEveryKind()
+    {
+        static object? V(string json, IcebergType type) => IcebergDefaults.Value(json, type, "f").Value;
+        Assert.Equal("42", V("42", IcebergPrimitive.Long));
+        Assert.Equal(true, V("true", IcebergPrimitive.Boolean));
+        Assert.Equal(new byte[] { 0, 1, 0xFF }, V("\"0001ff\"", IcebergPrimitive.Binary));
+        Assert.Equal(Convert.FromHexString("f79c3e09677c4bbda4793f349cb785e7"), V("\"f79c3e09-677c-4bbd-a479-3f349cb785e7\"", IcebergPrimitive.Uuid));
+        Assert.Equal("2E+20", V("\"2E+20\"", new IcebergPrimitive(PrimitiveKind.Decimal, 21, -20)));
+        Assert.Same(ColumnDefault.Struct, V("{}", new IcebergStruct([])));
+        Assert.False(IcebergDefaults.Value("null", IcebergPrimitive.Int, "f").Has);
+        Assert.Contains("defaults of lists and maps", Assert.Throws<IcebergException>(() => V("[1]", new IcebergList(3, false, IcebergPrimitive.Int))).Message);
+        Assert.Contains("is not valid", Assert.Throws<IcebergException>(() => V("\"x\"", IcebergPrimitive.Int)).Message);
+    }
+}

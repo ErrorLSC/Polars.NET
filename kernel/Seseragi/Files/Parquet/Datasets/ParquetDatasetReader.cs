@@ -124,7 +124,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
         _made = Made(options, columns);
         _shape = new DatasetShape(dataset.Options, dataset.Partitions, dataset.PartitionField, columns, dataset.Files,
             options.Columns, options.ColumnPaths, options.Filter, options.FilterRows, options.RowIndexColumn, options.ViewTypes,
-            PathOf, static (message, inner) => new ParquetFormatException(message, inner), [.. _made.Select(static m => m.Made)]);
+            PathOf, static (message, inner) => new ParquetFormatException(message, inner), [.. _made.Select(static m => m.Made)], exclusions: true);
         _read = _shape.Read;
         Schema = _shape.Output;
         FiltersExactly = _shape.FiltersExactly;
@@ -358,7 +358,8 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
 
     private async ValueTask<long> CountRowsAsync(bool useAsync, CancellationToken cancellationToken)
     {
-        if ((_shape.RowFilter ?? _shape.PositionFilter) is { } filter) return await CountReadAsync(filter, useAsync, cancellationToken).ConfigureAwait(false);
+        if ((_shape.RowFilter ?? _shape.PositionFilter) is { } filter || _shape.HasExclusions)
+            return await CountReadAsync(_shape.RowFilter ?? _shape.PositionFilter, useAsync, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<ParquetDatasetFile> files = _dataset.Files;
         ParquetDatasetFile[] all = [.. files];
         var footers = new ParquetMetadata?[files.Count];
@@ -401,10 +402,13 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
             footer.Thrift is { } thrift ? thrift.RowGroups.Sum(g => Math.Max(0, g.NumRows)) : footer.RowGroups.Sum(g => Math.Max(0, g.RowCount));
     }
 
-    /// <summary>The rows a read delivers, counted by reading one column the filter reads (late materialization reads no other).</summary>
-    private async ValueTask<long> CountReadAsync(ScalarExpr filter, bool useAsync, CancellationToken cancellationToken)
+    /// <summary>
+    /// The rows a read delivers, counted by reading one column the filter reads (late materialization reads no other),
+    /// or any column (files leaving rows out by key read their keys too).
+    /// </summary>
+    private async ValueTask<long> CountReadAsync(ScalarExpr? filter, bool useAsync, CancellationToken cancellationToken)
     {
-        string? column = ScalarExprOps.collectColumns(filter).FirstOrDefault(FromFiles)
+        string? column = (filter is null ? null : ScalarExprOps.collectColumns(filter).FirstOrDefault(FromFiles))
             ?? _dataset.FileSchema.FieldsList.Select(f => f.Name).FirstOrDefault(FromFiles);
         var reader = new ParquetDatasetReader(_dataset, _options with { Columns = column is null ? null : [column], ColumnPaths = null, RowIndexColumn = null });
         long rows = 0;
@@ -481,7 +485,8 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
         }
         var (fileFilter, complete) = _shape.FileFilter(index, shape.Missing, shape.Dropped, shape.Has, positionsSelected);
 
-        bool after = FiltersExactly && _shape.FiltersAfter && !complete;
+        // Files leaving rows out by key are filtered after converting, their keys read with them.
+        bool after = FiltersExactly && _shape.FiltersAfter && !complete || _shape.Excludes(index);
         ParquetReader reader = Open(file, index, before, after ? null : remaining, shape, fileFilter, after, rows, shared);
         if (FiltersExactly && _shape.FiltersAfter && !after && !reader.FiltersExactly)
         {
@@ -738,7 +743,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
             Budget = new ReadBudget(threads, owner._options.InFlightBytes, (2 * leaves + 4) * owner.UnitsAhead, writesPastCaches: true,
                 owner.NewRequestGate());
             // MaxRows bounds the planning only when no row is filtered (the consumer cuts in any case).
-            _maxRows = !owner._options.FilterRows || owner._options.Filter is null ? owner._options.MaxRows : null;
+            _maxRows = (!owner._options.FilterRows || owner._options.Filter is null) && !owner._shape.HasExclusions ? owner._options.MaxRows : null;
             Limits = new OrderedUnitsLimits(owner.UnitsAhead, Budget.Bytes, owner.FilesInFlight, _maxRows, FewUnits: Budget.Threads);
         }
 

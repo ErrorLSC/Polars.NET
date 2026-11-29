@@ -1,0 +1,94 @@
+namespace Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+
+/// <summary>An Iceberg type (the table spec's "Schemas and Data Types").</summary>
+internal abstract record IcebergType;
+
+/// <summary>The primitive types of Iceberg.</summary>
+internal enum PrimitiveKind
+{
+    Unknown, Boolean, Int, Long, Float, Double, Decimal, Date, Time, Timestamp, TimestampTz, TimestampNs, TimestampTzNs,
+    String, Uuid, Fixed, Binary, Variant, Geometry, Geography,
+}
+
+/// <summary>A primitive type, with its parameters: a decimal's precision and scale, a fixed's length, a geospatial type's CRS (and edges).</summary>
+internal sealed record IcebergPrimitive(PrimitiveKind Kind, int Precision = 0, int Scale = 0, int Length = 0, string? Crs = null, string? Algorithm = null)
+    : IcebergType
+{
+    public static readonly IcebergPrimitive Boolean = new(PrimitiveKind.Boolean), Int = new(PrimitiveKind.Int), Long = new(PrimitiveKind.Long),
+        Float = new(PrimitiveKind.Float), Double = new(PrimitiveKind.Double), Date = new(PrimitiveKind.Date), Time = new(PrimitiveKind.Time),
+        Timestamp = new(PrimitiveKind.Timestamp), TimestampTz = new(PrimitiveKind.TimestampTz), TimestampNs = new(PrimitiveKind.TimestampNs),
+        TimestampTzNs = new(PrimitiveKind.TimestampTzNs), String = new(PrimitiveKind.String), Uuid = new(PrimitiveKind.Uuid),
+        Binary = new(PrimitiveKind.Binary), Variant = new(PrimitiveKind.Variant), UnknownType = new(PrimitiveKind.Unknown);
+
+    /// <summary>The type as the schema JSON names it (<c>decimal(9, 2)</c>, <c>fixed[16]</c>).</summary>
+    public override string ToString() => Kind switch
+    {
+        PrimitiveKind.Decimal => $"decimal({Precision}, {Scale})",
+        PrimitiveKind.Fixed => $"fixed[{Length}]",
+        PrimitiveKind.Geometry => Crs is null ? "geometry" : $"geometry({Crs})",
+        PrimitiveKind.Geography => Crs is null ? "geography" : Algorithm is null ? $"geography({Crs})" : $"geography({Crs}, {Algorithm})",
+        PrimitiveKind.TimestampTz => "timestamptz",
+        PrimitiveKind.TimestampNs => "timestamp_ns",
+        PrimitiveKind.TimestampTzNs => "timestamptz_ns",
+        _ => Kind.ToString().ToLowerInvariant(),
+    };
+}
+
+/// <summary>A struct: its fields, in order.</summary>
+internal sealed record IcebergStruct(IReadOnlyList<IcebergField> Fields) : IcebergType
+{
+    public override string ToString() => $"struct<{string.Join(", ", Fields)}>";
+}
+
+/// <summary>A list: its element's id, whether elements are required, and their type.</summary>
+internal sealed record IcebergList(int ElementId, bool ElementRequired, IcebergType Element) : IcebergType
+{
+    public override string ToString() => $"list<{Element}>";
+}
+
+/// <summary>A map: its key's id and type (keys are always required), its value's id, whether values are required, and their type.</summary>
+internal sealed record IcebergMap(int KeyId, IcebergType Key, int ValueId, bool ValueRequired, IcebergType Value) : IcebergType
+{
+    public override string ToString() => $"map<{Key}, {Value}>";
+}
+
+/// <summary>
+/// A field of a struct: its id, name, whether it is required, its type, its doc, and its defaults as the schema JSON
+/// writes them (JSON single values, Appendix D; null when not set).
+/// </summary>
+internal sealed record IcebergField(int Id, string Name, bool Required, IcebergType Type, string? Doc = null, string? InitialDefault = null,
+    string? WriteDefault = null)
+{
+    public override string ToString() => $"{Id}: {Name}: {(Required ? "required" : "optional")} {Type}";
+}
+
+/// <summary>A schema of the table: its id, its fields (a struct), and the fields identifying a row.</summary>
+internal sealed record IcebergSchema(int SchemaId, IcebergStruct Struct, IReadOnlyList<int> IdentifierFieldIds)
+{
+    public IReadOnlyList<IcebergField> Fields => Struct.Fields;
+
+    /// <summary>The field of id <paramref name="id"/> at any depth (through structs, lists and maps); null when none.</summary>
+    public IcebergField? FindField(int id) => Find(Struct, id);
+
+    private static IcebergField? Find(IcebergType type, int id)
+    {
+        switch (type)
+        {
+            case IcebergStruct s:
+                foreach (IcebergField f in s.Fields)
+                {
+                    if (f.Id == id) return f;
+                    if (Find(f.Type, id) is { } nested) return nested;
+                }
+                return null;
+            case IcebergList l:
+                return l.ElementId == id ? new IcebergField(l.ElementId, "element", l.ElementRequired, l.Element) : Find(l.Element, id);
+            case IcebergMap m:
+                if (m.KeyId == id) return new IcebergField(m.KeyId, "key", true, m.Key);
+                if (m.ValueId == id) return new IcebergField(m.ValueId, "value", m.ValueRequired, m.Value);
+                return Find(m.Key, id) ?? Find(m.Value, id);
+            default:
+                return null;
+        }
+    }
+}

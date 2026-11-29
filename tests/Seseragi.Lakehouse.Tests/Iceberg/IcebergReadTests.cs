@@ -1,0 +1,179 @@
+using System.Globalization;
+using System.Text.Json;
+using Apache.Arrow;
+using Kaminari.Seseragi.Files.IO;
+using Kaminari.Seseragi.Files.Parquet;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
+
+namespace Seseragi.Lakehouse.Tests.Iceberg;
+
+/// <summary>
+/// Rows read from the corpus's tables (data files by field id through Seseragi's Parquet datasets) against the rows
+/// Spark (or Iceberg's Java generic reader) reads: every case of every table without delete files (types of every
+/// kind, partition transforms, schema and partition evolution, time travel by snapshot, time, branch and tag, files
+/// without field ids, defaults, identity partition values a file lacks, pyiceberg's tables), the 200k-row table by its
+/// aggregates, and data files that are not Parquet refused.
+/// </summary>
+public sealed class IcebergReadTests
+{
+    /// <summary>The tables whose snapshots have delete files (read by the delete tests).</summary>
+    internal static readonly HashSet<string> WithDeletes = ["del_mor_v2", "del_mor_v3", "del_evolved_v2", "eqdel_v2", "eqdel_part_v2"];
+
+    private static readonly HashSet<string> Elsewhere = ["big_v2", "orcdata_v2", "avrodata_v2"];
+
+    public static TheoryData<string, string> Cases()
+    {
+        var data = new TheoryData<string, string>();
+        foreach (string table in IcebergCorpus.TableNames.Where(t => !WithDeletes.Contains(t) && !Elsewhere.Contains(t)))
+        {
+            foreach (JsonElement c in IcebergCorpus.Table(table).GetProperty("cases").EnumerateArray()) data.Add(table, c.GetProperty("name").GetString()!);
+        }
+        return data;
+    }
+
+    [Theory]
+    [MemberData(nameof(Cases))]
+    public void RowsAreSparks(string table, string @case)
+    {
+        (TableScan scan, List<string> rows, List<string> expected) = Read(table, @case);
+        Assert.All(scan.Tasks, t => Assert.True(t.PositionDeletes.Count == 0 && t.DeletionVector is null && t.EqualityDeletes.Count == 0));
+        Assert.Equal(CaseOf(table, @case).GetProperty("rows").GetInt32(), rows.Count);
+        Assert.Equal(expected, rows);
+    }
+
+    [Fact]
+    public void TheColumnsAreTheSnapshotsSchemas()
+    {
+        // Time travel reads a snapshot in its own schema (the column renamed later keeps its old name there).
+        foreach (string @case in (string[])["snapshot_0", "snapshot_2", "current"])
+        {
+            (TableScan scan, _, _) = Read("evolve_v2", @case);
+            string[] columns = [.. CaseOf("evolve_v2", @case).GetProperty("columns").EnumerateArray().Select(c => c.GetString()!)];
+            Assert.Equal(columns, scan.ArrowSchema.FieldsList.Select(f => f.Name));
+        }
+    }
+
+    [Fact]
+    public void TheLargeTableReadsAllItsRows()
+    {
+        JsonElement summary = JsonDocument.Parse(File.ReadAllText(Path.Combine(IcebergCorpus.Root, "expected/big_v2/summary.jsonl"))).RootElement;
+        (TableScan scan, Opened dataset) = Open("big_v2", SnapshotSelector.Current);
+        using (dataset)
+        {
+            Assert.True(scan.Tasks.Count >= 4);
+            long count = 0, sumId = 0, minId = long.MaxValue, maxId = long.MinValue, from1000 = 0, fromMar2 = 0;
+            decimal sumX = 0;
+            HashSet<string> distinct = [];
+            long marchSecond = (new DateTime(2024, 3, 2, 0, 0, 0, DateTimeKind.Utc).Ticks - DateTime.UnixEpoch.Ticks) / 10;
+            using var reader = dataset.OpenReader(new ParquetReadOptions { ViewTypes = false });
+            foreach (RecordBatch batch in reader.ReadBatches())
+            {
+                using (batch)
+                {
+                    var id = (Int64Array)batch.Column("id");
+                    var s = (StringArray)batch.Column("s");
+                    var x = (DoubleArray)batch.Column("x");
+                    var ts = (TimestampArray)batch.Column("ts");
+                    for (int r = 0; r < batch.Length; r++)
+                    {
+                        long v = id.GetValue(r)!.Value;
+                        count++;
+                        sumId += v;
+                        minId = Math.Min(minId, v);
+                        maxId = Math.Max(maxId, v);
+                        if (v is >= 1000 and <= 1999) from1000++;
+                        if (ts.Values[r] >= marchSecond) fromMar2++;
+                        distinct.Add(s.GetString(r));
+                        sumX += (decimal)x.GetValue(r)!.Value;
+                    }
+                }
+            }
+            Assert.Equal(summary.GetProperty("count").GetInt64(), count);
+            Assert.Equal(summary.GetProperty("sum_id").GetInt64(), sumId);
+            Assert.Equal((summary.GetProperty("min_id").GetInt64(), summary.GetProperty("max_id").GetInt64()), (minId, maxId));
+            Assert.Equal(summary.GetProperty("distinct_s").GetInt32(), distinct.Count);
+            Assert.Equal(summary.GetProperty("count_id_1000s").GetInt64(), from1000);
+            Assert.Equal(summary.GetProperty("count_ts_from_mar2").GetInt64(), fromMar2);
+            Assert.Equal(decimal.Parse(summary.GetProperty("sum_x").GetRawText(), CultureInfo.InvariantCulture), Math.Round(sumX, 6));
+        }
+    }
+
+    [Theory]
+    [InlineData("orcdata_v2", "ORC")]
+    [InlineData("avrodata_v2", "AVRO")]
+    public void DataFilesThatAreNotParquetAreRefused(string table, string format)
+    {
+        TableMetadata m = MetadataFiles.Load(IcebergCorpus.Storage(table)).Metadata;
+        TableScan scan = TableScan.Plan(IcebergCorpus.Storage(table), m);
+        var error = Assert.Throws<IcebergException>(() => scan.DatasetFiles(IcebergCorpus.Storage(table), new LocalFileStore(), IcebergCorpus.Map));
+        Assert.Contains($"is {format}: this kernel reads Iceberg tables whose data files are Parquet", error.Message);
+    }
+
+    [Fact]
+    public void SnapshotsThatDoNotExistAreNamed()
+    {
+        TableMetadata m = MetadataFiles.Load(IcebergCorpus.Storage("travel_v2")).Metadata;
+        IcebergException Fails(SnapshotSelector s) => Assert.Throws<IcebergException>(() => TableScan.Plan(IcebergCorpus.Storage("travel_v2"), m, s));
+        Assert.Contains("no snapshot 42", Fails(new SnapshotSelector(SnapshotId: 42)).Message);
+        Assert.Contains("no branch or tag 'nope'; it has 'b1', 'main', 't1'", Fails(new SnapshotSelector(Reference: "nope")).Message);
+        Assert.Contains("had no snapshot at 1970-01-01", Fails(new SnapshotSelector(AsOfMs: 0)).Message);
+        Assert.Throws<ArgumentException>(() => TableScan.Plan(IcebergCorpus.Storage("travel_v2"), m, new SnapshotSelector(SnapshotId: 1, Reference: "b1")));
+    }
+
+    // ------------------------------------------------------------------
+
+    internal static JsonElement CaseOf(string table, string @case) =>
+        IcebergCorpus.Table(table).GetProperty("cases").EnumerateArray().Single(c => c.GetProperty("name").GetString() == @case);
+
+    internal static SnapshotSelector SelectorOf(string table, string @case)
+    {
+        JsonElement read = CaseOf(table, @case).GetProperty("read");
+        return read.GetProperty("kind").GetString() switch
+        {
+            "current" => SnapshotSelector.Current,
+            "snapshot" => new SnapshotSelector(SnapshotId: read.GetProperty("value").GetInt64()),
+            "timestamp" => new SnapshotSelector(AsOfMs: read.GetProperty("value").GetInt64()),
+            "branch" or "tag" => new SnapshotSelector(Reference: read.GetProperty("value").GetString()),
+            var k => throw new InvalidOperationException(k),
+        };
+    }
+
+    /// <summary>A table's data files open as a dataset, with the equality delete keys they probe (disposed with it).</summary>
+    internal sealed class Opened(ParquetDataset dataset, ScanFiles files) : IDisposable
+    {
+        public ParquetDataset Dataset { get; } = dataset;
+
+        public ParquetDatasetReader OpenReader(ParquetReadOptions options) => Dataset.OpenReader(options);
+
+        public void Dispose()
+        {
+            Dataset.Dispose();
+            files.Dispose();
+        }
+    }
+
+    internal static (TableScan, Opened) Open(string table, SnapshotSelector selector)
+    {
+        TableMetadata m = MetadataFiles.Load(IcebergCorpus.Storage(table), IcebergCorpus.MetadataFile(table)).Metadata;
+        TableScan scan = TableScan.Plan(IcebergCorpus.Storage(table), m, selector);
+        var store = new LocalFileStore();
+        ScanFiles files = scan.DatasetFiles(IcebergCorpus.Storage(table), store, IcebergCorpus.Map);
+        return (scan, new Opened(ParquetDataset.Open(files.Files, scan.DatasetOptions(store)), files));
+    }
+
+    /// <summary>A case's rows as read and as expected, rendered (see <see cref="IcebergRows"/>).</summary>
+    internal static (TableScan Scan, List<string> Rows, List<string> Expected) Read(string table, string @case, bool views = true)
+    {
+        (TableScan scan, Opened dataset) = Open(table, SelectorOf(table, @case));
+        using (dataset)
+        {
+            using var reader = dataset.OpenReader(TableScan.ReadOptions(new ParquetReadOptions { ViewTypes = views }));
+            Apache.Arrow.Schema schema = reader.Schema;
+            List<string> rows = IcebergRows.Render(reader.ReadBatches());
+            string file = Path.Combine(IcebergCorpus.Root, CaseOf(table, @case).GetProperty("file").GetString()!);
+            return (scan, rows, IcebergRows.Expected(file, schema));
+        }
+    }
+}

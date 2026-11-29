@@ -1,0 +1,1703 @@
+{
+ "spark": "4.1.1",
+ "iceberg": "1.12.0",
+ "generated": "2026-11-29T06:48:20Z",
+ "tables": {
+  "types_v1": {
+   "format_version": 1,
+   "writer": "spark",
+   "notes": "every Spark primitive + nested; NaN, -0.0, +-Infinity, extremes, empty and null nested values",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 4,
+     "file": "expected/types_v1/current.jsonl",
+     "columns": [
+      "id",
+      "b",
+      "i",
+      "l",
+      "f",
+      "d",
+      "dec9",
+      "dec18",
+      "dec38",
+      "dt",
+      "ts",
+      "tsntz",
+      "s",
+      "bin",
+      "st",
+      "arr",
+      "arrst",
+      "m",
+      "mst"
+     ]
+    }
+   ]
+  },
+  "types_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "every Spark primitive + nested; NaN, -0.0, +-Infinity, extremes, empty and null nested values",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 4,
+     "file": "expected/types_v2/current.jsonl",
+     "columns": [
+      "id",
+      "b",
+      "i",
+      "l",
+      "f",
+      "d",
+      "dec9",
+      "dec18",
+      "dec38",
+      "dt",
+      "ts",
+      "tsntz",
+      "s",
+      "bin",
+      "st",
+      "arr",
+      "arrst",
+      "m",
+      "mst"
+     ]
+    }
+   ]
+  },
+  "types_v3": {
+   "format_version": 3,
+   "writer": "spark",
+   "notes": "every Spark primitive + nested; NaN, -0.0, +-Infinity, extremes, empty and null nested values",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 4,
+     "file": "expected/types_v3/current.jsonl",
+     "columns": [
+      "id",
+      "b",
+      "i",
+      "l",
+      "f",
+      "d",
+      "dec9",
+      "dec18",
+      "dec38",
+      "dt",
+      "ts",
+      "tsntz",
+      "s",
+      "bin",
+      "st",
+      "arr",
+      "arrst",
+      "m",
+      "mst"
+     ]
+    }
+   ]
+  },
+  "jtypes_v1": {
+   "format_version": 1,
+   "writer": "java",
+   "notes": "uuid, fixed(5), time(us) through the Java API; expected dumped with IcebergGenerics (Spark cannot SELECT uuid)",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 3,
+     "file": "expected/jtypes_v1/current.jsonl",
+     "columns": [
+      "id",
+      "u",
+      "fx",
+      "t"
+     ],
+     "encoding": "u = uuid text, fx = hex, t = java LocalTime text"
+    }
+   ]
+  },
+  "jtypes_v2": {
+   "format_version": 2,
+   "writer": "java",
+   "notes": "uuid, fixed(5), time(us) through the Java API; expected dumped with IcebergGenerics (Spark cannot SELECT uuid)",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 3,
+     "file": "expected/jtypes_v2/current.jsonl",
+     "columns": [
+      "id",
+      "u",
+      "fx",
+      "t"
+     ],
+     "encoding": "u = uuid text, fx = hex, t = java LocalTime text"
+    }
+   ]
+  },
+  "jtypes_v3": {
+   "format_version": 3,
+   "writer": "java",
+   "notes": "uuid, fixed(5), time(us) through the Java API; expected dumped with IcebergGenerics (Spark cannot SELECT uuid)",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 3,
+     "file": "expected/jtypes_v3/current.jsonl",
+     "columns": [
+      "id",
+      "u",
+      "fx",
+      "t"
+     ],
+     "encoding": "u = uuid text, fx = hex, t = java LocalTime text"
+    }
+   ]
+  },
+  "part_identity_v1": {
+   "format_version": 1,
+   "writer": "spark",
+   "notes": "PARTITIONED BY (identity(s), identity(dt)); 60 rows; bin null every 11th row",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 60,
+     "file": "expected/part_identity_v1/current.jsonl",
+     "columns": [
+      "id",
+      "l",
+      "s",
+      "dec",
+      "dt",
+      "ts",
+      "tsntz",
+      "bin"
+     ]
+    }
+   ]
+  },
+  "part_bucket_v1": {
+   "format_version": 1,
+   "writer": "spark",
+   "notes": "PARTITIONED BY (bucket(4, id), bucket(3, l), bucket(5, s), bucket(2, dec), bucket(3, dt), bucket(2, ts), bucket(2, bin)); 60 rows; bin null every 11th row",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 60,
+     "file": "expected/part_bucket_v1/current.jsonl",
+     "columns": [
+      "id",
+      "l",
+      "s",
+      "dec",
+      "dt",
+      "ts",
+      "tsntz",
+      "bin"
+     ]
+    }
+   ]
+  },
+  "part_truncate_v1": {
+   "format_version": 1,
+   "writer": "spark",
+   "notes": "PARTITIONED BY (truncate(10, id), truncate(1000, l), truncate(6, s), truncate(50, dec), truncate(2, bin)); 60 rows; bin null every 11th row",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 60,
+     "file": "expected/part_truncate_v1/current.jsonl",
+     "columns": [
+      "id",
+      "l",
+      "s",
+      "dec",
+      "dt",
+      "ts",
+      "tsntz",
+      "bin"
+     ]
+    }
+   ]
+  },
+  "part_time_v1": {
+   "format_version": 1,
+   "writer": "spark",
+   "notes": "PARTITIONED BY (years(dt), months(ts), days(tsntz)); 60 rows; bin null every 11th row",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 60,
+     "file": "expected/part_time_v1/current.jsonl",
+     "columns": [
+      "id",
+      "l",
+      "s",
+      "dec",
+      "dt",
+      "ts",
+      "tsntz",
+      "bin"
+     ]
+    }
+   ]
+  },
+  "part_hours_v1": {
+   "format_version": 1,
+   "writer": "spark",
+   "notes": "PARTITIONED BY (hours(ts)); 60 rows; bin null every 11th row",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 60,
+     "file": "expected/part_hours_v1/current.jsonl",
+     "columns": [
+      "id",
+      "l",
+      "s",
+      "dec",
+      "dt",
+      "ts",
+      "tsntz",
+      "bin"
+     ]
+    }
+   ]
+  },
+  "part_identity_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "PARTITIONED BY (identity(s), identity(dt)); 60 rows; bin null every 11th row",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 60,
+     "file": "expected/part_identity_v2/current.jsonl",
+     "columns": [
+      "id",
+      "l",
+      "s",
+      "dec",
+      "dt",
+      "ts",
+      "tsntz",
+      "bin"
+     ]
+    }
+   ]
+  },
+  "part_bucket_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "PARTITIONED BY (bucket(4, id), bucket(3, l), bucket(5, s), bucket(2, dec), bucket(3, dt), bucket(2, ts), bucket(2, bin)); 60 rows; bin null every 11th row",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 60,
+     "file": "expected/part_bucket_v2/current.jsonl",
+     "columns": [
+      "id",
+      "l",
+      "s",
+      "dec",
+      "dt",
+      "ts",
+      "tsntz",
+      "bin"
+     ]
+    }
+   ]
+  },
+  "part_truncate_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "PARTITIONED BY (truncate(10, id), truncate(1000, l), truncate(6, s), truncate(50, dec), truncate(2, bin)); 60 rows; bin null every 11th row",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 60,
+     "file": "expected/part_truncate_v2/current.jsonl",
+     "columns": [
+      "id",
+      "l",
+      "s",
+      "dec",
+      "dt",
+      "ts",
+      "tsntz",
+      "bin"
+     ]
+    }
+   ]
+  },
+  "part_time_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "PARTITIONED BY (years(dt), months(ts), days(tsntz)); 60 rows; bin null every 11th row",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 60,
+     "file": "expected/part_time_v2/current.jsonl",
+     "columns": [
+      "id",
+      "l",
+      "s",
+      "dec",
+      "dt",
+      "ts",
+      "tsntz",
+      "bin"
+     ]
+    }
+   ]
+  },
+  "part_hours_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "PARTITIONED BY (hours(ts)); 60 rows; bin null every 11th row",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 60,
+     "file": "expected/part_hours_v2/current.jsonl",
+     "columns": [
+      "id",
+      "l",
+      "s",
+      "dec",
+      "dt",
+      "ts",
+      "tsntz",
+      "bin"
+     ]
+    }
+   ]
+  },
+  "big_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "200k rows, days(ts) partitions, sorted by id within files, 4 inserts, metrics full on id/s; for file/row-group pruning",
+   "cases": [
+    {
+     "name": "summary",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 1,
+     "file": "expected/big_v2/summary.jsonl",
+     "columns": [
+      "count",
+      "sum_id",
+      "min_id",
+      "max_id",
+      "distinct_s",
+      "sum_x",
+      "min_ts",
+      "max_ts",
+      "count_id_1000s",
+      "count_ts_from_mar2"
+     ],
+     "summary": true
+    }
+   ]
+  },
+  "evolve_v1": {
+   "format_version": 1,
+   "writer": "spark",
+   "notes": "insert after each change: add column, rename column, rename nested field, widen int->bigint, float->double, decimal(9,2)->(18,2), move column first, drop column, re-add a column under the dropped name (new id: old values must not show), partition spec 0 -> identity(cat) -> + bucket(4, id) -> drop identity(cat) (v1: void)",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 5,
+     "file": "expected/evolve_v1/current.jsonl",
+     "columns": [
+      "added",
+      "id",
+      "category",
+      "f",
+      "dec",
+      "st",
+      "gone"
+     ]
+    },
+    {
+     "name": "snapshot_0",
+     "read": {
+      "kind": "snapshot",
+      "value": 2624622150567801528
+     },
+     "rows": 1,
+     "file": "expected/evolve_v1/snapshot_0.jsonl",
+     "columns": [
+      "id",
+      "cat",
+      "f",
+      "dec",
+      "st",
+      "gone"
+     ]
+    },
+    {
+     "name": "snapshot_1",
+     "read": {
+      "kind": "snapshot",
+      "value": 3377268528422348018
+     },
+     "rows": 2,
+     "file": "expected/evolve_v1/snapshot_1.jsonl",
+     "columns": [
+      "id",
+      "cat",
+      "f",
+      "dec",
+      "st",
+      "gone",
+      "added"
+     ]
+    },
+    {
+     "name": "snapshot_2",
+     "read": {
+      "kind": "snapshot",
+      "value": 333331777632601958
+     },
+     "rows": 3,
+     "file": "expected/evolve_v1/snapshot_2.jsonl",
+     "columns": [
+      "id",
+      "category",
+      "f",
+      "dec",
+      "st",
+      "gone",
+      "added"
+     ]
+    },
+    {
+     "name": "snapshot_3",
+     "read": {
+      "kind": "snapshot",
+      "value": 719004304989477927
+     },
+     "rows": 4,
+     "file": "expected/evolve_v1/snapshot_3.jsonl",
+     "columns": [
+      "added",
+      "id",
+      "category",
+      "f",
+      "dec",
+      "st"
+     ]
+    },
+    {
+     "name": "snapshot_4",
+     "read": {
+      "kind": "snapshot",
+      "value": 3825969409109453894
+     },
+     "rows": 5,
+     "file": "expected/evolve_v1/snapshot_4.jsonl",
+     "columns": [
+      "added",
+      "id",
+      "category",
+      "f",
+      "dec",
+      "st",
+      "gone"
+     ]
+    }
+   ]
+  },
+  "evolve_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "insert after each change: add column, rename column, rename nested field, widen int->bigint, float->double, decimal(9,2)->(18,2), move column first, drop column, re-add a column under the dropped name (new id: old values must not show), partition spec 0 -> identity(cat) -> + bucket(4, id) -> drop identity(cat) (v1: void)",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 5,
+     "file": "expected/evolve_v2/current.jsonl",
+     "columns": [
+      "added",
+      "id",
+      "category",
+      "f",
+      "dec",
+      "st",
+      "gone"
+     ]
+    },
+    {
+     "name": "snapshot_0",
+     "read": {
+      "kind": "snapshot",
+      "value": 6665764835873213350
+     },
+     "rows": 1,
+     "file": "expected/evolve_v2/snapshot_0.jsonl",
+     "columns": [
+      "id",
+      "cat",
+      "f",
+      "dec",
+      "st",
+      "gone"
+     ]
+    },
+    {
+     "name": "snapshot_1",
+     "read": {
+      "kind": "snapshot",
+      "value": 615127895160707522
+     },
+     "rows": 2,
+     "file": "expected/evolve_v2/snapshot_1.jsonl",
+     "columns": [
+      "id",
+      "cat",
+      "f",
+      "dec",
+      "st",
+      "gone",
+      "added"
+     ]
+    },
+    {
+     "name": "snapshot_2",
+     "read": {
+      "kind": "snapshot",
+      "value": 3608264163442615633
+     },
+     "rows": 3,
+     "file": "expected/evolve_v2/snapshot_2.jsonl",
+     "columns": [
+      "id",
+      "category",
+      "f",
+      "dec",
+      "st",
+      "gone",
+      "added"
+     ]
+    },
+    {
+     "name": "snapshot_3",
+     "read": {
+      "kind": "snapshot",
+      "value": 7735332039421841406
+     },
+     "rows": 4,
+     "file": "expected/evolve_v2/snapshot_3.jsonl",
+     "columns": [
+      "added",
+      "id",
+      "category",
+      "f",
+      "dec",
+      "st"
+     ]
+    },
+    {
+     "name": "snapshot_4",
+     "read": {
+      "kind": "snapshot",
+      "value": 3747649416116355388
+     },
+     "rows": 5,
+     "file": "expected/evolve_v2/snapshot_4.jsonl",
+     "columns": [
+      "added",
+      "id",
+      "category",
+      "f",
+      "dec",
+      "st",
+      "gone"
+     ]
+    }
+   ]
+  },
+  "del_mor_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "merge-on-read: DELETE, UPDATE, MERGE, second DELETE in the same files (v3: DV merged); partitioned by bucket(2, id); every snapshot dumped",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 890,
+     "file": "expected/del_mor_v2/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_0",
+     "read": {
+      "kind": "snapshot",
+      "value": 8756246249456659492
+     },
+     "rows": 1000,
+     "file": "expected/del_mor_v2/snapshot_0.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_1",
+     "read": {
+      "kind": "snapshot",
+      "value": 4583336316667497572
+     },
+     "rows": 900,
+     "file": "expected/del_mor_v2/snapshot_1.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_2",
+     "read": {
+      "kind": "snapshot",
+      "value": 2128456016008041441
+     },
+     "rows": 900,
+     "file": "expected/del_mor_v2/snapshot_2.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_3",
+     "read": {
+      "kind": "snapshot",
+      "value": 1195275679916401198
+     },
+     "rows": 900,
+     "file": "expected/del_mor_v2/snapshot_3.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_4",
+     "read": {
+      "kind": "snapshot",
+      "value": 5170213485360877786
+     },
+     "rows": 890,
+     "file": "expected/del_mor_v2/snapshot_4.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    }
+   ]
+  },
+  "del_cow_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "copy-on-write: DELETE, UPDATE, MERGE, second DELETE in the same files (v3: DV merged); partitioned by bucket(2, id); every snapshot dumped",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 890,
+     "file": "expected/del_cow_v2/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_0",
+     "read": {
+      "kind": "snapshot",
+      "value": 8063669096304116235
+     },
+     "rows": 1000,
+     "file": "expected/del_cow_v2/snapshot_0.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_1",
+     "read": {
+      "kind": "snapshot",
+      "value": 4178041164311144698
+     },
+     "rows": 900,
+     "file": "expected/del_cow_v2/snapshot_1.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_2",
+     "read": {
+      "kind": "snapshot",
+      "value": 2975672775706019027
+     },
+     "rows": 900,
+     "file": "expected/del_cow_v2/snapshot_2.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_3",
+     "read": {
+      "kind": "snapshot",
+      "value": 5130250599591846436
+     },
+     "rows": 900,
+     "file": "expected/del_cow_v2/snapshot_3.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_4",
+     "read": {
+      "kind": "snapshot",
+      "value": 3587121556146801371
+     },
+     "rows": 890,
+     "file": "expected/del_cow_v2/snapshot_4.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    }
+   ]
+  },
+  "del_mor_v3": {
+   "format_version": 3,
+   "writer": "spark",
+   "notes": "merge-on-read: DELETE, UPDATE, MERGE, second DELETE in the same files (v3: DV merged); partitioned by bucket(2, id); every snapshot dumped",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 890,
+     "file": "expected/del_mor_v3/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_0",
+     "read": {
+      "kind": "snapshot",
+      "value": 9094235741581274561
+     },
+     "rows": 1000,
+     "file": "expected/del_mor_v3/snapshot_0.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_1",
+     "read": {
+      "kind": "snapshot",
+      "value": 4698927319524195840
+     },
+     "rows": 900,
+     "file": "expected/del_mor_v3/snapshot_1.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_2",
+     "read": {
+      "kind": "snapshot",
+      "value": 7263362046333049205
+     },
+     "rows": 900,
+     "file": "expected/del_mor_v3/snapshot_2.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_3",
+     "read": {
+      "kind": "snapshot",
+      "value": 7077578610960589402
+     },
+     "rows": 900,
+     "file": "expected/del_mor_v3/snapshot_3.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_4",
+     "read": {
+      "kind": "snapshot",
+      "value": 5060193979335811107
+     },
+     "rows": 890,
+     "file": "expected/del_mor_v3/snapshot_4.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    }
+   ]
+  },
+  "eqdel_v2": {
+   "format_version": 2,
+   "writer": "spark+java",
+   "notes": "equality deletes (Java API GenericFileWriterFactory): id = 2; (s, k) = ('s5', 2); s IS NULL; then id 2 re-inserted after its delete (stays)",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 8,
+     "file": "expected/eqdel_v2/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    },
+    {
+     "name": "snapshot_0",
+     "read": {
+      "kind": "snapshot",
+      "value": 5936586775996884919
+     },
+     "rows": 10,
+     "file": "expected/eqdel_v2/snapshot_0.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    },
+    {
+     "name": "snapshot_1",
+     "read": {
+      "kind": "snapshot",
+      "value": 6251831632707638670
+     },
+     "rows": 9,
+     "file": "expected/eqdel_v2/snapshot_1.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    },
+    {
+     "name": "snapshot_2",
+     "read": {
+      "kind": "snapshot",
+      "value": 5698858141375417181
+     },
+     "rows": 8,
+     "file": "expected/eqdel_v2/snapshot_2.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    },
+    {
+     "name": "snapshot_3",
+     "read": {
+      "kind": "snapshot",
+      "value": 4091702396074458723
+     },
+     "rows": 7,
+     "file": "expected/eqdel_v2/snapshot_3.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    },
+    {
+     "name": "snapshot_4",
+     "read": {
+      "kind": "snapshot",
+      "value": 2377581233228117454
+     },
+     "rows": 8,
+     "file": "expected/eqdel_v2/snapshot_4.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    }
+   ]
+  },
+  "eqdel_part_v2": {
+   "format_version": 2,
+   "writer": "spark+java",
+   "notes": "equality deletes (Java API GenericFileWriterFactory): id = 2; (s, k) = ('s5', 2); s IS NULL with k; then id 2 re-inserted after its delete (stays); partitioned by identity(k), deletes per partition",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 8,
+     "file": "expected/eqdel_part_v2/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    },
+    {
+     "name": "snapshot_0",
+     "read": {
+      "kind": "snapshot",
+      "value": 7572457975992420469
+     },
+     "rows": 10,
+     "file": "expected/eqdel_part_v2/snapshot_0.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    },
+    {
+     "name": "snapshot_1",
+     "read": {
+      "kind": "snapshot",
+      "value": 4284013728830314973
+     },
+     "rows": 9,
+     "file": "expected/eqdel_part_v2/snapshot_1.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    },
+    {
+     "name": "snapshot_2",
+     "read": {
+      "kind": "snapshot",
+      "value": 1862405597980693210
+     },
+     "rows": 8,
+     "file": "expected/eqdel_part_v2/snapshot_2.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    },
+    {
+     "name": "snapshot_3",
+     "read": {
+      "kind": "snapshot",
+      "value": 5546780865571710901
+     },
+     "rows": 7,
+     "file": "expected/eqdel_part_v2/snapshot_3.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    },
+    {
+     "name": "snapshot_4",
+     "read": {
+      "kind": "snapshot",
+      "value": 1777846112444653683
+     },
+     "rows": 8,
+     "file": "expected/eqdel_part_v2/snapshot_4.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    }
+   ]
+  },
+  "del_evolved_v2": {
+   "format_version": 2,
+   "writer": "spark+java",
+   "notes": "merge-on-read; bucket(2, id) for rows 0-99 (spec 0), then + identity(n) for rows 100-199 (spec 1); DELETE id % 10 = 3 (position deletes in files of both specs); equality deletes under spec 0 on id = 5 (its spec-0 partition: deletes it) and id = 105 (written in spec-0 partition bucket(2, 105): row 105 lives in a spec-1 file, so it stays)",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 179,
+     "file": "expected/del_evolved_v2/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_0",
+     "read": {
+      "kind": "snapshot",
+      "value": 3800666089529737950
+     },
+     "rows": 100,
+     "file": "expected/del_evolved_v2/snapshot_0.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_1",
+     "read": {
+      "kind": "snapshot",
+      "value": 2838907914179339107
+     },
+     "rows": 200,
+     "file": "expected/del_evolved_v2/snapshot_1.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_2",
+     "read": {
+      "kind": "snapshot",
+      "value": 4138845258771124604
+     },
+     "rows": 180,
+     "file": "expected/del_evolved_v2/snapshot_2.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    },
+    {
+     "name": "snapshot_3",
+     "read": {
+      "kind": "snapshot",
+      "value": 7581712619795415421
+     },
+     "rows": 179,
+     "file": "expected/del_evolved_v2/snapshot_3.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "n"
+     ]
+    }
+   ]
+  },
+  "addfiles_part_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "Hive-partitioned plain Parquet (p only in the paths, not in the files) added with add_files into a table PARTITIONED BY (p): the identity partition value fills the column; then an Iceberg insert",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 31,
+     "file": "expected/addfiles_part_v2/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "p",
+      "ts"
+     ]
+    }
+   ]
+  },
+  "py_v1": {
+   "format_version": 1,
+   "writer": "pyiceberg",
+   "notes": "pyiceberg 0.12 (SQL catalog): days(ts); 2 appends; delete id = 3 (CoW); add column extra",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 20,
+     "file": "expected/py_v1/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "ts",
+      "dec",
+      "extra"
+     ]
+    }
+   ],
+   "metadata_location": "pyiceberg/warehouse/db/py_v1/metadata/00005-5f305fd0-9436-436b-921d-686399609919.metadata.json"
+  },
+  "py_v2": {
+   "format_version": 2,
+   "writer": "pyiceberg",
+   "notes": "pyiceberg 0.12 (SQL catalog): bucket(3, id), identity(s); 2 appends; overwrite id >= 15; delete id = 3 (CoW); add column extra",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 18,
+     "file": "expected/py_v2/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "ts",
+      "dec",
+      "extra"
+     ]
+    }
+   ],
+   "metadata_location": "pyiceberg/warehouse/db/py_v2/metadata/00006-20d0c644-7ed8-496d-9f74-ae1c9071e96c.metadata.json"
+  },
+  "travel_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "appends, an INSERT OVERWRITE, tag t1 at snapshot 2, branch b1 from snapshot 2 with its own appends and a delete, then main's schema gains a column (extra); dumps per snapshot id, per timestamp (between commits), per branch (VERSION AS OF 'b1' and the branch_b1 identifier) and tag",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 3,
+     "file": "expected/travel_v2/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "extra"
+     ]
+    },
+    {
+     "name": "snapshot_0",
+     "read": {
+      "kind": "snapshot",
+      "value": 3670447362546161224
+     },
+     "rows": 2,
+     "file": "expected/travel_v2/snapshot_0.jsonl",
+     "columns": [
+      "id",
+      "s"
+     ]
+    },
+    {
+     "name": "timestamp_0",
+     "read": {
+      "kind": "timestamp",
+      "value": 1795934926711
+     },
+     "rows": 2,
+     "file": "expected/travel_v2/timestamp_0.jsonl",
+     "columns": [
+      "id",
+      "s"
+     ]
+    },
+    {
+     "name": "snapshot_1",
+     "read": {
+      "kind": "snapshot",
+      "value": 5987797407357229756
+     },
+     "rows": 3,
+     "file": "expected/travel_v2/snapshot_1.jsonl",
+     "columns": [
+      "id",
+      "s"
+     ]
+    },
+    {
+     "name": "timestamp_1",
+     "read": {
+      "kind": "timestamp",
+      "value": 1795934927875
+     },
+     "rows": 3,
+     "file": "expected/travel_v2/timestamp_1.jsonl",
+     "columns": [
+      "id",
+      "s"
+     ]
+    },
+    {
+     "name": "snapshot_2",
+     "read": {
+      "kind": "snapshot",
+      "value": 4403932320969926831
+     },
+     "rows": 4,
+     "file": "expected/travel_v2/snapshot_2.jsonl",
+     "columns": [
+      "id",
+      "s"
+     ]
+    },
+    {
+     "name": "timestamp_2",
+     "read": {
+      "kind": "timestamp",
+      "value": 1795934929065
+     },
+     "rows": 3,
+     "file": "expected/travel_v2/timestamp_2.jsonl",
+     "columns": [
+      "id",
+      "s"
+     ]
+    },
+    {
+     "name": "snapshot_3",
+     "read": {
+      "kind": "snapshot",
+      "value": 1512933963850648873
+     },
+     "rows": 3,
+     "file": "expected/travel_v2/snapshot_3.jsonl",
+     "columns": [
+      "id",
+      "s"
+     ]
+    },
+    {
+     "name": "timestamp_3",
+     "read": {
+      "kind": "timestamp",
+      "value": 1795934929124
+     },
+     "rows": 3,
+     "file": "expected/travel_v2/timestamp_3.jsonl",
+     "columns": [
+      "id",
+      "s"
+     ]
+    },
+    {
+     "name": "snapshot_4",
+     "read": {
+      "kind": "snapshot",
+      "value": 1258409680231628309
+     },
+     "rows": 1,
+     "file": "expected/travel_v2/snapshot_4.jsonl",
+     "columns": [
+      "id",
+      "s"
+     ]
+    },
+    {
+     "name": "timestamp_4",
+     "read": {
+      "kind": "timestamp",
+      "value": 1795934930297
+     },
+     "rows": 1,
+     "file": "expected/travel_v2/timestamp_4.jsonl",
+     "columns": [
+      "id",
+      "s"
+     ]
+    },
+    {
+     "name": "snapshot_5",
+     "read": {
+      "kind": "snapshot",
+      "value": 889171004848548307
+     },
+     "rows": 2,
+     "file": "expected/travel_v2/snapshot_5.jsonl",
+     "columns": [
+      "id",
+      "s"
+     ]
+    },
+    {
+     "name": "timestamp_5",
+     "read": {
+      "kind": "timestamp",
+      "value": 1795934931462
+     },
+     "rows": 2,
+     "file": "expected/travel_v2/timestamp_5.jsonl",
+     "columns": [
+      "id",
+      "s"
+     ]
+    },
+    {
+     "name": "snapshot_6",
+     "read": {
+      "kind": "snapshot",
+      "value": 3907107815688596158
+     },
+     "rows": 3,
+     "file": "expected/travel_v2/snapshot_6.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "extra"
+     ]
+    },
+    {
+     "name": "timestamp_6",
+     "read": {
+      "kind": "timestamp",
+      "value": 1795934932641
+     },
+     "rows": 3,
+     "file": "expected/travel_v2/timestamp_6.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "extra"
+     ]
+    },
+    {
+     "name": "branch_b1",
+     "read": {
+      "kind": "branch",
+      "value": "b1"
+     },
+     "rows": 3,
+     "file": "expected/travel_v2/branch_b1.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "extra"
+     ]
+    },
+    {
+     "name": "branch_b1_identifier",
+     "read": {
+      "kind": "branch",
+      "value": "b1"
+     },
+     "rows": 3,
+     "file": "expected/travel_v2/branch_b1_identifier.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "extra"
+     ]
+    },
+    {
+     "name": "tag_t1",
+     "read": {
+      "kind": "tag",
+      "value": "t1"
+     },
+     "rows": 3,
+     "file": "expected/travel_v2/tag_t1.jsonl",
+     "columns": [
+      "id",
+      "s"
+     ]
+    }
+   ],
+   "snapshots": [
+    {
+     "id": 3670447362546161224,
+     "committed_at_ms": 1795934926211
+    },
+    {
+     "id": 5987797407357229756,
+     "committed_at_ms": 1795934927375
+    },
+    {
+     "id": 4403932320969926831,
+     "committed_at_ms": 1795934928565
+    },
+    {
+     "id": 1512933963850648873,
+     "committed_at_ms": 1795934928624
+    },
+    {
+     "id": 1258409680231628309,
+     "committed_at_ms": 1795934929797
+    },
+    {
+     "id": 889171004848548307,
+     "committed_at_ms": 1795934930962
+    },
+    {
+     "id": 3907107815688596158,
+     "committed_at_ms": 1795934932141
+    }
+   ]
+  },
+  "namemap_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "Spark plain Parquet files (no field ids) added with CALL system.add_files; then an Iceberg insert and a column rename (the mapping keeps the old name)",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 21,
+     "file": "expected/namemap_v2/current.jsonl",
+     "columns": [
+      "id",
+      "name",
+      "st",
+      "ts"
+     ]
+    }
+   ],
+   "properties": {
+    "current-snapshot-id": "1310292082907407685",
+    "format": "iceberg/parquet",
+    "format-version": "2",
+    "schema.name-mapping.default": "[ {\n  \"field-id\" : 1,\n  \"names\" : [ \"id\" ]\n}, {\n  \"field-id\" : 2,\n  \"names\" : [ \"s\", \"name\" ]\n}, {\n  \"field-id\" : 3,\n  \"names\" : [ \"st\" ],\n  \"fields\" : [ {\n    \"field-id\" : 5,\n    \"names\" : [ \"x\" ]\n  }, {\n    \"field-id\" : 6,\n    \"names\" : [ \"y\" ]\n  } ]\n}, {\n  \"field-id\" : 4,\n  \"names\" : [ \"ts\" ]\n} ]",
+    "write.parquet.compression-codec": "zstd"
+   }
+  },
+  "defaults_v3": {
+   "format_version": 3,
+   "writer": "spark+java",
+   "notes": "rows 1-2 written; then columns added through the Java API with initial-default (int 42, string 'dflt', struct field with default); row 3 written by Spark after (write-default)",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 3,
+     "file": "expected/defaults_v3/current.jsonl",
+     "columns": [
+      "id",
+      "st",
+      "n",
+      "s"
+     ]
+    }
+   ],
+   "schema": "table {\n  1: id: optional int\n  2: st: optional struct<3: a: optional int, 6: b: optional long (doc)>\n  4: n: optional int (doc)\n  5: s: optional string (doc)\n}"
+  },
+  "gzipmeta_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "metadata.json gzip-compressed (*.gz.metadata.json)",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 20,
+     "file": "expected/gzipmeta_v2/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "x"
+     ]
+    }
+   ]
+  },
+  "metrics_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "metrics modes: default none, id full, s truncate(2), x counts",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 20,
+     "file": "expected/metrics_v2/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "x"
+     ]
+    }
+   ]
+  },
+  "avrodata_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "data files in Avro",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 20,
+     "file": "expected/avrodata_v2/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "x"
+     ]
+    }
+   ]
+  },
+  "orcdata_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "data files in ORC (the kernel refuses them, friendly)",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 20,
+     "file": "expected/orcdata_v2/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "x"
+     ]
+    }
+   ]
+  },
+  "manymanifests_v2": {
+   "format_version": 2,
+   "writer": "spark",
+   "notes": "20 appends, manifest merge off: 20 manifests",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 200,
+     "file": "expected/manymanifests_v2/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "x"
+     ]
+    }
+   ]
+  }
+ },
+ "root": "/tmp/iceberg-corpus",
+ "failures": []
+}

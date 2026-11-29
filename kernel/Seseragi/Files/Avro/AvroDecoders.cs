@@ -17,6 +17,7 @@ internal abstract class AvroDecoder
     public static AvroDecoder Compile(AvroSchema schema, NativeColumnBuilder builder) => schema switch
     {
         AvroUnionSchema u => CompileUnion(u, builder),
+        AvroRecordSchema { Fields.Count: 0 } => new EmptyRecordDecoder(builder), // read as nulls (see AvroReadSchema)
         AvroRecordSchema rec => new RecordDecoder((NativeStructBuilder)builder,
             [.. rec.Fields.Select((f, i) => Compile(f.Schema, ((NativeStructBuilder)builder).Children[i]))]),
         AvroEnumSchema e => new EnumDecoder((NativeDictionaryBuilder)builder, e.Symbols),
@@ -376,6 +377,12 @@ internal sealed class MapDecoder(NativeListBuilder list, NativeStructBuilder ent
 }
 
 /// <summary>A union read as one column: a null branch appends null, other branches decode into the builder.</summary>
+/// <summary>A record without fields: no bytes, a null of the null column it is read as.</summary>
+internal sealed class EmptyRecordDecoder(NativeColumnBuilder b) : AvroDecoder
+{
+    public override void Decode(ref AvroSpanReader r) => b.AppendNull();
+}
+
 internal sealed class UnionDecoder(NativeColumnBuilder b, AvroDecoder?[] branches) : AvroDecoder
 {
     public override void Decode(ref AvroSpanReader r)

@@ -86,9 +86,10 @@ internal sealed class DatasetShape
     /// Columns the files' readers make from columns of theirs, after the other columns (a file lacking the source
     /// lacks the column); the filter cannot read them.
     /// </param>
+    /// <param name="exclusions">Whether the format's reader applies <see cref="DatasetFile.Exclude"/> (else files that exclude rows are refused).</param>
     public DatasetShape(DatasetOptions dataset, Partitions? partitions, Func<int, bool, Field> partitionField, Schema columns, IReadOnlyList<DatasetFile> files,
         IReadOnlyList<string>? selected, IReadOnlyList<string[]>? paths, ScalarExpr? filter, bool filterRows, string? rowIndexColumn, bool views,
-        Func<int, string> pathOf, Func<string, Exception?, Exception> error, IReadOnlyList<Made>? made = null)
+        Func<int, string> pathOf, Func<string, Exception?, Exception> error, IReadOnlyList<Made>? made = null, bool exclusions = false)
     {
         _dataset = dataset;
         _partitions = partitions;
@@ -201,6 +202,22 @@ internal sealed class DatasetShape
                 FilterRoots = [.. _program.Columns.Select(c => c.Path[0]).Where(n => !PerFile(n)).Distinct()];
             }
         }
+
+        // Rows files leave out by key (DatasetFile.Exclude): their key columns are read after converting too.
+        _exclusions = files.Any(f => f.Exclude is not null) ? [.. files.Select(f => f.Exclude)] : null;
+        if (_exclusions is not null && !exclusions)
+            throw new NotSupportedException("Files that leave rows out by key (equality deletes) are read by Parquet datasets only.");
+        List<string> excludeRoots = [];
+        foreach (RowExclusion exclusion in _exclusions?.OfType<RowExclusion>() ?? [])
+        {
+            foreach (string[] key in exclusion.Keys)
+            {
+                if (key.Length == 0 || !Columns.ContainsKey(key[0]) || IsPartition(key[0]))
+                    throw new ArgumentException($"A file's excluded keys name '{string.Join('.', key)}', which is no column of the dataset's files.", "options");
+                if (!excludeRoots.Contains(key[0])) excludeRoots.Add(key[0]);
+            }
+        }
+        AfterRoots = [.. FilterRoots.Concat(excludeRoots.Where(r => !FilterRoots.Contains(r)))];
 
         List<Column> layout = [];
         foreach (Field field in columns.FieldsList)
@@ -330,6 +347,23 @@ internal sealed class DatasetShape
     /// <summary>The columns from files the dataset's filter reads after converting (when it filters exactly).</summary>
     public string[] FilterRoots { get; }
 
+    /// <summary>
+    /// The columns from files read after converting: those the filter reads (<see cref="FilterRoots"/>, first), then
+    /// the files' excluded keys' (<see cref="DatasetFile.Exclude"/>).
+    /// </summary>
+    public string[] AfterRoots { get; }
+
+    /// <summary>Per file, the rows it leaves out by key; null when no file leaves any out.</summary>
+    private readonly RowExclusion?[]? _exclusions;
+
+    /// <summary>Whether file <paramref name="index"/> leaves rows out by key: it is then read with its keys and filtered after converting.</summary>
+    public bool Excludes(int index) => _exclusions?[index] is not null;
+
+    /// <summary>Whether some file leaves rows out by key: its rows are not its footer's count, nor a limit its readers' (the consumer cuts).</summary>
+    public bool HasExclusions => _exclusions is not null;
+
+
+
     /// <summary>Which files are read: those a filter over partition columns leaves.</summary>
     public bool[] Read { get; }
 
@@ -361,7 +395,7 @@ internal sealed class DatasetShape
     public ScalarExpr? PositionFilter => _positions;
 
     /// <summary>The leaves the columns read hold (a struct's fields, a list's elements, a map's keys and values).</summary>
-    public int Leaves => Targets.Sum(t => LeavesOf(t.Field.DataType)) + FilterRoots.Length;
+    public int Leaves => Targets.Sum(t => LeavesOf(t.Field.DataType)) + AfterRoots.Length;
 
     private static int LeavesOf(IArrowType type) => type switch
     {
@@ -422,9 +456,10 @@ internal sealed class DatasetShape
             }
         }
 
-        // With the dataset filtering after converting, the reader reads the columns the filter reads too, whole.
+        // With the dataset filtering after converting, the reader reads the columns the filter and the excluded keys read
+        // too, whole.
         HashSet<string> withFilter = new(whole, StringComparer.Ordinal);
-        foreach (string root in FilterRoots)
+        foreach (string root in AfterRoots)
         {
             if (has.ContainsKey(root)) withFilter.Add(root);
         }
@@ -443,8 +478,8 @@ internal sealed class DatasetShape
         ArrowDefaults? defaults = DefaultsOf(index);
         var outputs = new (int, ArrowConversion)[Targets.Length];
         for (int t = 0; t < Targets.Length; t++) outputs[t] = Conversion(read, skip, Targets[t].Name, Targets[t].Field, path, defaults?.Field(Targets[t].Name));
-        var filtered = after ? new (int, ArrowConversion)[FilterRoots.Length] : [];
-        for (int f = 0; f < filtered.Length; f++) filtered[f] = Conversion(read, skip, FilterRoots[f], Columns[FilterRoots[f]], path, defaults?.Field(FilterRoots[f]));
+        var filtered = after ? new (int, ArrowConversion)[AfterRoots.Length] : [];
+        for (int f = 0; f < filtered.Length; f++) filtered[f] = Conversion(read, skip, AfterRoots[f], Columns[AfterRoots[f]], path, defaults?.Field(AfterRoots[f]));
         return new Converted(outputs, filtered);
     }
 
@@ -634,6 +669,8 @@ internal sealed class DatasetShape
     public RecordBatch? Convert(RecordBatch batch, Converted converted, bool filterAfter, int index)
     {
         int length = batch.Length, skip = NumbersColumn is null ? 0 : 1;
+        RowExclusion? exclusion = filterAfter ? _exclusions?[index] : null;
+        bool after = filterAfter && (_program is not null || exclusion is not null);
         var columns = new IArrowArray[_converted.FieldsList.Count];
         var used = new bool[batch.ColumnCount]; // the batch's columns handed on as they are
         IArrowArray[] filterArrays = [];
@@ -653,7 +690,7 @@ internal sealed class DatasetShape
                         : Convert(batch, converted.Outputs[_layout[c].Target], length, used);
                 }
                 if (_dataset.FilePathColumn is not null) columns[^1] = ConstantArrays.String(_pathOf(index), length, _views);
-                if (filterAfter && _program is not null) filterArrays = [.. converted.Filtered.Select(f => Convert(batch, f, length, used))];
+                if (after) filterArrays = [.. converted.Filtered.Select(f => Convert(batch, f, length, used))];
             }
             catch (OverflowException e)
             {
@@ -667,39 +704,49 @@ internal sealed class DatasetShape
                 }
             }
 
-            if (filterAfter && _program is not null)
+            if (after)
             {
-                // The dataset's filter over the converted columns (and the file's partition values).
-                FilterProgram program = _program!;
-                var arguments = new IArrowArray[program.Columns.Count];
-                List<IArrowArray> constants = [];
-                for (int a = 0; a < arguments.Length; a++)
-                {
-                    FilterColumn column = program.Columns[a];
-                    int f = System.Array.IndexOf(FilterRoots, column.Path[0]);
-                    IArrowArray root;
-                    if (f >= 0) root = filterArrays[f];
-                    else if (_partitions?.IndexOf(column.Path[0]) is int p and >= 0)
-                    {
-                        root = Constant(_partitions.Columns[p], index, length, _partitionField(p, _views).DataType);
-                        constants.Add(root);
-                    }
-                    else
-                    {
-                        root = ConstantArrays.String(_pathOf(index), length, _views); // the file path column
-                        constants.Add(root);
-                    }
-                    arguments[a] = Descend(root, column.Path);
-                }
                 var mask = new ulong[Masks.Words(length)];
-                int kept;
-                try
+                int kept = length;
+                if (_program is { } program)
                 {
-                    kept = program.Evaluate(arguments, length, mask);
+                    // The dataset's filter over the converted columns (and the file's partition values).
+                    var arguments = new IArrowArray[program.Columns.Count];
+                    List<IArrowArray> constants = [];
+                    for (int a = 0; a < arguments.Length; a++)
+                    {
+                        FilterColumn column = program.Columns[a];
+                        int f = System.Array.IndexOf(AfterRoots, column.Path[0]);
+                        IArrowArray root;
+                        if (f >= 0) root = filterArrays[f];
+                        else if (_partitions?.IndexOf(column.Path[0]) is int p and >= 0)
+                        {
+                            root = Constant(_partitions.Columns[p], index, length, _partitionField(p, _views).DataType);
+                            constants.Add(root);
+                        }
+                        else
+                        {
+                            root = ConstantArrays.String(_pathOf(index), length, _views); // the file path column
+                            constants.Add(root);
+                        }
+                        arguments[a] = Descend(root, column.Path);
+                    }
+                    try
+                    {
+                        kept = program.Evaluate(arguments, length, mask);
+                    }
+                    finally
+                    {
+                        foreach (IArrowArray constant in constants) constant.Dispose();
+                    }
                 }
-                finally
+                else Masks.Fill(mask, length, true);
+                if (exclusion is not null)
                 {
-                    foreach (IArrowArray constant in constants) constant.Dispose();
+                    // The file's rows left out by key, over the converted keys.
+                    IArrowArray[] keys = [.. exclusion.Keys.Select(k => Descend(filterArrays[System.Array.IndexOf(AfterRoots, k[0])], k))];
+                    exclusion.Exclude(keys, length, mask);
+                    kept = Masks.Count(mask);
                 }
                 if (kept < length)
                 {

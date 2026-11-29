@@ -22,8 +22,8 @@ namespace Kaminari.Sazanami.Grouping;
 /// whatever their layout (plain, large, view) from batch to batch; dictionary arrays by the values their entries stand
 /// for; other values by what they store. <c>emptyIsNull</c> (per column) takes an empty string or binary as null, as
 /// Hive partitions do: a caller's rule, off by default. A column keeps the kind and type of its first batch.
-/// TODO: a probe for hash joins, <c>Find(keys, nullsEqual, groups)</c>: the group of each row without adding keys
-/// (-1 when none), with the join's explicit <c>nullsEqual</c> (a backend never chooses it, SEMANTICS.md).
+/// <see cref="Find"/> probes without adding keys (a hash join's probe, an anti-join's membership test), with the
+/// caller's explicit <c>nullsEqual</c> (a backend never chooses it, SEMANTICS.md).
 /// </remarks>
 internal sealed class KeyGroups : IDisposable
 {
@@ -148,6 +148,84 @@ internal sealed class KeyGroups : IDisposable
             foreach (MemoryHandle pin in _pins) pin.Dispose();
             _pins.Clear();
             System.Array.Clear(_batch);
+        }
+    }
+
+    /// <summary>
+    /// The global group of each row of a batch's key columns, without adding keys: -1 for a row whose key was never
+    /// assigned. With <paramref name="nullsEqual"/>, a null key value equals a null (as <see cref="Assign"/> groups
+    /// them); without, a row with a null key value finds no group (a join's SQL equality). Returns the rows found. The
+    /// columns must be of the kinds and types of the first batch assigned (a probe finds nothing before one is).
+    /// </summary>
+    /// <exception cref="ArgumentException">Another column count, columns of unequal lengths, a short span, or a column whose
+    /// kind or type differs from its first batch's.</exception>
+    public int Find(IReadOnlyList<IArrowArray> keys, bool nullsEqual, Span<int> groups)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        if (keys.Count != _stored.Length) throw new ArgumentException($"{keys.Count} key columns; the groups take {_stored.Length}.", nameof(keys));
+        int rows = keys[0].Length;
+        for (int c = 1; c < keys.Count; c++)
+        {
+            if (keys[c].Length != rows) throw new ArgumentException($"Key column {c} has {keys[c].Length} rows; column 0 has {rows}.", nameof(keys));
+        }
+        if (groups.Length < rows) throw new ArgumentException($"The groups take {rows} entries.", nameof(groups));
+        if (_count == 0)
+        {
+            groups[..rows].Fill(-1);
+            return 0;
+        }
+        int found = 0;
+        try
+        {
+            for (int c = 0; c < keys.Count; c++) Prepare(c, keys[c]);
+            _hashes.Reserve(rows);
+            Span<ulong> hashes = _hashes.AsSpan(0, rows);
+            hashes.Fill(Seed);
+            for (int c = 0; c < keys.Count; c++)
+            {
+                _at[c].Reserve(rows);
+                _images[c].Reserve(rows);
+                Hash(in _batch[c], hashes, _at[c].AsSpan(0, rows), _images[c].AsSpan(0, rows));
+            }
+            Span<int> slots = _slots.AsSpan(0, _slotCount);
+            Span<ulong> groupHashes = _groupHashes.Span;
+            for (int row = 0; row < rows; row++)
+            {
+                int group = -1;
+                if (nullsEqual || !AnyNull(row))
+                {
+                    ulong hash = Final(hashes[row]);
+                    int mask = slots.Length - 1;
+                    for (int slot = (int)hash & mask; ; slot = (slot + 1) & mask)
+                    {
+                        int entry = slots[slot];
+                        if (entry == 0) break;
+                        if (groupHashes[entry - 1] == hash && Matches(entry - 1, row))
+                        {
+                            group = entry - 1;
+                            found++;
+                            break;
+                        }
+                    }
+                }
+                groups[row] = group;
+            }
+            return found;
+        }
+        finally
+        {
+            foreach (MemoryHandle pin in _pins) pin.Dispose();
+            _pins.Clear();
+            System.Array.Clear(_batch);
+        }
+
+        bool AnyNull(int row)
+        {
+            for (int c = 0; c < _at.Length; c++)
+            {
+                if (_at[c].At(row) < 0) return true;
+            }
+            return false;
         }
     }
 

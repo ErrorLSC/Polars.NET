@@ -1,5 +1,6 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Grouping;
 using static Sazanami.Tests.FilterTestData;
 
@@ -99,6 +100,72 @@ public class KeyGroupsTests
                 foreach (IArrowArray array in arrays) array.Dispose();
             }
         }
+    }
+
+    [Fact]
+    public void RandomProbes_FindAsTheModel()
+    {
+        var random = new Random(1129);
+        int[] sizes = [0, 1, 5, 64, 300, 2000];
+        for (int round = 0; round < 200; round++)
+        {
+            KeyColumn[] columns = [.. Enumerable.Range(0, random.Next(1, 4)).Select(_ => new KeyColumn(Families[random.Next(Families.Length)], random.Next(3) == 0))];
+            using var groups = new KeyGroups(columns.Length, [.. columns.Select(c => c.EmptyIsNull)]);
+            Dictionary<string, int> global = [];
+            string KeyOf(object?[][] values, int row) => string.Join("|", columns.Select((c, k) => Model(values[k][row], c.EmptyIsNull)));
+            for (int batch = random.Next(0, 3); batch >= 0; batch--)
+            {
+                int rows = sizes[random.Next(sizes.Length)];
+                object?[][] values = [.. columns.Select(c => Values(random, c.Layouts[0], rows, 0.2))];
+                IArrowArray[] arrays = [.. columns.Select((c, k) => Layout(random, c.Layouts[random.Next(c.Layouts.Length)], values[k], 0))];
+                groups.Assign(arrays, new int[rows], new int[rows], new int[rows]);
+                for (int row = 0; row < rows; row++) global.TryAdd(KeyOf(values, row), global.Count);
+                foreach (IArrowArray array in arrays) array.Dispose();
+            }
+            int seen = groups.Count;
+            for (int probe = 0; probe < 3; probe++)
+            {
+                int rows = sizes[random.Next(sizes.Length)];
+                object?[][] values = [.. columns.Select(c => Values(random, c.Layouts[0], rows, 0.2))];
+                IArrowArray[] arrays = [.. columns.Select((c, k) => Layout(random, c.Layouts[random.Next(c.Layouts.Length)], values[k], random.Next(3) == 0 ? random.Next(1, 9) : 0))];
+                foreach (bool nullsEqual in (bool[])[true, false])
+                {
+                    var found = new int[rows];
+                    int count = groups.Find(arrays, nullsEqual, found);
+                    int expected = 0;
+                    for (int row = 0; row < rows; row++)
+                    {
+                        string key = KeyOf(values, row);
+                        bool hasNull = key.Split('|').Contains("null");
+                        int model = (nullsEqual || !hasNull) && global.TryGetValue(key, out int id) ? id : -1;
+                        if (model >= 0) expected++;
+                        Assert.True(found[row] == model, $"round {round} probe {probe} nullsEqual {nullsEqual}: row {row} ({key}) found {found[row]}, model {model}");
+                    }
+                    Assert.Equal(expected, count);
+                }
+                Assert.Equal(seen, groups.Count); // probing adds no key
+                foreach (IArrowArray array in arrays) array.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public void Find_BeforeAnyKeyAndOfAnotherType()
+    {
+        using var groups = new KeyGroups(1);
+        using var ints = new Int64Array.Builder().Append(1).AppendNull().Build(PooledArrowAllocator.Instance);
+        var found = new int[2];
+        Assert.Equal(0, groups.Find([ints], nullsEqual: true, found));
+        Assert.Equal([-1, -1], found);
+        groups.Assign([ints], new int[2], new int[2], new int[2]);
+        Assert.Equal(2, groups.Find([ints], nullsEqual: true, found));
+        Assert.Equal([0, 1], found);
+        Assert.Equal(1, groups.Find([ints], nullsEqual: false, found));
+        Assert.Equal([0, -1], found);
+        using var strings = new StringArray.Builder().Append("x").Build(PooledArrowAllocator.Instance);
+        Assert.Throws<ArgumentException>(() => groups.Find([strings], true, new int[1]));
+        Assert.Throws<ArgumentException>(() => groups.Find([ints, ints], true, new int[2]));
+        Assert.Throws<ArgumentException>(() => groups.Find([ints], true, new int[1]));
     }
 
     [Fact]
