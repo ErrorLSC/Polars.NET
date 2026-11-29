@@ -772,7 +772,8 @@ public static class ArrowOrder
                 base.ValuePairs(first, n, descending, bad, tie, ties, both);
                 return;
             }
-            var pins = new System.Buffers.MemoryHandle[dataBuffers + 1];
+            Pins pins = default; // on the stack: no array per chunk
+            Span<System.Buffers.MemoryHandle> pinned = pins;
             nint* starts = stackalloc nint[dataBuffers + 1];
             int* lengths = stackalloc int[dataBuffers + 1];
             // Each row's bytes, found once: where they start (0: a view pointing outside its data, refused only where
@@ -783,8 +784,8 @@ public static class ArrowOrder
             {
                 for (int b = 0; b <= dataBuffers; b++)
                 {
-                    pins[b] = buffers[1 + b].Memory.Pin();
-                    starts[b] = (nint)pins[b].Pointer;
+                    pinned[b] = buffers[1 + b].Memory.Pin();
+                    starts[b] = (nint)pinned[b].Pointer;
                     lengths[b] = buffers[1 + b].Length;
                 }
                 byte* views = (byte*)starts[0] + (Array.Data.Offset + first - 1) * 16L;
@@ -810,7 +811,14 @@ public static class ArrowOrder
                     if (!both.IsEmpty && !IsSet(both, j)) continue;
                     nint x = at[j], y = at[j + 1];
                     if (x == 0 || y == 0) throw Outside(j);
-                    int xLength = count[j], yLength = count[j + 1], shared = Math.Min(xLength, yLength);
+                    int xLength = count[j], yLength = count[j + 1];
+                    if (x == y && xLength == yLength)
+                    {
+                        // The same bytes (views of one dictionary entry, as a reader makes them): a tie, nothing to compare.
+                        if (ties) Set(tie, j);
+                        continue;
+                    }
+                    int shared = Math.Min(xLength, yLength);
                     int prefix = AdjacentBytes.CommonPrefix(ref *(byte*)x, ref *(byte*)y, shared);
                     int sign = (prefix < shared ? ((byte*)x)[prefix] - ((byte*)y)[prefix] : xLength - yLength) * direction;
                     if (sign > 0) Set(bad, j);
@@ -819,12 +827,19 @@ public static class ArrowOrder
             }
             finally
             {
-                foreach (ref System.Buffers.MemoryHandle pin in pins.AsSpan()) pin.Dispose();
+                foreach (ref System.Buffers.MemoryHandle pin in pinned[..(dataBuffers + 1)]) pin.Dispose();
             }
 
             InvalidDataException Outside(int j) =>
                 new($"A string view of row {first + j - 1 + (at[j] == 0 ? 0 : 1)} has a negative length or points past its data.");
         }
+    }
+
+    /// <summary>The pins of a view array's buffers while a chunk is compared: the views' and up to 64 data buffers'.</summary>
+    [InlineArray(65)]
+    private struct Pins
+    {
+        private System.Buffers.MemoryHandle _first;
     }
 
     private sealed class FixedBytes(FixedSizeBinaryArray array, int width) : Bytes(array)

@@ -206,6 +206,54 @@ public class ArrowOrderTests
     }
 
     [Fact]
+    public void ViewsSharingTheirBytesTie_AndLaterKeysDecideThem()
+    {
+        // Views pointing at the same bytes (as a reader makes them over a dictionary): "customer-000001" at 0,
+        // "customer-000002" at 15; a view of the first 14 bytes at 0 shares the pointer, not the length.
+        byte[] data = [.. "customer-000001customer-000002"u8];
+        static IArrowArray Views(byte[] data, params (int Length, int Offset)[] rows)
+        {
+            byte[] views = new byte[16 * rows.Length];
+            for (int r = 0; r < rows.Length; r++)
+            {
+                Span<byte> view = views.AsSpan(16 * r, 16);
+                BinaryPrimitives.WriteInt32LittleEndian(view, rows[r].Length);
+                data.AsSpan(rows[r].Offset, 4).CopyTo(view[4..]);
+                BinaryPrimitives.WriteInt32LittleEndian(view[12..], rows[r].Offset);
+            }
+            return ArrowArrayFactory.BuildArray(new ArrayData(StringViewType.Default, rows.Length, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer(views), new ArrowBuffer(data)]));
+        }
+        (int, int) a = (15, 0), b = (15, 15), prefix = (14, 0);
+        static IArrowArray Longs(params long[] values) => new Int64Array.Builder().AppendRange(values).Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+        int First(IArrowArray[] columns, SortKey[] order, out int key) =>
+            ArrowOrder.FirstOutOfOrder([.. columns.Select(c => new OrderColumn(c))], order, 0, columns[0].Length, out key);
+
+        Assert.Equal(-1, First([Views(data, a, a, b, b)], [new SortKey()], out _));
+        Assert.Equal(-1, First([Views(data, b, b, a, a)], [new SortKey(Descending: true)], out _));
+        Assert.Equal(3, First([Views(data, a, a, b, a)], [new SortKey()], out int key));
+        Assert.Equal(0, key);
+        // The rows sharing bytes tie: the next key orders them.
+        Assert.Equal(-1, First([Views(data, a, a, b, b), Longs(1, 2, 0, 5)], [new SortKey(), new SortKey()], out _));
+        Assert.Equal(1, First([Views(data, a, a, b, b), Longs(2, 1, 0, 5)], [new SortKey(), new SortKey()], out key));
+        Assert.Equal(1, key);
+        Assert.Equal(3, First([Views(data, a, a, b, b), Longs(0, 0, 5, 4)], [new SortKey(), new SortKey()], out key));
+        Assert.Equal(1, key);
+        // The same view pointing outside its data in every row: refused, not taken for a tie.
+        byte[] outside = new byte[48];
+        for (int r = 0; r < 3; r++)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(outside.AsSpan(16 * r), 20);
+            BinaryPrimitives.WriteInt32LittleEndian(outside.AsSpan(16 * r + 12), 20);
+        }
+        IArrowArray bad = ArrowArrayFactory.BuildArray(new ArrayData(StringViewType.Default, 3, 0, 0, [ArrowBuffer.Empty, new ArrowBuffer(outside), new ArrowBuffer(data)]));
+        Assert.Throws<InvalidDataException>(() => First([bad], [new SortKey()], out _));
+        // The same pointer, a shorter length: a prefix sorts first.
+        Assert.Equal(-1, First([Views(data, prefix, a, a)], [new SortKey()], out _));
+        Assert.Equal(1, First([Views(data, a, prefix)], [new SortKey()], out key));
+        Assert.Equal(0, key);
+    }
+
+    [Fact]
     public void LaterKeysOrderOnlyRowsTheKeysBeforeThemTie()
     {
         var random = new Random(7);
