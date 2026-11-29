@@ -50,4 +50,7 @@ public sealed class CatalogAuthorizationException : CatalogException
 
     /// <summary>Creates an exception for a token answer that cannot be used.</summary>
     public CatalogAuthorizationException(string message) : base(message) { }
+
+    /// <summary>Creates an exception for credentials that could not be had (the failure underneath it inside).</summary>
+    public CatalogAuthorizationException(string message, Exception inner) : base(message, inner) { }
 }

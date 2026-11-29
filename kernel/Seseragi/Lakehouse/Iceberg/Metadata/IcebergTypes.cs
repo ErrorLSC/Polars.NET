@@ -70,6 +70,22 @@ internal sealed record IcebergSchema(int SchemaId, IcebergStruct Struct, IReadOn
     /// <summary>The field of id <paramref name="id"/> at any depth (through structs, lists and maps); null when none.</summary>
     public IcebergField? FindField(int id) => Find(Struct, id);
 
+    /// <summary>
+    /// The dotted path of the field of id <paramref name="id"/> through structs (<c>a.b.c</c>, as Spark names a nested
+    /// column); null when no field of a struct has it (inside a list or map, or none).
+    /// </summary>
+    public string? PathOf(int id) => PathIn(Struct, id);
+
+    private static string? PathIn(IcebergStruct s, int id)
+    {
+        foreach (IcebergField f in s.Fields)
+        {
+            if (f.Id == id) return f.Name;
+            if (f.Type is IcebergStruct inner && PathIn(inner, id) is { } rest) return $"{f.Name}.{rest}";
+        }
+        return null;
+    }
+
     private static IcebergField? Find(IcebergType type, int id)
     {
         switch (type)

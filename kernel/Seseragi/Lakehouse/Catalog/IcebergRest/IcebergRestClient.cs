@@ -6,6 +6,8 @@ using Kaminari.Sazanami.Identifiers;
 using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Catalog.Http;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 
 namespace Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
 
@@ -14,6 +16,39 @@ namespace Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
 /// <param name="Removed">The properties removed.</param>
 /// <param name="Missing">The properties asked to be removed that were not there.</param>
 internal sealed record IcebergNamespaceUpdate(string[] Updated, string[] Removed, string[] Missing);
+
+/// <summary>Credentials a catalog vends for the files under a location (<c>storage-credentials</c>).</summary>
+/// <param name="Prefix">The location prefix they serve.</param>
+/// <param name="Config">The FileIO properties (<c>s3.access-key-id</c>, ...).</param>
+internal sealed record IcebergStorageCredential(string Prefix, FrozenDictionary<string, string> Config);
+
+/// <summary>A table as the catalog loaded it (<c>LoadTableResult</c>).</summary>
+/// <param name="Name">The table's name in the catalog (namespace levels and name, joined by dots), for messages.</param>
+/// <param name="MetadataLocation">The metadata file; null for a table not yet committed.</param>
+/// <param name="Metadata">The table metadata the answer holds.</param>
+/// <param name="Config">The table's settings for its files and requests (<c>config</c>).</param>
+/// <param name="StorageCredentials">Credentials vended for its files.</param>
+/// <param name="ReadRestrictions">Whether the catalog restricts reading (<c>read-restrictions</c> with a row filter or
+/// column projections).</param>
+internal sealed record IcebergRestTable(
+    string Name, string? MetadataLocation, TableMetadata Metadata, FrozenDictionary<string, string> Config,
+    IcebergStorageCredential[] StorageCredentials, bool ReadRestrictions)
+{
+    /// <summary>
+    /// Refuses a table this client cannot read as the catalog requires: one whose reads the catalog restricts (the spec
+    /// forbids reading it without applying them), or whose scans the catalog plans itself.
+    /// </summary>
+    /// <exception cref="IcebergException">The table is one of those.</exception>
+    public void CheckReadable()
+    {
+        if (ReadRestrictions)
+            throw new IcebergException($"The catalog restricts reads of {Name} (read-restrictions: a row filter or masked columns), which this "
+                                       + "reader does not apply yet; the REST spec forbids reading the table without them.");
+        if (Config.TryGetValue("scan-planning-mode", out string? mode) && mode.Equals("server", StringComparison.OrdinalIgnoreCase))
+            throw new IcebergException($"The catalog plans the scans of {Name} itself (scan-planning-mode=server), which this reader does not "
+                                       + "support yet: it plans scans from the table's metadata.");
+    }
+}
 
 /// <summary>
 /// A client for an Iceberg REST catalog (the REST catalog OpenAPI spec): its configuration, namespaces and tables. The
@@ -48,6 +83,13 @@ internal sealed class IcebergRestClient : IDisposable
     private const string ListTablesEndpoint = "GET /v1/{prefix}/namespaces/{namespace}/tables";
     private const string TableExistsEndpoint = "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}";
     private const string LoadTableEndpoint = "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}";
+    private const string DropTableEndpoint = "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}";
+    private const string RenameTableEndpoint = "POST /v1/{prefix}/tables/rename";
+    private const string RegisterTableEndpoint = "POST /v1/{prefix}/namespaces/{namespace}/register";
+    private const string LoadCredentialsEndpoint = "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials";
+
+    /// <summary>The access delegation asked for when loading a table: credentials (remote signing is not done).</summary>
+    private static readonly KeyValuePair<string, string>[] VendedCredentials = [new("X-Iceberg-Access-Delegation", "vended-credentials")];
 
     private static readonly byte[][] ConfigNames = JsonFields.Names("defaults", "overrides", "endpoints", "idempotency-key-lifetime");
     private static readonly byte[][] ErrorNames = JsonFields.Names("error");
@@ -57,6 +99,10 @@ internal sealed class IcebergRestClient : IDisposable
     private static readonly byte[][] IdentifierNames = JsonFields.Names("namespace", "name");
     private static readonly byte[][] NamespaceNames = JsonFields.Names("namespace", "properties");
     private static readonly byte[][] UpdateNames = JsonFields.Names("updated", "removed", "missing");
+    private static readonly byte[][] TableNames = JsonFields.Names("metadata-location", "metadata", "config", "storage-credentials", "read-restrictions");
+    private static readonly byte[][] CredentialsNames = JsonFields.Names("storage-credentials");
+    private static readonly byte[][] CredentialNames = JsonFields.Names("prefix", "config");
+    private static readonly byte[][] RestrictionNames = JsonFields.Names("required-column-projections", "required-row-filter");
 
     private readonly string _uri;
     private readonly string? _warehouse;
@@ -206,6 +252,134 @@ internal sealed class IcebergRestClient : IDisposable
         return Exists(session, TableExistsEndpoint, LoadTableEndpoint, url, "loading tables");
     }
 
+    /// <summary>Loads a table: its metadata, settings and the credentials the catalog vends for its files.</summary>
+    /// <exception cref="IcebergTableNotFoundException">The catalog has no such table (status 404).</exception>
+    /// <exception cref="IcebergException">The answer's metadata is not valid table metadata.</exception>
+    /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
+    public IcebergRestTable LoadTable(string[] ns, string table)
+    {
+        Session session = Require(LoadTableEndpoint, "loading tables");
+        string url = $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}";
+        string name = $"{string.Join('.', ns)}.{table}";
+        HttpAnswer answer;
+        try
+        {
+            answer = Send(HttpMethod.Get, url, headers: VendedCredentials);
+        }
+        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
+        {
+            throw new IcebergTableNotFoundException($"The catalog has no table {name}: {e.Message}");
+        }
+        using (answer)
+        {
+            return ReadTable(answer.Body, name);
+        }
+    }
+
+    /// <summary>
+    /// Fresh credentials for a table's files: by the credentials endpoint when the server serves it, else by loading
+    /// the table again (servers without it, such as Iceberg's test server, vend them with the table).
+    /// </summary>
+    /// <exception cref="IcebergTableNotFoundException">The catalog no longer has the table.</exception>
+    /// <exception cref="CatalogException">The catalog refused it or could not be reached.</exception>
+    public (FrozenDictionary<string, string> Config, IcebergStorageCredential[] StorageCredentials) LoadCredentials(string[] ns, string table)
+    {
+        Session session = Current();
+        if (!session.Endpoints.Contains(LoadCredentialsEndpoint))
+        {
+            IcebergRestTable loaded = LoadTable(ns, table);
+            return (loaded.Config, loaded.StorageCredentials);
+        }
+        string url = $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}/credentials";
+        HttpAnswer answer;
+        try
+        {
+            answer = Send(HttpMethod.Get, url);
+        }
+        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
+        {
+            throw new IcebergTableNotFoundException($"The catalog has no table {string.Join('.', ns)}.{table}: {e.Message}");
+        }
+        using (answer)
+        {
+            ReadOnlySpan<byte> s = answer.Body;
+            Span<JsonSlot> f = stackalloc JsonSlot[1];
+            CatalogJson.Fields(s, CatalogJson.Root(s), CredentialsNames, f);
+            return (FrozenDictionary<string, string>.Empty, StorageCredentials(s, f[0]));
+        }
+    }
+
+    /// <summary>
+    /// Drops a table from the catalog; with <paramref name="purge"/> the catalog is asked to delete its files too
+    /// (<c>purgeRequested</c>; Iceberg's test server deletes its metadata files).
+    /// </summary>
+    /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
+    /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
+    public void DropTable(string[] ns, string table, bool purge)
+    {
+        Session session = Require(DropTableEndpoint, "dropping tables");
+        string url = $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}{(purge ? "?purgeRequested=true" : "")}";
+        try
+        {
+            using HttpAnswer answer = Mutate(session, HttpMethod.Delete, url, null);
+        }
+        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
+        {
+            throw new IcebergTableNotFoundException($"The catalog has no table {string.Join('.', ns)}.{table}: {e.Message}");
+        }
+    }
+
+    /// <summary>Renames a table, possibly into another namespace.</summary>
+    /// <exception cref="IcebergTableNotFoundException">The catalog has no such table (or no such namespace to move it to).</exception>
+    /// <exception cref="CatalogException">A table of the new name exists (status 409), or the catalog refused it otherwise.</exception>
+    public void RenameTable(string[] ns, string table, string[] toNamespace, string toTable)
+    {
+        Session session = Require(RenameTableEndpoint, "renaming tables");
+        string[] from = Levels(ns, nameof(ns)), to = Levels(toNamespace, nameof(toNamespace));
+        Name(table);
+        Name(toTable);
+        using NativeBufferWriter body = CatalogJson.Write(w =>
+        {
+            Identifier(w, "source", from, table);
+            Identifier(w, "destination", to, toTable);
+        });
+        try
+        {
+            using HttpAnswer answer = Mutate(session, HttpMethod.Post, $"{session.Base}/tables/rename", body.WrittenMemory);
+        }
+        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
+        {
+            throw new IcebergTableNotFoundException($"The catalog has no table {string.Join('.', ns)}.{table} (or no namespace {string.Join('.', toNamespace)}): {e.Message}");
+        }
+
+        static void Identifier(Utf8JsonWriter w, string name, string[] levels, string table)
+        {
+            w.WriteStartObject(name);
+            w.WriteStartArray("namespace");
+            foreach (string level in levels) w.WriteStringValue(level);
+            w.WriteEndArray();
+            w.WriteString("name", table);
+            w.WriteEndObject();
+        }
+    }
+
+    /// <summary>Registers a table the catalog does not know yet, from its metadata file.</summary>
+    /// <exception cref="CatalogException">A table of that name exists (status 409), the namespace does not (status 404), or
+    /// the catalog refused it otherwise (a metadata file it cannot read).</exception>
+    public void RegisterTable(string[] ns, string table, string metadataLocation)
+    {
+        Session session = Require(RegisterTableEndpoint, "registering tables");
+        ArgumentException.ThrowIfNullOrWhiteSpace(metadataLocation);
+        string path = Path(session, ns, nameof(ns));
+        Name(table);
+        using NativeBufferWriter body = CatalogJson.Write(w =>
+        {
+            w.WriteString("name", table);
+            w.WriteString("metadata-location", metadataLocation);
+        });
+        using HttpAnswer answer = Mutate(session, HttpMethod.Post, $"{session.Base}/namespaces/{path}/register", body.WrittenMemory);
+    }
+
     /// <summary>Closes the client: every later call throws <see cref="ObjectDisposedException"/>.</summary>
     public void Dispose() => _disposed = true;
 
@@ -269,6 +443,37 @@ internal sealed class IcebergRestClient : IDisposable
         Span<JsonSlot> f = stackalloc JsonSlot[NamespaceNames.Length];
         CatalogJson.Fields(s, CatalogJson.Root(s), NamespaceNames, f);
         return CatalogJson.Map(s, f[1]) ?? new(StringComparer.Ordinal);
+    }
+
+    private static IcebergRestTable ReadTable(ReadOnlySpan<byte> s, string name)
+    {
+        Span<JsonSlot> f = stackalloc JsonSlot[TableNames.Length];
+        CatalogJson.Fields(s, CatalogJson.Root(s), TableNames, f);
+        if (!CatalogJson.IsObject(f[1])) throw new CatalogException($"The catalog's answer for table {name} holds no metadata object.");
+        TableMetadata metadata = MetadataParser.Parse(JsonFields.Text(s, f[1]));
+        bool restricted = false;
+        if (CatalogJson.IsObject(f[4]))
+        {
+            Span<JsonSlot> r = stackalloc JsonSlot[RestrictionNames.Length];
+            CatalogJson.Fields(s, f[4], RestrictionNames, r);
+            restricted = CatalogJson.Items(s, r[0]).Length > 0 || r[1].HasValue;
+        }
+        return new IcebergRestTable(name, CatalogJson.Str(s, f[0]), metadata,
+            (CatalogJson.Map(s, f[2]) ?? []).ToFrozenDictionary(StringComparer.Ordinal), StorageCredentials(s, f[3]), restricted);
+    }
+
+    private static IcebergStorageCredential[] StorageCredentials(ReadOnlySpan<byte> s, JsonSlot list)
+    {
+        JsonSlot[] items = CatalogJson.Items(s, list);
+        var credentials = new IcebergStorageCredential[items.Length];
+        Span<JsonSlot> c = stackalloc JsonSlot[CredentialNames.Length];
+        for (int i = 0; i < items.Length; i++)
+        {
+            CatalogJson.Fields(s, items[i], CredentialNames, c);
+            credentials[i] = new IcebergStorageCredential(CatalogJson.Str(s, c[0]) ?? "",
+                (CatalogJson.Map(s, c[1]) ?? []).ToFrozenDictionary(StringComparer.Ordinal));
+        }
+        return credentials;
     }
 
     // ------------------------------------------------------------------

@@ -61,10 +61,12 @@ public static class IcebergKernelScan
     /// </summary>
     /// <param name="reports">Tests only: told what each run reads.</param>
     /// <param name="owner">Released with the scan (the table's storage), or now when the frame cannot be made.</param>
+    /// <param name="loaded">The table's metadata when it is already at hand (a catalog sent it); null to read
+    /// <paramref name="metadataFile"/> (or find the current one).</param>
     internal static LazyFrameHandle Scan(
         IFileSystem fileSystem, string? metadataFile, long? snapshotId, string? reference, DateTimeOffset? asOf,
         string? includePathColumn, Func<string, string> resolve, CloudArgs cloud, string shown, Action<ScanReport>? reports = null,
-        IDisposable? owner = null)
+        IDisposable? owner = null, TableMetadata? loaded = null)
     {
         DeltaKernelScan.ManagedStorage? storage = null;
         ParquetDataset? probe = null;
@@ -73,7 +75,7 @@ public static class IcebergKernelScan
         try
         {
             CheckOptions(snapshotId, reference, asOf, includePathColumn);
-            TableMetadata metadata = MetadataFiles.Load(fileSystem, metadataFile).Metadata;
+            TableMetadata metadata = loaded ?? MetadataFiles.Load(fileSystem, metadataFile).Metadata;
             // The snapshot and its manifest list: the manifests are read as runs need them.
             TableScan scan = TableScan.Plan(fileSystem, metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds()));
             // The data files are read from the store of the bucket (or container) of the first of them (of the table's

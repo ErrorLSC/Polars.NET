@@ -115,6 +115,19 @@ public class IcebergRestCatalogTests(IcebergRestFixture rest) : IClassFixture<Ic
     }
 
     [Fact]
+    public void The_public_catalog_authenticates_with_a_token_or_client_credentials()
+    {
+        string ns = IcebergRestFixture.NewNamespace();
+        using (var oauth = new Polars.CSharp.IcebergRestCatalog(rest.Url, Polars.CSharp.IcebergRestCredentials.OAuth2("kernel", "secret", scope: "catalog")))
+        {
+            oauth.CreateNamespace([ns]);
+            Assert.True(oauth.NamespaceExists([ns]));
+        }
+        using var bearer = new Polars.CSharp.IcebergRestCatalog(rest.Url, Polars.CSharp.IcebergRestCredentials.Bearer("any"));
+        Assert.Contains([ns], bearer.ListNamespaces());
+    }
+
+    [Fact]
     public void A_token_from_the_servers_token_endpoint_is_sent()
     {
         using var client = new IcebergRestClient(rest.Url,

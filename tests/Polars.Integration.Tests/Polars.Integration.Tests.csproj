@@ -50,6 +50,7 @@
 
   <ItemGroup>
     <None Include="Spark/delta_interop.py" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Spark/iceberg_rest.py" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

@@ -3,6 +3,7 @@ using System.Text;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Catalog;
 using Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
 
 namespace Seseragi.Lakehouse.Tests.Iceberg;
 
@@ -265,6 +266,45 @@ public class IcebergRestClientTests
 
         Seen delete = server.Except("/v1/config").Single();
         Assert.Equal(("DELETE", "/v1/namespaces/a%1Fb", null), (delete.Method, delete.PathAndQuery, delete.IdempotencyKey));
+    }
+
+    // ------------------------------------------------------------------ table operations
+
+    [Fact]
+    public void Tables_are_dropped_purged_renamed_and_registered_by_the_specs_requests()
+    {
+        var (client, server) = Make(With("""{"defaults": {}, "overrides": {"namespace-separator": "%2E"}}""", _ => (HttpStatusCode.NoContent, "")));
+
+        client.DropTable(["a", "b"], "t", purge: false);
+        client.DropTable(["a"], "t u", purge: true);
+        client.RenameTable(["a"], "t", ["x", "y"], "u");
+        client.RegisterTable(["a"], "r", "s3://b/wh/r/metadata/00003-x.metadata.json");
+
+        Assert.Equal(
+        [
+            ("DELETE", "/v1/namespaces/a%2Eb/tables/t", ""),
+            ("DELETE", "/v1/namespaces/a/tables/t%20u?purgeRequested=true", ""),
+            ("POST", "/v1/tables/rename", """{"source":{"namespace":["a"],"name":"t"},"destination":{"namespace":["x","y"],"name":"u"}}"""),
+            ("POST", "/v1/namespaces/a/register", """{"name":"r","metadata-location":"s3://b/wh/r/metadata/00003-x.metadata.json"}"""),
+        ], server.Except("/v1/config").Select(r => (r.Method, r.PathAndQuery, r.Body)));
+    }
+
+    [Fact]
+    public void Dropping_or_renaming_a_table_the_catalog_lacks_is_not_found_and_a_taken_name_is_refused()
+    {
+        const string missing = """{"error": {"message": "Table does not exist: a.t", "type": "NoSuchTableException", "code": 404}}""";
+        var (client, _) = Make(With(PlainConfig, r => r.PathAndQuery.Contains("register", StringComparison.Ordinal)
+            ? (HttpStatusCode.Conflict, """{"error": {"message": "Table already exists: a.r", "type": "AlreadyExistsException", "code": 409}}""")
+            : (HttpStatusCode.NotFound, missing)));
+
+        Assert.StartsWith("The catalog has no table a.t: DELETE", Assert.Throws<IcebergTableNotFoundException>(() => client.DropTable(["a"], "t", false)).Message);
+        Assert.StartsWith("The catalog has no table a.t (or no namespace b): POST",
+            Assert.Throws<IcebergTableNotFoundException>(() => client.RenameTable(["a"], "t", ["b"], "u")).Message);
+        var taken = Assert.Throws<CatalogException>(() => client.RegisterTable(["a"], "r", "/wh/r/metadata/v1.metadata.json"));
+        Assert.Equal(HttpStatusCode.Conflict, taken.StatusCode);
+        Assert.EndsWith("AlreadyExistsException: Table already exists: a.r", taken.Message);
+        Assert.Throws<ArgumentException>(() => client.RenameTable(["a"], "t", [], "u"));
+        Assert.Throws<ArgumentException>(() => client.RegisterTable(["a"], "r", " "));
     }
 
     // ------------------------------------------------------------------ idempotency

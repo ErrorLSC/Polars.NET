@@ -154,7 +154,7 @@ public static class CloudStorage
         }
     }
 
-    private static Dictionary<string, string> ProcessEnvironment()
+    internal static Dictionary<string, string> ProcessEnvironment()
     {
         var variables = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
@@ -163,7 +163,7 @@ public static class CloudStorage
     }
 
     /// <summary>The text of a file in <c>~/.aws</c>, if there is one.</summary>
-    private static string? AwsFile(string name)
+    internal static string? AwsFile(string name)
     {
         try
         {

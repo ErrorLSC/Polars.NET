@@ -1,0 +1,136 @@
+using Polars.NET.Core.Iceberg;
+
+namespace Polars.CSharp;
+
+/// <summary>The partition transforms of Iceberg.</summary>
+public enum IcebergTransform
+{
+    /// <summary>The value itself.</summary>
+    Identity,
+    /// <summary>A hash bucket of the value, of N buckets.</summary>
+    Bucket,
+    /// <summary>The value truncated to a width W (numbers to a multiple of W, strings and binaries to W characters or bytes).</summary>
+    Truncate,
+    /// <summary>The years since 1970 of a date or timestamp.</summary>
+    Year,
+    /// <summary>The months since 1970 of a date or timestamp.</summary>
+    Month,
+    /// <summary>The days since 1970 of a date or timestamp.</summary>
+    Day,
+    /// <summary>The hours since 1970 of a timestamp.</summary>
+    Hour,
+    /// <summary>Always null (a dropped partition field of a v1 table).</summary>
+    Void,
+    /// <summary>A transform this library does not know (a table may name one a newer writer added).</summary>
+    Unknown,
+}
+
+/// <summary>
+/// A field of an Iceberg partition spec: a source column, a transform of it, and the partition field's name. Made with
+/// <see cref="Identity"/>, <see cref="Bucket"/>, <see cref="Truncate"/>, <see cref="Year"/>, <see cref="Month"/>,
+/// <see cref="Day"/> or <see cref="Hour"/>, which name the field as Iceberg does when no name is given.
+/// </summary>
+/// <param name="Column">The source column, dotted for a nested one (<c>a.b</c>).</param>
+/// <param name="Transform">The transform.</param>
+/// <param name="Parameter">The bucket count of <see cref="IcebergTransform.Bucket"/>, the width of
+/// <see cref="IcebergTransform.Truncate"/>; null for the others.</param>
+/// <param name="Name">The partition field's name.</param>
+public sealed record IcebergPartitionField(string Column, IcebergTransform Transform, int? Parameter, string Name)
+{
+    /// <summary>The column's value itself, named after the column.</summary>
+    public static IcebergPartitionField Identity(string column, string? name = null) => Make(column, IcebergTransform.Identity, null, name, "");
+
+    /// <summary>A hash bucket of the column's value, of <paramref name="buckets"/> buckets, named <c>column_bucket</c>.</summary>
+    public static IcebergPartitionField Bucket(string column, int buckets, string? name = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(buckets);
+        return Make(column, IcebergTransform.Bucket, buckets, name, "_bucket");
+    }
+
+    /// <summary>The column's value truncated to <paramref name="width"/>, named <c>column_trunc</c>.</summary>
+    public static IcebergPartitionField Truncate(string column, int width, string? name = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
+        return Make(column, IcebergTransform.Truncate, width, name, "_trunc");
+    }
+
+    /// <summary>The years of a date or timestamp column, named <c>column_year</c>.</summary>
+    public static IcebergPartitionField Year(string column, string? name = null) => Make(column, IcebergTransform.Year, null, name, "_year");
+
+    /// <summary>The months of a date or timestamp column, named <c>column_month</c>.</summary>
+    public static IcebergPartitionField Month(string column, string? name = null) => Make(column, IcebergTransform.Month, null, name, "_month");
+
+    /// <summary>The days of a date or timestamp column, named <c>column_day</c>.</summary>
+    public static IcebergPartitionField Day(string column, string? name = null) => Make(column, IcebergTransform.Day, null, name, "_day");
+
+    /// <summary>The hours of a timestamp column, named <c>column_hour</c>.</summary>
+    public static IcebergPartitionField Hour(string column, string? name = null) => Make(column, IcebergTransform.Hour, null, name, "_hour");
+
+    /// <summary>The field as Iceberg writes its transform: <c>bucket[16](id)</c>, <c>day(ts)</c>, <c>identity(region)</c>.</summary>
+    public override string ToString() => Transform switch
+    {
+        IcebergTransform.Bucket or IcebergTransform.Truncate => $"{Transform.ToString().ToLowerInvariant()}[{Parameter}]({Column})",
+        _ => $"{Transform.ToString().ToLowerInvariant()}({Column})",
+    };
+
+    private static IcebergPartitionField Make(string column, IcebergTransform transform, int? parameter, string? name, string suffix)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(column);
+        if (name is not null) ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        // Iceberg's default names (Java 1.12's PartitionSpec.Builder): the source's full (dotted) name, with the
+        // transform's suffix (_bucket, _trunc, _year, _month, _day, _hour; none for identity).
+        return new IcebergPartitionField(column, transform, parameter, name ?? column + suffix);
+    }
+
+    internal static IcebergPartitionField Of(IcebergPartitionInfo info) => new(info.Column, info.Transform switch
+    {
+        "identity" => IcebergTransform.Identity,
+        "bucket" => IcebergTransform.Bucket,
+        "truncate" => IcebergTransform.Truncate,
+        "year" => IcebergTransform.Year,
+        "month" => IcebergTransform.Month,
+        "day" => IcebergTransform.Day,
+        "hour" => IcebergTransform.Hour,
+        "void" => IcebergTransform.Void,
+        _ => IcebergTransform.Unknown,
+    }, info.Parameter, info.Name);
+}
+
+/// <summary>What an Iceberg table's current metadata tells about it.</summary>
+/// <param name="Format">Always <c>iceberg</c>.</param>
+/// <param name="Id">The table's UUID (<c>table-uuid</c>), if its metadata has one.</param>
+/// <param name="Location">The table's location, as its metadata names it.</param>
+/// <param name="MetadataLocation">Its current metadata file, if known.</param>
+/// <param name="FormatVersion">Its format version (1 to 3).</param>
+/// <param name="LastModified">When its metadata last changed (<c>last-updated-ms</c>).</param>
+/// <param name="CurrentSnapshotId">Its current snapshot; null for a table without one (no rows yet).</param>
+/// <param name="SnapshotCount">The snapshots its metadata keeps.</param>
+/// <param name="PartitionBy">Its current (default) partition spec; none for an unpartitioned table.</param>
+/// <param name="NumFiles">The data files of the current snapshot, as its summary tells (<c>total-data-files</c>); null when it does not.</param>
+/// <param name="SizeInBytes">The total size of the current snapshot's files, delete files included, as its summary tells
+/// (<c>total-files-size</c>); null when it does not.</param>
+/// <param name="NumRecords">The rows of the current snapshot before deletes are applied (<c>total-records</c>); null when the summary does not tell.</param>
+/// <param name="Properties">Its table properties.</param>
+/// <param name="Branches">Its branches (<c>main</c> among them when it has a current snapshot), sorted.</param>
+/// <param name="Tags">Its tags, sorted.</param>
+public sealed record IcebergTableDetail(
+    string Format, string? Id, string Location, string? MetadataLocation, int FormatVersion, DateTimeOffset LastModified, long? CurrentSnapshotId,
+    int SnapshotCount, IReadOnlyList<IcebergPartitionField> PartitionBy, long? NumFiles, long? SizeInBytes, long? NumRecords,
+    IReadOnlyDictionary<string, string> Properties, IReadOnlyList<string> Branches, IReadOnlyList<string> Tags)
+{
+    internal static IcebergTableDetail Of(IcebergDetailInfo d) => new(
+        "iceberg", d.Id, d.Location, d.MetadataLocation, d.FormatVersion, d.LastModified, d.CurrentSnapshotId, d.SnapshotCount,
+        [.. d.PartitionBy.Select(IcebergPartitionField.Of)], d.NumFiles, d.SizeInBytes, d.NumRecords, d.Properties, d.Branches, d.Tags);
+}
+
+/// <summary>Operations on Apache Iceberg tables at a path.</summary>
+public static class Iceberg
+{
+    /// <summary>What the table's current metadata tells about it (no data file is read).</summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">Its metadata cannot be read.</exception>
+    public static IcebergTableDetail Detail(string location, CloudOptions? cloudOptions = null) =>
+        IcebergTableDetail.Of(IcebergKernelDetail.Detail(location, CloudOptions.ToCloudArgs(cloudOptions)));
+}
