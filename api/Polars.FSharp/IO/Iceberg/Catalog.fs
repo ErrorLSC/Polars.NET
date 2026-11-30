@@ -77,6 +77,26 @@ type IcebergPartitionField =
         | IcebergTransform.Truncate w -> $"truncate[{w}]({this.Column})"
         | t -> $"{(string t).ToLowerInvariant()}({this.Column})"
 
+    /// <summary>The transform as the spec writes it (<c>bucket[16]</c>), refused for one no table is partitioned by.</summary>
+    member internal this.SpecTransform =
+        let positive what (n: int) =
+            if n <= 0 then invalidArg "partitionBy" $"The partition field '{this.Name}' needs a positive {what} parameter."
+            n
+        match this.Transform with
+        | IcebergTransform.Identity -> "identity"
+        | IcebergTransform.Bucket n ->
+            let n = positive "Bucket" n
+            $"bucket[{n}]"
+        | IcebergTransform.Truncate w ->
+            let w = positive "Truncate" w
+            $"truncate[{w}]"
+        | IcebergTransform.Year -> "year"
+        | IcebergTransform.Month -> "month"
+        | IcebergTransform.Day -> "day"
+        | IcebergTransform.Hour -> "hour"
+        | IcebergTransform.Void -> "void"
+        | IcebergTransform.Unknown -> invalidArg "partitionBy" $"The partition field '{this.Name}' has a transform no table is partitioned by."
+
     static member internal Of(info: IcebergPartitionInfo) =
         let transform =
             match info.Transform with
@@ -90,6 +110,41 @@ type IcebergPartitionField =
             | "void" -> IcebergTransform.Void
             | _ -> IcebergTransform.Unknown
         { Column = info.Column; Transform = transform; Name = info.Name }
+
+/// <summary>What an Iceberg write does with a table that is there already (one that is not is created).</summary>
+[<RequireQualifiedAccess>]
+type IcebergSaveMode =
+    /// <summary>Adds the rows to the table.</summary>
+    | Append
+    /// <summary>Replaces the table's rows (with overwriteWhere, those it matches).</summary>
+    | Overwrite
+    /// <summary>Replaces the partitions the rows fall into (of the table's current partitioning).</summary>
+    | OverwritePartitions
+    /// <summary>Refuses to write.</summary>
+    | ErrorIfExists
+    /// <summary>Writes nothing.</summary>
+    | Ignore
+
+/// The arguments of Iceberg writes as the kernel takes them.
+module internal IcebergWriteArgs =
+    let mode (m: IcebergSaveMode option) =
+        match defaultArg m IcebergSaveMode.Append with
+        | IcebergSaveMode.Append -> IcebergKernelWriteMode.Append
+        | IcebergSaveMode.Overwrite -> IcebergKernelWriteMode.Overwrite
+        | IcebergSaveMode.OverwritePartitions -> IcebergKernelWriteMode.OverwritePartitions
+        | IcebergSaveMode.ErrorIfExists -> IcebergKernelWriteMode.ErrorIfExists
+        | IcebergSaveMode.Ignore -> IcebergKernelWriteMode.Ignore
+
+    /// The partition fields' columns, transforms and names.
+    let partitioning (fields: IcebergPartitionField seq option) =
+        let fields = fields |> Option.map Array.ofSeq |> Option.defaultValue [||]
+        fields |> Array.map _.Column, fields |> Array.map _.SpecTransform, fields |> Array.map _.Name
+
+    let dictionary (map: Map<string, string> option) =
+        map |> Option.map (fun m -> Collections.Generic.Dictionary<string, string>(m) :> Collections.Generic.IReadOnlyDictionary<_, _>) |> Option.toObj
+
+    /// A clone of the expression for the kernel, which consumes it.
+    let expr (e: Expr option) = e |> Option.map _.CloneHandle() |> Option.toObj
 
 /// <summary>What an Iceberg table's current metadata tells about it.</summary>
 type IcebergTableDetail =
@@ -140,6 +195,57 @@ type Iceberg =
     static member Detail(location: string, ?cloudOptions: CloudOptions) : IcebergTableDetail =
         IcebergTableDetail.Of(IcebergKernelDetail.Detail(location, CloudOptions.ToCloudArgs cloudOptions))
 
+    /// <summary>
+    /// Creates an empty Apache Iceberg table (format version 2, without snapshots) at a path, as Iceberg's Hadoop tables
+    /// keep one: <c>metadata/v1.metadata.json</c> and <c>metadata/version-hint.text</c>, so that Spark and pyiceberg find
+    /// it by its directory. Every column is optional. Types are taken without loss: integers of 8 to 32 bits (and
+    /// unsigned ones of 8 and 16) as <c>int</c>, 64-bit and unsigned 32-bit as <c>long</c>, categorical and enum columns
+    /// as <c>string</c>, datetimes as <c>timestamp</c> (with a time zone: <c>timestamptz</c>), times as <c>time</c>
+    /// (written in microseconds); nanosecond datetimes and unsigned 64-bit integers are refused (format version 2 has no
+    /// type for them; cast them first).
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="schema">The columns of the table.</param>
+    /// <param name="partitionBy">The partition fields, in order (see the static members of IcebergPartitionField); none when omitted.</param>
+    /// <param name="properties">Table properties; <c>write.parquet.compression-codec</c> is <c>zstd</c> unless given, as
+    /// Iceberg's Java library sets it.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    static member CreateTable(
+        location: string,
+        schema: PolarsSchema,
+        ?partitionBy: IcebergPartitionField seq,
+        ?properties: Map<string, string>,
+        ?cloudOptions: CloudOptions
+    ) : unit =
+        if isNull (box schema) then nullArg (nameof schema)
+        let columns, transforms, names = IcebergWriteArgs.partitioning partitionBy
+        IcebergKernelWrite.CreateTable(
+            location, schema.Handle, columns, transforms, names, IcebergWriteArgs.dictionary properties, CloudOptions.ToCloudArgs cloudOptions)
+
+    /// <summary>
+    /// Deletes the rows of an Apache Iceberg table at a path that the predicate matches (a row for which it is null is
+    /// kept), copy-on-write, as one snapshot: a data file whose every row matches is removed (by its partition values and
+    /// metrics alone where they tell it), one holding some is written again without them. When no row matches, nothing
+    /// is committed. A delete that another writer's commit overtook is made again on the table as it is then.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="predicate">The rows to delete, over the table's columns.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    static member Delete(location: string, predicate: Expr, ?cloudOptions: CloudOptions) : unit =
+        if isNull (box predicate) then nullArg (nameof predicate)
+        IcebergKernelWrite.Delete(location, predicate.CloneHandle(), CloudOptions.ToCloudArgs cloudOptions)
+
+    /// <summary>
+    /// The snapshots of an Apache Iceberg table, as Spark's <c>snapshots</c> metadata table lists them: one row each, in
+    /// the order of the metadata, with <c>committed_at</c> (UTC), <c>snapshot_id</c>, <c>parent_id</c> (null for the
+    /// first), <c>operation</c> (<c>append</c>, <c>overwrite</c>, <c>delete</c>, <c>replace</c>), <c>manifest_list</c>
+    /// and <c>summary</c> (a map of the rest of the snapshot's summary).
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    static member Snapshots(location: string, ?cloudOptions: CloudOptions) : DataFrame =
+        new DataFrame(IcebergKernelDetail.Snapshots(location, CloudOptions.ToCloudArgs cloudOptions))
+
 /// <summary>How a client authenticates to an Iceberg REST catalog.</summary>
 [<RequireQualifiedAccess>]
 type IcebergRestCredentials =
@@ -187,8 +293,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
             new IcebergRestCatalogHandle(uri, warehouse, null, null, null, null, null, region, Option.toObj name)
         | None -> new IcebergRestCatalogHandle(uri, warehouse, null, null, null, null, null)
 
-    let dictionary (map: Map<string, string> option) =
-        map |> Option.map (fun m -> Collections.Generic.Dictionary<string, string>(m) :> Collections.Generic.IReadOnlyDictionary<_, _>) |> Option.toObj
+    let dictionary = IcebergWriteArgs.dictionary
 
     /// <summary>The namespaces directly under the parent (the top level when none), each by its levels.</summary>
     member _.ListNamespaces(?parent: string array) : string array list = handle.ListNamespaces(Option.toObj parent) |> List.ofSeq
@@ -265,6 +370,88 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// <summary>Registers an existing table (written elsewhere) under a name, from its metadata file.</summary>
     member _.RegisterTable(ns: string array, table: string, metadataLocation: string) : unit =
         handle.RegisterTable(ns, table, metadataLocation)
+
+    /// <summary>
+    /// Creates an empty table in the catalog (format version 2), with columns typed as Iceberg.CreateTable types them; the
+    /// catalog chooses where it is kept unless location is given.
+    /// </summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="schema">The columns of the table.</param>
+    /// <param name="partitionBy">The partition fields, in order; none when omitted.</param>
+    /// <param name="properties">Table properties.</param>
+    /// <param name="location">Where the table is kept; the catalog's choice when omitted.</param>
+    member _.CreateTable(
+        ns: string array,
+        table: string,
+        schema: PolarsSchema,
+        ?partitionBy: IcebergPartitionField seq,
+        ?properties: Map<string, string>,
+        ?location: string
+    ) : unit =
+        if isNull (box schema) then nullArg (nameof schema)
+        let columns, transforms, names = IcebergWriteArgs.partitioning partitionBy
+        handle.CreateTable(ns, table, schema.Handle, columns, transforms, names, dictionary properties, Option.toObj location)
+
+    /// <summary>
+    /// Writes the rows to a table of the catalog as LazyFrame.SinkIceberg writes them to one at a path (the same save
+    /// modes, overwriteWhere, alignment and refusals): the files go to the table's locations with the credentials the
+    /// catalog vends, and the snapshot is committed through the catalog, made again on the table as it is then when
+    /// another writer committed first. A table the catalog does not have is staged and made by the commit, so that it is
+    /// there with its rows or not at all. A commit the catalog answered with a server error (or not at all) may have
+    /// taken: the files are kept and the exception says so.
+    /// </summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="rows">The rows.</param>
+    /// <param name="mode">What to do with a table that is there; Append when omitted.</param>
+    /// <param name="overwriteWhere">With IcebergSaveMode.Overwrite, the rows replaced; every row when omitted.</param>
+    /// <param name="partitionBy">The partition fields of a table this write creates; for one that is there, its own (or none).</param>
+    /// <param name="properties">The properties of a table this write creates.</param>
+    /// <param name="cloudOptions">Storage settings under the catalog's.</param>
+    member _.SinkTable(
+        ns: string array,
+        table: string,
+        rows: LazyFrame,
+        ?mode: IcebergSaveMode,
+        ?overwriteWhere: Expr,
+        ?partitionBy: IcebergPartitionField seq,
+        ?properties: Map<string, string>,
+        ?cloudOptions: CloudOptions
+    ) : unit =
+        if isNull (box rows) then nullArg (nameof rows)
+        let columns, transforms, names = IcebergWriteArgs.partitioning partitionBy
+        handle.Write(
+            ns, table, rows.CloneHandle(), IcebergWriteArgs.mode mode, IcebergWriteArgs.expr overwriteWhere, columns, transforms, names,
+            dictionary properties, CloudOptions.ToCloudArgs cloudOptions)
+
+    /// <summary>Writes the frame's rows to a table of the catalog, as SinkTable writes them.</summary>
+    member this.WriteTable(
+        ns: string array,
+        table: string,
+        rows: DataFrame,
+        ?mode: IcebergSaveMode,
+        ?overwriteWhere: Expr,
+        ?partitionBy: IcebergPartitionField seq,
+        ?properties: Map<string, string>,
+        ?cloudOptions: CloudOptions
+    ) : unit =
+        if isNull (box rows) then nullArg (nameof rows)
+        use lf = rows.Lazy()
+        this.SinkTable(
+            ns, table, lf, ?mode = mode, ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy, ?properties = properties,
+            ?cloudOptions = cloudOptions)
+
+    /// <summary>
+    /// Deletes the rows of a table of the catalog that the predicate matches, as Iceberg.Delete deletes them from one at
+    /// a path (copy-on-write, one snapshot committed through the catalog; none when no row matches).
+    /// </summary>
+    member _.Delete(ns: string array, table: string, predicate: Expr, ?cloudOptions: CloudOptions) : unit =
+        if isNull (box predicate) then nullArg (nameof predicate)
+        handle.Delete(ns, table, predicate.CloneHandle(), CloudOptions.ToCloudArgs cloudOptions)
+
+    /// <summary>The snapshots of a table of the catalog, as Iceberg.Snapshots lists them.</summary>
+    member _.Snapshots(ns: string array, table: string) : DataFrame = new DataFrame(handle.Snapshots(ns, table))
 
     interface IDisposable with
         /// <summary>Closes the catalog: later calls fail; frames made keep their credentials until they expire.</summary>

@@ -1,0 +1,360 @@
+# Apache Iceberg Tables
+
+[Apache Iceberg](https://iceberg.apache.org/) is an open table format: a table is a tree of metadata files (`metadata/vN.metadata.json`, manifest lists, Avro manifests) over Parquet data files, with snapshots, partitioning that readers prune by, row-level deletes and catalogs that keep track of the tables.
+
+**Polars.NET reads and writes Iceberg tables in managed code** (the Seseragi kernel), with no JVM and no Python: it plans each scan from the metadata and manifests, reads the data files with its own Parquet reader, and writes data files, manifests and metadata itself. Its behaviour is checked against Apache Spark 4.1 with Iceberg 1.12 and against pyiceberg 0.12 in both directions: tables either one writes, the other reads and writes. Tables are read from a path (as Iceberg's Hadoop tables keep them) or through a catalog that serves the [Iceberg REST catalog API](#_6-rest-catalogs).
+
+* **Reading** (format versions 1 to 3): columns matched by field id (through the table's name mapping for files written without ids), schema evolution, position deletes, deletion vectors and equality deletes applied, a column a file lacks read as its initial default.
+* **Writing** (format version 2): appends, overwrites (whole table, by a predicate, by partition) and copy-on-write deletes, each one snapshot, with the partition transforms of the spec and the column metrics readers prune by.
+
+---
+
+## 1. Reading, Writing & Partitioning
+
+`WriteIceberg` (`DataFrame`) and `SinkIceberg` (`LazyFrame`, streamed) write the rows to the table at a path; a table that is not there is created from the rows' columns, partitioned by the fields given. `ScanIceberg` and `ReadIceberg` read it, by its directory (the current metadata is found as Iceberg's Hadoop tables find it: `metadata/version-hint.text`, else the highest `vN.metadata.json`) or by one of its metadata files, as a catalog names it.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+using static Polars.CSharp.Polars;
+
+var df = DataFrame.From<Reading>([
+    new(1, "north", new DateTime(2026, 3, 1, 8, 0, 0), 12.5),
+    new(2, "north", new DateTime(2026, 3, 2, 9, 30, 0), 14.0),
+    new(3, "south", new DateTime(2026, 3, 1, 10, 15, 0), 21.25),
+]);
+
+// 1. Create the table, partitioned by site and by day
+df.WriteIceberg(
+    "./lake/readings",
+    partitionBy: [IcebergPartitionField.Identity("Site"), IcebergPartitionField.Day("At")]);
+
+// 2. Scan it: only the files of partition "north" are read
+var north = LazyFrame.ScanIceberg("./lake/readings")
+    .Filter(Col("Site") == "north")
+    .Collect();
+
+record Reading(long Id, string Site, DateTime At, double Value);
+```
+
+```fsharp [F# (Pipeline)]
+open System
+open Polars.FSharp
+
+type Reading = { Id: int64; Site: string; At: DateTime; Value: float }
+
+let df =
+    DataFrame.ofRecords [
+        { Id = 1L; Site = "north"; At = DateTime(2026, 3, 1, 8, 0, 0); Value = 12.5 }
+        { Id = 2L; Site = "north"; At = DateTime(2026, 3, 2, 9, 30, 0); Value = 14.0 }
+        { Id = 3L; Site = "south"; At = DateTime(2026, 3, 1, 10, 15, 0); Value = 21.25 }
+    ]
+
+// 1. Create the table, partitioned by site and by day
+df.WriteIceberg(
+    "./lake/readings",
+    partitionBy = [ IcebergPartitionField.Identity "Site"; IcebergPartitionField.Day "At" ])
+
+// 2. Scan it: only the files of partition "north" are read
+let north =
+    LazyFrame.ScanIceberg "./lake/readings"
+    |> LazyFrame.filter (pl.col "Site" .== pl.lit "north")
+    |> LazyFrame.collect
+```
+
+:::
+
+**Partition fields** are made by the static members of `IcebergPartitionField`: `Identity`, `Bucket(column, buckets)`, `Truncate(column, width)`, `Year`, `Month`, `Day` and `Hour`, each named as Iceberg names it when no name is given (`At_day`, `Id_bucket`); a nested column is named dotted (`address.city`).
+
+**Column types** are taken without loss: integers of 8 to 32 bits as `int`, 64-bit as `long`, categorical and enum columns as `string`, datetimes as `timestamp` (with a time zone: `timestamptz`), times as `time`. Every column a write creates is optional. A write to a table that is there matches the rows to its columns by name: a column the rows lack is written null, and each is cast to its column's type where no value can change (`int` to `long`, `float` to `double`, a decimal to a wider one).
+
+**Data files** are Parquet with field ids and the column metrics readers prune by, compressed as the table says (`write.parquet.compression-codec`, `zstd` by default, as Iceberg's Java library sets it) and cut at `write.target-file-size-bytes`. Table properties are given with `properties` when the table is created.
+
+`Iceberg.CreateTable` creates an empty table from a schema:
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+
+Iceberg.CreateTable(
+    "./lake/events",
+    PolarsSchema.From<Event>(),
+    partitionBy: [IcebergPartitionField.Bucket("UserId", 16), IcebergPartitionField.Month("At")],
+    properties: new Dictionary<string, string> { ["write.target-file-size-bytes"] = "268435456" });
+
+record Event(long UserId, string Kind, DateTimeOffset At);
+```
+
+```fsharp [F# (Pipeline)]
+open System
+open Polars.FSharp
+
+type Event = { UserId: int64; Kind: string; At: DateTimeOffset }
+
+Iceberg.CreateTable(
+    "./lake/events",
+    PolarsSchema.FromRecord<Event>(),
+    partitionBy = [ IcebergPartitionField.Bucket("UserId", 16); IcebergPartitionField.Month "At" ],
+    properties = Map [ ("write.target-file-size-bytes", "268435456") ])
+```
+
+:::
+
+### Skipping files with filters, LINQ and SQL
+
+A scan reads only the manifests and data files its filter may match, judged by the manifests' partition summaries, the files' partition values and their column metrics (bounds, null and NaN counts), and of those only the columns, row groups, pages and leading rows the query uses. The filter can come from the DataFrame API's `Filter`, a LINQ `Where` or a SQL `WHERE` over a registered scan. The snapshot is chosen when the frame is made.
+
+::: code-group
+
+```csharp [C# (LINQ & SQL)]
+using Polars.CSharp;
+using Polars.CSharp.Linq;
+
+using var lf = LazyFrame.ScanIceberg("./lake/readings");
+
+// LINQ: only the files of partition "south" are read
+var south = lf.AsQueryable<Reading>()
+    .Where(r => r.Site == "south")
+    .ToList();
+
+// SQL over the same scan
+using var sql = new SqlContext();
+sql.Register("readings", lf);
+var high = sql.Execute("""SELECT "Id", "Value" FROM readings WHERE "Value" > 13""").Collect();
+
+record Reading(long Id, string Site, DateTime At, double Value);
+```
+
+```fsharp [F# (Query)]
+open System
+open Polars.FSharp
+open Polars.FSharp.Query
+
+type Reading = { Id: int64; Site: string; At: DateTime; Value: float }
+
+let lf = LazyFrame.ScanIceberg "./lake/readings"
+
+// Query expression: only the files of partition "south" are read
+let south =
+    query {
+        for r in lf.AsQueryable<Reading>() do
+        where (r.Site = "south")
+        select r
+    }
+    |> Seq.toList
+
+// SQL over the same scan
+let sql = new SqlContext()
+sql.Register("readings", lf)
+let high = sql.Execute("""SELECT "Id", "Value" FROM readings WHERE "Value" > 13""").Collect()
+```
+
+:::
+
+`includePathColumn` adds a last column holding each row's data file, as the table's manifests name it (Spark's `_file`).
+
+---
+
+## 2. Time Travel
+
+Every commit to an Iceberg table adds a snapshot. A scan reads the current one, or the one asked for: by its id (`snapshotId`), by a branch or tag (`reference`), or the snapshot that was current at a time (`asOf`). A branch is read in the table's current schema; a tag, a snapshot id and a time in the schema of their snapshot.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+
+using var snapshots = Iceberg.Snapshots("./lake/readings");
+long first = snapshots.GetValue<long>(0, "snapshot_id");
+DateTimeOffset firstCommitted = snapshots.GetValue<DateTimeOffset>(0, "committed_at");
+
+// 1. By snapshot id
+var atFirst = DataFrame.ReadIceberg("./lake/readings", snapshotId: first);
+
+// 2. As of a time
+var asOf = DataFrame.ReadIceberg("./lake/readings", asOf: firstCommitted);
+
+// 3. By branch or tag
+var main = DataFrame.ReadIceberg("./lake/readings", reference: "main");
+```
+
+```fsharp [F# (Pipeline)]
+open System
+open Polars.FSharp
+
+let snapshots = Iceberg.Snapshots "./lake/readings"
+let first = snapshots.["snapshot_id"].GetValue<int64> 0L
+let firstCommitted = snapshots.["committed_at"].GetValue<DateTimeOffset> 0L
+
+// 1. By snapshot id
+let atFirst = DataFrame.ReadIceberg("./lake/readings", snapshotId = first)
+
+// 2. As of a time
+let asOf = DataFrame.ReadIceberg("./lake/readings", asOf = firstCommitted)
+
+// 3. By branch or tag
+let main = DataFrame.ReadIceberg("./lake/readings", reference = "main")
+```
+
+:::
+
+---
+
+## 3. Overwrites & Deletes
+
+The save mode tells what a write does with a table that is there:
+
+| `IcebergSaveMode` | What the write does |
+|---|---|
+| `Append` (the default) | Adds the rows. |
+| `Overwrite` | Replaces every row; with `overwriteWhere`, the rows the predicate matches. |
+| `OverwritePartitions` | Replaces the partitions the rows fall into (of the table's current partitioning; an unpartitioned table's every row). |
+| `ErrorIfExists` | Refuses to write. |
+| `Ignore` | Writes nothing. |
+
+Overwrites and deletes are **copy-on-write**, each one snapshot: a data file whose every row is replaced is removed (by its partition values and metrics alone where they tell it, without reading it), and a file holding some is written again without them. With `overwriteWhere`, every row written must match the predicate too; a row for which the predicate is null is kept. `Iceberg.Delete` deletes the rows a predicate matches, and commits nothing when no row matches.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+using static Polars.CSharp.Polars;
+
+// 1. Replace the rows of site "north"
+var north = DataFrame.From<Reading>([new(10, "north", new DateTime(2026, 3, 3, 7, 0, 0), 11.0)]);
+north.WriteIceberg("./lake/readings", IcebergSaveMode.Overwrite, overwriteWhere: Col("Site") == "north");
+
+// 2. Replace the partitions the rows fall into (site "south", day 2026-03-01)
+var south = DataFrame.From<Reading>([new(11, "south", new DateTime(2026, 3, 1, 12, 0, 0), 20.0)]);
+south.WriteIceberg("./lake/readings", IcebergSaveMode.OverwritePartitions);
+
+// 3. Delete rows
+Iceberg.Delete("./lake/readings", Col("Value") < 12.0);
+
+record Reading(long Id, string Site, DateTime At, double Value);
+```
+
+```fsharp [F# (Pipeline)]
+open System
+open Polars.FSharp
+
+type Reading = { Id: int64; Site: string; At: DateTime; Value: float }
+
+// 1. Replace the rows of site "north"
+let north = DataFrame.ofRecords [ { Id = 10L; Site = "north"; At = DateTime(2026, 3, 3, 7, 0, 0); Value = 11.0 } ]
+north.WriteIceberg("./lake/readings", mode = IcebergSaveMode.Overwrite, overwriteWhere = (pl.col "Site" .== pl.lit "north"))
+
+// 2. Replace the partitions the rows fall into (site "south", day 2026-03-01)
+let south = DataFrame.ofRecords [ { Id = 11L; Site = "south"; At = DateTime(2026, 3, 1, 12, 0, 0); Value = 20.0 } ]
+south.WriteIceberg("./lake/readings", mode = IcebergSaveMode.OverwritePartitions)
+
+// 3. Delete rows
+Iceberg.Delete("./lake/readings", pl.col "Value" .< pl.lit 12.0)
+```
+
+:::
+
+---
+
+## 4. Snapshots & Table Details
+
+`Iceberg.Snapshots` lists the table's snapshots as Spark's `snapshots` metadata table does: `committed_at` (UTC), `snapshot_id`, `parent_id`, `operation` (`append`, `overwrite`, `delete`, `replace`), `manifest_list` and `summary`, a map of the snapshot's summary (files and records added and removed, totals). `Iceberg.Detail` tells what the current metadata says about the table, without reading a data file: its id, location, format version, current snapshot, partition fields, file and record counts, properties, branches and tags.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+
+using var snapshots = Iceberg.Snapshots("./lake/readings");
+snapshots.Select("snapshot_id", "operation").Show();
+
+IcebergTableDetail detail = Iceberg.Detail("./lake/readings");
+Console.WriteLine($"{detail.NumRecords} rows in {detail.NumFiles} files, partitioned by {string.Join(", ", detail.PartitionBy)}");
+```
+
+```fsharp [F# (Pipeline)]
+open Polars.FSharp
+
+let snapshots = Iceberg.Snapshots "./lake/readings"
+snapshots.Select([ pl.col "snapshot_id"; pl.col "operation" ]).Show()
+
+let detail = Iceberg.Detail "./lake/readings"
+printfn "%A rows in %A files, partitioned by %A" detail.NumRecords detail.NumFiles detail.PartitionBy
+```
+
+:::
+
+---
+
+## 5. Concurrency
+
+A commit writes the next `metadata/vN.metadata.json` only if no other writer wrote it first (put-if-absent). A commit another writer beat is made again on the table as it is then, within the table's `commit.retry.*` settings. An overwrite or delete whose files the other writer removed, or (with serializable isolation, `write.delete.isolation-level`'s default) to which it added files that may hold rows it matches, is made again from the start on the new snapshot; with `snapshot` isolation only the removed files are checked.
+
+---
+
+## 6. REST Catalogs
+
+`IcebergRestCatalog` works with catalogs that serve the Iceberg REST catalog API (it is checked against Apache Polaris and Apache Iceberg's REST fixture). It covers the catalog's namespaces and tables, and it scans and writes tables with the storage settings and credentials the catalog vends. Vended credentials are renewed before they expire. Namespaces are given by their levels (`["sales"]`, `["sales", "eu"]`).
+
+Credentials:
+* `IcebergRestCredentials.Bearer(token)`: a token sent with every request.
+* `IcebergRestCredentials.OAuth2(clientId, clientSecret, scope, tokenUri)`: client credentials, with the token renewed before it expires. The scope defaults to `catalog`; Apache Polaris refuses that scope and grants `PRINCIPAL_ROLE:ALL`.
+* `IcebergRestCredentials.SigV4(region, signingName)`: AWS Signature Version 4, for catalogs AWS serves, with the environment's AWS credentials.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+using static Polars.CSharp.Polars;
+
+using var catalog = new IcebergRestCatalog(
+    "http://localhost:8181",
+    IcebergRestCredentials.OAuth2("client-id", "client-secret", scope: "PRINCIPAL_ROLE:ALL"),
+    warehouse: "lake");
+
+catalog.CreateNamespace(["sensors"]);
+
+// 1. Write: a table the catalog lacks is made by the commit of the rows
+var df = DataFrame.From<Reading>([new(1, "north", new DateTime(2026, 3, 1, 8, 0, 0), 12.5)]);
+catalog.WriteTable(["sensors"], "readings", df, partitionBy: [IcebergPartitionField.Identity("Site")]);
+
+// 2. Read, delete, list snapshots
+var rows = catalog.ScanTable(["sensors"], "readings").Filter(Col("Site") == "north").Collect();
+catalog.Delete(["sensors"], "readings", Col("Id") == 1);
+using var snapshots = catalog.Snapshots(["sensors"], "readings");
+
+record Reading(long Id, string Site, DateTime At, double Value);
+```
+
+```fsharp [F# (Pipeline)]
+open System
+open Polars.FSharp
+
+type Reading = { Id: int64; Site: string; At: DateTime; Value: float }
+
+let catalog =
+    new IcebergRestCatalog(
+        "http://localhost:8181",
+        IcebergRestCredentials.OAuth2("client-id", "client-secret", Some "PRINCIPAL_ROLE:ALL", None),
+        "lake")
+
+catalog.CreateNamespace [| "sensors" |]
+
+// 1. Write: a table the catalog lacks is made by the commit of the rows
+let df = DataFrame.ofRecords [ { Id = 1L; Site = "north"; At = DateTime(2026, 3, 1, 8, 0, 0); Value = 12.5 } ]
+catalog.WriteTable([| "sensors" |], "readings", df, partitionBy = [ IcebergPartitionField.Identity "Site" ])
+
+// 2. Read, delete, list snapshots
+let rows =
+    catalog.ScanTable([| "sensors" |], "readings")
+    |> LazyFrame.filter (pl.col "Site" .== pl.lit "north")
+    |> LazyFrame.collect
+catalog.Delete([| "sensors" |], "readings", pl.col "Id" .== pl.lit 1L)
+let snapshots = catalog.Snapshots([| "sensors" |], "readings")
+```
+
+:::
+
+Writes to a catalog's tables take the same save modes, `overwriteWhere` and partitioning as writes at a path. The files go to the table's locations (`write.data.path`, `write.metadata.path`, the object-storage layout), and the snapshot is committed through the catalog, requiring the table and its `main` branch to be as the write found them. A commit another writer beat is made again on the table as it is then. A table the catalog lacks is staged and made by the commit of the rows, so it exists with its rows or not at all. A commit the catalog answered with a server error (or did not answer) may have taken: the files are kept, and the exception says so. `CreateTable`, `DropTable` (with `purge` to delete the files too), `RenameTable`, `RegisterTable`, `ListTables`, `TableExists` and `Detail` manage the catalog's tables, and `ListNamespaces`, `NamespaceProperties`, `UpdateNamespaceProperties` and `DropNamespace` its namespaces.

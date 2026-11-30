@@ -40,6 +40,7 @@ Polars.NET provides idiomatic, zero-copy bindings across multiple .NET programmi
 - [Delta Lake & ACID Lakehouse]({baseUrl}/articles/delta): Managed Delta kernel (checked against Spark): ACID transactions, Time Travel, metadata history, file vacuuming/compaction, Change Data Feed, and SQL MERGE.
 - [Delta Lake: Advanced Table Features]({baseUrl}/articles/delta-advanced): Identity columns, row tracking, liquid clustering, and column changes (rename, drop, type widening).
 - [Delta Lake: Compatibility & Known Limitations]({baseUrl}/articles/delta-limitations): Supported table features, what cannot be written yet, and deliberate differences from Spark.
+- [Apache Iceberg Tables]({baseUrl}/articles/iceberg): Managed Iceberg kernel (checked against Spark and pyiceberg): reads of format versions 1 to 3 with deletes and pruning, v2 writes (append, overwrite, overwrite by predicate or partition, copy-on-write delete), time travel, snapshots, and REST catalogs.
 
 ## Language Paradigms & Idioms
 
@@ -109,6 +110,7 @@ let orderedArticles = [
     "delta.md", "Delta Lake & ACID Lakehouse Storage"
     "delta-advanced.md", "Delta Lake: Advanced Table Features"
     "delta-limitations.md", "Delta Lake: Compatibility & Known Limitations"
+    "iceberg.md", "Apache Iceberg Tables"
     "csharp-idioms.md", "Idiomatic C# Patterns & Practices"
     "fsharp-idioms.md", "Idiomatic F# Patterns & Zero-Allocation Struct Enumerators"
     "linq.md", "Native LINQ & F# Query Computation Expressions"
@@ -176,11 +178,17 @@ sb.AppendLine("   - Maintenance: `Delta.History(path)`, `Delta.Optimize(path)`, 
 sb.AppendLine("   - Change Data Feed: writers feed it on tables with `delta.enableChangeDataFeed`; `Delta.ReadChangeDataFeed` reads only versions where it was on (as Spark). A new table's first write is version 0.") |> ignore
 sb.AppendLine("   - Columns: `Delta.RenameColumn` / `Delta.DropColumns` need column mapping (`delta.columnMapping.mode` = `name`); `Delta.ChangeColumnType` widens only, with `delta.enableTypeWidening`. Nested fields are dotted (`items.element.price`).") |> ignore
 sb.AppendLine() |> ignore
-sb.AppendLine("8. **Literal Strings in `When / Then / Otherwise`**:") |> ignore
+sb.AppendLine("8. **Apache Iceberg Tables**:") |> ignore
+sb.AppendLine("   - Read: `LazyFrame.ScanIceberg(location, snapshotId = ..., reference = \"main\", asOf = ...)` or `DataFrame.ReadIceberg(...)`; location = the table's directory or a metadata file. Filters, LINQ `Where` and SQL `WHERE` all prune files.") |> ignore
+sb.AppendLine("   - Write (format version 2): `df.WriteIceberg(location, mode = IcebergSaveMode.Append, partitionBy = [ IcebergPartitionField.Identity \"Site\"; IcebergPartitionField.Day \"At\" ])`; `IcebergSaveMode.Overwrite` with `overwriteWhere`, `OverwritePartitions`; `Iceberg.Delete(location, predicate)` (copy-on-write). In F#, `IcebergSaveMode` cases are qualified (`IcebergSaveMode.Append`).") |> ignore
+sb.AppendLine("   - Inspect: `Iceberg.Snapshots(location)` (a DataFrame like Spark's snapshots table), `Iceberg.Detail(location)`.") |> ignore
+sb.AppendLine("   - REST catalogs: `new IcebergRestCatalog(uri, IcebergRestCredentials.OAuth2(...), warehouse)`; `ScanTable` / `ReadTable` / `WriteTable` / `SinkTable` / `Delete` / `Snapshots` take the namespace's levels and the table's name.") |> ignore
+sb.AppendLine() |> ignore
+sb.AppendLine("9. **Literal Strings in `When / Then / Otherwise`**:") |> ignore
 sb.AppendLine("   - In C#, `.Then(\"x\")` and `.Otherwise(\"x\")` take a bare string as a column name. Write `.Then(Lit(\"x\"))` for a text value.") |> ignore
 sb.AppendLine("   - `Selector` has no aggregate or `FillNull` methods. Call `.ToExpr()` first: `Cs.Numeric().ToExpr().Mean()`.") |> ignore
 sb.AppendLine() |> ignore
-sb.AppendLine("9. **Off-Heap Writes**:") |> ignore
+sb.AppendLine("10. **Off-Heap Writes**:") |> ignore
 sb.AppendLine("   - `df.WriteIpcStreamNativeMemory()`, `WriteIpcNativeMemory`, `WriteParquetNativeMemory`, `WriteCsvNativeMemory`, `WriteJsonNativeMemory` (C#), `WriteAvroNativeMemory` and `lf.Sink*NativeMemory()` return a `NativeBuffer` (`Polars.NET.Core`). Dispose it; its spans are invalid afterwards. In F#, use `use`.") |> ignore
 sb.AppendLine("   - `Write*Async(PipeWriter)` and `Sink*Async(PipeWriter)` stream with backpressure. They flush but never complete the writer. There is no synchronous `PipeWriter` overload.") |> ignore
 sb.AppendLine("   - An IPC stream reads back with `DataFrame.ReadIpcStream(path or span)`, not `ReadIpc`.") |> ignore

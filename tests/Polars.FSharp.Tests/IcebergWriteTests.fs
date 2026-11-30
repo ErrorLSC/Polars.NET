@@ -1,0 +1,308 @@
+/// The public Iceberg writes (WriteIceberg, SinkIceberg, Iceberg.CreateTable / Delete / Snapshots and the REST catalog's
+/// writes) from F#: tables at a path read back, catalog writes checked by the requests a loopback catalog receives.
+module Polars.FSharp.Tests.IcebergWriteTests
+
+open System
+open System.IO
+open System.Text.Json
+open Xunit
+open Polars.FSharp
+open Polars.FSharp.Query
+open Kaminari.Seseragi.Lakehouse.Iceberg
+
+/// A new directory under the temporary directory, deleted with what it holds when disposed.
+type private TempDirectory(prefix: string) =
+    member val Path = Directory.CreateTempSubdirectory(prefix).FullName
+
+    interface IDisposable with
+        member this.Dispose() =
+            if Directory.Exists this.Path then Directory.Delete(this.Path, true)
+
+type Reading = { Id: int64; Region: string; Day: DateOnly; Ts: DateTime }
+
+type Snapshot = { snapshot_id: int64; operation: string }
+
+let private reading id region =
+    { Id = id; Region = region; Day = DateOnly(2024, 1 + int id % 12, 1); Ts = DateTime(2024, 1, 1, int id % 24, 0, 0) }
+
+let private frame (rows: Reading list) = DataFrame.ofRecords rows
+
+/// The table's rows as (id, region), sorted.
+let private rowsOf (table: string) =
+    use df = DataFrame.ReadIceberg table
+    df.ToRecords<Reading>() |> Seq.map (fun r -> r.Id, r.Region) |> Seq.sort |> List.ofSeq
+
+let private operations (table: string) =
+    use df = Iceberg.Snapshots table
+    df.ToRecords<Snapshot>() |> Seq.map _.operation |> List.ofSeq
+
+[<Fact>]
+let ``WriteIceberg creates a table as asked, and each save mode does what it says`` () =
+    use dir = new TempDirectory("iceberg-fs-write-")
+    let table = dir.Path
+    let partitionBy =
+        [ IcebergPartitionField.Identity "Region"
+          IcebergPartitionField.Bucket("Id", 4)
+          IcebergPartitionField.Truncate("Region", 1, "region_initial")
+          IcebergPartitionField.Month "Day"
+          IcebergPartitionField.Hour "Ts" ]
+    use first = frame [ reading 1L "eu"; reading 2L "us"; reading 3L "eu" ]
+    first.WriteIceberg(table, partitionBy = partitionBy, properties = Map [ "comment", "from F#" ])
+
+    let detail = Iceberg.Detail table
+    Assert.Equal<IcebergPartitionField list>(partitionBy, detail.PartitionBy)
+    Assert.Equal("from F#", detail.Properties["comment"])
+    Assert.Equal<(int64 * string) list>([ 1L, "eu"; 2L, "us"; 3L, "eu" ], rowsOf table)
+
+    // Append is the default; a table that is there keeps its own definition.
+    use more = frame [ reading 4L "us" ]
+    more.WriteIceberg table
+    Assert.Equal<string list>([ "append"; "append" ], operations table)
+    Assert.Throws<IcebergException>(fun () -> more.WriteIceberg(table, properties = Map [ "comment", "again" ])) |> ignore
+
+    Assert.Throws<IcebergException>(fun () -> more.WriteIceberg(table, mode = IcebergSaveMode.ErrorIfExists)) |> ignore
+    more.WriteIceberg(table, mode = IcebergSaveMode.Ignore)
+    Assert.Equal(2, (Iceberg.Detail table).SnapshotCount)
+
+    // overwriteWhere replaces the rows it matches, through the lazy sink.
+    use eu = frame [ reading 10L "eu" ]
+    use euLazy = eu.Lazy()
+    euLazy.SinkIceberg(table, mode = IcebergSaveMode.Overwrite, overwriteWhere = (pl.col "Region" .== pl.lit "eu"))
+    Assert.Equal<(int64 * string) list>([ 2L, "us"; 4L, "us"; 10L, "eu" ], rowsOf table)
+    Assert.Equal("overwrite", operations table |> List.last)
+    Assert.Throws<ArgumentException>(fun () -> eu.WriteIceberg(table, overwriteWhere = (pl.col "Region" .== pl.lit "eu"))) |> ignore
+
+    // OverwritePartitions replaces the partitions the rows fall into; Overwrite every row.
+    use us = frame [ reading 2L "us" ]
+    us.WriteIceberg(table, mode = IcebergSaveMode.OverwritePartitions)
+    Assert.Equal<(int64 * string) list>([ 2L, "us"; 4L, "us"; 10L, "eu" ], rowsOf table)
+    use us5 = frame [ reading 5L "us" ]
+    us5.WriteIceberg(table, mode = IcebergSaveMode.OverwritePartitions)
+    Assert.Equal<(int64 * string) list>([ 2L, "us"; 4L, "us"; 5L, "us"; 10L, "eu" ], rowsOf table)
+    use only = frame [ reading 7L "jp" ]
+    only.WriteIceberg(table, mode = IcebergSaveMode.Overwrite)
+    Assert.Equal<(int64 * string) list>([ 7L, "jp" ], rowsOf table)
+
+[<Fact>]
+let ``OverwritePartitions replaces only the partitions of the rows`` () =
+    use dir = new TempDirectory("iceberg-fs-partitions-")
+    let table = dir.Path
+    use first = frame [ reading 1L "eu"; reading 2L "us" ]
+    first.WriteIceberg(table, partitionBy = [ IcebergPartitionField.Identity "Region" ])
+    use us = frame [ reading 3L "us" ]
+    us.WriteIceberg(table, mode = IcebergSaveMode.OverwritePartitions)
+    Assert.Equal<(int64 * string) list>([ 1L, "eu"; 3L, "us" ], rowsOf table)
+
+[<Fact>]
+let ``Iceberg.CreateTable makes an empty table, and Delete removes the rows it matches or commits nothing`` () =
+    use dir = new TempDirectory("iceberg-fs-create-")
+    let table = dir.Path
+    use schema = PolarsSchema.FromRecord<Reading>()
+    Iceberg.CreateTable(table, schema, partitionBy = [ IcebergPartitionField.Day("Ts", "ts_day") ], properties = Map [ "comment", "made" ])
+    let detail = Iceberg.Detail table
+    Assert.Equal(None, detail.CurrentSnapshotId)
+    Assert.Equal<IcebergPartitionField list>([ IcebergPartitionField.Day("Ts", "ts_day") ], detail.PartitionBy)
+    Assert.Equal("made", detail.Properties["comment"])
+    Assert.Throws<IcebergException>(fun () -> Iceberg.CreateTable(table, schema)) |> ignore
+
+    use rows = frame [ reading 1L "eu"; reading 2L "us"; reading 3L "eu" ]
+    rows.WriteIceberg table
+    Iceberg.Delete(table, pl.col "Id" .== pl.lit 2L)
+    Assert.Equal<(int64 * string) list>([ 1L, "eu"; 3L, "eu" ], rowsOf table)
+    let snapshots = (Iceberg.Detail table).SnapshotCount
+    Iceberg.Delete(table, pl.col "Id" .== pl.lit 99L)
+    Assert.Equal(snapshots, (Iceberg.Detail table).SnapshotCount)
+    Assert.Throws<IcebergTableNotFoundException>(fun () -> Iceberg.Delete(Path.Combine(table, "none"), pl.col "Id" .== pl.lit 1L)) |> ignore
+
+[<Fact>]
+let ``Partition fields made by hand with a transform no table has are refused before anything is written`` () =
+    use dir = new TempDirectory("iceberg-fs-refused-")
+    use rows = frame [ reading 1L "eu" ]
+    for field in
+        [ { Column = "Id"; Transform = IcebergTransform.Bucket 0; Name = "b" }
+          { Column = "Region"; Transform = IcebergTransform.Truncate -1; Name = "t" }
+          { Column = "Id"; Transform = IcebergTransform.Unknown; Name = "u" } ] do
+        let error = Assert.Throws<ArgumentException>(fun () -> rows.WriteIceberg(dir.Path, partitionBy = [ field ]))
+        Assert.Contains($"'{field.Name}'", error.Message)
+    Assert.Empty(Directory.EnumerateFileSystemEntries dir.Path)
+
+[<Fact>]
+let ``Query expressions and SQL over ScanIceberg read only the partitions their filters may match`` () =
+    use dir = new TempDirectory("iceberg-fs-query-")
+    let table = dir.Path
+    use rows = frame [ reading 1L "eu"; reading 2L "us"; reading 3L "eu" ]
+    rows.WriteIceberg(table, partitionBy = [ IcebergPartitionField.Identity "Region" ])
+    // The us partition's data files are spoiled: a query that read them would fail.
+    for file in Directory.EnumerateFiles(Path.Combine(table, "data"), "*.parquet", SearchOption.AllDirectories) do
+        if file.Contains "Region=us" then File.WriteAllBytes(file, Array.zeroCreate 64)
+    use lf = LazyFrame.ScanIceberg table
+    Assert.ThrowsAny<exn>(fun () -> lf.Collect() |> ignore) |> ignore
+
+    let ids = query { for r in lf.AsQueryable<Reading>() do where (r.Region = "eu"); select r.Id } |> Seq.sort |> List.ofSeq
+    Assert.Equal<int64 list>([ 1L; 3L ], ids)
+
+    use sql = new SqlContext()
+    sql.Register("readings", lf)
+    use result = sql.Execute("""SELECT "Id" FROM readings WHERE "Region" = 'eu'""").Collect()
+    Assert.Equal(2L, result.Height)
+
+// ---- The REST catalog's writes, against a loopback catalog -------------------------------------------------------------
+
+/// A loopback Iceberg REST catalog: tables are served from the path tables it is given (their current metadata), table
+/// creations answered with a seed table's metadata, commits accepted. Every request (method, path, body) is kept.
+type private FakeCatalog(tables: Map<string, string>, seed: string option) =
+    let listener = new System.Net.HttpListener()
+    let port =
+        let probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+        probe.Start()
+        let free = (probe.LocalEndpoint :?> System.Net.IPEndPoint).Port
+        probe.Stop()
+        free
+    let root = $"http://127.0.0.1:{port}/"
+    let seen = System.Collections.Concurrent.ConcurrentQueue<string * string * string>()
+
+    /// The current metadata file of a path table.
+    static let current (table: string) =
+        let hint = File.ReadAllText(Path.Combine(table, "metadata", "version-hint.text")).Trim()
+        Path.Combine(table, "metadata", $"v{hint}.metadata.json")
+
+    static let loaded (file: string option) (metadataFile: string) =
+        let location = file |> Option.map (fun f -> $"\"{f}\"") |> Option.defaultValue "null"
+        let metadata = File.ReadAllText metadataFile
+        $$$"""{"metadata-location": {{{location}}}, "metadata": {{{metadata}}}, "config": {}}"""
+
+    let answer (verb: string) (path: string) =
+        let table = path.Split('/') |> Array.last
+        match verb, path with
+        | "GET", "/v1/config" -> 200, """{"defaults": {}, "overrides": {}}"""
+        | "GET", _ when tables.ContainsKey table -> 200, loaded (Some(current tables[table])) (current tables[table])
+        | "GET", _ -> 404, """{"error": {"message": "Table does not exist", "type": "NoSuchTableException", "code": 404}}"""
+        | "POST", p when p.EndsWith "/tables" -> 200, loaded None (current seed.Value) // staged or made: the seed's metadata
+        | "POST", _ ->
+            let metadata = if tables.ContainsKey table then current tables[table] else current seed.Value
+            200, loaded (Some metadata) metadata
+        | _ -> 400, """{"error": {"message": "unexpected", "type": "BadRequestException", "code": 400}}"""
+
+    do
+        listener.Prefixes.Add root
+        listener.Start()
+        task {
+            while listener.IsListening do
+                let! context = listener.GetContextAsync()
+                use reader = new StreamReader(context.Request.InputStream)
+                let! body = reader.ReadToEndAsync()
+                let path = context.Request.Url.AbsolutePath
+                seen.Enqueue(context.Request.HttpMethod, path, body)
+                let status, text =
+                    try
+                        answer context.Request.HttpMethod path
+                    with e ->
+                        eprintfn "The fake catalog failed: %O" e
+                        500, """{"error": {"message": "the fake catalog failed", "type": "ServerError", "code": 500}}"""
+                let bytes = Text.Encoding.UTF8.GetBytes text
+                context.Response.StatusCode <- status
+                context.Response.ContentType <- "application/json"
+                do! context.Response.OutputStream.WriteAsync(bytes, 0, bytes.Length)
+                context.Response.Close()
+        }
+        |> ignore
+
+    member _.Root = root
+
+    /// The bodies of the requests of a method whose path ends so.
+    member _.Bodies(verb: string, pathEnd: string) =
+        seen |> Seq.filter (fun (v, p, _) -> v = verb && p.EndsWith pathEnd) |> Seq.map (fun (_, _, b) -> JsonDocument.Parse b) |> List.ofSeq
+
+    interface IDisposable with
+        member _.Dispose() = listener.Stop()
+
+/// The update of an action in a commit request.
+let private update (commit: JsonDocument) (action: string) =
+    commit.RootElement.GetProperty("updates").EnumerateArray() |> Seq.find (fun u -> u.GetProperty("action").GetString() = action)
+
+let private summary (commit: JsonDocument) (key: string) =
+    (update commit "add-snapshot").GetProperty("snapshot").GetProperty("summary").GetProperty(key).GetString()
+
+let private specFields (spec: JsonElement) =
+    spec.GetProperty("fields").EnumerateArray() |> Seq.map (fun f -> f.GetProperty("name").GetString(), f.GetProperty("transform").GetString()) |> List.ofSeq
+
+[<Fact>]
+let ``The F# catalog creates a table with the schema, partitioning, properties and location given`` () =
+    use dir = new TempDirectory("iceberg-fs-rest-create-")
+    use seedDir = new TempDirectory("iceberg-fs-rest-seed-")
+    use schema = PolarsSchema.FromRecord<Reading>()
+    Iceberg.CreateTable(seedDir.Path, schema)
+    use catalog' = new FakeCatalog(Map.empty, Some seedDir.Path)
+    use catalog = new IcebergRestCatalog(catalog'.Root)
+    catalog.CreateTable(
+        [| "ns" |], "t", schema, partitionBy = [ IcebergPartitionField.Bucket("Id", 8); IcebergPartitionField.Year "Day" ],
+        properties = Map [ "comment", "rest" ], location = dir.Path)
+    let body = (catalog'.Bodies("POST", "/v1/namespaces/ns/tables") |> List.exactlyOne).RootElement
+    Assert.Equal("t", body.GetProperty("name").GetString())
+    Assert.Equal(dir.Path, body.GetProperty("location").GetString())
+    Assert.False(body.GetProperty("stage-create").GetBoolean())
+    Assert.Equal<string list>([ "Id"; "Region"; "Day"; "Ts" ],
+        body.GetProperty("schema").GetProperty("fields").EnumerateArray() |> Seq.map (fun f -> f.GetProperty("name").GetString()) |> List.ofSeq)
+    Assert.Equal<(string * string) list>([ "Id_bucket", "bucket[8]"; "Day_year", "year" ], specFields (body.GetProperty "partition-spec"))
+    Assert.Equal("rest", body.GetProperty("properties").GetProperty("comment").GetString())
+
+[<Fact>]
+let ``The F# catalog stages a table it lacks and makes it by the commit of the rows`` () =
+    use seedDir = new TempDirectory("iceberg-fs-rest-seed-")
+    use schema = PolarsSchema.FromRecord<Reading>()
+    let partitionBy = [ IcebergPartitionField.Identity "Region" ]
+    Iceberg.CreateTable(seedDir.Path, schema, partitionBy = partitionBy)
+    use catalog' = new FakeCatalog(Map.empty, Some seedDir.Path)
+    use catalog = new IcebergRestCatalog(catalog'.Root)
+    use rows = frame [ reading 1L "eu"; reading 2L "us"; reading 3L "eu" ]
+    catalog.WriteTable([| "ns" |], "t", rows, partitionBy = partitionBy, properties = Map [ "comment", "staged" ])
+
+    let create = (catalog'.Bodies("POST", "/v1/namespaces/ns/tables") |> List.exactlyOne).RootElement
+    Assert.True(create.GetProperty("stage-create").GetBoolean())
+    Assert.Equal<(string * string) list>([ "Region", "identity" ], specFields (create.GetProperty "partition-spec"))
+    Assert.Equal("staged", create.GetProperty("properties").GetProperty("comment").GetString())
+    let commit = catalog'.Bodies("POST", "/v1/namespaces/ns/tables/t") |> List.exactlyOne
+    Assert.Equal("assert-create", commit.RootElement.GetProperty("requirements").[0].GetProperty("type").GetString())
+    Assert.Equal("append", summary commit "operation")
+    Assert.Equal("3", summary commit "added-records")
+    Assert.Equal("2", summary commit "added-data-files")
+
+[<Fact>]
+let ``The F# catalog's writes, deletes and snapshots of a table it has go through its commits`` () =
+    use dir = new TempDirectory("iceberg-fs-rest-table-")
+    let table = dir.Path
+    use rows = frame [ reading 1L "eu"; reading 2L "us"; reading 3L "eu" ]
+    rows.WriteIceberg(table, partitionBy = [ IcebergPartitionField.Identity "Region" ])
+    use more = frame [ reading 4L "us" ]
+    more.WriteIceberg table
+    use catalog' = new FakeCatalog(Map [ "t", table ], None)
+    use catalog = new IcebergRestCatalog(catalog'.Root)
+    let commits () = catalog'.Bodies("POST", "/v1/namespaces/ns/tables/t")
+
+    use snapshots = catalog.Snapshots([| "ns" |], "t")
+    Assert.Equal<string list>([ "append"; "append" ], snapshots.ToRecords<Snapshot>() |> Seq.map _.operation |> List.ofSeq)
+
+    use eu = frame [ reading 10L "eu" ]
+    use euLazy = eu.Lazy()
+    catalog.SinkTable([| "ns" |], "t", euLazy, mode = IcebergSaveMode.Overwrite, overwriteWhere = (pl.col "Region" .== pl.lit "eu"))
+    let overwrite = commits () |> List.exactlyOne
+    Assert.Equal("overwrite", summary overwrite "operation")
+    Assert.Equal("2", summary overwrite "deleted-records")
+    Assert.Equal("1", summary overwrite "added-records")
+
+    catalog.WriteTable([| "ns" |], "t", eu, mode = IcebergSaveMode.OverwritePartitions)
+    let partitions = commits () |> List.last
+    Assert.Equal("true", summary partitions "replace-partitions")
+
+    catalog.WriteTable([| "ns" |], "t", eu, mode = IcebergSaveMode.Ignore)
+    Assert.Equal(2, commits () |> List.length)
+    Assert.Throws<IcebergException>(fun () -> catalog.WriteTable([| "ns" |], "t", eu, mode = IcebergSaveMode.ErrorIfExists)) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> catalog.WriteTable([| "ns" |], "t", eu, overwriteWhere = (pl.col "Id" .== pl.lit 1L))) |> ignore
+
+    catalog.Delete([| "ns" |], "t", pl.col "Region" .== pl.lit "us")
+    let delete = commits () |> List.last
+    Assert.Equal("delete", summary delete "operation")
+    Assert.Equal("2", summary delete "deleted-records")
+    catalog.WriteTable([| "ns" |], "t", eu)
+    Assert.Equal("append", summary (commits () |> List.last) "operation")
+    Assert.Equal(4, commits () |> List.length)

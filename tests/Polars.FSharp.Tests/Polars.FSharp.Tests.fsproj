@@ -33,6 +33,7 @@
     <Compile Include="SeseragiScanOptionsTests.fs" />
     <Compile Include="SeseragiRowTrackingIdentityTests.fs" />
     <Compile Include="IcebergTests.fs" />
+    <Compile Include="IcebergWriteTests.fs" />
     <Compile Include="QueryTests.fs" />
     <Compile Include="ConfigTests.fs" />
     <Compile Include="DataFrameTests.fs" />

@@ -25,7 +25,7 @@ internal sealed class RestSigV4Auth(string region, string service, CredentialSou
     public const string DefaultService = "execute-api";
 
     /// <summary>Headers botocore does not sign.</summary>
-    private static readonly FrozenSet<string> Unsigned = FrozenSet.ToFrozenSet<string>(
+    private static readonly FrozenSet<string> Unsigned = FrozenSet.ToFrozenSet(
         ["user-agent", "expect", "transfer-encoding", "x-amzn-trace-id", "authorization"], StringComparer.Ordinal);
 
     /// <summary>
