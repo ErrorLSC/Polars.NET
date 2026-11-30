@@ -31,6 +31,14 @@ public sealed class FileSystemStore : IWritableFileStore
         Root = root.TrimEnd('/');
     }
 
+    /// <summary>
+    /// A failure's message; when the store refused the credentials (HTTP 401 or 403), with what to do: a file in another
+    /// bucket than the others (a table's files may lie in several) needs credentials that reach that bucket too.
+    /// </summary>
+    private static string Explained(Exception e) => e is Storage.StorageException { Status: System.Net.HttpStatusCode.Forbidden or System.Net.HttpStatusCode.Unauthorized }
+        ? $"{e.Message}. The credentials given do not reach this file: give cloudOptions whose credentials reach its bucket (one set of options reads all the buckets of a table)."
+        : e.Message;
+
     /// <summary>The URL of the file system's root.</summary>
     public string Root { get; }
 
@@ -65,7 +73,7 @@ public sealed class FileSystemStore : IWritableFileStore
         }
         catch (Exception e) when (e is not (IOException or NotSupportedException or OperationCanceledException))
         {
-            throw new IOException($"{prefix}: listing failed: {e.Message}", e);
+            throw new IOException($"{prefix}: listing failed: {Explained(e)}", e);
         }
         foreach (FileEntry entry in entries) yield return new StoredFile($"{Root}/{entry.Path}", entry.Size, entry.LastModified);
     }
@@ -115,7 +123,7 @@ public sealed class FileSystemStore : IWritableFileStore
         }
         catch (Exception e) when (e is not (IOException or NotSupportedException or OperationCanceledException))
         {
-            throw new IOException($"{path}: {e.Message}", e);
+            throw new IOException($"{path}: {Explained(e)}", e);
         }
     }
 
@@ -176,7 +184,7 @@ public sealed class FileSystemStore : IWritableFileStore
             }
             catch (Exception e) when (e is not (IOException or OperationCanceledException))
             {
-                throw new IOException($"{path}: {e.Message}", e);
+                throw new IOException($"{path}: {Explained(e)}", e);
             }
         }
     }

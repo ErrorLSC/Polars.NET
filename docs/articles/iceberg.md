@@ -76,6 +76,8 @@ let north =
 
 Files are cut at `write.target-file-size-bytes`. Table properties are given with `properties` when the table is created.
 
+**Buckets.** A table's files may lie in several buckets (or containers) of one provider: data files `add_files` brought from elsewhere, or a table whose `write.data.path` or `write.metadata.path` names another bucket than its location. Scans read each file from its bucket, and writes put data and delete files under `write.data.path` and manifests under `write.metadata.path`, wherever they are; one `cloudOptions` reaches them all. Files of another provider (`gs://` beside `s3://`), or local directories beside buckets, are refused.
+
 `Iceberg.CreateTable` creates an empty table from a schema:
 
 ::: code-group

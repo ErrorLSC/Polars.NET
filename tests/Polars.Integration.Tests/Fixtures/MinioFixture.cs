@@ -56,6 +56,18 @@ public class MinioFixture : IAsyncLifetime
         return (key, secret);
     }
 
+    /// <summary>Adds a user that may read and write <paramref name="bucket"/> only; returns its access key and secret.</summary>
+    public async Task<(string AccessKey, string SecretKey)> AddBucketUserAsync(string bucket)
+    {
+        string key = "u" + Guid.NewGuid().ToString("N")[..15];
+        string secret = Guid.NewGuid().ToString("N");
+        string policy = $$"""{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*"],"Resource":["arn:aws:s3:::{{bucket}}","arn:aws:s3:::{{bucket}}/*"]}]}""";
+        await Mc($"admin user add local {key} {secret}");
+        await Mc($"admin policy create local p{key} /dev/stdin <<'JSON'\n{policy}\nJSON");
+        await Mc($"admin policy attach local p{key} --user {key}");
+        return (key, secret);
+    }
+
     /// <summary>Disables a user: requests signed with its keys are refused from now on.</summary>
     public Task DisableUserAsync(string accessKey) => Mc($"admin user disable local {accessKey}");
 

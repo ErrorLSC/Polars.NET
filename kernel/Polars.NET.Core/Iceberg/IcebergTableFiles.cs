@@ -21,13 +21,34 @@ internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, 
 
     public string Location => location;
 
-    /// <summary>The storage the table's new files are written through: rooted at <see cref="TableLocations.Root"/>.</summary>
+    /// <summary>
+    /// The storage the table's new files are written through: rooted at <see cref="TableLocations.Root"/>, or routing
+    /// each URL to its bucket when the files go to several (one provider's, read and written with the table's settings).
+    /// </summary>
     public IWritableFileSystem Files(TableLocations locations)
     {
+        if (locations.SpansBuckets) return Routing();
         if (PathTables.SameLocation(locations.Root, root)) return store;
         if (!_others.TryGetValue(locations.Root, out IWritableFileSystem? other))
             _others[locations.Root] = other = TableStorage.Open(DeltaKernelScan.Combine("", locations.Root), cloud).Store;
         return other;
+    }
+
+    /// <summary>
+    /// Where a file of the table (by its location as the metadata names it) is read: through the store of its bucket
+    /// when it is in one (wherever the table's other files are), else through the table's storage below its location.
+    /// </summary>
+    public (IFileSystem FileSystem, string Path) Reading(string location, TableLocations locations)
+    {
+        string resolved = DeltaKernelScan.Combine(root, location);
+        return ManagedStores.IsUrl(resolved) ? (Routing(), resolved) : (Files(locations), locations.Relative(location));
+    }
+
+    private RoutingFileSystem Routing()
+    {
+        if (!_others.TryGetValue("", out IWritableFileSystem? routing))
+            _others[""] = routing = new RoutingFileSystem(bucket => TableStorage.Open(bucket, ManagedStores.ForBucket(bucket, cloud)).Store);
+        return (RoutingFileSystem)routing;
     }
 
     public void Dispose()

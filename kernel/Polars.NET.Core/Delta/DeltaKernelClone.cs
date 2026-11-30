@@ -23,7 +23,8 @@ internal static class DeltaKernelClone
     /// <param name="cloud">Cloud settings, for both tables.</param>
     /// <exception cref="DeltaTableNotFoundException">There is no source table.</exception>
     /// <exception cref="DeltaException">The source cannot be read or is catalog-managed, the target is not empty or lies
-    /// inside the source, the two are on different stores, or the clone cannot be committed.</exception>
+    /// inside the source, one is local and the other in a bucket, or the clone cannot be committed.</exception>
+    /// <exception cref="Exceptions.PolarsException">The two are in buckets of different providers.</exception>
     public static long Clone(
         string sourcePath, string targetPath, long? version, DateTimeOffset? timestamp, IReadOnlyDictionary<string, string>? properties,
         CloudArgs? cloud = null)
@@ -32,8 +33,11 @@ internal static class DeltaKernelClone
         ArgumentException.ThrowIfNullOrEmpty(targetPath);
         if (version is not null && timestamp is not null) throw new ArgumentException("Give a version or a timestamp, not both.");
         string sourceRoot = Root(sourcePath), targetRoot = Root(targetPath);
-        if (Store(sourceRoot) != Store(targetRoot))
-            throw new DeltaException($"Cannot clone {sourcePath} into {targetPath}: a clone refers to the source's files, so both must be on one store (both local, or in the same bucket).");
+        // A clone refers to the source's files: it reads them where they are, in its bucket or another of the provider.
+        if (ManagedStores.IsUrl(sourceRoot) != ManagedStores.IsUrl(targetRoot))
+            throw new DeltaException($"Cannot clone {sourcePath} into {targetPath}: a clone refers to the source's files, so both must be local, or both in buckets.");
+        if (ManagedStores.IsUrl(targetRoot))
+            ManagedStores.ForBucket(Store(targetRoot), (cloud ?? CloudArgs.Local).WithProviderFrom(sourceRoot));
         if (sourceRoot == targetRoot || targetRoot.StartsWith(sourceRoot + "/", StringComparison.Ordinal))
             throw new DeltaException($"Cannot clone {sourcePath} into {targetPath}: the clone cannot be inside the source table.");
 

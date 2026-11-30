@@ -80,8 +80,8 @@ public static class IcebergKernelScan
             TableMetadata metadata = loaded ?? MetadataFiles.Load(fileSystem, metadataFile).Metadata;
             // The snapshot and its manifest list: the manifests are read as runs need them.
             TableScan scan = TableScan.Plan(fileSystem, metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds()));
-            // The data files are read from the store of the bucket (or container) of the first of them (of the table's
-            // location when it has none).
+            // The data files (and delete files) are read through a store of the bucket (or container) of each, opened as
+            // they come (the first data file's, or the table location's, tells local files from buckets).
             ContentFile? first = scan.FirstDataFile();
             storage = DeltaKernelScan.ManagedStorage.Open([resolve(first?.FilePath ?? metadata.Location)], cloud);
             string? rowIndex = hooks?.RowIndexColumn;
@@ -229,15 +229,6 @@ public static class IcebergKernelScan
             reports?.Invoke(new ScanReport(tasks.Count, manifests, run.Filter));
             hooks?.Planned?.Invoke(tasks, run.Filter);
             if (tasks.Count == 0 || hooks?.PlanOnly == true) yield break;
-            if (storage.Store is FileSystemStore store)
-            {
-                foreach (ScanTask task in tasks)
-                {
-                    if (!resolve(task.File.FilePath).StartsWith(store.Root + "/", StringComparison.Ordinal))
-                        throw new IcebergException($"The data file '{task.File.FilePath}' lies outside {store.Root}, where the table's other files are: "
-                                                   + "this kernel reads the data files of a table from one bucket (or container).");
-                }
-            }
             ScanFileSet files = Files().For(tasks);
             string[]? columns = run.Columns;
             // Some column is read to count the rows (a column a file lacks still has its rows).

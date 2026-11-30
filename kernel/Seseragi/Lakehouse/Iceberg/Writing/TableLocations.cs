@@ -38,12 +38,18 @@ internal sealed class TableLocations
     /// <summary>The directory manifests and manifest lists go under.</summary>
     public string Metadata { get; }
 
-    /// <summary>The deepest directory holding the table's location, its data and its metadata: the store's root.</summary>
+    /// <summary>
+    /// The deepest directory holding the table's location, its data and its metadata: the store's root. Empty when they
+    /// lie in several buckets: the store then routes each URL to its bucket (<see cref="Engine.RoutingFileSystem"/>).
+    /// </summary>
     public string Root { get; }
 
+    /// <summary>Whether the table's files go to several buckets (<see cref="Root"/> is empty, locations are named by URL).</summary>
+    public bool SpansBuckets => Root.Length == 0;
+
     /// <summary>The locations of a table's new files, from its location and properties.</summary>
-    /// <exception cref="IcebergException">A property names a place this writer does not write to (a deprecated one, or
-    /// another bucket than the table's).</exception>
+    /// <exception cref="IcebergException">A property names a place this writer does not write to (a deprecated one, or a
+    /// local directory for a table in a bucket, or the other way round).</exception>
     public static TableLocations Of(TableMetadata m)
     {
         IReadOnlyDictionary<string, string> p = m.Properties;
@@ -76,10 +82,16 @@ internal sealed class TableLocations
     /// <summary>The location of a new manifest or manifest list.</summary>
     public string MetadataFile(string fileName) => $"{Metadata}/{fileName}";
 
-    /// <summary>A location under <see cref="Root"/>, relative to it (as the store names it).</summary>
+    /// <summary>A location under <see cref="Root"/>, relative to it (as the store names it; the URL itself when the
+    /// table's files go to several buckets).</summary>
     /// <exception cref="IcebergException">The location is not under the root.</exception>
     public string Relative(string location)
     {
+        if (SpansBuckets)
+        {
+            return location.Contains("://", StringComparison.Ordinal) && !location.StartsWith("file:", StringComparison.Ordinal) ? location.Trim()
+                : throw new IcebergException($"The file '{location}' is not in a bucket, where this table's files are written.");
+        }
         string plain = Plain(location), root = Plain(Root);
         return Under(plain, root) ? plain[(root == "/" ? 1 : root.Length + 1)..]
             : throw new IcebergException($"The file '{location}' lies outside {Root}, where this table's files are written.");
@@ -104,8 +116,11 @@ internal sealed class TableLocations
         ? path.Length > 1 && path[0] == '/'
         : path.Length > directory.Length && path.StartsWith(directory, StringComparison.Ordinal) && path[directory.Length] == '/';
 
-    /// <summary>The deepest directory of <paramref name="table"/> holding <paramref name="others"/> too, in the table's form.</summary>
-    /// <exception cref="IcebergException">One lies in another bucket (or under another scheme).</exception>
+    /// <summary>
+    /// The deepest directory of <paramref name="table"/> holding <paramref name="others"/> too, in the table's form;
+    /// empty when they lie in several buckets.
+    /// </summary>
+    /// <exception cref="IcebergException">Local directories and buckets are mixed.</exception>
     private static string CommonRoot(string table, string[] others)
     {
         string root = Plain(table);
@@ -117,13 +132,14 @@ internal sealed class TableLocations
                 root = slash <= 0 ? "" : root[..slash];
             }
         }
-        // A bucket at least (scheme://bucket), or a local directory.
-        if (Plain(table).Contains("://", StringComparison.Ordinal))
+        // A bucket at least (scheme://bucket), or a local directory; files in several buckets are named by URL.
+        bool InBucket(string location) => Plain(location).Contains("://", StringComparison.Ordinal);
+        if (others.Any(o => InBucket(o) != InBucket(table)))
+            throw new IcebergException($"The table at {table} writes its files to {string.Join(" and ", others)}: local directories and buckets cannot be mixed.");
+        if (InBucket(table))
         {
             int scheme = root.IndexOf("://", StringComparison.Ordinal);
-            if (scheme < 0 || root.Length <= scheme + 3)
-                throw new IcebergException($"The table at {table} writes its files elsewhere ({string.Join(", ", others)}) than its bucket; this writer "
-                                           + "writes a table's files in one bucket.");
+            if (scheme < 0 || root.Length <= scheme + 3) return "";
         }
         else if (root.Length == 0)
         {

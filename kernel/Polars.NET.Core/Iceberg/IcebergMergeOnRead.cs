@@ -199,7 +199,8 @@ internal static class IcebergMergeOnRead
                 foreach (ContentFile delete in task.PositionDeletes)
                 {
                     if (!PositionDeleteFiles.ScopedTo(delete, path)) continue;
-                    var source = new FileSystemRandomAccess(store, locations.Relative(delete.FilePath), delete.FileSizeInBytes);
+                    (IFileSystem files, string at) = t.Reading(delete.FilePath, locations);
+                    var source = new FileSystemRandomAccess(files, at, delete.FileSizeInBytes);
                     if (PositionDeletes.Read(source, delete).TryGetValue(path, out List<long>? old)) rows.Add(CollectionsMarshal.AsSpan(old));
                     merged.Add(delete.FilePath);
                 }

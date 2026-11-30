@@ -403,6 +403,8 @@ public class DeltaTableOperationTests
         Assert.Equal($"Cannot clone into {taken}: the location is not empty.", Refusal(() => Delta.Clone(source, taken)));
         Assert.StartsWith("Cannot clone", Refusal(() => Delta.Clone(source, Path.Combine(source, "inner"))));
         Assert.StartsWith("Cannot clone", Refusal(() => Delta.Clone(source, "s3://bucket/clone")));
+        // Buckets of two providers: one read takes one provider's settings.
+        Assert.Contains("one provider", Assert.ThrowsAny<Exception>(() => Delta.Clone("s3://bucket/source", "gs://other/clone")).Message);
         Assert.Throws<ArgumentException>(() => Delta.Clone(source, Path.Combine(root, "both"), version: 0, asOf: DateTimeOffset.UtcNow));
     });
 

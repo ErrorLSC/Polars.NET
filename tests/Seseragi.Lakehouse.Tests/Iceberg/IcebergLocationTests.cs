@@ -58,7 +58,14 @@ public sealed class IcebergLocationTests
     {
         Assert.Equal("s3://b/meta/snap-1.avro", Of(("write.metadata.path", "s3://b/meta/")).MetadataFile("snap-1.avro"));
         Assert.Equal("s3://b/db/t/metadata/m.avro", Of().MetadataFile("m.avro"));
-        Assert.Contains("than its bucket", Assert.Throws<IcebergException>(() => Of(("write.data.path", "s3://other/x"))).Message);
+        // Files in another bucket: no root, locations named by URL (a store routes them to their buckets).
+        TableLocations spanning = Of(("write.data.path", "s3://other/x"));
+        Assert.True(spanning.SpansBuckets);
+        Assert.Equal(("", "s3://other/x/f.parquet", "s3://b/db/t/metadata/m.avro"),
+            (spanning.Root, spanning.Relative(spanning.DataFile(null, "f.parquet")), spanning.Relative(spanning.MetadataFile("m.avro"))));
+        Assert.Contains("not in a bucket", Assert.Throws<IcebergException>(() => spanning.Relative("/tmp/f")).Message);
+        Assert.False(Of(("write.data.path", "s3://b/elsewhere")).SpansBuckets);
+        Assert.Contains("cannot be mixed", Assert.Throws<IcebergException>(() => Of(("write.data.path", "/tmp/x"))).Message);
         Assert.Contains("set write.data.path instead", Assert.Throws<IcebergException>(() => Of(("write.object-storage.path", "s3://b/x"))).Message);
         Assert.Contains("lies outside", Assert.Throws<IcebergException>(() => Of().Relative("s3://b/other/f")).Message);
         // A local table's file: form and its plain path are one place.
