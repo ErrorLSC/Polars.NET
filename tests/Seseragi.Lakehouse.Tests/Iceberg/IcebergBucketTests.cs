@@ -239,6 +239,6 @@ public sealed class IcebergPartitionKeyTests
         null => "null",
         float f => $"f:{BitConverter.SingleToInt32Bits(f):X8}",
         double d => $"d:{BitConverter.DoubleToInt64Bits(d):X16}",
-        _ => $"{v.GetType().Name}:{Convert.ToHexString(Kaminari.Seseragi.Lakehouse.Iceberg.Writing.PathCommits.SingleValue(v))}",
+        _ => $"{v.GetType().Name}:{Convert.ToHexString(Kaminari.Seseragi.Lakehouse.Iceberg.Writing.PartitionSummaries.SingleValue(v))}",
     }));
 }

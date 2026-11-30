@@ -40,7 +40,7 @@ Polars.NET provides idiomatic, zero-copy bindings across multiple .NET programmi
 - [Delta Lake & ACID Lakehouse]({baseUrl}/articles/delta): Managed Delta kernel (checked against Spark): ACID transactions, Time Travel, metadata history, file vacuuming/compaction, Change Data Feed, and SQL MERGE.
 - [Delta Lake: Advanced Table Features]({baseUrl}/articles/delta-advanced): Identity columns, row tracking, liquid clustering, and column changes (rename, drop, type widening).
 - [Delta Lake: Compatibility & Known Limitations]({baseUrl}/articles/delta-limitations): Supported table features, what cannot be written yet, and deliberate differences from Spark.
-- [Apache Iceberg Tables]({baseUrl}/articles/iceberg): Managed Iceberg kernel (checked against Spark and pyiceberg): reads of format versions 1 to 3 with deletes and pruning, v2 writes (append, overwrite, overwrite by predicate or partition, copy-on-write delete), time travel, snapshots, and REST catalogs.
+- [Apache Iceberg Tables]({baseUrl}/articles/iceberg): Managed Iceberg kernel (checked against Spark and pyiceberg): reads of format versions 1 to 3 with deletes and pruning, v2 writes (append, overwrite, overwrite by predicate or partition, copy-on-write and merge-on-read delete), time travel, snapshots, and REST catalogs.
 
 ## Language Paradigms & Idioms
 
@@ -180,7 +180,7 @@ sb.AppendLine("   - Columns: `Delta.RenameColumn` / `Delta.DropColumns` need col
 sb.AppendLine() |> ignore
 sb.AppendLine("8. **Apache Iceberg Tables**:") |> ignore
 sb.AppendLine("   - Read: `LazyFrame.ScanIceberg(location, snapshotId = ..., reference = \"main\", asOf = ...)` or `DataFrame.ReadIceberg(...)`; location = the table's directory or a metadata file. Parquet and Avro data files. Filters, LINQ `Where` and SQL `WHERE` all prune files.") |> ignore
-sb.AppendLine("   - Write (format version 2): `df.WriteIceberg(location, mode = IcebergSaveMode.Append, partitionBy = [ IcebergPartitionField.Identity \"Site\"; IcebergPartitionField.Day \"At\" ])`; `IcebergSaveMode.Overwrite` with `overwriteWhere`, `OverwritePartitions`; `Iceberg.Delete(location, predicate)` (copy-on-write). In F#, `IcebergSaveMode` cases are qualified (`IcebergSaveMode.Append`).") |> ignore
+sb.AppendLine("   - Write (format version 2): `df.WriteIceberg(location, mode = IcebergSaveMode.Append, partitionBy = [ IcebergPartitionField.Identity \"Site\"; IcebergPartitionField.Day \"At\" ])`; `IcebergSaveMode.Overwrite` with `overwriteWhere`, `OverwritePartitions`; `Iceberg.Delete(location, predicate)` (copy-on-write, or position delete files when the table's `write.delete.mode` is `merge-on-read`). In F#, `IcebergSaveMode` cases are qualified (`IcebergSaveMode.Append`).") |> ignore
 sb.AppendLine("   - Inspect: `Iceberg.Snapshots(location)` (a DataFrame like Spark's snapshots table), `Iceberg.Detail(location)`.") |> ignore
 sb.AppendLine("   - REST catalogs: `new IcebergRestCatalog(uri, IcebergRestCredentials.OAuth2(...), warehouse)`; `ScanTable` / `ReadTable` / `WriteTable` / `SinkTable` / `Delete` / `Snapshots` take the namespace's levels and the table's name.") |> ignore
 sb.AppendLine() |> ignore

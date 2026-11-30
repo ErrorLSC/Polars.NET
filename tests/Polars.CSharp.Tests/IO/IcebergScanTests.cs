@@ -658,6 +658,65 @@ public sealed class IcebergScanTests
 
     // ------------------------------------------------------------------
 
+    [Theory]
+    [InlineData("eqdel_v2")]
+    [InlineData("eqdel_part_v2")]
+    [InlineData("del_mor_v2")]
+    [InlineData("del_mor_v3")]
+    [InlineData("avrodata_v2")]
+    public void Each_rows_position_is_its_place_in_its_data_file_whatever_deletes_leave_out(string table)
+    {
+        // What merge-on-read deletes write: the scan's position column, with equality deletes, position deletes and
+        // deletion vectors applied, against each data file's own rows.
+        var hooks = new IcebergKernelScan.ScanHooks(RowIndexColumn: "__pos");
+        using var lf = new LazyFrame(IcebergKernelScan.Scan(IcebergCorpus.Storage(table), IcebergCorpus.MetadataFile(table), null, null, null, "__file",
+            IcebergCorpus.Map, CloudArgs.Local, table, hooks: hooks));
+        using DataFrame df = lf.Select(Col("id").Cast(DataType.Int64), Col("__file"), Col("__pos")).Collect();
+        long[] ids = df["id"].ToArray<long>(), positions = df["__pos"].ToArray<long>();
+        string[] files = df["__file"].ToArray<string>();
+        Dictionary<string, long[]> raw = [];
+        int skipped = 0;
+        for (int i = 0; i < ids.Length; i++)
+        {
+            if (!raw.TryGetValue(files[i], out long[]? fileIds)) raw[files[i]] = fileIds = RawIds(IcebergCorpus.Map(files[i]));
+            Assert.True(fileIds[positions[i]] == ids[i], $"{table}: row {ids[i]} at {positions[i]} of {Path.GetFileName(files[i])}, which holds {fileIds[positions[i]]} there");
+            if (i > 0 && files[i] == files[i - 1] && positions[i] > positions[i - 1] + 1) skipped++;
+        }
+        // The deleted rows left gaps (the check is not of positions that happen to count 0, 1, 2 …), but for Avro without deletes.
+        if (table != "avrodata_v2") Assert.True(skipped > 0, $"{table}: no row of a file was left out");
+
+        static long[] RawIds(string path)
+        {
+            List<long> all = [];
+            IEnumerable<Apache.Arrow.RecordBatch> batches;
+            if (path.EndsWith(".avro", StringComparison.Ordinal))
+            {
+                var avro = Kaminari.Seseragi.Files.Avro.AvroReader.Open(path, new Kaminari.Seseragi.Files.Avro.AvroReadOptions { Columns = ["id"] });
+                batches = avro.ReadBatches();
+            }
+            else
+            {
+                var parquet = Kaminari.Seseragi.Files.Parquet.ParquetFile.Open(path);
+                batches = parquet.OpenReader(new Kaminari.Seseragi.Files.Parquet.ParquetReadOptions { Columns = ["id"] }).ReadBatches();
+            }
+            foreach (Apache.Arrow.RecordBatch batch in batches)
+            {
+                using (batch)
+                {
+                    Apache.Arrow.IArrowArray column = batch.Column(0);
+                    for (int r = 0; r < batch.Length; r++)
+                        all.Add(column switch
+                        {
+                            Apache.Arrow.Int32Array a => a.GetValue(r) ?? long.MinValue,
+                            Apache.Arrow.Int64Array a => a.GetValue(r) ?? long.MinValue,
+                            _ => throw new InvalidOperationException(column.Data.DataType.Name),
+                        });
+                }
+            }
+            return [.. all];
+        }
+    }
+
     /// <summary>A case's frame (read through the engine) and the kernel's plan of the same snapshot (its schema types the expected rows).</summary>
     private static (LazyFrame, TableScan) Open(string table, string @case, string? pathColumn = null, Action<IcebergKernelScan.ScanReport>? reports = null)
     {

@@ -1,0 +1,124 @@
+using Kaminari.Samidare.IR;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+using Polars.NET.Core.Delta;
+using Polars.NET.Core.Enums;
+using Polars.NET.Core.Wrappers;
+
+namespace Polars.NET.Core.Iceberg;
+
+/// <summary>
+/// Row-level changes to Iceberg tables (deletes, overwrites by a predicate): the data files holding rows a predicate
+/// matches are found by the engine over the table's managed scan (its partition values and metrics leaving files out,
+/// <see cref="PlannedScans"/>); a delete is made as the table's <c>write.delete.mode</c> says, copy-on-write
+/// (<see cref="IcebergCopyOnWrite"/>) or merge-on-read (<see cref="IcebergMergeOnRead"/>).
+/// </summary>
+internal static class IcebergRowLevel
+{
+    /// <summary>
+    /// The data files a predicate may match rows of (by path, with their deletes), those of them that may also hold a row
+    /// it does not match (<see cref="Mixed"/>: the others it matches in every row), and the engine's filters of the
+    /// predicate and of its negation as it pushed them into the scans (what files are checked against).
+    /// </summary>
+    internal sealed record Candidates(Dictionary<string, ScanTask> Files, HashSet<string> Mixed, ScalarExpr? Pushed, ScalarExpr? KeptPushed);
+
+    /// <summary>
+    /// Deletes the rows <paramref name="predicate"/> matches (not consumed) as the table's <c>write.delete.mode</c>
+    /// says: copy-on-write (<see cref="IcebergCopyOnWrite.ReplaceRows"/>, the default) or merge-on-read
+    /// (<see cref="IcebergMergeOnRead.Delete"/>).
+    /// </summary>
+    /// <returns>The snapshot committed; null when nothing matched (nothing is committed).</returns>
+    public static Snapshot? Delete(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate) =>
+        MergeOnRead(target.Metadata, t.Location)
+            ? IcebergMergeOnRead.Delete(t, target, predicate)
+            : IcebergCopyOnWrite.ReplaceRows(t, target, predicate, [], overwrite: false);
+
+    /// <summary>Whether the table's row-level deletes are merge-on-read (<c>write.delete.mode</c>; copy-on-write by default).</summary>
+    /// <exception cref="IcebergException">The property names neither mode.</exception>
+    internal static bool MergeOnRead(TableMetadata m, string location)
+    {
+        if (!m.Properties.TryGetValue("write.delete.mode", out string? mode)) return false;
+        return mode.Trim().ToLowerInvariant() switch
+        {
+            "copy-on-write" => false,
+            "merge-on-read" => true,
+            _ => throw new IcebergException($"The table at {location} has write.delete.mode '{mode}', which is no delete mode: set it to "
+                                            + "copy-on-write or merge-on-read."),
+        };
+    }
+
+    /// <summary>
+    /// The candidates of <paramref name="predicate"/> (not consumed) in the scans' snapshot: the files a scan the engine
+    /// plans with it would read; of them, those a scan planned with its negation (<see cref="Kept"/>) would read too.
+    /// Nothing is read.
+    /// </summary>
+    public static Candidates Find(PlannedScans scans, ExprHandle predicate)
+    {
+        Dictionary<string, ScanTask> files = new(StringComparer.Ordinal);
+        HashSet<string> mixed = new(StringComparer.Ordinal);
+        (IReadOnlyList<ScanTask> tasks, ScalarExpr? pushed) = scans.Plan(PolarsWrapper.CloneExpr(predicate), null);
+        foreach (ScanTask task in tasks) files.TryAdd(task.File.FilePath, task);
+        if (files.Count == 0) return new Candidates(files, mixed, pushed, null);
+        (IReadOnlyList<ScanTask> keeping, ScalarExpr? keptPushed) = scans.Plan(Kept(predicate), files.Keys.ToHashSet(StringComparer.Ordinal));
+        foreach (ScanTask task in keeping) mixed.Add(task.File.FilePath);
+        return new Candidates(files, mixed, pushed, keptPushed);
+    }
+
+    /// <summary>The rows a row-level change keeps of a file: those the predicate does not match (false or null); <paramref name="predicate"/> not consumed.</summary>
+    internal static ExprHandle Kept(ExprHandle predicate) =>
+        PolarsWrapper.Or(PolarsWrapper.Not(PolarsWrapper.CloneExpr(predicate)), PolarsWrapper.IsNull(PolarsWrapper.CloneExpr(predicate)));
+}
+
+/// <summary>
+/// The scans of one snapshot of a table that row-level changes plan and read through the engine (the table's storage
+/// the caller's). The engine plans a filtered scan as it plans any query: the filter it can push down reaches the scan,
+/// which leaves out the data files (by partition values and metrics) that cannot hold a row it keeps. Planned without
+/// reading (<see cref="Plan"/>), that tells which files a predicate may match rows of, and the filter the engine pushed
+/// (a filter every row the predicate keeps passes; files other writers add are checked against it). Read
+/// (<see cref="Rows"/>), it gives the rows of chosen files with their deletes applied, each with its data file's path
+/// and its position in that file when asked.
+/// </summary>
+internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapshot snapshot)
+{
+    /// <summary>The column holding each row's data file path as the manifests name it (apart from the table's columns).</summary>
+    public const string FileColumn = "__iceberg_dml_file";
+
+    /// <summary>The column holding each row's position in its data file (rows deleted before it counted).</summary>
+    public const string PositionColumn = "__iceberg_dml_pos";
+
+    public TableMetadata Metadata => m;
+
+    public Snapshot Snapshot => snapshot;
+
+    /// <summary>
+    /// Plans the scan filtered by <paramref name="filter"/> (consumed), of the data files of <paramref name="only"/>
+    /// (paths; null: all), and reads nothing: the data files a run would read, and the engine's filter as the scan got it
+    /// (null when it pushed none).
+    /// </summary>
+    public (IReadOnlyList<ScanTask> Tasks, ScalarExpr? Pushed) Plan(ExprHandle filter, IReadOnlySet<string>? only)
+    {
+        List<ScanTask> tasks = [];
+        ScalarExpr? pushed = null;
+        var hooks = new IcebergKernelScan.ScanHooks(only, (planned, pushedFilter) =>
+        {
+            tasks.AddRange(planned);
+            pushed ??= pushedFilter;
+        }, PlanOnly: true);
+        LazyFrameHandle planned = PolarsWrapper.LazyFilter(Scan(hooks, null), filter);
+        using DataFrameHandle none = PolarsWrapper.LazyCollect(planned, PlEngine.Auto);
+        return (tasks, pushed);
+    }
+
+    /// <summary>
+    /// The rows of the data files of <paramref name="files"/> (paths; their deletes applied): the table's columns, then
+    /// with <paramref name="paths"/> <see cref="FileColumn"/>, then with <paramref name="positions"/> <see cref="PositionColumn"/>.
+    /// </summary>
+    public LazyFrameHandle Rows(IReadOnlySet<string> files, bool paths = false, bool positions = false) =>
+        Scan(new IcebergKernelScan.ScanHooks(OnlyFiles: files, RowIndexColumn: positions ? PositionColumn : null), paths ? FileColumn : null);
+
+    private LazyFrameHandle Scan(IcebergKernelScan.ScanHooks hooks, string? pathColumn) =>
+        IcebergKernelScan.Scan(t.Store, null, snapshot.SnapshotId, null, null, pathColumn, path => DeltaKernelScan.Combine(t.Root, path), t.Cloud,
+            t.Location, loaded: m, hooks: hooks);
+}

@@ -60,11 +60,11 @@ public static class IcebergKernelWrite
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         ArgumentNullException.ThrowIfNull(schema);
-        (IcebergSchema table, int lastColumnId) = NewTables.AssignIds(Columns(schema));
+        (IcebergSchema table, int lastColumnId) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
         PartitionSpec spec = NewTables.Spec(table, Partitioning(partitionColumns, partitionTransforms, partitionNames));
         Dictionary<string, string> settings = NewProperties(properties);
 
-        using IcebergKernelDml.Table t = Open(location, cloud);
+        using IcebergTableFiles t = Open(location, cloud);
         {
             PathTables.Create(t.Store, new NewTableMetadata(Guid.NewGuid().ToString(), t.Root, table, lastColumnId, spec, new SortOrder(0, []), settings,
                 DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), location);
@@ -108,9 +108,9 @@ public static class IcebergKernelWrite
             if (overwriteWhere is not null && mode != IcebergKernelWriteMode.Overwrite)
                 throw new ArgumentException($"overwriteWhere replaces rows: it is given with the save mode Overwrite, not {mode}.", nameof(overwriteWhere));
             NewPartitionField[] partitioning = Partitioning(partitionColumns, partitionTransforms, partitionNames);
-            using IcebergKernelDml.Table t = Open(location, cloud);
+            using IcebergTableFiles t = Open(location, cloud);
             {
-                PathTable? table = PathCommits.Load(t.Store, t.Root);
+                PathTable? table = PathTables.Load(t.Store, t.Root);
                 try
                 {
                     bool created = table is null;
@@ -124,12 +124,12 @@ public static class IcebergKernelWrite
                     {
                         using (SchemaHandle schema = PolarsWrapper.GetLazySchema(rows))
                         {
-                            (IcebergSchema made, int lastColumnId) = NewTables.AssignIds(Columns(schema));
+                            (IcebergSchema made, int lastColumnId) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
                             PathTables.Create(t.Store, new NewTableMetadata(Guid.NewGuid().ToString(), t.Root, made, lastColumnId,
                                 NewTables.Spec(made, partitioning), new SortOrder(0, []), NewProperties(properties),
                                 DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), location);
                         }
-                        table = PathCommits.Load(t.Store, t.Root)!;
+                        table = PathTables.Load(t.Store, t.Root)!;
                     }
                     owned = null;
                     using var target = new PathTarget(t.Store, table, t.Root);
@@ -150,9 +150,10 @@ public static class IcebergKernelWrite
 
     /// <summary>
     /// Deletes the rows of the table at a path that <paramref name="predicate"/> matches (a row for which it is null is
-    /// kept), copy-on-write: a data file whose every row matches is removed, one holding some is written again without
-    /// them, as one snapshot (<c>delete</c>, or <c>overwrite</c> when a file was written again). When no row matches,
-    /// nothing is committed.
+    /// kept), as one snapshot, the way the table's <c>write.delete.mode</c> says: copy-on-write (the default), a data
+    /// file whose every row matches removed, one holding some written again without them (<c>delete</c>, or
+    /// <c>overwrite</c> when a file was written again); merge-on-read, the rows written to position delete files
+    /// (<c>delete</c>; see <see cref="IcebergMergeOnRead.Delete"/>). When no row matches, nothing is committed.
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="predicate">The rows to delete, over the table's columns (consumed).</param>
@@ -165,10 +166,10 @@ public static class IcebergKernelWrite
         try
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(location);
-            using IcebergKernelDml.Table t = Open(location, cloud);
-            using PathTable table = PathCommits.Load(t.Store, t.Root) ?? throw new IcebergTableNotFoundException($"No Iceberg table is at {location}.");
+            using IcebergTableFiles t = Open(location, cloud);
+            using PathTable table = PathTables.Load(t.Store, t.Root) ?? throw new IcebergTableNotFoundException($"No Iceberg table is at {location}.");
             using var target = new PathTarget(t.Store, table, t.Root);
-            IcebergKernelDml.ReplaceRows(t, target, predicate, [], operation: null);
+            IcebergRowLevel.Delete(t, target, predicate);
         }
         finally
         {
@@ -182,7 +183,7 @@ public static class IcebergKernelWrite
     /// <paramref name="overwriteWhere"/> not consumed. The data files written are removed when the commit fails, unless
     /// whether it took is not known.
     /// </summary>
-    internal static void Commit(IcebergKernelDml.Table t, ICommitTarget target, LazyFrameHandle rows, IcebergKernelWriteMode mode, ExprHandle? overwriteWhere)
+    internal static void Commit(IcebergTableFiles t, ICommitTarget target, LazyFrameHandle rows, IcebergKernelWriteMode mode, ExprHandle? overwriteWhere)
     {
         TableMetadata m = target.Metadata;
         List<ContentFile> files = WriteDataFiles(t, m, rows, overwriteWhere is null ? null : PolarsWrapper.CloneExpr(overwriteWhere));
@@ -192,19 +193,19 @@ public static class IcebergKernelWrite
             IWritableFileSystem store = t.Files(locations);
             if (mode is IcebergKernelWriteMode.Append or IcebergKernelWriteMode.ErrorIfExists or IcebergKernelWriteMode.Ignore)
             {
-                if (files.Count > 0) PathCommits.Commit(target, store, locations, new SnapshotChange { Added = files });
+                if (files.Count > 0) new AppendFiles(files).Commit(target, store, locations);
             }
             else if (overwriteWhere is not null)
             {
-                IcebergKernelDml.ReplaceRows(t, target, overwriteWhere, files, "overwrite");
+                IcebergCopyOnWrite.ReplaceRows(t, target, overwriteWhere, files, overwrite: true);
             }
             else if (mode == IcebergKernelWriteMode.Overwrite)
             {
-                PathCommits.Commit(target, store, locations, new SnapshotChange { Operation = "overwrite", Added = files, Removes = static _ => true });
+                new OverwriteFiles { Added = files, RemovesEveryFile = true, RowFilter = RowFilter.Everything }.Commit(target, store, locations);
             }
             else if (files.Count > 0)
             {
-                PathCommits.Commit(target, store, locations, ReplacePartitions(m, files));
+                new ReplacePartitions(files, m.Spec(m.DefaultSpecId)).Commit(target, store, locations);
             }
         }
         catch (Exception e) when (e is not IcebergCommitStateUnknownException)
@@ -212,34 +213,6 @@ public static class IcebergKernelWrite
             DeleteDataFiles(t, m, files);
             throw;
         }
-    }
-
-    /// <summary>
-    /// The partitions of <paramref name="files"/> replaced by them (Java's ReplacePartitions): the data files of the
-    /// table's current partitioning in those partitions removed (an unpartitioned table's every file), re-chosen on the
-    /// table as each attempt of the commit finds it.
-    /// </summary>
-    private static SnapshotChange ReplacePartitions(TableMetadata m, List<ContentFile> files)
-    {
-        PartitionSpec spec = m.Spec(m.DefaultSpecId);
-        if (spec.Fields.Count == 0)
-            return new SnapshotChange { Operation = "overwrite", Added = files, Removes = static _ => true, ReplacePartitions = true };
-        HashSet<string> partitions = [.. files.Select(static f => PartitionKey(f.Partition))];
-        return new SnapshotChange
-        {
-            Operation = "overwrite", Added = files, ReplacePartitions = true,
-            Removes = f => f.SpecId == spec.SpecId && partitions.Contains(PartitionKey(f.Partition)),
-        };
-
-        static string PartitionKey(object?[] values) => string.Join("\u0001", values.Select(static v => v switch
-        {
-            null => "\u0000",
-            byte[] b => "b" + Convert.ToHexString(b),
-            float f => "f" + BitConverter.SingleToInt32Bits(f).ToString(System.Globalization.CultureInfo.InvariantCulture),
-            double d => "d" + BitConverter.DoubleToInt64Bits(d).ToString(System.Globalization.CultureInfo.InvariantCulture),
-            IFormattable x => x.GetType().Name + x.ToString(null, System.Globalization.CultureInfo.InvariantCulture),
-            _ => v.GetType().Name + v,
-        }));
     }
 
     /// <summary>Refuses a definition given for a table that is there and differs from its own.</summary>
@@ -264,7 +237,7 @@ public static class IcebergKernelWrite
     /// <paramref name="mustMatch"/> (consumed), a row it does not match (false or null) is refused.
     /// </summary>
     /// <param name="rows">The rows (consumed).</param>
-    internal static List<ContentFile> WriteDataFiles(IcebergKernelDml.Table t, TableMetadata m, LazyFrameHandle rows, ExprHandle? mustMatch)
+    internal static List<ContentFile> WriteDataFiles(IcebergTableFiles t, TableMetadata m, LazyFrameHandle rows, ExprHandle? mustMatch)
     {
         string location = t.Location;
         TableLocations locations = TableLocations.Of(m);
@@ -277,7 +250,7 @@ public static class IcebergKernelWrite
         LazyFrameHandle shaped;
         try
         {
-            shaped = Aligned(rows, schema, location);
+            shaped = IcebergWriteColumns.Aligned(rows, schema, location);
             // The rows' match, as a last column that is checked, not written.
             if (mustMatch is not null)
             {
@@ -291,26 +264,26 @@ public static class IcebergKernelWrite
             mustMatch?.Dispose();
         }
         Action<RecordBatch>? inspect = trailing == 1 ? chunk => CheckMatched(chunk, location) : null;
-        KernelWriteOptions options = WriteOptions(m.Properties);
+        KernelWriteOptions options = IcebergWriteSettings.WriteOptions(m.Properties);
         string writeId = Guid.NewGuid().ToString();
         // The table's data file format (write.format.default): Parquet, or Avro as Iceberg's Java library writes it.
-        bool avro = DataFormat(m.Properties, $"The table at {location}") == "avro";
-        DatasetFileFormat? format = avro ? AvroFormat(schema, m.Properties) : null;
+        bool avro = IcebergWriteSettings.DataFormat(m.Properties, $"The table at {location}") == "avro";
+        DatasetFileFormat? format = avro ? IcebergWriteSettings.AvroFormat(schema, m.Properties) : null;
         string extension = avro ? ".avro" : ".parquet";
         // Each file's partition values, by its path (paths are named one at a time).
         Dictionary<string, object?[]> partitionOf = new(StringComparer.Ordinal);
         ManagedSink.SinkResult sunk;
         if (spec.Fields.Count == 0)
         {
-            sunk = ManagedSink.Sink<object?>(store, shaped, [], false, exported => WriterSchema(exported, schema),
-                static _ => null, (_, index) => Named(null, $"{index:D5}-0-{writeId}-00001{extension}"), options, TargetFileSize(m.Properties), inspect, trailing,
+            sunk = ManagedSink.Sink<object?>(store, shaped, [], false, exported => IcebergWriteColumns.WriterSchema(exported, schema),
+                static _ => null, (_, index) => Named(null, $"{index:D5}-0-{writeId}-00001{extension}"), options, IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing,
                 format);
         }
         else
         {
             var keys = new PartitionKeys(spec, schema);
             sunk = ManagedSink.SinkKeyed(store, shaped, keys.Count, keys.Compute, row => keys.Values(row.Keys, row.Row),
-                exported => WriterSchema(exported, schema), PathFor, options, TargetFileSize(m.Properties), inspect, trailing, format);
+                exported => IcebergWriteColumns.WriterSchema(exported, schema), PathFor, options, IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing, format);
 
             string PathFor(object?[] values, long index)
             {
@@ -352,7 +325,7 @@ public static class IcebergKernelWrite
     }
 
     /// <summary>Removes data files this write made (they are not the table's).</summary>
-    internal static void DeleteDataFiles(IcebergKernelDml.Table t, TableMetadata m, IEnumerable<ContentFile> files)
+    internal static void DeleteDataFiles(IcebergTableFiles t, TableMetadata m, IEnumerable<ContentFile> files)
     {
         TableLocations locations = TableLocations.Of(m);
         IWritableFileSystem store = t.Files(locations);
@@ -387,296 +360,15 @@ public static class IcebergKernelWrite
         };
     }
 
-    /// <summary>The table's data file format, <c>write.format.default</c> (lower case): <c>parquet</c> (the default) or <c>avro</c>.</summary>
-    /// <exception cref="IcebergException">Another format (ORC).</exception>
-    /// <param name="p">The table's properties.</param>
-    /// <param name="table">The table, as the message names it ("The table at …", "A new table").</param>
-    internal static string DataFormat(IReadOnlyDictionary<string, string> p, string table)
-    {
-        string format = p.TryGetValue("write.format.default", out string? f) ? f.Trim().ToLowerInvariant() : "parquet";
-        return format is "parquet" or "avro"
-            ? format
-            : throw new IcebergException($"{table} writes its data files as {f} (write.format.default): this writer writes Parquet and Avro data "
-                                         + "files; set write.format.default to parquet or avro.");
-    }
-
-    /// <summary>
-    /// Avro data files as Iceberg's Java library writes them: its writer schema (<see cref="IcebergAvroSchema"/>), the
-    /// table's schema in the header (<c>iceberg.schema</c>), compressed as <c>write.avro.compression-codec</c> says (gzip,
-    /// that is deflate, by default; <c>-level</c>).
-    /// </summary>
-    private static AvroFileFormat AvroFormat(IcebergSchema schema, IReadOnlyDictionary<string, string> p)
-    {
-        IAvroCompression compression = AvroCompression(p);
-        using var json = new NativeBufferWriter(1024);
-        using (var w = new System.Text.Json.Utf8JsonWriter(json)) MetadataJson.WriteSchema(w, schema);
-        return new AvroFileFormat(new AvroWriteOptions
-        {
-            WriterSchema = IcebergAvroSchema.Of(schema),
-            Compression = compression,
-            Metadata = new Dictionary<string, byte[]>(StringComparer.Ordinal) { ["iceberg.schema"] = json.WrittenSpan.ToArray() },
-        });
-    }
-
-    /// <summary>
-    /// The Avro data files' compression: <c>write.avro.compression-codec</c> (gzip, that is deflate, by default) and
-    /// <c>-level</c> (gzip 0–9, -1 its default; zstd 1–22, 0 its default; other codecs have none).
-    /// </summary>
-    /// <exception cref="IcebergException">A codec this writer does not write, or a level that is not one of the codec's.</exception>
-    private static IAvroCompression AvroCompression(IReadOnlyDictionary<string, string> p)
-    {
-        string codec = p.TryGetValue("write.avro.compression-codec", out string? c) ? c.Trim().ToLowerInvariant() : "gzip";
-        int? level = Level(p, "write.avro.compression-level", codec);
-        return codec switch
-        {
-            "gzip" => level switch
-            {
-                null or -1 => new DeflateCompression(),
-                >= 0 and <= 9 and int g => new DeflateCompression(g),
-                _ => throw Refused("gzip", "0 to 9 (-1: the default)"),
-            },
-            "zstd" => level switch
-            {
-                null or 0 => new ZstandardCompression(),
-                >= 1 and <= 22 and int z => new ZstandardCompression(z),
-                _ => throw Refused("zstd", "1 to 22 (0: the default)"),
-            },
-            "snappy" => SnappyCompression.Instance,
-            "uncompressed" or "none" => NoCompression.Instance,
-            _ => throw new IcebergException($"The table's write.avro.compression-codec is '{c}', which this writer does not write: use gzip, zstd, snappy or uncompressed."),
-        };
-
-        IcebergException Refused(string name, string levels) => NotALevel("write.avro.compression-level", level!.Value, name, levels);
-    }
-
-    /// <summary>
-    /// The table's Parquet settings: its compression (<c>write.parquet.compression-codec</c>, <c>-level</c>: gzip 1–9,
-    /// -1 its default; zstd 1–22, 0 its default; brotli 0–11; other codecs have none).
-    /// </summary>
-    /// <exception cref="IcebergException">A codec this writer does not write, or a level that is not one of the codec's.</exception>
-    private static KernelWriteOptions WriteOptions(IReadOnlyDictionary<string, string> p)
-    {
-        string codec = p.TryGetValue("write.parquet.compression-codec", out string? c) ? c.Trim().ToLowerInvariant() : "gzip";
-        PlParquetCompression compression = codec switch
-        {
-            "zstd" => PlParquetCompression.ZSTD,
-            "gzip" => PlParquetCompression.Gzip,
-            "snappy" => PlParquetCompression.Snappy,
-            "lz4" => PlParquetCompression.Lz4Raw,
-            "brotli" => PlParquetCompression.Brotli,
-            "uncompressed" or "none" => PlParquetCompression.Uncompressed,
-            _ => throw new IcebergException($"The table's write.parquet.compression-codec is '{c}', which this writer does not write: use zstd, gzip, snappy, lz4, brotli or uncompressed."),
-        };
-        int? given = Level(p, "write.parquet.compression-level", codec);
-        // -1: the codec's default.
-        int level = compression switch
-        {
-            PlParquetCompression.Gzip => given switch
-            {
-                null or -1 => -1,
-                >= 1 and <= 9 and int g => g,
-                _ => throw NotALevel("write.parquet.compression-level", given.Value, "gzip", "1 to 9 (-1: the default)"),
-            },
-            PlParquetCompression.ZSTD => given switch
-            {
-                null or 0 => -1,
-                >= 1 and <= 22 and int z => z,
-                _ => throw NotALevel("write.parquet.compression-level", given.Value, "zstd", "1 to 22 (0: the default)"),
-            },
-            PlParquetCompression.Brotli => given switch
-            {
-                null => -1,
-                >= 0 and <= 11 and int b => b,
-                _ => throw NotALevel("write.parquet.compression-level", given.Value, "brotli", "0 to 11"),
-            },
-            _ => -1,
-        };
-        // Times of day in microseconds, Iceberg's unit (the engine's nanoseconds taken only when exact).
-        return new KernelWriteOptions(Compression: compression, CompressionLevel: level, TimeOfDayUnit: Apache.Arrow.Types.TimeUnit.Microsecond);
-    }
-
-    /// <summary>A compression level property: null when not set (or blank).</summary>
-    /// <exception cref="IcebergException">The value is not a whole number.</exception>
-    private static int? Level(IReadOnlyDictionary<string, string> p, string property, string codec)
-    {
-        if (!p.TryGetValue(property, out string? l) || string.IsNullOrWhiteSpace(l)) return null;
-        return int.TryParse(l.Trim(), System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out int n)
-            ? n
-            : throw new IcebergException($"The table's {property} is '{l}', which is not a whole number: give the {codec} level as one.");
-    }
-
-    private static IcebergException NotALevel(string property, int level, string codec, string levels) =>
-        new($"The table's {property} is {level}, which is not a {codec} level: this writer writes {codec} at levels {levels}.");
-
-    /// <summary>The size a data file is cut at on disk: <c>write.target-file-size-bytes</c>, 512 MiB by default.</summary>
-    private static ulong TargetFileSize(IReadOnlyDictionary<string, string> p) =>
-        p.TryGetValue("write.target-file-size-bytes", out string? v) && ulong.TryParse(v, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out ulong n) && n > 0
-            ? n
-            : 512UL * 1024 * 1024;
-
-    // ------------------------------------------------------------------ rows into the table's columns
-
-    /// <summary>The rows as the table's columns, in its order (see <see cref="Write"/>); <paramref name="rows"/> consumed.</summary>
-    private static LazyFrameHandle Aligned(LazyFrameHandle rows, IcebergSchema schema, string location)
-    {
-        Dictionary<string, IcebergType> given = new(StringComparer.Ordinal);
-        try
-        {
-            foreach (var (name, type) in PolarsSchemaExtractor.GetFields(rows))
-            {
-                using (type)
-                    given[name] = IcebergTypeOf(type, name);
-            }
-            foreach (string extra in given.Keys.Where(k => schema.Fields.All(f => f.Name != k)))
-                throw new IcebergException($"The rows have a column '{extra}' the table at {location} lacks (its columns: {string.Join(", ", schema.Fields.Select(f => f.Name))}).");
-            var columns = new ExprHandle[schema.Fields.Count];
-            for (int i = 0; i < columns.Length; i++)
-            {
-                IcebergField field = schema.Fields[i];
-                ExprHandle value;
-                if (given.TryGetValue(field.Name, out IcebergType? data))
-                {
-                    CheckFits(data, field.Type, field.Name);
-                    value = PolarsWrapper.Col(field.Name);
-                }
-                else if (field.Required)
-                {
-                    throw new IcebergException($"The rows lack the column '{field.Name}', which the table at {location} requires.");
-                }
-                else
-                {
-                    value = PolarsWrapper.LitNull();
-                }
-                using DataTypeHandle engine = EngineType(field.Type, field.Name);
-                columns[i] = PolarsWrapper.Alias(PolarsWrapper.ExprCast(value, PolarsWrapper.DataTypeExprFromDataType(engine), strict: true, wrapNumerical: false), field.Name);
-            }
-            return PolarsWrapper.LazySelect(rows, columns);
-        }
-        catch
-        {
-            rows.Dispose();
-            throw;
-        }
-    }
-
-    /// <summary>Refuses data of a type the table's column cannot take without changing values (or meaning).</summary>
-    private static void CheckFits(IcebergType data, IcebergType table, string column)
-    {
-        switch (data, table)
-        {
-            case (IcebergPrimitive d, IcebergPrimitive t):
-                bool fits = d.Kind == t.Kind && (d.Kind != PrimitiveKind.Decimal || (d.Scale == t.Scale && d.Precision <= t.Precision))
-                            || (d.Kind, t.Kind) is (PrimitiveKind.Int, PrimitiveKind.Long) or (PrimitiveKind.Float, PrimitiveKind.Double);
-                if (!fits)
-                    throw new IcebergException($"The column '{column}' holds {d} values; the table's column is {t}, which cannot take them without changing "
-                                               + "them: cast the column first.");
-                return;
-            case (IcebergStruct d, IcebergStruct t):
-                if (!d.Fields.Select(f => f.Name).SequenceEqual(t.Fields.Select(f => f.Name), StringComparer.Ordinal))
-                    throw new IcebergException($"The struct column '{column}' has the fields [{string.Join(", ", d.Fields.Select(f => f.Name))}]; the table's has "
-                                               + $"[{string.Join(", ", t.Fields.Select(f => f.Name))}], in that order.");
-                foreach (var (df, tf) in d.Fields.Zip(t.Fields)) CheckFits(df.Type, tf.Type, $"{column}.{df.Name}");
-                return;
-            case (IcebergList d, IcebergList t):
-                CheckFits(d.Element, t.Element, column + "[]");
-                return;
-            case (IcebergMap d, IcebergMap t):
-                CheckFits(d.Key, t.Key, column + ".key");
-                CheckFits(d.Value, t.Value, column + ".value");
-                return;
-            default:
-                throw new IcebergException($"The column '{column}' holds {data} values; the table's column is {table}.");
-        }
-    }
-
-    /// <summary>The engine type a table column is written from (timestamps in microseconds; with a time zone, in UTC).</summary>
-    /// <exception cref="IcebergException">A type this writer does not write yet.</exception>
-    private static DataTypeHandle EngineType(IcebergType type, string column)
-    {
-        switch (type)
-        {
-            case IcebergPrimitive p:
-                return p.Kind switch
-                {
-                    PrimitiveKind.Boolean => PolarsWrapper.NewPrimitiveType((int)PlDataType.Boolean),
-                    PrimitiveKind.Int => PolarsWrapper.NewPrimitiveType((int)PlDataType.Int32),
-                    PrimitiveKind.Long => PolarsWrapper.NewPrimitiveType((int)PlDataType.Int64),
-                    PrimitiveKind.Float => PolarsWrapper.NewPrimitiveType((int)PlDataType.Float32),
-                    PrimitiveKind.Double => PolarsWrapper.NewPrimitiveType((int)PlDataType.Float64),
-                    PrimitiveKind.String => PolarsWrapper.NewPrimitiveType((int)PlDataType.String),
-                    PrimitiveKind.Binary => PolarsWrapper.NewPrimitiveType((int)PlDataType.Binary),
-                    PrimitiveKind.Date => PolarsWrapper.NewPrimitiveType((int)PlDataType.Date),
-                    PrimitiveKind.Time => PolarsWrapper.NewPrimitiveType((int)PlDataType.Time),
-                    PrimitiveKind.Timestamp => PolarsWrapper.NewDateTimeType((byte)PlTimeUnit.Microseconds, null),
-                    PrimitiveKind.TimestampTz => PolarsWrapper.NewDateTimeType((byte)PlTimeUnit.Microseconds, "UTC"),
-                    PrimitiveKind.Decimal => PolarsWrapper.NewDecimalType(p.Precision, p.Scale),
-                    _ => throw new IcebergException($"The table's column '{column}' is of type {p}, which this writer does not write yet."),
-                };
-            case IcebergList l:
-            {
-                using DataTypeHandle inner = EngineType(l.Element, column + "[]");
-                return PolarsWrapper.NewListType(inner);
-            }
-            case IcebergMap m:
-            {
-                using DataTypeHandle key = EngineType(m.Key, column + ".key");
-                using DataTypeHandle value = EngineType(m.Value, column + ".value");
-                return PolarsWrapper.NewMapType(key, value);
-            }
-            case IcebergStruct s:
-            {
-                DataTypeHandle[] types = [.. s.Fields.Select(f => EngineType(f.Type, $"{column}.{f.Name}"))];
-                try
-                {
-                    return PolarsWrapper.NewStructType([.. s.Fields.Select(f => f.Name)], types);
-                }
-                finally
-                {
-                    foreach (DataTypeHandle t in types) t.Dispose();
-                }
-            }
-            default:
-                throw new IcebergException($"The table's column '{column}' is of type {type}, which this writer does not write.");
-        }
-    }
-
-    /// <summary>
-    /// The schema the data files are written with: the rows' (the table's columns, in its order), each field with its
-    /// id and required-ness, at any depth (struct fields, list elements, map keys and values).
-    /// </summary>
-    private static (Apache.Arrow.Schema Schema, IReadOnlySet<string>? Maps) WriterSchema(Apache.Arrow.Schema exported, IcebergSchema table)
-    {
-        List<Apache.Arrow.Field> fields = [.. exported.FieldsList];
-        for (int i = 0; i < fields.Count && i < table.Fields.Count; i++)
-            fields[i] = With(fields[i], table.Fields[i].Type, table.Fields[i].Id, table.Fields[i].Required);
-        return (new Apache.Arrow.Schema(fields, null), null);
-
-        static Apache.Arrow.Field With(Apache.Arrow.Field field, IcebergType type, int id, bool required)
-        {
-            Apache.Arrow.Types.IArrowType arrow = (type, field.DataType) switch
-            {
-                (IcebergStruct s, Apache.Arrow.Types.StructType st) => new Apache.Arrow.Types.StructType(
-                    [.. st.Fields.Select((child, i) => i < s.Fields.Count ? With(child, s.Fields[i].Type, s.Fields[i].Id, s.Fields[i].Required) : child)]),
-                (IcebergList l, Apache.Arrow.Types.ListType lt) => new Apache.Arrow.Types.ListType(With(lt.ValueField, l.Element, l.ElementId, l.ElementRequired)),
-                (IcebergList l, Apache.Arrow.Types.LargeListType lt) => new Apache.Arrow.Types.LargeListType(With(lt.ValueField, l.Element, l.ElementId, l.ElementRequired)),
-                (IcebergMap m, Apache.Arrow.Types.MapType mt) => new Apache.Arrow.Types.MapType(
-                    With(mt.KeyField, m.Key, m.KeyId, true), With(mt.ValueField, m.Value, m.ValueId, m.ValueRequired), mt.KeySorted),
-                _ => field.DataType,
-            };
-            return Kaminari.Sazanami.Arrow.TypeSystem.ArrowFieldIds.With(
-                new Apache.Arrow.Field(field.Name, arrow, !required, field.HasMetadata ? field.Metadata : null), id);
-        }
-    }
-
     /// <summary>The table's storage, its location as the metadata names it (a local table by its full path) and the cloud settings.</summary>
-    private static IcebergKernelDml.Table Open(string location, CloudArgs? cloud)
+    private static IcebergTableFiles Open(string location, CloudArgs? cloud)
     {
         (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());
         if (metadataFile is not null)
             throw new IcebergException($"{location} is a metadata file; a table is written by its directory (the one above its metadata directory).");
         cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(root);
         (IWritableFileSystem store, string opened) = TableStorage.Open(root, cloud);
-        return new IcebergKernelDml.Table(store, opened, cloud, location);
+        return new IcebergTableFiles(store, opened, cloud, location);
     }
 
     internal static NewPartitionField[] Partitioning(string[]? columns, string[]? transforms, string[]? names)
@@ -707,87 +399,10 @@ public static class IcebergKernelWrite
         }
         properties.TryAdd("write.parquet.compression-codec", "zstd");
         // A table this writer could not write into is not made: its data file format and (Avro) codec checked now.
-        if (DataFormat(properties, "A new table") == "avro") AvroCompression(properties);
-        else WriteOptions(properties);
+        if (IcebergWriteSettings.DataFormat(properties, "A new table") == "avro") IcebergWriteSettings.AvroCompression(properties);
+        else IcebergWriteSettings.WriteOptions(properties);
         return properties;
     }
 
-    // ------------------------------------------------------------------ types
 
-    /// <summary>The columns of a schema as Iceberg fields (ids to be assigned), every one optional.</summary>
-    internal static IcebergStruct Columns(SchemaHandle schema)
-    {
-        ulong count = PolarsWrapper.GetSchemaLen(schema);
-        var fields = new IcebergField[count];
-        for (ulong i = 0; i < count; i++)
-        {
-            PolarsWrapper.GetSchemaFieldAt(schema, i, out string? name, out DataTypeHandle type);
-            using (type)
-                fields[i] = new IcebergField(0, name ?? "", false, IcebergTypeOf(type, name ?? ""));
-        }
-        return new IcebergStruct(fields);
-    }
-
-    /// <summary>
-    /// The Iceberg type that holds an engine type's values without loss; types it would lose values of are refused
-    /// (nothing is converted with loss behind the caller's back): unsigned 64-bit integers, nanosecond timestamps
-    /// (format version 2 has none), durations, 128-bit integers and the null type.
-    /// </summary>
-    /// <exception cref="IcebergException">No such type.</exception>
-    internal static IcebergType IcebergTypeOf(DataTypeHandle type, string column)
-    {
-        PlDataType kind = PolarsWrapper.GetDataTypeKind(type);
-        switch (kind)
-        {
-            case PlDataType.Boolean: return IcebergPrimitive.Boolean;
-            case PlDataType.Int8 or PlDataType.Int16 or PlDataType.Int32 or PlDataType.UInt8 or PlDataType.UInt16: return IcebergPrimitive.Int;
-            case PlDataType.Int64 or PlDataType.UInt32: return IcebergPrimitive.Long;
-            case PlDataType.Float16 or PlDataType.Float32: return IcebergPrimitive.Float;
-            case PlDataType.Float64: return IcebergPrimitive.Double;
-            case PlDataType.String or PlDataType.Categorical or PlDataType.Enum: return IcebergPrimitive.String;
-            case PlDataType.Binary: return IcebergPrimitive.Binary;
-            case PlDataType.Date: return IcebergPrimitive.Date;
-            case PlDataType.Time: return IcebergPrimitive.Time;
-            case PlDataType.Datetime:
-                if (PolarsWrapper.GetTimeUnit(type) == PlTimeUnit.Nanoseconds)
-                    throw new IcebergException($"The column '{column}' holds nanosecond timestamps, which format version 2 has no type for: cast it to "
-                                               + "microseconds (Datetime(Microseconds)) to write it.");
-                return string.IsNullOrEmpty(PolarsWrapper.GetTimeZone(type)) ? IcebergPrimitive.Timestamp : IcebergPrimitive.TimestampTz;
-            case PlDataType.Decimal:
-            {
-                PolarsWrapper.GetDecimalInfo(type, out int precision, out int scale);
-                if (precision > 38) throw new IcebergException($"The column '{column}' has decimal precision {precision}; Iceberg allows up to 38.");
-                return new IcebergPrimitive(PrimitiveKind.Decimal, Precision: precision, Scale: scale);
-            }
-            case PlDataType.List or PlDataType.Array:
-            {
-                using DataTypeHandle inner = PolarsWrapper.GetInnerType(type);
-                return new IcebergList(0, false, IcebergTypeOf(inner, $"{column}[]"));
-            }
-            case PlDataType.Map:
-            {
-                using DataTypeHandle key = PolarsWrapper.GetMapKeyType(type);
-                using DataTypeHandle value = PolarsWrapper.GetMapValueType(type);
-                return new IcebergMap(0, IcebergTypeOf(key, $"{column}.key"), 0, false, IcebergTypeOf(value, $"{column}.value"));
-            }
-            case PlDataType.Struct:
-            {
-                ulong count = PolarsWrapper.GetStructLen(type);
-                var fields = new IcebergField[count];
-                for (ulong i = 0; i < count; i++)
-                {
-                    PolarsWrapper.GetStructField(type, i, out string name, out DataTypeHandle fieldType);
-                    using (fieldType)
-                        fields[i] = new IcebergField(0, name, false, IcebergTypeOf(fieldType, $"{column}.{name}"));
-                }
-                return new IcebergStruct(fields);
-            }
-            case PlDataType.UInt64:
-                throw new IcebergException($"The column '{column}' holds unsigned 64-bit integers, which no Iceberg type holds without loss: cast it to "
-                                           + "Int64 (values above Int64.MaxValue fail the cast) or Decimal(20, 0).");
-            default:
-                throw new IcebergException($"The column '{column}' has the type {PolarsWrapper.GetDataTypeString(type)}, which no Iceberg type of "
-                                           + "format version 2 holds.");
-        }
-    }
 }

@@ -38,4 +38,50 @@ internal static class PathTables
                                   || f.Path.EndsWith("version-hint.text", StringComparison.Ordinal)))
             throw new IcebergException($"An Iceberg table exists at {shown} already.");
     }
+
+    /// <summary>The table at the root of <paramref name="fileSystem"/>, checked to be one this writer commits to.</summary>
+    /// <param name="fileSystem">The table's storage.</param>
+    /// <param name="location">Where the table was opened (its location in the metadata must be this one).</param>
+    /// <returns>Null when there is no table; the caller disposes the table.</returns>
+    /// <exception cref="IcebergException">The table is not of format version 2, its current metadata file is not a
+    /// path table's (<c>vN.metadata.json</c>), or its metadata names another location.</exception>
+    public static PathTable? Load(IFileSystem fileSystem, string location)
+    {
+        TableMetadata metadata;
+        string path;
+        try
+        {
+            (metadata, path) = MetadataFiles.Load(fileSystem);
+        }
+        catch (IcebergTableNotFoundException)
+        {
+            return null;
+        }
+        if (metadata.FormatVersion != MetadataJson.FormatVersion)
+            throw new IcebergException(metadata.FormatVersion < MetadataJson.FormatVersion
+                ? $"The table at {location} is of format version {metadata.FormatVersion}; this writer writes version 2 tables only. Upgrade it in "
+                  + "place first (set its property format-version to 2, as Spark's ALTER TABLE ... SET TBLPROPERTIES ('format-version'='2') does: "
+                  + "it rewrites no data, and cannot be undone)."
+                : $"The table at {location} is of format version {metadata.FormatVersion}; this writer writes version 2 tables only.");
+        int version = MetadataFiles.Version(path[(path.LastIndexOf('/') + 1)..])
+            ?? throw new IcebergException($"The current metadata file of the table at {location} is '{path}', which a catalog names: write the table "
+                                          + "through its catalog, not at its path.");
+        if (!SameLocation(metadata.Location, location))
+            throw new IcebergException($"The table at {location} names its location '{metadata.Location}' in its metadata; a table is written where its "
+                                       + "metadata says it is.");
+        return new PathTable(metadata, version, MetadataFiles.Read(fileSystem, path)!);
+    }
+
+    /// <summary>Whether a metadata location names the directory a table was opened at (<c>file:</c> forms of a local path alike).</summary>
+    internal static bool SameLocation(string metadataLocation, string opened)
+    {
+        return Plain(metadataLocation) == Plain(opened);
+
+        static string Plain(string location)
+        {
+            string l = location.Trim().TrimEnd('/');
+            if (l.StartsWith("file:", StringComparison.Ordinal)) l = "/" + l["file:".Length..].TrimStart('/');
+            return l;
+        }
+    }
 }

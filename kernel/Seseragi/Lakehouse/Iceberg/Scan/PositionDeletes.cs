@@ -58,14 +58,35 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
         {
             if (_files.TryGetValue(file.FilePath, out var known)) return known;
         }
+        IRandomAccess? source = null;
+        Dictionary<string, List<long>> byFile;
+        try
+        {
+            source = Open(file);
+            byFile = Read(source, file);
+        }
+        catch (Exception e) when (e is IOException or ArgumentException)
+        {
+            throw new IcebergException($"The position delete file '{file.FilePath}' cannot be read: {e.Message}", e);
+        }
+        finally
+        {
+            Close(source);
+        }
+        lock (_files) _files[file.FilePath] = byFile;
+        return byFile;
+    }
+
+    /// <summary>A position delete file's positions by data file (in the file's order), read from <paramref name="source"/>.</summary>
+    /// <exception cref="IcebergException">The file is not Parquet or Avro, or cannot be read.</exception>
+    internal static Dictionary<string, List<long>> Read(IRandomAccess source, ContentFile file)
+    {
         bool avro = TableScan.IsAvro(file);
         if (!avro && !file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
             throw new IcebergException($"The position delete file '{file.FilePath}' is {file.FileFormat}: this kernel reads Parquet and Avro delete files.");
         Dictionary<string, List<long>> byFile = new(StringComparer.Ordinal);
-        IRandomAccess? source = null;
         try
         {
-            source = Open(file);
             foreach (RecordBatch batch in avro ? AvroRows(source) : ParquetRows(source))
             {
                 using (batch)
@@ -85,11 +106,6 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
         {
             throw new IcebergException($"The position delete file '{file.FilePath}' cannot be read: {e.Message}", e);
         }
-        finally
-        {
-            Close(source);
-        }
-        lock (_files) _files[file.FilePath] = byFile;
         return byFile;
 
         static IEnumerable<RecordBatch> ParquetRows(IRandomAccess source)

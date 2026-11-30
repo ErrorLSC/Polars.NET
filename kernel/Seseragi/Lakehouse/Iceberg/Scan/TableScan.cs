@@ -240,10 +240,12 @@ internal sealed class TableScan
     /// The dataset options the data files are read with: the rows' schema, columns matched by field id (by name
     /// through the table's name mapping for files written without ids), a column a file lacks read as its
     /// <c>initial-default</c> or null; with <paramref name="pathColumn"/>, a last string column of that name holding
-    /// each row's data file path as the manifests name it (Spark's <c>_file</c>), which <see cref="DatasetFiles"/> gives.
+    /// each row's data file path as the manifests name it (Spark's <c>_file</c>), which <see cref="DatasetFiles"/> gives;
+    /// with <paramref name="rowIndexColumn"/>, a last Int64 column of each row's position in its data file (Iceberg's
+    /// <c>_pos</c>: rows deleted before it counted).
     /// </summary>
-    /// <exception cref="IcebergException">The table has a column named <paramref name="pathColumn"/>.</exception>
-    public ParquetDatasetOptions DatasetOptions(IFileStore? store, string? pathColumn = null) => new()
+    /// <exception cref="IcebergException">The table has a column named <paramref name="pathColumn"/> or <paramref name="rowIndexColumn"/>.</exception>
+    public ParquetDatasetOptions DatasetOptions(IFileStore? store, string? pathColumn = null, string? rowIndexColumn = null) => new()
     {
         Store = store,
         Schema = ArrowSchema,
@@ -253,6 +255,7 @@ internal sealed class TableScan
         Defaults = IcebergDefaults.Initial(Schema),
         Partitioning = HivePartitioning.Off,
         PartitionSchema = pathColumn is null ? null : new Apache.Arrow.Schema([new Apache.Arrow.Field(CheckPathColumn(pathColumn), Apache.Arrow.Types.StringType.Default, nullable: false)], null),
+        FileRowIndexColumn = rowIndexColumn is null ? null : CheckPathColumn(rowIndexColumn),
     };
 
     /// <summary>
@@ -260,9 +263,9 @@ internal sealed class TableScan
     /// strings and binaries in the layout the Parquet ones are read in (views), so that both give batches of one schema.
     /// </summary>
     /// <exception cref="IcebergException">The table has a column named <paramref name="pathColumn"/>.</exception>
-    public AvroDatasetOptions AvroDatasetOptions(IFileStore? store, string? pathColumn = null)
+    public AvroDatasetOptions AvroDatasetOptions(IFileStore? store, string? pathColumn = null, string? rowIndexColumn = null)
     {
-        ParquetDatasetOptions parquet = DatasetOptions(store, pathColumn);
+        ParquetDatasetOptions parquet = DatasetOptions(store, pathColumn, rowIndexColumn);
         return new()
         {
             Store = parquet.Store,
@@ -274,6 +277,7 @@ internal sealed class TableScan
             Defaults = parquet.Defaults,
             Partitioning = parquet.Partitioning,
             PartitionSchema = parquet.PartitionSchema,
+            FileRowIndexColumn = parquet.FileRowIndexColumn,
         };
     }
 

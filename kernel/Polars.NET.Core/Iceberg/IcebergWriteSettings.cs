@@ -1,0 +1,202 @@
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Seseragi.Files.Avro;
+using Kaminari.Seseragi.Files;
+using Apache.Arrow;
+using Kaminari.Seseragi.Lakehouse.Delta;
+using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+using Polars.NET.Core.Delta;
+using Polars.NET.Core.Enums;
+using Polars.NET.Core.Helpers;
+using Polars.NET.Core.Wrappers;
+
+namespace Polars.NET.Core.Iceberg;
+
+/// <summary>
+/// The settings Iceberg tables write their files with, from their properties: the data and delete files' format
+/// (Parquet or Avro), compression codec and level, row group and target file sizes, as Iceberg's Java library reads them.
+/// </summary>
+internal static class IcebergWriteSettings
+{
+    /// <summary>The table's data file format, <c>write.format.default</c> (lower case): <c>parquet</c> (the default) or <c>avro</c>.</summary>
+    /// <exception cref="IcebergException">Another format (ORC).</exception>
+    /// <param name="p">The table's properties.</param>
+    /// <param name="table">The table, as the message names it ("The table at …", "A new table").</param>
+    internal static string DataFormat(IReadOnlyDictionary<string, string> p, string table)
+    {
+        string format = p.TryGetValue("write.format.default", out string? f) ? f.Trim().ToLowerInvariant() : "parquet";
+        return format is "parquet" or "avro"
+            ? format
+            : throw new IcebergException($"{table} writes its data files as {f} (write.format.default): this writer writes Parquet and Avro data "
+                                         + "files; set write.format.default to parquet or avro.");
+    }
+
+    /// <summary>
+    /// Avro data files as Iceberg's Java library writes them: its writer schema (<see cref="IcebergAvroSchema"/>), the
+    /// table's schema in the header (<c>iceberg.schema</c>), compressed as <c>write.avro.compression-codec</c> says (gzip,
+    /// that is deflate, by default; <c>-level</c>).
+    /// </summary>
+    internal static AvroFileFormat AvroFormat(IcebergSchema schema, IReadOnlyDictionary<string, string> p)
+    {
+        IAvroCompression compression = AvroCompression(p);
+        using var json = new NativeBufferWriter(1024);
+        using (var w = new System.Text.Json.Utf8JsonWriter(json)) MetadataJson.WriteSchema(w, schema);
+        return new AvroFileFormat(new AvroWriteOptions
+        {
+            WriterSchema = IcebergAvroSchema.Of(schema),
+            Compression = compression,
+            Metadata = new Dictionary<string, byte[]>(StringComparer.Ordinal) { ["iceberg.schema"] = json.WrittenSpan.ToArray() },
+        });
+    }
+
+    /// <summary>
+    /// The Avro data files' compression: <c>write.avro.compression-codec</c> (gzip, that is deflate, by default) and
+    /// <c>-level</c> (gzip 0–9, -1 its default; zstd 1–22, 0 its default; other codecs have none).
+    /// </summary>
+    /// <exception cref="IcebergException">A codec this writer does not write, or a level that is not one of the codec's.</exception>
+    internal static IAvroCompression AvroCompression(IReadOnlyDictionary<string, string> p, bool deletes = false)
+    {
+        (string codecKey, string levelKey) = CodecKeys(p, "avro", deletes);
+        string codec = p.TryGetValue(codecKey, out string? c) ? c.Trim().ToLowerInvariant() : "gzip";
+        int? level = Level(p, levelKey, codec);
+        return codec switch
+        {
+            "gzip" => level switch
+            {
+                null or -1 => new DeflateCompression(),
+                >= 0 and <= 9 and int g => new DeflateCompression(g),
+                _ => throw Refused("gzip", "0 to 9 (-1: the default)"),
+            },
+            "zstd" => level switch
+            {
+                null or 0 => new ZstandardCompression(),
+                >= 1 and <= 22 and int z => new ZstandardCompression(z),
+                _ => throw Refused("zstd", "1 to 22 (0: the default)"),
+            },
+            "snappy" => SnappyCompression.Instance,
+            "uncompressed" or "none" => NoCompression.Instance,
+            _ => throw new IcebergException($"The table's {codecKey} is '{c}', which this writer does not write: use gzip, zstd, snappy or uncompressed."),
+        };
+
+        IcebergException Refused(string name, string levels) => NotALevel(levelKey, level!.Value, name, levels);
+    }
+
+    /// <summary>
+    /// The table's Parquet settings: its compression (<c>write.parquet.compression-codec</c>, <c>-level</c>: gzip 1–9,
+    /// -1 its default; zstd 1–22, 0 its default; brotli 0–11; other codecs have none).
+    /// </summary>
+    /// <exception cref="IcebergException">A codec this writer does not write, or a level that is not one of the codec's.</exception>
+    internal static KernelWriteOptions WriteOptions(IReadOnlyDictionary<string, string> p)
+    {
+        (PlParquetCompression compression, int level) = ParquetCodec(p, deletes: false);
+        // Times of day in microseconds, Iceberg's unit (the engine's nanoseconds taken only when exact).
+        return new KernelWriteOptions(Compression: compression, CompressionLevel: level, TimeOfDayUnit: Apache.Arrow.Types.TimeUnit.Microsecond);
+    }
+
+    /// <summary>
+    /// A Parquet codec and level (-1: the codec's default) as the table's properties give them: the data files'
+    /// (<c>write.parquet.compression-codec</c>, <c>-level</c>), or the delete files' (<c>write.delete.parquet.*</c>, each the
+    /// data files' when not set; a level of the data files' is not taken for a codec of the delete files' own).
+    /// </summary>
+    /// <exception cref="IcebergException">A codec this writer does not write, or a level that is not one of the codec's.</exception>
+    private static (PlParquetCompression Compression, int Level) ParquetCodec(IReadOnlyDictionary<string, string> p, bool deletes)
+    {
+        (string codecKey, string levelKey) = CodecKeys(p, "parquet", deletes);
+        string codec = p.TryGetValue(codecKey, out string? c) ? c.Trim().ToLowerInvariant() : "gzip";
+        PlParquetCompression compression = codec switch
+        {
+            "zstd" => PlParquetCompression.ZSTD,
+            "gzip" => PlParquetCompression.Gzip,
+            "snappy" => PlParquetCompression.Snappy,
+            "lz4" => PlParquetCompression.Lz4Raw,
+            "brotli" => PlParquetCompression.Brotli,
+            "uncompressed" or "none" => PlParquetCompression.Uncompressed,
+            _ => throw new IcebergException($"The table's {codecKey} is '{c}', which this writer does not write: use zstd, gzip, snappy, lz4, brotli or uncompressed."),
+        };
+        int? given = Level(p, levelKey, codec);
+        // -1: the codec's default.
+        int level = compression switch
+        {
+            PlParquetCompression.Gzip => given switch
+            {
+                null or -1 => -1,
+                >= 1 and <= 9 and int g => g,
+                _ => throw NotALevel(levelKey, given.Value, "gzip", "1 to 9 (-1: the default)"),
+            },
+            PlParquetCompression.ZSTD => given switch
+            {
+                null or 0 => -1,
+                >= 1 and <= 22 and int z => z,
+                _ => throw NotALevel(levelKey, given.Value, "zstd", "1 to 22 (0: the default)"),
+            },
+            PlParquetCompression.Brotli => given switch
+            {
+                null => -1,
+                >= 0 and <= 11 and int b => b,
+                _ => throw NotALevel(levelKey, given.Value, "brotli", "0 to 11"),
+            },
+            _ => -1,
+        };
+        return (compression, level);
+    }
+
+    /// <summary>
+    /// The properties a format's codec and level are taken from: the data files' (<c>write.FORMAT.compression-*</c>);
+    /// for delete files, <c>write.delete.FORMAT.compression-codec</c> when set (then its level too), else the data
+    /// files' codec with <c>write.delete.FORMAT.compression-level</c> when set, else the data files' level.
+    /// </summary>
+    private static (string Codec, string Level) CodecKeys(IReadOnlyDictionary<string, string> p, string format, bool deletes)
+    {
+        string data = $"write.{format}.compression-", delete = $"write.delete.{format}.compression-";
+        if (!deletes) return (data + "codec", data + "level");
+        bool ownCodec = p.ContainsKey(delete + "codec");
+        return (ownCodec ? delete + "codec" : data + "codec", ownCodec || p.ContainsKey(delete + "level") ? delete + "level" : data + "level");
+    }
+
+    /// <summary>
+    /// The format of the table's position delete files: <c>write.delete.format.default</c>, else the data files'
+    /// (<c>write.format.default</c>), compressed as <see cref="ParquetCodec"/> and <see cref="AvroCompression"/> say for
+    /// delete files, row groups of <c>write.delete.parquet.row-group-size-bytes</c> (else the data files', 128 MiB).
+    /// </summary>
+    /// <exception cref="IcebergException">A format or codec this writer does not write.</exception>
+    internal static PositionDeleteFormat DeleteFormat(IReadOnlyDictionary<string, string> p, string table)
+    {
+        string format = p.TryGetValue("write.delete.format.default", out string? f) ? f.Trim().ToLowerInvariant() : DataFormat(p, table);
+        if (format is not ("parquet" or "avro"))
+            throw new IcebergException($"{table} writes its delete files as {f} (write.delete.format.default): this writer writes Parquet and Avro "
+                                       + "delete files; set write.delete.format.default to parquet or avro.");
+        bool avro = format == "avro";
+        (PlParquetCompression codec, int level) = avro ? (PlParquetCompression.Snappy, -1) : ParquetCodec(p, deletes: true);
+        long rowGroup = Bytes("write.delete.parquet.row-group-size-bytes") ?? Bytes("write.parquet.row-group-size-bytes") ?? 128L << 20;
+        return new PositionDeleteFormat(avro, ManagedSink.ParquetCompression(codec, level),
+            avro ? AvroCompression(p, deletes: true) : NoCompression.Instance, rowGroup);
+
+        long? Bytes(string key) =>
+            p.TryGetValue(key, out string? v) && long.TryParse(v.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long n) && n > 0
+                ? n
+                : null;
+    }
+
+    /// <summary>A compression level property: null when not set (or blank).</summary>
+    /// <exception cref="IcebergException">The value is not a whole number.</exception>
+    private static int? Level(IReadOnlyDictionary<string, string> p, string property, string codec)
+    {
+        if (!p.TryGetValue(property, out string? l) || string.IsNullOrWhiteSpace(l)) return null;
+        return int.TryParse(l.Trim(), System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out int n)
+            ? n
+            : throw new IcebergException($"The table's {property} is '{l}', which is not a whole number: give the {codec} level as one.");
+    }
+
+    private static IcebergException NotALevel(string property, int level, string codec, string levels) =>
+        new($"The table's {property} is {level}, which is not a {codec} level: this writer writes {codec} at levels {levels}.");
+
+    /// <summary>The size a data file is cut at on disk: <c>write.target-file-size-bytes</c>, 512 MiB by default.</summary>
+    internal static ulong TargetFileSize(IReadOnlyDictionary<string, string> p) =>
+        p.TryGetValue("write.target-file-size-bytes", out string? v) && ulong.TryParse(v, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out ulong n) && n > 0
+            ? n
+            : 512UL * 1024 * 1024;
+}

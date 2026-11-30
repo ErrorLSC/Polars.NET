@@ -232,14 +232,14 @@ public class IcebergRowLevelTests
         });
         using (DataFrame rows = DataFrame.From<Row>([new(1, "a", 1.5), new(2, "a", null), new(3, "b", -1)])) rows.WriteIceberg(table);
         (IWritableFileSystem store, string root) = TableStorage.Open(table, CloudArgs.Local);
-        using var t = new IcebergKernelDml.Table(store, root, CloudArgs.Local, table);
+        using var t = new IcebergTableFiles(store, root, CloudArgs.Local, table);
 
         // The delete reads the table as it was; another writer then adds a row it matches, and commits first.
-        using PathTable stale = PathCommits.Load(store, root)!;
+        using PathTable stale = PathTables.Load(store, root)!;
         using (DataFrame late = DataFrame.From<Row>([new(6, "a", 9)])) late.WriteIceberg(table);
         using Expr predicate = Col("x") > 0.5;
         using var target = new PathTarget(store, stale, root);
-        using (var handle = predicate.CloneHandle()) IcebergKernelDml.ReplaceRows(t, target, handle, [], null);
+        using (var handle = predicate.CloneHandle()) IcebergCopyOnWrite.ReplaceRows(t, target, handle, [], overwrite: false);
 
         // Serializable: the added file may hold matching rows, so the delete is made again on the table as it is.
         Assert.Equal(isolation == "serializable" ? [2L, 3L] : [2L, 3L, 6L], Ids(table));

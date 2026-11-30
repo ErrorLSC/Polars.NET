@@ -84,7 +84,8 @@ public static class IcebergKernelScan
             // location when it has none).
             ContentFile? first = scan.FirstDataFile();
             storage = DeltaKernelScan.ManagedStorage.Open([resolve(first?.FilePath ?? metadata.Location)], cloud);
-            ParquetDatasetOptions options = scan.DatasetOptions(storage.Store, includePathColumn);
+            string? rowIndex = hooks?.RowIndexColumn;
+            ParquetDatasetOptions options = scan.DatasetOptions(storage.Store, includePathColumn, rowIndex);
             // The stream's schema: the reader's (the table's columns, then the path column), told by a data file of the
             // table; a table without one (no rows) declares the table's columns, then the path column. That file stays
             // with the scan, to tell which filters the reader applies exactly (the reader lowers a filter over the
@@ -95,7 +96,7 @@ public static class IcebergKernelScan
                 if (TableScan.IsAvro(first))
                 {
                     var avro = AvroDataset.Open([new AvroDatasetFile(resolve(first.FilePath), first.FileSizeInBytes, PathValue(includePathColumn, first))],
-                        scan.AvroDatasetOptions(storage.Store, includePathColumn));
+                        scan.AvroDatasetOptions(storage.Store, includePathColumn, rowIndex));
                     probe = avro;
                     using AvroDatasetReader reader = avro.OpenReader();
                     streamSchema = reader.Schema;
@@ -110,7 +111,9 @@ public static class IcebergKernelScan
             }
             else
             {
-                streamSchema = new Schema([.. scan.ArrowSchema.FieldsList, .. options.PartitionSchema?.FieldsList ?? []], null);
+                List<Field> fields = [.. scan.ArrowSchema.FieldsList, .. options.PartitionSchema?.FieldsList ?? []];
+                if (rowIndex is not null) fields.Add(new Field(rowIndex, Apache.Arrow.Types.Int64Type.Default, nullable: false));
+                streamSchema = new Schema(fields, null);
             }
             state = new ScanState(scan, storage, probe, resolve, includePathColumn, options, reports, owner, hooks);
         }
@@ -166,9 +169,11 @@ public static class IcebergKernelScan
     /// <summary>
     /// What a row-level operation asks of a scan: only the data files of <paramref name="OnlyFiles"/> (by their paths in
     /// the manifests; null for all), each run's data files and the engine's filter told to <paramref name="Planned"/>,
-    /// and with <paramref name="PlanOnly"/> nothing read (the run delivers no rows).
+    /// and with <paramref name="PlanOnly"/> nothing read (the run delivers no rows); with <paramref name="RowIndexColumn"/>,
+    /// a last Int64 column of each row's position in its data file.
     /// </summary>
-    internal sealed record ScanHooks(IReadOnlySet<string>? OnlyFiles = null, Action<IReadOnlyList<ScanTask>, ScalarExpr?>? Planned = null, bool PlanOnly = false);
+    internal sealed record ScanHooks(IReadOnlySet<string>? OnlyFiles = null, Action<IReadOnlyList<ScanTask>, ScalarExpr?>? Planned = null, bool PlanOnly = false,
+        string? RowIndexColumn = null);
 
     /// <summary>
     /// What a scan's runs read from: the plan, the store, the dataset that tells exact filters, and the data files with
@@ -260,7 +265,7 @@ public static class IcebergKernelScan
             }
             if (files.Avro.Length > 0 && left is not <= 0)
             {
-                using AvroDataset dataset = AvroDataset.Open(files.Avro, scan.AvroDatasetOptions(storage.Store, pathColumn));
+                using AvroDataset dataset = AvroDataset.Open(files.Avro, scan.AvroDatasetOptions(storage.Store, pathColumn, hooks?.RowIndexColumn));
                 using AvroDatasetReader reader = dataset.OpenReader(new AvroReadOptions
                 {
                     Columns = columns,

@@ -1,0 +1,268 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+
+namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+
+/// <summary>
+/// Makes snapshots (format version 2) and commits them to a table: a new snapshot on <c>main</c> whose manifest list
+/// holds the new manifests of the files added and the current snapshot's manifests, then made the table's through its
+/// <see cref="ICommitTarget"/> (a path's next metadata file created only if no other writer created it first, a
+/// catalog's commit); otherwise the table is read again and the snapshot made anew on what it holds now (the new
+/// manifests are kept: their entries inherit their sequence numbers), up to <c>commit.retry.num-retries</c> times with
+/// waits between <c>commit.retry.min-wait-ms</c> and <c>commit.retry.max-wait-ms</c>. What a snapshot changes comes
+/// from a <see cref="SnapshotOperation"/>.
+/// </summary>
+internal static class SnapshotProducer
+{
+    /// <summary>
+    /// Appends <paramref name="files"/> (paths absolute, under the table's location) as one snapshot (operation
+    /// <c>append</c>); with none, nothing is committed.
+    /// </summary>
+    /// <returns>The snapshot committed, or null when there was nothing to commit.</returns>
+    /// <exception cref="IcebergException">The commit failed: other writers committed first every time it was tried, or
+    /// the table changed into one this writer does not commit to.</exception>
+    public static Snapshot? Append(IWritableFileSystem fileSystem, PathTable table, string location, IReadOnlyList<ContentFile> files,
+        IWritableFileSystem? filesStore = null) =>
+        files.Count == 0 ? null : Commit(fileSystem, table, location, new SnapshotChange { Added = files }, filesStore);
+
+    /// <summary>
+    /// Commits <paramref name="change"/> to the table at a path (see <see cref="Commit(ICommitTarget, IWritableFileSystem, TableLocations, SnapshotChange)"/>):
+    /// its next metadata file created only if no other writer created it first.
+    /// </summary>
+    /// <param name="fileSystem">The table's storage (rooted at its location).</param>
+    /// <param name="table">The table as the change was made on (stays the caller's).</param>
+    /// <param name="location">Where the table was opened.</param>
+    /// <param name="change">The change.</param>
+    /// <param name="filesStore">The storage rooted at <see cref="TableLocations.Root"/>, when the table's properties place
+    /// its files outside its location; null for <paramref name="fileSystem"/>.</param>
+    public static Snapshot Commit(IWritableFileSystem fileSystem, PathTable table, string location, SnapshotChange change, IWritableFileSystem? filesStore = null)
+    {
+        TableLocations locations = TableLocations.Of(table.Metadata);
+        if (filesStore is null && !PathTables.SameLocation(locations.Root, table.Metadata.Location))
+            throw new InvalidOperationException($"The table at {location} places its files under {locations.Root}: give the storage rooted there.");
+        using var target = new PathTarget(fileSystem, table, location);
+        return Commit(target, filesStore ?? fileSystem, locations, change);
+    }
+
+    /// <summary>
+    /// Commits <paramref name="change"/> as one snapshot on <c>main</c> of <paramref name="target"/>, as Java's library
+    /// lays it out: the data manifests (a new one of the data files added first, then the current snapshot's in their
+    /// order), then the delete manifests (new ones of the delete files added, one per partition spec, first); each
+    /// current manifest that holds a removed file rewritten in its place (the removed entries <c>DELETED</c> with their
+    /// sequence numbers, the others <c>EXISTING</c>), one with no live file left out.
+    /// Each attempt chooses the removed files on the table as it finds it; one another writer beat is made again on the
+    /// table as it is then (<c>commit.retry.*</c>), after checking the change still holds there.
+    /// </summary>
+    /// <param name="target">The table, as the change was made on.</param>
+    /// <param name="files">The storage of the table's files, rooted at <see cref="TableLocations.Root"/>.</param>
+    /// <param name="locations">Where the table's new files go.</param>
+    /// <param name="change">The change.</param>
+    /// <returns>The snapshot committed.</returns>
+    /// <exception cref="IcebergCommitConflictException">Another writer's commit conflicts with the change (see
+    /// <see cref="SnapshotChange"/>): the change is to be made again on the table as it is now.</exception>
+    /// <exception cref="IcebergCommitStateUnknownException">Whether the catalog committed is not known: the files written are
+    /// kept (they may be the table's).</exception>
+    /// <exception cref="IcebergException">The commit failed: other writers committed first every time it was tried, or
+    /// the table changed into one this writer does not commit to.</exception>
+    public static Snapshot Commit(ICommitTarget target, IWritableFileSystem files, TableLocations locations, SnapshotChange change)
+    {
+        TableMetadata m = target.Metadata;
+        IcebergSchema schema = m.CurrentSchema;
+        PartitionSpec spec = m.Spec(m.DefaultSpecId);
+        IReadOnlyList<ContentFile> added = change.Added;
+        long snapshotId = NewSnapshotId(m);
+        string commitId = Guid.NewGuid().ToString();
+        string name = target.Name;
+        List<string> ours = [], attemptFiles = []; // the commit's manifest of added files; an attempt's list and rewritten manifests
+        try
+        {
+            ManifestFile? addedManifest = null;
+            if (added.Count > 0)
+            {
+                string location = locations.MetadataFile($"{commitId}-m0.avro");
+                ours.Add(locations.Relative(location));
+                long manifestLength = ManifestWriter.WriteManifest(files, locations.Relative(location), schema, spec,
+                    [.. added.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, null, null, f))]);
+                // Its sequence numbers are the snapshot's, set at each attempt.
+                addedManifest = new ManifestFile(location, manifestLength, spec.SpecId, ManifestContent.Data, 0, 0, snapshotId,
+                    added.Count, 0, 0, added.Sum(static f => f.RecordCount), 0, 0, PartitionSummaries.Of(spec, schema, added), null);
+            }
+            // The commit's manifests of the delete files added: one per partition spec (a delete file takes its data file's).
+            List<ManifestFile> addedDeleteManifests = [];
+            foreach (IGrouping<int, ContentFile> bySpec in change.AddedDeletes.GroupBy(static f => f.SpecId))
+            {
+                PartitionSpec deleteSpec = m.Spec(bySpec.Key);
+                List<ContentFile> deletes = [.. bySpec];
+                string location = locations.MetadataFile($"{commitId}-m{ours.Count}.avro");
+                ours.Add(locations.Relative(location));
+                long manifestLength = ManifestWriter.WriteManifest(files, locations.Relative(location), schema, deleteSpec,
+                    [.. deletes.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, null, null, f))], ManifestContent.Deletes);
+                addedDeleteManifests.Add(new ManifestFile(location, manifestLength, deleteSpec.SpecId, ManifestContent.Deletes, 0, 0, snapshotId,
+                    deletes.Count, 0, 0, deletes.Sum(static f => f.RecordCount), 0, 0, PartitionSummaries.Of(deleteSpec, schema, deletes), null));
+            }
+            RetryPolicy retry = RetryPolicy.Of(m.Properties);
+            for (int attempt = 1; ; attempt++)
+            {
+                TableMetadata now = target.Metadata;
+                if (now.CurrentSchemaId != m.CurrentSchemaId || now.DefaultSpecId != m.DefaultSpecId)
+                    throw new IcebergException($"The table {name} changed its schema or partitioning while this write ran; write again.");
+                long sequence = now.LastSequenceNumber + 1;
+                Snapshot? parent = now.CurrentSnapshot;
+                if (parent is not null && parent.ManifestList is null)
+                    throw new IcebergException($"The current snapshot of the table {name} lists its manifests inline (format version 1); it cannot be written to.");
+                IReadOnlyList<ManifestFile> manifests = parent?.ManifestList is { } list ? ManifestReader.ReadList(files, locations.Relative(list)) : [];
+                if (attempt > 1) CommitValidation.Validate(files, locations, now, change, manifests, name);
+
+                // The manifests of this attempt, as Java lists them: the data manifests (the one added first), then the
+                // delete manifests (those added first); the current ones kept, rewritten without the removed files, or left out.
+                List<ManifestFile> listed = addedManifest is null ? [] : [addedManifest with { SequenceNumber = sequence, MinSequenceNumber = sequence }];
+                List<ManifestFile> deleteManifests = [.. addedDeleteManifests.Select(d => d with { SequenceNumber = sequence, MinSequenceNumber = sequence })];
+                List<ContentFile> removed = [], removedDeletes = [];
+                int kept = 0, rewritten = 0;
+                foreach (ManifestFile manifest in manifests)
+                {
+                    // A manifest of deleted entries only (removed by an earlier snapshot) is not carried on.
+                    if (manifest is { AddedFiles: 0, ExistingFiles: 0 }) continue;
+                    bool data = manifest.Content == ManifestContent.Data;
+                    List<ManifestFile> into = data ? listed : deleteManifests;
+                    Func<ContentFile, bool>? removes = data ? change.Removes : change.RemovesDeletes;
+                    if (removes is null)
+                    {
+                        into.Add(manifest);
+                        kept++;
+                        continue;
+                    }
+                    IReadOnlyList<ContentFile> entries = ManifestReader.ReadEntries(files, manifest with { Path = locations.Relative(manifest.Path) });
+                    List<ContentFile> live = [.. entries.Where(static e => e.Status != EntryStatus.Deleted)];
+                    List<ContentFile> gone = [.. live.Where(removes)];
+                    if (gone.Count == 0)
+                    {
+                        into.Add(manifest);
+                        kept++;
+                        continue;
+                    }
+                    string location = locations.MetadataFile($"{Guid.NewGuid()}-m{rewritten + 1}.avro");
+                    attemptFiles.Add(locations.Relative(location));
+                    into.Add(Rewrite(files, locations, now, manifest, location, live, gone, snapshotId, sequence));
+                    (data ? removed : removedDeletes).AddRange(gone);
+                    rewritten++;
+                }
+                listed.AddRange(deleteManifests);
+                if (change.Required is { } required && removed.Count < required.Count)
+                    throw new IcebergCommitConflictException($"A file this change removes is no longer in the table {name}: another writer removed it.");
+
+                string listLocation = locations.MetadataFile($"snap-{snapshotId}-{attempt}-{commitId}.avro");
+                attemptFiles.Add(locations.Relative(listLocation));
+                ManifestWriter.WriteList(files, locations.Relative(listLocation), snapshotId, parent?.SnapshotId, sequence, listed);
+
+                long timestamp = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), now.LastUpdatedMs);
+                var snapshot = new Snapshot(snapshotId, parent?.SnapshotId, sequence, timestamp, listLocation, null,
+                    SnapshotSummary.Of(parent, change, removed, removedDeletes, (addedManifest is null ? 0 : 1) + addedDeleteManifests.Count + rewritten, kept, rewritten),
+                    schema.SchemaId, null, null);
+                if (target.TryCommit(snapshot)) return snapshot;
+                // Another writer committed first: this attempt's list and rewritten manifests are not the table's.
+                foreach (string file in attemptFiles) files.Delete(file);
+                attemptFiles.Clear();
+                if (attempt > retry.Retries)
+                    throw new IcebergException($"The commit to the table {name} failed {attempt} times: other writers committed first each time.");
+                Thread.Sleep(retry.Wait(attempt));
+                target.Refresh();
+            }
+        }
+        catch (Exception e) when (e is not IcebergCommitStateUnknownException)
+        {
+            // Nothing of this commit is the table's yet: its manifests and lists go.
+            foreach (string file in ours.Concat(attemptFiles)) files.Delete(file);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// A manifest written again without <paramref name="gone"/>: those entries <c>DELETED</c> by this snapshot, the
+    /// other live ones <c>EXISTING</c>, each with its sequence numbers and the snapshot that added it.
+    /// </summary>
+    private static ManifestFile Rewrite(IWritableFileSystem files, TableLocations locations, TableMetadata m, ManifestFile manifest, string location,
+        List<ContentFile> live, List<ContentFile> gone, long snapshotId, long sequence)
+    {
+        HashSet<ContentFile> removed = new(gone, ReferenceEqualityComparer.Instance);
+        List<ManifestEntry> entries = [];
+        List<ContentFile> existing = [];
+        foreach (ContentFile f in live)
+        {
+            if (removed.Contains(f))
+            {
+                entries.Add(new ManifestEntry(EntryStatus.Deleted, snapshotId, f.DataSequenceNumber, f.FileSequenceNumber, f));
+                continue;
+            }
+            entries.Add(new ManifestEntry(EntryStatus.Existing, f.SnapshotId ?? manifest.AddedSnapshotId ?? snapshotId, f.DataSequenceNumber, f.FileSequenceNumber, f));
+            existing.Add(f);
+        }
+        PartitionSpec spec = m.Spec(manifest.SpecId);
+        long length = ManifestWriter.WriteManifest(files, locations.Relative(location), m.CurrentSchema, spec, entries, manifest.Content);
+        return new ManifestFile(location, length, manifest.SpecId, manifest.Content, sequence,
+            existing.Count == 0 ? sequence : existing.Min(static f => f.DataSequenceNumber), snapshotId,
+            0, existing.Count, gone.Count, 0, existing.Sum(static f => f.RecordCount), gone.Sum(static f => f.RecordCount),
+            PartitionSummaries.Of(spec, m.CurrentSchema, live), null);
+    }
+
+    /// <summary>A snapshot id none of the table's snapshots has: random, positive.</summary>
+    private static long NewSnapshotId(TableMetadata m)
+    {
+        Span<byte> bytes = stackalloc byte[8];
+        while (true)
+        {
+            RandomNumberGenerator.Fill(bytes);
+            long id = BinaryPrimitives.ReadInt64LittleEndian(bytes) & long.MaxValue;
+            if (id != 0 && m.FindSnapshot(id) is null) return id;
+        }
+    }
+}
+
+/// <summary>
+/// What a snapshot changes: the data files it adds, the live data files it removes (chosen on the table as each attempt
+/// of the commit finds it), and what makes a later attempt (another writer committed first) a conflict.
+/// </summary>
+internal sealed record SnapshotChange
+{
+    /// <summary>The operation the summary names; null: <c>append</c> when nothing is removed, <c>delete</c> when nothing is added, else <c>overwrite</c>.</summary>
+    public string? Operation { get; init; }
+
+    /// <summary>The data files added (paths absolute, under the table's location).</summary>
+    public IReadOnlyList<ContentFile> Added { get; init; } = [];
+
+    /// <summary>Whether a live data file is removed; null: none is.</summary>
+    public Func<ContentFile, bool>? Removes { get; init; }
+
+    /// <summary>The delete files added (paths absolute, under the table's location; each of its data files' partition spec and partition).</summary>
+    public IReadOnlyList<ContentFile> AddedDeletes { get; init; } = [];
+
+    /// <summary>
+    /// Whether a live delete file is removed (one whose rows a delete file added holds again); null: none is. One that
+    /// another writer removed meanwhile is not looked for (its rows are deleted either way).
+    /// </summary>
+    public Func<ContentFile, bool>? RemovesDeletes { get; init; }
+
+    /// <summary>
+    /// The data files whose rows <see cref="AddedDeletes"/> delete by position: another writer having removed one since
+    /// <see cref="BaseSnapshotId"/> is a conflict (Java's <c>validateDataFilesExist</c>). Null: none.
+    /// </summary>
+    public IReadOnlySet<string>? MustExist { get; init; }
+
+    /// <summary>
+    /// The files <see cref="Removes"/> must find (the change read them): fewer found, or a delete file another writer
+    /// added since <see cref="BaseSnapshotId"/>, is a conflict. Null when the change read nothing.
+    /// </summary>
+    public IReadOnlySet<string>? Required { get; init; }
+
+    /// <summary>The snapshot the change was made on (null: the table had none).</summary>
+    public long? BaseSnapshotId { get; init; }
+
+    /// <summary>Whether a data file another writer added since <see cref="BaseSnapshotId"/> conflicts with the change; null: none does.</summary>
+    public Func<ContentFile, bool>? ConflictsWith { get; init; }
+
+    /// <summary>Whether the summary says the partitions of the files added were replaced (<c>replace-partitions</c>).</summary>
+    public bool ReplacePartitions { get; init; }
+}

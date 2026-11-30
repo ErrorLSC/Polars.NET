@@ -143,7 +143,8 @@ public class IcebergRowLevelTests
             "DELETE FROM local.db.spark WHERE id = 2", "UPDATE local.db.spark SET s = 'zz' WHERE id = 3");
         Assert.True(int.Parse(Metadata(spark).CurrentSnapshot!.Summary["total-delete-files"], CultureInfo.InvariantCulture) > 0);
 
-        Polars.CSharp.Iceberg.Delete(spark, Col("id") == 1L); // a's first file holds deleted rows: written again without them
+        // The table is merge-on-read: the row goes to a position delete file holding a's earlier deletes again.
+        Polars.CSharp.Iceberg.Delete(spark, Col("id") == 1L);
         using (DataFrame b = DataFrame.From<Row>([new(7, "t", "b")])) b.WriteIceberg(spark, IcebergSaveMode.OverwritePartitions);
         Assert.Equal(["3:zz:a", "6:u:c", "7:t:b", "10:q:a"], AllRead(wh, "spark"));
         // Spark goes on with the table we changed.

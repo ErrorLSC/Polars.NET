@@ -1,0 +1,55 @@
+using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+
+namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+
+/// <summary>The checks a commit that lost to another writer makes on the table as it is now, before it is made again.</summary>
+internal static class CommitValidation
+{
+    /// <summary>
+    /// Checks <paramref name="change"/> on the table as a later attempt finds it: no data file another writer added
+    /// since the change's base conflicts with it, nor any delete file another writer added when the change removes
+    /// files it read (their rows might have been deleted meanwhile), nor did another writer remove a data file whose
+    /// rows the change deletes by position (<see cref="SnapshotChange.MustExist"/>; Java's <c>validateDataFilesExist</c>).
+    /// </summary>
+    public static void Validate(IFileSystem files, TableLocations locations, TableMetadata now, SnapshotChange change, IReadOnlyList<ManifestFile> manifests,
+        string name)
+    {
+        if (change.ConflictsWith is null && change.Required is null && change.MustExist is null) return;
+        // The snapshots committed since the base: the current one's ancestors after it.
+        HashSet<long> newer = [];
+        for (Snapshot? s = now.CurrentSnapshot; s is not null && s.SnapshotId != change.BaseSnapshotId; s = s.ParentSnapshotId is long p ? now.FindSnapshot(p) : null)
+            newer.Add(s.SnapshotId);
+        if (newer.Count == 0) return;
+        if (change.MustExist is { Count: > 0 } mustExist)
+        {
+            // Each newer snapshot's own manifests tell the data files it removed (later snapshots drop those entries).
+            foreach (long id in newer)
+            {
+                if (now.FindSnapshot(id)?.ManifestList is not { } list) continue;
+                foreach (ManifestFile manifest in ManifestReader.ReadList(files, locations.Relative(list)))
+                {
+                    if (manifest.Content != ManifestContent.Data || manifest.AddedSnapshotId != id || manifest.DeletedFiles == 0) continue;
+                    foreach (ContentFile f in ManifestReader.ReadEntries(files, manifest with { Path = locations.Relative(manifest.Path) }))
+                        if (f.Status == EntryStatus.Deleted && f.SnapshotId == id && mustExist.Contains(f.FilePath))
+                            throw new IcebergCommitConflictException($"Another writer removed the data file {f.FilePath} of the table {name}, whose rows "
+                                                                     + "this change deletes by position.");
+                }
+            }
+        }
+        foreach (ManifestFile manifest in manifests)
+        {
+            if (manifest.AddedSnapshotId is long by && !newer.Contains(by)) continue;
+            foreach (ContentFile f in ManifestReader.ReadEntries(files, manifest with { Path = locations.Relative(manifest.Path) }))
+            {
+                if (f.Status == EntryStatus.Deleted || f.SnapshotId is not long id || !newer.Contains(id)) continue;
+                if (f.Content == FileContent.Data && change.ConflictsWith?.Invoke(f) == true)
+                    throw new IcebergCommitConflictException($"Another writer added a data file to the table {name} that may hold rows this change "
+                                                             + $"is for ({f.FilePath}).");
+                if (f.Content != FileContent.Data && change.Required is { Count: > 0 })
+                    throw new IcebergCommitConflictException($"Another writer added deletes to the table {name} while this change rewrote its files.");
+            }
+        }
+    }
+}

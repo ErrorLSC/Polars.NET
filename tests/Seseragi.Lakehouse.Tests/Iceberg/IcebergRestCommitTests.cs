@@ -131,7 +131,7 @@ public sealed class IcebergRestCommitTests
                 FileFormat = "PARQUET", SpecId = 0, Partition = [], RecordCount = 1, FileSizeInBytes = 10,
             };
 
-            Assert.ThrowsAny<Exception>(() => PathCommits.Commit(target, fs, TableLocations.Of(target.Metadata), new SnapshotChange { Added = [file] }));
+            Assert.ThrowsAny<Exception>(() => new AppendFiles([file]).Commit(target, fs, TableLocations.Of(target.Metadata)));
 
             string[] written = Directory.Exists(Path.Combine(dir.Path, "metadata")) ? Directory.GetFiles(Path.Combine(dir.Path, "metadata"), "*.avro") : [];
             Assert.Equal(kept ? 2 : 0, written.Length); // the manifest and the list

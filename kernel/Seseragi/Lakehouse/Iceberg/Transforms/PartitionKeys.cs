@@ -33,6 +33,20 @@ internal sealed class PartitionKeys
 
     private readonly Key[] _keys;
 
+    /// <summary>
+    /// A partition tuple (values as the manifests hold them) as a key: equal for tuples the spec counts as one partition
+    /// (floats and doubles by their bits).
+    /// </summary>
+    public static string TupleKey(object?[] values) => string.Join("\u0001", values.Select(static v => v switch
+    {
+        null => "\u0000",
+        byte[] b => "b" + Convert.ToHexString(b),
+        float f => "f" + BitConverter.SingleToInt32Bits(f).ToString(CultureInfo.InvariantCulture),
+        double d => "d" + BitConverter.DoubleToInt64Bits(d).ToString(CultureInfo.InvariantCulture),
+        IFormattable x => x.GetType().Name + x.ToString(null, CultureInfo.InvariantCulture),
+        _ => v.GetType().Name + v,
+    }));
+
     /// <param name="spec">The spec.</param>
     /// <param name="schema">The table's schema; the rows' columns are its columns, in its order.</param>
     /// <exception cref="IcebergException">A source is not a column of the rows (or inside a list or map), or a transform this writer does not apply.</exception>

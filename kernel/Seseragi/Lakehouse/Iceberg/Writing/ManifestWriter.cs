@@ -104,9 +104,10 @@ internal static class ManifestWriter
 
     // ------------------------------------------------------------------ writing
 
-    /// <summary>Writes a manifest of data files; returns its length (for the manifest list).</summary>
+    /// <summary>Writes a manifest of data files (or of delete files: <paramref name="content"/>); returns its length (for the manifest list).</summary>
     /// <exception cref="IcebergException">A file is at the path already.</exception>
-    public static long WriteManifest(IWritableFileSystem fileSystem, string path, IcebergSchema schema, PartitionSpec spec, IReadOnlyList<ManifestEntry> entries)
+    public static long WriteManifest(IWritableFileSystem fileSystem, string path, IcebergSchema schema, PartitionSpec spec, IReadOnlyList<ManifestEntry> entries,
+        ManifestContent content = ManifestContent.Data)
     {
         IcebergStruct partition = PartitionType(spec, schema);
         IcebergStruct entry = Entry(partition);
@@ -116,7 +117,7 @@ internal static class ManifestWriter
             ["partition-spec"] = Json(w => MetadataJson.WriteSpecFields(w, spec.Fields)),
             ["partition-spec-id"] = Ascii(spec.SpecId),
             ["format-version"] = "2"u8.ToArray(),
-            ["content"] = "data"u8.ToArray(),
+            ["content"] = content == ManifestContent.Data ? "data"u8.ToArray() : "deletes"u8.ToArray(),
             ["iceberg.schema"] = Json(w => MetadataJson.WriteSchema(w, new IcebergSchema(0, entry, []))),
         };
         return Write(fileSystem, path, entry, "manifest_entry", header, root => AppendEntries(root, partition, entries), entries.Count);

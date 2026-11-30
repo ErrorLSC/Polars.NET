@@ -299,7 +299,7 @@ public class IcebergPathWriteTests
         null => "null",
         float x => $"f:{BitConverter.SingleToInt32Bits(x):X8}",
         double x => $"d:{BitConverter.DoubleToInt64Bits(x):X16}",
-        _ => Convert.ToHexString(Kaminari.Seseragi.Lakehouse.Iceberg.Writing.PathCommits.SingleValue(v)),
+        _ => Convert.ToHexString(Kaminari.Seseragi.Lakehouse.Iceberg.Writing.PartitionSummaries.SingleValue(v)),
     }));
 
     [Theory]

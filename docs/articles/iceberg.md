@@ -5,7 +5,7 @@
 **Polars.NET reads and writes Iceberg tables in managed code** (the Seseragi kernel), with no JVM and no Python: it plans each scan from the metadata and manifests, reads the data files with its own Parquet and Avro readers, and writes data files, manifests and metadata itself. Its behaviour is checked against Apache Spark 4.1 with Iceberg 1.12 and against pyiceberg 0.12 in both directions: tables either one writes, the other reads and writes. Tables are read from a path (as Iceberg's Hadoop tables keep them) or through a catalog that serves the [Iceberg REST catalog API](#_6-rest-catalogs).
 
 * **Reading** (format versions 1 to 3): Parquet and Avro data files (a table may have both), columns matched by field id (through the table's name mapping for files written without ids), schema evolution, position deletes, deletion vectors and equality deletes applied, a column a file lacks read as its initial default.
-* **Writing** (format version 2): appends, overwrites (whole table, by a predicate, by partition) and copy-on-write deletes, each one snapshot, with the partition transforms of the spec and the column metrics readers prune by.
+* **Writing** (format version 2): appends, overwrites (whole table, by a predicate, by partition) and deletes (copy-on-write, or merge-on-read as position delete files), each one snapshot, with the partition transforms of the spec and the column metrics readers prune by.
 
 ---
 
@@ -221,6 +221,8 @@ The save mode tells what a write does with a table that is there:
 
 Overwrites and deletes are **copy-on-write**, each one snapshot: a data file whose every row is replaced is removed (by its partition values and metrics alone where they tell it, without reading it), and a file holding some is written again without them. With `overwriteWhere`, every row written must match the predicate too; a row for which the predicate is null is kept. `Iceberg.Delete` deletes the rows a predicate matches, and commits nothing when no row matches.
 
+A table whose `write.delete.mode` property is `merge-on-read` has its deletes written as Spark writes them there: the data files stay, and the rows deleted are written to **position delete files** (`write.delete.format.default`, else the data files' format; Parquet or Avro), one per data file holding again the rows of that file's earlier delete files, which it replaces (`write.delete.granularity` `file`, the default), or one per partition (`partition`). When the partition values and metrics alone tell that every file the predicate may match it matches in every row, those files are removed instead. Overwrites are copy-on-write either way; an overwrite, and a delete that removes files by the metadata alone, also removes the delete files of the partitions it replaces whole, as Spark does.
+
 ::: code-group
 
 ```csharp [C# (Fluent)]
@@ -295,7 +297,7 @@ printfn "%A rows in %A files, partitioned by %A" detail.NumRecords detail.NumFil
 
 ## 5. Concurrency
 
-A commit writes the next `metadata/vN.metadata.json` only if no other writer wrote it first (put-if-absent). A commit another writer beat is made again on the table as it is then, within the table's `commit.retry.*` settings. An overwrite or delete whose files the other writer removed, or (with serializable isolation, `write.delete.isolation-level`'s default) to which it added files that may hold rows it matches, is made again from the start on the new snapshot; with `snapshot` isolation only the removed files are checked.
+A commit writes the next `metadata/vN.metadata.json` only if no other writer wrote it first (put-if-absent). A commit another writer beat is made again on the table as it is then, within the table's `commit.retry.*` settings. An overwrite or delete whose files the other writer removed, or (with serializable isolation, `write.delete.isolation-level`'s default) to which it added files that may hold rows it matches, is made again from the start on the new snapshot; with `snapshot` isolation only the removed files are checked. Delete files another writer added to the same data files do not conflict with a merge-on-read delete: both commit, and every row either deletes stays deleted.
 
 ---
 

@@ -148,7 +148,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         string[]? partitionNames, IReadOnlyDictionary<string, string>? properties, string? location)
     {
         ArgumentNullException.ThrowIfNull(schema);
-        (IcebergSchema draft, _) = NewTables.AssignIds(IcebergKernelWrite.Columns(schema));
+        (IcebergSchema draft, _) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
         PartitionSpec spec = NewTables.Spec(draft, IcebergKernelWrite.Partitioning(partitionColumns, partitionTransforms, partitionNames));
         _client.CreateTable(ns, table, draft, spec, new SortOrder(0, []), IcebergKernelWrite.NewProperties(properties), location, stage: false);
     }
@@ -204,7 +204,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
                 if (mode == IcebergKernelWriteMode.ErrorIfExists) throw new IcebergException($"The catalog has a table {loaded.Name} already.");
                 if (mode == IcebergKernelWriteMode.Ignore) return;
                 IcebergKernelWrite.CheckDefinition(loaded.Metadata, partitioning, properties, loaded.Name);
-                using IcebergKernelDml.Table t = Files(ns, table, loaded, cloud);
+                using IcebergTableFiles t = Files(ns, table, loaded, cloud);
                 using var target = new RestTarget(_client, ns, table, loaded);
                 owned = null;
                 IcebergKernelWrite.Commit(t, target, rows, mode, overwriteWhere);
@@ -215,11 +215,11 @@ public sealed class IcebergRestCatalogHandle : IDisposable
             IcebergRestTable staged;
             using (SchemaHandle schema = PolarsWrapper.GetLazySchema(rows))
             {
-                (IcebergSchema draft, _) = NewTables.AssignIds(IcebergKernelWrite.Columns(schema));
+                (IcebergSchema draft, _) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
                 staged = _client.CreateTable(ns, table, draft, NewTables.Spec(draft, partitioning), new SortOrder(0, []),
                     IcebergKernelWrite.NewProperties(properties), null, stage: true);
             }
-            using IcebergKernelDml.Table files = Files(ns, table, staged, cloud);
+            using IcebergTableFiles files = Files(ns, table, staged, cloud);
             owned = null;
             if (staged.MetadataLocation is not null)
             {
@@ -260,9 +260,9 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         try
         {
             IcebergRestTable loaded = _client.LoadTable(ns, table);
-            using IcebergKernelDml.Table t = Files(ns, table, loaded, cloud);
+            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
             using var target = new RestTarget(_client, ns, table, loaded);
-            IcebergKernelDml.ReplaceRows(t, target, predicate, [], operation: null);
+            IcebergRowLevel.Delete(t, target, predicate);
         }
         catch (Exception e) when (Denied(e))
         {
@@ -294,14 +294,14 @@ public sealed class IcebergRestCatalogHandle : IDisposable
             + "TABLE_WRITE_DATA, on the table, its namespace or the catalog).", e);
 
     /// <summary>The storage of a table's files, with the settings and credentials the catalog sent with it (renewed through it).</summary>
-    private IcebergKernelDml.Table Files(string[] ns, string table, IcebergRestTable loaded, CloudArgs? cloud)
+    private IcebergTableFiles Files(string[] ns, string table, IcebergRestTable loaded, CloudArgs? cloud)
     {
         string location = DeltaKernelScan.Combine("", loaded.Metadata.Location);
         string chosenFor = loaded.MetadataLocation ?? loaded.Metadata.Location;
         IcebergFileIO.Storage storage = IcebergFileIO.For(loaded.Config, loaded.StorageCredentials, chosenFor, loaded.Name);
         CloudArgs options = Options(cloud, storage, location, vended => Renewable(ns, table, loaded.Metadata.Location, chosenFor, loaded.Name, vended));
         (IWritableFileSystem store, string root) = TableStorage.Open(location, options);
-        return new IcebergKernelDml.Table(store, root, options, loaded.Name);
+        return new IcebergTableFiles(store, root, options, loaded.Name);
     }
 
     /// <summary>

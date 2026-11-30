@@ -1,0 +1,284 @@
+using System.Buffers.Binary;
+using System.Text;
+using System.Text.Json;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Seseragi.Files;
+using Kaminari.Seseragi.Files.Avro;
+using Kaminari.Seseragi.Files.IO;
+using Kaminari.Seseragi.Files.Parquet;
+using Kaminari.Seseragi.Files.Parquet.Metadata;
+using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+
+namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+
+/// <summary>
+/// The rows of one data file that a position delete file deletes: the data file's path exactly as the manifests name
+/// it, and its row positions (in native memory; ascending, each once, when read).
+/// </summary>
+internal sealed class DeletedRows(string dataFile) : IDisposable
+{
+    private NativeArray<long> _positions = new(16);
+    private int _count;
+    private bool _ordered = true; // ascending without repeats
+
+    /// <summary>The data file's path as the manifests name it.</summary>
+    public string DataFile => dataFile;
+
+    /// <summary>How many positions are deleted.</summary>
+    public int Count
+    {
+        get
+        {
+            Order();
+            return _count;
+        }
+    }
+
+    /// <summary>The positions deleted: ascending, each once.</summary>
+    public ReadOnlySpan<long> Positions
+    {
+        get
+        {
+            Order();
+            return _positions.AsSpan(0, _count);
+        }
+    }
+
+    /// <summary>Adds positions (in any order; repeats are dropped).</summary>
+    public void Add(ReadOnlySpan<long> positions)
+    {
+        if (positions.IsEmpty) return;
+        int count = checked(_count + positions.Length);
+        if (count > _positions.Capacity) _positions.Grow(Math.Max(count, _positions.Capacity * 2), _count);
+        Span<long> into = _positions.AsSpan(_count, positions.Length);
+        positions.CopyTo(into);
+        if (_ordered)
+        {
+            long previous = _count == 0 ? long.MinValue : _positions[_count - 1];
+            foreach (long p in positions)
+            {
+                if (p <= previous)
+                {
+                    _ordered = false;
+                    break;
+                }
+                previous = p;
+            }
+        }
+        _count = count;
+    }
+
+    /// <summary>Sorts the positions and drops repeats (once, before they are read).</summary>
+    private void Order()
+    {
+        if (_ordered) return;
+        Span<long> all = _positions.AsSpan(0, _count);
+        all.Sort();
+        int kept = 0;
+        for (int i = 0; i < all.Length; i++)
+        {
+            if (kept > 0 && all[i] == all[kept - 1]) continue;
+            all[kept++] = all[i];
+        }
+        _count = kept;
+        _ordered = true;
+    }
+
+    public void Dispose() => _positions.Dispose();
+}
+
+/// <summary>
+/// The format a table's position delete files are written in: Parquet or Avro, compressed as the table's properties
+/// say, and Parquet's row group size.
+/// </summary>
+internal sealed record PositionDeleteFormat(bool Avro, IParquetCompression ParquetCompression, IAvroCompression AvroCompression, long RowGroupBytes);
+
+/// <summary>
+/// Writes position delete files as Iceberg's Java library (1.12) writes them for format version 2: the columns
+/// <c>file_path</c> (id 2147483546) and <c>pos</c> (id 2147483545), both required, rows ordered by path and position;
+/// the delete schema (with its docs) as <c>iceberg.schema</c> and <c>delete-type</c> <c>position</c> in the Parquet
+/// key-value metadata or the Avro header (a record named <c>table</c>). The manifest entry holds what Java's holds: a
+/// Parquet file's column sizes and row group offsets, and the bounds of both columns only when the file deletes rows of
+/// one data file (its whole path: other writers know a file-scoped delete file by lower and upper path being equal);
+/// no counts; an Avro file's no metrics at all.
+/// </summary>
+internal static class PositionDeleteFiles
+{
+    public const int FilePathId = 2147483546, PosId = 2147483545;
+
+    /// <summary>The schema of position delete files (format version 2: no <c>row</c> column).</summary>
+    public static readonly IcebergSchema Schema = new(0, new IcebergStruct(
+    [
+        new IcebergField(FilePathId, "file_path", true, IcebergPrimitive.String, "Path of a file in which a deleted row is stored"),
+        new IcebergField(PosId, "pos", true, IcebergPrimitive.Long, "Ordinal position of a deleted row in the data file"),
+    ]), []);
+
+    private static readonly Apache.Arrow.Schema Arrow = new(
+    [
+        ArrowFieldIds.With(new Field("file_path", StringType.Default, nullable: false), FilePathId),
+        ArrowFieldIds.With(new Field("pos", Int64Type.Default, nullable: false), PosId),
+    ], null);
+
+    /// <summary>Rows per batch handed to the writer.</summary>
+    private const int BatchRows = 1 << 16;
+
+    /// <summary>
+    /// Writes a position delete file of <paramref name="rows"/> (ordered by data file path here) at
+    /// <paramref name="relative"/> in <paramref name="files"/>, created only if no file is there; its entry, of
+    /// <paramref name="specId"/> and <paramref name="partition"/> (the data files'), named <paramref name="location"/>.
+    /// </summary>
+    /// <exception cref="IcebergException">A file is at the path already.</exception>
+    public static ContentFile Write(IWritableFileSystem files, string relative, string location, PositionDeleteFormat format,
+        IReadOnlyList<DeletedRows> rows, int specId, object?[] partition)
+    {
+        DeletedRows[] ordered = [.. rows.Where(static r => r.Count > 0).OrderBy(static r => r.DataFile, StringComparer.Ordinal)];
+        if (ordered.Length == 0) throw new ArgumentException("A position delete file deletes at least one row.", nameof(rows));
+        long count = ordered.Sum(static r => (long)r.Count);
+        using var json = new NativeBufferWriter(512);
+        using (var w = new Utf8JsonWriter(json)) MetadataJson.WriteSchema(w, Schema);
+        string schemaJson = Encoding.UTF8.GetString(json.WrittenSpan);
+
+        FileWriteStream stream = files.OpenWrite(relative, createOnly: true);
+        stream.SyncOnCommit = false;
+        long size;
+        FileMetaData? footer = null;
+        try
+        {
+            if (format.Avro)
+            {
+                using var writer = AvroWriter.Create(stream, Arrow, new AvroWriteOptions
+                {
+                    WriterSchema = IcebergAvroSchema.Of(Schema),
+                    FieldMatching = AvroFieldMatching.ByFieldId,
+                    Compression = format.AvroCompression,
+                    Metadata = new Dictionary<string, byte[]>(StringComparer.Ordinal)
+                    {
+                        ["iceberg.schema"] = Encoding.UTF8.GetBytes(schemaJson),
+                        ["delete-type"] = "position"u8.ToArray(),
+                    },
+                    LeaveOpen = true,
+                });
+                foreach (RecordBatch batch in Batches(ordered))
+                    using (batch)
+                        writer.Write(batch);
+                writer.Complete();
+            }
+            else
+            {
+                using var writer = ParquetWriter.Create(stream, Arrow, new ParquetWriteOptions
+                {
+                    Compression = format.ParquetCompression,
+                    RowGroupBytes = format.RowGroupBytes,
+                    StoreArrowSchema = false,
+                    StatisticsTruncateLength = null,
+                    MaxDegreeOfParallelism = 1,
+                    Metadata = new Dictionary<string, string>(StringComparer.Ordinal) { ["iceberg.schema"] = schemaJson, ["delete-type"] = "position" },
+                    LeaveOpen = true,
+                });
+                foreach (RecordBatch batch in Batches(ordered))
+                    using (batch)
+                        writer.Write(batch);
+                writer.Complete();
+                footer = writer.Metadata.Thrift;
+            }
+            size = stream.Position;
+            if (!stream.Commit()) throw new IcebergException($"The file '{location}' exists already; a delete file is never replaced.");
+        }
+        finally
+        {
+            stream.Dispose();
+        }
+
+        var file = new ContentFile
+        {
+            Status = EntryStatus.Added,
+            DataSequenceNumber = 0,
+            FileSequenceNumber = 0,
+            Content = FileContent.PositionDeletes,
+            FilePath = location,
+            FileFormat = format.Avro ? "AVRO" : "PARQUET",
+            SpecId = specId,
+            Partition = partition,
+            RecordCount = count,
+            FileSizeInBytes = size,
+        };
+        if (footer is null) return file;
+        long pathBytes = 0, posBytes = 0;
+        foreach (RowGroup group in footer.RowGroups)
+        {
+            pathBytes += group.Columns[0].MetaData?.TotalCompressedSize ?? 0;
+            posBytes += group.Columns[1].MetaData?.TotalCompressedSize ?? 0;
+        }
+        file = file with
+        {
+            ColumnSizes = [(FilePathId, pathBytes), (PosId, posBytes)],
+            SplitOffsets = [.. footer.RowGroups.Select(DataFileMetrics.Start).Order()],
+        };
+        if (ordered.Length > 1) return file;
+        // One data file's rows: the bounds of both columns (the path whole).
+        DeletedRows only = ordered[0];
+        byte[] path = Encoding.UTF8.GetBytes(only.DataFile);
+        return file with
+        {
+            LowerBounds = [(FilePathId, path), (PosId, Long(only.Positions[0]))],
+            UpperBounds = [(FilePathId, path), (PosId, Long(only.Positions[^1]))],
+        };
+
+        static byte[] Long(long value)
+        {
+            var b = new byte[8];
+            BinaryPrimitives.WriteInt64LittleEndian(b, value);
+            return b;
+        }
+    }
+
+    /// <summary>Whether a position delete file deletes rows of <paramref name="dataFile"/> only, as its entry's bounds tell (or its referenced data file).</summary>
+    public static bool ScopedTo(ContentFile delete, string dataFile)
+    {
+        if (delete.Content != FileContent.PositionDeletes) return false;
+        if (delete.ReferencedDataFile is { } referenced) return referenced == dataFile;
+        byte[]? lower = Bound(delete.LowerBounds), upper = Bound(delete.UpperBounds);
+        if (lower is null || upper is null || !lower.AsSpan().SequenceEqual(upper)) return false;
+        return Encoding.UTF8.GetString(lower) == dataFile;
+
+        static byte[]? Bound((int Id, byte[] Value)[] bounds)
+        {
+            foreach ((int id, byte[] value) in bounds)
+                if (id == FilePathId) return value;
+            return null;
+        }
+    }
+
+    /// <summary>The rows as batches of at most <see cref="BatchRows"/> rows: each data file's path repeated, its positions.</summary>
+    private static IEnumerable<RecordBatch> Batches(DeletedRows[] rows)
+    {
+        foreach (DeletedRows deleted in rows)
+        {
+            int total = deleted.Count;
+            for (int start = 0; start < total; start += BatchRows)
+            {
+                int length = Math.Min(BatchRows, total - start);
+                IArrowArray paths = ConstantArrays.String(deleted.DataFile, length, view: false);
+                IArrowArray positions;
+                try
+                {
+                    using var builder = new NativeFixedWidthBuilder<long>(Int64Type.Default);
+                    deleted.Positions.Slice(start, length).CopyTo(builder.AppendSlots(length));
+                    positions = builder.ExportArray();
+                }
+                catch
+                {
+                    paths.Dispose();
+                    throw;
+                }
+                yield return new RecordBatch(Arrow, [paths, positions], length);
+            }
+        }
+    }
+}

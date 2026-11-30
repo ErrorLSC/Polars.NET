@@ -113,6 +113,29 @@ public class PolarisTests(PolarisFixture polaris) : IClassFixture<PolarisFixture
     private sealed record Row(long id, string s);
 
     [Fact]
+    public void Merge_on_read_deletes_write_their_delete_files_to_the_store_and_merge_them_from_it()
+    {
+        using var catalog = new IcebergRestCatalog(polaris.Url, PolarisFixture.Credentials, PolarisFixture.Warehouse);
+        string ns = PolarisFixture.NewNamespace();
+        catalog.CreateNamespace([ns]);
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a"), new(2, "b"), new(3, "c"), new(4, "d")]))
+            catalog.WriteTable([ns], "t", rows, properties: new Dictionary<string, string> { ["write.delete.mode"] = "merge-on-read" });
+
+        // Two deletes from the one data file: the second reads the first's delete file from the store and replaces it.
+        catalog.Delete([ns], "t", Col("id") == 2L);
+        catalog.Delete([ns], "t", Col("id") == 3L);
+
+        using (DataFrame read = catalog.ReadTable([ns], "t"))
+        using (DataFrame sorted = read.Sort(Col("id")))
+            Assert.Equal([1L, 4L], sorted["id"].ToArray<long>());
+        using DataFrame snapshots = catalog.Snapshots([ns], "t");
+        using DataFrame last = snapshots.Select(Col("operation"), Col("summary").MapOps.Get("removed-delete-files").Alias("removed"),
+            Col("summary").MapOps.Get("total-delete-files").Alias("total"), Col("summary").MapOps.Get("total-position-deletes").Alias("positions"));
+        Assert.Equal(["append", "delete", "delete"], last["operation"].ToArray<string>());
+        Assert.Equal(("1", "1", "2"), (last["removed"].ToArray<string>()[2], last["total"].ToArray<string>()[2], last["positions"].ToArray<string>()[2]));
+    }
+
+    [Fact]
     public async Task Tables_written_through_the_catalog_with_its_credentials_read_back_and_a_reader_may_not_write()
     {
         using var catalog = new IcebergRestCatalog(polaris.Url, PolarisFixture.Credentials, PolarisFixture.Warehouse);

@@ -203,7 +203,7 @@ internal static class DataFileMetrics
     private static PrimitiveKind Kind(IcebergSchema schema, int id) => ((IcebergPrimitive)schema.FindField(id)!.Type).Kind;
 
     /// <summary>Where a row group starts: its first column's first page.</summary>
-    private static long Start(RowGroup group)
+    internal static long Start(RowGroup group)
     {
         if (group.FileOffset is long offset and > 0) return offset;
         ColumnMetaData? first = group.Columns.Length > 0 ? group.Columns[0].MetaData : null;

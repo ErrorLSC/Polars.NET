@@ -286,7 +286,7 @@ internal static class ManagedSink
 
     private static ParquetWriteOptions WriterOptions(KernelWriteOptions options, int rowGroupRows, IReadOnlySet<string>? maps) => new()
     {
-        Compression = Compression(options.Compression, options.CompressionLevel),
+        Compression = ParquetCompression(options.Compression, options.CompressionLevel),
         RowGroupRows = rowGroupRows,
         DataPageBytes = options.DataPageSize > 0 ? options.DataPageSize : new ParquetWriteOptions().DataPageBytes,
         // Whole bounds: the table's statistics are taken from them (and cut to their own rules there).
@@ -297,7 +297,8 @@ internal static class ManagedSink
         LeaveOpen = true,
     };
 
-    private static IParquetCompression Compression(PlParquetCompression codec, int level) => codec switch
+    /// <summary>The managed writer's codec for an engine codec and level (-1: the codec's default).</summary>
+    internal static IParquetCompression ParquetCompression(PlParquetCompression codec, int level) => codec switch
     {
         PlParquetCompression.Uncompressed => NoCompression.Instance,
         PlParquetCompression.Gzip => level < 0 ? new GzipCompression() : new GzipCompression(level),

@@ -29,8 +29,8 @@ public sealed class IcebergCommitTests
             new Dictionary<string, string> { ["commit.retry.min-wait-ms"] = "1", ["commit.retry.max-wait-ms"] = "2" }, 1), dir);
         foreach (var (name, rows) in (ReadOnlySpan<(string, long)>)[("a", 2), ("b", 3)])
         {
-            using PathTable t = PathCommits.Load(fs, dir)!;
-            PathCommits.Append(fs, t, dir, [File(dir, name, rows)]);
+            using PathTable t = PathTables.Load(fs, dir)!;
+            SnapshotProducer.Append(fs, t, dir, [File(dir, name, rows)]);
         }
         return fs;
     }
@@ -55,9 +55,9 @@ public sealed class IcebergCommitTests
     {
         using var dir = new TempDirectory("iceberg-commit-");
         LocalFileSystem fs = Table(dir.Path);
-        using (PathTable t = PathCommits.Load(fs, dir.Path)!)
+        using (PathTable t = PathTables.Load(fs, dir.Path)!)
         {
-            Snapshot s = PathCommits.Commit(fs, t, dir.Path, Removing(dir.Path, "a", t.Metadata.CurrentSnapshotId));
+            Snapshot s = SnapshotProducer.Commit(fs, t, dir.Path, Removing(dir.Path, "a", t.Metadata.CurrentSnapshotId));
             Assert.Equal(("delete", "1", "2", "3"), (s.Summary["operation"], s.Summary["deleted-data-files"], s.Summary["deleted-records"], s.Summary["total-records"]));
             Assert.Equal(("1", "1", "1"), (s.Summary["manifests-created"], s.Summary["manifests-kept"], s.Summary["manifests-replaced"]));
         }
@@ -71,7 +71,7 @@ public sealed class IcebergCommitTests
         Assert.Equal((3L, 3L), (list[1].SequenceNumber, list[1].MinSequenceNumber)); // no live entry: the snapshot's own
 
         // The next commit leaves a's manifest out: it lists no live file.
-        using (PathTable t = PathCommits.Load(fs, dir.Path)!) PathCommits.Append(fs, t, dir.Path, [File(dir.Path, "c", 1)]);
+        using (PathTable t = PathTables.Load(fs, dir.Path)!) SnapshotProducer.Append(fs, t, dir.Path, [File(dir.Path, "c", 1)]);
         m = MetadataFiles.Load(fs).Metadata;
         Assert.Equal(2, ManifestReader.ReadList(fs, Relative(m, m.CurrentSnapshot!.ManifestList!)).Count);
         Assert.Equal(["b", "c"], Live(fs));
@@ -82,11 +82,11 @@ public sealed class IcebergCommitTests
     {
         using var dir = new TempDirectory("iceberg-commit-");
         LocalFileSystem fs = Table(dir.Path);
-        using PathTable stale = PathCommits.Load(fs, dir.Path)!;
-        using (PathTable other = PathCommits.Load(fs, dir.Path)!) PathCommits.Commit(fs, other, dir.Path, Removing(dir.Path, "a", other.Metadata.CurrentSnapshotId));
+        using PathTable stale = PathTables.Load(fs, dir.Path)!;
+        using (PathTable other = PathTables.Load(fs, dir.Path)!) SnapshotProducer.Commit(fs, other, dir.Path, Removing(dir.Path, "a", other.Metadata.CurrentSnapshotId));
 
         Assert.Throws<IcebergCommitConflictException>(() =>
-            PathCommits.Commit(fs, stale, dir.Path, Removing(dir.Path, "a", stale.Metadata.CurrentSnapshotId, added: [File(dir.Path, "a2", 1)])));
+            SnapshotProducer.Commit(fs, stale, dir.Path, Removing(dir.Path, "a", stale.Metadata.CurrentSnapshotId, added: [File(dir.Path, "a2", 1)])));
 
         Assert.Equal(["b"], Live(fs));
         // Nothing of the lost commit stays: its manifests and lists are gone (a list and a manifest per snapshot).
@@ -102,17 +102,17 @@ public sealed class IcebergCommitTests
         LocalFileSystem fs = Table(dir.Path);
         foreach (bool conflicts in (bool[])[true, false])
         {
-            using PathTable stale = PathCommits.Load(fs, dir.Path)!;
+            using PathTable stale = PathTables.Load(fs, dir.Path)!;
             string name = conflicts ? "x" : "y";
-            using (PathTable other = PathCommits.Load(fs, dir.Path)!) PathCommits.Append(fs, other, dir.Path, [File(dir.Path, name, 1)]);
+            using (PathTable other = PathTables.Load(fs, dir.Path)!) SnapshotProducer.Append(fs, other, dir.Path, [File(dir.Path, name, 1)]);
             SnapshotChange change = Removing(dir.Path, conflicts ? "a" : "b", stale.Metadata.CurrentSnapshotId, f => f.FilePath.EndsWith("/x", StringComparison.Ordinal));
             if (conflicts)
             {
-                Assert.Throws<IcebergCommitConflictException>(() => PathCommits.Commit(fs, stale, dir.Path, change));
+                Assert.Throws<IcebergCommitConflictException>(() => SnapshotProducer.Commit(fs, stale, dir.Path, change));
                 continue;
             }
             // A file that cannot hold them (and the earlier x, added before this change's base): committed on the table as it is.
-            PathCommits.Commit(fs, stale, dir.Path, change);
+            SnapshotProducer.Commit(fs, stale, dir.Path, change);
         }
         Assert.Equal(["a", "x", "y"], Live(fs));
     }
@@ -122,10 +122,10 @@ public sealed class IcebergCommitTests
     {
         using var dir = new TempDirectory("iceberg-commit-");
         LocalFileSystem fs = Table(dir.Path);
-        using PathTable stale = PathCommits.Load(fs, dir.Path)!;
-        using (PathTable other = PathCommits.Load(fs, dir.Path)!) PathCommits.Append(fs, other, dir.Path, [File(dir.Path, "late", 4)]);
+        using PathTable stale = PathTables.Load(fs, dir.Path)!;
+        using (PathTable other = PathTables.Load(fs, dir.Path)!) SnapshotProducer.Append(fs, other, dir.Path, [File(dir.Path, "late", 4)]);
 
-        Snapshot s = PathCommits.Commit(fs, stale, dir.Path, new SnapshotChange { Operation = "overwrite", Added = [File(dir.Path, "new", 1)], Removes = static _ => true });
+        Snapshot s = SnapshotProducer.Commit(fs, stale, dir.Path, new SnapshotChange { Operation = "overwrite", Added = [File(dir.Path, "new", 1)], Removes = static _ => true });
 
         Assert.Equal(["new"], Live(fs));
         Assert.Equal(("overwrite", "3", "9", "1"), (s.Summary["operation"], s.Summary["deleted-data-files"], s.Summary["deleted-records"], s.Summary["total-records"]));
@@ -138,8 +138,8 @@ public sealed class IcebergCommitTests
         var fs = new LocalFileSystem(dir.Path);
         PathTables.Create(fs, new NewTableMetadata("u", dir.Path, Schema, 1, new PartitionSpec(0, []), new SortOrder(0, []), new Dictionary<string, string>(), 1), dir.Path);
         long added;
-        using (PathTable t = PathCommits.Load(fs, dir.Path)!) added = PathCommits.Append(fs, t, dir.Path, [File(dir.Path, "a", 1), File(dir.Path, "b", 2)])!.SnapshotId;
-        using (PathTable t = PathCommits.Load(fs, dir.Path)!) PathCommits.Commit(fs, t, dir.Path, Removing(dir.Path, "a", t.Metadata.CurrentSnapshotId));
+        using (PathTable t = PathTables.Load(fs, dir.Path)!) added = SnapshotProducer.Append(fs, t, dir.Path, [File(dir.Path, "a", 1), File(dir.Path, "b", 2)])!.SnapshotId;
+        using (PathTable t = PathTables.Load(fs, dir.Path)!) SnapshotProducer.Commit(fs, t, dir.Path, Removing(dir.Path, "a", t.Metadata.CurrentSnapshotId));
 
         TableMetadata m = MetadataFiles.Load(fs).Metadata;
         ManifestFile manifest = Assert.Single(ManifestReader.ReadList(fs, Relative(m, m.CurrentSnapshot!.ManifestList!)));
@@ -154,12 +154,12 @@ public sealed class IcebergCommitTests
     {
         using var dir = new TempDirectory("iceberg-commit-");
         LocalFileSystem fs = Table(dir.Path);
-        using PathTable stale = PathCommits.Load(fs, dir.Path)!;
+        using PathTable stale = PathTables.Load(fs, dir.Path)!;
         // Another writer deletes rows of b (a position delete file).
-        using (PathTable other = PathCommits.Load(fs, dir.Path)!)
-            PathCommits.Append(fs, other, dir.Path, [File(dir.Path, "b-deletes", 1) with { Content = FileContent.PositionDeletes }]);
+        using (PathTable other = PathTables.Load(fs, dir.Path)!)
+            SnapshotProducer.Append(fs, other, dir.Path, [File(dir.Path, "b-deletes", 1) with { Content = FileContent.PositionDeletes }]);
 
-        Assert.Throws<IcebergCommitConflictException>(() => PathCommits.Commit(fs, stale, dir.Path, Removing(dir.Path, "b", stale.Metadata.CurrentSnapshotId)));
+        Assert.Throws<IcebergCommitConflictException>(() => SnapshotProducer.Commit(fs, stale, dir.Path, Removing(dir.Path, "b", stale.Metadata.CurrentSnapshotId)));
     }
 
     private static string Relative(TableMetadata m, string path)
