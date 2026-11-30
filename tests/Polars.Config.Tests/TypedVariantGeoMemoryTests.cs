@@ -51,8 +51,8 @@ public class TypedVariantGeoMemoryTests
     {
         // The leak check's record of each native buffer (its stack) is managed memory: not counted here (tests of this
         // project run one at a time, so the switch is this test's alone).
-        bool tracked = NativeByteBuffer.Tracked;
-        NativeByteBuffer.Tracked = false;
+        bool tracked = NativeLeakTracking.Enabled;
+        NativeLeakTracking.Enabled = false;
         try
         {
             for (int pass = 0; pass < 2; pass++)
@@ -67,7 +67,7 @@ public class TypedVariantGeoMemoryTests
         }
         finally
         {
-            NativeByteBuffer.Tracked = tracked;
+            NativeLeakTracking.Enabled = tracked;
         }
     }
 

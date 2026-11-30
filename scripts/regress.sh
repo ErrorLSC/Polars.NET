@@ -25,7 +25,8 @@ cd "$root" || exit 2
 logs=${REGRESS_LOG_DIR:-${TMPDIR:-/tmp}/polars-regress}
 mkdir -p "$logs"
 rm -f "$logs"/*.log "$logs"/failures.txt "$logs"/native-leaks.txt
-# Native buffers a test run leaves unreleased fail that run (LeakCheckFramework); where each was allocated goes here.
+# Native buffers a test run leaves unreleased fail that run (LeakCheckFramework); which tests made them goes here
+# (POLARS_NET_LEAK_STACKS=1 in the environment adds where each was allocated: slower).
 export POLARS_NET_LEAK_REPORT="$logs/native-leaks.txt"
 # Each test assembly notes here that its leak check ran: a step whose assembly did not note it fails (see test_run).
 export POLARS_NET_LEAK_CHECKED="$logs/leak-checked.txt"

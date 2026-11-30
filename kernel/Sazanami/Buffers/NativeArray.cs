@@ -11,14 +11,15 @@ namespace Kaminari.Sazanami.Buffers;
 /// nor when it grows — so whoever relies on zeros clears them (<see cref="Clear"/>).
 /// </summary>
 /// <remarks>
-/// Spans taken from it are invalid once it grows or is disposed. <see cref="Dispose"/> returns the memory to the pool;
-/// a finalizer does as a fallback, so the owner keeps the array reachable while a span of it is in use (spans do not).
-/// Not thread-safe.
+/// Spans taken from it are invalid once it grows or is disposed. <see cref="Dispose"/> returns the memory to the pool,
+/// and nothing else does: the owner disposes it. There is no finalizer, since spans taken from it do not keep it
+/// reachable and a finalizer could free memory a span still reads. Not thread-safe.
 /// </remarks>
 internal sealed unsafe class NativeArray<T> : IDisposable where T : unmanaged
 {
     private T* _ptr;
     private int _capacity;
+    private bool _tracked; // in the leak record (NativeLeakTracking: tests)
 
     /// <param name="initialCapacity">The values allocated up front (none: the first <see cref="Grow"/> or <see cref="Reserve"/> allocates).</param>
     public NativeArray(int initialCapacity = 0)
@@ -72,6 +73,7 @@ internal sealed unsafe class NativeArray<T> : IDisposable where T : unmanaged
         NativeMemoryPool.Free(_ptr);
         _ptr = grown;
         _capacity = capacity;
+        Track();
     }
 
     /// <summary>
@@ -85,7 +87,9 @@ internal sealed unsafe class NativeArray<T> : IDisposable where T : unmanaged
         NativeMemoryPool.Free(_ptr);
         _ptr = null;
         _capacity = 0;
+        Track();
         _ptr = Allocate(next, out _capacity);
+        Track();
     }
 
     /// <summary>Sets every value (the whole capacity) to zero.</summary>
@@ -94,17 +98,24 @@ internal sealed unsafe class NativeArray<T> : IDisposable where T : unmanaged
     /// <summary>Returns the memory to the pool; the array is empty after (and may grow again). Safe to repeat.</summary>
     public void Dispose()
     {
-        Free();
-        GC.SuppressFinalize(this);
-    }
-
-    ~NativeArray() => Free();
-
-    private void Free()
-    {
         NativeMemoryPool.Free(_ptr);
         _ptr = null;
         _capacity = 0;
+        Track();
+    }
+
+    // Keeps the leak record in step with whether memory is held.
+    private void Track()
+    {
+        if (_ptr != null)
+        {
+            if (!_tracked) _tracked = NativeLeakTracking.Allocated(this);
+        }
+        else if (_tracked)
+        {
+            _tracked = false;
+            NativeLeakTracking.Freed(this);
+        }
     }
 
     /// <summary>The size to grow to: at least double, at most <see cref="Array.MaxLength"/>.</summary>

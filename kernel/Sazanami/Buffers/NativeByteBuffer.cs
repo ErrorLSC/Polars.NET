@@ -1,6 +1,4 @@
 using System.Buffers;
-using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace Kaminari.Sazanami.Buffers;
@@ -33,50 +31,16 @@ internal sealed unsafe class NativeByteBuffer : MemoryManager<byte>, INativeMemo
         Allocated();
     }
 
-    /// <summary>
-    /// Whether buffers allocating memory are recorded, with where they were made (tests turn it on and check at the end
-    /// that every buffer was released: nothing frees one that is not). Turned off, buffers recorded before still leave
-    /// the record when released (tests measuring managed allocations turn it off: the record allocates).
-    /// </summary>
-    internal static bool Tracked
-    {
-        get => _trackingOn;
-        set
-        {
-            // Made on first use: code that never tracks keeps no record at all.
-            if (value) Interlocked.CompareExchange(ref _live, new(), null);
-            _trackingOn = value;
-        }
-    }
-
-    private static bool _trackingOn;
-
-    /// <summary>What the tracking records with each allocation besides its stack (tests: the test running).</summary>
-    internal static Func<string?>? TrackedContext { get; set; }
-
-    /// <summary>A tracked buffer's allocation: where, and in what context (<see cref="TrackedContext"/>).</summary>
-    internal readonly record struct Allocation(StackTrace Stack, string? Context);
-
-    private static ConcurrentDictionary<NativeByteBuffer, Allocation>? _live;
-
-    /// <summary>The tracked buffers holding memory now, each with its allocation.</summary>
-    internal static Allocation[] Live => _live is { } live ? [.. live.Values] : [];
-
-    // Whether this buffer's allocation is recorded (tracking may be turned off, or on, while it lives).
+    // Whether this buffer is in the leak record (NativeLeakTracking: tests).
     private bool _tracked;
 
-    private void Allocated()
-    {
-        if (!Tracked) return;
-        _tracked = true;
-        _live!.TryAdd(this, new Allocation(new StackTrace(2, false), TrackedContext?.Invoke()));
-    }
+    private void Allocated() => _tracked = NativeLeakTracking.Allocated(this);
 
     private void Freed()
     {
         if (!_tracked) return;
         _tracked = false;
-        _live!.TryRemove(this, out _);
+        NativeLeakTracking.Freed(this);
     }
 
     public int Capacity => _capacity;

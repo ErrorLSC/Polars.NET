@@ -16,7 +16,7 @@ public class DeletionVectorTests
 
         Snapshot snapshot = Snapshot.Load(fs);
         AddAction file = Assert.Single(snapshot.Files);
-        DeletionVector dv = DeletionVector.Read(fs, file.DeletionVector!);
+        using DeletionVector dv = DeletionVector.Read(fs, file.DeletionVector!);
 
         Assert.Equal("deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin", file.DeletionVector!.FilePath());
         Assert.Equal([0L, 9L], dv.DeletedRows());
@@ -95,10 +95,10 @@ public class DeletionVectorTests
     {
         var fs = new MemoryFileSystem().PutBytes("ab/" + UuidFile, Framed(s_oneRow));
         var descriptor = new DeletionVectorDescriptor { StorageType = "u", PathOrInlineDv = "ab" + Uuid85, Offset = 1, SizeInBytes = s_oneRow.Length, Cardinality = 1 };
-        Assert.Equal([3L], DeletionVector.Read(fs, descriptor).DeletedRows());
+        Assert.Equal([3L], DeletionVectorRows.Read(fs, descriptor));
 
         var inline = new DeletionVectorDescriptor { StorageType = "i", PathOrInlineDv = Z85.Encode(Cat(s_oneRow, new byte[(4 - s_oneRow.Length % 4) % 4])), SizeInBytes = s_oneRow.Length, Cardinality = 1 };
-        Assert.Equal([3L], DeletionVector.Read(fs, inline).DeletedRows());
+        Assert.Equal([3L], DeletionVectorRows.Read(fs, inline));
     }
 
     [Fact]
@@ -114,7 +114,7 @@ public class DeletionVectorTests
             // The log stores an absolute URI, percent-encoded (the directory name has spaces).
             var descriptor = new DeletionVectorDescriptor { StorageType = "p", PathOrInlineDv = new Uri(file).AbsoluteUri, Offset = 1, SizeInBytes = s_oneRow.Length, Cardinality = 1 };
             Assert.Contains("%20", descriptor.PathOrInlineDv);
-            Assert.Equal([3L], DeletionVector.Read(table, descriptor).DeletedRows());
+            Assert.Equal([3L], DeletionVectorRows.Read(table, descriptor));
         }
         finally
         {
@@ -173,30 +173,30 @@ public class DeletionVectorTests
     public void Serialize_RoundTrips_ThroughTheReader(string shape, long[] rows)
     {
         _ = shape;
-        DeletionVector vector = DeletionVector.FromRows(rows);
+        using DeletionVector vector = DeletionVector.FromRows(rows);
         long[] expected = [.. rows.Distinct().Order()];
         Assert.Equal(expected, DeletionVectorRows.Decode(vector.Serialized()));
 
         // Inline and file storage both read back.
         var fs = new MemoryFileSystem();
         DeletionVectorDescriptor inline = vector.ToInlineDescriptor();
-        Assert.Equal(expected, DeletionVector.Read(fs, inline).DeletedRows());
+        Assert.Equal(expected, DeletionVectorRows.Read(fs, inline));
 
         DeletionVectorDescriptor inFile = Assert.Single(DeletionVector.WriteFile(fs, [vector]));
         Assert.Equal("u", inFile.StorageType);
         Assert.Equal(1, inFile.Offset);
-        Assert.Equal(expected, DeletionVector.Read(fs, inFile).DeletedRows());
+        Assert.Equal(expected, DeletionVectorRows.Read(fs, inFile));
     }
 
     [Fact]
     public void Serialize_PicksTheSmallestContainer()
     {
         // 50 000 contiguous rows: one run per container instead of a bitset or array.
-        byte[] run = DeletionVector.FromRows([.. Enumerable.Range(0, 50_000).Select(i => (long)i)]).Serialized();
+        byte[] run = DeletionVectorRows.SerializedOf([.. Enumerable.Range(0, 50_000).Select(i => (long)i)]);
         Assert.True(run.Length < 64, $"{run.Length} bytes");
 
         // Every other row of a full container: a bitset (8 KiB) beats an array (64 KiB would not fit 4096 values).
-        byte[] bitset = DeletionVector.FromRows([.. Enumerable.Range(0, 32_768).Select(i => (long)i * 2)]).Serialized();
+        byte[] bitset = DeletionVectorRows.SerializedOf([.. Enumerable.Range(0, 32_768).Select(i => (long)i * 2)]);
         Assert.InRange(bitset.Length, 8192, 8192 + 64);
     }
 
@@ -209,15 +209,15 @@ public class DeletionVectorTests
         DeletionVectorDescriptor d = file.DeletionVector!;
         byte[] block = fs.ReadRange(d.FilePath(), d.Offset ?? 0, d.SizeInBytes + 8)!;
 
-        Assert.Equal(block.AsSpan(4, d.SizeInBytes).ToArray(), DeletionVector.FromRows([9, 0]).Serialized());
+        Assert.Equal(block.AsSpan(4, d.SizeInBytes).ToArray(), DeletionVectorRows.SerializedOf([9, 0]));
     }
 
     [Fact]
     public void WriteFile_PacksVectorsInOrder_AndUnionMerges()
     {
         var fs = new MemoryFileSystem();
-        DeletionVector a = DeletionVector.FromRows([1, 2]);
-        DeletionVector b = DeletionVector.FromRows([7]).Union(DeletionVector.FromRows([2, 7, 3]));
+        using DeletionVector a = DeletionVector.FromRows([1, 2]), seven = DeletionVector.FromRows([7]), more = DeletionVector.FromRows([2, 7, 3]);
+        using DeletionVector b = seven.Union(more);
         Assert.Equal([2L, 3L, 7L], b.DeletedRows());
 
         var descriptors = DeletionVector.WriteFile(fs, [a, b]);
@@ -225,8 +225,8 @@ public class DeletionVectorTests
         Assert.Equal(2, descriptors.Count);
         Assert.Equal(descriptors[0].PathOrInlineDv, descriptors[1].PathOrInlineDv);
         Assert.Equal(1 + 4 + descriptors[0].SizeInBytes + 4, descriptors[1].Offset);
-        Assert.Equal([1L, 2L], DeletionVector.Read(fs, descriptors[0]).DeletedRows());
-        Assert.Equal([2L, 3L, 7L], DeletionVector.Read(fs, descriptors[1]).DeletedRows());
+        Assert.Equal([1L, 2L], DeletionVectorRows.Read(fs, descriptors[0]));
+        Assert.Equal([2L, 3L, 7L], DeletionVectorRows.Read(fs, descriptors[1]));
         Assert.Equal(3, descriptors[1].Cardinality);
         Assert.Throws<ArgumentException>(() => DeletionVector.FromRows([-1]));
     }

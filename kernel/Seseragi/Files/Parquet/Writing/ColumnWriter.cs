@@ -140,6 +140,14 @@ internal abstract class ColumnWriter : IDisposable
         private int _count;
     }
 
+    /// <summary>Refuses levels beyond 255 (more than 255 nested optional or repeated fields): checked by the write plan, before any writer is made.</summary>
+    /// <exception cref="NotSupportedException">A level beyond 255.</exception>
+    internal static void CheckLevels(int maxDef, int maxRep)
+    {
+        if (maxDef > MaxLevel || maxRep > MaxLevel)
+            throw new NotSupportedException($"Columns nested deeper than {MaxLevel} optional or repeated levels are not written (definition level {maxDef}, repetition level {maxRep}).");
+    }
+
     /// <param name="settings">The page options.</param>
     /// <param name="maxDef">The leaf's maximum definition level (0 for a required top-level column).</param>
     /// <param name="maxRep">The leaf's maximum repetition level (0 outside lists and maps).</param>
@@ -147,8 +155,7 @@ internal abstract class ColumnWriter : IDisposable
     /// <exception cref="NotSupportedException">A level beyond 255 (more than 255 nested optional or repeated fields).</exception>
     protected ColumnWriter(PageSettings settings, int maxDef, int maxRep, bool dictionary)
     {
-        if (maxDef > MaxLevel || maxRep > MaxLevel)
-            throw new NotSupportedException($"Columns nested deeper than {MaxLevel} optional or repeated levels are not written (definition level {maxDef}, repetition level {maxRep}).");
+        CheckLevels(maxDef, maxRep); // the plan checked already (a refusal here would leave the fields' memory behind)
         _settings = settings;
         _maxDef = maxDef;
         _maxRep = maxRep;

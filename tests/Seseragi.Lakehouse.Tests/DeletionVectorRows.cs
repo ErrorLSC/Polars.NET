@@ -1,6 +1,7 @@
 using System.Buffers;
 using Kaminari.Sazanami.Bitmaps;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
+using Kaminari.Seseragi.Lakehouse.Engine;
 
 namespace Seseragi.Lakehouse.Tests;
 
@@ -25,6 +26,20 @@ internal static class DeletionVectorRows
         vector.Serialize(output);
         Assert.Equal(vector.SerializedSize, output.WrittenCount);
         return output.WrittenSpan.ToArray();
+    }
+
+    /// <summary>The deleted rows of the vector a descriptor points at (read, then let go: its bitmap is native memory).</summary>
+    public static long[] Read(IFileSystem fileSystem, DeletionVectorDescriptor descriptor)
+    {
+        using DeletionVector vector = DeletionVector.Read(fileSystem, descriptor);
+        return vector.DeletedRows();
+    }
+
+    /// <summary>The serialized vector of <paramref name="rows"/> (made, then let go).</summary>
+    public static byte[] SerializedOf(ReadOnlySpan<long> rows)
+    {
+        using DeletionVector vector = DeletionVector.FromRows(rows);
+        return vector.Serialized();
     }
 
     /// <summary>The rows of a serialized vector.</summary>

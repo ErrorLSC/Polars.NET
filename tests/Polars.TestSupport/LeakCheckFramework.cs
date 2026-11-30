@@ -9,19 +9,25 @@ namespace Polars.TestSupport;
 
 /// <summary>
 /// The xunit framework of the test projects (<c>[assembly: TestFramework("Polars.TestSupport.LeakCheckFramework",
-/// "Polars.TestSupport")]</c>): records every native buffer made while the tests run, with the test that made it and
-/// where, and once they all ran fails the run (an assembly cleanup failure) when one was never released. Nothing frees a
-/// buffer that is not released, so such a buffer is a leak.
+/// "Polars.TestSupport")]</c>): records every native buffer (NativeByteBuffer, NativeArray) made while the tests run, with
+/// the test that made it (and where, with <see cref="StacksVariable"/> set), and once they all ran fails the run (an
+/// assembly cleanup failure) when one was never released. Nothing frees a buffer that is not released, so such a buffer
+/// is a leak.
 /// </summary>
 public sealed class LeakCheckFramework : XunitTestFramework
 {
+    /// <summary>The environment variable that has the check record where each buffer was allocated (<c>1</c>).</summary>
+    public const string StacksVariable = "POLARS_NET_LEAK_STACKS";
+
     // The test running on this flow of execution (it follows awaits, Task.Run and the thread pool).
     private static readonly AsyncLocal<string?> _test = new();
 
     public LeakCheckFramework(IMessageSink messageSink) : base(messageSink)
     {
-        NativeByteBuffer.TrackedContext = static () => _test.Value;
-        NativeByteBuffer.Tracked = true;
+        NativeLeakTracking.Context = static () => _test.Value;
+        // Each allocation's stack only when asked (it costs a stack walk per allocation): the test is named regardless.
+        NativeLeakTracking.Stacks = Environment.GetEnvironmentVariable(StacksVariable) is "1" or "true";
+        NativeLeakTracking.Enabled = true;
     }
 
     protected override ITestFrameworkExecutor CreateExecutor(AssemblyName assemblyName) =>
@@ -102,16 +108,20 @@ public sealed class LeakCheckFramework : XunitTestFramework
     }
 
     /// <summary>
-    /// The leaked buffers, grouped by where they were allocated (most first) with the tests that made them, also written
+    /// The leaked buffers, grouped by type and where they were allocated (stacks recorded) or by type and test (most first),
+    /// with the tests that made them, also written
     /// to the file <c>POLARS_NET_LEAK_REPORT</c> names (appended) or else to <c>native-leaks.txt</c> beside the test
     /// assembly; null when there is none.
     /// </summary>
     internal static string? Leaks(string assemblyPath)
     {
-        NativeByteBuffer.Allocation[] live = NativeByteBuffer.Live;
+        NativeLeakTracking.Allocation[] live = NativeLeakTracking.Live;
         if (live.Length == 0) return null;
-        var groups = live.GroupBy(static a => Frames(a.Stack)).OrderByDescending(static g => g.Count()).ToList();
-        var text = new StringBuilder($"{live.Length} native buffer(s) were never released ({groups.Count} allocation site(s)):");
+        // By type and stack when stacks were recorded, else by type and test.
+        var groups = live.GroupBy(static a => a.Stack is { } stack ? $"   ({Kind(a.Type)})\n{Frames(stack)}" : $"   ({Kind(a.Type)})\n   in {a.Context ?? "(no test)"}")
+            .OrderByDescending(static g => g.Count()).ToList();
+        var text = new StringBuilder($"{live.Length} native buffer(s) were never released ({groups.Count} group(s)):");
+        if (!NativeLeakTracking.Stacks) text.Append($"\n(run again with {StacksVariable}=1 to see where each was allocated)");
         foreach (var group in groups)
         {
             string[] tests = [.. group.Select(static a => a.Context ?? "(no test: made outside one)").Distinct().Order()];
@@ -124,7 +134,13 @@ public sealed class LeakCheckFramework : XunitTestFramework
         else File.WriteAllText(path = Path.Combine(Path.GetDirectoryName(assemblyPath)!, "native-leaks.txt"), entry);
         return $"{report}\n(report: {path})";
 
-        // The frames up to the test framework, without the async machinery, at most 12 (deeper callers: see the tests).
+        // "NativeArray<Int64>", "NativeByteBuffer".
+        static string Kind(Type type) => type.IsGenericType
+            ? $"{type.Name[..type.Name.IndexOf('`')]}<{string.Join(", ", type.GetGenericArguments().Select(static t => t.Name))}>"
+            : type.Name;
+
+        // The frames from the code that allocated (the buffers' own frames left out) up to the test framework, without the
+        // async machinery, at most 12 (deeper callers: see the tests).
         static string Frames(StackTrace trace)
         {
             List<string> frames = [];
@@ -132,6 +148,8 @@ public sealed class LeakCheckFramework : XunitTestFramework
             {
                 if (frame.GetMethod() is not { } method) continue;
                 string type = method.DeclaringType?.FullName ?? "?";
+                if (frames.Count == 0 && (method.DeclaringType == typeof(NativeLeakTracking) || method.DeclaringType == typeof(NativeByteBuffer)
+                    || method.DeclaringType is { IsGenericType: true } generic && generic.GetGenericTypeDefinition() == typeof(NativeArray<>))) continue;
                 if (type.StartsWith("Xunit.", StringComparison.Ordinal) || type.StartsWith("System.Reflection.", StringComparison.Ordinal)) break;
                 if (type.StartsWith("System.Runtime.CompilerServices.", StringComparison.Ordinal) || type.StartsWith("System.Threading.", StringComparison.Ordinal)) continue;
                 frames.Add($"   at {type}.{method.Name}");

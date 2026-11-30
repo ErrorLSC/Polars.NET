@@ -162,6 +162,8 @@ internal static class WriteSchema
                     throw new NotSupportedException($"Column '{where}' is a union, which Parquet cannot hold.");
                 default:
                 {
+                    // Refused here, in the plan: a column writer refusing in its constructor would leave its fields' memory behind.
+                    ColumnWriter.CheckLevels(below, rep);
                     string? extension = field.Metadata?.GetValueOrDefault("ARROW:extension:name");
                     bool uuid = type is FixedSizeBinaryType { ByteWidth: 16 }
                         && (extension == "arrow.uuid" || variants.Exists(v => where.StartsWith(v + ".typed_value", StringComparison.Ordinal)));

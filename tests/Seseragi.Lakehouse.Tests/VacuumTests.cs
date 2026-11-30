@@ -97,8 +97,9 @@ public class VacuumTests
         var protocol = new ProtocolAction { MinReaderVersion = 3, MinWriterVersion = 7, ReaderFeatures = [TableFeatures.DeletionVectors], WriterFeatures = [TableFeatures.DeletionVectors] };
         Transaction.Create(fs, protocol, metadata).Commit();
         fs.PutBytes("f.parquet", [1]);
-        DeletionVectorDescriptor first = Assert.Single(DeletionVector.WriteFile(fs, [DeletionVector.FromRows([1])]));
-        DeletionVectorDescriptor second = Assert.Single(DeletionVector.WriteFile(fs, [DeletionVector.FromRows([1, 2])]));
+        using DeletionVector one = DeletionVector.FromRows([1]), two = DeletionVector.FromRows([1, 2]);
+        DeletionVectorDescriptor first = Assert.Single(DeletionVector.WriteFile(fs, [one]));
+        DeletionVectorDescriptor second = Assert.Single(DeletionVector.WriteFile(fs, [two]));
         Transaction.Start(fs, Snapshot.Load(fs), "WRITE").Add(new AddAction { Path = "f.parquet", DeletionVector = first }).Commit();
         Transaction.Start(fs, Snapshot.Load(fs), "DELETE")
             .Add(new RemoveAction { Path = "f.parquet", DeletionVector = first, DeletionTimestamp = DaysAgo(30) })
