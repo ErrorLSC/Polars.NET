@@ -422,7 +422,10 @@ module internal FilterLowering =
                     match typing schema operand with
                     | Typing.Of t when ValueTypes.IsNumeric t ->
                         lowerValue columns schema t operand |> Option.map (fun v -> FilterNode.ValueIsNull v :> FilterNode)
-                    | _ -> None
+                    | _ ->
+                        // A predicate (Kleene): p OR NOT p is null exactly where p is, true elsewhere.
+                        lowerNode columns schema operand
+                        |> Option.map (fun p -> notNode (coalesceNode [| orNode [| p; notNode p |]; constantNode (Nullable false) |]))
             if op = UnaryOp.IsNull then test else test |> Option.map notNode
         | ScalarExpr.Unary(UnaryOp.IsNan, operand) ->
             match leaf schema operand with

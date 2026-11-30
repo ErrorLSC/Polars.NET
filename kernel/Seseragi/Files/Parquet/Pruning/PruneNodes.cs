@@ -119,6 +119,20 @@ internal sealed class NotNode(PruneNode child) : PruneNode
         (a & Outcomes.Null) | ((a & Outcomes.True) != 0 ? Outcomes.False : 0) | ((a & Outcomes.False) != 0 ? Outcomes.True : 0);
 }
 
+/// <summary>
+/// Whether a predicate's result is null (<paramref name="isNull"/>) or not: true where it may be null, false where it
+/// may be true or false.
+/// </summary>
+internal sealed class NullTestNode(PruneNode child, bool isNull) : PruneNode
+{
+    public override Outcomes Evaluate(IUnitStatistics unit)
+    {
+        Outcomes a = child.Evaluate(unit);
+        Outcomes nulls = (a & Outcomes.Null) != 0 ? Outcomes.True : 0, values = (a & (Outcomes.True | Outcomes.False)) != 0 ? Outcomes.False : 0;
+        return isNull ? nulls | values : (nulls != 0 ? Outcomes.False : 0) | (values != 0 ? Outcomes.True : 0);
+    }
+}
+
 /// <summary><c>Coalesce [child; literal]</c>: the child's result where it is not null, else the literal's.</summary>
 internal sealed class CoalesceNode(PruneNode child, Outcomes fallback) : PruneNode
 {

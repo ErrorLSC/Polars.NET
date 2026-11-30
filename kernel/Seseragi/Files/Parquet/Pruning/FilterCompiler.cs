@@ -62,7 +62,11 @@ internal sealed class FilterCompiler(ParquetSchemaTree tree, FileMetaData meta, 
 
             case ScalarExpr.Unary u when u.op.IsIsNull || u.op.IsIsNotNull || u.op.IsIsNan:
             {
-                if (Resolve(u.expr) is not LeafDomain domain) return UnknownNode.Instance;
+                // Whether a predicate is null (as a row-level change asks of the rows it keeps: NOT p OR p IS NULL).
+                if (Resolve(u.expr) is not LeafDomain domain)
+                    return !u.op.IsIsNan && Compile(u.expr, nonNaN) is var predicate && predicate is not UnknownNode
+                        ? new NullTestNode(predicate, u.op.IsIsNull)
+                        : UnknownNode.Instance;
                 if (u.op.IsIsNan && domain.Kind != DomainKind.Floating) return UnknownNode.Instance;
                 LeafTest test = u.op.IsIsNull ? LeafTest.IsNull : u.op.IsIsNotNull ? LeafTest.IsNotNull : LeafTest.IsNan;
                 return new LeafNode(domain, test, default, nonNaN.Contains(domain.Leaf));

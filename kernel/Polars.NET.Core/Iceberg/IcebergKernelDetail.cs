@@ -2,6 +2,8 @@ using System.Globalization;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Sazanami.Arrow.Builders;
+using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Delta;
 
 namespace Polars.NET.Core.Iceberg;
@@ -41,6 +43,73 @@ public static class IcebergKernelDetail
         finally
         {
             (fileSystem as IDisposable)?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// The snapshots of the table at <paramref name="location"/>, as Spark's <c>snapshots</c> metadata table lists them
+    /// (in the metadata's order): <c>committed_at</c> (UTC, microseconds), <c>snapshot_id</c>, <c>parent_id</c>,
+    /// <c>operation</c>, <c>manifest_list</c> and <c>summary</c> (a map of the rest of the summary).
+    /// </summary>
+    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="IcebergException">Its metadata cannot be read.</exception>
+    public static DataFrameHandle Snapshots(string location, CloudArgs? cloud = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(location);
+        cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(location);
+        (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());
+        IFileSystem fileSystem = root.Contains("://", StringComparison.Ordinal) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
+        try
+        {
+            return Snapshots(MetadataFiles.Load(fileSystem, metadataFile).Metadata);
+        }
+        finally
+        {
+            (fileSystem as IDisposable)?.Dispose();
+        }
+    }
+
+    /// <summary>The snapshots of a table from its metadata (see <see cref="Snapshots(string, CloudArgs?)"/>).</summary>
+    internal static DataFrameHandle Snapshots(TableMetadata metadata)
+    {
+        var entry = new Apache.Arrow.Types.StructType([
+            new Apache.Arrow.Field("key", Apache.Arrow.Types.StringType.Default, false), new Apache.Arrow.Field("value", Apache.Arrow.Types.StringType.Default, true)]);
+        var schema = new Apache.Arrow.Schema([
+            new Apache.Arrow.Field("committed_at", new Apache.Arrow.Types.TimestampType(Apache.Arrow.Types.TimeUnit.Microsecond, "UTC"), true),
+            new Apache.Arrow.Field("snapshot_id", Apache.Arrow.Types.Int64Type.Default, true),
+            new Apache.Arrow.Field("parent_id", Apache.Arrow.Types.Int64Type.Default, true),
+            new Apache.Arrow.Field("operation", Apache.Arrow.Types.StringType.Default, true),
+            new Apache.Arrow.Field("manifest_list", Apache.Arrow.Types.StringType.Default, true),
+            new Apache.Arrow.Field("summary", new Apache.Arrow.Types.MapType(new Apache.Arrow.Field("entries", entry, false), false), true)], null);
+        using var root = (NativeStructBuilder)NativeColumnBuilder.Create(new Apache.Arrow.Types.StructType(schema.FieldsList));
+        NativeColumnBuilder[] c = root.Children;
+        var summaries = (NativeListBuilder)c[5];
+        var entries = (NativeStructBuilder)summaries.Values;
+        foreach (Snapshot s in metadata.Snapshots)
+        {
+            ((NativeFixedWidthBuilder<long>)c[0]).Append(s.TimestampMs * 1000);
+            ((NativeFixedWidthBuilder<long>)c[1]).Append(s.SnapshotId);
+            if (s.ParentSnapshotId is long parent) ((NativeFixedWidthBuilder<long>)c[2]).Append(parent);
+            else c[2].AppendNull();
+            Text(c[3], s.Summary.GetValueOrDefault("operation"));
+            Text(c[4], s.ManifestList);
+            foreach (var (key, value) in s.Summary)
+            {
+                if (key == "operation") continue;
+                Text(entries.Children[0], key);
+                Text(entries.Children[1], value);
+                entries.EndStruct();
+            }
+            summaries.EndList();
+            root.EndStruct();
+        }
+        using Apache.Arrow.RecordBatch batch = root.ExportBatch(schema);
+        return ArrowStreamInterop.ImportEagerStrict([batch], schema);
+
+        static void Text(NativeColumnBuilder b, string? v)
+        {
+            if (v is null) b.AppendNull();
+            else ((NativeBinaryBuilder)b).Append(System.Text.Encoding.UTF8.GetBytes(v));
         }
     }
 

@@ -169,6 +169,38 @@ public static class Iceberg
         }
     }
 
+    /// <summary>
+    /// Deletes the rows of an Apache Iceberg table at a path that <paramref name="predicate"/> matches (a row for which
+    /// it is null is kept), copy-on-write, as one snapshot: a data file whose every row matches is removed (by its
+    /// partition values and metrics alone where they tell it, as a partition's), one holding some is written again
+    /// without them. When no row matches, nothing is committed. A delete that read files the table no longer has after
+    /// another writer's commit (or, with serializable isolation, <c>write.delete.isolation-level</c>'s default, that
+    /// another writer added files that may hold rows it matches) is made again on the table as it is then.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="predicate">The rows to delete, over the table's columns.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is not one this writer writes
+    /// (format version 1 or 3, a catalog's table), or the commit failed.</exception>
+    public static void Delete(string location, Expr predicate, CloudOptions? cloudOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        IcebergKernelWrite.Delete(location, predicate.CloneHandle(), CloudOptions.ToCloudArgs(cloudOptions));
+    }
+
+    /// <summary>
+    /// The snapshots of an Apache Iceberg table, as Spark's <c>snapshots</c> metadata table lists them: one row each,
+    /// in the order of the metadata, with <c>committed_at</c> (UTC), <c>snapshot_id</c>, <c>parent_id</c> (null for the
+    /// first), <c>operation</c> (<c>append</c>, <c>overwrite</c>, <c>delete</c>, <c>replace</c>), <c>manifest_list</c>
+    /// and <c>summary</c> (a map of the rest of the snapshot's summary: files and records added and removed, totals).
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    public static DataFrame Snapshots(string location, CloudOptions? cloudOptions = null) =>
+        new(IcebergKernelDetail.Snapshots(location, CloudOptions.ToCloudArgs(cloudOptions)));
+
     /// <summary>A partition field's transform as the spec writes it (<c>bucket[16]</c>).</summary>
     internal static string TransformText(IcebergPartitionField field) => field.Transform switch
     {

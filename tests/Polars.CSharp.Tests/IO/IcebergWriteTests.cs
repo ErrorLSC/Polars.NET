@@ -108,16 +108,15 @@ public class IcebergWriteTests
     }
 
     [Fact]
-    public void Modes_not_written_yet_and_tables_of_other_versions_or_places_are_refused()
+    public void A_where_without_Overwrite_and_tables_of_other_versions_or_places_are_refused()
     {
         using var dir = new TempDirectory("iceberg-write-");
         string table = Path.Combine(dir.Path, "t");
         using DataFrame rows = DataFrame.From<Row>([new(1, "a", 1.5)]);
         rows.WriteIceberg(table);
 
-        Assert.Contains("not written yet", Assert.Throws<IcebergException>(() => rows.WriteIceberg(table, IcebergSaveMode.Overwrite)).Message);
-        Assert.Contains("not written yet", Assert.Throws<IcebergException>(() => rows.WriteIceberg(table, IcebergSaveMode.OverwritePartitions)).Message);
-        Assert.Throws<NotSupportedException>(() => rows.WriteIceberg(table, overwriteWhere: Col("id") > 0));
+        Assert.Contains("with the save mode Overwrite, not Append", Assert.Throws<ArgumentException>(() => rows.WriteIceberg(table, overwriteWhere: Col("id") > 0)).Message);
+        Assert.Throws<ArgumentException>(() => rows.WriteIceberg(table, IcebergSaveMode.OverwritePartitions, overwriteWhere: Col("id") > 0));
         Assert.Contains("is a metadata file", Assert.Throws<IcebergException>(() => rows.WriteIceberg(Path.Combine(table, "metadata", "v1.metadata.json"))).Message);
 
         // A format version 1 table (a copy of the corpus's metadata): refused, with the way to upgrade.

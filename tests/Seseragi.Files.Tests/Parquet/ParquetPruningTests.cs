@@ -142,7 +142,7 @@ public class ParquetPruningTests
 
     internal static ScalarExpr RandomFilter(Random random, FileRows rows, ScalarExpr[] columns, int depth)
     {
-        int pick = random.Next(depth > 0 ? 13 : 9);
+        int pick = random.Next(depth > 0 ? 14 : 9);
         ScalarExpr column = columns[random.Next(columns.Length)];
         LiteralValue[] literals = rows.Literals(column);
         LiteralValue literal = literals[random.Next(literals.Length)];
@@ -179,6 +179,7 @@ public class ParquetPruningTests
             9 => Bin(BinaryOp.And, RandomFilter(random, rows, columns, depth - 1), RandomFilter(random, rows, columns, depth - 1)),
             10 => Bin(BinaryOp.Or, RandomFilter(random, rows, columns, depth - 1), RandomFilter(random, rows, columns, depth - 1)),
             11 => Not(RandomFilter(random, rows, columns, depth - 1)),
+            12 => ScalarExpr.NewUnary(random.Next(2) == 0 ? UnaryOp.IsNull : UnaryOp.IsNotNull, RandomFilter(random, rows, columns, depth - 1)),
             _ => ScalarExpr.NewCoalesce(ListModule.OfSeq<ScalarExpr>(
                     [RandomFilter(random, rows, columns, depth - 1), Lit(random.Next(3) switch
                     {
@@ -343,6 +344,11 @@ public class ParquetPruningTests
         ScalarExpr inNothing = ScalarExpr.NewInList(Col("n"), InListSource.NewLiterals(ListModule.Empty<LiteralValue>()), false, false);
         Coalesce(inNothing, [0, 1, 2]);                         // null IN () is null (every row group holds a null)
         Coalesce(Not(inNothing), [0, 1, 2]);
+        // Whether a predicate is null: where its column may be null (as the column's own null test prunes).
+        Assert.Equal(rows.Kept(ScalarExpr.NewUnary(UnaryOp.IsNull, Col("n"))), rows.Kept(ScalarExpr.NewUnary(UnaryOp.IsNull, nIs5)));
+        Assert.Equal(rows.Kept(ScalarExpr.NewUnary(UnaryOp.IsNotNull, Col("n"))), rows.Kept(ScalarExpr.NewUnary(UnaryOp.IsNotNull, nIs5)));
+        Assert.Contains(2, rows.Kept(ScalarExpr.NewUnary(UnaryOp.IsNull, nIs5)));
+        Assert.Empty(rows.Kept(ScalarExpr.NewUnary(UnaryOp.IsNull, Bin(BinaryOp.Lt, Lit(LiteralValue.NewInt64(1)), Lit(LiteralValue.NewInt64(2))))));
 
         void Coalesce(ScalarExpr inner, int[] expected)
         {

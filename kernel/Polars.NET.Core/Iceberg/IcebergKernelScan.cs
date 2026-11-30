@@ -63,10 +63,11 @@ public static class IcebergKernelScan
     /// <param name="owner">Released with the scan (the table's storage), or now when the frame cannot be made.</param>
     /// <param name="loaded">The table's metadata when it is already at hand (a catalog sent it); null to read
     /// <paramref name="metadataFile"/> (or find the current one).</param>
+    /// <param name="hooks">Row-level operations: the data files a run may read, and what it planned.</param>
     internal static LazyFrameHandle Scan(
         IFileSystem fileSystem, string? metadataFile, long? snapshotId, string? reference, DateTimeOffset? asOf,
         string? includePathColumn, Func<string, string> resolve, CloudArgs cloud, string shown, Action<ScanReport>? reports = null,
-        IDisposable? owner = null, TableMetadata? loaded = null)
+        IDisposable? owner = null, TableMetadata? loaded = null, ScanHooks? hooks = null)
     {
         DeltaKernelScan.ManagedStorage? storage = null;
         ParquetDataset? probe = null;
@@ -98,7 +99,7 @@ public static class IcebergKernelScan
             {
                 streamSchema = new Schema([.. scan.ArrowSchema.FieldsList, .. options.PartitionSchema?.FieldsList ?? []], null);
             }
-            state = new ScanState(scan, storage, probe, resolve, includePathColumn, options, reports, owner);
+            state = new ScanState(scan, storage, probe, resolve, includePathColumn, options, reports, owner, hooks);
         }
         catch
         {
@@ -150,12 +151,19 @@ public static class IcebergKernelScan
     internal readonly record struct ScanReport(int DataFiles, int Manifests, ScalarExpr? Filter);
 
     /// <summary>
+    /// What a row-level operation asks of a scan: only the data files of <paramref name="OnlyFiles"/> (by their paths in
+    /// the manifests; null for all), each run's data files and the engine's filter told to <paramref name="Planned"/>,
+    /// and with <paramref name="PlanOnly"/> nothing read (the run delivers no rows).
+    /// </summary>
+    internal sealed record ScanHooks(IReadOnlySet<string>? OnlyFiles = null, Action<IReadOnlyList<ScanTask>, ScalarExpr?>? Planned = null, bool PlanOnly = false);
+
+    /// <summary>
     /// What a scan's runs read from: the plan, the store, the dataset that tells exact filters, and the data files with
     /// their deletes (each made when a run first reads it, kept for the later ones; released with the scan).
     /// </summary>
     private sealed class ScanState(
         TableScan scan, DeltaKernelScan.ManagedStorage storage, ParquetDataset? probe, Func<string, string> resolve, string? pathColumn,
-        ParquetDatasetOptions options, Action<ScanReport>? reports, IDisposable? owner) : IDisposable
+        ParquetDatasetOptions options, Action<ScanReport>? reports, IDisposable? owner, ScanHooks? hooks) : IDisposable
     {
         private readonly object _lock = new();
         private ScanFiles? _files;
@@ -184,8 +192,10 @@ public static class IcebergKernelScan
             // may match, those whose partition values and metrics may.
             DataFileSkipping? skipping = run.Filter is { } filter ? DataFileSkipping.Create(scan.Metadata, scan.Schema, filter) : null;
             (IReadOnlyList<ScanTask> tasks, int manifests) = scan.TasksFor(skipping);
+            if (hooks?.OnlyFiles is { } only) tasks = [.. tasks.Where(t => only.Contains(t.File.FilePath))];
             reports?.Invoke(new ScanReport(tasks.Count, manifests, run.Filter));
-            if (tasks.Count == 0) yield break;
+            hooks?.Planned?.Invoke(tasks, run.Filter);
+            if (tasks.Count == 0 || hooks?.PlanOnly == true) yield break;
             if (storage.Store is FileSystemStore store)
             {
                 foreach (ScanTask task in tasks)

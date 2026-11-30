@@ -86,11 +86,14 @@ internal static class ManagedSink
     /// As <see cref="Sink{TPartition}(IWritableFileSystem, LazyFrameHandle, string[], bool, StructField[], Func{DataFrameHandle?, TPartition}, Func{TPartition, long, string}, KernelWriteOptions, ulong)"/>,
     /// the files' schema given by <paramref name="writerSchema"/>: from the first batch's schema, the schema the files
     /// are written with (field ids in each field's metadata) and the paths of the columns to write as Parquet maps.
+    /// Each chunk is shown to <paramref name="inspect"/> first (it may throw to refuse the rows); its last
+    /// <paramref name="trailing"/> columns are not written.
     /// </summary>
     public static SinkResult Sink<TPartition>(
         IWritableFileSystem fileSystem, LazyFrameHandle rows, string[] keys, bool keysPreGrouped,
         Func<Schema, (Schema Schema, IReadOnlySet<string>? Maps)> writerSchema,
-        Func<DataFrameHandle?, TPartition> describe, Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile)
+        Func<DataFrameHandle?, TPartition> describe, Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile,
+        Action<RecordBatch>? inspect = null, int trailing = 0)
     {
         int rowGroupRows = options.RowGroupSize > 0 ? options.RowGroupSize : DefaultRowGroupRows;
         long budget = MemoryBudget;
@@ -112,6 +115,7 @@ internal static class ManagedSink
                     {
                         using (chunk)
                         {
+                            inspect?.Invoke(chunk);
                             sink ??= new DatasetSink<TPartition>(Settings(chunk.ColumnCount), Describe, pathFor);
                             sink.Write([chunk]);
                         }
@@ -123,6 +127,7 @@ internal static class ManagedSink
                 try
                 {
                     if (chunks.Count == 0) continue;
+                    if (inspect is not null) foreach (RecordBatch chunk in chunks) inspect(chunk);
                     // The columns are known with the first batch: the keys first, every other one written.
                     sink ??= new DatasetSink<TPartition>(Settings(chunks[0].ColumnCount), Describe, pathFor);
                     frame = batch;
@@ -166,7 +171,7 @@ internal static class ManagedSink
         // Keys as Hive takes them (an empty string is a null), the files written side by side on every processor.
         DatasetSinkSettings Settings(int columns) => new(
             new TableFileStore(fileSystem), new ManagedParquetFormat(writerSchema, options, rowGroupRows),
-            [.. Enumerable.Range(0, keys.Length)], [.. keys.Select(static _ => true)], [.. Enumerable.Range(keys.Length, columns - keys.Length)],
+            [.. Enumerable.Range(0, keys.Length)], [.. keys.Select(static _ => true)], [.. Enumerable.Range(keys.Length, columns - keys.Length - trailing)],
             (long)Math.Min(options.MaxRowsPerFile, long.MaxValue), (long)Math.Min(approxBytesPerFile, long.MaxValue), budget,
             Environment.ProcessorCount, options.SyncOnClose != PlSyncOnClose.None);
     }
@@ -176,11 +181,14 @@ internal static class ManagedSink
     /// (<paramref name="keysOf"/>: <paramref name="keyCount"/> columns of the chunk's length, disposed here; not written
     /// into the files), by size on disk and by rows, as the other overloads do. A partition is described from its first
     /// row of the keys (<paramref name="describe"/>); an empty string is a partition of its own, apart from null.
+    /// Each chunk is shown to <paramref name="inspect"/> first (it may throw to refuse the rows); its last
+    /// <paramref name="trailing"/> columns are not written.
     /// </summary>
     public static SinkResult SinkKeyed<TPartition>(
         IWritableFileSystem fileSystem, LazyFrameHandle rows, int keyCount, Func<RecordBatch, IArrowArray[]> keysOf,
         Func<PartitionRow, TPartition> describe, Func<Schema, (Schema Schema, IReadOnlySet<string>? Maps)> writerSchema,
-        Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile)
+        Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile,
+        Action<RecordBatch>? inspect = null, int trailing = 0)
     {
         int rowGroupRows = options.RowGroupSize > 0 ? options.RowGroupSize : DefaultRowGroupRows;
         long budget = MemoryBudget;
@@ -201,6 +209,7 @@ internal static class ManagedSink
                     List<RecordBatch> keyed = [];
                     foreach (RecordBatch chunk in chunks)
                     {
+                        inspect?.Invoke(chunk);
                         IArrowArray[] chunkKeys = keysOf(chunk);
                         keys.AddRange(chunkKeys);
                         Field[] keyFields = [.. chunkKeys.Select(static (k, i) => new Field($"__partition_key_{i}", k.Data.DataType, true))];
@@ -209,7 +218,7 @@ internal static class ManagedSink
                     int columns = chunks[0].ColumnCount;
                     sink ??= new DatasetSink<TPartition>(new DatasetSinkSettings(
                         new TableFileStore(fileSystem), new ManagedParquetFormat(writerSchema, options, rowGroupRows),
-                        [.. Enumerable.Range(0, keyCount)], new bool[keyCount], [.. Enumerable.Range(keyCount, columns)],
+                        [.. Enumerable.Range(0, keyCount)], new bool[keyCount], [.. Enumerable.Range(keyCount, columns - trailing)],
                         (long)Math.Min(options.MaxRowsPerFile, long.MaxValue), (long)Math.Min(approxBytesPerFile, long.MaxValue), budget,
                         Environment.ProcessorCount, options.SyncOnClose != PlSyncOnClose.None), row => describe(row!.Value), pathFor);
                     sink.Write(keyed, options.KeysPreGrouped);

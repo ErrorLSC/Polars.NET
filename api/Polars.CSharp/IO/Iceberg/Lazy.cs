@@ -47,17 +47,28 @@ public partial class LazyFrame : IDisposable
     /// metrics readers prune by, compressed as the table says (<c>write.parquet.compression-codec</c>) and cut at
     /// <c>write.target-file-size-bytes</c>. A commit that another writer beat is made again on the table as it is then
     /// (<c>commit.retry.*</c>). Spark, pyiceberg and other Iceberg readers read the table by its directory.
+    /// <para>
+    /// The overwrites replace rows copy-on-write in the same snapshot: <see cref="IcebergSaveMode.Overwrite"/> every row,
+    /// or with <paramref name="overwriteWhere"/> those it matches (a data file whose every row matches is removed, one
+    /// holding some is written again without them; the rows written must match it too);
+    /// <see cref="IcebergSaveMode.OverwritePartitions"/> the partitions the rows fall into (of the table's current
+    /// partitioning; an unpartitioned table's every row). An overwrite that read files the table no longer has after
+    /// another writer's commit (or, with serializable isolation, <c>write.delete.isolation-level</c>'s default, that
+    /// another writer added files that may hold rows it matches) is made again on the table as it is then.
+    /// </para>
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
-    /// <param name="mode">What to do with a table that is there: append to it (the default), refuse, or write nothing.</param>
-    /// <param name="overwriteWhere">Not written yet: must be null.</param>
+    /// <param name="mode">What to do with a table that is there: append to it (the default), replace its rows or partitions, refuse, or write nothing.</param>
+    /// <param name="overwriteWhere">With <see cref="IcebergSaveMode.Overwrite"/>, the rows replaced (a row for which it is
+    /// null is kept); null replaces every row. Refused with the other modes.</param>
     /// <param name="partitionBy">The partition fields of a table this write creates; for a table that is there, its own
     /// (or null).</param>
     /// <param name="properties">The properties of a table this write creates (refused for one that is there).</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is there (with
     /// <see cref="IcebergSaveMode.ErrorIfExists"/>), is not one this writer writes (format version 1 or 3, a catalog's
-    /// table), the rows do not fit its columns, or the commit failed.</exception>
+    /// table), the rows do not fit its columns (or do not match <paramref name="overwriteWhere"/>), or the commit failed.</exception>
+    /// <exception cref="ArgumentException"><paramref name="overwriteWhere"/> is given with another mode than Overwrite.</exception>
     public void SinkIceberg(
         string location,
         IcebergSaveMode mode = IcebergSaveMode.Append,
@@ -66,8 +77,6 @@ public partial class LazyFrame : IDisposable
         IReadOnlyDictionary<string, string>? properties = null,
         CloudOptions? cloudOptions = null)
     {
-        if (overwriteWhere is not null)
-            throw new NotSupportedException("overwriteWhere is not written yet.");
         IcebergPartitionField[] fields = [.. partitionBy ?? []];
         IcebergKernelWrite.Write(CloneHandle(), location, mode switch
             {
@@ -78,6 +87,7 @@ public partial class LazyFrame : IDisposable
                 IcebergSaveMode.Ignore => IcebergKernelWriteMode.Ignore,
                 _ => throw new ArgumentOutOfRangeException(nameof(mode)),
             },
+            overwriteWhere?.CloneHandle(),
             [.. fields.Select(static f => f.Column)], [.. fields.Select(Iceberg.TransformText)], [.. fields.Select(static f => f.Name)],
             properties, CloudOptions.ToCloudArgs(cloudOptions));
     }
@@ -88,9 +98,9 @@ public enum IcebergSaveMode
 {
     /// <summary>Adds the rows to the table.</summary>
     Append,
-    /// <summary>Replaces the table's rows (with <c>overwriteWhere</c>, those it matches). Not written yet.</summary>
+    /// <summary>Replaces the table's rows (with <c>overwriteWhere</c>, those it matches).</summary>
     Overwrite,
-    /// <summary>Replaces the partitions the rows fall into. Not written yet.</summary>
+    /// <summary>Replaces the partitions the rows fall into (of the table's current partitioning).</summary>
     OverwritePartitions,
     /// <summary>Refuses to write.</summary>
     ErrorIfExists,
