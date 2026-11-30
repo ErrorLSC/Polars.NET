@@ -1,0 +1,147 @@
+using Kaminari.Seseragi.Lakehouse.Iceberg;
+using Polars.CSharp;
+using Polars.Integration.Tests.Fixtures;
+using static Polars.CSharp.Polars;
+
+namespace Polars.Integration.Tests.Iceberg;
+
+/// <summary>
+/// Writes through Apache Iceberg's REST catalog test server by <see cref="IcebergRestCatalog"/>: tables made with their
+/// rows in one commit (staged), appends, overwrites and deletes committed through the catalog, read by Spark (4.1,
+/// Iceberg 1.12) through the catalog and by pyiceberg; Spark's changes to our tables and ours to Spark's; writes that
+/// fail leave no table; concurrent writers all land.
+/// </summary>
+[Trait("Iceberg", "Rest")]
+public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<IcebergRestFixture>
+{
+    private sealed record Row(long id, string s, string part);
+
+    private IcebergRestCatalog Catalog() => new(rest.Url);
+
+    private static string[] Ours(IcebergRestCatalog catalog, string ns, string table)
+    {
+        using DataFrame read = catalog.ReadTable([ns], table);
+        using DataFrame sorted = read.Sort(Col("id"));
+        return [.. Enumerable.Range(0, (int)sorted.Height).Select(i => $"{sorted["id"].ToArray<long>()[i]}|{sorted["s"].ToArray<string>()[i]}|{sorted["part"].ToArray<string>()[i]}")];
+    }
+
+    private string[] Sparks(string ns, string table) => rest.Spark($"Q:SELECT concat_ws('|', CAST(id AS STRING), s, part) FROM rest.{ns}.{table} ORDER BY id")[0];
+
+    private static string[] Operations(IcebergRestCatalog catalog, string ns, string table)
+    {
+        using DataFrame snapshots = catalog.Snapshots([ns], table);
+        return snapshots["operation"].ToArray<string>();
+    }
+
+    [Fact]
+    public void A_write_makes_the_table_with_its_rows_and_every_reader_reads_it()
+    {
+        using IcebergRestCatalog catalog = Catalog();
+        string ns = IcebergRestFixture.NewNamespace();
+        catalog.CreateNamespace([ns]);
+
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x"), new(2, "b", "y")]))
+            catalog.WriteTable([ns], "t", rows, partitionBy: [IcebergPartitionField.Identity("part")]);
+        using (DataFrame more = DataFrame.From<Row>([new(3, "c", "x")])) catalog.WriteTable([ns], "t", more);
+
+        string[] expected = ["1|a|x", "2|b|y", "3|c|x"];
+        Assert.Equal(expected, Ours(catalog, ns, "t"));
+        Assert.Equal(expected, Sparks(ns, "t"));
+        Assert.Equal(3, IcebergOracles.PyicebergRows(catalog.Detail([ns], "t").MetadataLocation!).Length);
+        // The first commit made the table: no empty snapshot before the rows.
+        Assert.Equal(["append", "append"], Operations(catalog, ns, "t"));
+        IcebergTableDetail detail = catalog.Detail([ns], "t");
+        Assert.Equal(["identity(part)"], detail.PartitionBy.Select(p => p.ToString()));
+        Assert.Equal("zstd", detail.Properties["write.parquet.compression-codec"]);
+    }
+
+    [Fact]
+    public void Overwrites_and_deletes_commit_through_the_catalog_and_Spark_goes_on_from_them()
+    {
+        using IcebergRestCatalog catalog = Catalog();
+        string ns = IcebergRestFixture.NewNamespace();
+        rest.Spark($"CREATE NAMESPACE rest.{ns}",
+            $"CREATE TABLE rest.{ns}.t (id BIGINT, s STRING, part STRING) USING iceberg PARTITIONED BY (part) TBLPROPERTIES ('format-version'='2', 'write.delete.mode'='merge-on-read')",
+            $"INSERT INTO rest.{ns}.t SELECT /*+ COALESCE(1) */ * FROM VALUES (1L, 'a', 'x'), (2L, 'b', 'x'), (3L, 'c', 'y'), (4L, 'd', 'z') AS v(id, s, part)",
+            $"DELETE FROM rest.{ns}.t WHERE id = 2");
+
+        catalog.Delete([ns], "t", Col("id") == 1L | Col("id") == 3L);
+        using (DataFrame rows = DataFrame.From<Row>([new(5, "e", "z")])) catalog.WriteTable([ns], "t", rows, IcebergSaveMode.OverwritePartitions);
+        using (DataFrame rows = DataFrame.From<Row>([new(6, "f", "w")])) catalog.WriteTable([ns], "t", rows, IcebergSaveMode.Overwrite, overwriteWhere: Col("part") == "w");
+        Assert.Equal(["5|e|z", "6|f|w"], Ours(catalog, ns, "t"));
+        Assert.Equal(["5|e|z", "6|f|w"], Sparks(ns, "t"));
+        Assert.Equal(["append", "delete", "delete", "overwrite", "overwrite"], Operations(catalog, ns, "t"));
+
+        rest.Spark($"DELETE FROM rest.{ns}.t WHERE id = 5", $"INSERT INTO rest.{ns}.t VALUES (7L, 'g', 'x')");
+        Assert.Equal(["6|f|w", "7|g|x"], Ours(catalog, ns, "t"));
+        using (DataFrame rows = DataFrame.From<Row>([new(8, "h", "v")])) catalog.WriteTable([ns], "t", rows, IcebergSaveMode.Overwrite);
+        Assert.Equal(["8|h|v"], Sparks(ns, "t"));
+    }
+
+    [Fact]
+    public void A_write_that_fails_leaves_no_table_and_one_of_no_rows_makes_it_empty()
+    {
+        using IcebergRestCatalog catalog = Catalog();
+        string ns = IcebergRestFixture.NewNamespace();
+        catalog.CreateNamespace([ns]);
+
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x"), new(2, "b", "y")]))
+        {
+            Assert.Throws<IcebergException>(() => catalog.WriteTable([ns], "t", rows, IcebergSaveMode.Overwrite, overwriteWhere: Col("part") == "x"));
+            Assert.False(catalog.TableExists([ns], "t"));
+        }
+        using (DataFrame none = DataFrame.From<Row>([])) catalog.WriteTable([ns], "empty", none);
+        Assert.True(catalog.TableExists([ns], "empty"));
+        Assert.Equal(0, catalog.Detail([ns], "empty").SnapshotCount);
+        Assert.Empty(Sparks(ns, "empty"));
+
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x")]))
+        {
+            catalog.WriteTable([ns], "empty", rows);
+            Assert.Contains("has a table", Assert.Throws<IcebergException>(() => catalog.WriteTable([ns], "empty", rows, IcebergSaveMode.ErrorIfExists)).Message);
+            catalog.WriteTable([ns], "empty", rows, IcebergSaveMode.Ignore);
+        }
+        Assert.Equal(["1|a|x"], Ours(catalog, ns, "empty"));
+    }
+
+    [Fact]
+    public async Task Concurrent_appends_through_the_catalog_all_land()
+    {
+        using IcebergRestCatalog catalog = Catalog();
+        string ns = IcebergRestFixture.NewNamespace();
+        catalog.CreateNamespace([ns]);
+        catalog.CreateTable([ns], "t", PolarsSchema.From<Row>(), properties: new Dictionary<string, string>
+        {
+            ["commit.retry.num-retries"] = "40", ["commit.retry.min-wait-ms"] = "5", ["commit.retry.max-wait-ms"] = "200",
+        });
+
+        using var start = new Barrier(6);
+        await Task.WhenAll(Enumerable.Range(0, 6).Select(w => Task.Run(() =>
+        {
+            start.SignalAndWait();
+            using DataFrame rows = DataFrame.From<Row>([new(w, "s", "x")]);
+            catalog.WriteTable([ns], "t", rows);
+        })));
+
+        Assert.Equal(6, Ours(catalog, ns, "t").Length);
+        Assert.Equal(6, Operations(catalog, ns, "t").Length);
+        Assert.Equal(6, Sparks(ns, "t").Length);
+    }
+
+    [Fact]
+    public void Files_go_where_the_tables_properties_place_them()
+    {
+        using IcebergRestCatalog catalog = Catalog();
+        string ns = IcebergRestFixture.NewNamespace();
+        catalog.CreateNamespace([ns]);
+        string data = Path.Combine(rest.Warehouse, ns, "elsewhere");
+        catalog.CreateTable([ns], "t", PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("part")],
+            new Dictionary<string, string> { ["write.data.path"] = data, ["write.object-storage.enabled"] = "true" });
+
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x")])) catalog.WriteTable([ns], "t", rows);
+
+        string file = Assert.Single(Directory.GetFiles(data, "*.parquet", SearchOption.AllDirectories));
+        Assert.Matches(@"[01]{4}/[01]{4}/[01]{4}/[01]{8}/" + ns + "/t/part=x/[^/]+\\.parquet$", file);
+        Assert.Equal(["1|a|x"], Sparks(ns, "t"));
+    }
+}

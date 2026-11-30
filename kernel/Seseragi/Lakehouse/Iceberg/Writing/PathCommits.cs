@@ -87,61 +87,86 @@ internal static class PathCommits
     /// <returns>The snapshot committed, or null when there was nothing to commit.</returns>
     /// <exception cref="IcebergException">The commit failed: other writers committed first every time it was tried, or
     /// the table changed into one this writer does not commit to.</exception>
-    public static Snapshot? Append(IWritableFileSystem fileSystem, PathTable table, string location, IReadOnlyList<ContentFile> files) =>
-        files.Count == 0 ? null : Commit(fileSystem, table, location, new SnapshotChange { Added = files });
+    public static Snapshot? Append(IWritableFileSystem fileSystem, PathTable table, string location, IReadOnlyList<ContentFile> files,
+        IWritableFileSystem? filesStore = null) =>
+        files.Count == 0 ? null : Commit(fileSystem, table, location, new SnapshotChange { Added = files }, filesStore);
 
     /// <summary>
-    /// Commits <paramref name="change"/> as one snapshot on <c>main</c>, as Java's library lays it out: a new manifest of
-    /// the files added first in the manifest list, then the current snapshot's manifests in their order, each that
-    /// holds a removed file rewritten in its place (the removed entries <c>DELETED</c> with their sequence numbers, the
-    /// others <c>EXISTING</c>), a manifest with no live file left out. Each attempt chooses the removed files on the
-    /// table as it finds it; a later attempt (another writer committed first) checks the change still holds there.
+    /// Commits <paramref name="change"/> to the table at a path (see <see cref="Commit(ICommitTarget, IWritableFileSystem, TableLocations, SnapshotChange)"/>):
+    /// its next metadata file created only if no other writer created it first.
     /// </summary>
+    /// <param name="fileSystem">The table's storage (rooted at its location).</param>
+    /// <param name="table">The table as the change was made on (stays the caller's).</param>
+    /// <param name="location">Where the table was opened.</param>
+    /// <param name="change">The change.</param>
+    /// <param name="filesStore">The storage rooted at <see cref="TableLocations.Root"/>, when the table's properties place
+    /// its files outside its location; null for <paramref name="fileSystem"/>.</param>
+    public static Snapshot Commit(IWritableFileSystem fileSystem, PathTable table, string location, SnapshotChange change, IWritableFileSystem? filesStore = null)
+    {
+        TableLocations locations = TableLocations.Of(table.Metadata);
+        if (filesStore is null && !SameLocation(locations.Root, table.Metadata.Location))
+            throw new InvalidOperationException($"The table at {location} places its files under {locations.Root}: give the storage rooted there.");
+        using var target = new PathTarget(fileSystem, table, location);
+        return Commit(target, filesStore ?? fileSystem, locations, change);
+    }
+
+    /// <summary>
+    /// Commits <paramref name="change"/> as one snapshot on <c>main</c> of <paramref name="target"/>, as Java's library
+    /// lays it out: a new manifest of the files added first in the manifest list, then the current snapshot's
+    /// manifests in their order, each that holds a removed file rewritten in its place (the removed entries
+    /// <c>DELETED</c> with their sequence numbers, the others <c>EXISTING</c>), a manifest with no live file left out.
+    /// Each attempt chooses the removed files on the table as it finds it; one another writer beat is made again on the
+    /// table as it is then (<c>commit.retry.*</c>), after checking the change still holds there.
+    /// </summary>
+    /// <param name="target">The table, as the change was made on.</param>
+    /// <param name="files">The storage of the table's files, rooted at <see cref="TableLocations.Root"/>.</param>
+    /// <param name="locations">Where the table's new files go.</param>
+    /// <param name="change">The change.</param>
     /// <returns>The snapshot committed.</returns>
-    /// <remarks>The tables read again for later attempts are disposed here; <paramref name="table"/> stays the caller's.</remarks>
     /// <exception cref="IcebergCommitConflictException">Another writer's commit conflicts with the change (see
     /// <see cref="SnapshotChange"/>): the change is to be made again on the table as it is now.</exception>
+    /// <exception cref="IcebergCommitStateUnknownException">Whether the catalog committed is not known: the files written are
+    /// kept (they may be the table's).</exception>
     /// <exception cref="IcebergException">The commit failed: other writers committed first every time it was tried, or
     /// the table changed into one this writer does not commit to.</exception>
-    public static Snapshot Commit(IWritableFileSystem fileSystem, PathTable table, string location, SnapshotChange change)
+    public static Snapshot Commit(ICommitTarget target, IWritableFileSystem files, TableLocations locations, SnapshotChange change)
     {
-        TableMetadata m = table.Metadata;
+        TableMetadata m = target.Metadata;
         IcebergSchema schema = m.CurrentSchema;
         PartitionSpec spec = m.Spec(m.DefaultSpecId);
-        IReadOnlyList<ContentFile> files = change.Added;
+        IReadOnlyList<ContentFile> added = change.Added;
         long snapshotId = NewSnapshotId(m);
         string commitId = Guid.NewGuid().ToString();
-        string tableRoot = m.Location.TrimEnd('/');
+        string name = target.Name;
         List<string> ours = [], attemptFiles = []; // the commit's manifest of added files; an attempt's list and rewritten manifests
-        PathTable current = table;
         try
         {
-            ManifestFile? added = null;
-            if (files.Count > 0)
+            ManifestFile? addedManifest = null;
+            if (added.Count > 0)
             {
-                string manifestRelative = $"metadata/{commitId}-m0.avro";
-                ours.Add(manifestRelative);
-                long manifestLength = ManifestWriter.WriteManifest(fileSystem, manifestRelative, schema, spec,
-                    [.. files.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, null, null, f))]);
+                string location = locations.MetadataFile($"{commitId}-m0.avro");
+                ours.Add(locations.Relative(location));
+                long manifestLength = ManifestWriter.WriteManifest(files, locations.Relative(location), schema, spec,
+                    [.. added.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, null, null, f))]);
                 // Its sequence numbers are the snapshot's, set at each attempt.
-                added = new ManifestFile($"{tableRoot}/{manifestRelative}", manifestLength, spec.SpecId, ManifestContent.Data, 0, 0, snapshotId,
-                    files.Count, 0, 0, files.Sum(static f => f.RecordCount), 0, 0, Summaries(spec, schema, files), null);
+                addedManifest = new ManifestFile(location, manifestLength, spec.SpecId, ManifestContent.Data, 0, 0, snapshotId,
+                    added.Count, 0, 0, added.Sum(static f => f.RecordCount), 0, 0, Summaries(spec, schema, added), null);
             }
             RetryPolicy retry = RetryPolicy.Of(m.Properties);
             for (int attempt = 1; ; attempt++)
             {
-                TableMetadata now = current.Metadata;
+                TableMetadata now = target.Metadata;
                 if (now.CurrentSchemaId != m.CurrentSchemaId || now.DefaultSpecId != m.DefaultSpecId)
-                    throw new IcebergException($"The table at {location} changed its schema or partitioning while this write ran; write again.");
+                    throw new IcebergException($"The table {name} changed its schema or partitioning while this write ran; write again.");
                 long sequence = now.LastSequenceNumber + 1;
                 Snapshot? parent = now.CurrentSnapshot;
                 if (parent is not null && parent.ManifestList is null)
-                    throw new IcebergException($"The current snapshot of the table at {location} lists its manifests inline (format version 1); it cannot be written to.");
-                IReadOnlyList<ManifestFile> manifests = parent?.ManifestList is { } list ? ManifestReader.ReadList(fileSystem, Relative(now, list)) : [];
-                if (attempt > 1) Validate(fileSystem, now, change, manifests, location);
+                    throw new IcebergException($"The current snapshot of the table {name} lists its manifests inline (format version 1); it cannot be written to.");
+                IReadOnlyList<ManifestFile> manifests = parent?.ManifestList is { } list ? ManifestReader.ReadList(files, locations.Relative(list)) : [];
+                if (attempt > 1) Validate(files, locations, now, change, manifests, name);
 
                 // The manifests of this attempt: the current ones kept, rewritten without the removed files, or left out.
-                List<ManifestFile> listed = added is null ? [] : [added with { SequenceNumber = sequence, MinSequenceNumber = sequence }];
+                List<ManifestFile> listed = addedManifest is null ? [] : [addedManifest with { SequenceNumber = sequence, MinSequenceNumber = sequence }];
                 List<ContentFile> removed = [];
                 int kept = 0, rewritten = 0;
                 foreach (ManifestFile manifest in manifests)
@@ -154,7 +179,7 @@ internal static class PathCommits
                         kept++;
                         continue;
                     }
-                    IReadOnlyList<ContentFile> entries = ManifestReader.ReadEntries(fileSystem, manifest);
+                    IReadOnlyList<ContentFile> entries = ManifestReader.ReadEntries(files, manifest with { Path = locations.Relative(manifest.Path) });
                     List<ContentFile> live = [.. entries.Where(static e => e.Status != EntryStatus.Deleted)];
                     List<ContentFile> gone = [.. live.Where(change.Removes)];
                     if (gone.Count == 0)
@@ -163,49 +188,37 @@ internal static class PathCommits
                         kept++;
                         continue;
                     }
-                    string relative = $"metadata/{Guid.NewGuid()}-m{rewritten + 1}.avro";
-                    attemptFiles.Add(relative);
-                    listed.Add(Rewrite(fileSystem, now, manifest, relative, live, gone, snapshotId, sequence));
+                    string location = locations.MetadataFile($"{Guid.NewGuid()}-m{rewritten + 1}.avro");
+                    attemptFiles.Add(locations.Relative(location));
+                    listed.Add(Rewrite(files, locations, now, manifest, location, live, gone, snapshotId, sequence));
                     removed.AddRange(gone);
                     rewritten++;
                 }
                 if (change.Required is { } required && removed.Count < required.Count)
-                    throw new IcebergCommitConflictException($"A file this change removes is no longer in the table at {location}: another writer removed it.");
+                    throw new IcebergCommitConflictException($"A file this change removes is no longer in the table {name}: another writer removed it.");
 
-                string listRelative = $"metadata/snap-{snapshotId}-{attempt}-{commitId}.avro";
-                attemptFiles.Add(listRelative);
-                ManifestWriter.WriteList(fileSystem, listRelative, snapshotId, parent?.SnapshotId, sequence, listed);
+                string listLocation = locations.MetadataFile($"snap-{snapshotId}-{attempt}-{commitId}.avro");
+                attemptFiles.Add(locations.Relative(listLocation));
+                ManifestWriter.WriteList(files, locations.Relative(listLocation), snapshotId, parent?.SnapshotId, sequence, listed);
 
                 long timestamp = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), now.LastUpdatedMs);
-                var snapshot = new Snapshot(snapshotId, parent?.SnapshotId, sequence, timestamp, $"{tableRoot}/{listRelative}", null,
-                    Summary(parent, change, removed, (added is null ? 0 : 1) + rewritten, kept, rewritten), schema.SchemaId, null, null);
-                string previous = $"{now.Location.TrimEnd('/')}/{PathTables.MetadataPath(current.Version)}";
-                using NativeBufferWriter json = MetadataJson.Commit(current.Text, new SnapshotCommit(snapshot, previous, now.LastUpdatedMs), PreviousVersionsMax(now));
-                if (fileSystem.TryCreate(PathTables.MetadataPath(current.Version + 1), json.WrittenMemory))
-                {
-                    PathTables.WriteHint(fileSystem, current.Version + 1);
-                    return snapshot;
-                }
-                // Another writer committed this version first: this attempt's list and rewritten manifests are not the table's.
-                foreach (string file in attemptFiles) fileSystem.Delete(file);
+                var snapshot = new Snapshot(snapshotId, parent?.SnapshotId, sequence, timestamp, listLocation, null,
+                    Summary(parent, change, removed, (addedManifest is null ? 0 : 1) + rewritten, kept, rewritten), schema.SchemaId, null, null);
+                if (target.TryCommit(snapshot)) return snapshot;
+                // Another writer committed first: this attempt's list and rewritten manifests are not the table's.
+                foreach (string file in attemptFiles) files.Delete(file);
                 attemptFiles.Clear();
                 if (attempt > retry.Retries)
-                    throw new IcebergException($"The commit to the table at {location} failed {attempt} times: other writers committed first each time.");
+                    throw new IcebergException($"The commit to the table {name} failed {attempt} times: other writers committed first each time.");
                 Thread.Sleep(retry.Wait(attempt));
-                PathTable again = Load(fileSystem, location) ?? throw new IcebergException($"The table at {location} is gone.");
-                if (!ReferenceEquals(current, table)) current.Dispose();
-                current = again;
+                target.Refresh();
             }
         }
-        catch
+        catch (Exception e) when (e is not IcebergCommitStateUnknownException)
         {
             // Nothing of this commit is the table's yet: its manifests and lists go.
-            foreach (string file in ours.Concat(attemptFiles)) fileSystem.Delete(file);
+            foreach (string file in ours.Concat(attemptFiles)) files.Delete(file);
             throw;
-        }
-        finally
-        {
-            if (!ReferenceEquals(current, table)) current.Dispose();
         }
     }
 
@@ -213,7 +226,7 @@ internal static class PathCommits
     /// A manifest written again without <paramref name="gone"/>: those entries <c>DELETED</c> by this snapshot, the
     /// other live ones <c>EXISTING</c>, each with its sequence numbers and the snapshot that added it.
     /// </summary>
-    private static ManifestFile Rewrite(IWritableFileSystem fileSystem, TableMetadata m, ManifestFile manifest, string relative,
+    private static ManifestFile Rewrite(IWritableFileSystem files, TableLocations locations, TableMetadata m, ManifestFile manifest, string location,
         List<ContentFile> live, List<ContentFile> gone, long snapshotId, long sequence)
     {
         HashSet<ContentFile> removed = new(gone, ReferenceEqualityComparer.Instance);
@@ -230,8 +243,8 @@ internal static class PathCommits
             existing.Add(f);
         }
         PartitionSpec spec = m.Spec(manifest.SpecId);
-        long length = ManifestWriter.WriteManifest(fileSystem, relative, m.CurrentSchema, spec, entries);
-        return new ManifestFile($"{m.Location.TrimEnd('/')}/{relative}", length, manifest.SpecId, ManifestContent.Data, sequence,
+        long length = ManifestWriter.WriteManifest(files, locations.Relative(location), m.CurrentSchema, spec, entries);
+        return new ManifestFile(location, length, manifest.SpecId, ManifestContent.Data, sequence,
             existing.Count == 0 ? sequence : existing.Min(static f => f.DataSequenceNumber), snapshotId,
             0, existing.Count, gone.Count, 0, existing.Sum(static f => f.RecordCount), gone.Sum(static f => f.RecordCount),
             Summaries(spec, m.CurrentSchema, live), null);
@@ -242,7 +255,8 @@ internal static class PathCommits
     /// since the change's base conflicts with it, nor any delete file another writer added when the change removes
     /// files it read (their rows might have been deleted meanwhile).
     /// </summary>
-    private static void Validate(IFileSystem fileSystem, TableMetadata now, SnapshotChange change, IReadOnlyList<ManifestFile> manifests, string location)
+    private static void Validate(IFileSystem files, TableLocations locations, TableMetadata now, SnapshotChange change, IReadOnlyList<ManifestFile> manifests,
+        string name)
     {
         if (change.ConflictsWith is null && change.Required is null) return;
         // The snapshots committed since the base: the current one's ancestors after it.
@@ -253,26 +267,19 @@ internal static class PathCommits
         foreach (ManifestFile manifest in manifests)
         {
             if (manifest.AddedSnapshotId is long by && !newer.Contains(by)) continue;
-            foreach (ContentFile f in ManifestReader.ReadEntries(fileSystem, manifest))
+            foreach (ContentFile f in ManifestReader.ReadEntries(files, manifest with { Path = locations.Relative(manifest.Path) }))
             {
                 if (f.Status == EntryStatus.Deleted || f.SnapshotId is not long id || !newer.Contains(id)) continue;
                 if (f.Content == FileContent.Data && change.ConflictsWith?.Invoke(f) == true)
-                    throw new IcebergCommitConflictException($"Another writer added a data file to the table at {location} that may hold rows this change "
+                    throw new IcebergCommitConflictException($"Another writer added a data file to the table {name} that may hold rows this change "
                                                              + $"is for ({f.FilePath}).");
                 if (f.Content != FileContent.Data && change.Required is { Count: > 0 })
-                    throw new IcebergCommitConflictException($"Another writer added deletes to the table at {location} while this change rewrote its files.");
+                    throw new IcebergCommitConflictException($"Another writer added deletes to the table {name} while this change rewrote its files.");
             }
         }
     }
 
-    /// <summary>A file path the metadata names, relative to the table's root.</summary>
-    private static string Relative(TableMetadata metadata, string path)
-    {
-        string root = metadata.Location.TrimEnd('/') + "/";
-        return path.StartsWith(root, StringComparison.Ordinal) ? path[root.Length..] : path;
-    }
-
-    private static int PreviousVersionsMax(TableMetadata m) =>
+    internal static int PreviousVersionsMax(TableMetadata m) =>
         m.Properties.TryGetValue("write.metadata.previous-versions-max", out string? v) && int.TryParse(v, NumberStyles.None, CultureInfo.InvariantCulture, out int n)
             ? n
             : MetadataJson.DefaultPreviousVersionsMax;
@@ -473,3 +480,64 @@ internal sealed record SnapshotChange
 
 /// <summary>Another writer's commit conflicts with a change being committed: the change is to be made again on the table as it is now.</summary>
 internal sealed class IcebergCommitConflictException(string message) : IcebergException(message);
+
+/// <summary>
+/// The table a snapshot is committed to: its metadata as an attempt finds it, and how a snapshot made on that
+/// metadata becomes the table's (a path's next metadata file, a catalog's commit).
+/// </summary>
+internal interface ICommitTarget : IDisposable
+{
+    /// <summary>The table, as messages name it.</summary>
+    string Name { get; }
+
+    /// <summary>The table's metadata as the current attempt finds it.</summary>
+    TableMetadata Metadata { get; }
+
+    /// <summary>
+    /// Makes <paramref name="snapshot"/> (made on <see cref="Metadata"/>; its parent the current snapshot) the table's
+    /// current one: false when another writer committed first (<see cref="Refresh"/> then reads the table as it is).
+    /// </summary>
+    /// <exception cref="IcebergCommitStateUnknownException">Whether the commit took is not known.</exception>
+    bool TryCommit(Snapshot snapshot);
+
+    /// <summary>Reads the table as it is now.</summary>
+    void Refresh();
+}
+
+/// <summary>A table at a path as a commit target: its next metadata file (<c>vN.metadata.json</c>) created only if no other writer created it first.</summary>
+internal sealed class PathTarget(IWritableFileSystem fileSystem, PathTable table, string location) : ICommitTarget
+{
+    private readonly PathTable _given = table;
+    private PathTable _current = table;
+
+    public string Name => $"at {location}";
+
+    public TableMetadata Metadata => _current.Metadata;
+
+    public bool TryCommit(Snapshot snapshot)
+    {
+        TableMetadata now = _current.Metadata;
+        string previous = $"{now.Location.TrimEnd('/')}/{PathTables.MetadataPath(_current.Version)}";
+        using NativeBufferWriter json = MetadataJson.Commit(_current.Text, new SnapshotCommit(snapshot, previous, now.LastUpdatedMs), PathCommits.PreviousVersionsMax(now));
+        if (!fileSystem.TryCreate(PathTables.MetadataPath(_current.Version + 1), json.WrittenMemory)) return false;
+        PathTables.WriteHint(fileSystem, _current.Version + 1);
+        return true;
+    }
+
+    public void Refresh()
+    {
+        PathTable again = PathCommits.Load(fileSystem, location) ?? throw new IcebergException($"The table at {location} is gone.");
+        if (!ReferenceEquals(_current, _given)) _current.Dispose();
+        _current = again;
+    }
+
+    /// <summary>Disposes the tables read again; the one given stays its owner's.</summary>
+    public void Dispose()
+    {
+        if (!ReferenceEquals(_current, _given)) _current.Dispose();
+    }
+}
+
+/// <summary>Whether a catalog committed a change is not known (it answered 5xx, or not at all): the files written are kept.</summary>
+internal sealed class IcebergCommitStateUnknownException(string message, Exception? inner = null) : IcebergException(message, inner);
+

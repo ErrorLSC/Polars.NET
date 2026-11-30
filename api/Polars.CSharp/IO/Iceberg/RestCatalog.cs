@@ -174,6 +174,93 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
         return lf.CollectEagerRead();
     }
 
+    /// <summary>
+    /// Creates an empty table of format version 2 in the catalog, as <see cref="Iceberg.CreateTable"/> creates one at a
+    /// path (the same types, partition fields and properties); the catalog numbers its fields and chooses its location
+    /// unless <paramref name="location"/> is given.
+    /// </summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="schema">The columns of the table.</param>
+    /// <param name="partitionBy">The partition fields, in order; none when null.</param>
+    /// <param name="properties">Table properties.</param>
+    /// <param name="location">Where the table is kept; null for the catalog's choice.</param>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">A column's type has no Iceberg type, or the
+    /// partitioning or a property is not valid.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Catalog.CatalogException">A table of that name exists (409), the
+    /// namespace does not (404), or the catalog refused it otherwise.</exception>
+    public void CreateTable(string[] ns, string table, IntoSchema schema, IEnumerable<IcebergPartitionField>? partitionBy = null,
+        IReadOnlyDictionary<string, string>? properties = null, string? location = null)
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        IcebergPartitionField[] fields = [.. partitionBy ?? []];
+        try
+        {
+            _handle.CreateTable(ns, table, schema.Consume().Handle, [.. fields.Select(static f => f.Column)], [.. fields.Select(Iceberg.TransformText)],
+                [.. fields.Select(static f => f.Name)], properties, location);
+        }
+        finally
+        {
+            schema.DisposeTempSchema();
+        }
+    }
+
+    /// <summary>
+    /// Writes the rows to a table of the catalog as <see cref="LazyFrame.SinkIceberg"/> writes them to one at a path
+    /// (the same save modes, <paramref name="overwriteWhere"/>, alignment and refusals): the files are written to the
+    /// table's locations (<c>write.data.path</c>, <c>write.metadata.path</c>, the object-storage layout) with the
+    /// credentials the catalog vends, and the snapshot committed through the catalog, made again on the table as it is
+    /// then when another writer committed first. A table the catalog does not have is staged and made by the commit,
+    /// so that it is there with its rows or not at all. A commit the catalog answered with a server error (or not at
+    /// all) may have taken: the files are kept and the exception says so.
+    /// </summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="rows">The rows.</param>
+    /// <param name="mode">What to do with a table that is there.</param>
+    /// <param name="overwriteWhere">With <see cref="IcebergSaveMode.Overwrite"/>, the rows replaced; null replaces every row.</param>
+    /// <param name="partitionBy">The partition fields of a table this write creates; for one that is there, its own (or null).</param>
+    /// <param name="properties">The properties of a table this write creates.</param>
+    /// <param name="cloudOptions">Storage settings under the catalog's.</param>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is there (ErrorIfExists), the rows do
+    /// not fit it, or the commit failed.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Catalog.CatalogException">The catalog refused it otherwise or could not be reached.</exception>
+    public void SinkTable(string[] ns, string table, LazyFrame rows, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
+        IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null, CloudOptions? cloudOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        IcebergPartitionField[] fields = [.. partitionBy ?? []];
+        _handle.Write(ns, table, rows.CloneHandle(), LazyFrame.KernelMode(mode), overwriteWhere?.CloneHandle(), [.. fields.Select(static f => f.Column)],
+            [.. fields.Select(Iceberg.TransformText)], [.. fields.Select(static f => f.Name)], properties, CloudOptions.ToCloudArgs(cloudOptions));
+    }
+
+    /// <summary>Writes the frame's rows to a table of the catalog, as <see cref="SinkTable"/> writes them.</summary>
+    /// <inheritdoc cref="SinkTable"/>
+    public void WriteTable(string[] ns, string table, DataFrame rows, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
+        IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null, CloudOptions? cloudOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        using LazyFrame lf = rows.Lazy();
+        SinkTable(ns, table, lf, mode, overwriteWhere, partitionBy, properties, cloudOptions);
+    }
+
+    /// <summary>
+    /// Deletes the rows of a table of the catalog that <paramref name="predicate"/> matches, as <see cref="Iceberg.Delete"/>
+    /// deletes them from one at a path (copy-on-write, one snapshot committed through the catalog; none when no row matches).
+    /// </summary>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">The catalog has no such table.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The commit failed.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Catalog.CatalogException">The catalog refused it otherwise or could not be reached.</exception>
+    public void Delete(string[] ns, string table, Expr predicate, CloudOptions? cloudOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        _handle.Delete(ns, table, predicate.CloneHandle(), CloudOptions.ToCloudArgs(cloudOptions));
+    }
+
+    /// <summary>The snapshots of a table of the catalog, as <see cref="Iceberg.Snapshots"/> lists them.</summary>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">The catalog has no such table.</exception>
+    public DataFrame Snapshots(string[] ns, string table) => new(_handle.Snapshots(ns, table));
+
     /// <summary>Closes the catalog: later calls throw <see cref="ObjectDisposedException"/>.</summary>
     public void Dispose() => _handle.Dispose();
 }

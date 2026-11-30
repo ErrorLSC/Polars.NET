@@ -134,6 +134,33 @@ public sealed class PolarisFixture : IAsyncLifetime
         PartsJan2Files = written.RootElement.GetProperty("parts_jan2_files").GetInt32();
     }
 
+    /// <summary>
+    /// The credentials of a new principal that may list namespaces and tables and read them, but not write them (a
+    /// principal role of a catalog role with the read privileges only).
+    /// </summary>
+    public async Task<IcebergRestCredentials> ReaderAsync()
+    {
+        using HttpClient http = await AdminAsync();
+        string name = $"reader{Guid.NewGuid():N}"[..14];
+        async Task<string> Send(HttpMethod method, string path, string json)
+        {
+            using var request = new HttpRequestMessage(method, $"{Root}/api/management/v1/{path}") { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+            using HttpResponseMessage response = await http.SendAsync(request);
+            string body = await response.Content.ReadAsStringAsync();
+            if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"{method} {path}: {(int)response.StatusCode} {body}");
+            return body;
+        }
+        using JsonDocument principal = JsonDocument.Parse(await Send(HttpMethod.Post, "principals", $$$"""{"principal": {"name": "{{{name}}}"}}"""));
+        await Send(HttpMethod.Post, "principal-roles", $$$"""{"principalRole": {"name": "{{{name}}}"}}""");
+        await Send(HttpMethod.Put, $"principals/{name}/principal-roles", $$$"""{"principalRole": {"name": "{{{name}}}"}}""");
+        await Send(HttpMethod.Post, $"catalogs/{Warehouse}/catalog-roles", $$$"""{"catalogRole": {"name": "{{{name}}}"}}""");
+        foreach (string privilege in (string[])["NAMESPACE_LIST", "NAMESPACE_READ_PROPERTIES", "TABLE_LIST", "TABLE_READ_PROPERTIES", "TABLE_READ_DATA"])
+            await Send(HttpMethod.Put, $"catalogs/{Warehouse}/catalog-roles/{name}/grants", $$$"""{"grant": {"type": "catalog", "privilege": "{{{privilege}}}"}}""");
+        await Send(HttpMethod.Put, $"principal-roles/{name}/catalog-roles/{Warehouse}", $$$"""{"catalogRole": {"name": "{{{name}}}"}}""");
+        JsonElement credentials = principal.RootElement.GetProperty("credentials");
+        return IcebergRestCredentials.OAuth2(credentials.GetProperty("clientId").GetString()!, credentials.GetProperty("clientSecret").GetString()!, "PRINCIPAL_ROLE:ALL");
+    }
+
     /// <summary>A client with a token of the root principal.</summary>
     private async Task<HttpClient> AdminAsync()
     {

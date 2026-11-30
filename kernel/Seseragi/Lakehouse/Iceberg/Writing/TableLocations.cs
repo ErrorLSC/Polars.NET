@@ -1,0 +1,134 @@
+using System.Text;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
+
+namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+
+/// <summary>
+/// Where a table's new files go, as Iceberg's Java library places them (<c>LocationProviders</c>, 1.12): data files
+/// under <c>write.data.path</c> (else <c>{location}/data</c>), in their partition's directory; with
+/// <c>write.object-storage.enabled</c> under 20 bits of a murmur3 hash of their name first (four directories, so
+/// that object stores spread them), the table's namespace and name after the hash when the data path lies outside the
+/// table's location; manifests and manifest lists under <c>write.metadata.path</c> (else <c>{location}/metadata</c>).
+/// The files are written through a store rooted at the deepest directory holding all three (<see cref="Root"/>).
+/// </summary>
+internal sealed class TableLocations
+{
+    private readonly bool _objectStore, _partitionPaths;
+    private readonly string? _context;
+
+    private TableLocations(string table, string data, string metadata, bool objectStore, bool partitionPaths)
+    {
+        (Table, Data, Metadata, _objectStore, _partitionPaths) = (table, data, metadata, objectStore, partitionPaths);
+        // Outside the table's location, a hash alone would mix the files of tables: its namespace and name follow it.
+        if (objectStore && !Under(Plain(data), Plain(table)))
+        {
+            string[] parts = Plain(table).Split('/', StringSplitOptions.RemoveEmptyEntries);
+            _context = parts.Length >= 2 ? $"{parts[^2]}/{parts[^1]}" : parts.LastOrDefault();
+        }
+        Root = CommonRoot(table, [data, metadata]);
+    }
+
+    /// <summary>The table's location (no trailing slash), as its metadata names it.</summary>
+    public string Table { get; }
+
+    /// <summary>The directory data files go under.</summary>
+    public string Data { get; }
+
+    /// <summary>The directory manifests and manifest lists go under.</summary>
+    public string Metadata { get; }
+
+    /// <summary>The deepest directory holding the table's location, its data and its metadata: the store's root.</summary>
+    public string Root { get; }
+
+    /// <summary>The locations of a table's new files, from its location and properties.</summary>
+    /// <exception cref="IcebergException">A property names a place this writer does not write to (a deprecated one, or
+    /// another bucket than the table's).</exception>
+    public static TableLocations Of(TableMetadata m)
+    {
+        IReadOnlyDictionary<string, string> p = m.Properties;
+        string table = m.Location.TrimEnd('/');
+        foreach (string deprecated in (string[])["write.object-storage.path", "write.folder-storage.path"])
+        {
+            if (p.ContainsKey(deprecated))
+                throw new IcebergException($"The table's property {deprecated} is deprecated (Iceberg's Java library refuses it too): set write.data.path instead.");
+        }
+        string data = p.TryGetValue("write.data.path", out string? d) && !string.IsNullOrWhiteSpace(d) ? d.Trim().TrimEnd('/') : table + "/data";
+        string metadata = p.TryGetValue("write.metadata.path", out string? md) && !string.IsNullOrWhiteSpace(md) ? md.Trim().TrimEnd('/') : table + "/metadata";
+        bool objectStore = p.TryGetValue("write.object-storage.enabled", out string? o) && o.Trim().Equals("true", StringComparison.OrdinalIgnoreCase);
+        bool partitionPaths = !(p.TryGetValue("write.object-storage.partitioned-paths", out string? pp) && pp.Trim().Equals("false", StringComparison.OrdinalIgnoreCase));
+        return new TableLocations(table, data, metadata, objectStore, partitionPaths);
+    }
+
+    /// <summary>
+    /// The location of a new data file: <paramref name="partitionPath"/> (the partition's directory, as
+    /// <c>PartitionSpec.partitionToPath</c> names it; null for an unpartitioned table) and <paramref name="fileName"/>.
+    /// </summary>
+    public string DataFile(string? partitionPath, string fileName)
+    {
+        if (!_objectStore) return partitionPath is null ? $"{Data}/{fileName}" : $"{Data}/{partitionPath}/{fileName}";
+        string name = partitionPath is not null && _partitionPaths ? $"{partitionPath}/{fileName}" : fileName;
+        string hash = Hash(name);
+        if (_context is not null) return $"{Data}/{hash}/{_context}/{name}";
+        return _partitionPaths ? $"{Data}/{hash}/{name}" : $"{Data}/{hash}-{name}";
+    }
+
+    /// <summary>The location of a new manifest or manifest list.</summary>
+    public string MetadataFile(string fileName) => $"{Metadata}/{fileName}";
+
+    /// <summary>A location under <see cref="Root"/>, relative to it (as the store names it).</summary>
+    /// <exception cref="IcebergException">The location is not under the root.</exception>
+    public string Relative(string location)
+    {
+        string plain = Plain(location), root = Plain(Root);
+        return Under(plain, root) ? plain[(root == "/" ? 1 : root.Length + 1)..]
+            : throw new IcebergException($"The file '{location}' lies outside {Root}, where this table's files are written.");
+    }
+
+    /// <summary>A name's directories of entropy: 20 bits of its murmur3 hash (UTF-8), as <c>0101/0110/1001/10110001</c>.</summary>
+    internal static string Hash(string name)
+    {
+        int hash = IcebergBuckets.Hash(Encoding.UTF8.GetBytes(name));
+        string bits = Convert.ToString(hash | int.MinValue, 2)[12..];
+        return $"{bits[..4]}/{bits[4..8]}/{bits[8..12]}/{bits[12..]}";
+    }
+
+    /// <summary>A location without the <c>file:</c> scheme of a local one (Spark's and Java's form of a local path).</summary>
+    private static string Plain(string location)
+    {
+        string l = location.Trim().TrimEnd('/');
+        return l.StartsWith("file:", StringComparison.Ordinal) ? "/" + l["file:".Length..].TrimStart('/') : l;
+    }
+
+    private static bool Under(string path, string directory) => directory == "/"
+        ? path.Length > 1 && path[0] == '/'
+        : path.Length > directory.Length && path.StartsWith(directory, StringComparison.Ordinal) && path[directory.Length] == '/';
+
+    /// <summary>The deepest directory of <paramref name="table"/> holding <paramref name="others"/> too, in the table's form.</summary>
+    /// <exception cref="IcebergException">One lies in another bucket (or under another scheme).</exception>
+    private static string CommonRoot(string table, string[] others)
+    {
+        string root = Plain(table);
+        foreach (string other in others.Select(Plain))
+        {
+            while (root.Length > 0 && other != root && !Under(other, root))
+            {
+                int slash = root.LastIndexOf('/');
+                root = slash <= 0 ? "" : root[..slash];
+            }
+        }
+        // A bucket at least (scheme://bucket), or a local directory.
+        if (Plain(table).Contains("://", StringComparison.Ordinal))
+        {
+            int scheme = root.IndexOf("://", StringComparison.Ordinal);
+            if (scheme < 0 || root.Length <= scheme + 3)
+                throw new IcebergException($"The table at {table} writes its files elsewhere ({string.Join(", ", others)}) than its bucket; this writer "
+                                           + "writes a table's files in one bucket.");
+        }
+        else if (root.Length == 0)
+        {
+            root = "/";
+        }
+        return table.StartsWith("file:", StringComparison.Ordinal) && root.StartsWith('/') ? "file:" + root : root;
+    }
+}

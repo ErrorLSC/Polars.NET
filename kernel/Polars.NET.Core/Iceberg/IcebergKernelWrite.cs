@@ -61,8 +61,7 @@ public static class IcebergKernelWrite
         PartitionSpec spec = NewTables.Spec(table, Partitioning(partitionColumns, partitionTransforms, partitionNames));
         Dictionary<string, string> settings = NewProperties(properties);
 
-        IcebergKernelDml.Table t = Open(location, cloud);
-        using (t.Store as IDisposable)
+        using IcebergKernelDml.Table t = Open(location, cloud);
         {
             PathTables.Create(t.Store, new NewTableMetadata(Guid.NewGuid().ToString(), t.Root, table, lastColumnId, spec, new SortOrder(0, []), settings,
                 DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), location);
@@ -106,8 +105,7 @@ public static class IcebergKernelWrite
             if (overwriteWhere is not null && mode != IcebergKernelWriteMode.Overwrite)
                 throw new ArgumentException($"overwriteWhere replaces rows: it is given with the save mode Overwrite, not {mode}.", nameof(overwriteWhere));
             NewPartitionField[] partitioning = Partitioning(partitionColumns, partitionTransforms, partitionNames);
-            IcebergKernelDml.Table t = Open(location, cloud);
-            using (t.Store as IDisposable)
+            using IcebergKernelDml.Table t = Open(location, cloud);
             {
                 PathTable? table = PathCommits.Load(t.Store, t.Root);
                 try
@@ -130,26 +128,9 @@ public static class IcebergKernelWrite
                         }
                         table = PathCommits.Load(t.Store, t.Root)!;
                     }
-                    TableMetadata m = table.Metadata;
                     owned = null;
-                    List<ContentFile> files = WriteDataFiles(t.Store, m, rows, location, overwriteWhere is null ? null : PolarsWrapper.CloneExpr(overwriteWhere));
-                    try
-                    {
-                        // A table this write created has no rows to replace.
-                        if (created || mode is IcebergKernelWriteMode.Append or IcebergKernelWriteMode.ErrorIfExists or IcebergKernelWriteMode.Ignore)
-                            PathCommits.Append(t.Store, table, t.Root, files);
-                        else if (overwriteWhere is not null)
-                            IcebergKernelDml.ReplaceRows(t, table, overwriteWhere, files, "overwrite");
-                        else if (mode == IcebergKernelWriteMode.Overwrite)
-                            PathCommits.Commit(t.Store, table, t.Root, new SnapshotChange { Operation = "overwrite", Added = files, Removes = static _ => true });
-                        else if (files.Count > 0)
-                            PathCommits.Commit(t.Store, table, t.Root, ReplacePartitions(m, files));
-                    }
-                    catch
-                    {
-                        DeleteDataFiles(t.Store, m, files);
-                        throw;
-                    }
+                    using var target = new PathTarget(t.Store, table, t.Root);
+                    Commit(t, target, rows, created ? IcebergKernelWriteMode.Append : mode, overwriteWhere);
                 }
                 finally
                 {
@@ -181,16 +162,52 @@ public static class IcebergKernelWrite
         try
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(location);
-            IcebergKernelDml.Table t = Open(location, cloud);
-            using (t.Store as IDisposable)
-            {
-                using PathTable table = PathCommits.Load(t.Store, t.Root) ?? throw new IcebergTableNotFoundException($"No Iceberg table is at {location}.");
-                IcebergKernelDml.ReplaceRows(t, table, predicate, [], operation: null);
-            }
+            using IcebergKernelDml.Table t = Open(location, cloud);
+            using PathTable table = PathCommits.Load(t.Store, t.Root) ?? throw new IcebergTableNotFoundException($"No Iceberg table is at {location}.");
+            using var target = new PathTarget(t.Store, table, t.Root);
+            IcebergKernelDml.ReplaceRows(t, target, predicate, [], operation: null);
         }
         finally
         {
             predicate.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Writes <paramref name="rows"/> (consumed) to the table <paramref name="target"/> holds and commits them as
+    /// <paramref name="mode"/> says (Append, ErrorIfExists and Ignore append: the table's existence was dealt with);
+    /// <paramref name="overwriteWhere"/> not consumed. The data files written are removed when the commit fails, unless
+    /// whether it took is not known.
+    /// </summary>
+    internal static void Commit(IcebergKernelDml.Table t, ICommitTarget target, LazyFrameHandle rows, IcebergKernelWriteMode mode, ExprHandle? overwriteWhere)
+    {
+        TableMetadata m = target.Metadata;
+        List<ContentFile> files = WriteDataFiles(t, m, rows, overwriteWhere is null ? null : PolarsWrapper.CloneExpr(overwriteWhere));
+        try
+        {
+            TableLocations locations = TableLocations.Of(m);
+            IWritableFileSystem store = t.Files(locations);
+            if (mode is IcebergKernelWriteMode.Append or IcebergKernelWriteMode.ErrorIfExists or IcebergKernelWriteMode.Ignore)
+            {
+                if (files.Count > 0) PathCommits.Commit(target, store, locations, new SnapshotChange { Added = files });
+            }
+            else if (overwriteWhere is not null)
+            {
+                IcebergKernelDml.ReplaceRows(t, target, overwriteWhere, files, "overwrite");
+            }
+            else if (mode == IcebergKernelWriteMode.Overwrite)
+            {
+                PathCommits.Commit(target, store, locations, new SnapshotChange { Operation = "overwrite", Added = files, Removes = static _ => true });
+            }
+            else if (files.Count > 0)
+            {
+                PathCommits.Commit(target, store, locations, ReplacePartitions(m, files));
+            }
+        }
+        catch (Exception e) when (e is not IcebergCommitStateUnknownException)
+        {
+            DeleteDataFiles(t, m, files);
+            throw;
         }
     }
 
@@ -223,7 +240,7 @@ public static class IcebergKernelWrite
     }
 
     /// <summary>Refuses a definition given for a table that is there and differs from its own.</summary>
-    private static void CheckDefinition(TableMetadata m, NewPartitionField[] partitioning, IReadOnlyDictionary<string, string>? properties, string location)
+    internal static void CheckDefinition(TableMetadata m, NewPartitionField[] partitioning, IReadOnlyDictionary<string, string>? properties, string location)
     {
         if (properties is { Count: > 0 })
             throw new IcebergException($"Table properties are set when a table is created; the table at {location} is there already.");
@@ -244,8 +261,13 @@ public static class IcebergKernelWrite
     /// <paramref name="mustMatch"/> (consumed), a row it does not match (false or null) is refused.
     /// </summary>
     /// <param name="rows">The rows (consumed).</param>
-    internal static List<ContentFile> WriteDataFiles(IWritableFileSystem store, TableMetadata m, LazyFrameHandle rows, string location, ExprHandle? mustMatch)
+    internal static List<ContentFile> WriteDataFiles(IcebergKernelDml.Table t, TableMetadata m, LazyFrameHandle rows, ExprHandle? mustMatch)
     {
+        string location = t.Location;
+        TableLocations locations = TableLocations.Of(m);
+        IWritableFileSystem store = t.Files(locations);
+        // Each file's location, by its path in the store (paths are named one at a time).
+        Dictionary<string, string> locationOf = new(StringComparer.Ordinal);
         IcebergSchema schema = m.CurrentSchema;
         PartitionSpec spec = m.Spec(m.DefaultSpecId);
         int trailing = mustMatch is null ? 0 : 1;
@@ -274,7 +296,7 @@ public static class IcebergKernelWrite
         if (spec.Fields.Count == 0)
         {
             sunk = ManagedSink.Sink<object?>(store, shaped, [], false, exported => WriterSchema(exported, schema),
-                static _ => null, (_, index) => $"data/{index:D5}-0-{writeId}-00001.parquet", options, TargetFileSize(m.Properties), inspect, trailing);
+                static _ => null, (_, index) => Named(null, $"{index:D5}-0-{writeId}-00001.parquet"), options, TargetFileSize(m.Properties), inspect, trailing);
         }
         else
         {
@@ -284,18 +306,17 @@ public static class IcebergKernelWrite
 
             string PathFor(object?[] values, long index)
             {
-                string relative = $"data/{keys.PathOf(values)}/{index:D5}-0-{writeId}-00001.parquet";
+                string relative = Named(keys.PathOf(values), $"{index:D5}-0-{writeId}-00001.parquet");
                 partitionOf[relative] = values;
                 return relative;
             }
         }
-        string prefix = m.Location.TrimEnd('/') + "/";
         List<ContentFile> files = [];
         try
         {
             var config = new MetricsConfig(schema, m.Properties);
             foreach (ManagedSink.Written file in sunk.Files)
-                files.Add(DataFileMetrics.Of(prefix + file.Relative, file.Size, file.Footer.Metadata.Thrift!, schema, config,
+                files.Add(DataFileMetrics.Of(locationOf[file.Relative], file.Size, file.Footer.Metadata.Thrift!, schema, config,
                     partitionOf.GetValueOrDefault(file.Relative) ?? [], spec.SpecId, file.Footer.Exact));
             return files;
         }
@@ -308,14 +329,22 @@ public static class IcebergKernelWrite
         {
             foreach (ManagedSink.Written file in sunk.Files) file.Footer.Dispose();
         }
+
+        // A new data file's path in the store, its location noted.
+        string Named(string? partitionPath, string fileName)
+        {
+            string at = locations.DataFile(partitionPath, fileName), relative = locations.Relative(at);
+            lock (locationOf) locationOf[relative] = at;
+            return relative;
+        }
     }
 
     /// <summary>Removes data files this write made (they are not the table's).</summary>
-    internal static void DeleteDataFiles(IWritableFileSystem store, TableMetadata m, IEnumerable<ContentFile> files)
+    internal static void DeleteDataFiles(IcebergKernelDml.Table t, TableMetadata m, IEnumerable<ContentFile> files)
     {
-        string prefix = m.Location.TrimEnd('/') + "/";
-        foreach (ContentFile file in files)
-            store.Delete(file.FilePath.StartsWith(prefix, StringComparison.Ordinal) ? file.FilePath[prefix.Length..] : file.FilePath);
+        TableLocations locations = TableLocations.Of(m);
+        IWritableFileSystem store = t.Files(locations);
+        foreach (ContentFile file in files) store.Delete(locations.Relative(file.FilePath));
     }
 
     /// <summary>The last column of rows written with overwriteWhere: whether the row matches it.</summary>
@@ -537,7 +566,7 @@ public static class IcebergKernelWrite
         return new IcebergKernelDml.Table(store, opened, cloud, location);
     }
 
-    private static NewPartitionField[] Partitioning(string[]? columns, string[]? transforms, string[]? names)
+    internal static NewPartitionField[] Partitioning(string[]? columns, string[]? transforms, string[]? names)
     {
         int count = columns?.Length ?? 0;
         if ((transforms?.Length ?? 0) != count || (names?.Length ?? 0) != count)
@@ -549,7 +578,7 @@ public static class IcebergKernelWrite
     /// A new table's properties: the given ones, Parquet compressed with ZSTD unless they say otherwise (as Iceberg's
     /// Java library sets it for new tables); <c>format-version</c> taken out (it is the metadata's own field).
     /// </summary>
-    private static Dictionary<string, string> NewProperties(IReadOnlyDictionary<string, string>? given)
+    internal static Dictionary<string, string> NewProperties(IReadOnlyDictionary<string, string>? given)
     {
         Dictionary<string, string> properties = new(StringComparer.Ordinal);
         foreach (var (key, value) in given ?? new Dictionary<string, string>())
@@ -570,7 +599,7 @@ public static class IcebergKernelWrite
     // ------------------------------------------------------------------ types
 
     /// <summary>The columns of a schema as Iceberg fields (ids to be assigned), every one optional.</summary>
-    private static IcebergStruct Columns(SchemaHandle schema)
+    internal static IcebergStruct Columns(SchemaHandle schema)
     {
         ulong count = PolarsWrapper.GetSchemaLen(schema);
         var fields = new IcebergField[count];

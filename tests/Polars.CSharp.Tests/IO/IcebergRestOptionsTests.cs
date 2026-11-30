@@ -192,4 +192,62 @@ public class IcebergRestOptionsTests
         Assert.Null(IcebergRestCatalogHandle.Auth("http://r", null, null, null, null, null, null, null));
         Assert.Throws<ArgumentException>(() => IcebergRestCatalogHandle.Auth("http://r", null, "id", null, null, null, null, null));
     }
+
+    // ------------------------------------------------------------------ writes
+
+    private sealed record Row(long id, string part);
+
+    /// <summary>A catalog that makes a table when asked to stage it (as one without staged creates would): requests recorded.</summary>
+    private sealed class MakesAtOnce(string location) : HttpMessageHandler
+    {
+        public List<string> Requests { get; } = [];
+
+        protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string path = request.RequestUri!.AbsolutePath;
+            lock (Requests) Requests.Add($"{request.Method} {path}");
+            (HttpStatusCode status, string body) = (request.Method.Method, path) switch
+            {
+                (_, "/v1/config") => (HttpStatusCode.OK, """{"defaults": {}, "overrides": {}}"""),
+                ("GET", _) => (HttpStatusCode.NotFound, """{"error": {"message": "no table", "type": "NoSuchTableException", "code": 404}}"""),
+                ("POST", "/v1/namespaces/db/tables") => (HttpStatusCode.OK, Made()),
+                ("DELETE", _) => (HttpStatusCode.NoContent, ""),
+                _ => (HttpStatusCode.BadRequest, """{"error": {"message": "unexpected", "type": "X", "code": 400}}"""),
+            };
+            return new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(Send(request, cancellationToken));
+
+        // An empty table of id and part at the location, as a catalog sends it.
+        private string Made() => $$$"""
+            {"metadata-location": "{{{location}}}/metadata/00000-x.metadata.json", "metadata":
+             {"format-version": 2, "table-uuid": "6d5f1f0e-3f5a-4a52-9f0a-1d2c3b4a5e6f", "location": "{{{location}}}",
+              "last-sequence-number": 0, "last-updated-ms": 1795000000000, "last-column-id": 2, "current-schema-id": 0,
+              "schemas": [{"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "id", "required": false, "type": "long"},
+                {"id": 2, "name": "part", "required": false, "type": "string"}]}],
+              "default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}], "last-partition-id": 999, "properties": {},
+              "current-snapshot-id": -1, "snapshots": []}}
+            """;
+    }
+
+    [Fact]
+    public void A_table_a_catalog_made_at_once_for_a_write_that_fails_is_dropped_again()
+    {
+        using var dir = new Seseragi.Lakehouse.Tests.Iceberg.TempDirectory("iceberg-rest-made-");
+        var server = new MakesAtOnce(dir.Path);
+        var client = new IcebergRestClient("http://rest.test", null, null, new HttpClient(server),
+            new RetrySettings(2, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(2)));
+        using var handle = new IcebergRestCatalogHandle(client);
+        using DataFrame rows = DataFrame.From<Row>([new(1, "y")]);
+        using Expr where = Polars.Col("part") == "x";
+
+        // The rows do not match overwriteWhere: the write fails after the catalog made the table, which is dropped.
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException>(() =>
+            handle.Write(["db"], "t", rows.Lazy().CloneHandle(), IcebergKernelWriteMode.Overwrite, where.CloneHandle(), null, null, null, null, null));
+
+        Assert.Contains("DELETE /v1/namespaces/db/tables/t", server.Requests);
+    }
 }
+

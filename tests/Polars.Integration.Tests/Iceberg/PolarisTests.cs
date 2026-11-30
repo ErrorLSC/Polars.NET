@@ -109,4 +109,36 @@ public class PolarisTests(PolarisFixture polaris) : IClassFixture<PolarisFixture
         using DataFrame sorted = df.Sort(Col("id"));
         return [.. Enumerable.Range(0, (int)sorted.Height).Select(i => $"{sorted["id"][i]}:{sorted["s"][i] ?? "null"}")];
     }
+
+    private sealed record Row(long id, string s);
+
+    [Fact]
+    public async Task Tables_written_through_the_catalog_with_its_credentials_read_back_and_a_reader_may_not_write()
+    {
+        using var catalog = new IcebergRestCatalog(polaris.Url, PolarisFixture.Credentials, PolarisFixture.Warehouse);
+        string ns = PolarisFixture.NewNamespace();
+        catalog.CreateNamespace([ns]);
+
+        // Made with its rows (staged), changed, read back: every file written with the credentials Polaris vends.
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a"), new(2, "b"), new(3, "c")])) catalog.WriteTable([ns], "t", rows);
+        catalog.Delete([ns], "t", Col("id") == 2L);
+        using (DataFrame rows = DataFrame.From<Row>([new(4, "d")])) catalog.WriteTable([ns], "t", rows, IcebergSaveMode.Overwrite, overwriteWhere: Col("id") >= 3L);
+        using (DataFrame read = catalog.ReadTable([ns], "t"))
+        using (DataFrame sorted = read.Sort(Col("id")))
+            Assert.Equal([1L, 4L], sorted["id"].ToArray<long>());
+        using (DataFrame snapshots = catalog.Snapshots([ns], "t"))
+            Assert.Equal(["append", "overwrite", "overwrite"], snapshots["operation"].ToArray<string>());
+        Assert.StartsWith("s3://", catalog.Detail([ns], "t").MetadataLocation);
+
+        // A principal that may read the table reads it, and may not write it.
+        using var reader = new IcebergRestCatalog(polaris.Url, await polaris.ReaderAsync(), PolarisFixture.Warehouse);
+        using (DataFrame read = reader.ReadTable([ns], "t")) Assert.Equal(2, read.Height);
+        using DataFrame more = DataFrame.From<Row>([new(5, "e")]);
+        var refused = Assert.Throws<Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException>(() => reader.WriteTable([ns], "t", more));
+        Assert.Contains("lets this principal read the table but not write it", refused.Message);
+        Assert.Contains("TABLE_WRITE_DATA", refused.Message);
+        Assert.Throws<Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException>(() => reader.Delete([ns], "t", Col("id") == 1L));
+        using (DataFrame read = catalog.ReadTable([ns], "t")) Assert.Equal(2, read.Height);
+    }
 }
+

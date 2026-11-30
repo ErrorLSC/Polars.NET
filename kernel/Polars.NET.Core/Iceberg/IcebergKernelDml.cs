@@ -32,8 +32,38 @@ internal static class IcebergKernelDml
     /// </summary>
     internal sealed record Found(List<ContentFile> Whole, List<ContentFile> Partial, ScalarExpr? Pushed);
 
-    /// <summary>The table's storage, its location as the metadata names it, and the settings to read its data files with.</summary>
-    internal sealed record Table(IWritableFileSystem Store, string Root, CloudArgs Cloud, string Location);
+    /// <summary>
+    /// The table's storage (rooted at its location), that location as the metadata names it, the settings to read and
+    /// write its files with, and the location as the caller named it (for messages); a store rooted elsewhere, for
+    /// files the table's properties place outside its location, is opened when first asked for and disposed with it.
+    /// </summary>
+    internal sealed class Table(IWritableFileSystem store, string root, CloudArgs cloud, string location) : IDisposable
+    {
+        private readonly Dictionary<string, IWritableFileSystem> _others = new(StringComparer.Ordinal);
+
+        public IWritableFileSystem Store => store;
+
+        public string Root => root;
+
+        public CloudArgs Cloud => cloud;
+
+        public string Location => location;
+
+        /// <summary>The storage the table's new files are written through: rooted at <see cref="TableLocations.Root"/>.</summary>
+        public IWritableFileSystem Files(TableLocations locations)
+        {
+            if (PathCommits.SameLocation(locations.Root, root)) return store;
+            if (!_others.TryGetValue(locations.Root, out IWritableFileSystem? other))
+                _others[locations.Root] = other = TableStorage.Open(DeltaKernelScan.Combine("", locations.Root), cloud).Store;
+            return other;
+        }
+
+        public void Dispose()
+        {
+            foreach (IWritableFileSystem other in _others.Values) (other as IDisposable)?.Dispose();
+            (store as IDisposable)?.Dispose();
+        }
+    }
 
     /// <summary>
     /// Finds the files of <paramref name="snapshot"/> that <paramref name="predicate"/> (not consumed) matches rows
@@ -120,55 +150,46 @@ internal static class IcebergKernelDml
     /// </summary>
     /// <returns>The snapshot committed; null when nothing matched and nothing was added (nothing is committed).</returns>
     /// <remarks>The files of <paramref name="added"/> stay the caller's to remove when this throws.</remarks>
-    public static Snapshot? ReplaceRows(Table t, PathTable table, ExprHandle predicate, IReadOnlyList<ContentFile> added, string? operation)
+    public static Snapshot? ReplaceRows(Table t, ICommitTarget target, ExprHandle predicate, IReadOnlyList<ContentFile> added, string? operation)
     {
-        PathTable current = table;
-        try
+        for (int attempt = 1; ; attempt++)
         {
-            for (int attempt = 1; ; attempt++)
+            TableMetadata m = target.Metadata;
+            Snapshot? snapshot = m.CurrentSnapshot;
+            Found found = Find(t, m, snapshot, predicate);
+            if (found.Whole.Count + found.Partial.Count == 0 && added.Count == 0) return null;
+            List<ContentFile> rewritten = found.Partial.Count == 0
+                ? []
+                : IcebergKernelWrite.WriteDataFiles(t, m, KeptRows(t, m, snapshot!, found.Partial, predicate), null);
+            HashSet<string> removed = [.. found.Whole.Concat(found.Partial).Select(f => f.FilePath)];
+            bool serializable = !m.Properties.TryGetValue("write.delete.isolation-level", out string? level)
+                                || !string.Equals(level.Trim(), "snapshot", StringComparison.OrdinalIgnoreCase);
+            DataFileSkipping? skipping = found.Pushed is { } filter ? DataFileSkipping.Create(m, m.CurrentSchema, filter) : null;
+            var change = new SnapshotChange
             {
-                TableMetadata m = current.Metadata;
-                Snapshot? snapshot = m.CurrentSnapshot;
-                Found found = Find(t, m, snapshot, predicate);
-                if (found.Whole.Count + found.Partial.Count == 0 && added.Count == 0) return null;
-                List<ContentFile> rewritten = found.Partial.Count == 0
-                    ? []
-                    : IcebergKernelWrite.WriteDataFiles(t.Store, m, KeptRows(t, m, snapshot!, found.Partial, predicate), t.Location, null);
-                HashSet<string> removed = [.. found.Whole.Concat(found.Partial).Select(f => f.FilePath)];
-                bool serializable = !m.Properties.TryGetValue("write.delete.isolation-level", out string? level)
-                                    || !string.Equals(level.Trim(), "snapshot", StringComparison.OrdinalIgnoreCase);
-                DataFileSkipping? skipping = found.Pushed is { } filter ? DataFileSkipping.Create(m, m.CurrentSchema, filter) : null;
-                var change = new SnapshotChange
-                {
-                    Operation = operation,
-                    Added = [.. added, .. rewritten],
-                    Removes = removed.Count == 0 ? null : f => removed.Contains(f.FilePath),
-                    Required = removed,
-                    BaseSnapshotId = snapshot?.SnapshotId,
-                    ConflictsWith = serializable ? (skipping is null ? static _ => true : skipping.MightMatch) : null,
-                };
-                try
-                {
-                    return PathCommits.Commit(t.Store, current, t.Root, change);
-                }
-                catch (IcebergCommitConflictException) when (attempt <= RetryPolicy.Of(m.Properties).Retries)
-                {
-                    // Made again on the table as the other writer left it: these rewrites are not the table's.
-                    IcebergKernelWrite.DeleteDataFiles(t.Store, m, rewritten);
-                    PathTable again = PathCommits.Load(t.Store, t.Root) ?? throw new IcebergException($"The table at {t.Location} is gone.");
-                    if (!ReferenceEquals(current, table)) current.Dispose();
-                    current = again;
-                }
-                catch
-                {
-                    IcebergKernelWrite.DeleteDataFiles(t.Store, m, rewritten);
-                    throw;
-                }
+                Operation = operation,
+                Added = [.. added, .. rewritten],
+                Removes = removed.Count == 0 ? null : f => removed.Contains(f.FilePath),
+                Required = removed,
+                BaseSnapshotId = snapshot?.SnapshotId,
+                ConflictsWith = serializable ? (skipping is null ? static _ => true : skipping.MightMatch) : null,
+            };
+            try
+            {
+                TableLocations locations = TableLocations.Of(m);
+                return PathCommits.Commit(target, t.Files(locations), locations, change);
             }
-        }
-        finally
-        {
-            if (!ReferenceEquals(current, table)) current.Dispose();
+            catch (IcebergCommitConflictException) when (attempt <= RetryPolicy.Of(m.Properties).Retries)
+            {
+                // Made again on the table as the other writer left it: these rewrites are not the table's.
+                IcebergKernelWrite.DeleteDataFiles(t, m, rewritten);
+                target.Refresh();
+            }
+            catch (Exception e) when (e is not IcebergCommitStateUnknownException)
+            {
+                IcebergKernelWrite.DeleteDataFiles(t, m, rewritten);
+                throw;
+            }
         }
     }
 }

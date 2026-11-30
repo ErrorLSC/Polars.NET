@@ -232,16 +232,41 @@ public class IcebergRowLevelTests
         });
         using (DataFrame rows = DataFrame.From<Row>([new(1, "a", 1.5), new(2, "a", null), new(3, "b", -1)])) rows.WriteIceberg(table);
         (IWritableFileSystem store, string root) = TableStorage.Open(table, CloudArgs.Local);
-        var t = new IcebergKernelDml.Table(store, root, CloudArgs.Local, table);
+        using var t = new IcebergKernelDml.Table(store, root, CloudArgs.Local, table);
 
         // The delete reads the table as it was; another writer then adds a row it matches, and commits first.
         using PathTable stale = PathCommits.Load(store, root)!;
         using (DataFrame late = DataFrame.From<Row>([new(6, "a", 9)])) late.WriteIceberg(table);
         using Expr predicate = Col("x") > 0.5;
-        using (var handle = predicate.CloneHandle()) IcebergKernelDml.ReplaceRows(t, stale, handle, [], null);
+        using var target = new PathTarget(store, stale, root);
+        using (var handle = predicate.CloneHandle()) IcebergKernelDml.ReplaceRows(t, target, handle, [], null);
 
         // Serializable: the added file may hold matching rows, so the delete is made again on the table as it is.
         Assert.Equal(isolation == "serializable" ? [2L, 3L] : [2L, 3L, 6L], Ids(table));
+    }
+
+    [Fact]
+    public void Data_files_go_where_the_tables_properties_place_them()
+    {
+        using var dir = new TempDirectory("iceberg-dml-");
+        string table = Path.Combine(dir.Path, "db", "t"), elsewhere = Path.Combine(dir.Path, "elsewhere");
+        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), ByPart, new Dictionary<string, string>
+        {
+            ["write.data.path"] = elsewhere, ["write.object-storage.enabled"] = "true", ["write.metadata.path"] = Path.Combine(dir.Path, "meta"),
+        });
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a", 1), new(2, "b", 2)])) rows.WriteIceberg(table);
+        Iceberg.Delete(table, Col("id") == 2L);
+
+        // Under the data path: the hash's four directories, then the table's namespace and name, then the partition.
+        string[] files = [.. Directory.EnumerateFiles(elsewhere, "*.parquet", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(elsewhere, f))];
+        Assert.Equal(2, files.Length);
+        Assert.All(files, f => Assert.Matches(@"^[01]{4}/[01]{4}/[01]{4}/[01]{8}/db/t/part=[ab]/[^/]+\.parquet$", f));
+        Assert.False(Directory.Exists(Path.Combine(table, "data")));
+        // Manifests and lists under the metadata path; the metadata files at the table's (a path table's).
+        Assert.NotEmpty(Directory.GetFiles(Path.Combine(dir.Path, "meta"), "snap-*.avro"));
+        Assert.Empty(Directory.GetFiles(Path.Combine(table, "metadata"), "*.avro"));
+        Assert.Equal([1L], Ids(table));
+        Assert.StartsWith(Path.Combine(dir.Path, "meta"), Metadata(table).CurrentSnapshot!.ManifestList!);
     }
 }
 

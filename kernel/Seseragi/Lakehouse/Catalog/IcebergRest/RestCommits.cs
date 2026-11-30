@@ -1,0 +1,155 @@
+using System.Text.Json;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+
+namespace Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
+
+/// <summary>
+/// A table of an Iceberg REST catalog as a commit target: a snapshot is committed as Java's REST client commits one,
+/// requiring the table's UUID and <c>main</c> at the snapshot's parent (<c>assert-table-uuid</c>,
+/// <c>assert-ref-snapshot-id</c>), adding the snapshot and moving <c>main</c> to it; a failed requirement (409) is
+/// another writer's commit first, and the table is loaded again.
+/// </summary>
+internal sealed class RestTarget(IcebergRestClient client, string[] ns, string table, IcebergRestTable loaded) : ICommitTarget
+{
+    /// <summary>The table as the catalog last sent it (its settings and vended credentials too).</summary>
+    public IcebergRestTable Current { get; private set; } = loaded;
+
+    public string Name => Current.Name;
+
+    public TableMetadata Metadata => Current.Metadata;
+
+    public bool TryCommit(Snapshot snapshot)
+    {
+        TableMetadata m = Current.Metadata;
+        IcebergRestTable? committed = client.CommitTable(ns, table, w =>
+        {
+            if (m.TableUuid is { } uuid)
+            {
+                w.WriteStartObject();
+                w.WriteString("type", "assert-table-uuid");
+                w.WriteString("uuid", uuid);
+                w.WriteEndObject();
+            }
+            w.WriteStartObject();
+            w.WriteString("type", "assert-ref-snapshot-id");
+            w.WriteString("ref", "main");
+            if (m.CurrentSnapshotId is long parent) w.WriteNumber("snapshot-id", parent);
+            else w.WriteNull("snapshot-id");
+            w.WriteEndObject();
+        }, w => RestUpdates.Snapshot(w, snapshot));
+        if (committed is null) return false;
+        Current = committed;
+        return true;
+    }
+
+    public void Refresh() => Current = client.LoadTable(ns, table);
+
+    public void Dispose()
+    {
+    }
+}
+
+/// <summary>
+/// A table staged by a catalog (created with <c>stage-create</c>, not yet the catalog's) as a commit target: its first
+/// commit makes it, as Java's REST client commits a create transaction: requiring that no table of the name exists
+/// (<c>assert-create</c>) and sending the table's whole definition with the snapshot.
+/// </summary>
+internal sealed class StagedTarget(IcebergRestClient client, string[] ns, string table, IcebergRestTable staged) : ICommitTarget
+{
+    /// <summary>The table as the catalog last sent it: staged, then committed.</summary>
+    public IcebergRestTable Current { get; private set; } = staged;
+
+    public string Name => Current.Name;
+
+    public TableMetadata Metadata => Current.Metadata;
+
+    /// <summary>Makes the table with no snapshot (nothing was written).</summary>
+    /// <exception cref="IcebergException">Another writer made a table of the name meanwhile.</exception>
+    public void CommitCreate() => Commit(null);
+
+    /// <exception cref="IcebergException">Another writer made a table of the name meanwhile.</exception>
+    public bool TryCommit(Snapshot snapshot)
+    {
+        Commit(snapshot);
+        return true;
+    }
+
+    private void Commit(Snapshot? snapshot)
+    {
+        TableMetadata m = Current.Metadata;
+        IcebergRestTable? committed = client.CommitTable(ns, table, static w =>
+        {
+            w.WriteStartObject();
+            w.WriteString("type", "assert-create");
+            w.WriteEndObject();
+        }, w =>
+        {
+            Update(w, "assign-uuid", () => w.WriteString("uuid", m.TableUuid ?? throw new IcebergException($"The catalog staged {Name} without a UUID.")));
+            Update(w, "upgrade-format-version", () => w.WriteNumber("format-version", m.FormatVersion));
+            Update(w, "add-schema", () =>
+            {
+                w.WritePropertyName("schema");
+                MetadataJson.WriteSchema(w, m.CurrentSchema);
+                w.WriteNumber("last-column-id", m.LastColumnId);
+            });
+            Update(w, "set-current-schema", () => w.WriteNumber("schema-id", -1));
+            Update(w, "add-spec", () =>
+            {
+                w.WritePropertyName("spec");
+                MetadataJson.WriteSpec(w, m.Spec(m.DefaultSpecId));
+            });
+            Update(w, "set-default-spec", () => w.WriteNumber("spec-id", -1));
+            Update(w, "add-sort-order", () =>
+            {
+                w.WritePropertyName("sort-order");
+                MetadataJson.WriteSortOrder(w, m.SortOrders.FirstOrDefault(o => o.OrderId == m.DefaultSortOrderId) ?? new SortOrder(0, []));
+            });
+            Update(w, "set-default-sort-order", () => w.WriteNumber("sort-order-id", -1));
+            Update(w, "set-location", () => w.WriteString("location", m.Location));
+            Update(w, "set-properties", () =>
+            {
+                w.WriteStartObject("updates");
+                foreach (var (key, value) in m.Properties) w.WriteString(key, value);
+                w.WriteEndObject();
+            });
+            if (snapshot is not null) RestUpdates.Snapshot(w, snapshot);
+        });
+        Current = committed ?? throw new IcebergException($"Another writer made a table {Name} while this write created it; write to it again.");
+    }
+
+    private static void Update(Utf8JsonWriter w, string action, Action body)
+    {
+        w.WriteStartObject();
+        w.WriteString("action", action);
+        body();
+        w.WriteEndObject();
+    }
+
+    /// <exception cref="InvalidOperationException">Always: a staged table's first commit is never lost to another (it fails).</exception>
+    public void Refresh() => throw new InvalidOperationException("A staged table is not read again.");
+
+    public void Dispose()
+    {
+    }
+}
+
+/// <summary>The updates of a commit that adds a snapshot and moves <c>main</c> to it.</summary>
+internal static class RestUpdates
+{
+    public static void Snapshot(Utf8JsonWriter w, Snapshot snapshot)
+    {
+        w.WriteStartObject();
+        w.WriteString("action", "add-snapshot");
+        w.WritePropertyName("snapshot");
+        MetadataJson.WriteSnapshot(w, snapshot);
+        w.WriteEndObject();
+        w.WriteStartObject();
+        w.WriteString("action", "set-snapshot-ref");
+        w.WriteString("ref-name", "main");
+        w.WriteString("type", "branch");
+        w.WriteNumber("snapshot-id", snapshot.SnapshotId);
+        w.WriteEndObject();
+    }
+}

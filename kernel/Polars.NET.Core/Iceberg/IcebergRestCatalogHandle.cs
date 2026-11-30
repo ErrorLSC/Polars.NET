@@ -5,8 +5,11 @@ using Kaminari.Seseragi.Lakehouse.Catalog.Http;
 using Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Kaminari.Seseragi.Lakehouse.Storage;
 using Polars.NET.Core.Delta;
+using Polars.NET.Core.Wrappers;
 
 namespace Polars.NET.Core.Iceberg;
 
@@ -131,6 +134,174 @@ public sealed class IcebergRestCatalogHandle : IDisposable
             owner: fileSystem as IDisposable, loaded: loaded.Metadata);
 
         string Resolve(string path) => DeltaKernelScan.Combine(location, path);
+    }
+
+    // ------------------------------------------------------------------ writes
+
+    /// <summary>
+    /// Creates an empty table of format version 2 in the catalog, as <see cref="IcebergKernelWrite.CreateTable"/> creates
+    /// one at a path (the catalog numbers its fields afresh and chooses its location unless one is given).
+    /// </summary>
+    /// <exception cref="CatalogException">A table of that name exists (409), the namespace does not (404), or the catalog
+    /// refused it otherwise.</exception>
+    public void CreateTable(string[] ns, string table, SchemaHandle schema, string[]? partitionColumns, string[]? partitionTransforms,
+        string[]? partitionNames, IReadOnlyDictionary<string, string>? properties, string? location)
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        (IcebergSchema draft, _) = NewTables.AssignIds(IcebergKernelWrite.Columns(schema));
+        PartitionSpec spec = NewTables.Spec(draft, IcebergKernelWrite.Partitioning(partitionColumns, partitionTransforms, partitionNames));
+        _client.CreateTable(ns, table, draft, spec, new SortOrder(0, []), IcebergKernelWrite.NewProperties(properties), location, stage: false);
+    }
+
+    /// <summary>
+    /// Writes rows to a table of the catalog as <see cref="IcebergKernelWrite.Write"/> writes them to one at a path: the
+    /// data files, manifests and manifest lists written to the table's locations with the credentials the catalog
+    /// vends, the snapshot committed through the catalog (another writer's commit first: made again on the table as it
+    /// is then, <c>commit.retry.*</c>). A table the catalog does not have is staged and made by the commit of the rows
+    /// (or of none), so that it is there with its rows, or not at all.
+    /// </summary>
+    /// <param name="rows">The rows (consumed).</param>
+    /// <param name="overwriteWhere">With Overwrite, the rows replaced; consumed.</param>
+    /// <exception cref="IcebergException">The table is there (ErrorIfExists), the rows do not fit it, or the commit failed
+    /// (<see cref="IcebergCommitStateUnknownException"/> when whether it took is not known).</exception>
+    /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
+    public void Write(string[] ns, string table, LazyFrameHandle rows, IcebergKernelWriteMode mode, ExprHandle? overwriteWhere,
+        string[]? partitionColumns, string[]? partitionTransforms, string[]? partitionNames, IReadOnlyDictionary<string, string>? properties,
+        CloudArgs? cloud)
+    {
+        try
+        {
+            WriteCore(ns, table, rows, mode, overwriteWhere, partitionColumns, partitionTransforms, partitionNames, properties, cloud);
+        }
+        catch (Exception e) when (Denied(e))
+        {
+            throw WritesDenied(ns, table, e);
+        }
+    }
+
+    private void WriteCore(string[] ns, string table, LazyFrameHandle rows, IcebergKernelWriteMode mode, ExprHandle? overwriteWhere,
+        string[]? partitionColumns, string[]? partitionTransforms, string[]? partitionNames, IReadOnlyDictionary<string, string>? properties,
+        CloudArgs? cloud)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        LazyFrameHandle? owned = rows;
+        try
+        {
+            if (overwriteWhere is not null && mode != IcebergKernelWriteMode.Overwrite)
+                throw new ArgumentException($"overwriteWhere replaces rows: it is given with the save mode Overwrite, not {mode}.", nameof(overwriteWhere));
+            NewPartitionField[] partitioning = IcebergKernelWrite.Partitioning(partitionColumns, partitionTransforms, partitionNames);
+            IcebergRestTable? loaded;
+            try
+            {
+                loaded = _client.LoadTable(ns, table);
+            }
+            catch (IcebergTableNotFoundException)
+            {
+                loaded = null;
+            }
+            if (loaded is not null)
+            {
+                if (mode == IcebergKernelWriteMode.ErrorIfExists) throw new IcebergException($"The catalog has a table {loaded.Name} already.");
+                if (mode == IcebergKernelWriteMode.Ignore) return;
+                IcebergKernelWrite.CheckDefinition(loaded.Metadata, partitioning, properties, loaded.Name);
+                using IcebergKernelDml.Table t = Files(ns, table, loaded, cloud);
+                using var target = new RestTarget(_client, ns, table, loaded);
+                owned = null;
+                IcebergKernelWrite.Commit(t, target, rows, mode, overwriteWhere);
+                return;
+            }
+
+            // No table: staged, made by the first commit (rows replaced or not, a new table has only these).
+            IcebergRestTable staged;
+            using (SchemaHandle schema = PolarsWrapper.GetLazySchema(rows))
+            {
+                (IcebergSchema draft, _) = NewTables.AssignIds(IcebergKernelWrite.Columns(schema));
+                staged = _client.CreateTable(ns, table, draft, NewTables.Spec(draft, partitioning), new SortOrder(0, []),
+                    IcebergKernelWrite.NewProperties(properties), null, stage: true);
+            }
+            using IcebergKernelDml.Table files = Files(ns, table, staged, cloud);
+            owned = null;
+            if (staged.MetadataLocation is not null)
+            {
+                // A catalog that made the table at once: written as any, and dropped again when the write fails.
+                using var made = new RestTarget(_client, ns, table, staged);
+                try
+                {
+                    IcebergKernelWrite.Commit(files, made, rows, IcebergKernelWriteMode.Append, overwriteWhere);
+                }
+                catch (Exception e) when (e is not IcebergCommitStateUnknownException)
+                {
+                    _client.DropTable(ns, table, purge: false);
+                    throw;
+                }
+                return;
+            }
+            using var target2 = new StagedTarget(_client, ns, table, staged);
+            IcebergKernelWrite.Commit(files, target2, rows, IcebergKernelWriteMode.Append, overwriteWhere);
+            if (target2.Current.MetadataLocation is null) target2.CommitCreate(); // no rows: the table is made empty
+        }
+        finally
+        {
+            owned?.Dispose();
+            overwriteWhere?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Deletes the rows of a table of the catalog that <paramref name="predicate"/> matches (consumed), as
+    /// <see cref="IcebergKernelWrite.Delete"/> deletes them from one at a path.
+    /// </summary>
+    /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
+    /// <exception cref="IcebergException">The commit failed.</exception>
+    /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
+    public void Delete(string[] ns, string table, ExprHandle predicate, CloudArgs? cloud)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        try
+        {
+            IcebergRestTable loaded = _client.LoadTable(ns, table);
+            using IcebergKernelDml.Table t = Files(ns, table, loaded, cloud);
+            using var target = new RestTarget(_client, ns, table, loaded);
+            IcebergKernelDml.ReplaceRows(t, target, predicate, [], operation: null);
+        }
+        catch (Exception e) when (Denied(e))
+        {
+            throw WritesDenied(ns, table, e);
+        }
+        finally
+        {
+            predicate.Dispose();
+        }
+    }
+
+    /// <summary>The snapshots of a table of the catalog, as <see cref="IcebergKernelDetail.Snapshots(string, CloudArgs?)"/> lists them.</summary>
+    /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
+    public DataFrameHandle Snapshots(string[] ns, string table) => IcebergKernelDetail.Snapshots(_client.LoadTable(ns, table).Metadata);
+
+    /// <summary>Whether storage refused a write (HTTP 403): the credentials the catalog vended do not allow it.</summary>
+    private static bool Denied(Exception e)
+    {
+        for (Exception? x = e; x is not null; x = x.InnerException)
+        {
+            if (x is StorageException { Status: System.Net.HttpStatusCode.Forbidden }) return true;
+        }
+        return false;
+    }
+
+    private static IcebergException WritesDenied(string[] ns, string table, Exception e) =>
+        new($"The storage refused to write the files of {string.Join('.', ns)}.{table} with the credentials the catalog vended ({e.Message}): the "
+            + "catalog lets this principal read the table but not write it. Ask for the privilege to write its data (Apache Polaris: "
+            + "TABLE_WRITE_DATA, on the table, its namespace or the catalog).", e);
+
+    /// <summary>The storage of a table's files, with the settings and credentials the catalog sent with it (renewed through it).</summary>
+    private IcebergKernelDml.Table Files(string[] ns, string table, IcebergRestTable loaded, CloudArgs? cloud)
+    {
+        string location = DeltaKernelScan.Combine("", loaded.Metadata.Location);
+        string chosenFor = loaded.MetadataLocation ?? loaded.Metadata.Location;
+        IcebergFileIO.Storage storage = IcebergFileIO.For(loaded.Config, loaded.StorageCredentials, chosenFor, loaded.Name);
+        CloudArgs options = Options(cloud, storage, location, vended => Renewable(ns, table, loaded.Metadata.Location, chosenFor, loaded.Name, vended));
+        (IWritableFileSystem store, string root) = TableStorage.Open(location, options);
+        return new IcebergKernelDml.Table(store, root, options, loaded.Name);
     }
 
     /// <summary>

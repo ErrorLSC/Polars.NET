@@ -78,19 +78,21 @@ public partial class LazyFrame : IDisposable
         CloudOptions? cloudOptions = null)
     {
         IcebergPartitionField[] fields = [.. partitionBy ?? []];
-        IcebergKernelWrite.Write(CloneHandle(), location, mode switch
-            {
-                IcebergSaveMode.Append => IcebergKernelWriteMode.Append,
-                IcebergSaveMode.Overwrite => IcebergKernelWriteMode.Overwrite,
-                IcebergSaveMode.OverwritePartitions => IcebergKernelWriteMode.OverwritePartitions,
-                IcebergSaveMode.ErrorIfExists => IcebergKernelWriteMode.ErrorIfExists,
-                IcebergSaveMode.Ignore => IcebergKernelWriteMode.Ignore,
-                _ => throw new ArgumentOutOfRangeException(nameof(mode)),
-            },
+        IcebergKernelWrite.Write(CloneHandle(), location, KernelMode(mode),
             overwriteWhere?.CloneHandle(),
             [.. fields.Select(static f => f.Column)], [.. fields.Select(Iceberg.TransformText)], [.. fields.Select(static f => f.Name)],
             properties, CloudOptions.ToCloudArgs(cloudOptions));
     }
+
+    internal static IcebergKernelWriteMode KernelMode(IcebergSaveMode mode) => mode switch
+    {
+        IcebergSaveMode.Append => IcebergKernelWriteMode.Append,
+        IcebergSaveMode.Overwrite => IcebergKernelWriteMode.Overwrite,
+        IcebergSaveMode.OverwritePartitions => IcebergKernelWriteMode.OverwritePartitions,
+        IcebergSaveMode.ErrorIfExists => IcebergKernelWriteMode.ErrorIfExists,
+        IcebergSaveMode.Ignore => IcebergKernelWriteMode.Ignore,
+        _ => throw new ArgumentOutOfRangeException(nameof(mode)),
+    };
 }
 
 /// <summary>What an Iceberg write does with a table that is there already (one that is not is created).</summary>

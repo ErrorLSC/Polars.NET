@@ -10,6 +10,7 @@ using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Catalog.Http;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
 namespace Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
 
@@ -98,6 +99,8 @@ internal sealed class IcebergRestClient : IDisposable
     private const string RenameTableEndpoint = "POST /v1/{prefix}/tables/rename";
     private const string RegisterTableEndpoint = "POST /v1/{prefix}/namespaces/{namespace}/register";
     private const string LoadCredentialsEndpoint = "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials";
+    private const string CreateTableEndpoint = "POST /v1/{prefix}/namespaces/{namespace}/tables";
+    private const string UpdateTableEndpoint = "POST /v1/{prefix}/namespaces/{namespace}/tables/{table}";
 
     /// <summary>The access delegation asked for when loading a table: credentials (remote signing is not done).</summary>
     private static readonly KeyValuePair<string, string>[] VendedCredentials = [new("X-Iceberg-Access-Delegation", "vended-credentials")];
@@ -395,6 +398,88 @@ internal sealed class IcebergRestClient : IDisposable
         using HttpAnswer answer = Mutate(session, HttpMethod.Post, $"{session.Base}/namespaces/{path}/register", body.WrittenMemory);
     }
 
+    /// <summary>
+    /// Creates a table (<c>CreateTableRequest</c>): its columns, partitioning, sort order, properties and location (null
+    /// for the catalog's choice). The catalog numbers the fields afresh, as Java's library numbers a new table's: the
+    /// answer's metadata is the table's. A staged create (<paramref name="stage"/>) makes nothing yet: the table is
+    /// the catalog's once a commit asserting its creation takes (see <see cref="CommitTable"/>); the answer names no
+    /// metadata file.
+    /// </summary>
+    /// <exception cref="CatalogException">A table of that name exists (status 409), the namespace does not (404), or the
+    /// catalog refused it otherwise.</exception>
+    public IcebergRestTable CreateTable(string[] ns, string table, IcebergSchema schema, PartitionSpec spec, SortOrder order,
+        IReadOnlyDictionary<string, string> properties, string? location, bool stage)
+    {
+        Session session = Require(CreateTableEndpoint, "creating tables");
+        string path = Path(session, ns, nameof(ns));
+        Name(table);
+        using NativeBufferWriter body = CatalogJson.Write(w =>
+        {
+            w.WriteString("name", table);
+            if (location is not null) w.WriteString("location", location);
+            w.WritePropertyName("schema");
+            MetadataJson.WriteSchema(w, schema);
+            w.WritePropertyName("partition-spec");
+            MetadataJson.WriteSpec(w, spec);
+            w.WritePropertyName("write-order");
+            MetadataJson.WriteSortOrder(w, order);
+            w.WriteBoolean("stage-create", stage);
+            w.WriteStartObject("properties");
+            foreach (var (key, value) in properties) w.WriteString(key, value);
+            w.WriteEndObject();
+        });
+        using HttpAnswer answer = Mutate(session, HttpMethod.Post, $"{session.Base}/namespaces/{path}/tables", body.WrittenMemory,
+            headers: VendedCredentials);
+        return ReadTable(answer.Body, $"{string.Join('.', ns)}.{table}");
+    }
+
+    /// <summary>
+    /// Commits changes to a table (<c>CommitTableRequest</c>): the <paramref name="requirements"/> the table must meet and
+    /// the <paramref name="updates"/> made to it, each written as the items of its array.
+    /// </summary>
+    /// <returns>The table as committed; null when a requirement failed (status 409: another writer committed first).</returns>
+    /// <exception cref="IcebergCommitStateUnknownException">The catalog answered 5xx or not at all: whether it committed is
+    /// not known.</exception>
+    /// <exception cref="IcebergTableNotFoundException">The catalog has no such table (404).</exception>
+    /// <exception cref="CatalogException">The catalog refused the commit otherwise (it is not the table's).</exception>
+    public IcebergRestTable? CommitTable(string[] ns, string table, Action<Utf8JsonWriter> requirements, Action<Utf8JsonWriter> updates)
+    {
+        Session session = Require(UpdateTableEndpoint, "committing to tables");
+        string name = $"{string.Join('.', ns)}.{table}";
+        string url = $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}";
+        using NativeBufferWriter body = CatalogJson.Write(w =>
+        {
+            w.WriteStartArray("requirements");
+            requirements(w);
+            w.WriteEndArray();
+            w.WriteStartArray("updates");
+            updates(w);
+            w.WriteEndArray();
+        });
+        HttpAnswer answer;
+        try
+        {
+            answer = Mutate(session, HttpMethod.Post, url, body.WrittenMemory);
+        }
+        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.Conflict)
+        {
+            return null;
+        }
+        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
+        {
+            throw new IcebergTableNotFoundException($"The catalog has no table {name}: {e.Message}");
+        }
+        catch (CatalogException e) when (e.StatusCode is null or >= HttpStatusCode.InternalServerError)
+        {
+            throw new IcebergCommitStateUnknownException($"Whether the catalog committed to {name} is not known ({e.Message}): the files written are "
+                                                         + "kept, as they may be the table's now. Look at the table before writing again.", e);
+        }
+        using (answer)
+        {
+            return ReadTable(answer.Body, name);
+        }
+    }
+
     /// <summary>Closes the client: every later call throws <see cref="ObjectDisposedException"/>.</summary>
     public void Dispose() => _disposed = true;
 
@@ -422,10 +507,11 @@ internal sealed class IcebergRestClient : IDisposable
     }
 
     /// <summary>A request that changes the catalog: with an idempotency key when the server takes them (and then safe to retry).</summary>
-    private HttpAnswer Mutate(Session session, HttpMethod method, string url, ReadOnlyMemory<byte>? body) =>
+    private HttpAnswer Mutate(Session session, HttpMethod method, string url, ReadOnlyMemory<byte>? body,
+        IReadOnlyList<KeyValuePair<string, string>>? headers = null) =>
         session.Idempotency
-            ? Send(method, url, body, idempotent: true, headers: [new("Idempotency-Key", Uuid7.New().ToString())])
-            : Send(method, url, body);
+            ? Send(method, url, body, idempotent: true, headers: [new("Idempotency-Key", Uuid7.New().ToString()), .. headers ?? []])
+            : Send(method, url, body, headers: headers);
 
     /// <summary>
     /// Reads every page of a list: the first asked for with an empty <c>pageToken</c>, the next ones with the
