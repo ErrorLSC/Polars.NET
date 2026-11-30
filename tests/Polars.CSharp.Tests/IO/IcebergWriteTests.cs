@@ -41,6 +41,46 @@ public class IcebergWriteTests
         Assert.Equal("4", File.ReadAllText(Path.Combine(table, "metadata", "version-hint.text")));
     }
 
+    /// <summary>
+    /// A Parquet codec or level this writer does not write is refused before anything of the table is made, by a write and
+    /// by a create alike (a level that is no number was ignored before; zstd 0, zstd's own "default", failed deep inside).
+    /// </summary>
+    [Theory]
+    [InlineData("lzo", null, "write.parquet.compression-codec is 'lzo'")]
+    [InlineData("zstd", "fast", "write.parquet.compression-level is 'fast', which is not a whole number")]
+    [InlineData("zstd", "23", "write.parquet.compression-level is 23, which is not a zstd level: this writer writes zstd at levels 1 to 22")]
+    [InlineData("gzip", "0", "write.parquet.compression-level is 0, which is not a gzip level: this writer writes gzip at levels 1 to 9")]
+    [InlineData("brotli", "12", "write.parquet.compression-level is 12, which is not a brotli level: this writer writes brotli at levels 0 to 11")]
+    public void A_parquet_codec_or_level_this_writer_does_not_write_is_refused_before_the_table_is_made(string codec, string level, string message)
+    {
+        using var dir = new TempDirectory("iceberg-parquet-level-");
+        string table = Path.Combine(dir.Path, "t");
+        var properties = new Dictionary<string, string> { ["write.parquet.compression-codec"] = codec };
+        if (level is not null) properties["write.parquet.compression-level"] = level;
+        using DataFrame rows = DataFrame.From<Row>([new(1, "a", 1.5)]);
+        Assert.Contains(message, Assert.Throws<IcebergException>(() => rows.WriteIceberg(table, properties: properties)).Message);
+        Assert.False(Directory.Exists(table) && Directory.EnumerateFileSystemEntries(table).Any(), "nothing of the table stays");
+        Assert.Contains(message, Assert.Throws<IcebergException>(() => Iceberg.CreateTable(table, PolarsSchema.From<Row>(), properties: properties)).Message);
+        Assert.False(Directory.Exists(table) && Directory.EnumerateFileSystemEntries(table).Any(), "nothing of the table stays");
+    }
+
+    /// <summary>The level Java writes for "the codec's default" (gzip -1; zstd 0) and levels in range write and read back.</summary>
+    [Theory]
+    [InlineData("zstd", "0")]
+    [InlineData("zstd", "19")]
+    [InlineData("gzip", "-1")]
+    [InlineData("gzip", "9")]
+    [InlineData("brotli", "0")]
+    [InlineData("snappy", "7")] // snappy has no levels: the property is ignored, as Java's writer ignores it
+    public void The_parquet_levels_of_each_codec_write(string codec, string level)
+    {
+        using var dir = new TempDirectory("iceberg-parquet-level-");
+        string table = Path.Combine(dir.Path, "t");
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a", 1.5), new(2, "b", null)]))
+            rows.WriteIceberg(table, properties: new Dictionary<string, string> { ["write.parquet.compression-codec"] = codec, ["write.parquet.compression-level"] = level });
+        Assert.Equal([1L, 2L], Ids(table));
+    }
+
     [Fact]
     public void ErrorIfExists_and_Ignore_leave_a_table_that_is_there_as_it_is()
     {

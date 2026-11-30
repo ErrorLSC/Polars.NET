@@ -68,20 +68,47 @@ public sealed class IcebergAvroWriteTests
     }
 
     [Theory]
-    [InlineData("orc", "writes Parquet and Avro data files")]
-    [InlineData("avro", "write.avro.compression-codec is 'lzo'")]
-    public void AFormatOrCodecThisWriterDoesNotWrite_IsRefusedBeforeTheTableIsMade(string format, string message)
+    [InlineData("orc", "lzo", null, "writes Parquet and Avro data files")]
+    [InlineData("avro", "lzo", null, "write.avro.compression-codec is 'lzo'")]
+    [InlineData("avro", "gzip", "10", "write.avro.compression-level is 10, which is not a gzip level: this writer writes gzip at levels 0 to 9")]
+    [InlineData("avro", "zstd", "-3", "write.avro.compression-level is -3, which is not a zstd level: this writer writes zstd at levels 1 to 22")]
+    [InlineData("avro", "zstd", "fast", "write.avro.compression-level is 'fast', which is not a whole number")]
+    public void AFormatCodecOrLevelThisWriterDoesNotWrite_IsRefusedBeforeTheTableIsMade(string format, string codec, string level, string message)
     {
         using var dir = new TempDirectory("iceberg-orc-write-");
         string table = Path.Combine(dir.Path, "t");
         using DataFrame rows = DataFrame.From<Reading>([Row(1)]);
-        var properties = new Dictionary<string, string> { ["write.format.default"] = format, ["write.avro.compression-codec"] = "lzo" };
+        var properties = new Dictionary<string, string> { ["write.format.default"] = format, ["write.avro.compression-codec"] = codec };
+        if (level is not null) properties["write.avro.compression-level"] = level;
         var error = Assert.Throws<IcebergException>(() => rows.WriteIceberg(table, properties: properties));
         Assert.Contains(message, error.Message);
         Assert.False(Directory.Exists(table) && Directory.EnumerateFileSystemEntries(table).Any(), "nothing of the table stays");
         error = Assert.Throws<IcebergException>(() => Iceberg.CreateTable(table, PolarsSchema.From<Reading>(), properties: properties));
         Assert.Contains(message, error.Message);
         Assert.False(Directory.Exists(table) && Directory.EnumerateFileSystemEntries(table).Any(), "nothing of the table stays");
+    }
+
+    /// <summary>The level Java writes for "the codec's default" (gzip -1, the JDK's; zstd 0, zstd's own) writes that codec at its default.</summary>
+    [Theory]
+    [InlineData("gzip", "-1", "deflate")]
+    [InlineData("zstd", "0", "zstandard")]
+    [InlineData("gzip", "9", "deflate")]
+    public void TheDefaultLevelsJavaWrites_AreTheCodecsDefault(string codec, string level, string written)
+    {
+        using var dir = new TempDirectory("iceberg-avro-level-");
+        string table = Path.Combine(dir.Path, "t");
+        using DataFrame rows = DataFrame.From<Reading>([Row(1), Row(2)]);
+        rows.WriteIceberg(table, properties: new Dictionary<string, string>
+        {
+            ["write.format.default"] = "avro", ["write.avro.compression-codec"] = codec, ["write.avro.compression-level"] = level,
+        });
+        using DataFrame read = DataFrame.ReadIceberg(table);
+        Assert.Equal(2, read.Height);
+        foreach (ContentFile file in DataFiles(table))
+        {
+            using var reader = AvroReader.Open(file.FilePath.Replace("file:", ""));
+            Assert.Equal(written, reader.Codec);
+        }
     }
 
     private sealed record Inner(int x, string y);

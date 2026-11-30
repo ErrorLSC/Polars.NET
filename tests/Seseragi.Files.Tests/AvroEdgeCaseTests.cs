@@ -3,6 +3,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
+using Kaminari.Seseragi.Files.IO;
 
 namespace Seseragi.Files.Tests;
 
@@ -343,5 +344,51 @@ public class AvroEdgeCaseTests
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
+    }
+
+    /// <summary>
+    /// A file shorter than its given length (cut short while read, or an Iceberg manifest stating a larger size): the read
+    /// fails naming where the data ends, cut within a block or within the header, instead of waiting for bytes that never
+    /// come (it spun forever before).
+    /// </summary>
+    [Theory]
+    [InlineData(0)]      // whole, its length overstated
+    [InlineData(-5)]     // cut within the last block
+    [InlineData(-10_000)] // cut within the header (its metadata padded past the cut)
+    public async Task A_source_shorter_than_its_length_is_refused(int cut)
+    {
+        var schema = new Schema([new Field("a", Int64Type.Default, false)], null);
+        var stream = new MemoryStream();
+        var options = new AvroWriteOptions { LeaveOpen = true, Metadata = new Dictionary<string, byte[]> { ["pad"] = new byte[20_000] } };
+        using (var writer = AvroWriter.Create(stream, schema, options))
+            writer.Write(new RecordBatch(schema, [new Int64Array.Builder().AppendRange([1, 2, 3]).Build()], 3));
+        byte[] whole = stream.ToArray();
+        var source = new LongerThanItIs(whole[..(whole.Length + cut)], whole.Length + 100);
+        Task reading = Task.Run(async () =>
+        {
+            AvroFileHead head = await AvroFileHead.ReadAsync(source, true, default);
+            var units = new AvroBlockUnits(source, head, 1 << 20);
+            while (await units.NextAsync(true, default) is { } unit) unit.Dispose();
+        });
+        Assert.Same(reading, await Task.WhenAny(reading, Task.Delay(TimeSpan.FromSeconds(30))));
+        var e = await Assert.ThrowsAsync<AvroFormatException>(() => reading);
+        Assert.Contains($"ends at byte {whole.Length + cut}, before its length of {whole.Length + 100} bytes", e.Message);
+    }
+
+    /// <summary>A source whose length says more than its data holds.</summary>
+    private sealed class LongerThanItIs(byte[] data, long length) : IRandomAccess
+    {
+        public long Length => length;
+
+        public int ReadAt(long offset, Span<byte> destination)
+        {
+            if (offset >= data.Length) return 0;
+            int n = (int)Math.Min(destination.Length, data.Length - offset);
+            data.AsSpan((int)offset, n).CopyTo(destination);
+            return n;
+        }
+
+        public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(ReadAt(offset, destination.Span));
     }
 }

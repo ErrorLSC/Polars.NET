@@ -45,6 +45,7 @@ internal sealed class AvroFileHead
                 buffer.EnsureCapacity(want);
                 int read = useAsync ? await source.ReadAtAsync(0, buffer.Memory[..want], ct).ConfigureAwait(false) : source.ReadAt(0, buffer.Span[..want]);
                 if (Parse(buffer.Span[..read]) is { } head) return head;
+                if (read < want) throw Truncated(read, source.Length); // a read comes short only at the end: reading more gives nothing
                 if (read >= source.Length) throw new AvroFormatException("The Avro file ends within its header.");
                 want = (int)Math.Min(source.Length, Math.Min((long)want * 4, Array.MaxLength));
             }
@@ -54,6 +55,10 @@ internal sealed class AvroFileHead
             buffer.Release();
         }
     }
+
+    /// <summary>The data ends at <paramref name="end"/>, before the source's <paramref name="length"/>.</summary>
+    internal static AvroFormatException Truncated(long end, long length) =>
+        new($"The Avro file ends at byte {end}, before its length of {length} bytes: it was cut short (or changed while read), or its size is given larger than it is.");
 
     /// <summary>The header of a file starting with <paramref name="data"/>; null when the header goes on past it.</summary>
     private static AvroFileHead? Parse(ReadOnlySpan<byte> data)
@@ -233,8 +238,15 @@ internal sealed class AvroBlockUnits(IRandomAccess source, AvroFileHead head, in
         return read + await ReadAsync(bytes, read, to - read, useAsync, ct).ConfigureAwait(false);
     }
 
-    private async ValueTask<int> ReadAsync(NativeByteBuffer bytes, int at, int count, bool useAsync, CancellationToken ct) =>
-        useAsync
+    /// <summary>
+    /// Reads <paramref name="count"/> bytes (never past the source's length): fewer means the data ends before its length
+    /// (a file cut short, or a size given larger than it is).
+    /// </summary>
+    private async ValueTask<int> ReadAsync(NativeByteBuffer bytes, int at, int count, bool useAsync, CancellationToken ct)
+    {
+        int read = useAsync
             ? await source.ReadAtAsync(_position + at, bytes.Memory.Slice(at, count), ct).ConfigureAwait(false)
             : source.ReadAt(_position + at, bytes.Span.Slice(at, count));
+        return read == count ? read : throw AvroFileHead.Truncated(_position + at + read, source.Length);
+    }
 }

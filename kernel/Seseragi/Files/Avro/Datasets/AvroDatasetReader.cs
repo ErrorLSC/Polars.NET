@@ -576,10 +576,14 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable
             List<RecordBatch?> batches = [];
             long through = unit.FirstRow + unit.Rows;
             AvroBlockDecoder decoder = plan.Rent();
+            List<(RecordBatch Batch, IArrowArray? Numbers)> decoded = [];
+            int next = 0; // the decoded batches before it are handed on (delivered, converted, or let go by them)
             try
             {
-                foreach (var (raw, numbers) in AvroUnitDecoding.Decode(unit, decoder, slot.Keep, plan.Numbered, owner._options.BatchSize))
+                decoded = AvroUnitDecoding.Decode(unit, decoder, slot.Keep, plan.Numbered, owner._options.BatchSize);
+                for (; next < decoded.Count; next++)
                 {
+                    var (raw, numbers) = decoded[next];
                     RecordBatch? delivered = AvroUnitDecoding.Deliver(raw, numbers, plan.Filter, plan.Delivered);
                     if (delivered is not null) batches.Add(owner._shape.Convert(delivered, plan.Converted, plan.FilterAfter, slot.Index));
                 }
@@ -590,6 +594,12 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable
             {
                 decoder.Dispose(); // its builders may hold a partial row
                 foreach (RecordBatch? batch in batches) batch?.Dispose();
+                // The decoded batches not handed on yet (the one that failed was its handlers').
+                for (int k = next + 1; k < decoded.Count; k++)
+                {
+                    decoded[k].Batch.Dispose();
+                    decoded[k].Numbers?.Dispose();
+                }
                 Exception named = e is AvroFormatException f ? AvroDataset.InFile(owner.PathOf(slot.Index), f) : e;
                 return new Output(slot.Index, plan, [], through, named);
             }
