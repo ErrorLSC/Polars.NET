@@ -194,6 +194,24 @@ public sealed record DeltaTableDetail(
 public static class Delta
 {
     /// <summary>
+    /// The Delta table at <paramref name="path"/>, its rows as <typeparamref name="TRow"/>s, for typed operations
+    /// (<see cref="DeltaTable{TRow}.Merge"/>). Nothing is read until one runs.
+    /// </summary>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    public static DeltaTable<TRow> Table<TRow>(string path, CloudOptions? cloudOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        return new(new TypedTableTarget(() => LazyFrame.ScanDelta(path, cloudOptions: cloudOptions), global::Polars.NET.Core.Delta.DeltaKernelMerge.SourceSuffix,
+            (source, keys, clauses) =>
+            {
+                var (provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, cloudKeys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
+                PolarsWrapper.DeltaMergeOrdered(source.CloneHandle(), path, keys, clauses, false, provider.ToNative(),
+                    retries, timeout, initBackoff, maxBackoff, cacheTtl, cloudKeys, values);
+            }));
+    }
+
+    /// <summary>
     /// The session time zone (Spark's <c>spark.sql.session.timeZone</c>): the zone the SQL expressions of check
     /// constraints, column invariants, generated columns and column defaults read instants in, as Spark reads them in
     /// its session's zone (<c>CAST(ts AS DATE)</c>, <c>hour(ts)</c>, <c>current_date()</c>). An IANA name such as

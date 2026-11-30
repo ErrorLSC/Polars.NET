@@ -1147,6 +1147,25 @@ public class UnityCatalog(string workspaceUrl, string bearerToken) : IDisposable
     }
 
     /// <summary>
+    /// A Delta table of the catalog, its rows as <typeparamref name="TRow"/>s, for typed operations
+    /// (<see cref="DeltaTable{TRow}.Merge"/>); catalog-managed tables commit through the catalog. Nothing is read until one runs.
+    /// </summary>
+    public DeltaTable<TRow> Table<TRow>(string catalogName, string schemaName, string tableName, CloudOptions? cloudOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(catalogName);
+        ArgumentNullException.ThrowIfNull(schemaName);
+        ArgumentNullException.ThrowIfNull(tableName);
+        return new(new TypedTableTarget(() => ScanCatalogTable(catalogName, schemaName, tableName, cloudOptions: cloudOptions),
+            global::Polars.NET.Core.Delta.DeltaKernelMerge.SourceSuffix,
+            (source, keys, clauses) =>
+            {
+                var (provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, cloudKeys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
+                PolarsWrapper.CatalogMergeOrdered(Handle, catalogName, schemaName, tableName, source.CloneHandle(), keys, clauses, false, provider.ToNative(),
+                    retries, timeout, initBackoff, maxBackoff, cacheTtl, cloudKeys, values);
+            }));
+    }
+
+    /// <summary>
     /// Dispose handle
     /// </summary>
     public void Dispose()

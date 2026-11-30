@@ -514,7 +514,8 @@ public enum MergeActionType : byte
     MatchedUpdate = 0,
     MatchedDelete = 1,
     NotMatchedInsert = 2,
-    NotMatchedBySourceDelete = 3
+    NotMatchedBySourceDelete = 3,
+    NotMatchedBySourceUpdate = 4,
 }
 
 /// <summary>

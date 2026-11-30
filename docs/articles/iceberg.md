@@ -335,6 +335,22 @@ corrections
 
 :::
 
+In C#, `Iceberg.Table<T>(location)` (and `IcebergRestCatalog.Table<T>(ns, table)`) names a table by the type of its rows; its `Merge` takes a source of any rows (a list, an array, a LINQ query over a frame) and key selectors, and the clauses are lambdas over those types, compiled to the engine as LINQ queries are. Keys may have different names on the two sides; the rules above apply:
+
+```csharp
+var corrections = new List<Correction> { new(1, "north", new DateTime(2026, 3, 1, 8, 0, 0), 12.75, false), new(2, "north", new DateTime(2026, 3, 2, 9, 30, 0), 0, true) };
+
+Iceberg.Table<Reading>("./lake/readings")
+    .Merge(corrections, t => t.Id, s => s.ReadingId)
+    .WhenMatched((t, s) => s.Retracted, m => m.Delete())
+    .WhenMatched(m => m.Update(set => set.Set(t => t.Value, (t, s) => s.Value)))
+    .WhenNotMatchedByTarget(n => n.Insert())
+    .Execute();
+
+record Reading(long Id, string Site, DateTime At, double Value);
+record Correction(long ReadingId, string Site, DateTime At, double Value, bool Retracted);
+```
+
 ---
 
 ## 5. Snapshots & Table Details

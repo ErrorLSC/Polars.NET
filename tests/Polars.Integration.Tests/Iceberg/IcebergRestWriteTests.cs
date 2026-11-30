@@ -120,6 +120,28 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
     }
 
     [Fact]
+    public void A_typed_merge_commits_through_the_catalog_and_Spark_reads_it()
+    {
+        using IcebergRestCatalog catalog = Catalog();
+        string ns = IcebergRestFixture.NewNamespace();
+        rest.Spark($"CREATE NAMESPACE rest.{ns}",
+            $"CREATE TABLE rest.{ns}.t (id BIGINT, s STRING, part STRING) USING iceberg PARTITIONED BY (part) "
+            + "TBLPROPERTIES ('format-version'='2', 'write.merge.mode'='merge-on-read')",
+            $"INSERT INTO rest.{ns}.t SELECT /*+ COALESCE(1) */ * FROM VALUES (1L, 'a', 'x'), (2L, 'b', 'x'), (3L, 'c', 'y') AS v(id, s, part)");
+
+        catalog.Table<Row>([ns], "t")
+            .Merge([new Row(2, "B", "x"), new Row(4, "d", "z")], t => t.id, s => s.id)
+            .WhenMatched(m => m.Update())
+            .WhenNotMatchedByTarget(n => n.Insert())
+            .WhenNotMatchedBySource(t => t.part == "y", b => b.Update(set => set.Set(t => t.s, t => t.s + "!")))
+            .Execute();
+
+        string[] expected = ["1|a|x", "2|B|x", "3|c!|y", "4|d|z"];
+        Assert.Equal(expected, Ours(catalog, ns, "t"));
+        Assert.Equal(expected, Sparks(ns, "t"));
+    }
+
+    [Fact]
     public void A_write_that_fails_leaves_no_table_and_one_of_no_rows_makes_it_empty()
     {
         using IcebergRestCatalog catalog = Catalog();

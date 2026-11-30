@@ -126,6 +126,19 @@ public sealed record IcebergTableDetail(
 /// <summary>Operations on Apache Iceberg tables at a path.</summary>
 public static class Iceberg
 {
+    /// <summary>
+    /// The Apache Iceberg table at <paramref name="location"/>, its rows as <typeparamref name="TRow"/>s, for typed
+    /// operations (<see cref="IcebergTable{TRow}.Merge"/>). Nothing is read until one runs.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    public static IcebergTable<TRow> Table<TRow>(string location, CloudOptions? cloudOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(location);
+        return new(new TypedTableTarget(() => LazyFrame.ScanIceberg(location, cloudOptions: cloudOptions), IcebergMerge.SourceSuffix,
+            (source, keys, clauses) => IcebergKernelWrite.Merge(location, source.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs(cloudOptions))));
+    }
+
     /// <summary>What the table's current metadata tells about it (no data file is read).</summary>
     /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>

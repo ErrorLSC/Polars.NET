@@ -95,6 +95,25 @@ public class UnityManagedTableTests(UnityCatalogFixture uc) : IClassFixture<Unit
         Assert.ThrowsAny<Exception>(() => rows.Where(r => r.id == 12).ToList());
     }
 
+    private sealed record Renamed(long key, string name);
+
+    [SparkFact]
+    public async Task A_typed_merge_commits_through_the_catalog_and_Spark_sees_it()
+    {
+        var (catalog, table) = await SparksTableAsync();
+        using var client = new UnityCatalog(uc.Url, "");
+
+        // Keys named otherwise; named columns from the source; the rows no source row matches deleted by condition.
+        client.Table<Row>(catalog, "s", "t")
+            .Merge([new Renamed(2, "m"), new Renamed(4, "d")], t => t.id, s => s.key)
+            .WhenMatched(m => m.Update(set => set.Set(t => t.s, (t, s) => s.name)))
+            .WhenNotMatchedByTarget(n => n.Insert(set => set.Set(t => t.id, s => s.key).Set(t => t.s, s => s.name)))
+            .WhenNotMatchedBySource(t => t.id == 1, b => b.Delete())
+            .Execute();
+
+        Assert.Equal("""[{"id":2,"s":"m"},{"id":4,"s":"d"}]""", SparkRows(catalog, $"SELECT * FROM {table} ORDER BY id"));
+    }
+
     [SparkFact]
     public async Task SparksTable_IsReadAndWrittenThroughTheCatalog_AndSparkSeesEveryCommit()
     {

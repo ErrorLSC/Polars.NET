@@ -1170,6 +1170,30 @@ type ``Complex Query Tests`` () =
         Assert.Equal(Some 999L, result.["score"].GetValueOption<int64>(2))
     [<Fact>]
     [<Trait("DataFrame", "Merge")>]
+    member _.``DataFrame: Merge updates target rows no source row matches`` () =
+        let target = pl.dataframe [
+            pl.series "key"   [1; 2; 3]
+            pl.series "score" [10; 20; 30]
+        ]
+        let source = pl.dataframe [
+            pl.series "key"   [2]
+            pl.series "score" [25]
+        ]
+
+        let result =
+            target.Merge(source, pl.col "key")
+            |> Merge.whenMatchedUpdateAll
+            |> Merge.whenNotMatchedBySourceUpdate
+                (Some (fun ctx -> ctx.TargetCol "key" .== pl.lit 3))
+                (SetterSpec.Dynamic(fun ctx -> Map [ ("score", ctx.TargetCol "score" * pl.lit 2) ]))
+            |> Merge.executeEager Engine.Auto
+            |> fun df -> df.Sort(pl.col "key", false)
+
+        // 1: no source row, not taken: kept. 2: updated. 3: no source row: doubled.
+        Assert.Equal<int64 list>([ 10L; 25L; 60L ], [ for i in 0 .. 2 -> result.["score"].GetValueOption<int64>(i).Value ])
+
+    [<Fact>]
+    [<Trait("DataFrame", "Merge")>]
     member _.``DataFrame: Merge full pipeline with all actions and parameters`` () =
         let target = pl.dataframe [
             pl.series "key"     [1; 2; 3; 5]

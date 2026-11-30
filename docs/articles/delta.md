@@ -380,6 +380,25 @@ readings.MergeDeltaOrdered("./lake/devices", [| "Id" |])
 
 :::
 
+### Typed merges
+
+In C#, `Delta.Table<T>(path)` (and `UnityCatalog.Table<T>(catalog, schema, table)`) names a table by the type of its rows; its `Merge` takes a source of any rows (a list, an array, a LINQ query over a frame) and key selectors, and the clauses are lambdas over those types, compiled to the engine as LINQ queries are. Keys may have different names on the two sides. The same rules apply as above:
+
+```csharp
+var changes = new List<PriceChange> { new(2, 86.5, false), new(4, 0, true), new(9, 12.0, false) };
+
+Delta.Table<DeviceRow>("./lake/devices")
+    .Merge(changes, t => t.Id, s => s.DeviceId)
+    .WhenMatched((t, s) => s.Retired, m => m.Delete())
+    .WhenMatched((t, s) => s.Reading != t.Reading, m => m.Update(set => set.Set(t => t.Reading, (t, s) => s.Reading)))
+    .WhenNotMatchedByTarget(n => n.Insert(set => set.Set(t => t.Id, s => s.DeviceId).Set(t => t.Reading, s => s.Reading)))
+    .WhenNotMatchedBySource(t => t.Reading < 0, b => b.Update(set => set.Set(t => t.IsDeleted, true)))
+    .Execute();
+
+record DeviceRow(int Id, string Device, double Reading, bool IsDeleted);
+record PriceChange(int DeviceId, double Reading, bool Retired);
+```
+
 ### Deletion Vectors & Merge-on-Read (MoR)
 
 > [!TIP] High-Throughput Updates and Deletions

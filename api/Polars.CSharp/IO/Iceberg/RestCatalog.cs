@@ -289,6 +289,18 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">The catalog has no such table.</exception>
     public DataFrame Snapshots(string[] ns, string table) => new(_handle.Snapshots(ns, table));
 
+    /// <summary>
+    /// A table of the catalog, its rows as <typeparamref name="TRow"/>s, for typed operations
+    /// (<see cref="IcebergTable{TRow}.Merge"/>). Nothing is read until one runs.
+    /// </summary>
+    public IcebergTable<TRow> Table<TRow>(string[] ns, string table, CloudOptions? cloudOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(ns);
+        ArgumentNullException.ThrowIfNull(table);
+        return new(new TypedTableTarget(() => ScanTable(ns, table, cloudOptions: cloudOptions), IcebergMerge.SourceSuffix,
+            (source, keys, clauses) => _handle.Merge(ns, table, source.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs(cloudOptions))));
+    }
+
     /// <summary>Closes the catalog: later calls throw <see cref="ObjectDisposedException"/>.</summary>
     public void Dispose() => _handle.Dispose();
 }

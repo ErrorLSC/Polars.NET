@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using Microsoft.FSharp.Core;
@@ -25,6 +26,46 @@ internal static class MergePropertyHelper
             return member.Member.Name;
 
         throw new ArgumentException($"Expression '{propertyLambda}' must refer directly to a property of {typeof(TTarget).Name}.");
+    }
+}
+
+/// <summary>
+/// Compiles the conditions of typed merge clauses into engine expressions over the merge's columns (the target's by
+/// name, the source's with <c>suffix</c>), for frame merges and table merges alike.
+/// </summary>
+internal static class TypedMergeCompile
+{
+    /// <summary>A condition over a matched pair of rows.</summary>
+    public static Expr Matched<TTarget, TSource>(Expression<Func<TTarget, TSource, bool>> condition, string suffix, LogicalSchema schema)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+        var ctx = TranslationContext.NewMerge(condition.Parameters[0].Name ?? "target", condition.Parameters[1].Name ?? "source", suffix);
+        return Compile(ctx, schema, condition, "Condition");
+    }
+
+    /// <summary>A condition over a source row (one no target row matches).</summary>
+    public static Expr OfSource<TSource>(Expression<Func<TSource, bool>> condition, string suffix, LogicalSchema schema)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+        var ctx = TranslationContext.NewMerge("", condition.Parameters[0].Name ?? "source", suffix);
+        return Compile(ctx, schema, condition, "Source condition");
+    }
+
+    /// <summary>A condition over a target row (one no source row matches).</summary>
+    public static Expr OfTarget<TTarget>(Expression<Func<TTarget, bool>> condition, LogicalSchema schema)
+    {
+        ArgumentNullException.ThrowIfNull(condition);
+        var ctx = TranslationContext.NewEntity(condition.Parameters[0].Name ?? "target");
+        return Compile(ctx, schema, condition, "Target condition");
+    }
+
+    private static Expr Compile(TranslationContext ctx, LogicalSchema schema, LambdaExpression condition, string what)
+    {
+        // Captured values folded into constants, then translated natively.
+        var body = QueryCompiler.EvaluateCapturedValues(condition.Body);
+        var handle = PolarsExprCompiler.TryCompile(ctx, schema, body)
+            ?? throw new NotSupportedException($"{what} expression '{condition}' could not be translated natively.");
+        return new Expr(handle);
     }
 }
 
@@ -173,6 +214,40 @@ public class TypedMergeInsertSetterBuilder<TTarget, TSource>
 }
 
 /// <summary>
+/// Provides strongly-typed setters for updating target rows no source row matches: values read the target's columns only.
+/// </summary>
+/// <typeparam name="TTarget">The target entity or record type.</typeparam>
+public class TypedMergeTargetSetterBuilder<TTarget>
+{
+    private readonly LogicalSchema _schema;
+    internal Dictionary<string, IntoExprColumn> Setters { get; } = [];
+
+    internal TypedMergeTargetSetterBuilder(LogicalSchema schema) => _schema = schema;
+
+    /// <summary>Sets a target column to an expression over the target row.</summary>
+    public TypedMergeTargetSetterBuilder<TTarget> Set<TProp>(
+        Expression<Func<TTarget, TProp>> targetProperty,
+        Expression<Func<TTarget, TProp>> valueExpression)
+    {
+        string colName = MergePropertyHelper.ExtractPropertyName(targetProperty);
+        var evaluatedBody = QueryCompiler.EvaluateCapturedValues(valueExpression.Body);
+        var ctx = TranslationContext.NewEntity(valueExpression.Parameters[0].Name ?? "target");
+        var handle = PolarsExprCompiler.TryCompileAssignment(ctx, _schema, PolarsExprCompiler.ColumnType(_schema, colName), evaluatedBody)
+            ?? throw new NotSupportedException($"Expression '{valueExpression}' could not be translated to a native Polars expression.");
+        Setters[colName] = new Expr(handle);
+        return this;
+    }
+
+    /// <summary>Sets a target column to a constant value.</summary>
+    public TypedMergeTargetSetterBuilder<TTarget> Set<TProp>(Expression<Func<TTarget, TProp>> targetProperty, TProp value)
+    {
+        string colName = MergePropertyHelper.ExtractPropertyName(targetProperty);
+        Setters[colName] = new Expr(PolarsScalarLowerer.LowerConstant(value!, typeof(TProp), PolarsExprCompiler.ColumnType(_schema, colName)));
+        return this;
+    }
+}
+
+/// <summary>
 /// Action builder for the matched row condition in a typed merge.
 /// </summary>
 public class MergeMatchedAction<TTarget, TSource>
@@ -248,7 +323,15 @@ public class MergeNotMatchedByTargetAction<TTarget, TSource>
 /// </summary>
 public class MergeNotMatchedBySourceAction<TTarget>
 {
+    private readonly LogicalSchema? _schema;
     internal MergeActionType ActionType { get; private set; } = MergeActionType.NotMatchedBySourceDelete;
+    internal Dictionary<string, IntoExprColumn>? Setters { get; private set; }
+
+    /// <summary>An action that can only delete (it has no columns to set values over).</summary>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public MergeNotMatchedBySourceAction() { }
+
+    internal MergeNotMatchedBySourceAction(LogicalSchema schema) => _schema = schema;
 
     /// <summary>
     /// Deletes target rows that do not exist in the incoming source.
@@ -256,6 +339,20 @@ public class MergeNotMatchedBySourceAction<TTarget>
     public void Delete()
     {
         ActionType = MergeActionType.NotMatchedBySourceDelete;
+        Setters = null;
+    }
+
+    /// <summary>
+    /// Updates target rows that do not exist in the incoming source: the columns <paramref name="set"/> names, from
+    /// the target row's values (there is no source row).
+    /// </summary>
+    public void Update(Action<TypedMergeTargetSetterBuilder<TTarget>> set)
+    {
+        ArgumentNullException.ThrowIfNull(set);
+        var sb = new TypedMergeTargetSetterBuilder<TTarget>(_schema ?? throw new InvalidOperationException("This action has no merge to update rows of."));
+        set(sb);
+        ActionType = MergeActionType.NotMatchedBySourceUpdate;
+        Setters = sb.Setters;
     }
 }
 
@@ -278,25 +375,8 @@ public class TypedMergeBuilder<[DynamicallyAccessedMembers(DynamicallyAccessedMe
             Expression<Func<TTarget, TSource, bool>> condition,
             Action<MergeMatchedAction<TTarget, TSource>> then)
     {
-        ArgumentNullException.ThrowIfNull(condition);
         ArgumentNullException.ThrowIfNull(then);
-
-        // 1. Fold external closure references
-        var evaluatedBody = QueryCompiler.EvaluateCapturedValues(condition.Body);
-
-        // 2. Matched context: target + source with suffix
-        var targetParam = condition.Parameters[0].Name ?? "target";
-        var sourceParam = condition.Parameters[1].Name ?? "source";
-        var ctx = TranslationContext.NewMerge(targetParam, sourceParam, _tmpSfx);
-
-        // 3. Translate expression natively
-        var exprHandleOpt = PolarsExprCompiler.TryCompile(ctx, TranslationSchema, evaluatedBody);
-        if (exprHandleOpt is null)
-        {
-            throw new NotSupportedException($"Condition expression '{condition}' could not be translated natively.");
-        }
-
-        Expr condExpr = new(exprHandleOpt);
+        Expr condExpr = TypedMergeCompile.Matched(condition, _tmpSfx, TranslationSchema);
         var act = new MergeMatchedAction<TTarget, TSource>(_tmpSfx, TranslationSchema);
         then(act);
 
@@ -324,24 +404,8 @@ public class TypedMergeBuilder<[DynamicallyAccessedMembers(DynamicallyAccessedMe
             Expression<Func<TSource, bool>> condition,
             Action<MergeNotMatchedByTargetAction<TTarget, TSource>> then)
     {
-        ArgumentNullException.ThrowIfNull(condition);
         ArgumentNullException.ThrowIfNull(then);
-
-        // 1. Fold external closure references
-        var evaluatedBody = QueryCompiler.EvaluateCapturedValues(condition.Body);
-
-        // 2. Source-only context with suffix
-        var sourceParam = condition.Parameters[0].Name ?? "source";
-        var ctx = TranslationContext.NewMerge("", sourceParam, _tmpSfx);
-
-        // 3. Translate expression natively
-        var exprHandleOpt = PolarsExprCompiler.TryCompile(ctx, TranslationSchema, evaluatedBody);
-        if (exprHandleOpt is null)
-        {
-            throw new NotSupportedException($"Source condition expression '{condition}' could not be translated natively.");
-        }
-
-        Expr condExpr = new(exprHandleOpt);
+        Expr condExpr = TypedMergeCompile.OfSource(condition, _tmpSfx, TranslationSchema);
         var act = new MergeNotMatchedByTargetAction<TTarget, TSource>(_tmpSfx, TranslationSchema);
         then(act);
 
@@ -369,28 +433,12 @@ public class TypedMergeBuilder<[DynamicallyAccessedMembers(DynamicallyAccessedMe
         Expression<Func<TTarget, bool>> condition,
         Action<MergeNotMatchedBySourceAction<TTarget>> then)
     {
-        ArgumentNullException.ThrowIfNull(condition);
         ArgumentNullException.ThrowIfNull(then);
-
-        // 1. Fold external closure references into constants
-        var evaluatedBody = QueryCompiler.EvaluateCapturedValues(condition.Body);
-
-        // 2. Target table context without suffix
-        var targetParam = condition.Parameters[0].Name ?? "target";
-        var ctx = TranslationContext.NewEntity(targetParam);
-
-        // 3. Translate expression natively
-        var exprHandleOpt = PolarsExprCompiler.TryCompile(ctx, TranslationSchema, evaluatedBody);
-        if (exprHandleOpt is null)
-        {
-            throw new NotSupportedException($"Target condition expression '{condition}' could not be translated natively.");
-        }
-
-        Expr condExpr = new(exprHandleOpt);
-        var act = new MergeNotMatchedBySourceAction<TTarget>();
+        Expr condExpr = TypedMergeCompile.OfTarget(condition, TranslationSchema);
+        var act = new MergeNotMatchedBySourceAction<TTarget>(TranslationSchema);
         then(act);
 
-        _actions.Add((_actions.Count + 1, act.ActionType, condExpr, null));
+        _actions.Add((_actions.Count + 1, act.ActionType, condExpr, act.Setters));
         return this;
     }
 
@@ -400,10 +448,10 @@ public class TypedMergeBuilder<[DynamicallyAccessedMembers(DynamicallyAccessedMe
     public TypedMergeBuilder<TTarget, TSource> WhenNotMatchedBySource(
         Action<MergeNotMatchedBySourceAction<TTarget>> then)
     {
-        var act = new MergeNotMatchedBySourceAction<TTarget>();
+        var act = new MergeNotMatchedBySourceAction<TTarget>(TranslationSchema);
         then(act);
 
-        _actions.Add((_actions.Count + 1, act.ActionType, Pl.Lit(true), null));
+        _actions.Add((_actions.Count + 1, act.ActionType, Pl.Lit(true), act.Setters));
         return this;
     }
 
@@ -455,7 +503,7 @@ public static class TypedMergeExtensions
     /// <summary>
     /// Uniformly extracts a LazyFrame from an IQueryable, converting in-memory sequences when necessary.
     /// </summary>
-    private static LazyFrame ResolveLazyFrame<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> sequence)
+    internal static LazyFrame ResolveLazyFrame<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> sequence)
     {
         // Branch 1: Native Polars-backed queryable
         if (sequence is IPolarsPlanSource planSource)
@@ -510,6 +558,11 @@ public static class TypedMergeExtensions
 
     private static string[] ExtractKeyNames<TTarget, TSource, TKey>(
         Expression<Func<TTarget, TKey>> targetKey,
+        Expression<Func<TSource, TKey>> sourceKey) => KeyNames(targetKey, sourceKey).Target;
+
+    /// <summary>The column names of the target's and the source's key selectors, pairwise.</summary>
+    internal static (string[] Target, string[] Source) KeyNames<TTarget, TSource, TKey>(
+        Expression<Func<TTarget, TKey>> targetKey,
         Expression<Func<TSource, TKey>> sourceKey)
     {
         static string[] GetNames(LambdaExpression expr)
@@ -553,7 +606,7 @@ public static class TypedMergeExtensions
             throw new ArgumentException("Target key and Source key must have the same number of columns.");
         }
 
-        return targetCols;
+        return (targetCols, sourceCols);
     }
     /// <summary>
     /// Initiates a strongly-typed Merge operation between two DataFrames.

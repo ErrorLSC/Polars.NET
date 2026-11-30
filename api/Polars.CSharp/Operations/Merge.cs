@@ -179,6 +179,20 @@ public abstract class MergeBuilderBase<TBuilder> where TBuilder : MergeBuilderBa
         return (TBuilder)this;
     }
 
+    /// <summary>
+    /// Updates the target rows no source row matches (that meet <paramref name="condition"/>): the columns
+    /// <paramref name="set"/> names, from the target's columns (those rows have no source row).
+    /// </summary>
+    public TBuilder WhenNotMatchedBySourceUpdate(Action<MergeSetterBuilder> set, Func<MergeContext, Expr>? condition = null)
+    {
+        ArgumentNullException.ThrowIfNull(set);
+        Expr cond = condition != null ? condition(_ctx) : Pl.Lit(true);
+        var sb = new MergeSetterBuilder(_ctx, _target);
+        set(sb);
+        _actions.Add((_actions.Count + 1, MergeActionType.NotMatchedBySourceUpdate, cond, sb.Setters));
+        return (TBuilder)this;
+    }
+
     public TBuilder IncludeNulls(bool include = true)
     {
         _includeNulls = include;
@@ -314,7 +328,7 @@ public abstract class MergeBuilderBase<TBuilder> where TBuilder : MergeBuilderBa
             if (action.Type == MergeActionType.MatchedDelete) cond = isMatched & action.Condition;
             else if (action.Type == MergeActionType.MatchedUpdate) cond = isMatched & action.Condition;
             else if (action.Type == MergeActionType.NotMatchedInsert) cond = isSourceOnly & action.Condition;
-            else if (action.Type == MergeActionType.NotMatchedBySourceDelete) cond = isTargetOnly & action.Condition;
+            else if (action.Type is MergeActionType.NotMatchedBySourceDelete or MergeActionType.NotMatchedBySourceUpdate) cond = isTargetOnly & action.Condition;
 
             actionExpr = Pl.When(cond).Then(action.ActionId).Otherwise(actionExpr);
         }
@@ -334,7 +348,7 @@ public abstract class MergeBuilderBase<TBuilder> where TBuilder : MergeBuilderBa
             {
                 var action = _actions[i];
 
-                if (action.Type == MergeActionType.MatchedUpdate || action.Type == MergeActionType.NotMatchedInsert)
+                if (action.Type is MergeActionType.MatchedUpdate or MergeActionType.NotMatchedInsert or MergeActionType.NotMatchedBySourceUpdate)
                 {
                     // Scenario A: Set() for rows
                     if (action.Setters != null && action.Setters.TryGetValue(colName, out var userExpr))
@@ -411,7 +425,7 @@ public abstract class MergeBuilderBase<TBuilder> where TBuilder : MergeBuilderBa
             .ToList();
 
         var notMatchedActions = actionsToPrint
-            .Where(a => a.Type == MergeActionType.NotMatchedInsert || a.Type == MergeActionType.NotMatchedBySourceDelete)
+            .Where(a => a.Type is MergeActionType.NotMatchedInsert or MergeActionType.NotMatchedBySourceDelete or MergeActionType.NotMatchedBySourceUpdate)
             .ToList();
 
         void PrintActions(List<(int ActionId, MergeActionType Type, Expr Condition, Dictionary<string, IntoExprColumn>? Setters)> acts)
@@ -425,6 +439,7 @@ public abstract class MergeBuilderBase<TBuilder> where TBuilder : MergeBuilderBa
                     MergeActionType.MatchedDelete => "DELETE",
                     MergeActionType.NotMatchedInsert => "INSERT",
                     MergeActionType.NotMatchedBySourceDelete => "DELETE (By Source)",
+                    MergeActionType.NotMatchedBySourceUpdate => "UPDATE (By Source)",
                     _ => action.Type.ToString()
                 };
 
@@ -457,7 +472,7 @@ public abstract class MergeBuilderBase<TBuilder> where TBuilder : MergeBuilderBa
                 }
 
                 // --- SET ---
-                if (action.Type == MergeActionType.MatchedUpdate || action.Type == MergeActionType.NotMatchedInsert)
+                if (action.Type is MergeActionType.MatchedUpdate or MergeActionType.NotMatchedInsert or MergeActionType.NotMatchedBySourceUpdate)
                 {
                     if (action.Setters?.Count > 0)
                     {

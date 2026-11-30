@@ -6987,6 +6987,26 @@ public partial class LinqTests
     }
 
     [Fact]
+    [Trait("LINQ", "TypedMergeCondition")]
+    public void TypedMergeBuilder_UpdatesTargetRowsNoSourceRowMatches()
+    {
+        using var targetDf = DataFrame.From<ProductItem>([new(1, "Seasonal", 10.0, false), new(2, "Core", 20.0, false), new(3, "Core", 30.0, false)]);
+        using var sourceDf = DataFrame.From<ProductItem>([new(2, "Core", 25.0, false)]);
+
+        using var result = targetDf.AsQueryable<ProductItem>().Merge(sourceDf.AsQueryable<ProductItem>(), t => t.Id, s => s.Id)
+            .WhenMatched(then => then.Update())
+            .WhenNotMatchedBySource(t => t.Category == "Seasonal",
+                then => then.Update(set => set.Set(t => t.IsDiscontinued, true).Set(t => t.Price, t => t.Price * 2)))
+            .ToDataFrame()
+            .Sort("Id");
+
+        // 1: no source row and seasonal: discontinued at twice the price. 2: updated. 3: no source row, not seasonal: kept.
+        Assert.Equal([1, 2, 3], result["Id"].ToArray<int>());
+        Assert.Equal([20.0, 25.0, 30.0], result["Price"].ToArray<double>());
+        Assert.Equal([true, false, false], result["IsDiscontinued"].ToArray<bool>());
+    }
+
+    [Fact]
     [Trait("LINQ", "TypedMergeToList")]
     public void TypedMergeBuilder_ToList_ShouldMaterializeDirectlyToEntities()
     {
