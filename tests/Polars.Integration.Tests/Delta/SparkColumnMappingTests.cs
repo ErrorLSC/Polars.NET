@@ -6,6 +6,7 @@ using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Parquet;
 using Polars.NET.Core.Delta;
+using Polars.NET.Core.Merging;
 using Polars.NET.Core.Wrappers;
 
 namespace Polars.Integration.Tests;

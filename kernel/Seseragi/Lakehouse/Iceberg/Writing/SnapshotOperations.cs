@@ -178,6 +178,12 @@ internal enum RowLevelCommand
 {
     /// <summary>A delete: the data files deleted from must still be there (and, serializable, no data file added may hold rows it is for).</summary>
     Delete,
+
+    /// <summary>An update: as a delete's, and the delete files it replaces must still be there, and no delete file added may apply to rows it is for.</summary>
+    Update,
+
+    /// <summary>A merge: checked as an update.</summary>
+    Merge,
 }
 
 /// <summary>
@@ -185,7 +191,8 @@ internal enum RowLevelCommand
 /// <c>RowDelta</c>): operation <c>delete</c> when it adds delete files only, <c>overwrite</c> otherwise. A commit after
 /// another writer's conflicts, as Spark's commits of <see cref="RowLevelCommand"/> check it, when a data file the
 /// delete files delete from is gone, or with serializable isolation when a data file added may hold rows the change is
-/// for; delete files another writer added (or removed) meanwhile do not conflict with a delete.
+/// for; delete files another writer added (or removed) meanwhile do not conflict with a delete, but do with an update or
+/// a merge (one of those it replaces gone, or one added in a partition that may hold rows it is for).
 /// </summary>
 internal sealed class RowDelta : SnapshotOperation
 {
@@ -214,14 +221,32 @@ internal sealed class RowDelta : SnapshotOperation
     internal override SnapshotChange Change(TableMetadata m)
     {
         IReadOnlySet<string> removedDeletes = RemovedDeletes;
+        bool strict = Command != RowLevelCommand.Delete;
         return new SnapshotChange
         {
             Added = AddedRows,
             AddedDeletes = AddedDeletes,
             RemovesDeletes = removedDeletes.Count == 0 ? null : d => removedDeletes.Contains(d.FilePath),
+            RequiredDeletes = strict ? removedDeletes : null,
+            ConflictsWithDeletes = strict ? DeletesConflict(m, ConflictDetectionFilter) : null,
             MustExist = ReferencedDataFiles,
             BaseSnapshotId = BaseSnapshotId,
             ConflictsWith = Conflicts(m, ConflictDetectionFilter, Isolation),
         };
+    }
+
+    /// <summary>
+    /// Whether a delete file another writer added may apply to rows the change is for: by its partition values against
+    /// the engine's filter (a position delete file's metrics are of paths and positions, not the table's columns); every
+    /// delete file without a filter.
+    /// </summary>
+    private static Func<ContentFile, bool> DeletesConflict(TableMetadata m, ScalarExpr? filter)
+    {
+        DataFileSkipping? skipping = filter is null ? null : DataFileSkipping.Create(m, m.CurrentSchema, filter);
+        if (skipping is null) return static _ => true;
+        return d => skipping.MightMatch(d with
+        {
+            Content = FileContent.Data, ColumnSizes = [], ValueCounts = [], NullValueCounts = [], NanValueCounts = [], LowerBounds = [], UpperBounds = [],
+        });
     }
 }

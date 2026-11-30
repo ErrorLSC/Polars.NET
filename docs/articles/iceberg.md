@@ -2,10 +2,10 @@
 
 [Apache Iceberg](https://iceberg.apache.org/) is an open table format: a table is a tree of metadata files (`metadata/vN.metadata.json`, manifest lists, Avro manifests) over Parquet data files, with snapshots, partitioning that readers prune by, row-level deletes and catalogs that keep track of the tables.
 
-**Polars.NET reads and writes Iceberg tables in managed code** (the Seseragi kernel), with no JVM and no Python: it plans each scan from the metadata and manifests, reads the data files with its own Parquet and Avro readers, and writes data files, manifests and metadata itself. Its behaviour is checked against Apache Spark 4.1 with Iceberg 1.12 and against pyiceberg 0.12 in both directions: tables either one writes, the other reads and writes. Tables are read from a path (as Iceberg's Hadoop tables keep them) or through a catalog that serves the [Iceberg REST catalog API](#_6-rest-catalogs).
+**Polars.NET reads and writes Iceberg tables in managed code** (the Seseragi kernel), with no JVM and no Python: it plans each scan from the metadata and manifests, reads the data files with its own Parquet and Avro readers, and writes data files, manifests and metadata itself. Its behaviour is checked against Apache Spark 4.1 with Iceberg 1.12 and against pyiceberg 0.12 in both directions: tables either one writes, the other reads and writes. Tables are read from a path (as Iceberg's Hadoop tables keep them) or through a catalog that serves the [Iceberg REST catalog API](#_7-rest-catalogs).
 
 * **Reading** (format versions 1 to 3): Parquet and Avro data files (a table may have both), columns matched by field id (through the table's name mapping for files written without ids), schema evolution, position deletes, deletion vectors and equality deletes applied, a column a file lacks read as its initial default.
-* **Writing** (format version 2): appends, overwrites (whole table, by a predicate, by partition) and deletes (copy-on-write, or merge-on-read as position delete files), each one snapshot, with the partition transforms of the spec and the column metrics readers prune by.
+* **Writing** (format version 2): appends, overwrites (whole table, by a predicate, by partition), deletes, updates and merges (copy-on-write, or merge-on-read with position delete files), each one snapshot, with the partition transforms of the spec and the column metrics readers prune by.
 
 ---
 
@@ -265,7 +265,79 @@ Iceberg.Delete("./lake/readings", pl.col "Value" .< pl.lit 12.0)
 
 ---
 
-## 4. Snapshots & Table Details
+## 4. Updates & Merges
+
+`Iceberg.Update` sets columns of the rows a predicate matches, as SQL `UPDATE ... SET ... WHERE`: each value is evaluated over the row before the update and cast to the column's type (a value that does not fit fails the update); a row for which the predicate is null is kept; with no predicate every row is updated.
+
+`MergeIceberg` merges rows into the table by key columns, as SQL `MERGE INTO`. The clauses are evaluated in the order they are added, and each row takes the first whose state and condition hold; a row no clause takes stays as it is. Conditions and values see the table's columns as `m.Target(name)` and the source's as `m.Source(name)`:
+
+| Clause | Takes | Does |
+|---|---|---|
+| `WhenMatchedUpdate` | table rows a source row matches | sets the columns named (`set`), or every column the source has |
+| `WhenMatchedDelete` | table rows a source row matches | deletes them |
+| `WhenNotMatchedInsert` | source rows no table row matches | inserts the columns named (the others null), or the source row |
+| `WhenNotMatchedBySourceUpdate` | table rows no source row matches | sets the columns named, from the table's columns only |
+| `WhenNotMatchedBySourceDelete` | table rows no source row matches | deletes them |
+
+With no clause, a merge updates the matched rows and inserts the others (an upsert). A key that is null matches nothing. With an update of matched rows, a table row that more than one source row matches fails the merge (as Spark's cardinality check). A clause that takes whole source rows refuses source columns the table lacks (writes do not add columns); name the columns instead. The clauses of rows no source row matches read the whole table; the others read only the files whose key range the source's keys fall into.
+
+The table's `write.update.mode` and `write.merge.mode` say how rows are changed, as Spark changes them: copy-on-write (the default) writes again the data files holding changed rows; merge-on-read writes the new rows to new data files and the rows they replace to position delete files. A merge that only inserts appends. When an update or a merge changes nothing, nothing is committed.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+using static Polars.CSharp.Polars;
+
+// 1. Update the rows of site "north"
+Iceberg.Update("./lake/readings", Col("Site") == "north", new Dictionary<string, Expr> { ["Value"] = Col("Value") + 1.0 });
+
+// 2. Merge corrections: delete the retracted readings, correct the others, insert the new ones
+var corrections = DataFrame.From<Correction>([
+    new(1, "north", new DateTime(2026, 3, 1, 8, 0, 0), 12.75, false),
+    new(2, "north", new DateTime(2026, 3, 2, 9, 30, 0), 0, true),
+    new(20, "east", new DateTime(2026, 3, 4, 9, 0, 0), 8.0, false),
+]);
+corrections.MergeIceberg("./lake/readings", ["Id"])
+    .WhenMatchedDelete(m => m.Source("Retracted"))
+    .WhenMatchedUpdate(set: s => s.Set("Value", m => m.Source("Value")))
+    .WhenNotMatchedInsert(set: s => s
+        .Set("Id", m => m.Source("Id")).Set("Site", m => m.Source("Site"))
+        .Set("At", m => m.Source("At")).Set("Value", m => m.Source("Value")))
+    .Execute();
+
+record Correction(long Id, string Site, DateTime At, double Value, bool Retracted);
+```
+
+```fsharp [F# (Pipeline)]
+open System
+open Polars.FSharp
+
+type Correction = { Id: int64; Site: string; At: DateTime; Value: float; Retracted: bool }
+
+// 1. Update the rows of site "north"
+Iceberg.Update("./lake/readings", Map [ ("Value", pl.col "Value" + pl.lit 1.0) ], predicate = (pl.col "Site" .== pl.lit "north"))
+
+// 2. Merge corrections: delete the retracted readings, correct the others, insert the new ones
+let corrections =
+    DataFrame.ofRecords [
+        { Id = 1L; Site = "north"; At = DateTime(2026, 3, 1, 8, 0, 0); Value = 12.75; Retracted = false }
+        { Id = 2L; Site = "north"; At = DateTime(2026, 3, 2, 9, 30, 0); Value = 0.0; Retracted = true }
+        { Id = 20L; Site = "east"; At = DateTime(2026, 3, 4, 9, 0, 0); Value = 8.0; Retracted = false } ]
+
+corrections
+    .MergeIceberg("./lake/readings", [ "Id" ])
+    .WhenMatchedDelete(fun m -> m.SourceCol "Retracted")
+    .WhenMatchedUpdate(set = SetterSpec.Dynamic(fun m -> Map [ ("Value", m.SourceCol "Value") ]))
+    .WhenNotMatchedInsert(set = SetterSpec.Dynamic(fun m -> Map [ for c in [ "Id"; "Site"; "At"; "Value" ] -> c, m.SourceCol c ]))
+    .Execute()
+```
+
+:::
+
+---
+
+## 5. Snapshots & Table Details
 
 `Iceberg.Snapshots` lists the table's snapshots as Spark's `snapshots` metadata table does: `committed_at` (UTC), `snapshot_id`, `parent_id`, `operation` (`append`, `overwrite`, `delete`, `replace`), `manifest_list` and `summary`, a map of the snapshot's summary (files and records added and removed, totals). `Iceberg.Detail` tells what the current metadata says about the table, without reading a data file: its id, location, format version, current snapshot, partition fields, file and record counts, properties, branches and tags.
 
@@ -295,13 +367,13 @@ printfn "%A rows in %A files, partitioned by %A" detail.NumRecords detail.NumFil
 
 ---
 
-## 5. Concurrency
+## 6. Concurrency
 
-A commit writes the next `metadata/vN.metadata.json` only if no other writer wrote it first (put-if-absent). A commit another writer beat is made again on the table as it is then, within the table's `commit.retry.*` settings. An overwrite or delete whose files the other writer removed, or (with serializable isolation, `write.delete.isolation-level`'s default) to which it added files that may hold rows it matches, is made again from the start on the new snapshot; with `snapshot` isolation only the removed files are checked. Delete files another writer added to the same data files do not conflict with a merge-on-read delete: both commit, and every row either deletes stays deleted.
+A commit writes the next `metadata/vN.metadata.json` only if no other writer wrote it first (put-if-absent). A commit another writer beat is made again on the table as it is then, within the table's `commit.retry.*` settings. An overwrite or delete whose files the other writer removed, or (with serializable isolation, `write.delete.isolation-level`'s default) to which it added files that may hold rows it matches, is made again from the start on the new snapshot; with `snapshot` isolation only the removed files are checked. Delete files another writer added to the same data files do not conflict with a merge-on-read delete: both commit, and every row either deletes stays deleted. A merge-on-read update or merge is stricter, as Spark's: delete files another writer added in partitions it may change, or a delete file it replaces that another writer removed, make it again too (a row it rewrites might have been deleted meanwhile).
 
 ---
 
-## 6. REST Catalogs
+## 7. REST Catalogs
 
 `IcebergRestCatalog` works with catalogs that serve the Iceberg REST catalog API (it is checked against Apache Polaris and Apache Iceberg's REST fixture). It covers the catalog's namespaces and tables, and it scans and writes tables with the storage settings and credentials the catalog vends. Vended credentials are renewed before they expire. Namespaces are given by their levels (`["sales"]`, `["sales", "eu"]`).
 

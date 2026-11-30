@@ -1,0 +1,96 @@
+namespace Polars.FSharp
+
+open System.Collections.Generic
+open Polars.NET.Core.Iceberg
+open Polars.NET.Core.Merging
+
+/// <summary>
+/// Merges rows into an Apache Iceberg table, as SQL <c>MERGE INTO</c> (Spark with Iceberg 1.12): the clauses are
+/// evaluated in the order they are added, and each row takes the first whose state and condition hold; a row no clause
+/// takes stays as it is. Conditions and values see the table's columns as <c>ctx.TargetCol name</c> and the source's as
+/// <c>ctx.SourceCol name</c>. With no clause, matched rows are updated to the source's and the others inserted.
+/// <para>
+/// A source row whose key is null matches nothing. With an update of matched rows, a table row matched by more than one
+/// source row fails the merge. The table's <c>write.merge.mode</c> says how rows are changed: copy-on-write (the default)
+/// or merge-on-read (new data files and position delete files). A merge that only inserts appends; one that changes
+/// nothing commits nothing.
+/// </para>
+/// </summary>
+type IcebergMergeBuilder internal (source: LazyFrame, keys: string array, table: unit -> LazyFrame,
+                                   merge: LazyFrame -> string array -> IReadOnlyList<MergeClause> -> unit) =
+    let clauses = ResizeArray<MergeClauseKind * (MergeContext -> Expr) * SetterSpec option>()
+    let always: MergeContext -> Expr = fun _ -> pl.lit true
+
+    let add kind condition set (builder: IcebergMergeBuilder) =
+        clauses.Add((kind, defaultArg condition always, set))
+        builder
+
+    /// <summary>
+    /// Updates the matched table rows (that meet the condition): the columns the setters name, or (none) every column
+    /// the source has, to the source's values.
+    /// </summary>
+    member this.WhenMatchedUpdate(?condition: MergeContext -> Expr, ?set: SetterSpec) = add MergeClauseKind.MatchedUpdate condition set this
+
+    /// <summary>Deletes the matched table rows (that meet the condition).</summary>
+    member this.WhenMatchedDelete(?condition: MergeContext -> Expr) = add MergeClauseKind.MatchedDelete condition None this
+
+    /// <summary>
+    /// Inserts the source rows no table row matches (that meet the condition): the columns the setters name (the
+    /// others null), or (none) the source row.
+    /// </summary>
+    member this.WhenNotMatchedInsert(?condition: MergeContext -> Expr, ?set: SetterSpec) = add MergeClauseKind.NotMatchedInsert condition set this
+
+    /// <summary>
+    /// Updates the table rows no source row matches (that meet the condition): the columns the setters name, from the
+    /// table's columns only (those rows have no source row). Reads the whole table.
+    /// </summary>
+    member this.WhenNotMatchedBySourceUpdate(set: SetterSpec, ?condition: MergeContext -> Expr) =
+        add MergeClauseKind.NotMatchedBySourceUpdate condition (Some set) this
+
+    /// <summary>Deletes the table rows no source row matches (that meet the condition). Reads the whole table.</summary>
+    member this.WhenNotMatchedBySourceDelete(?condition: MergeContext -> Expr) = add MergeClauseKind.NotMatchedBySourceDelete condition None this
+
+    /// <summary>Runs the merge, as one snapshot of the table.</summary>
+    member _.Execute() : unit =
+        let ctx =
+            { SourceCol = fun name -> pl.col (name + IcebergMerge.SourceSuffix)
+              TargetCol = pl.col
+              TargetFrame = table () }
+
+        let assignments (set: SetterSpec option) : IReadOnlyList<MergeAssignment> =
+            match set with
+            | None -> null
+            | Some spec ->
+                let map =
+                    match spec with
+                    | SetterSpec.Explicit m -> m
+                    | SetterSpec.Dynamic f -> f ctx
+                map |> Seq.map (fun kv -> MergeAssignment(kv.Key, kv.Value.CloneHandle())) |> ResizeArray :> IReadOnlyList<_>
+
+        let made =
+            clauses
+            |> Seq.map (fun (kind, condition, set) -> new MergeClause(kind, (condition ctx).CloneHandle(), assignments set))
+            |> ResizeArray
+
+        merge source keys made
+
+[<AutoOpen>]
+module IcebergMergeExtensions =
+    type LazyFrame with
+        /// <summary>
+        /// Starts a merge of these rows into the Apache Iceberg table at a path, by the merge keys (see
+        /// IcebergMergeBuilder); Execute runs it.
+        /// </summary>
+        /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+        /// <param name="mergeKeys">The columns that identify a row, present in both these rows and the table.</param>
+        /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+        member this.MergeIceberg(location: string, mergeKeys: seq<string>, ?cloudOptions: CloudOptions) : IcebergMergeBuilder =
+            let keys = Seq.toArray mergeKeys
+            if keys.Length = 0 then invalidArg (nameof mergeKeys) "A merge needs at least one key."
+            IcebergMergeBuilder(this, keys, (fun () -> LazyFrame.ScanIceberg(location, ?cloudOptions = cloudOptions)),
+                fun rows keys clauses -> IcebergKernelWrite.Merge(location, rows.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs cloudOptions))
+
+    type DataFrame with
+        /// <summary>Starts a merge of these rows into the Apache Iceberg table at a path (see LazyFrame.MergeIceberg).</summary>
+        member this.MergeIceberg(location: string, mergeKeys: seq<string>, ?cloudOptions: CloudOptions) : IcebergMergeBuilder =
+            this.Lazy().MergeIceberg(location, mergeKeys, ?cloudOptions = cloudOptions)

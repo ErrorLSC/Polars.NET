@@ -11,12 +11,13 @@ internal static class CommitValidation
     /// Checks <paramref name="change"/> on the table as a later attempt finds it: no data file another writer added
     /// since the change's base conflicts with it, nor any delete file another writer added when the change removes
     /// files it read (their rows might have been deleted meanwhile), nor did another writer remove a data file whose
-    /// rows the change deletes by position (<see cref="SnapshotChange.MustExist"/>; Java's <c>validateDataFilesExist</c>).
+    /// rows the change deletes by position (<see cref="SnapshotChange.MustExist"/>; Java's <c>validateDataFilesExist</c>),
+    /// nor did it add delete files that may apply to rows the change is for (<see cref="SnapshotChange.ConflictsWithDeletes"/>).
     /// </summary>
     public static void Validate(IFileSystem files, TableLocations locations, TableMetadata now, SnapshotChange change, IReadOnlyList<ManifestFile> manifests,
         string name)
     {
-        if (change.ConflictsWith is null && change.Required is null && change.MustExist is null) return;
+        if (change.ConflictsWith is null && change.Required is null && change.MustExist is null && change.ConflictsWithDeletes is null) return;
         // The snapshots committed since the base: the current one's ancestors after it.
         HashSet<long> newer = [];
         for (Snapshot? s = now.CurrentSnapshot; s is not null && s.SnapshotId != change.BaseSnapshotId; s = s.ParentSnapshotId is long p ? now.FindSnapshot(p) : null)
@@ -49,6 +50,9 @@ internal static class CommitValidation
                                                              + $"is for ({f.FilePath}).");
                 if (f.Content != FileContent.Data && change.Required is { Count: > 0 })
                     throw new IcebergCommitConflictException($"Another writer added deletes to the table {name} while this change rewrote its files.");
+                if (f.Content != FileContent.Data && change.ConflictsWithDeletes?.Invoke(f) == true)
+                    throw new IcebergCommitConflictException($"Another writer added deletes to the table {name} that may apply to rows this change "
+                                                             + $"is for ({f.FilePath}).");
             }
         }
     }

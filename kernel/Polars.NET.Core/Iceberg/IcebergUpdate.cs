@@ -1,0 +1,148 @@
+using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+using Polars.NET.Core.Merging;
+using Polars.NET.Core.Wrappers;
+
+namespace Polars.NET.Core.Iceberg;
+
+/// <summary>
+/// Updates of Iceberg tables (SQL <c>UPDATE table SET col = value WHERE predicate</c>), as the table's
+/// <c>write.update.mode</c> says and Spark (with Iceberg 1.12) makes them: copy-on-write (the default), every data file
+/// holding a row the predicate matches written again with those rows updated (<see cref="OverwriteFiles"/>); or
+/// merge-on-read, the updated rows written to new data files (in the partitions their new values fall into) and the
+/// old ones to position delete files (<see cref="RowDelta"/>). One <c>overwrite</c> snapshot; nothing is committed when
+/// no row matches. A commit another writer's conflicts with is made again on the table as it is then.
+/// </summary>
+internal static class IcebergUpdate
+{
+    /// <summary>
+    /// Sets the columns of <paramref name="set"/> (values over the row before the update, cast to the column's type: a
+    /// value that does not fit fails) in the rows <paramref name="predicate"/> matches (a row it is null for is kept).
+    /// Neither is consumed.
+    /// </summary>
+    /// <returns>The snapshot committed; null when no row matched.</returns>
+    /// <exception cref="IcebergException">A column set is not the table's, or set twice.</exception>
+    public static Snapshot? Update(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, IReadOnlyList<MergeAssignment> set)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            TableMetadata m = target.Metadata;
+            if (m.CurrentSnapshot is not { } snapshot) return null;
+            Check(m.CurrentSchema, set, t.Location);
+            var scans = new PlannedScans(t, m, snapshot);
+            TableLocations locations = TableLocations.Of(m);
+            IWritableFileSystem store = t.Files(locations);
+            IsolationLevel isolation = Isolation.Of(m.Properties, "update");
+            List<ContentFile> written = [];
+            Dictionary<string, DeletedRows> positions = [];
+            try
+            {
+                SnapshotOperation operation;
+                if (!IcebergRowLevel.MergeOnRead(m, t.Location, "update"))
+                {
+                    // Every file holding a matching row, written again: its rows, those matching updated.
+                    IcebergCopyOnWrite.Found found = IcebergCopyOnWrite.Find(scans, predicate);
+                    HashSet<string> files = [.. found.Whole.Concat(found.Partial).Select(f => f.FilePath)];
+                    if (files.Count == 0) return null;
+                    LazyFrameHandle rows = PolarsWrapper.LazySelect(scans.Rows(files), Updated(m.CurrentSchema, set, Matches(predicate)));
+                    written = IcebergKernelWrite.WriteDataFiles(t, m, rows, null);
+                    operation = new OverwriteFiles
+                    {
+                        Added = written, Removed = files, BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = found.Pushed, Isolation = isolation,
+                    };
+                }
+                else
+                {
+                    // The matching rows: their positions deleted, their updated values written as new rows.
+                    IcebergRowLevel.Candidates candidates = IcebergRowLevel.Find(scans, predicate);
+                    if (candidates.Files.Count == 0) return null;
+                    HashSet<string> files = candidates.Files.Keys.ToHashSet(StringComparer.Ordinal);
+                    positions = IcebergMergeOnRead.Positions(scans, files, predicate);
+                    if (positions.Count == 0) return null;
+                    // A column of the rows goes along: a selection of literals alone (every column set to one) would make one row.
+                    LazyFrameHandle rows = PolarsWrapper.LazySelect(PolarsWrapper.LazySelect(
+                            PolarsWrapper.LazyFilter(scans.Rows(files, paths: true), PolarsWrapper.CloneExpr(predicate)),
+                            [.. Updated(m.CurrentSchema, set, null), PolarsWrapper.Col(PlannedScans.FileColumn)]),
+                        [.. m.CurrentSchema.Fields.Select(f => PolarsWrapper.Col(f.Name))]);
+                    List<ContentFile> updated = IcebergKernelWrite.WriteDataFiles(t, m, rows, null);
+                    written = [.. updated];
+                    HashSet<string> merged = new(StringComparer.Ordinal);
+                    List<ContentFile> deletes = IcebergMergeOnRead.WriteDeleteFiles(t, m, locations, store, candidates.Files, positions, merged);
+                    written.AddRange(deletes);
+                    operation = new RowDelta
+                    {
+                        AddedRows = updated, AddedDeletes = deletes, RemovedDeletes = merged,
+                        ReferencedDataFiles = positions.Keys.ToHashSet(StringComparer.Ordinal), Command = RowLevelCommand.Update,
+                        BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation,
+                    };
+                }
+                return operation.Commit(target, store, locations);
+            }
+            catch (IcebergCommitConflictException) when (attempt <= RetryPolicy.Of(m.Properties).Retries)
+            {
+                // Made again on the table as the other writer left it: these files are not the table's.
+                IcebergKernelWrite.DeleteDataFiles(t, m, written);
+                target.Refresh();
+            }
+            catch (Exception e) when (e is not IcebergCommitStateUnknownException)
+            {
+                IcebergKernelWrite.DeleteDataFiles(t, m, written);
+                throw;
+            }
+            finally
+            {
+                foreach (DeletedRows rows in positions.Values) rows.Dispose();
+            }
+        }
+    }
+
+    /// <summary>Whether a row matches: the predicate, null as false; <paramref name="predicate"/> not consumed.</summary>
+    private static ExprHandle Matches(ExprHandle predicate) => PolarsWrapper.FillNull(PolarsWrapper.CloneExpr(predicate), PolarsWrapper.Lit(false));
+
+    /// <summary>
+    /// The table's columns, in its order, those of <paramref name="set"/> taking their values (cast to the column's
+    /// type) where <paramref name="matches"/> holds (consumed; null: in every row), the others as they are.
+    /// </summary>
+    internal static ExprHandle[] Updated(IcebergSchema schema, IReadOnlyList<MergeAssignment> set, ExprHandle? matches)
+    {
+        Dictionary<string, ExprHandle> values = set.ToDictionary(static a => a.Column, static a => a.Value, StringComparer.Ordinal);
+        var columns = new ExprHandle[schema.Fields.Count];
+        try
+        {
+            for (int i = 0; i < columns.Length; i++)
+            {
+                IcebergField field = schema.Fields[i];
+                if (!values.TryGetValue(field.Name, out ExprHandle? given))
+                {
+                    columns[i] = PolarsWrapper.Col(field.Name);
+                    continue;
+                }
+                using DataTypeHandle type = IcebergWriteColumns.EngineType(field.Type, field.Name);
+                ExprHandle value = PolarsWrapper.ExprCast(PolarsWrapper.CloneExpr(given), PolarsWrapper.DataTypeExprFromDataType(type), strict: true, wrapNumerical: false);
+                if (matches is not null) value = PolarsWrapper.IfElse(PolarsWrapper.CloneExpr(matches), value, PolarsWrapper.Col(field.Name));
+                columns[i] = PolarsWrapper.Alias(value, field.Name);
+            }
+            return columns;
+        }
+        finally
+        {
+            matches?.Dispose();
+        }
+    }
+
+    /// <summary>Refuses a column set that is not a column of the table, or one set twice.</summary>
+    internal static void Check(IcebergSchema schema, IReadOnlyList<MergeAssignment> set, string location)
+    {
+        if (set.Count == 0) throw new ArgumentException("An update sets at least one column.", nameof(set));
+        foreach (MergeAssignment a in set)
+        {
+            if (schema.Fields.All(f => f.Name != a.Column))
+                throw new IcebergException($"The table at {location} has no column '{a.Column}' to set (its columns: {string.Join(", ", schema.Fields.Select(f => f.Name))}).");
+        }
+        if (set.GroupBy(static a => a.Column, StringComparer.Ordinal).FirstOrDefault(static g => g.Count() > 1) is { } twice)
+            throw new IcebergException($"The column '{twice.Key}' is set twice.");
+    }
+}

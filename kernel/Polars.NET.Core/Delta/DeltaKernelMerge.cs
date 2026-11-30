@@ -7,25 +7,10 @@ using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Skipping;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
+using Polars.NET.Core.Merging;
 using Polars.NET.Core.Wrappers;
 
 namespace Polars.NET.Core.Delta;
-
-/// <summary>What a merge clause does to the rows it takes.</summary>
-internal enum MergeClauseKind
-{
-    /// <summary>A target row with a matching source row becomes the source row (columns the source lacks keep their value).</summary>
-    MatchedUpdate,
-    /// <summary>A target row with a matching source row is deleted.</summary>
-    MatchedDelete,
-    /// <summary>A source row without a matching target row is inserted.</summary>
-    NotMatchedInsert,
-    /// <summary>A target row without a matching source row is deleted.</summary>
-    NotMatchedBySourceDelete,
-}
-
-/// <summary>One clause of a merge: what to do, and when (over target columns and suffixed source columns).</summary>
-internal readonly record struct MergeClause(MergeClauseKind Kind, ExprHandle Condition);
 
 /// <summary>What a merge did.</summary>
 internal sealed record DeltaMergeResult(
@@ -71,13 +56,12 @@ internal static class DeltaKernelMerge
         try
         {
             return ConflictRetry.Run(() => MergeOnce(
-                tablePath, PolarsWrapper.LazyClone(source), keys,
-                [.. clauses.Select(c => new MergeClause(c.Kind, PolarsWrapper.CloneExpr(c.Condition)))], canEvolve, cloud));
+                tablePath, PolarsWrapper.LazyClone(source), keys, [.. clauses.Select(static c => c.Copy())], canEvolve, cloud));
         }
         finally
         {
             source.Dispose();
-            foreach (MergeClause clause in clauses) clause.Condition.Dispose();
+            foreach (MergeClause clause in clauses) clause.Dispose();
         }
     }
 
@@ -89,6 +73,8 @@ internal static class DeltaKernelMerge
         try
         {
             if (keys.Length == 0) throw new ArgumentException("A merge needs at least one key.", nameof(keys));
+            if (clauses.Any(static c => c.Set is not null || c.Kind == MergeClauseKind.NotMatchedBySourceUpdate))
+                throw new NotSupportedException("Delta merges take whole-row updates and inserts and by-source deletes only.");
             if (clauses.Count == 0)
             {
                 clauses = [new(MergeClauseKind.MatchedUpdate, PolarsWrapper.Lit(true)), new(MergeClauseKind.NotMatchedInsert, PolarsWrapper.Lit(true))];

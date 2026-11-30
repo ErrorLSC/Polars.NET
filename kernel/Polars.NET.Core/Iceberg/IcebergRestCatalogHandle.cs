@@ -9,6 +9,8 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Kaminari.Seseragi.Lakehouse.Storage;
 using Polars.NET.Core.Delta;
+using Polars.NET.Core.Enums;
+using Polars.NET.Core.Merging;
 using Polars.NET.Core.Wrappers;
 
 namespace Polars.NET.Core.Iceberg;
@@ -244,6 +246,67 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         {
             owned?.Dispose();
             overwriteWhere?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Merges <paramref name="source"/> (consumed) into a table of the catalog with <paramref name="clauses"/>
+    /// (consumed), as <see cref="IcebergKernelWrite.Merge"/> merges into one at a path.
+    /// </summary>
+    /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
+    /// <exception cref="IcebergException">The merge is not valid for the table, or the commit failed.</exception>
+    /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
+    internal void Merge(string[] ns, string table, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, CloudArgs? cloud)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        IReadOnlyList<MergeClause> used = clauses.Count == 0 ? IcebergKernelWrite.Upsert() : clauses;
+        try
+        {
+            IcebergRestTable loaded = _client.LoadTable(ns, table);
+            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+            using var target = new RestTarget(_client, ns, table, loaded);
+            using DataFrameHandle rows = PolarsWrapper.LazyCollect(source, PlEngine.Auto);
+            source = null!;
+            IcebergMerge.Merge(t, target, rows, keys, used);
+        }
+        catch (Exception e) when (Denied(e))
+        {
+            throw WritesDenied(ns, table, e);
+        }
+        finally
+        {
+            source?.Dispose();
+            foreach (MergeClause clause in used) clause.Dispose();
+            if (!ReferenceEquals(used, clauses)) foreach (MergeClause clause in clauses) clause.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Updates the rows of a table of the catalog that <paramref name="predicate"/> matches (consumed; null: every row),
+    /// as <see cref="IcebergKernelWrite.Update"/> updates them in one at a path.
+    /// </summary>
+    /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
+    /// <exception cref="IcebergException">A column set is not the table's, or the commit failed.</exception>
+    /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
+    public void Update(string[] ns, string table, ExprHandle? predicate, string[] columns, ExprHandle[] values, CloudArgs? cloud)
+    {
+        List<MergeAssignment> set = IcebergKernelWrite.Assignments(columns, values);
+        ExprHandle matches = predicate ?? PolarsWrapper.Lit(true);
+        try
+        {
+            IcebergRestTable loaded = _client.LoadTable(ns, table);
+            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+            using var target = new RestTarget(_client, ns, table, loaded);
+            IcebergUpdate.Update(t, target, matches, set);
+        }
+        catch (Exception e) when (Denied(e))
+        {
+            throw WritesDenied(ns, table, e);
+        }
+        finally
+        {
+            matches.Dispose();
+            foreach (MergeAssignment a in set) a.Value.Dispose();
         }
     }
 

@@ -2,6 +2,7 @@ using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Delta;
+using Polars.NET.Core.Merging;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;
 

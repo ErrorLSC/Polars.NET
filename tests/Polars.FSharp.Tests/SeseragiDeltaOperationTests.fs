@@ -8,6 +8,7 @@ open System.Text.Json
 open Xunit
 open Polars.FSharp
 open Polars.NET.Core.Delta
+open Polars.NET.Core.Merging
 open Kaminari.Seseragi.Lakehouse.Delta
 open Kaminari.Seseragi.Lakehouse.Delta.Actions
 open Kaminari.Seseragi.Lakehouse.Delta.Schema
@@ -332,7 +333,7 @@ let ``Update without a predicate sets every row; unknown columns and values that
 let private src (name: string) = pl.col (name + DeltaKernelMerge.SourceSuffix)
 
 let private merge (path: string) (source: DataFrame) (keys: string list) (clauses: (MergeClauseKind * Expr) list) (canEvolve: bool) =
-    let list = ResizeArray(clauses |> List.map (fun (k, c) -> MergeClause(k, c.CloneHandle())))
+    let list = ResizeArray(clauses |> List.map (fun (k, c) -> new MergeClause(k, c.CloneHandle())))
     DeltaKernelMerge.Merge(path, source.Lazy().CloneHandle(), Array.ofList keys, list, canEvolve)
 
 let private products (ids: int list) (prices: float list) (categories: string list) =

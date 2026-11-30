@@ -1,0 +1,42 @@
+namespace Polars.NET.Core.Merging;
+
+/// <summary>What a merge clause does to the rows it takes.</summary>
+internal enum MergeClauseKind
+{
+    /// <summary>
+    /// A target row with a matching source row is updated: by the clause's assignments, or (none) to the source row
+    /// (columns the source lacks keep their value).
+    /// </summary>
+    MatchedUpdate,
+    /// <summary>A target row with a matching source row is deleted.</summary>
+    MatchedDelete,
+    /// <summary>
+    /// A source row without a matching target row is inserted: the clause's assignments (columns they leave out null),
+    /// or (none) the source row.
+    /// </summary>
+    NotMatchedInsert,
+    /// <summary>A target row without a matching source row is deleted.</summary>
+    NotMatchedBySourceDelete,
+    /// <summary>A target row without a matching source row is updated by the clause's assignments (over the target's columns only).</summary>
+    NotMatchedBySourceUpdate,
+}
+
+/// <summary>A column a merge clause sets, and its value (over target columns and suffixed source columns).</summary>
+internal readonly record struct MergeAssignment(string Column, ExprHandle Value);
+
+/// <summary>
+/// One clause of a merge: what to do, and when (over target columns and suffixed source columns), with the columns it
+/// sets (an update's or an insert's; null: the whole row). Owns its expressions.
+/// </summary>
+internal readonly record struct MergeClause(MergeClauseKind Kind, ExprHandle Condition, IReadOnlyList<MergeAssignment>? Set = null) : IDisposable
+{
+    /// <summary>A copy with copies of the expressions (a merge made again on a conflict consumes its own).</summary>
+    public MergeClause Copy() => new(Kind, Wrappers.PolarsWrapper.CloneExpr(Condition),
+        Set is null ? null : [.. Set.Select(static a => new MergeAssignment(a.Column, Wrappers.PolarsWrapper.CloneExpr(a.Value)))]);
+
+    public void Dispose()
+    {
+        Condition.Dispose();
+        foreach (MergeAssignment assignment in Set ?? []) assignment.Value.Dispose();
+    }
+}

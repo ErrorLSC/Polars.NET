@@ -153,6 +153,8 @@ internal static class SnapshotProducer
                 listed.AddRange(deleteManifests);
                 if (change.Required is { } required && removed.Count < required.Count)
                     throw new IcebergCommitConflictException($"A file this change removes is no longer in the table {name}: another writer removed it.");
+                if (change.RequiredDeletes is { } requiredDeletes && removedDeletes.Count < requiredDeletes.Count)
+                    throw new IcebergCommitConflictException($"A delete file this change replaces is no longer in the table {name}: another writer removed it.");
 
                 string listLocation = locations.MetadataFile($"snap-{snapshotId}-{attempt}-{commitId}.avro");
                 attemptFiles.Add(locations.Relative(listLocation));
@@ -244,6 +246,18 @@ internal sealed record SnapshotChange
     /// another writer removed meanwhile is not looked for (its rows are deleted either way).
     /// </summary>
     public Func<ContentFile, bool>? RemovesDeletes { get; init; }
+
+    /// <summary>
+    /// The delete files <see cref="RemovesDeletes"/> must find (Java's <c>validateDeletedFiles</c>): fewer found is a
+    /// conflict. Null: one gone meanwhile is not looked for.
+    /// </summary>
+    public IReadOnlySet<string>? RequiredDeletes { get; init; }
+
+    /// <summary>
+    /// Whether a delete file another writer added since <see cref="BaseSnapshotId"/> conflicts with the change (Java's
+    /// <c>validateNoConflictingDeleteFiles</c>); null: none does.
+    /// </summary>
+    public Func<ContentFile, bool>? ConflictsWithDeletes { get; init; }
 
     /// <summary>
     /// The data files whose rows <see cref="AddedDeletes"/> delete by position: another writer having removed one since

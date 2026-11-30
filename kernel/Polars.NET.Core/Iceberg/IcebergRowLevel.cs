@@ -31,21 +31,24 @@ internal static class IcebergRowLevel
     /// </summary>
     /// <returns>The snapshot committed; null when nothing matched (nothing is committed).</returns>
     public static Snapshot? Delete(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate) =>
-        MergeOnRead(target.Metadata, t.Location)
+        MergeOnRead(target.Metadata, t.Location, "delete")
             ? IcebergMergeOnRead.Delete(t, target, predicate)
             : IcebergCopyOnWrite.ReplaceRows(t, target, predicate, [], overwrite: false);
 
-    /// <summary>Whether the table's row-level deletes are merge-on-read (<c>write.delete.mode</c>; copy-on-write by default).</summary>
+    /// <summary>
+    /// Whether the table's row-level <paramref name="operation"/>s (<c>delete</c>, <c>update</c>, <c>merge</c>) are
+    /// merge-on-read (<c>write.OPERATION.mode</c>; copy-on-write by default).
+    /// </summary>
     /// <exception cref="IcebergException">The property names neither mode.</exception>
-    internal static bool MergeOnRead(TableMetadata m, string location)
+    internal static bool MergeOnRead(TableMetadata m, string location, string operation)
     {
-        if (!m.Properties.TryGetValue("write.delete.mode", out string? mode)) return false;
+        string property = $"write.{operation}.mode";
+        if (!m.Properties.TryGetValue(property, out string? mode)) return false;
         return mode.Trim().ToLowerInvariant() switch
         {
             "copy-on-write" => false,
             "merge-on-read" => true,
-            _ => throw new IcebergException($"The table at {location} has write.delete.mode '{mode}', which is no delete mode: set it to "
-                                            + "copy-on-write or merge-on-read."),
+            _ => throw new IcebergException($"The table at {location} has {property} '{mode}', which is no mode: set it to copy-on-write or merge-on-read."),
         };
     }
 
@@ -80,7 +83,7 @@ internal static class IcebergRowLevel
 /// (<see cref="Rows"/>), it gives the rows of chosen files with their deletes applied, each with its data file's path
 /// and its position in that file when asked.
 /// </summary>
-internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapshot snapshot)
+internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapshot? snapshot)
 {
     /// <summary>The column holding each row's data file path as the manifests name it (apart from the table's columns).</summary>
     public const string FileColumn = "__iceberg_dml_file";
@@ -90,7 +93,8 @@ internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapsho
 
     public TableMetadata Metadata => m;
 
-    public Snapshot Snapshot => snapshot;
+    /// <summary>The snapshot scanned; null for a table without one (its scans read no row).</summary>
+    public Snapshot? Snapshot => snapshot;
 
     /// <summary>
     /// Plans the scan filtered by <paramref name="filter"/> (consumed), of the data files of <paramref name="only"/>
@@ -119,6 +123,6 @@ internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapsho
         Scan(new IcebergKernelScan.ScanHooks(OnlyFiles: files, RowIndexColumn: positions ? PositionColumn : null), paths ? FileColumn : null);
 
     private LazyFrameHandle Scan(IcebergKernelScan.ScanHooks hooks, string? pathColumn) =>
-        IcebergKernelScan.Scan(t.Store, null, snapshot.SnapshotId, null, null, pathColumn, path => DeltaKernelScan.Combine(t.Root, path), t.Cloud,
+        IcebergKernelScan.Scan(t.Store, null, snapshot?.SnapshotId, null, null, pathColumn, path => DeltaKernelScan.Combine(t.Root, path), t.Cloud,
             t.Location, loaded: m, hooks: hooks);
 }

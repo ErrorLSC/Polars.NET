@@ -99,7 +99,7 @@ internal static class IcebergWriteColumns
 
     /// <summary>The engine type a table column is written from (timestamps in microseconds; with a time zone, in UTC).</summary>
     /// <exception cref="IcebergException">A type this writer does not write yet.</exception>
-    private static DataTypeHandle EngineType(IcebergType type, string column)
+    internal static DataTypeHandle EngineType(IcebergType type, string column)
     {
         switch (type)
         {

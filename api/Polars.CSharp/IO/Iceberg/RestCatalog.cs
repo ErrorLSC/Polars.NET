@@ -246,7 +246,7 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
 
     /// <summary>
     /// Deletes the rows of a table of the catalog that <paramref name="predicate"/> matches, as <see cref="Iceberg.Delete"/>
-    /// deletes them from one at a path (copy-on-write, one snapshot committed through the catalog; none when no row matches).
+    /// deletes them from one at a path (as the table's write.delete.mode says, one snapshot committed through the catalog; none when no row matches).
     /// </summary>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The commit failed.</exception>
@@ -255,6 +255,34 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
     {
         ArgumentNullException.ThrowIfNull(predicate);
         _handle.Delete(ns, table, predicate.CloneHandle(), CloudOptions.ToCloudArgs(cloudOptions));
+    }
+
+    /// <summary>
+    /// Starts a merge of <paramref name="source"/>'s rows into a table of the catalog by <paramref name="mergeKeys"/>, as
+    /// <see cref="LazyFrame.MergeIceberg"/> merges into one at a path; <see cref="IcebergMergeBuilder.Execute"/> runs it.
+    /// </summary>
+    public IcebergMergeBuilder MergeTable(string[] ns, string table, LazyFrame source, string[] mergeKeys, CloudOptions? cloudOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        return new IcebergMergeBuilder(source, mergeKeys, () => ScanTable(ns, table, cloudOptions: cloudOptions),
+            (rows, keys, clauses) => _handle.Merge(ns, table, rows.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs(cloudOptions)));
+    }
+
+    /// <inheritdoc cref="MergeTable(string[], string, LazyFrame, string[], CloudOptions?)"/>
+    public IcebergMergeBuilder MergeTable(string[] ns, string table, DataFrame source, string[] mergeKeys, CloudOptions? cloudOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        return MergeTable(ns, table, source.Lazy(), mergeKeys, cloudOptions);
+    }
+
+    /// <summary>Updates the rows of a table of the catalog that a predicate matches, as <see cref="Iceberg.Update"/> updates one at a path.</summary>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">The catalog has no such table.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">A column set is not the table's, or the commit failed.</exception>
+    public void Update(string[] ns, string table, Expr? predicate, IReadOnlyDictionary<string, Expr> set, CloudOptions? cloudOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(set);
+        if (set.Count == 0) throw new ArgumentException("An update sets at least one column.", nameof(set));
+        _handle.Update(ns, table, predicate?.CloneHandle(), [.. set.Keys], [.. set.Values.Select(static v => v.CloneHandle())], CloudOptions.ToCloudArgs(cloudOptions));
     }
 
     /// <summary>The snapshots of a table of the catalog, as <see cref="Iceberg.Snapshots"/> lists them.</summary>

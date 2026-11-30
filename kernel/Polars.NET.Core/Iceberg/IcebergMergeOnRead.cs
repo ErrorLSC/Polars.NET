@@ -119,11 +119,20 @@ internal static class IcebergMergeOnRead
     /// deleted already not among them), by data file path as the manifests name it: read by the engine over the
     /// table's scan with each row's file and position.
     /// </summary>
-    private static Dictionary<string, DeletedRows> Positions(PlannedScans scans, IReadOnlySet<string> files, ExprHandle predicate)
+    internal static Dictionary<string, DeletedRows> Positions(PlannedScans scans, IReadOnlySet<string> files, ExprHandle predicate)
     {
-        LazyFrameHandle matched = PolarsWrapper.LazySelect(PolarsWrapper.LazyFilter(scans.Rows(files, paths: true, positions: true), PolarsWrapper.CloneExpr(predicate)),
-            [PolarsWrapper.Col(PlannedScans.FileColumn), PolarsWrapper.Col(PlannedScans.PositionColumn)]);
-        using DataFrameHandle df = PolarsWrapper.LazyCollect(matched, PlEngine.Auto);
+        LazyFrameHandle matched = PolarsWrapper.LazyFilter(scans.Rows(files, paths: true, positions: true), PolarsWrapper.CloneExpr(predicate));
+        return PositionsOf(matched);
+    }
+
+    /// <summary>
+    /// The positions of <paramref name="rows"/> (consumed; with <see cref="PlannedScans.FileColumn"/> and
+    /// <see cref="PlannedScans.PositionColumn"/>), by data file path as the manifests name it.
+    /// </summary>
+    internal static Dictionary<string, DeletedRows> PositionsOf(LazyFrameHandle rows)
+    {
+        LazyFrameHandle selected = PolarsWrapper.LazySelect(rows, [PolarsWrapper.Col(PlannedScans.FileColumn), PolarsWrapper.Col(PlannedScans.PositionColumn)]);
+        using DataFrameHandle df = PolarsWrapper.LazyCollect(selected, PlEngine.Auto);
         using SeriesHandle pathColumn = PolarsWrapper.DataFrameGetColumn(df, PlannedScans.FileColumn);
         using SeriesHandle pathChunk = PolarsWrapper.SeriesRechunk(pathColumn);
         using IArrowArray paths = PolarsWrapper.SeriesToArrow(pathChunk);
@@ -153,7 +162,7 @@ internal static class IcebergMergeOnRead
         }
         catch
         {
-            foreach (DeletedRows rows in byFile.Values) rows.Dispose();
+            foreach (DeletedRows deleted in byFile.Values) deleted.Dispose();
             throw;
         }
     }
@@ -164,7 +173,7 @@ internal static class IcebergMergeOnRead
     /// is told of), or one per partition (<c>write.delete.granularity</c> <c>partition</c>, nothing merged). The files
     /// written are removed when this throws.
     /// </summary>
-    private static List<ContentFile> WriteDeleteFiles(IcebergTableFiles t, TableMetadata m, TableLocations locations, IWritableFileSystem store,
+    internal static List<ContentFile> WriteDeleteFiles(IcebergTableFiles t, TableMetadata m, TableLocations locations, IWritableFileSystem store,
         Dictionary<string, ScanTask> candidates, Dictionary<string, DeletedRows> positions, HashSet<string> merged)
     {
         PositionDeleteFormat format = IcebergWriteSettings.DeleteFormat(m.Properties, $"The table at {t.Location}");

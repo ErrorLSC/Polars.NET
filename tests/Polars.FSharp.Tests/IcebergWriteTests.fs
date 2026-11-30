@@ -306,3 +306,39 @@ let ``The F# catalog's writes, deletes and snapshots of a table it has go throug
     catalog.WriteTable([| "ns" |], "t", eu)
     Assert.Equal("append", summary (commits () |> List.last) "operation")
     Assert.Equal(4, commits () |> List.length)
+
+[<Theory>]
+[<InlineData("copy-on-write")>]
+[<InlineData("merge-on-read")>]
+let ``Iceberg.Update sets the columns of the rows the predicate matches`` (mode: string) =
+    use dir = new TempDirectory("iceberg-fs-update-")
+    let table = dir.Path
+    use rows = frame [ reading 1L "eu"; reading 2L "us"; reading 3L "eu" ]
+    rows.WriteIceberg(table, partitionBy = [ IcebergPartitionField.Identity "Region" ], properties = Map [ "write.update.mode", mode ])
+
+    Iceberg.Update(table, Map [ "Region", pl.lit "apac"; "Id", pl.col "Id" * pl.lit 10L ], predicate = (pl.col "Region" .== pl.lit "eu"))
+
+    Assert.Equal<(int64 * string) list>([ 2L, "us"; 10L, "apac"; 30L, "apac" ], rowsOf table)
+    Assert.Equal<string list>([ "append"; "overwrite" ], operations table)
+
+[<Fact>]
+let ``MergeIceberg takes each row by the first clause that holds, with named columns`` () =
+    use dir = new TempDirectory("iceberg-fs-merge-")
+    let table = dir.Path
+    use rows = frame [ reading 1L "eu"; reading 2L "us"; reading 3L "eu"; reading 4L "eu" ]
+    rows.WriteIceberg(table, properties = Map [ "write.merge.mode", "merge-on-read" ])
+    use source = frame [ reading 1L "gone"; reading 2L "US"; reading 9L "new" ]
+
+    source
+        .MergeIceberg(table, [ "Id" ])
+        .WhenMatchedDelete(fun ctx -> ctx.SourceCol "Region" .== pl.lit "gone")
+        .WhenMatchedUpdate(set = SetterSpec.Explicit(Map [ "Region", pl.col ("Region" + "_src_tmp") ]))
+        .WhenNotMatchedInsert()
+        .WhenNotMatchedBySourceUpdate(SetterSpec.Dynamic(fun ctx -> Map [ "Region", ctx.TargetCol "Region" + pl.lit "!" ]), fun ctx -> ctx.TargetCol "Id" .== pl.lit 3L)
+        .Execute()
+
+    Assert.Equal<(int64 * string) list>([ 2L, "US"; 3L, "eu!"; 4L, "eu"; 9L, "new" ], rowsOf table)
+
+    // A source row that would update a table row two source rows match is refused.
+    use repeated = frame [ reading 2L "a"; reading 2L "b" ]
+    Assert.Throws<IcebergException>(fun () -> repeated.MergeIceberg(table, [ "Id" ]).Execute()) |> ignore

@@ -7,6 +7,7 @@ using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.CSharp;
 using Polars.NET.Core;
 using Polars.NET.Core.Delta;
+using Polars.NET.Core.Merging;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Helpers;
 using Polars.NET.Core.Wrappers;

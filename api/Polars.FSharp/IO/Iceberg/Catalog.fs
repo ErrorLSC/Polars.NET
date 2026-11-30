@@ -224,9 +224,11 @@ type Iceberg =
 
     /// <summary>
     /// Deletes the rows of an Apache Iceberg table at a path that the predicate matches (a row for which it is null is
-    /// kept), copy-on-write, as one snapshot: a data file whose every row matches is removed (by its partition values and
-    /// metrics alone where they tell it), one holding some is written again without them. When no row matches, nothing
-    /// is committed. A delete that another writer's commit overtook is made again on the table as it is then.
+    /// kept), as one snapshot, the way the table's <c>write.delete.mode</c> says: copy-on-write (the default), a data
+    /// file whose every row matches removed (by its partition values and metrics alone where they tell it), one holding
+    /// some written again without them; merge-on-read, the rows written to position delete files, as Spark does. When
+    /// no row matches, nothing is committed. A delete that another writer's commit overtook is made again on the table as
+    /// it is then.
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="predicate">The rows to delete, over the table's columns.</param>
@@ -245,6 +247,24 @@ type Iceberg =
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     static member Snapshots(location: string, ?cloudOptions: CloudOptions) : DataFrame =
         new DataFrame(IcebergKernelDetail.Snapshots(location, CloudOptions.ToCloudArgs cloudOptions))
+
+    /// <summary>
+    /// Updates the columns of the rows of an Apache Iceberg table at a path that the predicate matches (every row when
+    /// omitted; a row for which it is null is kept), as SQL <c>UPDATE table SET col = value WHERE predicate</c>, in one
+    /// snapshot. Each value is evaluated over the row before the update and cast to the column's type (a value that does
+    /// not fit fails). The table's <c>write.update.mode</c> says how: copy-on-write (the default) or merge-on-read (the
+    /// updated rows in new data files, the old ones in position delete files). When no row matches, nothing is committed.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="set">Column names mapped to the expressions of their new values.</param>
+    /// <param name="predicate">The rows to update, over the table's columns; every row when omitted.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    static member Update(location: string, set: Map<string, Expr>, ?predicate: Expr, ?cloudOptions: CloudOptions) : unit =
+        if Map.isEmpty set then invalidArg (nameof set) "An update sets at least one column."
+        IcebergKernelWrite.Update(
+            location, (match predicate with Some p -> p.CloneHandle() | None -> null), set |> Map.keys |> Seq.toArray,
+            set |> Map.values |> Seq.map (fun v -> v.CloneHandle()) |> Seq.toArray, CloudOptions.ToCloudArgs cloudOptions)
+
 
 /// <summary>How a client authenticates to an Iceberg REST catalog.</summary>
 [<RequireQualifiedAccess>]
@@ -444,7 +464,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
 
     /// <summary>
     /// Deletes the rows of a table of the catalog that the predicate matches, as Iceberg.Delete deletes them from one at
-    /// a path (copy-on-write, one snapshot committed through the catalog; none when no row matches).
+    /// a path (as the table's write.delete.mode says, one snapshot committed through the catalog; none when no row matches).
     /// </summary>
     member _.Delete(ns: string array, table: string, predicate: Expr, ?cloudOptions: CloudOptions) : unit =
         if isNull (box predicate) then nullArg (nameof predicate)
@@ -452,6 +472,23 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
 
     /// <summary>The snapshots of a table of the catalog, as Iceberg.Snapshots lists them.</summary>
     member _.Snapshots(ns: string array, table: string) : DataFrame = new DataFrame(handle.Snapshots(ns, table))
+
+    /// <summary>Updates the rows of a table of the catalog that the predicate matches, as Iceberg.Update updates one at a path.</summary>
+    member _.Update(ns: string array, table: string, set: Map<string, Expr>, ?predicate: Expr, ?cloudOptions: CloudOptions) : unit =
+        if Map.isEmpty set then invalidArg (nameof set) "An update sets at least one column."
+        handle.Update(
+            ns, table, (match predicate with Some p -> p.CloneHandle() | None -> null), set |> Map.keys |> Seq.toArray,
+            set |> Map.values |> Seq.map (fun v -> v.CloneHandle()) |> Seq.toArray, CloudOptions.ToCloudArgs cloudOptions)
+
+    /// <summary>
+    /// Starts a merge of the source's rows into a table of the catalog by the merge keys, as LazyFrame.MergeIceberg merges
+    /// into one at a path; Execute runs it.
+    /// </summary>
+    member this.MergeTable(ns: string array, table: string, source: LazyFrame, mergeKeys: seq<string>, ?cloudOptions: CloudOptions) : IcebergMergeBuilder =
+        let keys = Seq.toArray mergeKeys
+        if keys.Length = 0 then invalidArg (nameof mergeKeys) "A merge needs at least one key."
+        IcebergMergeBuilder(source, keys, (fun () -> this.ScanTable(ns, table, ?cloudOptions = cloudOptions)),
+            fun rows keys clauses -> handle.Merge(ns, table, rows.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs cloudOptions))
 
     interface IDisposable with
         /// <summary>Closes the catalog: later calls fail; frames made keep their credentials until they expire.</summary>

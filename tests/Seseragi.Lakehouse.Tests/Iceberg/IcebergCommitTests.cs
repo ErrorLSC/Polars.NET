@@ -162,6 +162,60 @@ public sealed class IcebergCommitTests
         Assert.Throws<IcebergCommitConflictException>(() => SnapshotProducer.Commit(fs, stale, dir.Path, Removing(dir.Path, "b", stale.Metadata.CurrentSnapshotId)));
     }
 
+    private static ContentFile Deletes(string location, string name, string dataFile) => File(location, name, 1) with
+    {
+        Content = FileContent.PositionDeletes, LowerBounds = [(PositionDeleteFiles.FilePathId, System.Text.Encoding.UTF8.GetBytes(dataFile))],
+        UpperBounds = [(PositionDeleteFiles.FilePathId, System.Text.Encoding.UTF8.GetBytes(dataFile))],
+    };
+
+    [Theory]
+    [InlineData("Delete", false)]
+    [InlineData("Update", true)]
+    [InlineData("Merge", true)]
+    public void Delete_files_another_writer_added_conflict_with_an_update_or_a_merge_not_a_delete(string command, bool conflicts)
+    {
+        using var dir = new TempDirectory("iceberg-commit-");
+        LocalFileSystem fs = Table(dir.Path);
+        using PathTable stale = PathTables.Load(fs, dir.Path)!;
+        using (PathTable other = PathTables.Load(fs, dir.Path)!) SnapshotProducer.Append(fs, other, dir.Path, [Deletes(dir.Path, "b-other", $"{dir.Path}/data/b")]);
+
+        var delta = new RowDelta
+        {
+            AddedDeletes = [Deletes(dir.Path, "b-ours", $"{dir.Path}/data/b")], ReferencedDataFiles = new HashSet<string> { $"{dir.Path}/data/b" },
+            Command = Enum.Parse<RowLevelCommand>(command), BaseSnapshotId = stale.Metadata.CurrentSnapshotId,
+        };
+        using var target = new PathTarget(fs, stale, dir.Path);
+        if (conflicts) Assert.Throws<IcebergCommitConflictException>(() => delta.Commit(target, fs, TableLocations.Of(stale.Metadata)));
+        else delta.Commit(target, fs, TableLocations.Of(stale.Metadata));
+    }
+
+    [Theory]
+    [InlineData("Delete", false)]
+    [InlineData("Update", true)]
+    public void A_delete_file_another_writer_removed_conflicts_with_an_update_that_replaces_it(string command, bool conflicts)
+    {
+        using var dir = new TempDirectory("iceberg-commit-");
+        LocalFileSystem fs = Table(dir.Path);
+        string old = $"{dir.Path}/data/b-old";
+        using (PathTable t = PathTables.Load(fs, dir.Path)!) SnapshotProducer.Append(fs, t, dir.Path, [Deletes(dir.Path, "b-old", $"{dir.Path}/data/b")]);
+        using PathTable stale = PathTables.Load(fs, dir.Path)!;
+        // Another writer removes the old delete file and adds none (as a compaction of delete files would): only the
+        // file this change replaces being gone conflicts, no delete file was added.
+        using (PathTable other = PathTables.Load(fs, dir.Path)!)
+            new RowDelta { RemovedDeletes = new HashSet<string> { old }, BaseSnapshotId = other.Metadata.CurrentSnapshotId }
+                .Commit(new PathTarget(fs, other, dir.Path), fs, TableLocations.Of(other.Metadata));
+
+        var delta = new RowDelta
+        {
+            AddedDeletes = [Deletes(dir.Path, "b-ours", $"{dir.Path}/data/b")], RemovedDeletes = new HashSet<string> { old },
+            ReferencedDataFiles = new HashSet<string> { $"{dir.Path}/data/b" }, Command = Enum.Parse<RowLevelCommand>(command), BaseSnapshotId = stale.Metadata.CurrentSnapshotId,
+            Isolation = IsolationLevel.Snapshot,
+        };
+        using var target = new PathTarget(fs, stale, dir.Path);
+        if (conflicts) Assert.Throws<IcebergCommitConflictException>(() => delta.Commit(target, fs, TableLocations.Of(stale.Metadata)));
+        else delta.Commit(target, fs, TableLocations.Of(stale.Metadata));
+    }
+
     private static string Relative(TableMetadata m, string path)
     {
         string root = m.Location.TrimEnd('/') + "/";

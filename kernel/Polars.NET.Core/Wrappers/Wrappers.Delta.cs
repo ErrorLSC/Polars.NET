@@ -483,19 +483,19 @@ public readonly partial struct PolarsWrapper
             throw new ArgumentException("Action types and expressions must be non-null and of the same length.");
         }
 
-        var clauses = new List<Delta.MergeClause>(actionTypes.Length);
+        var clauses = new List<Merging.MergeClause>(actionTypes.Length);
         for (int i = 0; i < actionTypes.Length; i++)
         {
             ExprHandle condition = actionExprs[i] ?? throw new ArgumentNullException(nameof(actionExprs), $"Expression at index {i} cannot be null.");
-            Delta.MergeClauseKind kind = actionTypes[i] switch
+            Merging.MergeClauseKind kind = actionTypes[i] switch
             {
-                PlMergeActionType.MatchedUpdate => Delta.MergeClauseKind.MatchedUpdate,
-                PlMergeActionType.MatchedDelete => Delta.MergeClauseKind.MatchedDelete,
-                PlMergeActionType.NotMatchedInsert => Delta.MergeClauseKind.NotMatchedInsert,
-                PlMergeActionType.NotMatchedBySourceDelete => Delta.MergeClauseKind.NotMatchedBySourceDelete,
+                PlMergeActionType.MatchedUpdate => Merging.MergeClauseKind.MatchedUpdate,
+                PlMergeActionType.MatchedDelete => Merging.MergeClauseKind.MatchedDelete,
+                PlMergeActionType.NotMatchedInsert => Merging.MergeClauseKind.NotMatchedInsert,
+                PlMergeActionType.NotMatchedBySourceDelete => Merging.MergeClauseKind.NotMatchedBySourceDelete,
                 _ => throw new ArgumentOutOfRangeException(nameof(actionTypes)),
             };
-            clauses.Add(new Delta.MergeClause(kind, condition));
+            clauses.Add(new Merging.MergeClause(kind, condition));
         }
         Delta.DeltaKernelMerge.Merge(path, sourceLf, mergeKeys, clauses, can_evolve, new Delta.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
             cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues).WithProviderFrom(path));

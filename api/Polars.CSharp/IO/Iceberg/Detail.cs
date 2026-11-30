@@ -171,9 +171,10 @@ public static class Iceberg
 
     /// <summary>
     /// Deletes the rows of an Apache Iceberg table at a path that <paramref name="predicate"/> matches (a row for which
-    /// it is null is kept), copy-on-write, as one snapshot: a data file whose every row matches is removed (by its
-    /// partition values and metrics alone where they tell it, as a partition's), one holding some is written again
-    /// without them. When no row matches, nothing is committed. A delete that read files the table no longer has after
+    /// it is null is kept), as one snapshot, the way the table's <c>write.delete.mode</c> says: copy-on-write (the
+    /// default), a data file whose every row matches removed (by its partition values and metrics alone where they tell
+    /// it, as a partition's), one holding some written again without them; merge-on-read, the rows written to position
+    /// delete files, as Spark does. When no row matches, nothing is committed. A delete that read files the table no longer has after
     /// another writer's commit (or, with serializable isolation, <c>write.delete.isolation-level</c>'s default, that
     /// another writer added files that may hold rows it matches) is made again on the table as it is then.
     /// </summary>
@@ -187,6 +188,37 @@ public static class Iceberg
     {
         ArgumentNullException.ThrowIfNull(predicate);
         IcebergKernelWrite.Delete(location, predicate.CloneHandle(), CloudOptions.ToCloudArgs(cloudOptions));
+    }
+
+    /// <summary>
+    /// Updates the columns of the rows of an Apache Iceberg table at a path that a predicate matches, as SQL
+    /// <c>UPDATE table SET col = value WHERE predicate</c>, in one snapshot.
+    /// <para>
+    /// Each value is evaluated over the row before the update and cast to the column's type; a value that does not fit
+    /// fails the update. Columns not set keep their values; a row for which the predicate is null is kept; with no
+    /// predicate every row is updated. When no row matches, nothing is committed. The table's <c>write.update.mode</c>
+    /// says how: copy-on-write (the default) writes the data files holding matching rows again; merge-on-read writes the
+    /// updated rows to new data files and the old ones to position delete files, as Spark does.
+    /// </para>
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="predicate">The rows to update, over the table's columns; null for every row.</param>
+    /// <param name="set">Column names mapped to the expressions of their new values.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is not one this writer writes, a
+    /// column set is not one of its columns, or the commit failed.</exception>
+    /// <example>
+    /// <code>
+    /// Iceberg.Update(location, Polars.Col("Id") == 3, new Dictionary&lt;string, Expr&gt; { ["Price"] = Polars.Col("Price") * 2 });
+    /// </code>
+    /// </example>
+    public static void Update(string location, Expr? predicate, IReadOnlyDictionary<string, Expr> set, CloudOptions? cloudOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(set);
+        if (set.Count == 0) throw new ArgumentException("An update sets at least one column.", nameof(set));
+        IcebergKernelWrite.Update(location, predicate?.CloneHandle(), [.. set.Keys], [.. set.Values.Select(static v => v.CloneHandle())],
+            CloudOptions.ToCloudArgs(cloudOptions));
     }
 
     /// <summary>

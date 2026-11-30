@@ -1,0 +1,136 @@
+using Polars.NET.Core.Iceberg;
+using Polars.NET.Core.Merging;
+
+namespace Polars.CSharp;
+
+/// <summary>
+/// Merges rows into an Apache Iceberg table, as SQL <c>MERGE INTO</c> (Spark with Iceberg 1.12): the clauses are
+/// evaluated in the order they are added, and each row takes the first whose state and condition hold; a row no clause
+/// takes stays as it is. Conditions and values see the table's columns as <c>m.Target(name)</c> and the source's as
+/// <c>m.Source(name)</c>. With no clause, matched rows are updated to the source's and the others inserted (an upsert).
+/// <para>
+/// A source row whose key is null matches nothing. With an update of matched rows, a table row matched by more than one
+/// source row fails the merge. The table's <c>write.merge.mode</c> says how rows are changed: copy-on-write (the
+/// default) writes the data files holding changed rows again; merge-on-read writes updated and inserted rows to new data
+/// files and the rows they replace to position delete files. A merge that only inserts appends; one that changes
+/// nothing commits nothing.
+/// </para>
+/// </summary>
+public sealed class IcebergMergeBuilder
+{
+    private readonly LazyFrame _source;
+    private readonly string[] _keys;
+    private readonly Func<LazyFrame> _table; // the table's rows, for selectors in setters (opened when first asked for)
+    private readonly Action<LazyFrame, string[], IReadOnlyList<MergeClause>> _merge;
+    private readonly MergeContext _ctx = new(IcebergMerge.SourceSuffix);
+    private readonly List<(MergeClauseKind Kind, Expr Condition, Dictionary<string, IntoExprColumn>? Set)> _clauses = [];
+    private LazyFrame? _tableRows;
+
+    internal IcebergMergeBuilder(LazyFrame source, string[] keys, Func<LazyFrame> table, Action<LazyFrame, string[], IReadOnlyList<MergeClause>> merge)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        if (keys.Length == 0) throw new ArgumentException("A merge needs at least one key.", nameof(keys));
+        _source = source;
+        _keys = keys;
+        _table = table;
+        _merge = merge;
+    }
+
+    /// <summary>
+    /// Updates the matched table rows (that meet <paramref name="condition"/>): the columns <paramref name="set"/> names,
+    /// or (none) every column the source has, to the source's values.
+    /// </summary>
+    public IcebergMergeBuilder WhenMatchedUpdate(Func<MergeContext, Expr>? condition = null, Action<MergeSetterBuilder>? set = null) =>
+        Add(MergeClauseKind.MatchedUpdate, condition, set);
+
+    /// <inheritdoc cref="WhenMatchedUpdate(Func{MergeContext, Expr}?, Action{MergeSetterBuilder}?)"/>
+    public IcebergMergeBuilder WhenMatchedUpdate(Expr condition, Action<MergeSetterBuilder>? set = null) => Add(MergeClauseKind.MatchedUpdate, _ => condition, set);
+
+    /// <summary>Deletes the matched table rows (that meet <paramref name="condition"/>).</summary>
+    public IcebergMergeBuilder WhenMatchedDelete(Func<MergeContext, Expr>? condition = null) => Add(MergeClauseKind.MatchedDelete, condition, null);
+
+    /// <inheritdoc cref="WhenMatchedDelete(Func{MergeContext, Expr}?)"/>
+    public IcebergMergeBuilder WhenMatchedDelete(Expr condition) => Add(MergeClauseKind.MatchedDelete, _ => condition, null);
+
+    /// <summary>
+    /// Inserts the source rows no table row matches (that meet <paramref name="condition"/>): the columns
+    /// <paramref name="set"/> names (the others null), or (none) the source row.
+    /// </summary>
+    public IcebergMergeBuilder WhenNotMatchedInsert(Func<MergeContext, Expr>? condition = null, Action<MergeSetterBuilder>? set = null) =>
+        Add(MergeClauseKind.NotMatchedInsert, condition, set);
+
+    /// <inheritdoc cref="WhenNotMatchedInsert(Func{MergeContext, Expr}?, Action{MergeSetterBuilder}?)"/>
+    public IcebergMergeBuilder WhenNotMatchedInsert(Expr condition, Action<MergeSetterBuilder>? set = null) =>
+        Add(MergeClauseKind.NotMatchedInsert, _ => condition, set);
+
+    /// <summary>
+    /// Updates the table rows no source row matches (that meet <paramref name="condition"/>): the columns
+    /// <paramref name="set"/> names, from the table's columns only (those rows have no source row). Reads the whole table.
+    /// </summary>
+    public IcebergMergeBuilder WhenNotMatchedBySourceUpdate(Action<MergeSetterBuilder> set, Func<MergeContext, Expr>? condition = null)
+    {
+        ArgumentNullException.ThrowIfNull(set);
+        return Add(MergeClauseKind.NotMatchedBySourceUpdate, condition, set);
+    }
+
+    /// <summary>Deletes the table rows no source row matches (that meet <paramref name="condition"/>). Reads the whole table.</summary>
+    public IcebergMergeBuilder WhenNotMatchedBySourceDelete(Func<MergeContext, Expr>? condition = null) => Add(MergeClauseKind.NotMatchedBySourceDelete, condition, null);
+
+    /// <inheritdoc cref="WhenNotMatchedBySourceDelete(Func{MergeContext, Expr}?)"/>
+    public IcebergMergeBuilder WhenNotMatchedBySourceDelete(Expr condition) => Add(MergeClauseKind.NotMatchedBySourceDelete, _ => condition, null);
+
+    /// <summary>Runs the merge, as one snapshot of the table.</summary>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No such table.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The merge is not valid for the table (a key or
+    /// a column set is not its own, the source has columns it lacks for a clause of whole rows), a table row is matched by
+    /// more than one source row with an update of matched rows, or the commit failed.</exception>
+    public void Execute()
+    {
+        List<MergeClause> clauses = [.. _clauses.Select(c => new MergeClause(c.Kind, c.Condition.CloneHandle(),
+            c.Set is null ? null : [.. c.Set.Select(static s => new MergeAssignment(s.Key, s.Value.Consume().CloneHandle()))]))];
+        _merge(_source, _keys, clauses);
+    }
+
+    private IcebergMergeBuilder Add(MergeClauseKind kind, Func<MergeContext, Expr>? condition, Action<MergeSetterBuilder>? set)
+    {
+        Dictionary<string, IntoExprColumn>? setters = null;
+        if (set is not null)
+        {
+            var builder = new MergeSetterBuilder(_ctx, _tableRows ??= _table());
+            set(builder);
+            setters = builder.Setters;
+        }
+        _clauses.Add((kind, condition is null ? Polars.Lit(true) : condition(_ctx), setters));
+        return this;
+    }
+}
+
+public partial class LazyFrame
+{
+    /// <summary>
+    /// Starts a merge of this frame's rows into the Apache Iceberg table at a path, by <paramref name="mergeKeys"/> (see
+    /// <see cref="IcebergMergeBuilder"/>); <see cref="IcebergMergeBuilder.Execute"/> runs it.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="mergeKeys">The columns that identify a row, present in both this frame and the table.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <example>
+    /// <code>
+    /// rows.MergeIceberg("./lake/items", ["Id"])
+    ///     .WhenMatchedDelete(m => m.Source("Status") == "Deleted")
+    ///     .WhenMatchedUpdate(set: s => s.Set("Stock", m => m.Target("Stock") + m.Source("Stock")))
+    ///     .WhenNotMatchedInsert()
+    ///     .Execute();
+    /// </code>
+    /// </example>
+    public IcebergMergeBuilder MergeIceberg(string location, string[] mergeKeys, CloudOptions? cloudOptions = null) =>
+        new(this, mergeKeys, () => ScanIceberg(location, cloudOptions: cloudOptions),
+            (source, keys, clauses) => IcebergKernelWrite.Merge(location, source.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs(cloudOptions)));
+}
+
+public partial class DataFrame
+{
+    /// <inheritdoc cref="LazyFrame.MergeIceberg"/>
+    public IcebergMergeBuilder MergeIceberg(string location, string[] mergeKeys, CloudOptions? cloudOptions = null) =>
+        Lazy().MergeIceberg(location, mergeKeys, cloudOptions);
+}

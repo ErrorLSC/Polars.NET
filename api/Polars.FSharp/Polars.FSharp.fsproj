@@ -115,6 +115,7 @@
     <Compile Include="IO/Delta/Read.fs" />
     <Compile Include="IO/Delta/Write.fs" />
     <Compile Include="IO/Iceberg/Read.fs" />
+    <Compile Include="IO/Iceberg/Merge.fs" />
     <Compile Include="IO/Iceberg/Catalog.fs" />
     <Compile Include="IO/Iceberg/Write.fs" />
     <Compile Include="IO/Catalog.fs" />

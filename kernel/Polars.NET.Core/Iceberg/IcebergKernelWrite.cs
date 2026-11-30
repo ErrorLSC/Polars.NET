@@ -12,6 +12,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Helpers;
+using Polars.NET.Core.Merging;
 using Polars.NET.Core.Wrappers;
 
 namespace Polars.NET.Core.Iceberg;
@@ -175,6 +176,89 @@ public static class IcebergKernelWrite
         {
             predicate.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Updates the rows of the table at a path that <paramref name="predicate"/> matches (null: every row; a row for
+    /// which it is null is kept), setting each column of <paramref name="columns"/> to its value of
+    /// <paramref name="values"/> (over the row before the update, cast to the column's type), as one snapshot, the way
+    /// the table's <c>write.update.mode</c> says (see <see cref="IcebergUpdate"/>). When no row matches, nothing is committed.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="predicate">The rows to update (consumed); null for every row.</param>
+    /// <param name="columns">The columns set.</param>
+    /// <param name="values">Their values (consumed).</param>
+    /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
+    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="IcebergException">The table is not one this writer writes, a column set is not the table's, or
+    /// the commit failed.</exception>
+    public static void Update(string location, ExprHandle? predicate, string[] columns, ExprHandle[] values, CloudArgs? cloud)
+    {
+        List<MergeAssignment> set = Assignments(columns, values);
+        ExprHandle matches = predicate ?? PolarsWrapper.Lit(true);
+        try
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(location);
+            using IcebergTableFiles t = Open(location, cloud);
+            using PathTable table = PathTables.Load(t.Store, t.Root) ?? throw new IcebergTableNotFoundException($"No Iceberg table is at {location}.");
+            using var target = new PathTarget(t.Store, table, t.Root);
+            IcebergUpdate.Update(t, target, matches, set);
+        }
+        finally
+        {
+            matches.Dispose();
+            foreach (MergeAssignment a in set) a.Value.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Merges <paramref name="source"/> (consumed) into the table at a path by <paramref name="keys"/>, with
+    /// <paramref name="clauses"/> (consumed; none: update matched rows to the source's and insert the others), as one
+    /// snapshot the way the table's <c>write.merge.mode</c> says (see <see cref="IcebergMerge"/>). When the merge changes
+    /// nothing, nothing is committed.
+    /// </summary>
+    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="IcebergException">The table is not one this writer writes, the merge is not valid for it, a
+    /// table row is matched by more than one source row with an update of matched rows, or the commit failed.</exception>
+    internal static void Merge(string location, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, CloudArgs? cloud)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        IReadOnlyList<MergeClause> used = clauses.Count == 0 ? Upsert() : clauses;
+        try
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(location);
+            ArgumentNullException.ThrowIfNull(keys);
+            using IcebergTableFiles t = Open(location, cloud);
+            using PathTable table = PathTables.Load(t.Store, t.Root) ?? throw new IcebergTableNotFoundException($"No Iceberg table is at {location}.");
+            using var target = new PathTarget(t.Store, table, t.Root);
+            using DataFrameHandle rows = PolarsWrapper.LazyCollect(source, PlEngine.Auto);
+            source = null!;
+            IcebergMerge.Merge(t, target, rows, keys, used);
+        }
+        finally
+        {
+            source?.Dispose();
+            foreach (MergeClause clause in used) clause.Dispose();
+            if (!ReferenceEquals(used, clauses)) foreach (MergeClause clause in clauses) clause.Dispose();
+        }
+    }
+
+    /// <summary>The clauses of a merge given none: matched rows updated to the source's, the others inserted.</summary>
+    internal static IReadOnlyList<MergeClause> Upsert() =>
+        [new(MergeClauseKind.MatchedUpdate, PolarsWrapper.Lit(true)), new(MergeClauseKind.NotMatchedInsert, PolarsWrapper.Lit(true))];
+
+    /// <summary>Columns and their values (consumed) as assignments.</summary>
+    /// <exception cref="ArgumentException">They differ in number (the values are disposed).</exception>
+    internal static List<MergeAssignment> Assignments(string[] columns, ExprHandle[] values)
+    {
+        ArgumentNullException.ThrowIfNull(columns);
+        ArgumentNullException.ThrowIfNull(values);
+        if (columns.Length != values.Length)
+        {
+            foreach (ExprHandle value in values) value?.Dispose();
+            throw new ArgumentException("Every column set needs its value.", nameof(values));
+        }
+        return [.. columns.Zip(values, static (c, v) => new MergeAssignment(c, v))];
     }
 
     /// <summary>
