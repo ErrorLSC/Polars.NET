@@ -56,10 +56,16 @@ public sealed class AvroReadCache
         }
     }
 
+    // The parsed writer schema alone (datasets project files themselves), parsed outside the lock when missing.
+    internal AvroSchema GetOrAddWriter(byte[] writerSchema, Func<AvroSchema> parse) =>
+        GetOrAdd(new CacheKey(writerSchema), () => new PreparedRead(parse(), new Apache.Arrow.Schema([], null), [], [], null)).WriterSchema;
+
     // The entry for a writer schema and options, prepared outside the lock when missing (a failure is not cached).
-    internal PreparedRead GetOrAdd(byte[] writerSchema, AvroReadOptions options, Func<PreparedRead> prepare)
+    internal PreparedRead GetOrAdd(byte[] writerSchema, AvroReadOptions options, Func<PreparedRead> prepare) =>
+        GetOrAdd(new CacheKey(writerSchema, options), prepare);
+
+    private PreparedRead GetOrAdd(CacheKey key, Func<PreparedRead> prepare)
     {
-        var key = new CacheKey(writerSchema, options);
         lock (_lock)
         {
             if (_entries.TryGetValue(key, out var hit))
@@ -102,6 +108,14 @@ public sealed class AvroReadCache
             _projection = options.Columns is { } names ? "n\u0001" + string.Join('\u0001', names)
                 : options.ColumnIndices is { } indices ? "i\u0001" + string.Join('\u0001', indices)
                 : "";
+            _hash = HashCode.Combine(XxHash3.HashToUInt64(writerSchema), _readerSchema, _matching, _projection);
+        }
+
+        /// <summary>The key of a parsed writer schema alone (its projection "w" no read options make).</summary>
+        public CacheKey(byte[] writerSchema)
+        {
+            _writerSchema = writerSchema;
+            _projection = "w";
             _hash = HashCode.Combine(XxHash3.HashToUInt64(writerSchema), _readerSchema, _matching, _projection);
         }
 

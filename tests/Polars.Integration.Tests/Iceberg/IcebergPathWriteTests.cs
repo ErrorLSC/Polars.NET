@@ -32,6 +32,56 @@ public class IcebergPathWriteTests
         public void Dispose() => Directory.Delete(Root, recursive: true);
     }
 
+    private sealed record Inner(int x, string? y);
+
+    // No time column: Spark 4.1 refuses Iceberg tables with one ("Spark does not support time fields").
+    private sealed record Typed(long id, string site, decimal? amount, DateTimeOffset? at, DateOnly? day, Inner? inner, List<int?>? nums);
+
+    [Fact]
+    public void Avro_data_files_we_write_are_read_by_Spark_which_writes_Avro_into_the_table_too()
+    {
+        using var wh = new Warehouse();
+        string table = wh.Table("t");
+        var at = new DateTimeOffset(2026, 3, 1, 12, 30, 0, TimeSpan.Zero);
+        using (DataFrame rows = DataFrame.From<Typed>(
+        [
+            new(1, "north", 12.5m, at, new DateOnly(2026, 3, 1), new Inner(7, "a"), [1, null, 3]),
+            new(2, "south", null, null, null, null, null),
+            new(3, "north", -0.25m, at.AddDays(1), new DateOnly(2026, 3, 2), new Inner(8, null), []),
+        ]))
+        {
+            rows.WriteIceberg(table, partitionBy: [IcebergPartitionField.Identity("site"), IcebergPartitionField.Bucket("id", 2)],
+                properties: new Dictionary<string, string> { ["write.format.default"] = "avro" });
+        }
+        List<string[]> spark = wh.Spark(
+            "Q:SELECT to_json(named_struct('id', id, 'site', site, 'amount', CAST(amount AS STRING), 'at', date_format(at, 'yyyy-MM-dd HH:mm:ss'), 'day', day, "
+            + "'inner', inner, 'nums', nums)) FROM local.db.t ORDER BY id",
+            "Q:SELECT DISTINCT file_format FROM local.db.t.files",
+            "INSERT INTO local.db.t SELECT 4, 'south', CAST(1 AS DECIMAL(38,18)), TIMESTAMP'2026-03-05 00:00:00', DATE'2026-03-05', named_struct('x', 9, 'y', 'z'), array(4)",
+            "Q:SELECT DISTINCT file_format FROM local.db.t.files");
+        Assert.Equal(
+        [
+            """{"id":1,"site":"north","amount":"12.500000000000000000","at":"2026-03-01 12:30:00","day":"2026-03-01","inner":{"x":7,"y":"a"},"nums":[1,null,3]}""",
+            """{"id":2,"site":"south"}""",
+            """{"id":3,"site":"north","amount":"-0.250000000000000000","at":"2026-03-02 12:30:00","day":"2026-03-02","inner":{"x":8},"nums":[]}""",
+        ], spark[0]);
+        Assert.Equal(["AVRO"], spark[1]);
+        Assert.Equal(["AVRO"], spark[2]); // Spark writes Avro into it, as the table says
+
+        // We read Spark's file with ours, then rewrite some (copy-on-write, in Avro), and Spark reads the result.
+        using (DataFrame read = DataFrame.ReadIceberg(table))
+        using (DataFrame sorted = read.Sort(Col("id")))
+        {
+            Assert.Equal([1L, 2L, 3L, 4L], sorted["id"].ToArray<long>());
+            Assert.Equal([new DateOnly(2026, 3, 1), null, new DateOnly(2026, 3, 2), new DateOnly(2026, 3, 5)], sorted["day"].ToArray<DateOnly?>());
+        }
+        Polars.CSharp.Iceberg.Delete(table, Col("id") == 3);
+        List<string[]> after = wh.Spark("Q:SELECT CAST(id AS STRING) || ':' || site FROM local.db.t ORDER BY id",
+            "Q:SELECT DISTINCT file_format FROM local.db.t.files");
+        Assert.Equal(["1:north", "2:south", "4:south"], after[0]);
+        Assert.Equal(["AVRO"], after[1]);
+    }
+
     [Fact]
     public void A_table_we_create_is_one_Spark_writes_into_and_we_and_pyiceberg_read()
     {

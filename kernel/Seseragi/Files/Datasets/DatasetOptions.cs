@@ -203,7 +203,7 @@ public abstract record DatasetFile(string Path, long? Size = null, IReadOnlyDict
 
     /// <summary>
     /// Rows of this file left out by their key values (Iceberg's equality deletes), after its rows are converted to
-    /// the dataset's columns; null leaves none out. Parquet datasets apply it.
+    /// the dataset's columns; null leaves none out. Parquet and Avro datasets apply it.
     /// </summary>
     internal RowExclusion? Exclude { get; init; }
 }

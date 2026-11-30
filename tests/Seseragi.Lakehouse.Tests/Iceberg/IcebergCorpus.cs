@@ -19,23 +19,45 @@ internal static class IcebergCorpus
     /// <summary>The corpus in the test output.</summary>
     public static string Root { get; } = Path.Combine(AppContext.BaseDirectory, "TestData", "iceberg");
 
+    /// <summary>
+    /// The prefix of the tables of the Avro corpus (the same tables with Avro data and delete files, generated with
+    /// ICE_FORMAT=avro under <see cref="GeneratedRoot"/>/avro): <c>avro/types_v2</c>.
+    /// </summary>
+    public const string Avro = "avro/";
+
     private static readonly Lazy<JsonDocument> Index = new(() => JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Root, "corpus.json"))));
+
+    private static readonly Lazy<JsonDocument> AvroIndex = new(() => JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Root, "avro", "corpus.json"))));
 
     /// <summary>The corpus's description of the tables (corpus.json's <c>tables</c>).</summary>
     public static JsonElement Tables => Index.Value.RootElement.GetProperty("tables");
 
-    /// <summary>Every table's name.</summary>
+    /// <summary>Every table's name (of the Parquet corpus).</summary>
     public static IEnumerable<string> TableNames => Tables.EnumerateObject().Select(t => t.Name);
 
+    /// <summary>Every table's name of the Avro corpus, prefixed (<see cref="Avro"/>).</summary>
+    public static IEnumerable<string> AvroTableNames => AvroIndex.Value.RootElement.GetProperty("tables").EnumerateObject().Select(t => Avro + t.Name);
+
+    /// <summary>Whether a table is of the Avro corpus.</summary>
+    public static bool IsAvro(string name) => name.StartsWith(Avro, StringComparison.Ordinal);
+
+    /// <summary>A table's name in its corpus (the prefix left out).</summary>
+    public static string Bare(string name) => IsAvro(name) ? name[Avro.Length..] : name;
+
     /// <summary>The corpus's entry for a table.</summary>
-    public static JsonElement Table(string name) => Tables.GetProperty(name);
+    public static JsonElement Table(string name) =>
+        IsAvro(name) ? AvroIndex.Value.RootElement.GetProperty("tables").GetProperty(Bare(name)) : Tables.GetProperty(name);
+
+    /// <summary>A case's expected rows file (its corpus's relative <c>file</c>), in the corpus copy.</summary>
+    public static string ExpectedFile(string table, string relative) => IsAvro(table) ? Path.Combine(Root, "avro", relative) : Path.Combine(Root, relative);
 
     /// <summary>Whether pyiceberg wrote the table (its directory and metadata file differ from Spark's).</summary>
     public static bool IsPyiceberg(string name) => Table(name).GetProperty("writer").GetString() == "pyiceberg";
 
     /// <summary>A table's directory, as the metadata names it (under <see cref="GeneratedRoot"/>).</summary>
     public static string TableLocation(string name) =>
-        IsPyiceberg(name) ? $"{GeneratedRoot}/pyiceberg/warehouse/db/{name}" : $"{GeneratedRoot}/warehouse/db/{name}";
+        IsAvro(name) ? $"{GeneratedRoot}/avro/warehouse/db/{Bare(name)}"
+        : IsPyiceberg(name) ? $"{GeneratedRoot}/pyiceberg/warehouse/db/{name}" : $"{GeneratedRoot}/warehouse/db/{name}";
 
     /// <summary>A pyiceberg table's current metadata file (catalog-named: its directory alone does not tell it), else null.</summary>
     public static string? MetadataFile(string name) =>

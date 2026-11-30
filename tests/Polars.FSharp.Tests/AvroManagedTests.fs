@@ -20,6 +20,32 @@ type AvroManagedTests() =
         try f path finally File.Delete path
 
     [<Fact>]
+    member _.``ScanAvro over a Hive directory takes each of its options in its place`` () =
+        let root = Directory.CreateTempSubdirectory("fs-avro-hive-").FullName
+        try
+            for part in [ "2026-03-01"; "2026-03-02" ] do
+                let dir = Path.Combine(root, $"day={part}")
+                Directory.CreateDirectory dir |> ignore
+                use df = sample ()
+                df.WriteAvro(Path.Combine(dir, "f.avro")) |> ignore
+            use given = new PolarsSchema([ "id", DataType.Int64; "name", DataType.String ])
+            use lf =
+                LazyFrame.ScanAvro(
+                    root, schema = given, glob = false, rowIndexName = "n", rowIndexOffset = 5u, includePathColumn = "file",
+                    hivePartitioning = true, tryParseHiveDates = false, paralleling = false)
+            use all = lf.Collect()
+            Assert.Equal<string list>([ "n"; "id"; "name"; "day"; "file" ], all.Columns |> List.ofArray)
+            Assert.Equal(2000L, all.Height)
+            Assert.Equal(DataType.String, all.Schema.["day"])          // tryParseHiveDates = false
+            Assert.Equal(5u, all.["n"].GetValue<uint32> 0L)               // the offset
+            Assert.EndsWith("f.avro", all.["file"].GetValue<string> 0L)
+            use dates = DataFrame.ReadAvro(root, hivePartitioning = true, columns = [ "day" ], nRows = 3UL)
+            Assert.Equal(DataType.Date, dates.Schema.["day"])
+            Assert.Equal(3L, dates.Height)
+        finally
+            Directory.Delete(root, true)
+
+    [<Fact>]
     member _.``ReadAvro with and without paralleling gives the same frame`` () =
         withTempFile (fun path ->
             use df = sample ()

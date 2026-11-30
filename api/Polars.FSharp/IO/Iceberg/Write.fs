@@ -11,10 +11,12 @@ module IcebergWrite =
         /// snapshot; a table that is not there is created from the rows' columns (see Iceberg.CreateTable).
         /// The rows are matched to the table's columns by name: a column the rows lack is written null (refused for a
         /// required one), one the table lacks is refused, and each is cast to its column's type only where no value can
-        /// change (int to long, float to double, a decimal to a wider one). Data files are Parquet with field ids and the
-        /// metrics readers prune by, compressed as the table says (<c>write.parquet.compression-codec</c>) and cut at
-        /// <c>write.target-file-size-bytes</c>. A commit that another writer beat is made again on the table as it is then
-        /// (<c>commit.retry.*</c>). Spark, pyiceberg and other Iceberg readers read the table by its directory.
+        /// change (int to long, float to double, a decimal to a wider one). Data files are written in the table's format
+        /// (<c>write.format.default</c>): Parquet (the default) with field ids and the metrics readers prune by, compressed as
+        /// the table says (<c>write.parquet.compression-codec</c>); or Avro, as Iceberg's Java library writes it (its writer
+        /// schema, no column metrics, <c>write.avro.compression-codec</c>); cut at <c>write.target-file-size-bytes</c>. A commit
+        /// that another writer beat is made again on the table as it is then (<c>commit.retry.*</c>). Spark, pyiceberg and other
+        /// Iceberg readers read the table by its directory (pyiceberg reads Parquet data files only).
         /// <para>
         /// The overwrites replace rows copy-on-write in the same snapshot: IcebergSaveMode.Overwrite every row, or with
         /// overwriteWhere those it matches (a data file whose every row matches is removed, one holding some is written

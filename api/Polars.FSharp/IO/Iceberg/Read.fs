@@ -8,12 +8,12 @@ module IcebergRead =
     type LazyFrame with
         /// <summary>
         /// Create a LazyFrame by scanning an Apache Iceberg table (format versions 1 to 3), read by Polars.NET's own
-        /// Iceberg and Parquet readers: columns matched by field id (through the table's name mapping for files written
+        /// Iceberg, Parquet and Avro readers (a table may have data files of both formats): columns matched by field id (through the table's name mapping for files written
         /// without ids), position deletes, deletion vectors and equality deletes applied, a column a file lacks read as its
         /// initial default. The snapshot is chosen when the frame is made; each query reads only the manifests and data files
         /// its filter may match (by partition values, partition summaries and column metrics; a LINQ query's or SQL's filter
-        /// alike), and of those the columns, row groups, pages and leading rows it uses. Tables whose data files are Avro or
-        /// ORC are not read yet.
+        /// alike), and of those the columns, row groups, pages and leading rows it uses (Avro files, which have no column
+        /// metrics, are skipped by their partitions alone and filtered row by row). Tables whose data files are ORC are not read.
         /// </summary>
         /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files
         /// (<c>…/metadata/v3.metadata.json</c>, as a catalog names it). For a directory the current metadata is found as

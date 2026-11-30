@@ -206,7 +206,7 @@ internal sealed class DatasetShape
         // Rows files leave out by key (DatasetFile.Exclude): their key columns are read after converting too.
         _exclusions = files.Any(f => f.Exclude is not null) ? [.. files.Select(f => f.Exclude)] : null;
         if (_exclusions is not null && !exclusions)
-            throw new NotSupportedException("Files that leave rows out by key (equality deletes) are read by Parquet datasets only.");
+            throw new NotSupportedException("Files that leave rows out by key (equality deletes) are read by Parquet and Avro datasets only.");
         List<string> excludeRoots = [];
         foreach (RowExclusion exclusion in _exclusions?.OfType<RowExclusion>() ?? [])
         {

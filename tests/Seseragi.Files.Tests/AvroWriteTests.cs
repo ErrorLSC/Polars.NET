@@ -190,7 +190,7 @@ public class AvroWriteTests
     public async Task Projection_and_limit_on_written_file()
     {
         var input = Wide(0, 300);
-        var (output, reader) = await RoundTrip([input], input.Schema, new() { BlockSize = 512 }, new() { Columns = ["point", "s"], RowLimit = 123 });
+        var (output, reader) = await RoundTrip([input], input.Schema, new() { BlockSize = 512 }, new() { Columns = ["point", "s"], MaxRows = 123 });
         await using var _ = reader;
         var expected = ArrowRender.Rows(new RecordBatch(new Schema([input.Schema.GetFieldByName("s"), input.Schema.GetFieldByName("point")], null),
             [input.Column("s"), input.Column("point")], 300)).Take(123);

@@ -92,6 +92,20 @@ internal static class MetadataParser
 
     private static readonly byte[][] SchemaNames = JsonFields.Names("schema-id", "identifier-field-ids", "type", "fields");
 
+    /// <summary>A schema alone, as a metadata file or a data file's header (<c>iceberg.schema</c>) holds it.</summary>
+    /// <exception cref="IcebergException">The text is not such a schema.</exception>
+    public static IcebergSchema ParseSchema(ReadOnlySpan<byte> json)
+    {
+        try
+        {
+            return ParseSchema(json, JsonFields.Root(json), 0);
+        }
+        catch (Exception e) when (e is FormatException or JsonSyntaxException)
+        {
+            throw new IcebergException($"The schema is not valid: {e.Message}", e);
+        }
+    }
+
     private static IcebergSchema ParseSchema(ReadOnlySpan<byte> s, JsonSlot slot, int defaultId)
     {
         Span<JsonSlot> f = stackalloc JsonSlot[SchemaNames.Length];

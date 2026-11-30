@@ -102,14 +102,13 @@ public sealed class IcebergReadTests
 
     [Theory]
     [InlineData("orcdata_v2", "ORC")]
-    [InlineData("avrodata_v2", "AVRO")]
-    public void DataFilesThatAreNotParquetAreRefused(string table, string format)
+    public void DataFilesThatAreNeitherParquetNorAvroAreRefused(string table, string format)
     {
         TableMetadata m = MetadataFiles.Load(IcebergCorpus.Storage(table)).Metadata;
         TableScan scan = TableScan.Plan(IcebergCorpus.Storage(table), m);
         using ScanFiles files = scan.DatasetFiles(new LocalFileStore(), IcebergCorpus.Map);
         var error = Assert.Throws<IcebergException>(() => files.Files);
-        Assert.Contains($"is {format}: this kernel reads Iceberg tables whose data files are Parquet", error.Message);
+        Assert.Contains($"is {format}: this kernel reads Iceberg tables whose data files are Parquet or Avro", error.Message);
     }
 
     [Fact]
@@ -161,7 +160,7 @@ public sealed class IcebergReadTests
         TableScan scan = TableScan.Plan(IcebergCorpus.Storage(table), m, selector);
         var store = new LocalFileStore();
         ScanFiles files = scan.DatasetFiles(store, IcebergCorpus.Map);
-        return (scan, new Opened(ParquetDataset.Open(files.Files, scan.DatasetOptions(store)), files));
+        return (scan, new Opened(ParquetDataset.Open(files.Files.Parquet, scan.DatasetOptions(store)), files));
     }
 
     /// <summary>A case's rows as read and as expected, rendered (see <see cref="IcebergRows"/>).</summary>
@@ -173,7 +172,7 @@ public sealed class IcebergReadTests
             using var reader = dataset.OpenReader(TableScan.ReadOptions(new ParquetReadOptions { ViewTypes = views }));
             Apache.Arrow.Schema schema = reader.Schema;
             List<string> rows = IcebergRows.Render(reader.ReadBatches());
-            string file = Path.Combine(IcebergCorpus.Root, CaseOf(table, @case).GetProperty("file").GetString()!);
+            string file = IcebergCorpus.ExpectedFile(table, CaseOf(table, @case).GetProperty("file").GetString()!);
             return (scan, rows, IcebergRows.Expected(file, schema));
         }
     }

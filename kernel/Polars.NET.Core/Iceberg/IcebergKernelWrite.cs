@@ -1,3 +1,6 @@
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Seseragi.Files.Avro;
+using Kaminari.Seseragi.Files;
 using Apache.Arrow;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -290,23 +293,28 @@ public static class IcebergKernelWrite
         Action<RecordBatch>? inspect = trailing == 1 ? chunk => CheckMatched(chunk, location) : null;
         KernelWriteOptions options = WriteOptions(m.Properties);
         string writeId = Guid.NewGuid().ToString();
+        // The table's data file format (write.format.default): Parquet, or Avro as Iceberg's Java library writes it.
+        bool avro = DataFormat(m.Properties, $"The table at {location}") == "avro";
+        DatasetFileFormat? format = avro ? AvroFormat(schema, m.Properties) : null;
+        string extension = avro ? ".avro" : ".parquet";
         // Each file's partition values, by its path (paths are named one at a time).
         Dictionary<string, object?[]> partitionOf = new(StringComparer.Ordinal);
         ManagedSink.SinkResult sunk;
         if (spec.Fields.Count == 0)
         {
             sunk = ManagedSink.Sink<object?>(store, shaped, [], false, exported => WriterSchema(exported, schema),
-                static _ => null, (_, index) => Named(null, $"{index:D5}-0-{writeId}-00001.parquet"), options, TargetFileSize(m.Properties), inspect, trailing);
+                static _ => null, (_, index) => Named(null, $"{index:D5}-0-{writeId}-00001{extension}"), options, TargetFileSize(m.Properties), inspect, trailing,
+                format);
         }
         else
         {
             var keys = new PartitionKeys(spec, schema);
             sunk = ManagedSink.SinkKeyed(store, shaped, keys.Count, keys.Compute, row => keys.Values(row.Keys, row.Row),
-                exported => WriterSchema(exported, schema), PathFor, options, TargetFileSize(m.Properties), inspect, trailing);
+                exported => WriterSchema(exported, schema), PathFor, options, TargetFileSize(m.Properties), inspect, trailing, format);
 
             string PathFor(object?[] values, long index)
             {
-                string relative = Named(keys.PathOf(values), $"{index:D5}-0-{writeId}-00001.parquet");
+                string relative = Named(keys.PathOf(values), $"{index:D5}-0-{writeId}-00001{extension}");
                 partitionOf[relative] = values;
                 return relative;
             }
@@ -316,8 +324,12 @@ public static class IcebergKernelWrite
         {
             var config = new MetricsConfig(schema, m.Properties);
             foreach (ManagedSink.Written file in sunk.Files)
-                files.Add(DataFileMetrics.Of(locationOf[file.Relative], file.Size, file.Footer.Metadata.Thrift!, schema, config,
-                    partitionOf.GetValueOrDefault(file.Relative) ?? [], spec.SpecId, file.Footer.Exact));
+            {
+                object?[] partition = partitionOf.GetValueOrDefault(file.Relative) ?? [];
+                files.Add(file.Footer is { } footer
+                    ? DataFileMetrics.Of(locationOf[file.Relative], file.Size, footer.Metadata.Thrift!, schema, config, partition, spec.SpecId, footer.Exact)
+                    : AvroDataFiles.Of(locationOf[file.Relative], file.Size, file.Rows, partition, spec.SpecId));
+            }
             return files;
         }
         catch
@@ -327,7 +339,7 @@ public static class IcebergKernelWrite
         }
         finally
         {
-            foreach (ManagedSink.Written file in sunk.Files) file.Footer.Dispose();
+            foreach (ManagedSink.Written file in sunk.Files) file.Footer?.Dispose();
         }
 
         // A new data file's path in the store, its location noted.
@@ -372,6 +384,54 @@ public static class IcebergKernelWrite
             Apache.Arrow.BooleanArray x => x.GetValue(i)!.Value ? "true" : "false",
             Apache.Arrow.StringArray or Apache.Arrow.LargeStringArray or Apache.Arrow.StringViewArray => $"'{System.Text.Encoding.UTF8.GetString(Kaminari.Sazanami.Arrow.Compute.ArrowBytes.Of(a, i))}'",
             _ => $"({a.Data.DataType.Name})",
+        };
+    }
+
+    /// <summary>The table's data file format, <c>write.format.default</c> (lower case): <c>parquet</c> (the default) or <c>avro</c>.</summary>
+    /// <exception cref="IcebergException">Another format (ORC).</exception>
+    /// <param name="p">The table's properties.</param>
+    /// <param name="table">The table, as the message names it ("The table at …", "A new table").</param>
+    internal static string DataFormat(IReadOnlyDictionary<string, string> p, string table)
+    {
+        string format = p.TryGetValue("write.format.default", out string? f) ? f.Trim().ToLowerInvariant() : "parquet";
+        return format is "parquet" or "avro"
+            ? format
+            : throw new IcebergException($"{table} writes its data files as {f} (write.format.default): this writer writes Parquet and Avro data "
+                                         + "files; set write.format.default to parquet or avro.");
+    }
+
+    /// <summary>
+    /// Avro data files as Iceberg's Java library writes them: its writer schema (<see cref="IcebergAvroSchema"/>), the
+    /// table's schema in the header (<c>iceberg.schema</c>), compressed as <c>write.avro.compression-codec</c> says (gzip,
+    /// that is deflate, by default; <c>-level</c>).
+    /// </summary>
+    private static AvroFileFormat AvroFormat(IcebergSchema schema, IReadOnlyDictionary<string, string> p)
+    {
+        IAvroCompression compression = AvroCompression(p);
+        using var json = new NativeBufferWriter(1024);
+        using (var w = new System.Text.Json.Utf8JsonWriter(json)) MetadataJson.WriteSchema(w, schema);
+        return new AvroFileFormat(new AvroWriteOptions
+        {
+            WriterSchema = IcebergAvroSchema.Of(schema),
+            Compression = compression,
+            Metadata = new Dictionary<string, byte[]>(StringComparer.Ordinal) { ["iceberg.schema"] = json.WrittenSpan.ToArray() },
+        });
+    }
+
+    /// <summary>The Avro data files' compression: <c>write.avro.compression-codec</c> (gzip, that is deflate, by default) and <c>-level</c>.</summary>
+    /// <exception cref="IcebergException">A codec this writer does not write.</exception>
+    private static IAvroCompression AvroCompression(IReadOnlyDictionary<string, string> p)
+    {
+        string codec = p.TryGetValue("write.avro.compression-codec", out string? c) ? c.Trim().ToLowerInvariant() : "gzip";
+        int? level = p.TryGetValue("write.avro.compression-level", out string? l) && int.TryParse(l, System.Globalization.NumberStyles.AllowLeadingSign,
+            System.Globalization.CultureInfo.InvariantCulture, out int n) ? n : null;
+        return codec switch
+        {
+            "gzip" => level is int g ? new DeflateCompression(g) : new DeflateCompression(),
+            "zstd" => level is int z ? new ZstandardCompression(z) : new ZstandardCompression(),
+            "snappy" => SnappyCompression.Instance,
+            "uncompressed" or "none" => NoCompression.Instance,
+            _ => throw new IcebergException($"The table's write.avro.compression-codec is '{c}', which this writer does not write: use gzip, zstd, snappy or uncompressed."),
         };
     }
 
@@ -593,6 +653,8 @@ public static class IcebergKernelWrite
             properties[key] = value;
         }
         properties.TryAdd("write.parquet.compression-codec", "zstd");
+        // A table this writer could not write into is not made: its data file format and (Avro) codec checked now.
+        if (DataFormat(properties, "A new table") == "avro") AvroCompression(properties);
         return properties;
     }
 

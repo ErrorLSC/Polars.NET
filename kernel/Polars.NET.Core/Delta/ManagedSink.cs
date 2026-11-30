@@ -31,8 +31,11 @@ internal static class ManagedSink
     /// <summary>The rows of a row group (and of a batch the engine hands over): the engine's own sink's row groups.</summary>
     internal const int DefaultRowGroupRows = 122_880;
 
-    /// <summary>A file written: its path relative to the table, size and footer (its bytes in native memory: the caller disposes it).</summary>
-    public readonly record struct Written(string Relative, long Size, ParquetFooter Footer);
+    /// <summary>
+    /// A file written: its path relative to the table, size, rows and, for a Parquet file, footer (its bytes in native
+    /// memory: the caller disposes it; null for a file of another format).
+    /// </summary>
+    public readonly record struct Written(string Relative, long Size, long Rows, ParquetFooter? Footer);
 
     /// <summary>
     /// The files written, partition by partition in the order the partitions first came (each partition's in order),
@@ -93,7 +96,7 @@ internal static class ManagedSink
         IWritableFileSystem fileSystem, LazyFrameHandle rows, string[] keys, bool keysPreGrouped,
         Func<Schema, (Schema Schema, IReadOnlySet<string>? Maps)> writerSchema,
         Func<DataFrameHandle?, TPartition> describe, Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile,
-        Action<RecordBatch>? inspect = null, int trailing = 0)
+        Action<RecordBatch>? inspect = null, int trailing = 0, DatasetFileFormat? format = null)
     {
         int rowGroupRows = options.RowGroupSize > 0 ? options.RowGroupSize : DefaultRowGroupRows;
         long budget = MemoryBudget;
@@ -148,7 +151,7 @@ internal static class ManagedSink
                 sink.HoldMemory();
             }
             if (sink is null) return new SinkResult([], 0);
-            return new SinkResult([.. sink.Finish().Select(static f => new Written(f.Path, f.Bytes, (ParquetFooter)f.Footer!))], sink.ClosedForMemory);
+            return new SinkResult([.. sink.Finish().Select(static f => new Written(f.Path, f.Bytes, f.Rows, f.Footer as ParquetFooter))], sink.ClosedForMemory);
         }
         catch
         {
@@ -170,7 +173,7 @@ internal static class ManagedSink
 
         // Keys as Hive takes them (an empty string is a null), the files written side by side on every processor.
         DatasetSinkSettings Settings(int columns) => new(
-            new TableFileStore(fileSystem), new ManagedParquetFormat(writerSchema, options, rowGroupRows),
+            new TableFileStore(fileSystem), format ?? new ManagedParquetFormat(writerSchema, options, rowGroupRows),
             [.. Enumerable.Range(0, keys.Length)], [.. keys.Select(static _ => true)], [.. Enumerable.Range(keys.Length, columns - keys.Length - trailing)],
             (long)Math.Min(options.MaxRowsPerFile, long.MaxValue), (long)Math.Min(approxBytesPerFile, long.MaxValue), budget,
             Environment.ProcessorCount, options.SyncOnClose != PlSyncOnClose.None);
@@ -188,7 +191,7 @@ internal static class ManagedSink
         IWritableFileSystem fileSystem, LazyFrameHandle rows, int keyCount, Func<RecordBatch, IArrowArray[]> keysOf,
         Func<PartitionRow, TPartition> describe, Func<Schema, (Schema Schema, IReadOnlySet<string>? Maps)> writerSchema,
         Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile,
-        Action<RecordBatch>? inspect = null, int trailing = 0)
+        Action<RecordBatch>? inspect = null, int trailing = 0, DatasetFileFormat? format = null)
     {
         int rowGroupRows = options.RowGroupSize > 0 ? options.RowGroupSize : DefaultRowGroupRows;
         long budget = MemoryBudget;
@@ -217,7 +220,7 @@ internal static class ManagedSink
                     }
                     int columns = chunks[0].ColumnCount;
                     sink ??= new DatasetSink<TPartition>(new DatasetSinkSettings(
-                        new TableFileStore(fileSystem), new ManagedParquetFormat(writerSchema, options, rowGroupRows),
+                        new TableFileStore(fileSystem), format ?? new ManagedParquetFormat(writerSchema, options, rowGroupRows),
                         [.. Enumerable.Range(0, keyCount)], new bool[keyCount], [.. Enumerable.Range(keyCount, columns - trailing)],
                         (long)Math.Min(options.MaxRowsPerFile, long.MaxValue), (long)Math.Min(approxBytesPerFile, long.MaxValue), budget,
                         Environment.ProcessorCount, options.SyncOnClose != PlSyncOnClose.None), row => describe(row!.Value), pathFor);
@@ -231,7 +234,7 @@ internal static class ManagedSink
                 sink?.HoldMemory();
             }
             if (sink is null) return new SinkResult([], 0);
-            return new SinkResult([.. sink.Finish().Select(static f => new Written(f.Path, f.Bytes, (ParquetFooter)f.Footer!))], sink.ClosedForMemory);
+            return new SinkResult([.. sink.Finish().Select(static f => new Written(f.Path, f.Bytes, f.Rows, f.Footer as ParquetFooter))], sink.ClosedForMemory);
         }
         catch
         {

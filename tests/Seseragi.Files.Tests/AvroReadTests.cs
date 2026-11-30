@@ -114,11 +114,11 @@ public class AvroReadTests
     [Fact]
     public async Task Row_limit_stops_mid_block()
     {
-        var (_, batches) = await ReadAll("many_null", new() { BatchSize = 100, RowLimit = 250 });
+        var (_, batches) = await ReadAll("many_null", new() { BatchSize = 100, MaxRows = 250 });
         Assert.Equal([100, 100, 50], batches.Select(b => b.Length));
         Assert.Equal(249, ((Int32Array)batches[^1].Column("i")).GetValue(49));
 
-        var (_, none) = await ReadAll("many_null", new() { RowLimit = 0 });
+        var (_, none) = await ReadAll("many_null", new() { MaxRows = 0 });
         Assert.Empty(none);
     }
 

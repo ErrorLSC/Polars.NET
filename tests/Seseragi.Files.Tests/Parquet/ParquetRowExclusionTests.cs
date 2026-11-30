@@ -193,6 +193,6 @@ public sealed class ParquetRowExclusionTests
         _store.Add("a.csv", "id\n1\n2\n"u8.ToArray());
         using var csv = Kaminari.Seseragi.Files.Csv.CsvDataset.Open([new Kaminari.Seseragi.Files.Csv.CsvDatasetFile("a.csv") { Exclude = new KeySet([["id"]], "1") }],
             new Kaminari.Seseragi.Files.Csv.CsvDatasetOptions { Store = _store });
-        Assert.Contains("read by Parquet datasets only", Assert.Throws<NotSupportedException>(() => csv.OpenReader()).Message);
+        Assert.Contains("read by Parquet and Avro datasets only", Assert.Throws<NotSupportedException>(() => csv.OpenReader()).Message);
     }
 }

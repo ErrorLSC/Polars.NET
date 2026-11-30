@@ -205,7 +205,7 @@ public sealed class IcebergRulesTests
         IcebergException Refused(ContentFile d) => Assert.Throws<IcebergException>(() => deletes.For(new ScanTask(data, [], null, [d])));
         Assert.Contains("deletes by field 99, which the table's schema read no longer has", Refused(delete with { EqualityIds = [99] }).Message);
         Assert.Contains("names no equality columns", Refused(delete with { EqualityIds = [] }).Message);
-        Assert.Contains("is AVRO: this kernel reads Parquet delete files", Refused(delete with { FileFormat = "AVRO", FilePath = delete.FilePath + ".avro" }).Message);
+        Assert.Contains("is ORC: this kernel reads Parquet and Avro delete files", Refused(delete with { FileFormat = "ORC", FilePath = delete.FilePath + ".orc" }).Message);
     }
 
     // ------------------------------------------------------------------ deletion vector blobs

@@ -5,6 +5,7 @@ using Apache.Arrow;
 using Array = System.Array;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Files.IO;
@@ -45,7 +46,32 @@ public sealed record AvroReadOptions
     public AvroReadCache? Cache { get; init; }
 
     /// <summary>Stop after this many rows.</summary>
-    public long? RowLimit { get; init; }
+    public long? MaxRows { get; init; }
+
+    /// <summary>
+    /// A row filter in the query compiler's IR, evaluated with <see cref="FilterRows"/> (Avro data has no statistics to
+    /// skip blocks by, so without it the filter does nothing). Columns are the top-level names, struct fields are reached
+    /// with <c>StructFieldByName</c>; the semantics are the IR's (Kleene logic, NaN greater than every number).
+    /// </summary>
+    public Kaminari.Samidare.IR.ScalarExpr? Filter { get; init; }
+
+    /// <summary>
+    /// Whether only the rows where <see cref="Filter"/> is true are delivered (off by default): the columns the filter
+    /// reads are decoded with the selected ones, and the rows it rules out left out. Comparisons of columns with literals
+    /// or with each other, arithmetic, casts between numbers and IN lists are evaluated here; conjuncts the reader cannot
+    /// evaluate are left out, so the rows delivered may still include some the filter drops (a dataset reader's
+    /// <c>FiltersExactly</c> tells).
+    /// </summary>
+    public bool FilterRows { get; init; }
+
+    /// <summary>
+    /// The name of an Int64 column put first in the batches, numbering each row from 0 in the order of the data (before
+    /// any filter: a row keeps its number); null adds none. A dataset numbers rows across its files.
+    /// </summary>
+    public string? RowIndexColumn { get; init; }
+
+    /// <summary>The bytes of a dataset reader's units of whole blocks (a larger block is a unit of its own); small for tests.</summary>
+    internal int UnitBytes { get; init; } = 1 << 20;
 
     /// <summary>Leave the stream open when the reader is disposed.</summary>
     public bool LeaveOpen { get; init; }
@@ -82,7 +108,6 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
     private bool _eof;
 
     private AvroCodec _codec = NullCodec.Instance;
-    private readonly NativeByteBuffer _decompressed = new();
 
     // Current block: data in _blockData[_blockPos.._blockEnd], decode position, records left.
     private NativeByteBuffer? _blockData;
@@ -92,18 +117,13 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
     private bool _finished;
     private long _rowsEmitted;
 
-    private NativeStructBuilder? _root;
-    private AvroDecoder? _rowDecoder;
+    private AvroBlockDecoder? _main; // the sequential path's (and the header's projection, which parallel workers copy)
+    private PreparedRead? _prepared;
     private bool _started;
-
-    // Projection, kept so that parallel workers can build their own decoders.
-    private IReadOnlyList<(string Name, AvroSchema Schema, int? FieldId)> _fields = [];
-    private bool[] _selected = [];
-    private ResolvedNode? _plan; // with a reader schema: the resolution of the writer schema against it
 
     // Parallel decoding (MaxDegreeOfParallelism > 1).
     private readonly int _parallelism;
-    private readonly ConcurrentBag<Worker> _workers = [];
+    private readonly ConcurrentBag<AvroBlockDecoder> _workers = [];
     private readonly Queue<Task<List<RecordBatch>>> _inflight = new();
     private readonly Queue<RecordBatch> _ready = new();
     private RawBlock? _pendingBlock;
@@ -115,7 +135,7 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
         _options = options;
         _leaveOpen = options.LeaveOpen;
         if (options.BatchSize <= 0) throw new ArgumentOutOfRangeException(nameof(options), "BatchSize must be positive.");
-        if (options.RowLimit < 0) throw new ArgumentOutOfRangeException(nameof(options), "RowLimit must not be negative.");
+        if (options.MaxRows < 0) throw new ArgumentOutOfRangeException(nameof(options), "MaxRows must not be negative.");
         if (options.Columns is not null && options.ColumnIndices is not null)
             throw new ArgumentException("Specify Columns or ColumnIndices, not both.", nameof(options));
         _parallelism = options.MaxDegreeOfParallelism switch
@@ -126,8 +146,21 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
         };
     }
 
-    /// <summary>The Arrow schema of the batches (after projection).</summary>
+    /// <summary>The Arrow schema of the batches (after projection): the row index first when asked, then the columns read.</summary>
     public Schema Schema { get; private set; } = null!;
+
+    /// <summary>
+    /// Whether the batches hold exactly the rows <see cref="AvroReadOptions.Filter"/> keeps: with
+    /// <see cref="AvroReadOptions.FilterRows"/>, when there is no filter or every conjunct of it is evaluated here. False
+    /// without <see cref="AvroReadOptions.FilterRows"/> (rows are not filtered).
+    /// </summary>
+    public bool FiltersExactly { get; private set; }
+
+    // Rows filtered and numbered as they are delivered (see Deliver): the filter, the rows decoded and delivered so far.
+    private RowFilter? _filter;
+    private bool _delivering;
+    private long _decodedRows, _deliveredRows;
+    private long? _decodeLimit; // the rows decoded at most (none when rows are filtered: the limit counts rows delivered)
 
     /// <summary>The writer schema stored in the file, as JSON.</summary>
     public string WriterSchemaJson => _writerSchemaJson ??= Encoding.UTF8.GetString(_schemaBytes);
@@ -201,7 +234,8 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
         {
             var batch = await NextBatchAsync(true, cancellationToken).ConfigureAwait(false);
             if (batch is null) yield break;
-            yield return batch;
+            if (Deliver(batch, out bool over) is { } delivered) yield return delivered;
+            if (over) yield break;
         }
     }
 
@@ -214,7 +248,43 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
         IEnumerable<RecordBatch> Iterate()
         {
             while (NextBatchAsync(false, default).AsTask().GetAwaiter().GetResult() is { } batch)
-                yield return batch;
+            {
+                if (Deliver(batch, out bool over) is { } delivered) yield return delivered;
+                if (over) yield break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// A decoded batch as delivered: numbered (the row index: rows in the order of the data, before the filter), the
+    /// rows the filter keeps, cut to the rows still wanted (<paramref name="over"/> once none is); as it is when neither
+    /// a filter nor a row index is asked. Null when no row is left.
+    /// </summary>
+    private RecordBatch? Deliver(RecordBatch batch, out bool over)
+    {
+        over = false;
+        if (!_delivering) return batch;
+        long start = _decodedRows;
+        _decodedRows += batch.Length;
+        IArrowArray? numbers = _options.RowIndexColumn is null ? null : RowNumbers.Range(start, batch.Length);
+        RecordBatch? delivered = AvroUnitDecoding.Deliver(batch, numbers, _filter, Schema);
+        if (delivered is null) return null;
+        if (_options.MaxRows is long max)
+        {
+            long left = max - _deliveredRows;
+            if (delivered.Length >= left)
+            {
+                over = true;
+                if (delivered.Length > left) delivered = RowFilter.First(delivered, (int)left);
+            }
+        }
+        _deliveredRows += delivered.Length;
+        return delivered.Length > 0 ? delivered : Disposed(delivered);
+
+        static RecordBatch? Disposed(RecordBatch batch)
+        {
+            batch.Dispose();
+            return null;
         }
     }
 
@@ -261,12 +331,41 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
         PreparedRead prepared = options.Cache is { } cache
             ? cache.GetOrAdd(schemaBytes, options, () => Prepare(ParseWriterSchema(schemaBytes), options))
             : Prepare(ParseWriterSchema(schemaBytes), options);
+        // With a row filter: the columns it reads decoded too (then left out of the batches delivered).
+        _decodeLimit = options.MaxRows;
+        RowFilter? filter = null;
+        bool exact = options.FilterRows;
+        if (options.FilterRows && options.Filter is { } given)
+        {
+            AvroSchema top = options.ReaderSchema ?? prepared.WriterSchema;
+            var full = new Schema([.. AvroReadSchema.TopLevelFields(top).Select(f => AvroReadSchema.ToField(f.Name, f.Schema, f.FieldId))], null);
+            try
+            {
+                filter = RowFilter.Create(full, prepared.Schema, Kaminari.Samidare.IR.FilterShapes.normalize(given), out exact);
+            }
+            catch (ArgumentException e)
+            {
+                throw new ArgumentException($"The row filter: {e.Message}", nameof(options), e);
+            }
+            if (filter.Decoded.FieldsList.Count != prepared.Schema.FieldsList.Count)
+            {
+                AvroReadOptions decoding = options with { Columns = [.. filter.Decoded.FieldsList.Select(f => f.Name)], ColumnIndices = null };
+                prepared = options.Cache is { } again
+                    ? again.GetOrAdd(schemaBytes, decoding, () => Prepare(prepared.WriterSchema, decoding))
+                    : Prepare(prepared.WriterSchema, decoding);
+            }
+            _decodeLimit = null; // the limit counts the rows the filter keeps
+        }
         WriterSchema = prepared.WriterSchema;
-        Schema = prepared.Schema;
-        _fields = prepared.Fields;
-        _selected = prepared.Selected;
-        _plan = prepared.Plan;
-        (_root, _rowDecoder) = CreateDecoders();
+        _prepared = prepared;
+        _main = new AvroBlockDecoder(prepared, _codec.Name);
+        _filter = filter;
+        FiltersExactly = exact;
+        _delivering = filter is not null || options.RowIndexColumn is not null;
+        Schema columns = filter?.Selected ?? prepared.Schema;
+        Schema = options.RowIndexColumn is { } index
+            ? new Schema([new Field(index, Int64Type.Default, nullable: false), .. columns.FieldsList], null)
+            : columns;
     }
 
     private static AvroSchema ParseWriterSchema(byte[] schemaBytes)
@@ -279,6 +378,29 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
         {
             throw new AvroFormatException("The avro.schema in the file header is not valid JSON.", e);
         }
+    }
+
+    /// <summary>
+    /// What a dataset reads of a file: its top-level fields under the names <paramref name="rename"/> gives their Arrow
+    /// fields (the dataset's, matched by id or ignoring case: decoding goes by position, so names are free), those of
+    /// <paramref name="columns"/> decoded (the others skipped), no reader schema.
+    /// </summary>
+    /// <exception cref="ArgumentException">A column the file does not have.</exception>
+    internal static PreparedRead PrepareRenamed(AvroSchema writerSchema, Func<Schema, Schema>? rename, IReadOnlyList<string> columns)
+    {
+        var fields = AvroReadSchema.TopLevelFields(writerSchema);
+        var all = new Schema([.. fields.Select(f => AvroReadSchema.ToField(f.Name, f.Schema, f.FieldId))], null);
+        Schema renamed = rename?.Invoke(all) ?? all;
+        var selected = new bool[fields.Count];
+        foreach (string name in columns)
+        {
+            int index = renamed.GetFieldIndex(name, StringComparer.Ordinal);
+            if (index < 0) throw new ArgumentException($"The Avro file has no column named '{name}'.");
+            selected[index] = true;
+        }
+        List<Field> arrowFields = [.. renamed.FieldsList.Where((_, i) => selected[i])];
+        IReadOnlyList<(string Name, AvroSchema Schema, int? FieldId)> named = [.. fields.Select((f, i) => (renamed.FieldsList[i].Name, f.Schema, f.FieldId))];
+        return new PreparedRead(writerSchema, new Schema(arrowFields, null), named, selected, null);
     }
 
     /// <summary>What a writer schema and the options make of a file (projection, Arrow schema, resolution plan):
@@ -327,22 +449,6 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
         return new PreparedRead(writerSchema, new Schema(arrowFields, null), fields, selected, plan);
     }
 
-    /// <summary>A fresh builder tree for the projected schema and the row decoder that fills it.</summary>
-    private (NativeStructBuilder Root, AvroDecoder Decoder) CreateDecoders()
-    {
-        var root = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(Schema.FieldsList));
-        if (_plan is not null) return (root, _plan.Compile(root));
-        var decoders = new AvroDecoder?[_fields.Count];
-        var skippers = new AvroSkipper?[_fields.Count];
-        int child = 0;
-        for (int i = 0; i < _fields.Count; i++)
-        {
-            if (_selected[i]) decoders[i] = AvroDecoder.Compile(_fields[i].Schema, root.Children[child++]);
-            else skippers[i] = AvroSkipper.Compile(_fields[i].Schema);
-        }
-        return (root, new RowDecoder(root, decoders, skippers));
-    }
-
     // ---------------------------------------------------------------- batches
 
     private ValueTask<RecordBatch?> NextBatchAsync(bool useAsync, CancellationToken ct) =>
@@ -350,8 +456,8 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
 
     private async ValueTask<RecordBatch?> NextBatchSequentialAsync(bool useAsync, CancellationToken ct)
     {
-        var root = _root!;
-        long limit = _options.RowLimit ?? long.MaxValue;
+        var main = _main!;
+        long limit = _decodeLimit ?? long.MaxValue;
         long target = Math.Min(_options.BatchSize, limit - _rowsEmitted);
         if (_finished || target <= 0) return null;
 
@@ -374,14 +480,13 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
 
         if (rows == 0) return null;
         _rowsEmitted += rows;
-        return root.ExportBatch(Schema);
+        return main.Export();
     }
 
     private void DecodeRows(long n)
     {
         var r = new AvroSpanReader(_blockData!.Span[_blockPos.._blockEnd]);
-        var decoder = _rowDecoder!;
-        for (long i = 0; i < n; i++) decoder.Decode(ref r);
+        _main!.Decode(ref r, n);
         _blockPos += r.Position;
         _blockRecords -= n;
         if (_blockRecords == 0 && _blockPos != _blockEnd)
@@ -412,8 +517,9 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
             }
             else
             {
-                int length = _codec.Decompress(raw, _decompressed);
-                _blockData = _decompressed;
+                var main = _main!;
+                int length = main.Codec.Decompress(raw, main.Decompressed);
+                _blockData = main.Decompressed;
                 _blockPos = 0;
                 _blockEnd = length;
             }
@@ -431,24 +537,9 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
     /// <summary>Consecutive blocks decoded together; at most <see cref="RowCap"/> rows are kept (row limit).</summary>
     private sealed record Chunk(List<RawBlock> Blocks, long RowCap);
 
-    /// <summary>One decoding context per concurrently running chunk: builders, decoders and codec state.</summary>
-    private sealed class Worker(NativeStructBuilder root, AvroDecoder decoder, AvroCodec codec) : IDisposable
-    {
-        public NativeStructBuilder Root { get; } = root;
-        public AvroDecoder Decoder { get; } = decoder;
-        public AvroCodec Codec { get; } = codec;
-        public NativeByteBuffer Decompressed { get; } = new();
-
-        public void Dispose()
-        {
-            Root.Dispose();
-            Decompressed.Release();
-        }
-    }
-
     private async ValueTask<RecordBatch?> NextBatchParallelAsync(bool useAsync, CancellationToken ct)
     {
-        long limit = _options.RowLimit ?? long.MaxValue;
+        long limit = _decodeLimit ?? long.MaxValue;
         while (true)
         {
             if (_ready.TryDequeue(out var ready))
@@ -523,11 +614,7 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
     /// <summary>Decodes a chunk on a pool thread into batches of at most BatchSize rows.</summary>
     private List<RecordBatch> DecodeChunk(Chunk chunk)
     {
-        if (!_workers.TryTake(out var worker))
-        {
-            var (root, decoder) = CreateDecoders();
-            worker = new Worker(root, decoder, AvroCodec.ForName(_codec.Name));
-        }
+        if (!_workers.TryTake(out var worker)) worker = new AvroBlockDecoder(_prepared!, _codec.Name);
         List<RecordBatch> output = [];
         try
         {
@@ -535,18 +622,12 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
             foreach (var block in chunk.Blocks)
             {
                 if (remaining == 0) break;
-                var raw = block.Data.Span[..block.Length];
-                ReadOnlySpan<byte> data = raw;
-                if (worker.Codec is not NullCodec)
-                {
-                    int length = worker.Codec.Decompress(raw, worker.Decompressed); // may grow the buffer: take the span after
-                    data = worker.Decompressed.Span[..length];
-                }
+                ReadOnlySpan<byte> data = worker.Decompress(block.Data.Span[..block.Length]);
                 long take = Math.Min(block.Count, remaining);
                 DecodeBlock(worker, data, take, take == block.Count, output);
                 remaining -= take;
             }
-            if (worker.Root.Length > 0) output.Add(worker.Root.ExportBatch(Schema));
+            if (worker.Length > 0) output.Add(worker.Export());
             _workers.Add(worker);
             return output;
         }
@@ -562,13 +643,15 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
         }
     }
 
-    private void DecodeBlock(Worker worker, ReadOnlySpan<byte> data, long rows, bool wholeBlock, List<RecordBatch> output)
+    private void DecodeBlock(AvroBlockDecoder worker, ReadOnlySpan<byte> data, long rows, bool wholeBlock, List<RecordBatch> output)
     {
         var r = new AvroSpanReader(data);
-        for (long i = 0; i < rows; i++)
+        for (long left = rows; left > 0;)
         {
-            worker.Decoder.Decode(ref r);
-            if (worker.Root.Length == _options.BatchSize) output.Add(worker.Root.ExportBatch(Schema));
+            long n = Math.Min(left, _options.BatchSize - worker.Length);
+            worker.Decode(ref r, n);
+            left -= n;
+            if (worker.Length == _options.BatchSize) output.Add(worker.Export());
         }
         if (wholeBlock && !r.IsAtEnd)
             throw new AvroFormatException($"An Avro block has {r.Remaining} bytes left after its last record.");
@@ -652,10 +735,9 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
 
     private void ReleaseBuffers()
     {
-        _root?.Dispose();
-        _root = null;
+        _main?.Dispose();
+        _main = null;
         _io.Release();
-        _decompressed.Release();
         _blockData = null;
     }
 

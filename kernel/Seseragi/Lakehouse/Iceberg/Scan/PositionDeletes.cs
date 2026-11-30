@@ -5,6 +5,7 @@ using Kaminari.Sazanami.Bitmaps;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files;
+using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
@@ -57,16 +58,15 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
         {
             if (_files.TryGetValue(file.FilePath, out var known)) return known;
         }
-        if (!file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
-            throw new IcebergException($"The position delete file '{file.FilePath}' is {file.FileFormat}: this kernel reads Parquet delete files.");
+        bool avro = TableScan.IsAvro(file);
+        if (!avro && !file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
+            throw new IcebergException($"The position delete file '{file.FilePath}' is {file.FileFormat}: this kernel reads Parquet and Avro delete files.");
         Dictionary<string, List<long>> byFile = new(StringComparer.Ordinal);
         IRandomAccess? source = null;
         try
         {
             source = Open(file);
-            using ParquetFile parquet = ParquetFile.Open(source);
-            using ParquetReader reader = parquet.OpenReader(new ParquetReadOptions { Columns = ["file_path", "pos"], ViewTypes = false, MaxDegreeOfParallelism = 1 });
-            foreach (RecordBatch batch in reader.ReadBatches())
+            foreach (RecordBatch batch in avro ? AvroRows(source) : ParquetRows(source))
             {
                 using (batch)
                 {
@@ -81,7 +81,7 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
                 }
             }
         }
-        catch (Exception e) when (e is ParquetFormatException or ArgumentException or IOException)
+        catch (Exception e) when (e is ParquetFormatException or AvroFormatException or ArgumentException or IOException)
         {
             throw new IcebergException($"The position delete file '{file.FilePath}' cannot be read: {e.Message}", e);
         }
@@ -91,6 +91,20 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
         }
         lock (_files) _files[file.FilePath] = byFile;
         return byFile;
+
+        static IEnumerable<RecordBatch> ParquetRows(IRandomAccess source)
+        {
+            using ParquetFile parquet = ParquetFile.Open(source);
+            using ParquetReader reader = parquet.OpenReader(new ParquetReadOptions { Columns = ["file_path", "pos"], ViewTypes = false, MaxDegreeOfParallelism = 1 });
+            foreach (RecordBatch batch in reader.ReadBatches()) yield return batch;
+        }
+
+        // The spec names the columns (ids 2147483546, 2147483545): read by name.
+        static IEnumerable<RecordBatch> AvroRows(IRandomAccess source)
+        {
+            using AvroReader reader = AvroReader.Open(new RandomAccessStream(source, 0), new AvroReadOptions { Columns = ["file_path", "pos"] });
+            foreach (RecordBatch batch in reader.ReadBatches()) yield return batch;
+        }
     }
 
     /// <summary>The deleted rows of a deletion vector, its blob checked (length, magic, CRC-32).</summary>

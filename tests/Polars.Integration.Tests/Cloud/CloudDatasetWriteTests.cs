@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Seseragi.Files;
+using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Ipc;
 using Kaminari.Seseragi.Files.Json;
@@ -37,9 +38,13 @@ public abstract class CloudDatasetWriteContract
         new StringArray.Builder().AppendRange(Enumerable.Range(0, rows).Select(i => $"value number {first + i} of the dataset")).Build(),
     ], rows);
 
+    /// <summary>The formats written: the dataset formats, and Avro.</summary>
+    public static TheoryData<string> Formats => ["parquet", "ipc", "ipcstream", "json", "avro"];
+
     private static DatasetWriteOptions Options(string format, IWritableFileStore store) => format switch
     {
         "parquet" => new ParquetDatasetWriteOptions { Store = store },
+        "avro" => new AvroDatasetWriteOptions { Store = store },
         "ipc" => new IpcDatasetWriteOptions { Store = store },
         "json" => new JsonDatasetWriteOptions { Store = store },
         _ => new IpcDatasetWriteOptions { Store = store, Writer = new IpcWriteOptions { Format = IpcFormat.Stream } },
@@ -49,6 +54,7 @@ public abstract class CloudDatasetWriteContract
     {
         ParquetDatasetWriteOptions parquet => [.. ParquetDatasetWriter.Write(path, TheSchema, batches, parquet).Files],
         JsonDatasetWriteOptions json => [.. JsonDatasetWriter.Write(path, TheSchema, batches, json).Files],
+        AvroDatasetWriteOptions avro => [.. AvroDatasetWriter.Write(path, TheSchema, batches, avro).Files],
         _ => [.. IpcDatasetWriter.Write(path, TheSchema, batches, (IpcDatasetWriteOptions)options).Files],
     };
 
@@ -60,6 +66,7 @@ public abstract class CloudDatasetWriteContract
         {
             "parquet" => ParquetDataset.Open(path, new ParquetDatasetOptions { Store = store, PartitionSchema = partitions }),
             "json" => JsonDataset.Open(path, new JsonDatasetOptions { Store = store, PartitionSchema = partitions }),
+            "avro" => AvroDataset.Open(path, new AvroDatasetOptions { Store = store, PartitionSchema = partitions }),
             _ => IpcDataset.Open(path, new IpcDatasetOptions { Store = store, PartitionSchema = partitions }),
         };
         List<string> rows = [];
@@ -68,6 +75,11 @@ public abstract class CloudDatasetWriteContract
         if (dataset is JsonDataset j)
         {
             JsonDatasetReader r = j.OpenReader(new JsonReadOptions { MaxDegreeOfParallelism = 4 });
+            (reader, batches) = (r, r.ReadBatches());
+        }
+        else if (dataset is AvroDataset a)
+        {
+            AvroDatasetReader r = a.OpenReader(new AvroReadOptions { MaxDegreeOfParallelism = 4 });
             (reader, batches) = (r, r.ReadBatches());
         }
         else if (dataset is ParquetDataset p)
@@ -105,7 +117,7 @@ public abstract class CloudDatasetWriteContract
     }
 
     [Theory]
-    [MemberData(nameof(DatasetFormats.All), MemberType = typeof(DatasetFormats))]
+    [MemberData(nameof(Formats))]
     public async Task APartitionedDataset_IsWrittenAndReadBack(string format)
     {
         string root = NewRoot();
@@ -120,7 +132,7 @@ public abstract class CloudDatasetWriteContract
     }
 
     [Theory]
-    [MemberData(nameof(DatasetFormats.All), MemberType = typeof(DatasetFormats))]
+    [MemberData(nameof(Formats))]
     public async Task ALargeFile_GoesUpInParts(string format)
     {
         string root = NewRoot();
@@ -137,7 +149,7 @@ public abstract class CloudDatasetWriteContract
     }
 
     [Theory]
-    [MemberData(nameof(DatasetFormats.All), MemberType = typeof(DatasetFormats))]
+    [MemberData(nameof(Formats))]
     public async Task FilesThere_AreRefusedAddedToOrReplaced(string format)
     {
         string root = NewRoot();
@@ -158,7 +170,7 @@ public abstract class CloudDatasetWriteContract
     }
 
     [Theory]
-    [MemberData(nameof(DatasetFormats.All), MemberType = typeof(DatasetFormats))]
+    [MemberData(nameof(Formats))]
     public async Task AFailedWrite_DeletesWhatItPublished(string format)
     {
         string root = NewRoot();
@@ -172,6 +184,25 @@ public abstract class CloudDatasetWriteContract
         var error = Assert.Throws<InvalidOperationException>(() => Write($"{root}/f", [Batch(0, 250)], options));
         Assert.Equal("no name", error.Message);
         Assert.Empty(await List(store, $"{root}/f/"));
+    }
+
+    /// <summary>The engine's Avro scan on the store: a Hive-partitioned dataset written there, scanned with the file path and a filter.</summary>
+    [Fact]
+    public void ScanAvro_ReadsADatasetOnTheStore()
+    {
+        string root = NewRoot();
+        FileSystemStore store = CloudFileStore.Open(Bucket, Keys);
+        Write($"{root}/a", [Batch(0, 5000)], Options("avro", store) with { PartitionBy = ["k"], MaxRowsPerFile = 700 });
+        Polars.NET.Core.Delta.CloudArgs cloud = Polars.NET.Core.Delta.CloudArgs.ForLocation(root, [.. Keys.Keys], [.. Keys.Values]);
+        using var lf = new Polars.CSharp.LazyFrame(Polars.NET.Core.Avro.ManagedAvro.ScanAvro($"{root}/a/", null, null, null, true, null, true, null, 0, "file",
+            true, null, true, cloud));
+        using (var all = lf.Collect())
+        {
+            Assert.Equal(5000, all.Height);
+            Assert.All(all.Column("file").ToArray<string>(), f => Assert.StartsWith($"{root}/a/k=", f));
+        }
+        using var some = lf.Filter(Polars.CSharp.Polars.Col("id") < 100).Collect();
+        Assert.Equal(Enumerable.Range(0, 100).Select(i => (long)i), some.Column("id").ToArray<long>().Order());
     }
 
     private sealed record JsonRow(long Id, long K, string S);

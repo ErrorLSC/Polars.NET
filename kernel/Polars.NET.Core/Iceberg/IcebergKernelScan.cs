@@ -1,5 +1,6 @@
 using Kaminari.Samidare.IR;
 using Apache.Arrow;
+using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
@@ -70,7 +71,7 @@ public static class IcebergKernelScan
         IDisposable? owner = null, TableMetadata? loaded = null, ScanHooks? hooks = null)
     {
         DeltaKernelScan.ManagedStorage? storage = null;
-        ParquetDataset? probe = null;
+        IDisposable? probe = null;
         ScanState state;
         Schema streamSchema;
         try
@@ -91,9 +92,21 @@ public static class IcebergKernelScan
             if (first is not null)
             {
                 TableScan.CheckDataFormat(first);
-                probe = ParquetDataset.Open([new ParquetDatasetFile(resolve(first.FilePath), first.FileSizeInBytes, PathValue(includePathColumn, first))], options);
-                using ParquetDatasetReader reader = probe.OpenReader(TableScan.ReadOptions());
-                streamSchema = reader.Schema;
+                if (TableScan.IsAvro(first))
+                {
+                    var avro = AvroDataset.Open([new AvroDatasetFile(resolve(first.FilePath), first.FileSizeInBytes, PathValue(includePathColumn, first))],
+                        scan.AvroDatasetOptions(storage.Store, includePathColumn));
+                    probe = avro;
+                    using AvroDatasetReader reader = avro.OpenReader();
+                    streamSchema = reader.Schema;
+                }
+                else
+                {
+                    var parquet = ParquetDataset.Open([new ParquetDatasetFile(resolve(first.FilePath), first.FileSizeInBytes, PathValue(includePathColumn, first))], options);
+                    probe = parquet;
+                    using ParquetDatasetReader reader = parquet.OpenReader(TableScan.ReadOptions());
+                    streamSchema = reader.Schema;
+                }
             }
             else
             {
@@ -162,7 +175,7 @@ public static class IcebergKernelScan
     /// their deletes (each made when a run first reads it, kept for the later ones; released with the scan).
     /// </summary>
     private sealed class ScanState(
-        TableScan scan, DeltaKernelScan.ManagedStorage storage, ParquetDataset? probe, Func<string, string> resolve, string? pathColumn,
+        TableScan scan, DeltaKernelScan.ManagedStorage storage, IDisposable? probe, Func<string, string> resolve, string? pathColumn,
         ParquetDatasetOptions options, Action<ScanReport>? reports, IDisposable? owner, ScanHooks? hooks) : IDisposable
     {
         private readonly object _lock = new();
@@ -178,12 +191,27 @@ public static class IcebergKernelScan
             }
         }
 
-        /// <summary>Whether the reader, given the engine's filter, delivers exactly the rows it holds for.</summary>
+        /// <summary>
+        /// Whether the reader, given the engine's filter, delivers exactly the rows it holds for: as a dataset of the first
+        /// data file tells (Parquet and Avro datasets lower a filter alike, over the columns as the dataset types them).
+        /// </summary>
         public bool Exactly(ScalarExpr filter)
         {
-            if (probe is null) return true; // no rows at all
-            using ParquetDatasetReader reader = probe.OpenReader(TableScan.ReadOptions(new ParquetReadOptions { Filter = filter, FilterRows = true }));
-            return reader.FiltersExactly;
+            switch (probe)
+            {
+                case ParquetDataset parquet:
+                {
+                    using ParquetDatasetReader reader = parquet.OpenReader(TableScan.ReadOptions(new ParquetReadOptions { Filter = filter, FilterRows = true }));
+                    return reader.FiltersExactly;
+                }
+                case AvroDataset avro:
+                {
+                    using AvroDatasetReader reader = avro.OpenReader(new AvroReadOptions { Filter = filter, FilterRows = true });
+                    return reader.FiltersExactly;
+                }
+                default:
+                    return true; // no rows at all
+            }
         }
 
         public IEnumerable<RecordBatch> Batches(ScanRun run)
@@ -205,21 +233,45 @@ public static class IcebergKernelScan
                                                    + "this kernel reads the data files of a table from one bucket (or container).");
                 }
             }
-            using ParquetDataset dataset = ParquetDataset.Open(Files().For(tasks), options);
+            ScanFileSet files = Files().For(tasks);
             string[]? columns = run.Columns;
             // Some column is read to count the rows (a column a file lacks still has its rows).
-            if (columns is []) columns = [dataset.Schema.FieldsList[0].Name];
-            using ParquetDatasetReader reader = dataset.OpenReader(TableScan.ReadOptions(new ParquetReadOptions
+            if (columns is []) columns = [scan.ArrowSchema.FieldsList[0].Name];
+            long? left = run.Limit;
+            // The Parquet data files, then the Avro ones (a table may have both: write.format.default changed).
+            if (files.Parquet.Length > 0)
             {
-                Columns = columns,
-                MaxRows = run.Limit,
-                MaxDegreeOfParallelism = Environment.ProcessorCount,
-                // The engine's filter (it still filters what is not applied exactly): row groups and pages that cannot
-                // hold a row are left out, and the rows the reader can tell fail it.
-                Filter = run.Filter,
-                FilterRows = run.Filter is not null,
-            }));
-            foreach (RecordBatch batch in reader.ReadBatches()) yield return batch;
+                using ParquetDataset dataset = ParquetDataset.Open(files.Parquet, options);
+                using ParquetDatasetReader reader = dataset.OpenReader(TableScan.ReadOptions(new ParquetReadOptions
+                {
+                    Columns = columns,
+                    MaxRows = left,
+                    MaxDegreeOfParallelism = Environment.ProcessorCount,
+                    // The engine's filter (it still filters what is not applied exactly): row groups and pages that cannot
+                    // hold a row are left out, and the rows the reader can tell fail it.
+                    Filter = run.Filter,
+                    FilterRows = run.Filter is not null,
+                }));
+                foreach (RecordBatch batch in reader.ReadBatches())
+                {
+                    left -= batch.Length;
+                    yield return batch;
+                }
+            }
+            if (files.Avro.Length > 0 && left is not <= 0)
+            {
+                using AvroDataset dataset = AvroDataset.Open(files.Avro, scan.AvroDatasetOptions(storage.Store, pathColumn));
+                using AvroDatasetReader reader = dataset.OpenReader(new AvroReadOptions
+                {
+                    Columns = columns,
+                    MaxRows = left,
+                    MaxDegreeOfParallelism = Environment.ProcessorCount,
+                    // Avro has no statistics: the rows the reader can tell fail the engine's filter are left out.
+                    Filter = run.Filter,
+                    FilterRows = run.Filter is not null,
+                });
+                foreach (RecordBatch batch in reader.ReadBatches()) yield return batch;
+            }
         }
 
         public void Dispose()

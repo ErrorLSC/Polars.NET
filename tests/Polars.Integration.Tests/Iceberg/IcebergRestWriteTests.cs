@@ -56,6 +56,24 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
     }
 
     [Fact]
+    public void A_table_whose_data_files_are_Avro_is_written_through_the_catalog_and_Spark_reads_it()
+    {
+        using IcebergRestCatalog catalog = Catalog();
+        string ns = IcebergRestFixture.NewNamespace();
+        catalog.CreateNamespace([ns]);
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x"), new(2, "b", "y")]))
+            catalog.WriteTable([ns], "t", rows, partitionBy: [IcebergPartitionField.Identity("part")],
+                properties: new Dictionary<string, string> { ["write.format.default"] = "avro" });
+        using (DataFrame more = DataFrame.From<Row>([new(3, "c", "x")])) catalog.WriteTable([ns], "t", more);
+        catalog.Delete([ns], "t", Col("id") == 2);
+
+        string[] expected = ["1|a|x", "3|c|x"];
+        Assert.Equal(expected, Ours(catalog, ns, "t"));
+        Assert.Equal(expected, Sparks(ns, "t"));
+        Assert.Equal(["AVRO"], rest.Spark($"Q:SELECT DISTINCT file_format FROM rest.{ns}.t.files")[0]);
+    }
+
+    [Fact]
     public void Overwrites_and_deletes_commit_through_the_catalog_and_Spark_goes_on_from_them()
     {
         using IcebergRestCatalog catalog = Catalog();

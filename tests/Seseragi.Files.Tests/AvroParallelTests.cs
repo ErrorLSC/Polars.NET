@@ -36,10 +36,10 @@ public class AvroParallelTests
     public async Task Parallel_rows_match_sequential(string fixture, int batchSize, long? limit, string[]? columns)
     {
         string path = AvroReadTests.Fixture(fixture);
-        var sequential = await Read(path, new() { BatchSize = batchSize, RowLimit = limit, Columns = columns });
+        var sequential = await Read(path, new() { BatchSize = batchSize, MaxRows = limit, Columns = columns });
         foreach (int dop in (int[])[2, 4, -1])
         {
-            var parallel = await Read(path, new() { BatchSize = batchSize, RowLimit = limit, Columns = columns, MaxDegreeOfParallelism = dop });
+            var parallel = await Read(path, new() { BatchSize = batchSize, MaxRows = limit, Columns = columns, MaxDegreeOfParallelism = dop });
             Assert.Equal(sequential.Rows, parallel.Rows);
             Assert.All(parallel.Lengths, n => Assert.InRange(n, 1, batchSize));
         }

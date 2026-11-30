@@ -349,9 +349,32 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
 
     private ValueTask WriteToStreamAsync(ReadOnlyMemory<byte> data, bool useAsync, CancellationToken ct)
     {
+        _written += data.Length;
         if (useAsync) return _stream.WriteAsync(data, ct);
         _stream.Write(data.Span);
         return ValueTask.CompletedTask;
+    }
+
+    private long _written;
+
+    /// <summary>The bytes written to the stream so far (the header once a block is written, the blocks written).</summary>
+    internal long BytesWritten => _written;
+
+    /// <summary>The encoded bytes of the block being gathered (not compressed, not written yet).</summary>
+    internal long PendingBytes => _block.Length;
+
+    /// <summary>Writes the block being gathered (the header first if not written yet), so that <see cref="BytesWritten"/> counts every row.</summary>
+    internal void FlushBlock()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        FlushBlockAsync(false, default).AsTask().GetAwaiter().GetResult();
+    }
+
+    /// <summary>Gives the file up: nothing more is written (the stream is left as it is, released unless left open).</summary>
+    internal void Abort()
+    {
+        _faulted = true;
+        Dispose();
     }
 
     private void Release()

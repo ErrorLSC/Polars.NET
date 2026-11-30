@@ -22,14 +22,15 @@ namespace Polars.CSharp.Tests;
 /// </summary>
 public sealed class IcebergScanTests
 {
-    private static readonly HashSet<string> NotRead = ["big_v2", "orcdata_v2", "avrodata_v2"];
+    private static readonly HashSet<string> NotRead = ["big_v2", "orcdata_v2"];
 
     private static readonly HashSet<string> WithDeletes = ["del_mor_v2", "del_mor_v3", "del_evolved_v2", "eqdel_v2", "eqdel_part_v2"];
 
     public static TheoryData<string, string> Cases()
     {
         var data = new TheoryData<string, string>();
-        foreach (string table in IcebergCorpus.TableNames.Where(t => !NotRead.Contains(t)))
+        // Both corpora: the Parquet one, and the same tables with Avro data and delete files.
+        foreach (string table in IcebergCorpus.TableNames.Concat(IcebergCorpus.AvroTableNames).Where(t => !NotRead.Contains(IcebergCorpus.Bare(t))))
         {
             foreach (JsonElement c in IcebergCorpus.Table(table).GetProperty("cases").EnumerateArray()) data.Add(table, c.GetProperty("name").GetString()!);
         }
@@ -57,6 +58,31 @@ public sealed class IcebergScanTests
             List<string> rows = Rows(lf);
             Assert.Equal(CaseOf(table, @case).GetProperty("rows").GetInt32(), rows.Count);
             Assert.Equal(Expected(table, @case, scan.ArrowSchema), rows);
+        }
+    }
+
+    /// <summary>
+    /// A table read from Parquet files and the same table read from Avro files give one stream schema (a table may
+    /// have both: its batches are one stream), whatever types it has.
+    /// </summary>
+    [Theory]
+    [InlineData("types_v2")]
+    [InlineData("jtypes_v2")]
+    [InlineData("evolve_v2")]
+    [InlineData("defaults_v3")]
+    [InlineData("namemap_v2")]
+    public void ParquetAndAvroDataFilesReadWithOneSchema(string table)
+    {
+        (LazyFrame parquet, _) = Open(table, "current", pathColumn: "_file");
+        (LazyFrame avro, _) = Open(IcebergCorpus.Avro + table, "current", pathColumn: "_file");
+        using (parquet)
+        using (avro)
+        using (DataFrame p = parquet.Collect())
+        using (DataFrame a = avro.Collect())
+        {
+            // The engine's types in full (nested fields, units, time zones).
+            Assert.Equal(p.Columns.Select(c => $"{c}: {p.Schema[c]}"), a.Columns.Select(c => $"{c}: {a.Schema[c]}"));
+            Assert.Equal(p.Height, a.Height);
         }
     }
 
@@ -565,11 +591,10 @@ public sealed class IcebergScanTests
 
     [Theory]
     [InlineData("orcdata_v2", "ORC")]
-    [InlineData("avrodata_v2", "AVRO")]
-    public void TablesWhoseDataFilesAreNotParquetAreRefusedWhenScanned(string table, string format)
+    public void TablesWhoseDataFilesAreNeitherParquetNorAvroAreRefusedWhenScanned(string table, string format)
     {
         var error = Assert.Throws<IcebergException>(() => Open(table, "current"));
-        Assert.Contains($"is {format}: this kernel reads Iceberg tables whose data files are Parquet", error.Message);
+        Assert.Contains($"is {format}: this kernel reads Iceberg tables whose data files are Parquet or Avro", error.Message);
     }
 
     // ------------------------------------------------------------------ the public entry
@@ -662,7 +687,7 @@ public sealed class IcebergScanTests
     }
 
     private static List<string> Expected(string table, string @case, ArrowSchema schema) =>
-        IcebergRows.Expected(Path.Combine(IcebergCorpus.Root, CaseOf(table, @case).GetProperty("file").GetString()!), schema);
+        IcebergRows.Expected(IcebergCorpus.ExpectedFile(table, CaseOf(table, @case).GetProperty("file").GetString()!), schema);
 
     /// <summary>A table without snapshots (columns a long, b string), in a new directory.</summary>
     private static TempDirectory EmptyTable()

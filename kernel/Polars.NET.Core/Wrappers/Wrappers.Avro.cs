@@ -24,7 +24,7 @@ public readonly partial struct PolarsWrapper
 
     private static AvroReadOptions AvroOptions(ulong? nRows, string[]? columns, int[]? projection, bool parallel) => new()
     {
-        RowLimit = nRows is { } n ? (long)Math.Min(n, long.MaxValue) : null,
+        MaxRows = nRows is { } n ? (long)Math.Min(n, long.MaxValue) : null,
         Columns = columns,
         ColumnIndices = projection,
         MaxDegreeOfParallelism = parallel ? -1 : 1,
@@ -48,13 +48,6 @@ public readonly partial struct PolarsWrapper
     };
 
     // ---------------------------------------------------------------- read
-
-    public static DataFrameHandle ReadAvro(string path, ulong? nRows, string[]? columns, int[]? projection, bool parallel = true)
-    {
-        if (!File.Exists(path)) throw new FileNotFoundException($"Avro file not found: {path}", path);
-        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan);
-        return ReadAvro(stream, nRows, columns, projection, parallel);
-    }
 
     public static unsafe DataFrameHandle ReadAvro(ReadOnlySpan<byte> buffer, ulong? nRows, string[]? columns, int[]? projection, bool parallel = true)
     {
@@ -81,34 +74,6 @@ public readonly partial struct PolarsWrapper
     /// A lazy scan of an Avro file: the header is read now for the schema, the data each time the plan runs,
     /// streamed block by block.
     /// </summary>
-    public static LazyFrameHandle ScanAvro(string path, ulong? nRows, string[]? columns, int[]? projection, bool parallel = true)
-    {
-        if (!File.Exists(path)) throw new FileNotFoundException($"Avro file not found: {path}", path);
-        var options = AvroOptions(nRows, columns, projection, parallel) with { LeaveOpen = false };
-        Schema arrowSchema;
-        using (var probe = AvroReader.Open(path, options)) arrowSchema = probe.Schema;
-        var schema = PolarsArrowCompat.Adapt(arrowSchema, out _);
-        return ArrowStreamInterop.ScanStream(Batches, schema, name: $"avro[{IO.Plugins.ManagedScans.Shown(path)}]");
-
-        // Decodes only the columns and leading rows the query needs.
-        IEnumerable<RecordBatch> Batches(StreamScanRequest request)
-        {
-            var read = options with
-            {
-                Columns = request.Columns ?? options.Columns,
-                ColumnIndices = request.Columns is null ? options.ColumnIndices : null,
-                RowLimit = (options.RowLimit, request.RowLimit) switch
-                {
-                    ({ } a, { } b) => Math.Min(a, b),
-                    var (a, b) => a ?? b,
-                },
-            };
-            using var reader = AvroReader.Open(path, read);
-            var adapted = PolarsArrowCompat.Adapt(reader.Schema, out bool convert);
-            foreach (var b in reader.ReadBatches()) yield return convert ? PolarsArrowCompat.Convert(b, adapted) : b;
-        }
-    }
-
     // ---------------------------------------------------------------- write
 
     /// <summary>Exports the frame batch by batch and writes each to the Avro writer.</summary>

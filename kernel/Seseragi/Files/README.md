@@ -7,7 +7,7 @@ the stream format, read and written), **JSON** (newline-delimited and documents,
 (delimited text, read). Pieces shared by formats, such as the compression codecs, live at the package root, each format in its own
 folder.
 
-Polars.NET's `ReadAvro`, `ScanAvro`, `WriteAvro*`, `SinkAvro`, and `ReadExcel`, `ScanExcel`, `WriteExcel` and
+Polars.NET's `ReadAvro`, `ScanAvro` (Avro datasets), `WriteAvro*`, `SinkAvro`, and `ReadExcel`, `ScanExcel`, `WriteExcel` and
 `SinkExcel` run on this package (xlsx, xlsb, xls, ods and flat ods).
 
 ## Design rules
@@ -725,7 +725,9 @@ rows when the client evaluation policy allows; rows are made on several threads 
 **Reading** (`AvroReader`, `AvroReadOptions`): from a path, a stream or memory (`ReadOnlyMemory<byte>`, read in place:
 the caller keeps it unchanged until the reader is disposed), synchronously or asynchronously, as record
 batches of `BatchSize` rows backed by native memory. Columns can be projected (`Columns`, `ColumnIndices`; others are
-skipped without decoding), rows limited (`RowLimit`), and blocks decoded in parallel (`MaxDegreeOfParallelism`).
+skipped without decoding), rows limited (`MaxRows`), and blocks decoded in parallel (`MaxDegreeOfParallelism`).
+With `Filter` and `FilterRows` the rows a row filter (the query compiler's IR) rules out are left out as they are
+decoded (`FiltersExactly` tells whether every conjunct was evaluated); `RowIndexColumn` numbers the rows first.
 `WriterSchema`, `Schema`, `Codec` and `Metadata` describe the file.
 
 **Reading with a reader schema** (`ReaderSchema`, `FieldMatching`): Avro schema resolution. Records match fields by
@@ -741,6 +743,19 @@ share the parsed writer schema, the projection, the Arrow schema and the resolut
 (`NoCompression`, `DeflateCompression`, `SnappyCompression`, `ZstandardCompression`), a block size and extra header
 metadata. By default the Avro schema is mapped from the Arrow schema; with `WriterSchema` the file is written as
 exactly the given Avro schema (record names, defaults, field ids, encodings).
+
+**Datasets** (`AvroDataset`, `AvroDatasetOptions`, `AvroDatasetFile`, `AvroDatasetReader`, `AvroDatasetReader<T>`):
+files named, directories, globs or files given, on the local file system or a store, read as one table as the other
+formats' datasets read theirs (the first file's columns, every file's united, or given; Hive partitions; the file path
+and file row index columns; lossless widenings; defaults of missing columns). Each file is read front to back in
+units of whole blocks, decompressed and decoded side by side. Files' columns match the dataset's by name, ignoring
+case, or by Iceberg field id (`FieldMatching`; files without ids through a `NameMapping`). `AvroDatasetFile.Rows`
+selects a file's rows by number: the others are passed over without being decoded, and blocks holding none of them are
+not decompressed. Typed rows: `AvroDataset.OpenReader<T>`, `ReadList<T>`.
+
+**Dataset writing** (`AvroDatasetWriter`, `AvroDatasetWriter<T>`, `AvroDatasetWriteOptions`): batches or rows of `T`
+as a dataset of `.avro` files under a path (Hive partitions, files cut by rows and size, published whole, files there
+already refused, kept or replaced), each file written with `Writer`'s options.
 
 **Schema API** (`AvroSchema` and subclasses, `AvroField`): `AvroSchema.Parse`, `ToJson`, and `ToArrowSchema` (the Arrow
 schema a schema reads as, and the one a `WriterSchema` accepts). Attributes the package does not interpret are kept in
@@ -889,7 +904,12 @@ written synchronously on completion.
 | `Avro/AvroReadSchema.cs` | Avro → Arrow type mapping and union shapes. |
 | `Avro/AvroDecoders.cs` | Decoders compiled once per schema, appending to native builders; skippers for projected-away values; fast paths for arrays of long, int, float and double. |
 | `Avro/AvroResolution.cs` | Schema resolution: `AvroResolver` turns (writer, reader) into an immutable plan (`ResolvedNode` tree; every schema check happens at open), compiled for each decoder set; identity subtrees use the reader's own decoders. Decoders for promotions, defaults, enum remaps and unions; `AvroResolutionException`. |
-| `Avro/AvroReader.cs` | Container reader: header, block loop, batching, projection, row limit, parallel decoding, reader schema. |
+| `Avro/AvroReader.cs` | Container reader: header, block loop, batching, projection, row limit, parallel decoding, reader schema, row filter and row index (on delivery). |
+| `Avro/AvroBlockDecoder.cs` | One decoding context (builders, row decoder, record skipper, codec, decompression buffer) per thread; decodes runs of records; with no column decoded, counts them. |
+| `Avro/AvroBlocks.cs` | A file's header read at offsets (`AvroFileHead`); its blocks found front to back in units of whole blocks (`AvroBlockUnits`), each unit's first record numbered. |
+| `Avro/AvroUnitDecoding.cs` | A unit decoded: records outside the rows kept passed over (blocks holding none not decompressed), rows numbered, the row filter applied. |
+| `Avro/Datasets/` | `AvroDataset` (files, columns, partitions), `AvroDatasetReader` (the window over files' units; a plan per writer schema, file filter and exclusion), `AvroDatasetReader<T>`, `AvroFileFormat` and `AvroDatasetWriter` (+`<T>`) for dataset writes. |
+| `Datasets/FieldIdNames.cs` | A file's Arrow schema renamed to a dataset's names by field id (a name mapping for files without ids), as Parquet's field-id projection renames schema elements. |
 | `Avro/AvroReadCache.cs` | `AvroReadCache`: the immutable result of opening a schema (`PreparedRead`), keyed by the writer-schema bytes, the reader schema's content, the matching and the projection; thread-safe, least recently used dropped. |
 | `Avro/AvroWriteSchema.cs` | Arrow → Avro mapping and encoder compilation; `SameEncoding` (per-batch type check). |
 | `Avro/AvroGivenSchema.cs` | Encoders for a given writer schema: fields matched to columns by name or id, defaults for missing fields, the reading rules in reverse, `[T, "null"]` unions, fixed decimals, enums, array-encoded maps. |

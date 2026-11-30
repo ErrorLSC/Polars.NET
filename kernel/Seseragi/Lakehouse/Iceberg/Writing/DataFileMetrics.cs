@@ -365,3 +365,23 @@ internal static class DataFileMetrics
         }
     }
 }
+
+/// <summary>The entry of an Avro data file written: as Iceberg's Java library makes it, without column metrics (Avro files have none).</summary>
+internal static class AvroDataFiles
+{
+    public static ContentFile Of(string path, long size, long rows, object?[] partition, int specId) => new()
+    {
+        Status = EntryStatus.Added,
+        DataSequenceNumber = 0,
+        FileSequenceNumber = 0,
+        Content = FileContent.Data,
+        FilePath = path,
+        FileFormat = "AVRO",
+        SpecId = specId,
+        Partition = partition,
+        RecordCount = rows,
+        FileSizeInBytes = size,
+        SortOrderId = 0,
+    };
+}
+

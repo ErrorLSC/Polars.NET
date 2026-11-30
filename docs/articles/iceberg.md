@@ -2,9 +2,9 @@
 
 [Apache Iceberg](https://iceberg.apache.org/) is an open table format: a table is a tree of metadata files (`metadata/vN.metadata.json`, manifest lists, Avro manifests) over Parquet data files, with snapshots, partitioning that readers prune by, row-level deletes and catalogs that keep track of the tables.
 
-**Polars.NET reads and writes Iceberg tables in managed code** (the Seseragi kernel), with no JVM and no Python: it plans each scan from the metadata and manifests, reads the data files with its own Parquet reader, and writes data files, manifests and metadata itself. Its behaviour is checked against Apache Spark 4.1 with Iceberg 1.12 and against pyiceberg 0.12 in both directions: tables either one writes, the other reads and writes. Tables are read from a path (as Iceberg's Hadoop tables keep them) or through a catalog that serves the [Iceberg REST catalog API](#_6-rest-catalogs).
+**Polars.NET reads and writes Iceberg tables in managed code** (the Seseragi kernel), with no JVM and no Python: it plans each scan from the metadata and manifests, reads the data files with its own Parquet and Avro readers, and writes data files, manifests and metadata itself. Its behaviour is checked against Apache Spark 4.1 with Iceberg 1.12 and against pyiceberg 0.12 in both directions: tables either one writes, the other reads and writes. Tables are read from a path (as Iceberg's Hadoop tables keep them) or through a catalog that serves the [Iceberg REST catalog API](#_6-rest-catalogs).
 
-* **Reading** (format versions 1 to 3): columns matched by field id (through the table's name mapping for files written without ids), schema evolution, position deletes, deletion vectors and equality deletes applied, a column a file lacks read as its initial default.
+* **Reading** (format versions 1 to 3): Parquet and Avro data files (a table may have both), columns matched by field id (through the table's name mapping for files written without ids), schema evolution, position deletes, deletion vectors and equality deletes applied, a column a file lacks read as its initial default.
 * **Writing** (format version 2): appends, overwrites (whole table, by a predicate, by partition) and copy-on-write deletes, each one snapshot, with the partition transforms of the spec and the column metrics readers prune by.
 
 ---
@@ -69,7 +69,12 @@ let north =
 
 **Column types** are taken without loss: integers of 8 to 32 bits as `int`, 64-bit as `long`, categorical and enum columns as `string`, datetimes as `timestamp` (with a time zone: `timestamptz`), times as `time`. Every column a write creates is optional. A write to a table that is there matches the rows to its columns by name: a column the rows lack is written null, and each is cast to its column's type where no value can change (`int` to `long`, `float` to `double`, a decimal to a wider one).
 
-**Data files** are Parquet with field ids and the column metrics readers prune by, compressed as the table says (`write.parquet.compression-codec`, `zstd` by default, as Iceberg's Java library sets it) and cut at `write.target-file-size-bytes`. Table properties are given with `properties` when the table is created.
+**Data files** are written in the table's format, `write.format.default`:
+
+* `parquet` (the default): Parquet with field ids and the column metrics readers prune by, compressed as the table says (`write.parquet.compression-codec`, `zstd` by default, as Iceberg's Java library sets it).
+* `avro`: Avro files as Iceberg's Java library writes them (its writer schema, the table's schema in the header, no column metrics), compressed as `write.avro.compression-codec` says (`gzip`, the default, `zstd`, `snappy` or `uncompressed`). Scans skip Avro files by their partitions alone, and filter their rows as they are decoded.
+
+Files are cut at `write.target-file-size-bytes`. Table properties are given with `properties` when the table is created.
 
 `Iceberg.CreateTable` creates an empty table from a schema:
 

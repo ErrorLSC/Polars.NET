@@ -6,12 +6,12 @@ public partial class LazyFrame : IDisposable
 {
     /// <summary>
     /// Create a LazyFrame by scanning an Apache Iceberg table (format versions 1 to 3), read by Polars.NET's own
-    /// Iceberg and Parquet readers: columns matched by field id (through the table's name mapping for files written
+    /// Iceberg, Parquet and Avro readers (a table may have data files of both formats): columns matched by field id (through the table's name mapping for files written
     /// without ids), position deletes, deletion vectors and equality deletes applied, a column a file lacks read as its
     /// initial default. The snapshot is chosen when the frame is made; each query reads only the manifests and data files
     /// its filter may match (by partition values, partition summaries and column metrics; a LINQ query's or SQL's filter
-    /// alike), and of those the columns, row groups, pages and leading rows it uses. Tables whose data files are Avro or
-    /// ORC are not read yet.
+    /// alike), and of those the columns, row groups, pages and leading rows it uses (Avro files, which have no column
+    /// metrics, are skipped by their partitions alone and filtered row by row). Tables whose data files are ORC are not read.
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files
     /// (<c>…/metadata/v3.metadata.json</c>, as a catalog names it). For a directory the current metadata is found as
@@ -43,10 +43,12 @@ public partial class LazyFrame : IDisposable
     /// snapshot; a table that is not there is created from the rows' columns (see <see cref="Iceberg.CreateTable"/>).
     /// The rows are matched to the table's columns by name: a column the rows lack is written null (refused for a
     /// required one), one the table lacks is refused, and each is cast to its column's type only where no value can
-    /// change (int to long, float to double, a decimal to a wider one). Data files are Parquet with field ids and the
-    /// metrics readers prune by, compressed as the table says (<c>write.parquet.compression-codec</c>) and cut at
-    /// <c>write.target-file-size-bytes</c>. A commit that another writer beat is made again on the table as it is then
-    /// (<c>commit.retry.*</c>). Spark, pyiceberg and other Iceberg readers read the table by its directory.
+    /// change (int to long, float to double, a decimal to a wider one). Data files are written in the table's format
+    /// (<c>write.format.default</c>): Parquet (the default) with field ids and the metrics readers prune by, compressed as
+    /// the table says (<c>write.parquet.compression-codec</c>); or Avro, as Iceberg's Java library writes it (its writer
+    /// schema, no column metrics, <c>write.avro.compression-codec</c>); cut at <c>write.target-file-size-bytes</c>. A commit
+    /// that another writer beat is made again on the table as it is then (<c>commit.retry.*</c>). Spark, pyiceberg and other
+    /// Iceberg readers read the table by its directory (pyiceberg reads Parquet data files only).
     /// <para>
     /// The overwrites replace rows copy-on-write in the same snapshot: <see cref="IcebergSaveMode.Overwrite"/> every row,
     /// or with <paramref name="overwriteWhere"/> those it matches (a data file whose every row matches is removed, one

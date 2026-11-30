@@ -140,7 +140,7 @@ public sealed class IcebergPartitionRangeTests
                 var range = DataFileSkipping.Range(value, field.Transform, type, task.File.RecordCount);
                 Assert.True(range is not null, $"{table}: {field.Name} = {value} ({value?.GetType().Name}) of {type} tells no range");
                 ranges++;
-                using var dataset = ParquetDataset.Open(files.For([task]), scan.DatasetOptions(store));
+                using var dataset = ParquetDataset.Open(files.For([task]).Parquet, scan.DatasetOptions(store));
                 using var reader = dataset.OpenReader(TableScan.ReadOptions(new ParquetReadOptions { Columns = [source.Name], ViewTypes = false }));
                 foreach (RecordBatch batch in reader.ReadBatches())
                 {

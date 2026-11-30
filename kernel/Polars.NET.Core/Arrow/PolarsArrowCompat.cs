@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -70,18 +71,19 @@ internal static class PolarsArrowCompat
 
     private static ArrayData ConvertData(ArrayData data, IArrowType target)
     {
-        if (ReferenceEquals(data.DataType, target)) return data;
+        // Equal types need nothing (a dataset's conversions make types of their own: equal, not the same instance).
+        if (ReferenceEquals(data.DataType, target) || ArrowTypes.SameType(data.DataType, target)) return data;
         if (data.DataType is IntervalType { Unit: IntervalUnit.MonthDayNanosecond }) return IntervalToStruct(data);
         // A nested type with an interval somewhere inside: same buffers, converted children (children of nested
         // Arrow data are not sliced by the parent's offset, so the whole child is converted).
-        var childTypes = target switch
+        IArrowType[] childTypes = target switch
         {
-            StructType s => s.Fields.Select(f => f.DataType).ToArray(),
+            StructType s => [.. s.Fields.Select(f => f.DataType)],
             MapType m => [m.KeyValueType],
             ListType l => [l.ValueDataType],
             LargeListType l => [l.ValueDataType],
             FixedSizeListType l => [l.ValueDataType],
-            _ => throw new InvalidOperationException($"Unexpected Arrow type {target} while adapting for Polars."),
+            _ => throw new InvalidOperationException($"The data is {data.DataType}, which adapting for Polars does not make {target}."),
         };
         var children = data.Children.Select((c, i) => ConvertData(c, childTypes[i])).ToArray();
         return new ArrayData(target, data.Length, data.NullCount, data.Offset, data.Buffers, children, data.Dictionary);

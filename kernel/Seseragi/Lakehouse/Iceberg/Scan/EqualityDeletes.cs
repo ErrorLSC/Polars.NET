@@ -4,6 +4,7 @@ using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Grouping;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
@@ -82,16 +83,14 @@ internal sealed class EqualityDeletes(TableScan scan, IFileStore? store, Func<st
     /// <summary>The key values of a delete file's rows, added to <paramref name="keys"/>.</summary>
     private void Collect(ContentFile file, string[][] keyPaths, KeyGroups keys)
     {
-        if (!file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
-            throw new IcebergException($"The equality delete file '{file.FilePath}' is {file.FileFormat}: this kernel reads Parquet delete files.");
+        bool avro = TableScan.IsAvro(file);
+        if (!avro && !file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
+            throw new IcebergException($"The equality delete file '{file.FilePath}' is {file.FileFormat}: this kernel reads Parquet and Avro delete files.");
         string[] roots = [.. keyPaths.Select(p => p[0]).Distinct()];
         try
         {
-            ParquetDatasetOptions options = scan.DatasetOptions(store);
-            using ParquetDataset dataset = ParquetDataset.Open([new ParquetDatasetFile(resolve(file.FilePath), file.FileSizeInBytes)], options);
-            using ParquetDatasetReader reader = dataset.OpenReader(TableScan.ReadOptions(new ParquetReadOptions { Columns = roots, MaxDegreeOfParallelism = 1 }));
             using var ids = new NativeArray<int>(0);
-            foreach (RecordBatch batch in reader.ReadBatches())
+            foreach (RecordBatch batch in avro ? AvroRows() : ParquetRows())
             {
                 using (batch)
                 {
@@ -105,9 +104,24 @@ internal sealed class EqualityDeletes(TableScan scan, IFileStore? store, Func<st
                 }
             }
         }
-        catch (Exception e) when (e is ParquetFormatException or ArgumentException or IOException)
+        catch (Exception e) when (e is ParquetFormatException or AvroFormatException or ArgumentException or IOException)
         {
             throw new IcebergException($"The equality delete file '{file.FilePath}' cannot be read: {e.Message}", e);
+        }
+
+        // The key columns as the data files' are read (by field id, the table's types).
+        IEnumerable<RecordBatch> ParquetRows()
+        {
+            using ParquetDataset dataset = ParquetDataset.Open([new ParquetDatasetFile(resolve(file.FilePath), file.FileSizeInBytes)], scan.DatasetOptions(store));
+            using ParquetDatasetReader reader = dataset.OpenReader(TableScan.ReadOptions(new ParquetReadOptions { Columns = roots, MaxDegreeOfParallelism = 1 }));
+            foreach (RecordBatch batch in reader.ReadBatches()) yield return batch;
+        }
+
+        IEnumerable<RecordBatch> AvroRows()
+        {
+            using AvroDataset dataset = AvroDataset.Open([new AvroDatasetFile(resolve(file.FilePath), file.FileSizeInBytes)], scan.AvroDatasetOptions(store));
+            using AvroDatasetReader reader = dataset.OpenReader(new AvroReadOptions { Columns = roots });
+            foreach (RecordBatch batch in reader.ReadBatches()) yield return batch;
         }
     }
 

@@ -702,11 +702,11 @@ internal static class DeltaKernelWrite
         Dictionary<string, Dictionary<string, string?>> valuesOf = written.ToDictionary(w => w.Relative, w => w.Values, StringComparer.Ordinal);
         try
         {
-            return [.. sunk.Files.Select(f => new SunkFile(f.Relative, valuesOf[f.Relative], f.Size, f.Footer))];
+            return [.. sunk.Files.Select(f => new SunkFile(f.Relative, valuesOf[f.Relative], f.Size, f.Footer!))]; // Parquet files: footers
         }
         catch
         {
-            foreach (ManagedSink.Written file in sunk.Files) file.Footer.Dispose();
+            foreach (ManagedSink.Written file in sunk.Files) file.Footer?.Dispose();
             throw;
         }
 

@@ -4,6 +4,11 @@ Spark (session time zone UTC) as JSON lines.
 
 Run: JAVA_HOME=$HOME/.local/jdk-21 ~/.cache/seseragi/iceberg-spark41-venv/bin/python -I gen_read_corpus.py
 
+With ICE_FORMAT=avro the same tables are made with Avro data and delete files (write.format.default=avro, the Java API
+writing Avro too) under <root>/avro, with its own corpus.json; sections that only make sense for Parquet (pyiceberg's
+tables, the Avro/ORC variants) are left out, plain files for add_files are Avro (spark-avro), and two tables are added
+(mixed_v2: Parquet then Avro files; codecs_v2: every Avro codec). The Parquet corpus is not touched by such a run.
+
 Out: ~/.cache/seseragi/iceberg-ref/read-corpus/{warehouse/db/<table>, expected/<table>/<case>.jsonl, corpus.json,
 gen.log}. corpus.json: per table its format version, writer, notes and cases {name, read: {kind: current | snapshot |
 timestamp | branch | tag, value}, rows, file}. A step that fails is recorded (FAILED in the log and corpus.json) and the
@@ -14,7 +19,9 @@ from pyspark.sql import SparkSession
 
 HOME = os.path.expanduser("~")
 # A neutral root: the paths in the metadata are absolute, and the tests map this prefix to their TestData folder.
-OUT = os.environ.get("ICE_CORPUS_ROOT", "/tmp/iceberg-corpus")
+FMT = os.environ.get("ICE_FORMAT", "parquet")
+assert FMT in ("parquet", "avro"), FMT
+OUT = os.environ.get("ICE_CORPUS_ROOT", "/tmp/iceberg-corpus") + ("/avro" if FMT == "avro" else "")
 WH = os.path.join(OUT, "warehouse")
 EXP = os.path.join(OUT, "expected")
 for sub in ("warehouse", "expected", "plain-parquet", "hive-parquet", "corpus.json"):  # pyiceberg/ is the other script's
@@ -26,7 +33,8 @@ spark = (SparkSession.builder.master("local[2]")
     .appName("iceberg-read-corpus")
     .config("spark.ui.enabled", "false")
     .config("spark.sql.session.timeZone", "UTC")
-    .config("spark.jars.packages", "org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0")
+    .config("spark.jars.packages", "org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0"
+            + (",org.apache.spark:spark-avro_2.13:4.1.1" if FMT == "avro" else ""))
     .config("spark.jars.ivy", os.path.join(HOME, ".ivy2.5.2"))
     .config("spark.sql.extensions", "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions")
     .config("spark.sql.catalog.local", "org.apache.iceberg.spark.SparkCatalog")
@@ -41,7 +49,7 @@ jvm = spark._jvm
 gateway = spark.sparkContext._gateway
 print("SPARK_VERSION", spark.version)
 
-corpus = {"spark": spark.version, "iceberg": "1.12.0", "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "tables": {}}
+corpus = {"spark": spark.version, "iceberg": "1.12.0", "format": FMT, "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "tables": {}}
 failures = []
 
 
@@ -127,7 +135,13 @@ def writer_factory_builder(t):
 
 
 def props(v, extra=""):
+    if FMT != "parquet":
+        extra = f"'write.format.default'='{FMT}'" + (", " + extra if extra else "")
     return f"TBLPROPERTIES ('format-version'='{v}'{', ' + extra if extra else ''})"
+
+
+# The format the Java API writes data and delete files in.
+JFMT = jvm.org.apache.iceberg.FileFormat.valueOf(FMT.upper())
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -173,10 +187,12 @@ def java_types_table(v):
     schema = jvm.org.apache.iceberg.Schema(fields)
     p = jvm.java.util.HashMap()
     p.put("format-version", str(v))
+    if FMT != "parquet":
+        p.put("write.format.default", FMT)
     t = hadoop_catalog().createTable(jvm.org.apache.iceberg.catalog.TableIdentifier.parse(f"db.{name}"), schema,
                                      jvm.org.apache.iceberg.PartitionSpec.unpartitioned(), p)
-    files = jvm.org.apache.iceberg.io.OutputFileFactory.builderFor(t, 1, 1).format(jvm.org.apache.iceberg.FileFormat.PARQUET).build()
-    factory = writer_factory_builder(t).dataFileFormat(jvm.org.apache.iceberg.FileFormat.PARQUET).build()
+    files = jvm.org.apache.iceberg.io.OutputFileFactory.builderFor(t, 1, 1).format(JFMT).build()
+    factory = writer_factory_builder(t).dataFileFormat(JFMT).build()
     writer = factory.newDataWriter(files.newOutputFile(), t.spec(), None)
     rows = [(1, "00112233-4455-6677-8899-aabbccddeeff", bytes([1, 2, 3, 4, 5]), 0),
             (2, None, None, None),
@@ -341,9 +357,9 @@ def equality_deletes(name, partitioned):
             cols.add(c)
         del_schema = schema.select(cols)
         factory = (writer_factory_builder(tbl)
-                   .deleteFileFormat(jvm.org.apache.iceberg.FileFormat.PARQUET)
+                   .deleteFileFormat(JFMT)
                    .equalityFieldIds(ids).equalityDeleteRowSchema(del_schema).build())
-        files = jvm.org.apache.iceberg.io.OutputFileFactory.builderFor(tbl, 1, int(time.time() * 1000) % 100000).format(jvm.org.apache.iceberg.FileFormat.PARQUET).build()
+        files = jvm.org.apache.iceberg.io.OutputFileFactory.builderFor(tbl, 1, int(time.time() * 1000) % 100000).format(JFMT).build()
         delta = tbl.newRowDelta()
         groups = {}
         for row in rows:
@@ -393,9 +409,9 @@ def write_eq_delete(name, columns, groups):
     for c in columns:
         cols.add(c)
     del_schema = schema.select(cols)
-    factory = (writer_factory_builder(tbl).deleteFileFormat(jvm.org.apache.iceberg.FileFormat.PARQUET)
+    factory = (writer_factory_builder(tbl).deleteFileFormat(JFMT)
                .equalityFieldIds(ids).equalityDeleteRowSchema(del_schema).build())
-    files = jvm.org.apache.iceberg.io.OutputFileFactory.builderFor(tbl, 1, int(time.time() * 1000) % 100000).format(jvm.org.apache.iceberg.FileFormat.PARQUET).build()
+    files = jvm.org.apache.iceberg.io.OutputFileFactory.builderFor(tbl, 1, int(time.time() * 1000) % 100000).format(JFMT).build()
     delta = tbl.newRowDelta()
     for spec_id, values, rows in groups:
         spec = tbl.specs().get(jvm.java.lang.Integer(spec_id))
@@ -448,17 +464,19 @@ def addfiles_part():
     src = os.path.join(OUT, "hive-parquet")
     spark.conf.set("spark.sql.parquet.outputTimestampType", "INT96")
     spark.range(0, 30).selectExpr("cast(id AS int) AS id", "concat('h', id) AS s", "cast(id % 3 AS int) AS p",
-                                  "TIMESTAMP'1999-12-31 23:59:59.999999' + make_interval(0, 0, 0, 0, cast(id AS int), 0, 0) AS ts").write.partitionBy("p").parquet(src)
+                                  "TIMESTAMP'1999-12-31 23:59:59.999999' + make_interval(0, 0, 0, 0, cast(id AS int), 0, 0) AS ts").write.partitionBy("p").format(FMT).save(src)
     t = f"local.db.{name}"
     sql(f"CREATE TABLE {t} (id int, s string, p int, ts timestamp) USING iceberg PARTITIONED BY (p) {props(2)}")
-    sql(f"CALL local.system.add_files(table => 'db.{name}', source_table => '`parquet`.`{src}`')")
+    sql(f"CALL local.system.add_files(table => 'db.{name}', source_table => '`{FMT}`.`{src}`')")
     sql(f"INSERT INTO {t} VALUES (100, 'iceberg', 1, TIMESTAMP'2024-06-01 00:00:00')")
 if step(f"{name} add_files", addfiles_part):
     step(f"{name} dump", lambda: dump(name, "current"))
 
 # pyiceberg's tables (gen_read_corpus_py.py ran first): rows read by Spark from their metadata files.
 py_tables = os.path.join(OUT, "pyiceberg", "tables.json")
-if os.path.exists(py_tables):
+if FMT != "parquet":
+    pass  # pyiceberg 0.12 writes Parquet data files only
+elif os.path.exists(py_tables):
     for t in json.load(open(py_tables)):
         name = t["name"]
         table(name, t["format_version"], "pyiceberg 0.12 (SQL catalog): " + t["notes"], writer="pyiceberg")
@@ -515,10 +533,10 @@ def namemap():
     spark.conf.set("spark.sql.parquet.outputTimestampType", "INT96")  # Spark's default for plain Parquet, set explicitly
     spark.range(0, 20).selectExpr("cast(id AS int) AS id", "concat('p', id) AS s",
                                   "named_struct('x', cast(id AS int), 'y', 'yy') AS st",
-                                  "TIMESTAMP'2024-01-01 12:00:00.123456' + make_interval(0, 0, 0, cast(id AS int), 0, 0, 0) AS ts").repartition(2).write.parquet(src)
+                                  "TIMESTAMP'2024-01-01 12:00:00.123456' + make_interval(0, 0, 0, cast(id AS int), 0, 0, 0) AS ts").repartition(2).write.format(FMT).save(src)
     t = f"local.db.{name}"
     sql(f"CREATE TABLE {t} (id int, s string, st struct<x:int, y:string>, ts timestamp) USING iceberg {props(2)}")
-    sql(f"CALL local.system.add_files(table => 'db.{name}', source_table => '`parquet`.`{src}`')")
+    sql(f"CALL local.system.add_files(table => 'db.{name}', source_table => '`{FMT}`.`{src}`')")
     sql(f"INSERT INTO {t} VALUES (100, 'iceberg', named_struct('x', 100, 'y', 'z'), TIMESTAMP'2024-06-01 00:00:00')")
     sql(f"ALTER TABLE {t} RENAME COLUMN s TO name")
     corpus["tables"][name]["properties"] = {r["key"]: r["value"] for r in sql(f"SHOW TBLPROPERTIES {t}").collect()}
@@ -559,6 +577,8 @@ variants = {
     "orcdata_v2": (2, "'write.format.default'='orc'", "data files in ORC (the kernel refuses them, friendly)"),
     "manymanifests_v2": (2, "'commit.manifest-merge.enabled'='false'", "20 appends, manifest merge off: 20 manifests"),
 }
+if FMT != "parquet":
+    del variants["avrodata_v2"], variants["orcdata_v2"]
 for name, (v, extra, notes) in variants.items():
     table(name, v, notes)
     def make():
@@ -567,6 +587,39 @@ for name, (v, extra, notes) in variants.items():
         for k in range(20 if name == "manymanifests_v2" else 2):
             sql(f"INSERT INTO {t} VALUES " + ", ".join(f"({k * 10 + i}, 'value-{k}-{i}', {i}.5)" for i in range(10)))
     if step(f"{name} make", make):
+        step(f"{name} dump", lambda: dump(name, "current"))
+
+# ----------------------------------------------------------------------------------------------------------------
+# 9. Avro corpus only: a table of Parquet and Avro data files, and every Avro codec.
+# ----------------------------------------------------------------------------------------------------------------
+if FMT == "avro":
+    name = "mixed_v2"
+    table(name, 2, "merge-on-read, bucket(2, id): rows 0-99 in Parquet files, then write.format.default=avro and rows "
+                   "100-199 in Avro files; DELETE id % 10 = 3 across both (Avro position deletes); UPDATE id 150")
+    def mixed():
+        t = f"local.db.{name}"
+        m = "'write.delete.mode'='merge-on-read', 'write.update.mode'='merge-on-read'"
+        sql(f"CREATE TABLE {t} (id int, s string, x double) USING iceberg PARTITIONED BY (bucket(2, id)) {props(2, m)}")
+        sql(f"ALTER TABLE {t} SET TBLPROPERTIES ('write.format.default'='parquet')")
+        spark.range(0, 100).selectExpr("cast(id AS int) AS id", "concat('p', id) AS s", "cast(id AS double) / 4 AS x").coalesce(1).writeTo(t).append()
+        sql(f"ALTER TABLE {t} SET TBLPROPERTIES ('write.format.default'='avro')")
+        spark.range(100, 200).selectExpr("cast(id AS int) AS id", "concat('a', id) AS s", "cast(id AS double) / 4 AS x").coalesce(1).writeTo(t).append()
+        sql(f"DELETE FROM {t} WHERE id % 10 = 3")
+        sql(f"UPDATE {t} SET s = 'updated' WHERE id = 150")
+    if step(f"{name} mixed", mixed):
+        step(f"{name} dump", lambda: dump(name, "current"))
+        for i, (sid, _) in enumerate(snapshots(name)):
+            step(f"{name} dump snapshot {i}", lambda: dump(name, f"snapshot_{i}", ("snapshot", sid)))
+
+    name = "codecs_v2"
+    table(name, 2, "one insert per write.avro.compression-codec: uncompressed, snappy, zstd, gzip (deflate)")
+    def codecs():
+        t = f"local.db.{name}"
+        sql(f"CREATE TABLE {t} (id int, s string, x double) USING iceberg {props(2)}")
+        for k, codec in enumerate(("uncompressed", "snappy", "zstd", "gzip")):
+            sql(f"ALTER TABLE {t} SET TBLPROPERTIES ('write.avro.compression-codec'='{codec}')")
+            sql(f"INSERT INTO {t} VALUES " + ", ".join(f"({k * 100 + i}, '{codec}-{i}', {i}.25)" for i in range(50)))
+    if step(f"{name} codecs", codecs):
         step(f"{name} dump", lambda: dump(name, "current"))
 
 # ----------------------------------------------------------------------------------------------------------------
