@@ -20,7 +20,7 @@ public sealed class PolarisFixture : IAsyncLifetime
 {
     // Pinned: the probe facts the tests rely on (scopes, %1F separator, prefix, paging, vended keys) are these images'.
     private const string PolarisImage = "docker.io/apache/polaris@sha256:f2a9a03f4e6ef40045c629bbd0d83d404f638e5900759438f5f4b6711a93d61c"; // 1.9.1
-    private const string MinioImage = "docker.io/minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e";
+    internal const string MinioImage = "docker.io/minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e";
     private const string MinioKey = "minioadmin";
     private const string MinioSecret = "minioadmin";
     private const string Bucket = "warehouse";

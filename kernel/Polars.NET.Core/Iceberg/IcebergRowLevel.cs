@@ -124,5 +124,5 @@ internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapsho
 
     private LazyFrameHandle Scan(IcebergKernelScan.ScanHooks hooks, string? pathColumn) =>
         IcebergKernelScan.Scan(t.Store, null, snapshot?.SnapshotId, null, null, pathColumn, path => DeltaKernelScan.Combine(t.Root, path), t.Cloud,
-            t.Location, loaded: m, hooks: hooks);
+            t.Location, loaded: m, hooks: hooks, planner: t.Planner);
 }

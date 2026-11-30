@@ -55,6 +55,7 @@
     <None Include="Python/polaris_tables.py" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Python/pyiceberg_read.py" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Python/pyiceberg_buckets.py" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures/Java/PlanningServer.java" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Spark/iceberg_path.py" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

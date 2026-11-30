@@ -1,4 +1,5 @@
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Polars.NET.Core.Delta;
 
@@ -20,6 +21,9 @@ internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, 
     public CloudArgs Cloud => cloud;
 
     public string Location => location;
+
+    /// <summary>The catalog that plans the table's scans (server-side planning); null when they are planned from the manifests.</summary>
+    public IRemotePlanner? Planner { get; init; }
 
     /// <summary>
     /// The storage the table's new files are written through: rooted at <see cref="TableLocations.Root"/>, or routing

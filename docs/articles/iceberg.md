@@ -393,7 +393,7 @@ A commit writes the next `metadata/vN.metadata.json` only if no other writer wro
 
 ## 7. REST Catalogs
 
-`IcebergRestCatalog` works with catalogs that serve the Iceberg REST catalog API (it is checked against Apache Polaris and Apache Iceberg's REST fixture). It covers the catalog's namespaces and tables, and it scans and writes tables with the storage settings and credentials the catalog vends. Vended credentials are renewed before they expire. Namespaces are given by their levels (`["sales"]`, `["sales", "eu"]`).
+`IcebergRestCatalog` works with catalogs that serve the Iceberg REST catalog API (it is checked against Apache Polaris and Apache Iceberg's REST fixture). It covers the catalog's namespaces and tables, and it scans and writes tables with the storage settings and credentials the catalog vends. Vended credentials are renewed before they expire. A catalog that plans the scans of a table itself (`scan-planning-mode` `server`) is asked to: scans, and the deletes, updates and merges of the table, send it the snapshot and the filter (the part an Iceberg expression can carry; the rest is applied to the rows read) and read the files it plans with their delete files, waiting while it plans asynchronously and fetching its plan in parts as it hands them out; credentials it vends with a plan read the files. A catalog that restricts reads (`read-restrictions`) is refused. Namespaces are given by their levels (`["sales"]`, `["sales", "eu"]`).
 
 Credentials:
 * `IcebergRestCredentials.Bearer(token)`: a token sent with every request.

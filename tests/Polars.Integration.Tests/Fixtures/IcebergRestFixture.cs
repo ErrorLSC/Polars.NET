@@ -13,7 +13,7 @@ namespace Polars.Integration.Tests.Fixtures;
 public sealed class IcebergRestFixture : IAsyncLifetime
 {
     // Pinned: the probe facts the tests rely on (separator %2E, errors, token endpoint) are this image's (built 2026-11-11).
-    private const string Image = "docker.io/apache/iceberg-rest-fixture@sha256:87acc8ab55925152fb35ce14909f3a0683abc4c5425739266d023c36d9346d8f";
+    internal const string Image = "docker.io/apache/iceberg-rest-fixture@sha256:87acc8ab55925152fb35ce14909f3a0683abc4c5425739266d023c36d9346d8f";
     private const int Port = 8181;
 
     private readonly IContainer _container;

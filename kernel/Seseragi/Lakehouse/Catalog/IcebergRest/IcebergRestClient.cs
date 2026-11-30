@@ -39,7 +39,7 @@ internal sealed record IcebergRestTable(
 {
     /// <summary>
     /// Refuses a table this client cannot read as the catalog requires: one whose reads the catalog restricts (the spec
-    /// forbids reading it without applying them), or whose scans the catalog plans itself.
+    /// forbids reading it without applying them).
     /// </summary>
     /// <exception cref="IcebergException">The table is one of those.</exception>
     public void CheckReadable()
@@ -47,10 +47,10 @@ internal sealed record IcebergRestTable(
         if (ReadRestrictions)
             throw new IcebergException($"The catalog restricts reads of {Name} (read-restrictions: a row filter or masked columns), which this "
                                        + "reader does not apply yet; the REST spec forbids reading the table without them.");
-        if (Config.TryGetValue("scan-planning-mode", out string? mode) && mode.Equals("server", StringComparison.OrdinalIgnoreCase))
-            throw new IcebergException($"The catalog plans the scans of {Name} itself (scan-planning-mode=server), which this reader does not "
-                                       + "support yet: it plans scans from the table's metadata.");
     }
+
+    /// <summary>Whether the catalog plans the table's scans itself (<c>scan-planning-mode</c> <c>server</c>: clients must ask it to).</summary>
+    public bool PlansOnServer => Config.TryGetValue("scan-planning-mode", out string? mode) && mode.Equals("server", StringComparison.OrdinalIgnoreCase);
 }
 
 /// <summary>
@@ -63,7 +63,7 @@ internal sealed record IcebergRestTable(
 /// empty <c>pageToken</c>, each with <c>pageSize</c>; servers that page only when asked to may refuse a list too long
 /// for one page otherwise (Apache Polaris with a largest page size). Thread-safe.
 /// </summary>
-internal sealed class IcebergRestClient : IDisposable
+internal sealed partial class IcebergRestClient : IDisposable
 {
     /// <summary>The separator of namespace levels in paths when the configuration names none (the unit separator).</summary>
     internal const string DefaultSeparator = "%1F";

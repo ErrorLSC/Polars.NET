@@ -1,3 +1,4 @@
+using Kaminari.Samidare.IR;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.IO;
@@ -22,6 +23,20 @@ internal sealed record SnapshotSelector(long? SnapshotId = null, string? Referen
 internal sealed record ScanTask(ContentFile File, IReadOnlyList<ContentFile> PositionDeletes, ContentFile? DeletionVector, IReadOnlyList<ContentFile> EqualityDeletes);
 
 /// <summary>
+/// The planning of a table's scans by its catalog (a REST catalog's server-side planning), in place of reading the
+/// manifests: the data files of a snapshot with the delete files that apply to each.
+/// </summary>
+internal interface IRemotePlanner
+{
+    /// <summary>
+    /// The tasks of <paramref name="snapshotId"/> that may hold a row <paramref name="filter"/> keeps (null: every one);
+    /// the filter's columns are those of the snapshot's schema when <paramref name="useSnapshotSchema"/>, else the
+    /// table's current schema.
+    /// </summary>
+    IReadOnlyList<ScanTask> Plan(TableMetadata metadata, long snapshotId, bool useSnapshotSchema, ScalarExpr? filter);
+}
+
+/// <summary>
 /// A table's rows at a snapshot: the schema they are read in and the data files with their deletes. Planning follows
 /// the spec's "Scan Planning": deleted entries left out; a deletion vector applies to the data file it references at
 /// a data sequence number no lower; a position delete file to data files of its partition (and the file it references,
@@ -33,13 +48,18 @@ internal sealed record ScanTask(ContentFile File, IReadOnlyList<ContentFile> Pos
 internal sealed class TableScan
 {
     private readonly IFileSystem _fileSystem;
+    private readonly IRemotePlanner? _remote;
+    private readonly bool _ownSchema;
     private readonly object _lock = new();
     private readonly Dictionary<string, ContentFile[]> _entries = new(StringComparer.Ordinal);
     private IReadOnlyList<ScanTask>? _all;
 
-    private TableScan(IFileSystem fileSystem, TableMetadata metadata, Snapshot? snapshot, IcebergSchema schema, IReadOnlyList<ManifestFile> manifests)
+    private TableScan(IFileSystem fileSystem, TableMetadata metadata, Snapshot? snapshot, IcebergSchema schema, IReadOnlyList<ManifestFile> manifests,
+        IRemotePlanner? remote = null, bool ownSchema = false)
     {
         _fileSystem = fileSystem;
+        _remote = remote;
+        _ownSchema = ownSchema;
         Metadata = metadata;
         Snapshot = snapshot;
         Schema = schema;
@@ -57,7 +77,7 @@ internal sealed class TableScan
     /// </summary>
     public IcebergSchema Schema { get; }
 
-    /// <summary>The snapshot's manifests (data and delete manifests), as its manifest list names them.</summary>
+    /// <summary>The snapshot's manifests (data and delete manifests), as its manifest list names them; none when the catalog plans the scan.</summary>
     public IReadOnlyList<ManifestFile> Manifests { get; }
 
     /// <summary>Every data file with its deletes (every manifest read the first time).</summary>
@@ -70,30 +90,36 @@ internal sealed class TableScan
             {
                 if (_all is { } all) return all;
             }
-            IReadOnlyList<ScanTask> tasks = TasksFor(null).Tasks;
+            IReadOnlyList<ScanTask> tasks = TasksFor(null, null).Tasks;
             lock (_lock) return _all ??= tasks;
         }
     }
 
-    /// <summary>The scan of the snapshot <paramref name="selector"/> picks (its manifest list read, not its manifests).</summary>
+    /// <summary>
+    /// The scan of the snapshot <paramref name="selector"/> picks (its manifest list read, not its manifests); with
+    /// <paramref name="remote"/>, planned by the catalog (no manifest read).
+    /// </summary>
     /// <exception cref="IcebergException">The snapshot does not exist, or its manifest list cannot be read.</exception>
-    public static TableScan Plan(IFileSystem fileSystem, TableMetadata metadata, SnapshotSelector? selector = null)
+    public static TableScan Plan(IFileSystem fileSystem, TableMetadata metadata, SnapshotSelector? selector = null, IRemotePlanner? remote = null)
     {
         selector ??= SnapshotSelector.Current;
         (Snapshot? snapshot, bool ownSchema) = Choose(metadata, selector);
         IcebergSchema schema = ownSchema && snapshot?.SchemaId is int id ? metadata.Schema(id) : metadata.CurrentSchema;
         if (snapshot is null) return new TableScan(fileSystem, metadata, null, schema, []);
+        if (remote is not null) return new TableScan(fileSystem, metadata, snapshot, schema, [], remote, ownSchema);
         return new TableScan(fileSystem, metadata, snapshot, schema, [.. ManifestsOf(fileSystem, snapshot)]);
     }
 
     /// <summary>
     /// The data files with their deletes that may hold a row the filter of <paramref name="skipping"/> keeps (null:
     /// every one): the manifests its partition values may match read (once each), their data files that may match
-    /// kept, the deletes of the manifests read assigned. Also tells how many manifests that took.
+    /// kept, the deletes of the manifests read assigned. Also tells how many manifests that took. A scan the catalog
+    /// plans asks it with <paramref name="filter"/> (null: every file; no manifest read).
     /// </summary>
-    /// <exception cref="IcebergException">A manifest cannot be read.</exception>
-    public (IReadOnlyList<ScanTask> Tasks, int ManifestsRead) TasksFor(DataFileSkipping? skipping)
+    /// <exception cref="IcebergException">A manifest cannot be read, or the catalog's planning failed.</exception>
+    public (IReadOnlyList<ScanTask> Tasks, int ManifestsRead) TasksFor(DataFileSkipping? skipping, ScalarExpr? filter)
     {
+        if (_remote is not null) return (Snapshot is null ? [] : _remote.Plan(Metadata, Snapshot.SnapshotId, _ownSchema, filter), 0);
         List<ContentFile> data = [], deletes = [];
         int read = 0;
         foreach (ManifestFile manifest in Manifests)
@@ -114,6 +140,7 @@ internal sealed class TableScan
     /// <exception cref="IcebergException">A manifest cannot be read.</exception>
     public ContentFile? FirstDataFile()
     {
+        if (_remote is not null) return Tasks.Count > 0 ? Tasks[0].File : null;
         foreach (ManifestFile manifest in Manifests)
         {
             if (manifest.Content != ManifestContent.Data) continue;

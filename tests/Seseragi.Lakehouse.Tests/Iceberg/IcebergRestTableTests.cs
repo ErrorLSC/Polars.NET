@@ -118,13 +118,17 @@ public class IcebergRestTableTests
     }
 
     [Fact]
-    public void Empty_restrictions_restrict_nothing_and_server_planning_is_refused()
+    public void Empty_restrictions_restrict_nothing_and_server_planning_is_told()
     {
         var (empty, _) = Make(Table(""", "read-restrictions": {"required-column-projections": []}"""));
-        empty.LoadTable(["sales"], "orders").CheckReadable();
+        IcebergRestTable plain = empty.LoadTable(["sales"], "orders");
+        plain.CheckReadable();
+        Assert.False(plain.PlansOnServer);
 
-        var (planned, _) = Make(Table().Replace("\"client.region\": \"eu-west-1\"", "\"scan-planning-mode\": \"server\"", StringComparison.Ordinal));
-        Assert.Contains("scan-planning-mode=server", Assert.Throws<IcebergException>(planned.LoadTable(["sales"], "orders").CheckReadable).Message);
+        var (planned, _) = Make(Table().Replace("\"client.region\": \"eu-west-1\"", "\"scan-planning-mode\": \"Server\"", StringComparison.Ordinal));
+        IcebergRestTable table = planned.LoadTable(["sales"], "orders");
+        table.CheckReadable();
+        Assert.True(table.PlansOnServer);
     }
 
     [Fact]

@@ -65,10 +65,11 @@ public static class IcebergKernelScan
     /// <param name="loaded">The table's metadata when it is already at hand (a catalog sent it); null to read
     /// <paramref name="metadataFile"/> (or find the current one).</param>
     /// <param name="hooks">Row-level operations: the data files a run may read, and what it planned.</param>
+    /// <param name="planner">The catalog that plans the table's scans (server-side planning); null to plan them from the manifests.</param>
     internal static LazyFrameHandle Scan(
         IFileSystem fileSystem, string? metadataFile, long? snapshotId, string? reference, DateTimeOffset? asOf,
         string? includePathColumn, Func<string, string> resolve, CloudArgs cloud, string shown, Action<ScanReport>? reports = null,
-        IDisposable? owner = null, TableMetadata? loaded = null, ScanHooks? hooks = null)
+        IDisposable? owner = null, TableMetadata? loaded = null, ScanHooks? hooks = null, IRemotePlanner? planner = null)
     {
         DeltaKernelScan.ManagedStorage? storage = null;
         IDisposable? probe = null;
@@ -79,7 +80,7 @@ public static class IcebergKernelScan
             CheckOptions(snapshotId, reference, asOf, includePathColumn);
             TableMetadata metadata = loaded ?? MetadataFiles.Load(fileSystem, metadataFile).Metadata;
             // The snapshot and its manifest list: the manifests are read as runs need them.
-            TableScan scan = TableScan.Plan(fileSystem, metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds()));
+            TableScan scan = TableScan.Plan(fileSystem, metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds()), planner);
             // The data files (and delete files) are read through a store of the bucket (or container) of each, opened as
             // they come (the first data file's, or the table location's, tells local files from buckets).
             ContentFile? first = scan.FirstDataFile();
@@ -224,7 +225,7 @@ public static class IcebergKernelScan
             // The data files that may hold a row the engine's filter keeps: of the manifests whose partition summaries
             // may match, those whose partition values and metrics may.
             DataFileSkipping? skipping = run.Filter is { } filter ? DataFileSkipping.Create(scan.Metadata, scan.Schema, filter) : null;
-            (IReadOnlyList<ScanTask> tasks, int manifests) = scan.TasksFor(skipping);
+            (IReadOnlyList<ScanTask> tasks, int manifests) = scan.TasksFor(skipping, run.Filter);
             if (hooks?.OnlyFiles is { } only) tasks = [.. tasks.Where(t => only.Contains(t.File.FilePath))];
             reports?.Invoke(new ScanReport(tasks.Count, manifests, run.Filter));
             hooks?.Planned?.Invoke(tasks, run.Filter);

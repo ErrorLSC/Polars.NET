@@ -6,6 +6,7 @@ using Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Kaminari.Seseragi.Lakehouse.Storage;
 using Polars.NET.Core.Delta;
@@ -116,8 +117,8 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// <see cref="IcebergKernelScan.Scan(string, long?, string?, DateTimeOffset?, string?, CloudArgs?)"/> reads a table at a path.
     /// </summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
-    /// <exception cref="IcebergException">The table cannot be read (restricted reads, server-side planning, remote
-    /// signing, a snapshot it lacks, a file it cannot read).</exception>
+    /// <exception cref="IcebergException">The table cannot be read (restricted reads, remote signing, a snapshot it
+    /// lacks, a file it cannot read, a scan the catalog failed to plan).</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
     public LazyFrameHandle Scan(string[] ns, string table, long? snapshotId, string? reference, DateTimeOffset? asOf, string? includePathColumn,
         CloudArgs? cloud)
@@ -129,11 +130,21 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         string chosenFor = loaded.MetadataLocation ?? loaded.Metadata.Location;
         IcebergFileIO.Storage storage = IcebergFileIO.For(loaded.Config, loaded.StorageCredentials, chosenFor, loaded.Name);
 
-        cloud = Options(cloud, storage, location, vended => Renewable(ns, table, loaded.Metadata.Location, chosenFor, loaded.Name, vended));
+        // A table whose catalog plans its scans: the plan of every file asked for first (the scan reads its first file to
+        // learn its rows' layout), its credentials those of the files when the table came with none.
+        ServerPlanning? planning = loaded.PlansOnServer ? new ServerPlanning(_client, ns, table, loaded, chosenFor) : null;
+        if (planning is not null)
+        {
+            (Snapshot? snapshot, bool ownSchema) = TableScan.Choose(loaded.Metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds()));
+            if (snapshot is not null) planning.Planner.Plan(loaded.Metadata, snapshot.SnapshotId, ownSchema, null);
+            if (storage.Credentials is null && planning.First is { } first) storage = IcebergFileIO.For(loaded.Config, first, chosenFor, loaded.Name);
+        }
+
+        cloud = Options(cloud, storage, location, vended => Bound(planning, Renewable(ns, table, loaded.Metadata.Location, chosenFor, loaded.Name, vended)));
 
         IFileSystem fileSystem = location.Contains("://", StringComparison.Ordinal) ? new ObjectStoreFileSystem(location, cloud) : new LocalFileSystem(location);
         return IcebergKernelScan.Scan(fileSystem, loaded.MetadataLocation, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, loaded.Name,
-            owner: fileSystem as IDisposable, loaded: loaded.Metadata);
+            owner: fileSystem as IDisposable, loaded: loaded.Metadata, planner: planning?.Planner);
 
         string Resolve(string path) => DeltaKernelScan.Combine(location, path);
     }
@@ -356,15 +367,66 @@ public sealed class IcebergRestCatalogHandle : IDisposable
             + "catalog lets this principal read the table but not write it. Ask for the privilege to write its data (Apache Polaris: "
             + "TABLE_WRITE_DATA, on the table, its namespace or the catalog).", e);
 
-    /// <summary>The storage of a table's files, with the settings and credentials the catalog sent with it (renewed through it).</summary>
+    /// <summary>
+    /// The storage of a table's files, with the settings and credentials the catalog sent with it (renewed through it);
+    /// the scans of a table whose catalog plans them planned by it.
+    /// </summary>
     private IcebergTableFiles Files(string[] ns, string table, IcebergRestTable loaded, CloudArgs? cloud)
     {
         string location = DeltaKernelScan.Combine("", loaded.Metadata.Location);
         string chosenFor = loaded.MetadataLocation ?? loaded.Metadata.Location;
         IcebergFileIO.Storage storage = IcebergFileIO.For(loaded.Config, loaded.StorageCredentials, chosenFor, loaded.Name);
-        CloudArgs options = Options(cloud, storage, location, vended => Renewable(ns, table, loaded.Metadata.Location, chosenFor, loaded.Name, vended));
+        ServerPlanning? planning = loaded.PlansOnServer ? new ServerPlanning(_client, ns, table, loaded, chosenFor) : null;
+        CloudArgs options = Options(cloud, storage, location, vended => Bound(planning, Renewable(ns, table, loaded.Metadata.Location, chosenFor, loaded.Name, vended)));
         (IWritableFileSystem store, string root) = TableStorage.Open(location, options);
-        return new IcebergTableFiles(store, root, options, loaded.Name);
+        return new IcebergTableFiles(store, root, options, loaded.Name) { Planner = planning?.Planner };
+    }
+
+    private static ulong Bound(ServerPlanning? planning, ulong source)
+    {
+        planning?.Bind(source);
+        return source;
+    }
+
+    /// <summary>
+    /// The planning of a table's scans by its catalog: credentials the catalog vends with its plans go to the table's
+    /// renewable credentials once they are made (<see cref="Bind"/>); those of the plans before are kept (<see cref="First"/>).
+    /// </summary>
+    private sealed class ServerPlanning
+    {
+        private readonly object _lock = new();
+        private readonly IcebergRestTable _loaded;
+        private readonly string _chosenFor;
+        private ulong? _source;
+
+        public ServerPlanning(IcebergRestClient client, string[] ns, string table, IcebergRestTable loaded, string chosenFor)
+        {
+            _loaded = loaded;
+            _chosenFor = chosenFor;
+            Planner = new IcebergRestPlanner(client, ns, table, Offered);
+        }
+
+        public IcebergRestPlanner Planner { get; }
+
+        /// <summary>The credentials of the first plan that vended some, before the table's renewable credentials were made.</summary>
+        public IcebergStorageCredential[]? First { get; private set; }
+
+        public void Bind(ulong source)
+        {
+            lock (_lock) _source = source;
+        }
+
+        private void Offered(IcebergStorageCredential[] credentials)
+        {
+            ulong? source;
+            lock (_lock)
+            {
+                source = _source;
+                if (source is null) First ??= credentials;
+            }
+            if (source is ulong id && IcebergFileIO.For(_loaded.Config, credentials, _chosenFor, _loaded.Name).Credentials is { } vended)
+                HostCredentials.Get(id).Offer(vended);
+        }
     }
 
     /// <summary>
