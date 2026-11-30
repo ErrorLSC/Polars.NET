@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
+using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
 using System.Text;
 using Apache.Arrow;
@@ -84,6 +86,9 @@ public sealed record AvroReadOptions
     /// gains nothing.
     /// </summary>
     public int MaxDegreeOfParallelism { get; init; } = 1;
+
+    /// <summary>The threads <see cref="MaxDegreeOfParallelism"/> stands for (-1: one per processor).</summary>
+    internal int Threads => MaxDegreeOfParallelism == -1 ? Environment.ProcessorCount : MaxDegreeOfParallelism;
 }
 
 /// <summary>
@@ -98,7 +103,8 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
 
     private readonly Stream _stream;
     private readonly bool _leaveOpen;
-    private readonly AvroReadOptions _options;
+    private AvroReadOptions _options; // a typed reader's are chosen once the header tells the file's columns
+    private readonly Func<Schema, AvroReadOptions>? _choose;
     private readonly byte[] _sync = new byte[SyncSize];
 
     // Buffered input in native memory. A block (raw) always sits contiguously in _io while it is being decoded.
@@ -129,10 +135,11 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
     private RawBlock? _pendingBlock;
     private long _rowsScheduled;
 
-    private AvroReader(Stream stream, AvroReadOptions options)
+    private AvroReader(Stream stream, AvroReadOptions options, Func<Schema, AvroReadOptions>? choose = null)
     {
         _stream = stream;
         _options = options;
+        _choose = choose;
         _leaveOpen = options.LeaveOpen;
         if (options.BatchSize <= 0) throw new ArgumentOutOfRangeException(nameof(options), "BatchSize must be positive.");
         if (options.MaxRows < 0) throw new ArgumentOutOfRangeException(nameof(options), "MaxRows must not be negative.");
@@ -185,19 +192,66 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
         OpenAsync(OpenFile(path), (options ?? new()) with { LeaveOpen = false }, cancellationToken);
 
     /// <summary>Opens an Avro stream and reads its header.</summary>
-    public static async Task<AvroReader> OpenAsync(Stream stream, AvroReadOptions? options = null, CancellationToken cancellationToken = default)
+    public static Task<AvroReader> OpenAsync(Stream stream, AvroReadOptions? options = null, CancellationToken cancellationToken = default) =>
+        OpenCoreAsync(stream, options ?? new(), null, true, cancellationToken).AsTask();
+
+    /// <summary>
+    /// Opens an Avro stream and reads its header; with <paramref name="choose"/>, the options read with are what it makes
+    /// of the file's columns (all of them, as the options' reader schema resolves them): a typed reader's columns and filter.
+    /// </summary>
+    internal static async ValueTask<AvroReader> OpenCoreAsync(Stream stream, AvroReadOptions options, Func<Schema, AvroReadOptions>? choose, bool useAsync,
+        CancellationToken ct)
     {
-        var reader = new AvroReader(stream, options ?? new());
+        AvroReader reader;
         try
         {
-            await reader.ReadHeaderAsync(true, cancellationToken).ConfigureAwait(false);
+            reader = new AvroReader(stream, options, choose);
+        }
+        catch
+        {
+            if (!options.LeaveOpen) stream.Dispose(); // options refused: the stream (a file opened for a path) is not kept
+            throw;
+        }
+        try
+        {
+            await reader.ReadHeaderAsync(useAsync, ct).ConfigureAwait(false);
             return reader;
         }
         catch
         {
-            await reader.DisposeAsync().ConfigureAwait(false);
+            if (useAsync) await reader.DisposeAsync().ConfigureAwait(false);
+            else reader.Dispose();
             throw;
         }
+    }
+
+    /// <summary>The file of <paramref name="path"/>, opened for reading (internal: typed readers open it too).</summary>
+    internal static Stream OpenPath(string path) => OpenFile(path);
+
+    /// <summary>Reads the records of the file at <paramref name="path"/> as rows of <typeparamref name="T"/> (see <see cref="AvroReader{T}"/>).</summary>
+    /// <inheritdoc cref="AvroReader{T}.Open(string, Expression{Func{T, bool}}?, AvroReadOptions?)" path="/exception"/>
+    public static List<T> ReadList<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, Expression<Func<T, bool>>? where = null,
+        AvroReadOptions? options = null)
+    {
+        using AvroReader<T> reader = AvroReader<T>.Open(path, where, options);
+        return reader.ReadList();
+    }
+
+    /// <summary>Reads the records of a stream (from its position) as rows of <typeparamref name="T"/>; the stream is disposed after unless <see cref="AvroReadOptions.LeaveOpen"/>.</summary>
+    /// <inheritdoc cref="AvroReader{T}.Open(string, Expression{Func{T, bool}}?, AvroReadOptions?)" path="/exception"/>
+    public static List<T> ReadList<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, Expression<Func<T, bool>>? where = null,
+        AvroReadOptions? options = null)
+    {
+        using AvroReader<T> reader = AvroReader<T>.Open(stream, where, options);
+        return reader.ReadList();
+    }
+
+    /// <inheritdoc cref="ReadList{T}(string, Expression{Func{T, bool}}?, AvroReadOptions?)"/>
+    public static async Task<List<T>> ReadListAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path,
+        Expression<Func<T, bool>>? where = null, AvroReadOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        await using AvroReader<T> reader = await AvroReader<T>.OpenAsync(path, where, options, cancellationToken).ConfigureAwait(false);
+        return await reader.ReadListAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Opens an Avro file and reads its header synchronously.</summary>
@@ -209,20 +263,8 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
         Open(new RandomAccessStream(new MemoryRandomAccess(bytes), 0), (options ?? new()) with { LeaveOpen = false });
 
     /// <summary>Opens an Avro stream and reads its header synchronously.</summary>
-    public static AvroReader Open(Stream stream, AvroReadOptions? options = null)
-    {
-        var reader = new AvroReader(stream, options ?? new());
-        try
-        {
-            reader.ReadHeaderAsync(false, default).AsTask().GetAwaiter().GetResult();
-            return reader;
-        }
-        catch
-        {
-            reader.Dispose();
-            throw;
-        }
-    }
+    public static AvroReader Open(Stream stream, AvroReadOptions? options = null) =>
+        OpenCoreAsync(stream, options ?? new(), null, false, default).AsTask().GetAwaiter().GetResult();
 
     private static FileStream OpenFile(string path) =>
         new(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.Asynchronous | FileOptions.SequentialScan);
@@ -329,6 +371,15 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
         _schemaBytes = schemaBytes;
         _codec = AvroCodec.ForName(metadata.TryGetValue("avro.codec", out var codec) ? Encoding.UTF8.GetString(codec) : null);
         var options = _options;
+        if (_choose is not null)
+        {
+            // Every column (resolved by the reader schema when there is one), then the options it makes of them.
+            AvroReadOptions all = options with { Columns = null, ColumnIndices = null, Filter = null, FilterRows = false };
+            PreparedRead whole = all.Cache is { } wholeCache
+                ? wholeCache.GetOrAdd(schemaBytes, all, () => Prepare(ParseWriterSchema(schemaBytes), all))
+                : Prepare(ParseWriterSchema(schemaBytes), all);
+            _options = options = _choose(whole.Schema);
+        }
         PreparedRead prepared = options.Cache is { } cache
             ? cache.GetOrAdd(schemaBytes, options, () => Prepare(ParseWriterSchema(schemaBytes), options))
             : Prepare(ParseWriterSchema(schemaBytes), options);

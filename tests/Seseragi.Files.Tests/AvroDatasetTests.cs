@@ -226,6 +226,9 @@ public sealed class AvroDatasetTests : IDisposable
         Assert.Equal(500, result.Files.Sum(f => f.Rows));
         List<Reading> north = AvroDataset.ReadList<Reading>(root, r => r.Site == "north" && r.Id < 100);
         Assert.Equal([.. rows.Where(r => r.Site == "north" && r.Id < 100)], [.. north.OrderBy(r => r.Id)]);
+        // One thread per processor (-1) turns batches into rows side by side too.
+        List<Reading> all = AvroDataset.ReadList<Reading>(root, readOptions: new AvroReadOptions { MaxDegreeOfParallelism = -1 });
+        Assert.Equal([.. rows], [.. all.OrderBy(r => r.Id)]);
     }
 
     [Fact]

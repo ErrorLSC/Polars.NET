@@ -6,8 +6,10 @@ Run: JAVA_HOME=$HOME/.local/jdk-21 ~/.cache/seseragi/iceberg-spark41-venv/bin/py
 
 With ICE_FORMAT=avro the same tables are made with Avro data and delete files (write.format.default=avro, the Java API
 writing Avro too) under <root>/avro, with its own corpus.json; sections that only make sense for Parquet (pyiceberg's
-tables, the Avro/ORC variants) are left out, plain files for add_files are Avro (spark-avro), and two tables are added
-(mixed_v2: Parquet then Avro files; codecs_v2: every Avro codec). The Parquet corpus is not touched by such a run.
+tables, the Avro/ORC variants) are left out, plain files for add_files are Avro (spark-avro), and three tables are added
+(mixed_v2: Parquet then Avro files; codecs_v2: every Avro codec; pqdel_avro_v2: Parquet delete files on Avro data). The
+Parquet corpus is not touched by such a run. ICE_ONLY=pqdel_avro_v2 (with ICE_FORMAT=avro) makes that table alone, its
+corpus.json holding only it: its entry is merged into the corpus's by hand.
 
 Out: ~/.cache/seseragi/iceberg-ref/read-corpus/{warehouse/db/<table>, expected/<table>/<case>.jsonl, corpus.json,
 gen.log}. corpus.json: per table its format version, writer, notes and cases {name, read: {kind: current | snapshot |
@@ -142,6 +144,104 @@ def props(v, extra=""):
 
 # The format the Java API writes data and delete files in.
 JFMT = jvm.org.apache.iceberg.FileFormat.valueOf(FMT.upper())
+
+
+def write_eq_delete(name, columns, groups, fmt=None):
+    """Equality-delete files committed in one row delta: groups of (spec id, partition values tuple or None, rows); in
+    the corpus's format unless <fmt> (a Java FileFormat) is given."""
+    fmt = fmt or JFMT
+    tbl = load(name)
+    schema = tbl.schema()
+    ids = gateway.new_array(jvm.int, len(columns))
+    for j, c in enumerate(columns):
+        ids[j] = schema.findField(c).fieldId()
+    cols = jvm.java.util.ArrayList()
+    for c in columns:
+        cols.add(c)
+    del_schema = schema.select(cols)
+    factory = (writer_factory_builder(tbl).deleteFileFormat(fmt)
+               .equalityFieldIds(ids).equalityDeleteRowSchema(del_schema).build())
+    files = jvm.org.apache.iceberg.io.OutputFileFactory.builderFor(tbl, 1, int(time.time() * 1000) % 100000).format(fmt).build()
+    delta = tbl.newRowDelta()
+    for spec_id, values, rows in groups:
+        spec = tbl.specs().get(jvm.java.lang.Integer(spec_id))
+        if values is None:
+            part = None
+            w = factory.newEqualityDeleteWriter(files.newOutputFile(), spec, None)
+        else:
+            part = jvm.org.apache.iceberg.data.GenericRecord.create(spec.partitionType())
+            for j, v in enumerate(values):
+                part.set(j, jvm.java.lang.Integer(v))
+            w = factory.newEqualityDeleteWriter(files.newOutputFile(spec, part), spec, part)
+        for row in rows:
+            r = jvm.org.apache.iceberg.data.GenericRecord.create(del_schema)
+            for c in columns:
+                value = row[c]
+                r.setField(c, None if value is None else (jvm.java.lang.Integer(value) if isinstance(value, int) else value))
+            w.write(r)
+        w.close()
+        delta.addDeletes(w.toDeleteFile())
+    delta.commit()
+
+
+def bucket(value, n):
+    return (jvm.org.apache.iceberg.util.BucketUtil.hash(value) & 0x7FFFFFFF) % n
+
+
+def finish():
+    """Hadoop's checksum files left out (not part of a table); corpus.json written; Spark stopped."""
+    for dirpath, _, filenames in os.walk(OUT):
+        for fn in filenames:
+            if fn.endswith(".crc"):
+                os.remove(os.path.join(dirpath, fn))
+    corpus["root"] = OUT
+    with open(os.path.join(OUT, "corpus.json"), "w") as f:
+        corpus["failures"] = failures
+        json.dump(corpus, f, indent=1)
+    print("TABLES", len(corpus["tables"]), "FAILURES", len(failures))
+    for x in failures:
+        print("  ", x["step"], "::", x["error"][:200])
+    spark.stop()
+
+
+def parquet_deletes_on_avro():
+    """Avro corpus: Avro data files with PARQUET delete files (write.delete.format.default=parquet): position deletes
+    from a merge-on-read DELETE and UPDATE, equality deletes (Java API) written as Parquet; the formats are checked."""
+    name = "pqdel_avro_v2"
+    table(name, 2, "write.format.default=avro, write.delete.format.default=parquet, merge-on-read, bucket(2, id): rows "
+                   "0-199 in Avro files; DELETE id % 10 = 3 and UPDATE id 150 (Parquet position deletes); equality "
+                   "deletes id = 77 and s = 's42' (Java API, Parquet)", writer="spark+java")
+    def deletes():
+        t = f"local.db.{name}"
+        m = ("'write.delete.mode'='merge-on-read', 'write.update.mode'='merge-on-read', "
+             "'write.delete.format.default'='parquet'")
+        sql(f"CREATE TABLE {t} (id int, s string, k int) USING iceberg PARTITIONED BY (bucket(2, id)) {props(2, m)}")
+        spark.range(0, 200).selectExpr("cast(id AS int) AS id", "concat('s', id) AS s", "cast(id % 5 AS int) AS k") \
+            .coalesce(1).writeTo(t).append()
+        sql(f"DELETE FROM {t} WHERE id % 10 = 3")
+        sql(f"UPDATE {t} SET s = 'updated' WHERE id = 150")
+        parquet = jvm.org.apache.iceberg.FileFormat.PARQUET
+        write_eq_delete(name, ["id"], [(0, (bucket(77, 2),), [{"id": 77}])], parquet)
+        write_eq_delete(name, ["s"], [(0, (b,), [{"s": "s42"}]) for b in (0, 1)], parquet)
+        # The formats this table is for: Avro data, Parquet deletes (position and equality).
+        data = {r[0] for r in sql(f"SELECT DISTINCT file_format FROM {t}.data_files").collect()}
+        dels = {(r[0], r[1]) for r in sql(f"SELECT DISTINCT content, file_format FROM {t}.delete_files").collect()}
+        assert data == {"AVRO"}, data
+        assert dels == {(1, "PARQUET"), (2, "PARQUET")}, dels
+    if step(f"{name} deletes", deletes):
+        step(f"{name} dump", lambda: dump(name, "current"))
+        for i, (sid, _) in enumerate(snapshots(name)):
+            step(f"{name} dump snapshot {i}", lambda: dump(name, f"snapshot_{i}", ("snapshot", sid)))
+
+
+# ICE_ONLY=pqdel_avro_v2 (with ICE_FORMAT=avro): that table alone, its corpus.json holding only it (merged by hand into
+# the corpus: the other tables are not made again).
+ONLY = os.environ.get("ICE_ONLY")
+if ONLY:
+    assert FMT == "avro" and ONLY == "pqdel_avro_v2", (FMT, ONLY)
+    parquet_deletes_on_avro()
+    finish()
+    raise SystemExit(0)
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -398,45 +498,6 @@ for name, partitioned in (("eqdel_v2", False), ("eqdel_part_v2", True)):
         for i, (sid, _) in enumerate(snapshots(name)):
             step(f"{name} dump snapshot {i}", lambda: dump(name, f"snapshot_{i}", ("snapshot", sid), order="id, s"))
 
-def write_eq_delete(name, columns, groups):
-    """Equality-delete files committed in one row delta: groups of (spec id, partition values tuple or None, rows)."""
-    tbl = load(name)
-    schema = tbl.schema()
-    ids = gateway.new_array(jvm.int, len(columns))
-    for j, c in enumerate(columns):
-        ids[j] = schema.findField(c).fieldId()
-    cols = jvm.java.util.ArrayList()
-    for c in columns:
-        cols.add(c)
-    del_schema = schema.select(cols)
-    factory = (writer_factory_builder(tbl).deleteFileFormat(JFMT)
-               .equalityFieldIds(ids).equalityDeleteRowSchema(del_schema).build())
-    files = jvm.org.apache.iceberg.io.OutputFileFactory.builderFor(tbl, 1, int(time.time() * 1000) % 100000).format(JFMT).build()
-    delta = tbl.newRowDelta()
-    for spec_id, values, rows in groups:
-        spec = tbl.specs().get(jvm.java.lang.Integer(spec_id))
-        if values is None:
-            part = None
-            w = factory.newEqualityDeleteWriter(files.newOutputFile(), spec, None)
-        else:
-            part = jvm.org.apache.iceberg.data.GenericRecord.create(spec.partitionType())
-            for j, v in enumerate(values):
-                part.set(j, jvm.java.lang.Integer(v))
-            w = factory.newEqualityDeleteWriter(files.newOutputFile(spec, part), spec, part)
-        for row in rows:
-            r = jvm.org.apache.iceberg.data.GenericRecord.create(del_schema)
-            for c in columns:
-                value = row[c]
-                r.setField(c, None if value is None else (jvm.java.lang.Integer(value) if isinstance(value, int) else value))
-            w.write(r)
-        w.close()
-        delta.addDeletes(w.toDeleteFile())
-    delta.commit()
-
-
-def bucket(value, n):
-    return (jvm.org.apache.iceberg.util.BucketUtil.hash(value) & 0x7FFFFFFF) % n
-
 
 name = "del_evolved_v2"
 table(name, 2, "merge-on-read; bucket(2, id) for rows 0-99 (spec 0), then + identity(n) for rows 100-199 (spec 1); "
@@ -590,7 +651,7 @@ for name, (v, extra, notes) in variants.items():
         step(f"{name} dump", lambda: dump(name, "current"))
 
 # ----------------------------------------------------------------------------------------------------------------
-# 9. Avro corpus only: a table of Parquet and Avro data files, and every Avro codec.
+# 9. Avro corpus only: a table of Parquet and Avro data files, every Avro codec, Parquet deletes on Avro data.
 # ----------------------------------------------------------------------------------------------------------------
 if FMT == "avro":
     name = "mixed_v2"
@@ -622,17 +683,7 @@ if FMT == "avro":
     if step(f"{name} codecs", codecs):
         step(f"{name} dump", lambda: dump(name, "current"))
 
+    parquet_deletes_on_avro()
+
 # ----------------------------------------------------------------------------------------------------------------
-# Hadoop's checksum files are not part of a table.
-for dirpath, _, filenames in os.walk(OUT):
-    for fn in filenames:
-        if fn.endswith(".crc"):
-            os.remove(os.path.join(dirpath, fn))
-corpus["root"] = OUT
-with open(os.path.join(OUT, "corpus.json"), "w") as f:
-    corpus["failures"] = failures
-    json.dump(corpus, f, indent=1)
-print("TABLES", len(corpus["tables"]), "FAILURES", len(failures))
-for x in failures:
-    print("  ", x["step"], "::", x["error"][:200])
-spark.stop()
+finish()

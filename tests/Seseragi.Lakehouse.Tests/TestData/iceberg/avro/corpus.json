@@ -1708,6 +1708,96 @@
      ]
     }
    ]
+  },
+  "pqdel_avro_v2": {
+   "format_version": 2,
+   "writer": "spark+java",
+   "notes": "write.format.default=avro, write.delete.format.default=parquet, merge-on-read, bucket(2, id): rows 0-199 in Avro files; DELETE id % 10 = 3 and UPDATE id 150 (Parquet position deletes); equality deletes id = 77 and s = 's42' (Java API, Parquet)",
+   "cases": [
+    {
+     "name": "current",
+     "read": {
+      "kind": "current"
+     },
+     "rows": 178,
+     "file": "expected/pqdel_avro_v2/current.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    },
+    {
+     "name": "snapshot_0",
+     "read": {
+      "kind": "snapshot",
+      "value": 8908179937553640242
+     },
+     "rows": 200,
+     "file": "expected/pqdel_avro_v2/snapshot_0.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    },
+    {
+     "name": "snapshot_1",
+     "read": {
+      "kind": "snapshot",
+      "value": 1748254725966943709
+     },
+     "rows": 180,
+     "file": "expected/pqdel_avro_v2/snapshot_1.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    },
+    {
+     "name": "snapshot_2",
+     "read": {
+      "kind": "snapshot",
+      "value": 4135455152535655344
+     },
+     "rows": 180,
+     "file": "expected/pqdel_avro_v2/snapshot_2.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    },
+    {
+     "name": "snapshot_3",
+     "read": {
+      "kind": "snapshot",
+      "value": 6142067758711889267
+     },
+     "rows": 179,
+     "file": "expected/pqdel_avro_v2/snapshot_3.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    },
+    {
+     "name": "snapshot_4",
+     "read": {
+      "kind": "snapshot",
+      "value": 1375717165000980066
+     },
+     "rows": 178,
+     "file": "expected/pqdel_avro_v2/snapshot_4.jsonl",
+     "columns": [
+      "id",
+      "s",
+      "k"
+     ]
+    }
+   ]
   }
  },
  "root": "/tmp/iceberg-corpus/avro",

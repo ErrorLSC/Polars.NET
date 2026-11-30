@@ -744,6 +744,13 @@ share the parsed writer schema, the projection, the Arrow schema and the resolut
 metadata. By default the Avro schema is mapped from the Arrow schema; with `WriterSchema` the file is written as
 exactly the given Avro schema (record names, defaults, field ids, encodings).
 
+**Typed rows** (`AvroReader<T>` of a path, a stream or memory; `AvroReader.ReadList<T>` / `ReadListAsync<T>`;
+`AvroWriter<T>`, `AvroWriter.WriteRows<T>` / `WriteRowsAsync<T>`): as the other formats' typed API: members mapped by
+name (ignoring case when none matches exactly) over the file's columns (as a reader schema resolves them), only those
+decoded; the `where` predicate translated by Samidare and evaluated by the reader as it decodes (the rest on the rows);
+a file's rows read once (it is read front to back). Rows written in batches of 16 Ki rows as `ArrowRowBuilder<T>` lays
+them out, a given `WriterSchema` matched by name or field id; a failed write to a path deletes the file.
+
 **Datasets** (`AvroDataset`, `AvroDatasetOptions`, `AvroDatasetFile`, `AvroDatasetReader`, `AvroDatasetReader<T>`):
 files named, directories, globs or files given, on the local file system or a store, read as one table as the other
 formats' datasets read theirs (the first file's columns, every file's united, or given; Hive partitions; the file path
@@ -904,7 +911,8 @@ written synchronously on completion.
 | `Avro/AvroReadSchema.cs` | Avro → Arrow type mapping and union shapes. |
 | `Avro/AvroDecoders.cs` | Decoders compiled once per schema, appending to native builders; skippers for projected-away values; fast paths for arrays of long, int, float and double. |
 | `Avro/AvroResolution.cs` | Schema resolution: `AvroResolver` turns (writer, reader) into an immutable plan (`ResolvedNode` tree; every schema check happens at open), compiled for each decoder set; identity subtrees use the reader's own decoders. Decoders for promotions, defaults, enum remaps and unions; `AvroResolutionException`. |
-| `Avro/AvroReader.cs` | Container reader: header, block loop, batching, projection, row limit, parallel decoding, reader schema, row filter and row index (on delivery). |
+| `Avro/AvroReader.cs` | Container reader: header, block loop, batching, projection, row limit, parallel decoding, reader schema, row filter and row index (on delivery); options chosen once the header is read (typed readers). |
+| `Avro/AvroReaderOfT.cs`, `Avro/AvroWriterOfT.cs` | Typed rows over `AvroReader` (`TypedRows` plans the columns and the pushed predicate) and `AvroWriter` (`RowBatcher`). |
 | `Avro/AvroBlockDecoder.cs` | One decoding context (builders, row decoder, record skipper, codec, decompression buffer) per thread; decodes runs of records; with no column decoded, counts them. |
 | `Avro/AvroBlocks.cs` | A file's header read at offsets (`AvroFileHead`); its blocks found front to back in units of whole blocks (`AvroBlockUnits`), each unit's first record numbered. |
 | `Avro/AvroUnitDecoding.cs` | A unit decoded: records outside the rows kept passed over (blocks holding none not decompressed), rows numbered, the row filter applied. |

@@ -29,7 +29,7 @@ public sealed class AvroDatasetReader<[DynamicallyAccessedMembers(DynamicallyAcc
         if (plan.FilterRows) options = options with { Filter = plan.Filter, FilterRows = true };
         _reader = dataset.OpenReader(options);
         FiltersExactly = plan.Exact ?? _reader.FiltersExactly;
-        _rows = new TypedRows<T>(_reader.ReadBatches, _reader.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.MaxDegreeOfParallelism);
+        _rows = new TypedRows<T>(_reader.ReadBatches, _reader.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.Threads);
     }
 
     /// <summary>Whether the rows delivered are exactly those <c>where</c> keeps (as far as the reader and the compiler tell).</summary>
