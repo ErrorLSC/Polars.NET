@@ -1337,53 +1337,70 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     /// </summary>
     private async ValueTask LayOutAsync(FinishedChunk[] finished, long rows, bool useAsync, CancellationToken ct)
     {
-        await StartAsync(useAsync, ct).ConfigureAwait(false);
-        long groupStart = _position, uncompressed = 0, compressed = 0;
+        // The chunks are this method's from here: until their bytes go to the write (which releases their pages), a
+        // failure releases them (the Bloom filters the writer took already are freed with the writer's).
+        int held = 0;
+        long groupStart = 0, uncompressed = 0, compressed = 0;
         List<ReadOnlyMemory<byte>> pieces = [];
-        int ordinal = _footer.GroupCount;
-        for (int c = 0; c < finished.Length; c++)
+        try
         {
-            FinishedChunk chunk = finished[c];
-            long start = _position;
-            using ColumnEncryptor? encryptor = _encryptor?.ForChunk(_paths[c], ordinal, c);
-            // Sealed in the order the row groups were flushed or opened, which is the order they are laid out in.
-            if (encryptor is not null && chunk.SealedGroup != ordinal)
-                throw new InvalidOperationException($"An encrypted chunk sealed for row group {chunk.SealedGroup} was laid out as row group {ordinal}.");
-            long size = chunk.CompressedSize;
-            OffsetIndex? offsetIndex = chunk.OffsetIndex;
-            pieces.Add(chunk.DictionaryPage);
-            pieces.AddRange(chunk.DataPages);
-            _position += size;
-            SchemaElement element = _plans[c].Leaf.Element;
-            var meta = new ColumnMetaData
+            await StartAsync(useAsync, ct).ConfigureAwait(false);
+            groupStart = _position;
+            int ordinal = _footer.GroupCount;
+            for (int c = 0; c < finished.Length; c++)
             {
-                Type = element.Type!.Value,
-                Encodings = chunk.Encodings,
-                PathInSchema = _plans[c].Path,
-                Codec = _options.Compression.ParquetCodec,
-                NumValues = chunk.Values,
-                TotalUncompressedSize = chunk.UncompressedSize,
-                TotalCompressedSize = size,
-                DataPageOffset = start + chunk.DictionaryPage.Length,
-                DictionaryPageOffset = chunk.DictionaryPage.IsEmpty ? null : start,
-                Statistics = chunk.Statistics,
-                EncodingStats = chunk.EncodingStats,
-                SizeStatistics = chunk.SizeStatistics,
-                GeospatialStatistics = chunk.Geospatial,
-            };
-            int placed = _footer.AddChunk(start, meta, chunk.BloomFilter is not null, chunk.ColumnIndex, offsetIndex, meta.DataPageOffset,
-                encryptor, _encryptor?.CryptoMetaData(_paths[c], _plans[c].Path), _encryptor?.SeparatesMetadata(_paths[c]) ?? false,
-                _encryptor?.PlaintextFooter ?? false);
-            if (chunk.BloomFilter is { } bitset) _bloomFilters.Add((placed, bitset));
-            if (chunk.Exact is { } exact)
-            {
-                _exact ??= new FloatingBounds?[finished.Length];
-                _exact[c] = _exact[c] is { } now ? now.Union(exact) : exact;
+                FinishedChunk chunk = finished[c];
+                long start = _position;
+                using ColumnEncryptor? encryptor = _encryptor?.ForChunk(_paths[c], ordinal, c);
+                // Sealed in the order the row groups were flushed or opened, which is the order they are laid out in.
+                if (encryptor is not null && chunk.SealedGroup != ordinal)
+                    throw new InvalidOperationException($"An encrypted chunk sealed for row group {chunk.SealedGroup} was laid out as row group {ordinal}.");
+                long size = chunk.CompressedSize;
+                OffsetIndex? offsetIndex = chunk.OffsetIndex;
+                pieces.Add(chunk.DictionaryPage);
+                pieces.AddRange(chunk.DataPages);
+                _position += size;
+                SchemaElement element = _plans[c].Leaf.Element;
+                var meta = new ColumnMetaData
+                {
+                    Type = element.Type!.Value,
+                    Encodings = chunk.Encodings,
+                    PathInSchema = _plans[c].Path,
+                    Codec = _options.Compression.ParquetCodec,
+                    NumValues = chunk.Values,
+                    TotalUncompressedSize = chunk.UncompressedSize,
+                    TotalCompressedSize = size,
+                    DataPageOffset = start + chunk.DictionaryPage.Length,
+                    DictionaryPageOffset = chunk.DictionaryPage.IsEmpty ? null : start,
+                    Statistics = chunk.Statistics,
+                    EncodingStats = chunk.EncodingStats,
+                    SizeStatistics = chunk.SizeStatistics,
+                    GeospatialStatistics = chunk.Geospatial,
+                };
+                int placed = _footer.AddChunk(start, meta, chunk.BloomFilter is not null, chunk.ColumnIndex, offsetIndex, meta.DataPageOffset,
+                    encryptor, _encryptor?.CryptoMetaData(_paths[c], _plans[c].Path), _encryptor?.SeparatesMetadata(_paths[c]) ?? false,
+                    _encryptor?.PlaintextFooter ?? false);
+                if (chunk.BloomFilter is { } bitset) _bloomFilters.Add((placed, bitset));
+                held = c + 1;
+                if (chunk.Exact is { } exact)
+                {
+                    _exact ??= new FloatingBounds?[finished.Length];
+                    _exact[c] = _exact[c] is { } now ? now.Union(exact) : exact;
+                }
+                uncompressed += chunk.UncompressedSize;
+                compressed += size;
             }
-            uncompressed += chunk.UncompressedSize;
-            compressed += size;
+            await _writing.ConfigureAwait(false); // one row group on its way at most
         }
-        await _writing.ConfigureAwait(false); // one row group on its way at most
+        catch
+        {
+            for (int c = 0; c < finished.Length; c++)
+            {
+                finished[c].ReleasePages();
+                if (c >= held) finished[c].BloomFilter?.Dispose();
+            }
+            throw;
+        }
         if (_budget.Max == 1)
         {
             try

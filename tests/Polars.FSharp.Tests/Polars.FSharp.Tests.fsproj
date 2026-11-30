@@ -13,6 +13,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="LeakCheck.fs" />
     <Compile Include="TestUtils.fs" />
     <Compile Include="BasicTests.fs" />
     <Compile Include="ExprTests.fs" />
@@ -92,6 +93,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
     <ProjectReference Include="..\..\api\Polars.FSharp\Polars.FSharp.fsproj" />
     <ProjectReference Include="..\..\kernel\Seseragi\Lakehouse\Seseragi.Lakehouse.csproj" />
   </ItemGroup>

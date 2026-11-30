@@ -56,11 +56,12 @@ public class AvroReadCacheTests
             var plain = await Read(file, new());
             Same(plain, await Read(file, new() { Cache = cache }));
             Same(plain, await Read(file, new() { Cache = cache })); // the second read hits
-            AvroSchema writer = (await AvroReader.OpenAsync(new MemoryStream(file))).WriterSchema;
+            AvroSchema writer;
+            await using (var opened = await AvroReader.OpenAsync(new MemoryStream(file))) writer = opened.WriterSchema;
             Assert.Equal(plain.Rows, (await Read(file, new() { Cache = cache, ReaderSchema = writer })).Rows);
         }
         // Fixtures sharing a writer schema share entries: one without and one with the reader schema per schema.
-        int schemas = Fixtures.Select(n => AvroReader.Open(new MemoryStream(Fixture(n))).WriterSchemaJson).Distinct().Count();
+        int schemas = Fixtures.Select(WriterSchemaJson).Distinct().Count();
         Assert.True(schemas < Fixtures.Length); // empty and many_* reuse the primitives schema
         Assert.Equal(2 * schemas, cache.Count);
 
@@ -69,6 +70,12 @@ public class AvroReadCacheTests
         var byId = await Read(manifest, new() { ReaderSchema = reader, FieldMatching = AvroFieldMatching.ByFieldId });
         Same(byId, await Read(manifest, new() { ReaderSchema = reader, FieldMatching = AvroFieldMatching.ByFieldId, Cache = cache }));
         Same(byId, await Read(manifest, new() { ReaderSchema = reader, FieldMatching = AvroFieldMatching.ByFieldId, Cache = cache }));
+
+        static string WriterSchemaJson(string name)
+        {
+            using var opened = AvroReader.Open(new MemoryStream(Fixture(name)));
+            return opened.WriterSchemaJson;
+        }
     }
 
     private static void Same((string Schema, string Json, List<string> Rows) expected, (string Schema, string Json, List<string> Rows) actual)
@@ -110,7 +117,11 @@ public class AvroReadCacheTests
         await Read(c, new() { Cache = cache }); // drops b
         Assert.Equal(2, cache.Count);
         // A hit never calls the preparation; a miss does.
-        static byte[] SchemaBytes(byte[] file) => AvroReader.Open(new MemoryStream(file)).Metadata["avro.schema"];
+        static byte[] SchemaBytes(byte[] file)
+        {
+            using var opened = AvroReader.Open(new MemoryStream(file));
+            return opened.Metadata["avro.schema"];
+        }
         PreparedRead Fail() => throw new InvalidOperationException("miss");
         cache.GetOrAdd(SchemaBytes(a), new(), Fail);
         cache.GetOrAdd(SchemaBytes(c), new(), Fail);

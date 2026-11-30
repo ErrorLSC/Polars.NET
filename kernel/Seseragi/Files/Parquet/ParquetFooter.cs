@@ -55,12 +55,20 @@ internal sealed class ParquetFooter : IDisposable
     {
         int size = thrift.Length + storedLength + 8;
         var bytes = new NativeBufferWriter(size);
-        Span<byte> all = bytes.GetSpan(size);
-        thrift.CopyTo(all);
-        writeStored(all[..thrift.Length], all.Slice(thrift.Length, storedLength));
-        BinaryPrimitives.WriteInt32LittleEndian(all[(thrift.Length + storedLength)..], storedLength);
-        magic.CopyTo(all[(size - 4)..]);
-        bytes.Advance(size);
+        try
+        {
+            Span<byte> all = bytes.GetSpan(size);
+            thrift.CopyTo(all);
+            writeStored(all[..thrift.Length], all.Slice(thrift.Length, storedLength));
+            BinaryPrimitives.WriteInt32LittleEndian(all[(thrift.Length + storedLength)..], storedLength);
+            magic.CopyTo(all[(size - 4)..]);
+            bytes.Advance(size);
+        }
+        catch
+        {
+            bytes.Dispose(); // the encryption failed (or a callback threw): nothing holds the bytes
+            throw;
+        }
         return new ParquetFooter(bytes, thrift.Length, thrift.Length);
     }
 

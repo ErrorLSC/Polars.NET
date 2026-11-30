@@ -443,6 +443,7 @@ internal sealed class StreamInput(Stream stream, bool leaveOpen, int unitBytes, 
         {
             while (_next <= index)
             {
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
                 TextUnitBytes? unit = await ReadUnitAsync(useAsync, cancellationToken).ConfigureAwait(false);
                 lock (_lock)
                 {
@@ -455,7 +456,7 @@ internal sealed class StreamInput(Stream stream, bool leaveOpen, int unitBytes, 
                 }
             }
         }
-        finally { _gate.Release(); }
+        finally { LeaveGate(); }
         lock (_lock)
         {
             if (!_read.TryGetValue(index, out TextUnitBytes? found)) throw new InvalidOperationException($"Unit {index} was released already.");
@@ -532,8 +533,28 @@ internal sealed class StreamInput(Stream stream, bool leaveOpen, int unitBytes, 
             foreach (TextUnitBytes? unit in _read.Values) unit?.Dispose();
             _read.Clear();
         }
-        _carry?.Release();
+        FreeCarry();
         if (!leaveOpen) stream.Dispose();
+    }
+
+    // The carried bytes are the read's that holds the gate: a read running when the input is disposed frees them on leaving.
+    private void LeaveGate()
+    {
+        _gate.Release();
+        if (Volatile.Read(ref _disposed)) FreeCarry();
+    }
+
+    // Frees the carried bytes once disposed, unless a read holds the gate (it frees them when it leaves).
+    private void FreeCarry()
+    {
+        if (!_gate.Wait(0)) return;
+        try
+        {
+            _carry?.Release();
+            _carry = null;
+            _carryLength = 0;
+        }
+        finally { _gate.Release(); }
     }
 
     /// <summary>

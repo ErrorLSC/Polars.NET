@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net11.0</TargetFrameworks>
+    <AssemblyName>Polars.TestSupport</AssemblyName>
+    <RootNamespace>Polars.TestSupport</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>false</IsTestProject>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The lowest xunit of the test projects (F# is on 2.5.3): theirs win, none is downgraded. -->
+    <PackageReference Include="xunit.extensibility.execution" Version="2.5.3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\kernel\Sazanami\Sazanami.csproj" />
+  </ItemGroup>
+
+</Project>

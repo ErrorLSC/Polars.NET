@@ -48,15 +48,16 @@ public sealed class HttpSenderTests
     public async Task RetryableAnswers_AreRetried(HttpStatusCode status)
     {
         var script = new Script(Status(status), Status(HttpStatusCode.OK, "done"));
-        HttpAnswer answer = Sender(script).Send(Get);
-        Assert.Equal(HttpStatusCode.OK, answer.Status);
-        Assert.Equal("done"u8.ToArray(), answer.Body);
-        Assert.True(answer.Retried);
+        using (HttpAnswer answer = Sender(script).Send(Get))
+        {
+            Assert.Equal(HttpStatusCode.OK, answer.Status);
+            Assert.Equal("done"u8.ToArray(), answer.Body);
+            Assert.True(answer.Retried);
+        }
         Assert.Equal(2, script.Calls);
 
         script = new Script(Status(status), Status(HttpStatusCode.OK, "done"));
-        answer = await Sender(script).SendAsync(Get);
-        Assert.Equal("done"u8.ToArray(), answer.Body);
+        using (HttpAnswer answer = await Sender(script).SendAsync(Get)) Assert.Equal("done"u8.ToArray(), answer.Body);
         Assert.Equal(2, script.Calls);
     }
 
@@ -66,15 +67,15 @@ public sealed class HttpSenderTests
         foreach (HttpStatusCode status in (HttpStatusCode[])[HttpStatusCode.NotFound, HttpStatusCode.NotImplemented, HttpStatusCode.PreconditionFailed])
         {
             var script = new Script(Status(status, "no"));
-            Assert.Equal(status, Sender(script).Send(Get).Status);
+            using (HttpAnswer answer = Sender(script).Send(Get)) Assert.Equal(status, answer.Status);
             Assert.Equal(1, script.Calls);
         }
         // Named by the caller: retried.
         var named = new Script(Status(HttpStatusCode.Conflict), Status(HttpStatusCode.OK));
-        Assert.Equal(HttpStatusCode.OK, (await Sender(named).SendAsync(Get, s => s == HttpStatusCode.Conflict)).Status);
+        using (HttpAnswer answer = await Sender(named).SendAsync(Get, s => s == HttpStatusCode.Conflict)) Assert.Equal(HttpStatusCode.OK, answer.Status);
         // Retries run out: the last answer is returned, whatever its status.
         var always = new Script(Status(HttpStatusCode.BadGateway, "bad"));
-        HttpAnswer last = Sender(always).Send(Get);
+        using HttpAnswer last = Sender(always).Send(Get);
         Assert.Equal(HttpStatusCode.BadGateway, last.Status);
         Assert.Equal(4, always.Calls); // 1 + 3 retries
     }
@@ -83,7 +84,7 @@ public sealed class HttpSenderTests
     public async Task NetworkFailures_AreRetried_ThenGiveUpWithTheLastFailure()
     {
         var flaky = new Script(Throw(new HttpRequestException("reset")), Status(HttpStatusCode.OK, "ok"));
-        Assert.Equal("ok"u8.ToArray(), Sender(flaky).Send(Get).Body);
+        using (HttpAnswer answer = Sender(flaky).Send(Get)) Assert.Equal("ok"u8.ToArray(), answer.Body);
 
         var dead = new Script(Throw(new HttpRequestException("refused")));
         var e = Assert.Throws<HttpRetriesExhaustedException>(() => Sender(dead).Send(Get));
@@ -96,7 +97,7 @@ public sealed class HttpSenderTests
         Assert.Equal(3, async.Retries);
         // A connect timeout surfaces as a cancellation the caller did not ask for: retried.
         var timeout = new Script(Throw(new TaskCanceledException("connect timeout")), Status(HttpStatusCode.OK));
-        Assert.Equal(HttpStatusCode.OK, (await Sender(timeout).SendAsync(Get)).Status);
+        using (HttpAnswer answer = await Sender(timeout).SendAsync(Get)) Assert.Equal(HttpStatusCode.OK, answer.Status);
     }
 
     /// <summary>A failure the answer decided (thrown by the caller's reader) is not retried.</summary>

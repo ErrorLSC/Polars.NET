@@ -102,7 +102,7 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
     private readonly byte[] _sync = new byte[SyncSize];
 
     // Buffered input in native memory. A block (raw) always sits contiguously in _io while it is being decoded.
-    private readonly NativeByteBuffer _io = new(64 * 1024);
+    private readonly NativeByteBuffer _io; // made last in the constructor: a refusal leaves nothing to release
     private int _ioStart;
     private int _ioEnd;
     private bool _eof;
@@ -144,6 +144,7 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
             >= 1 and var n => n,
             _ => throw new ArgumentOutOfRangeException(nameof(options), "MaxDegreeOfParallelism must be positive or -1."),
         };
+        _io = new(64 * 1024);
     }
 
     /// <summary>The Arrow schema of the batches (after projection): the row index first when asked, then the columns read.</summary>

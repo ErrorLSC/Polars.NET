@@ -1,0 +1,146 @@
+using System.Diagnostics;
+using System.Reflection;
+using System.Text;
+using Kaminari.Sazanami.Buffers;
+using Xunit.Abstractions;
+using Xunit.Sdk;
+
+namespace Polars.TestSupport;
+
+/// <summary>
+/// The xunit framework of the test projects (<c>[assembly: TestFramework("Polars.TestSupport.LeakCheckFramework",
+/// "Polars.TestSupport")]</c>): records every native buffer made while the tests run, with the test that made it and
+/// where, and once they all ran fails the run (an assembly cleanup failure) when one was never released. Nothing frees a
+/// buffer that is not released, so such a buffer is a leak.
+/// </summary>
+public sealed class LeakCheckFramework : XunitTestFramework
+{
+    // The test running on this flow of execution (it follows awaits, Task.Run and the thread pool).
+    private static readonly AsyncLocal<string?> _test = new();
+
+    public LeakCheckFramework(IMessageSink messageSink) : base(messageSink)
+    {
+        NativeByteBuffer.TrackedContext = static () => _test.Value;
+        NativeByteBuffer.Tracked = true;
+    }
+
+    protected override ITestFrameworkExecutor CreateExecutor(AssemblyName assemblyName) =>
+        new Executor(assemblyName, SourceInformationProvider, DiagnosticMessageSink);
+
+    private sealed class Executor(AssemblyName assemblyName, ISourceInformationProvider sourceInformationProvider, IMessageSink diagnosticMessageSink)
+        : XunitTestFrameworkExecutor(assemblyName, sourceInformationProvider, diagnosticMessageSink)
+    {
+        protected override async void RunTestCases(IEnumerable<IXunitTestCase> testCases, IMessageSink executionMessageSink, ITestFrameworkExecutionOptions executionOptions)
+        {
+            using var runner = new AssemblyRunner(TestAssembly, testCases, DiagnosticMessageSink, executionMessageSink, executionOptions);
+            await runner.RunAsync();
+        }
+    }
+
+    private sealed class AssemblyRunner(ITestAssembly testAssembly, IEnumerable<IXunitTestCase> testCases, IMessageSink diagnosticMessageSink,
+        IMessageSink executionMessageSink, ITestFrameworkExecutionOptions executionOptions)
+        : XunitTestAssemblyRunner(testAssembly, testCases, diagnosticMessageSink, executionMessageSink, executionOptions)
+    {
+        protected override Task<RunSummary> RunTestCollectionAsync(IMessageBus messageBus, ITestCollection testCollection, IEnumerable<IXunitTestCase> testCases,
+            CancellationTokenSource cancellationTokenSource) =>
+            new CollectionRunner(testCollection, testCases, DiagnosticMessageSink, messageBus, TestCaseOrderer, new ExceptionAggregator(Aggregator),
+                cancellationTokenSource).RunAsync();
+
+        protected override async Task BeforeTestAssemblyFinishedAsync()
+        {
+            await base.BeforeTestAssemblyFinishedAsync();
+            string assembly = TestAssembly.Assembly.AssemblyPath;
+            if (Leaks(assembly) is { } report) Aggregator.Add(new NativeBufferLeakException(report));
+            // That the check ran (a framework that fails to load is replaced by xunit's own, silently: regress.sh looks for this).
+            if (Environment.GetEnvironmentVariable("POLARS_NET_LEAK_CHECKED") is { Length: > 0 } checkedFile)
+                File.AppendAllText(checkedFile, $"{Path.GetFileNameWithoutExtension(assembly)}\n");
+        }
+    }
+
+    private sealed class CollectionRunner(ITestCollection testCollection, IEnumerable<IXunitTestCase> testCases, IMessageSink diagnosticMessageSink,
+        IMessageBus messageBus, ITestCaseOrderer testCaseOrderer, ExceptionAggregator aggregator, CancellationTokenSource cancellationTokenSource)
+        : XunitTestCollectionRunner(testCollection, testCases, diagnosticMessageSink, messageBus, testCaseOrderer, aggregator, cancellationTokenSource)
+    {
+        protected override Task<RunSummary> RunTestClassAsync(ITestClass testClass, IReflectionTypeInfo @class, IEnumerable<IXunitTestCase> testCases) =>
+            new ClassRunner(testClass, @class, testCases, DiagnosticMessageSink, MessageBus, TestCaseOrderer, new ExceptionAggregator(Aggregator),
+                CancellationTokenSource, CollectionFixtureMappings).RunAsync();
+    }
+
+    private sealed class ClassRunner(ITestClass testClass, IReflectionTypeInfo @class, IEnumerable<IXunitTestCase> testCases, IMessageSink diagnosticMessageSink,
+        IMessageBus messageBus, ITestCaseOrderer testCaseOrderer, ExceptionAggregator aggregator, CancellationTokenSource cancellationTokenSource,
+        IDictionary<Type, object> collectionFixtureMappings)
+        : XunitTestClassRunner(testClass, @class, testCases, diagnosticMessageSink, messageBus, testCaseOrderer, aggregator, cancellationTokenSource,
+            collectionFixtureMappings)
+    {
+        protected override Task<RunSummary> RunTestMethodAsync(ITestMethod testMethod, IReflectionMethodInfo method, IEnumerable<IXunitTestCase> testCases,
+            object[] constructorArguments) =>
+            new MethodRunner(testMethod, Class, method, testCases, DiagnosticMessageSink, MessageBus, new ExceptionAggregator(Aggregator),
+                CancellationTokenSource, constructorArguments).RunAsync();
+    }
+
+    private sealed class MethodRunner(ITestMethod testMethod, IReflectionTypeInfo @class, IReflectionMethodInfo method, IEnumerable<IXunitTestCase> testCases,
+        IMessageSink diagnosticMessageSink, IMessageBus messageBus, ExceptionAggregator aggregator, CancellationTokenSource cancellationTokenSource,
+        object[] constructorArguments)
+        : XunitTestMethodRunner(testMethod, @class, method, testCases, diagnosticMessageSink, messageBus, aggregator, cancellationTokenSource,
+            constructorArguments)
+    {
+        private readonly object[] _arguments = constructorArguments;
+        private readonly IMessageSink _diagnostics = diagnosticMessageSink;
+
+        protected override async Task<RunSummary> RunTestCaseAsync(IXunitTestCase testCase)
+        {
+            _test.Value = testCase.DisplayName;
+            try
+            {
+                return await testCase.RunAsync(_diagnostics, MessageBus, _arguments, new ExceptionAggregator(Aggregator), CancellationTokenSource);
+            }
+            finally
+            {
+                _test.Value = null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The leaked buffers, grouped by where they were allocated (most first) with the tests that made them, also written
+    /// to the file <c>POLARS_NET_LEAK_REPORT</c> names (appended) or else to <c>native-leaks.txt</c> beside the test
+    /// assembly; null when there is none.
+    /// </summary>
+    internal static string? Leaks(string assemblyPath)
+    {
+        NativeByteBuffer.Allocation[] live = NativeByteBuffer.Live;
+        if (live.Length == 0) return null;
+        var groups = live.GroupBy(static a => Frames(a.Stack)).OrderByDescending(static g => g.Count()).ToList();
+        var text = new StringBuilder($"{live.Length} native buffer(s) were never released ({groups.Count} allocation site(s)):");
+        foreach (var group in groups)
+        {
+            string[] tests = [.. group.Select(static a => a.Context ?? "(no test: made outside one)").Distinct().Order()];
+            text.Append($"\n--- {group.Count()} allocated by {tests.Length} test(s): {string.Join("; ", tests.Take(5))}{(tests.Length > 5 ? "; …" : "")}\n{group.Key}");
+        }
+        string report = text.ToString();
+        string entry = $"=== {Path.GetFileNameWithoutExtension(assemblyPath)} {DateTime.Now:O}\n{report}\n", path;
+        // One file for a whole regression run (each assembly appends), else this run's own.
+        if (Environment.GetEnvironmentVariable("POLARS_NET_LEAK_REPORT") is { Length: > 0 } named) File.AppendAllText(path = named, entry);
+        else File.WriteAllText(path = Path.Combine(Path.GetDirectoryName(assemblyPath)!, "native-leaks.txt"), entry);
+        return $"{report}\n(report: {path})";
+
+        // The frames up to the test framework, without the async machinery, at most 12 (deeper callers: see the tests).
+        static string Frames(StackTrace trace)
+        {
+            List<string> frames = [];
+            foreach (StackFrame frame in trace.GetFrames())
+            {
+                if (frame.GetMethod() is not { } method) continue;
+                string type = method.DeclaringType?.FullName ?? "?";
+                if (type.StartsWith("Xunit.", StringComparison.Ordinal) || type.StartsWith("System.Reflection.", StringComparison.Ordinal)) break;
+                if (type.StartsWith("System.Runtime.CompilerServices.", StringComparison.Ordinal) || type.StartsWith("System.Threading.", StringComparison.Ordinal)) continue;
+                frames.Add($"   at {type}.{method.Name}");
+                if (frames.Count == 12) break;
+            }
+            return string.Join('\n', frames);
+        }
+    }
+}
+
+/// <summary>Native buffers left unreleased when the tests ended.</summary>
+public sealed class NativeBufferLeakException(string message) : Exception(message);

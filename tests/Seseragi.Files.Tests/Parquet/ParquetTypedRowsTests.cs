@@ -128,7 +128,8 @@ public class ParquetTypedRowsTests
     public void ARowIndexColumn_DoesNotShiftTheMembers()
     {
         using var file = ParquetFile.Open(Fixture("indexed_v1.parquet"));
-        List<Row> plain = file.OpenReader<Row>().ReadList();
+        List<Row> plain;
+        using (ParquetReader<Row> all = file.OpenReader<Row>()) plain = all.ReadList();
         using ParquetReader<Row> reader = file.OpenReader<Row>(options: new ParquetReadOptions { RowIndexColumn = "n" });
         Assert.Equal(["n", "key", "cat"], reader.Schema.FieldsList.Select(f => f.Name));
         Assert.Equal(plain, reader.ReadList());

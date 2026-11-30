@@ -45,8 +45,8 @@ internal static class Rt
 /// </summary>
 internal sealed class BiffRecords(Stream stream, int bufferSize = 64 * 1024) : IDisposable
 {
+    private readonly long _start = stream.Position; // first: a stream without a position throws before the buffer is made
     private readonly ChunkReader _reader = new(stream, xml: false, bufferSize);
-    private readonly long _start = stream.Position;
     private long _consumed;   // bytes consumed before the current record
     private int _current;     // length of the current record, header included (0 before the first pull)
     private bool _keep;

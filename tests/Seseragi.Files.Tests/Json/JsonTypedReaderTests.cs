@@ -125,7 +125,8 @@ public sealed class JsonTypedReaderTests : IDisposable
         Assert.Contains("Member 'Id' of non-nullable type Int64 cannot hold the null", refused.Message);
         // A schema's column that is not nullable takes no null in batches either.
         var schema = new Schema([new Field("a", Int64Type.Default, false)], null);
-        Assert.Throws<JsonValueException>(() => JsonReader.Parse("""{"b":1}""", new JsonReadOptions { Schema = schema }).ReadBatches().ToList());
+        using JsonReader strict = JsonReader.Parse("""{"b":1}""", new JsonReadOptions { Schema = schema });
+        Assert.Throws<JsonValueException>(() => strict.ReadBatches().ToList());
     }
 
     [Fact]

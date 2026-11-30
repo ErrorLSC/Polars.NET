@@ -268,7 +268,7 @@ internal sealed class DocumentInput : TextUnits
                 Resolve();
             }
         }
-        finally { _gate.Release(); }
+        finally { LeaveGate(); }
     }
 
     // Where the top-level array opens: the first byte after a byte order mark and whitespace, when it is '['; else -1.
@@ -520,7 +520,7 @@ internal sealed class DocumentInput : TextUnits
                     await FindReadingAsync(useAsync, ct).ConfigureAwait(false);
                 }
             }
-            finally { _gate.Release(); }
+            finally { LeaveGate(); }
         }
         lock (_lock)
         {
@@ -568,6 +568,25 @@ internal sealed class DocumentInput : TextUnits
         }
     }
 
+    // The stream's buffer is the read's that holds the gate: a read running when the input is disposed frees it on leaving.
+    private void LeaveGate()
+    {
+        _gate.Release();
+        if (_disposed) FreeBuffer();
+    }
+
+    // Frees the stream's buffer once disposed, unless a read holds the gate (it frees the buffer when it leaves).
+    private void FreeBuffer()
+    {
+        if (_stream is null || !_gate.Wait(0)) return;
+        try
+        {
+            _buffer?.Release();
+            _buffer = null;
+        }
+        finally { _gate.Release(); }
+    }
+
     public override void Dispose()
     {
         lock (_lock)
@@ -580,13 +599,7 @@ internal sealed class DocumentInput : TextUnits
             if (_busy == 0) FreeAll();
             Raise(ref _progress);
         }
-        // A unit being read in order holds the gate (and the buffer): the buffer's finalizer frees it then.
-        if (_stream is not null && _gate.Wait(0))
-        {
-            _buffer?.Release();
-            _buffer = null;
-            _gate.Release();
-        }
+        FreeBuffer();
         _map?.Release();
         if (_stream is not null && !_leaveOpen) _stream.Dispose();
         _owned?.Dispose();

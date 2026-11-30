@@ -7,7 +7,7 @@ namespace Kaminari.Sazanami.Buffers;
 /// A growable <see cref="IBufferWriter{T}"/> in native memory (<see cref="NativeMemoryPool"/>), shaped like
 /// <see cref="ArrayBufferWriter{T}"/>: encoders write pages, levels and scratch into it without touching the managed
 /// heap. Spans and memory taken from it are invalid once it grows or is disposed; <see cref="Dispose"/> returns the
-/// memory to the pool (a finalizer does as a fallback).
+/// memory to the pool, and nothing else does: the owner disposes it.
 /// </summary>
 /// <param name="initialCapacity">The bytes allocated at the first write (at least).</param>
 internal sealed class NativeBufferWriter(int initialCapacity = 4096) : IBufferWriter<byte>, IDisposable

@@ -24,7 +24,11 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 2
 logs=${REGRESS_LOG_DIR:-${TMPDIR:-/tmp}/polars-regress}
 mkdir -p "$logs"
-rm -f "$logs"/*.log "$logs"/failures.txt
+rm -f "$logs"/*.log "$logs"/failures.txt "$logs"/native-leaks.txt
+# Native buffers a test run leaves unreleased fail that run (LeakCheckFramework); where each was allocated goes here.
+export POLARS_NET_LEAK_REPORT="$logs/native-leaks.txt"
+# Each test assembly notes here that its leak check ran: a step whose assembly did not note it fails (see test_run).
+export POLARS_NET_LEAK_CHECKED="$logs/leak-checked.txt"
 
 summary=()
 failed=0
@@ -43,17 +47,23 @@ step() {
     if [ $rc -ne 0 ]; then
         failed=1
         result="FAILED: $result"
-        grep -E "^\s+Failed [A-Za-z]" "$log" | sed -E 's/^\s+/    /' | head -20 >>"$logs/failures.txt"
+        grep -E "^\s+Failed [A-Za-z]|Test Assembly Cleanup Failure" "$log" | sed -E 's/^\s+/    /; s/^\[xUnit[^]]*\] +/    /' | head -20 >>"$logs/failures.txt"
     fi
     summary+=("$(printf '%-60s %5ss  %s' "$name" $((SECONDS - start)) "$result")")
 }
 
 test_run() { # test_run NAME PROJECT [FILTER]
     local name=$1 project=$2 filter=${3:-}
+    rm -f "$POLARS_NET_LEAK_CHECKED"
     if [ -n "$filter" ]; then
         step "$name" dotnet test "$project" --no-build --filter "$filter"
     else
         step "$name" dotnet test "$project" --no-build
+    fi
+    # The native buffer leak check (LeakCheckFramework) must have run: a framework that fails to load is silently replaced.
+    if ! grep -qx "$(basename "$project")" "$POLARS_NET_LEAK_CHECKED" 2>/dev/null; then
+        failed=1
+        summary+=("$(printf '%-60s %5s   %s' "$name" "" "FAILED: the native buffer leak check did not run")")
     fi
 }
 
@@ -116,4 +126,5 @@ if [ -s "$logs/failures.txt" ]; then
     echo "Failed tests:"
     cat "$logs/failures.txt"
 fi
+[ -s "$logs/native-leaks.txt" ] && echo "Native buffers leaked: see $logs/native-leaks.txt"
 exit $failed

@@ -498,14 +498,14 @@ public sealed class DeltaManagedSinkTests : IDisposable
             var fileSystem = new Kaminari.Seseragi.Lakehouse.Engine.LocalFileSystem(root);
             DeltaSchema.StructField[] fields = [new() { Name = "Value", Type = new DeltaSchema.PrimitiveType("long") }];
             List<int> opened = [];
-            ManagedSink.SinkResult result = ManagedSink.Sink(fileSystem, PolarsWrapper.LazyClone(LazyHandle(rows.Lazy())), ["Key"], preGrouped, fields,
+            ManagedSink.SinkResult result = Released(ManagedSink.Sink(fileSystem, PolarsWrapper.LazyClone(LazyHandle(rows.Lazy())), ["Key"], preGrouped, fields,
                 keys => keys is null ? -1 : KeyOf(keys),
                 (key, index) =>
                 {
                     opened.Add(key);
                     return $"Key={key}/part-{index:D5}.parquet";
                 },
-                KernelWriteOptions.Default with { RowGroupSize = 1000, KeysPreGrouped = preGrouped }, approxBytesPerFile: 0);
+                KernelWriteOptions.Default with { RowGroupSize = 1000, KeysPreGrouped = preGrouped }, approxBytesPerFile: 0));
             Assert.Equal(8, result.Files.Count);
             Assert.Equal([0, 1, 2, 3, 4, 5, 6, 7], opened); // one file per key, in the order the keys came
             return root;
@@ -535,14 +535,14 @@ public sealed class DeltaManagedSinkTests : IDisposable
         var fileSystem = new Kaminari.Seseragi.Lakehouse.Engine.LocalFileSystem(root);
         DeltaSchema.StructField[] fields = [new() { Name = "Value", Type = new DeltaSchema.PrimitiveType("long") }];
         List<int> described = [];
-        ManagedSink.SinkResult result = ManagedSink.Sink(fileSystem, PolarsWrapper.LazyClone(LazyHandle(rows)), ["Key"], false, fields,
+        ManagedSink.SinkResult result = Released(ManagedSink.Sink(fileSystem, PolarsWrapper.LazyClone(LazyHandle(rows)), ["Key"], false, fields,
             keys =>
             {
                 int key = KeyOf(keys!);
                 described.Add(key);
                 return key;
             },
-            (key, index) => $"Key={key}/part-{index:D5}.parquet", KernelWriteOptions.Default with { RowGroupSize = 1000 }, approxBytesPerFile: 0);
+            (key, index) => $"Key={key}/part-{index:D5}.parquet", KernelWriteOptions.Default with { RowGroupSize = 1000 }, approxBytesPerFile: 0));
         // Each key described once, in the order the keys first came; one file each.
         using DataFrame all = rows.Collect();
         long[] firstCame = [.. ((Apache.Arrow.Int64Array)Polars.NET.Core.Arrow.ArrowFfiBridge.ExportDataFrame(Handle(all)).Column(0)).Values.ToArray().Distinct()];
@@ -630,8 +630,8 @@ public sealed class DeltaManagedSinkTests : IDisposable
         Directory.CreateDirectory(root);
         DeltaSchema.StructField[] fields = [new() { Name = "Value", Type = new DeltaSchema.PrimitiveType("long") }];
         ManagedSink.SinkResult result = null!;
-        WithBudget(256 << 10, () => result = ManagedSink.Sink(new BufferingFileSystem(root), PolarsWrapper.LazyClone(LazyHandle(rows.Lazy())), ["Key"], false, fields,
-            keys => KeyOf(keys!), (key, index) => $"Key={key}/part-{index:D5}.parquet", KernelWriteOptions.Default with { RowGroupSize = 5000 }, approxBytesPerFile: 0));
+        WithBudget(256 << 10, () => result = Released(ManagedSink.Sink(new BufferingFileSystem(root), PolarsWrapper.LazyClone(LazyHandle(rows.Lazy())), ["Key"], false, fields,
+            keys => KeyOf(keys!), (key, index) => $"Key={key}/part-{index:D5}.parquet", KernelWriteOptions.Default with { RowGroupSize = 5000 }, approxBytesPerFile: 0)));
         // Every early close but those of partitions with no rows after it opened another file.
         Assert.True(result.ClosedForMemory > 0);
         Assert.InRange(result.Files.Count, 21, 20 + result.ClosedForMemory);
@@ -652,6 +652,13 @@ public sealed class DeltaManagedSinkTests : IDisposable
             ["Key"], false, fields, keys => KeyOf(keys!), (key, index) => $"Key={key}/part-{index:D5}.parquet", KernelWriteOptions.Default, approxBytesPerFile: 0));
         Assert.Contains("Key=2/part-00000.parquet", e.Message);
         Assert.False(Directory.Exists(Path.Combine(root, "Key=2")));
+    }
+
+    /// <summary>The sink's result with its files' footers (native bytes, the caller's) released: the tests look at the rest.</summary>
+    private static ManagedSink.SinkResult Released(ManagedSink.SinkResult result)
+    {
+        foreach (ManagedSink.Written file in result.Files) file.Footer?.Dispose();
+        return result;
     }
 
     [Fact]

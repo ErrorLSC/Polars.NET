@@ -124,7 +124,17 @@ internal sealed class OdsWorkbook : WorkbookSource
             while (x.Read()) styles.Observe(ref x);
         }
         var workbook = new OdsWorkbook(package, null, styles);
-        await workbook.AdvanceAsync(useAsync, ct).ConfigureAwait(false); // the styles, settings and first sheet's name
+        try
+        {
+            await workbook.AdvanceAsync(useAsync, ct).ConfigureAwait(false); // the styles, settings and first sheet's name
+        }
+        catch
+        {
+            // The package stays the caller's on a failure: only the scan (its stream and buffer) is let go here.
+            workbook._cursor?.Dispose();
+            workbook._cursor = null;
+            throw;
+        }
         return workbook;
     }
 

@@ -304,8 +304,8 @@ public class OdsReadTests
     {
         string sheet = Table("S", Text("n"), Float("1"));
         // No mimetype part: the manifest names the package's type. A template is a spreadsheet too.
-        Assert.Equal(ExcelFormat.Ods, ExcelWorkbook.Open(Package(sheet, mediaType: null)).Format);
-        Assert.Equal(ExcelFormat.Ods, ExcelWorkbook.Open(Package(sheet, mediaType: Spreadsheet + "-template")).Format);
+        using (var noMimetype = ExcelWorkbook.Open(Package(sheet, mediaType: null))) Assert.Equal(ExcelFormat.Ods, noMimetype.Format);
+        using (var template = ExcelWorkbook.Open(Package(sheet, mediaType: Spreadsheet + "-template"))) Assert.Equal(ExcelFormat.Ods, template.Format);
         Assert.Contains("not a spreadsheet", Assert.Throws<ExcelFormatException>(() => ExcelWorkbook.Open(Package(sheet, mediaType: "application/vnd.oasis.opendocument.text"))).Message);
         Assert.Contains("not a spreadsheet", Assert.Throws<ExcelFormatException>(() => ExcelWorkbook.Open(Flat(sheet, mediaType: "application/vnd.oasis.opendocument.text"))).Message);
         Assert.Contains("encrypted", Assert.Throws<ExcelFormatException>(() => ExcelWorkbook.Open(Package(sheet, encrypted: true))).Message);
@@ -314,7 +314,7 @@ public class OdsReadTests
         // reads only up to the first sheet).
         var cut = Flat(sheet).ToArray();
         using var truncated = ExcelWorkbook.Open(new MemoryStream(cut[..(cut.Length - 80)]));
-        Assert.Contains("truncated", Assert.Throws<ExcelFormatException>(() => truncated.OpenSheet(Raw).ReadBatches().ToList()).Message);
+        using (var reader = truncated.OpenSheet(Raw)) Assert.Contains("truncated", Assert.Throws<ExcelFormatException>(() => reader.ReadBatches().ToList()).Message);
         using var listed = ExcelWorkbook.Open(new MemoryStream(cut[..(cut.Length - 80)]));
         Assert.Contains("truncated", Assert.Throws<ExcelFormatException>(() => listed.Sheets).Message);
     }

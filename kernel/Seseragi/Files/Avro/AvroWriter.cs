@@ -63,7 +63,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
     private readonly int _columnCount;
     private readonly byte[] _sync = new byte[16];
     private readonly byte[] _schemaJson;
-    private readonly AvroBufferWriter _block = new();
+    private readonly AvroBufferWriter _block; // made last in the constructor: a refusal leaves nothing to release
     private readonly NativeByteBuffer _compressed = new();
     private long _blockRows;
     private bool _headerWritten;
@@ -96,6 +96,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
         Schema = schema;
         _schemaJson = AvroSchemaJsonWriter.WriteUtf8(avroSchema);
         RandomNumberGenerator.Fill(_sync);
+        _block = new();
     }
 
     /// <summary>The Arrow schema the batches must have.</summary>

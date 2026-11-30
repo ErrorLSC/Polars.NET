@@ -151,7 +151,8 @@ internal sealed class ParallelTextDecodingStream : Stream
                 return;
             }
             NativeByteBuffer block = raw;
-            _ahead.Enqueue(Task.Run(() => DecodeBlock(block, cut), ct));
+            // Not cancellable: the task owns the block from here, and only running it releases the block.
+            _ahead.Enqueue(Task.Run(() => DecodeBlock(block, cut), CancellationToken.None));
         }
         catch
         {

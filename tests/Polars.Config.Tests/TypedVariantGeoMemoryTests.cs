@@ -1,5 +1,6 @@
 using System.Buffers;
 using Kaminari.Sazanami.Arrow.Interop;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Geo;
 using Kaminari.Sazanami.Variants;
 using Kaminari.Seseragi.Files.Parquet;
@@ -48,15 +49,26 @@ public class TypedVariantGeoMemoryTests
     /// <summary>The bytes allocated on this thread reading every row as <typeparamref name="T"/> (single-threaded), after a warm-up read.</summary>
     private static long Allocated<T>(byte[] bytes, Action<T> touch)
     {
-        for (int pass = 0; pass < 2; pass++)
+        // The leak check's record of each native buffer (its stack) is managed memory: not counted here (tests of this
+        // project run one at a time, so the switch is this test's alone).
+        bool tracked = NativeByteBuffer.Tracked;
+        NativeByteBuffer.Tracked = false;
+        try
         {
-            long before = GC.GetAllocatedBytesForCurrentThread();
-            using var file = ParquetFile.Open(bytes);
-            using var reader = file.OpenReader<T>(options: new ParquetReadOptions { MaxDegreeOfParallelism = 1, BatchSize = 4096 });
-            foreach (T row in reader.ReadRows()) touch(row);
-            if (pass == 1) return GC.GetAllocatedBytesForCurrentThread() - before;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                using var file = ParquetFile.Open(bytes);
+                using var reader = file.OpenReader<T>(options: new ParquetReadOptions { MaxDegreeOfParallelism = 1, BatchSize = 4096 });
+                foreach (T row in reader.ReadRows()) touch(row);
+                if (pass == 1) return GC.GetAllocatedBytesForCurrentThread() - before;
+            }
+            throw new InvalidOperationException();
         }
-        throw new InvalidOperationException();
+        finally
+        {
+            NativeByteBuffer.Tracked = tracked;
+        }
     }
 
     [Fact]

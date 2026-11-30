@@ -62,7 +62,7 @@ public class ParquetRowSelectionTests
     public void SelectedRows_AreTheFullReadsRowsAtThoseNumbers(string name)
     {
         List<string[]> all;
-        ParquetFile file;
+        ParquetFile? file = null;
         try
         {
             file = ParquetFile.Open(PathOf(name));
@@ -75,6 +75,7 @@ public class ParquetRowSelectionTests
         }
         catch (Exception)
         {
+            file?.Dispose();
             return; // refused files are covered by ParquetValueTests
         }
         using (file)
