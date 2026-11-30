@@ -156,7 +156,10 @@ public class StreamedWriteTests
             await Write(stream, Bytes(5 * Part + 1, 4), async: true);
         Assert.Empty(store.Objects);
         Assert.Equal(0, store.OpenUploads);
-        Assert.StartsWith("DELETE /bucket/t/f?uploadId=", store.Seen[^1]);
+        // The upload was aborted after its parts were cancelled. A cancelled part whose bytes were sent may still be
+        // read by the store after the abort (the fake reads each connection on the thread pool, late under load):
+        // it finds no upload then, and nothing stays.
+        Assert.Equal(1, Count(store, "DELETE /bucket/t/f?uploadId="));
         Assert.Equal(0, Count(store, "POST /bucket/t/f?uploadId="));
     }
 
