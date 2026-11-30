@@ -649,13 +649,6 @@ type MergeActionType =
     | NotMatchedInsert
     | NotMatchedBySourceDelete
 
-    member internal this.ToNative() =
-        match this with
-        | MatchedUpdate -> PlMergeActionType.MatchedUpdate
-        | MatchedDelete -> PlMergeActionType.MatchedDelete
-        | NotMatchedInsert -> PlMergeActionType.NotMatchedInsert
-        | NotMatchedBySourceDelete -> PlMergeActionType.NotMatchedBySourceDelete
-
 /// <summary>
 /// Specifies the behavior when bulk ingesting a DataFrame into an ADBC database table.
 /// </summary>

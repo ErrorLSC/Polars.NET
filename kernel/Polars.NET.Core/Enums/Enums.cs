@@ -418,17 +418,6 @@ public enum PlAvroCompression : byte
     Zstandard = 3,
 }
 
-/// <summary>
-/// Defines the type of action to perform during a Delta Merge operation.
-/// </summary>
-public enum PlMergeActionType : byte
-{
-    MatchedUpdate = 0,
-    MatchedDelete = 1,
-    NotMatchedInsert = 2,
-    NotMatchedBySourceDelete = 3
-}
-
 public enum PlCatalogTableType : byte
 {
     Managed = 0,

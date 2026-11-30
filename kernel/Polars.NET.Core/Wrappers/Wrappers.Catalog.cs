@@ -336,15 +336,14 @@ public readonly partial struct PolarsWrapper
             cloudValues);
     }
 
-    public static void CatalogMergeOrdered(
+    internal static void CatalogMergeOrdered(
         CatalogHandle handle,
         string catalogName,
         string schemaName,
         string tableName,
         LazyFrameHandle sourceLf,
         string[] mergeKeys,
-        PlMergeActionType[] actionTypes,
-        ExprHandle[] actionExprs,
+        IReadOnlyList<Merging.MergeClause> clauses,
         bool can_evolve,
         // Cloud Options
         PlCloudProvider cloudProvider,
@@ -363,8 +362,7 @@ public readonly partial struct PolarsWrapper
             sourceLf,
             access.Location,
             mergeKeys,
-            actionTypes,
-            actionExprs,
+            clauses,
             can_evolve,
             cloudProvider,
             cloudRetries,

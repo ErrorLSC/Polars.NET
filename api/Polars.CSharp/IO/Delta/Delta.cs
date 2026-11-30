@@ -1,7 +1,9 @@
+using System.ComponentModel;
 using System.Text;
 using Polars.NET.Core;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Wrappers;
+using Polars.NET.Core.Merging;
 using Kaminari.Sazanami.Json;
 
 namespace Polars.CSharp;
@@ -1127,9 +1129,17 @@ public static class Delta
 }
 
 /// <summary>
-/// A builder for constructing ordered Delta Lake Merge operations.
-/// This ensures that matched and not-matched conditions are evaluated exactly 
-/// in the order they are chained by the user, adhering to standard SQL MERGE semantics.
+/// Merges rows into a Delta table, as SQL <c>MERGE INTO</c> (Spark with Delta): the clauses are evaluated in the order
+/// they are added, and each row takes the first whose state and condition hold; a row no clause takes stays as it is.
+/// Conditions and values see the table's columns as <c>m.Target(name)</c> and the source's as <c>m.Source(name)</c>.
+/// With no clause, matched rows are updated to the source's and the others inserted (an upsert).
+/// <para>
+/// A source row whose key is null matches nothing. A target row matched by more than one source row fails the merge,
+/// unless the merge only inserts or its one clause of matched rows is an unconditional delete (as Delta's check).
+/// Clauses of whole rows pass over source columns the table lacks, unless the schema may evolve; a column a clause
+/// gives no value keeps the target's value in an update and takes its default (else null; an identity column its
+/// next value) in an insert; generated columns are computed from the new row, and checked where a clause sets them.
+/// </para>
 /// </summary>
 public class DeltaMergeBuilder
 {
@@ -1145,10 +1155,11 @@ public class DeltaMergeBuilder
     private readonly bool _canEvolve;
     private readonly CloudOptions? _cloudOptions;
 
-    private readonly MergeContext _ctx;
+    private readonly MergeContext _ctx = new(global::Polars.NET.Core.Delta.DeltaKernelMerge.SourceSuffix);
 
-    // Use a List to strictly preserve the exact order of method calls
-    private readonly List<(MergeActionType ActionType, Expr Condition)> _actions = [];
+    // The clauses in the order they are added.
+    private readonly List<(MergeClauseKind Kind, Expr Condition, Dictionary<string, IntoExprColumn>? Set)> _clauses = [];
+    private LazyFrame? _tableRows; // the table's rows, for selectors in setters (opened when first asked for)
 
     /// <summary>
     /// Physical Path Merge Builder
@@ -1165,7 +1176,6 @@ public class DeltaMergeBuilder
         _mergeKeys = mergeKeys;
         _canEvolve = canEvolve;
         _cloudOptions = cloudOptions;
-        _ctx = new MergeContext("_src_tmp");
     }
 
     /// <summary>
@@ -1189,103 +1199,67 @@ public class DeltaMergeBuilder
         _mergeKeys = mergeKeys;
         _canEvolve = canEvolve;
         _cloudOptions = cloudOptions;
-        _ctx = new MergeContext("_src_tmp");
     }
 
     /// <summary>
-    /// Update the matched target row with source data.
+    /// Updates the matched target rows (that meet <paramref name="condition"/>): the columns <paramref name="set"/>
+    /// names, or (none) every table column the source has, to the source's values.
     /// </summary>
-    /// <param name="condition">Optional condition for the update to occur. If null, updates all matched rows.</param>
-    public DeltaMergeBuilder WhenMatchedUpdate(Expr? condition = null)
-    {
-        // If condition is null, we default to Polars.Lit(true) for unconditional action
-        _actions.Add((MergeActionType.MatchedUpdate, condition ?? Polars.Lit(true)));
-        return this;
-    }
+    public DeltaMergeBuilder WhenMatchedUpdate(Func<MergeContext, Expr>? condition = null, Action<MergeSetterBuilder>? set = null) =>
+        Add(MergeClauseKind.MatchedUpdate, condition?.Invoke(_ctx), set);
+
+    /// <summary>Updates the matched target rows (that meet <paramref name="condition"/>; null: all) to the source's values.</summary>
+    public DeltaMergeBuilder WhenMatchedUpdate(Expr? condition) => Add(MergeClauseKind.MatchedUpdate, condition, null);
+
+    /// <inheritdoc cref="WhenMatchedUpdate(Func{MergeContext, Expr}?, Action{MergeSetterBuilder}?)"/>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public DeltaMergeBuilder WhenMatchedUpdate(Func<MergeContext, Expr> conditionBuilder) => Add(MergeClauseKind.MatchedUpdate, conditionBuilder(_ctx), null);
+
+    /// <summary>Deletes the matched target rows (that meet <paramref name="condition"/>; null: all).</summary>
+    public DeltaMergeBuilder WhenMatchedDelete(Expr? condition = null) => Add(MergeClauseKind.MatchedDelete, condition, null);
+
+    /// <summary>Deletes the matched target rows that meet the condition <paramref name="conditionBuilder"/> builds.</summary>
+    public DeltaMergeBuilder WhenMatchedDelete(Func<MergeContext, Expr> conditionBuilder) => Add(MergeClauseKind.MatchedDelete, conditionBuilder(_ctx), null);
 
     /// <summary>
-    /// Delete the matched target row.
+    /// Inserts the source rows no target row matches (that meet <paramref name="condition"/>): the columns
+    /// <paramref name="set"/> names (the others take their defaults, else null), or (none) the source row.
     /// </summary>
-    /// <param name="condition">Optional condition for the delete to occur. If null, deletes all matched rows.</param>
-    public DeltaMergeBuilder WhenMatchedDelete(Expr? condition = null)
-    {
-        _actions.Add((MergeActionType.MatchedDelete, condition ?? Polars.Lit(true)));
-        return this;
-    }
+    public DeltaMergeBuilder WhenNotMatchedInsert(Func<MergeContext, Expr>? condition = null, Action<MergeSetterBuilder>? set = null) =>
+        Add(MergeClauseKind.NotMatchedInsert, condition?.Invoke(_ctx), set);
+
+    /// <summary>Inserts the source rows no target row matches (that meet <paramref name="condition"/>; null: all).</summary>
+    public DeltaMergeBuilder WhenNotMatchedInsert(Expr? condition) => Add(MergeClauseKind.NotMatchedInsert, condition, null);
+
+    /// <inheritdoc cref="WhenNotMatchedInsert(Func{MergeContext, Expr}?, Action{MergeSetterBuilder}?)"/>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public DeltaMergeBuilder WhenNotMatchedInsert(Func<MergeContext, Expr> conditionBuilder) => Add(MergeClauseKind.NotMatchedInsert, conditionBuilder(_ctx), null);
 
     /// <summary>
-    /// Insert a new row from the source data when it does not match any target row.
+    /// Updates the target rows no source row matches (that meet <paramref name="condition"/>): the columns
+    /// <paramref name="set"/> names, from the target's columns only (those rows have no source row). Reads the whole table.
     /// </summary>
-    /// <param name="condition">Optional condition for the insert to occur. If null, inserts all unmatched source rows.</param>
-    public DeltaMergeBuilder WhenNotMatchedInsert(Expr? condition = null)
+    public DeltaMergeBuilder WhenNotMatchedBySourceUpdate(Action<MergeSetterBuilder> set, Func<MergeContext, Expr>? condition = null)
     {
-        _actions.Add((MergeActionType.NotMatchedInsert, condition ?? Polars.Lit(true)));
-        return this;
+        ArgumentNullException.ThrowIfNull(set);
+        return Add(MergeClauseKind.NotMatchedBySourceUpdate, condition?.Invoke(_ctx), set);
     }
 
-    /// <summary>
-    /// Delete the target row when it does not exist in the source data.
-    /// </summary>
-    /// <param name="condition">Optional condition for the target delete to occur. If null, deletes all unmatched target rows.</param>
-    public DeltaMergeBuilder WhenNotMatchedBySourceDelete(Expr? condition = null)
-    {
-        _actions.Add((MergeActionType.NotMatchedBySourceDelete, condition ?? Polars.Lit(true)));
-        return this;
-    }
-    /// <summary>
-    /// Update the matched target row with source data using a safe context builder.
-    /// </summary>
-    public DeltaMergeBuilder WhenMatchedUpdate(Func<MergeContext, Expr> conditionBuilder)
-    {
-        _actions.Add((MergeActionType.MatchedUpdate, conditionBuilder(_ctx)));
-        return this;
-    }
+    /// <summary>Deletes the target rows no source row matches (that meet <paramref name="condition"/>; null: all). Reads the whole table.</summary>
+    public DeltaMergeBuilder WhenNotMatchedBySourceDelete(Expr? condition = null) => Add(MergeClauseKind.NotMatchedBySourceDelete, condition, null);
 
-    /// <summary>
-    /// Delete the matched target row using a safe context builder.
-    /// </summary>
-    public DeltaMergeBuilder WhenMatchedDelete(Func<MergeContext, Expr> conditionBuilder)
-    {
-        _actions.Add((MergeActionType.MatchedDelete, conditionBuilder(_ctx)));
-        return this;
-    }
+    /// <summary>Deletes the target rows no source row matches that meet the condition <paramref name="conditionBuilder"/> builds.</summary>
+    public DeltaMergeBuilder WhenNotMatchedBySourceDelete(Func<MergeContext, Expr> conditionBuilder) =>
+        Add(MergeClauseKind.NotMatchedBySourceDelete, conditionBuilder(_ctx), null);
 
-    /// <summary>
-    /// Insert a new row from the source data using a safe context builder.
-    /// </summary>
-    public DeltaMergeBuilder WhenNotMatchedInsert(Func<MergeContext, Expr> conditionBuilder)
-    {
-        _actions.Add((MergeActionType.NotMatchedInsert, conditionBuilder(_ctx)));
-        return this;
-    }
-
-    /// <summary>
-    /// Delete the target row when it does not exist in the source data using a safe context builder.
-    /// </summary>
-    public DeltaMergeBuilder WhenNotMatchedBySourceDelete(Func<MergeContext, Expr> conditionBuilder)
-    {
-        _actions.Add((MergeActionType.NotMatchedBySourceDelete, conditionBuilder(_ctx)));
-        return this;
-    }
-    /// <summary>
-    /// Executes the constructed merge operation against the Delta Table.
-    /// </summary>
+    /// <summary>Runs the merge, as one commit of the table.</summary>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Delta.DeltaException">The merge is not valid for the table (a key or a
+    /// column set is not its own, a clause of rows no source row matches reads the source), a target row is matched by
+    /// more than one source row, a generated column set does not hold, or the commit failed.</exception>
     public void Execute()
     {
-        if (_actions.Count == 0)
-        {
-            WhenMatchedUpdate();
-            WhenNotMatchedInsert();
-        }
-
-        var actionTypes = new PlMergeActionType[_actions.Count];
-        var actionExprs = new ExprHandle[_actions.Count];
-
-        for (int i = 0; i < _actions.Count; i++)
-        {
-            actionTypes[i] = _actions[i].ActionType.ToNative();
-            actionExprs[i] = _actions[i].Condition.CloneHandle();
-        }
+        List<MergeClause> clauses = [.. _clauses.Select(c => new MergeClause(c.Kind, c.Condition.CloneHandle(),
+            c.Set is null ? null : [.. c.Set.Select(static s => new MergeAssignment(s.Key, s.Value.Consume().CloneHandle()))]))];
 
         var (provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values) =
             CloudOptions.ParseCloudOptions(_cloudOptions);
@@ -1299,8 +1273,7 @@ public class DeltaMergeBuilder
                 _tableName!,
                 _sourceLf.CloneHandle(),
                 _mergeKeys,
-                actionTypes,
-                actionExprs,
+                clauses,
                 _canEvolve,
                 provider.ToNative(),
                 retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values
@@ -1312,12 +1285,27 @@ public class DeltaMergeBuilder
                 _sourceLf.CloneHandle(),
                 _path!,
                 _mergeKeys,
-                actionTypes,
-                actionExprs,
+                clauses,
                 _canEvolve,
                 provider.ToNative(),
                 retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values
             );
         }
+    }
+
+    private DeltaMergeBuilder Add(MergeClauseKind kind, Expr? condition, Action<MergeSetterBuilder>? set)
+    {
+        Dictionary<string, IntoExprColumn>? setters = null;
+        if (set is not null)
+        {
+            _tableRows ??= _catalog is not null
+                ? _catalog.ScanCatalogTable(_catalogName!, _schemaName!, _tableName!, cloudOptions: _cloudOptions)
+                : LazyFrame.ScanDelta(_path!, cloudOptions: _cloudOptions);
+            var builder = new MergeSetterBuilder(_ctx, _tableRows);
+            set(builder);
+            setters = builder.Setters;
+        }
+        _clauses.Add((kind, condition ?? Polars.Lit(true), setters));
+        return this;
     }
 }

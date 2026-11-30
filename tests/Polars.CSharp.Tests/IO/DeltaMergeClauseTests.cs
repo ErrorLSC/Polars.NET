@@ -1,0 +1,293 @@
+using System.Text.Json;
+using Kaminari.Seseragi.Lakehouse.Delta;
+using static Polars.CSharp.Polars;
+
+namespace Polars.CSharp.Tests;
+
+/// <summary>
+/// Delta merges with assignments (named SET of matched rows, INSERT of named columns), updates of target rows no source
+/// row matches, and Delta's cardinality rule, through the public builder; as Spark with Delta does them (probed: Spark
+/// twins in the integration tests).
+/// </summary>
+public class DeltaMergeClauseTests
+{
+    private sealed record Row(long id, string s, string part);
+
+    private sealed record Change(long id, string s, string part, string op);
+
+    private sealed record Key(long id, string s);
+
+    private static void InTable(Action<string> body)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"delta_merge_clause_{Guid.NewGuid():N}");
+        try
+        {
+            body(path);
+        }
+        finally
+        {
+            if (Directory.Exists(path)) Directory.Delete(path, true);
+        }
+    }
+
+    /// <summary>A table of (1, a, p), (2, b, p), (3, c, p), (4, d, q), with its properties.</summary>
+    private static void Table(string path, Dictionary<string, string> properties = null)
+    {
+        Delta.CreateTable(path, PolarsSchema.From<Row>(), properties: properties);
+        using DataFrame rows = DataFrame.From<Row>([new(1, "a", "p"), new(2, "b", "p"), new(3, "c", "p"), new(4, "d", "q")]);
+        rows.WriteDelta(path, mode: DeltaSaveMode.Append);
+    }
+
+    private static string[] Rows(string path)
+    {
+        using DataFrame read = DataFrame.ReadDelta(path).Sort("id");
+        long[] ids = read["id"].ToArray<long>();
+        string[] s = read["s"].ToArray<string>();
+        string[] parts = read["part"].ToArray<string>();
+        return [.. ids.Select((id, i) => $"{id}:{s[i]}:{parts[i]}")];
+    }
+
+    /// <summary>The last commit's commitInfo.</summary>
+    private static JsonElement LastCommit(string path)
+    {
+        string last = Directory.GetFiles(Path.Combine(path, "_delta_log"), "*.json").Order(StringComparer.Ordinal).Last();
+        foreach (string line in File.ReadLines(last))
+        {
+            using JsonDocument action = JsonDocument.Parse(line);
+            if (action.RootElement.TryGetProperty("commitInfo", out JsonElement info)) return info.Clone();
+        }
+        throw new InvalidOperationException("no commitInfo");
+    }
+
+    private static long Metric(JsonElement commit, string name) => long.Parse(commit.GetProperty("operationMetrics").GetProperty(name).GetString()!);
+
+    private static int Versions(string path) => Directory.GetFiles(Path.Combine(path, "_delta_log"), "*.json").Length;
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Clauses_set_named_columns_and_update_target_rows_no_source_row_matches(bool deletionVectors)
+    {
+        InTable(path =>
+        {
+            Table(path, deletionVectors ? new() { ["delta.enableDeletionVectors"] = "true" } : null);
+            using DataFrame source = DataFrame.From<Change>([new(2, "B", "p", "u"), new(3, "C", "p", "d"), new(9, "I", "q", "i"), new(10, "J", "r", "x")]);
+
+            source.MergeDeltaOrdered(path, ["id"])
+                .WhenMatchedDelete(m => m.Source("op") == "d")
+                .WhenMatchedUpdate(set: s => s.Set("s", m => ConcatString("", false, m.Target("s"), m.Source("s"))))
+                .WhenNotMatchedInsert(m => m.Source("op") == "i", s => s.Set("id", m => m.Source("id")).Set("part", m => m.Source("part")))
+                .WhenNotMatchedBySourceUpdate(s => s.Set("s", Lit("Z")), m => m.Target("part") == "q")
+                .Execute();
+
+            // As Spark: 2 updated by its SET, 3 deleted, 9 inserted with s left out (null), 10 not inserted, 4 (no source
+            // row, part q) set to Z, 1 kept.
+            Assert.Equal(["1:a:p", "2:bB:p", "4:Z:q", "9::q"], Rows(path));
+            JsonElement commit = LastCommit(path);
+            Assert.Equal((1L, 1L, 1L, 0L, 1L), (Metric(commit, "numTargetRowsMatchedUpdated"), Metric(commit, "numTargetRowsMatchedDeleted"),
+                Metric(commit, "numTargetRowsNotMatchedBySourceUpdated"), Metric(commit, "numTargetRowsNotMatchedBySourceDeleted"), Metric(commit, "numTargetRowsInserted")));
+            Assert.Equal((2L, 1L), (Metric(commit, "numTargetRowsUpdated"), Metric(commit, "numTargetRowsDeleted")));
+            string bySource = commit.GetProperty("operationParameters").GetProperty("notMatchedBySourcePredicates").GetString()!;
+            Assert.Contains("\"actionType\":\"update\"", bySource);
+        });
+    }
+
+    [Fact]
+    public void Whole_rows_pass_over_source_columns_the_table_lacks_unless_the_schema_may_evolve()
+    {
+        InTable(path =>
+        {
+            Table(path);
+            using (DataFrame source = DataFrame.From<Change>([new(2, "B", "p", "u"), new(9, "I", "q", "i")]))
+                source.MergeDeltaOrdered(path, ["id"]).Execute();
+            Assert.Equal(["1:a:p", "2:B:p", "3:c:p", "4:d:q", "9:I:q"], Rows(path));
+            using (DataFrame read = DataFrame.ReadDelta(path)) Assert.Equal(["id", "s", "part"], read.Columns);
+
+            using (DataFrame source = DataFrame.From<Change>([new(3, "C", "p", "u")]))
+                source.MergeDeltaOrdered(path, ["id"], canEvolve: true).Execute();
+            using DataFrame evolved = DataFrame.ReadDelta(path).Sort("id");
+            Assert.Equal(["id", "s", "part", "op"], evolved.Columns);
+            Assert.Equal([null, null, "u", null, null], evolved["op"].ToArray<string>());
+        });
+    }
+
+    [Fact]
+    public void Clauses_Delta_refuses_are_refused_before_any_commit()
+    {
+        InTable(path =>
+        {
+            Table(path);
+            int versions = Versions(path);
+            using DataFrame source = DataFrame.From<Change>([new(2, "B", "p", "u")]);
+            var bySource = Assert.Throws<DeltaException>(() =>
+                source.MergeDeltaOrdered(path, ["id"]).WhenNotMatchedBySourceUpdate(s => s.Set("s", m => m.Source("s"))).Execute());
+            Assert.Contains("source's column 's'", bySource.Message);
+            var unknown = Assert.Throws<DeltaException>(() => source.MergeDeltaOrdered(path, ["id"]).WhenMatchedUpdate(set: s => s.Set("nope", Lit(1))).Execute());
+            Assert.Contains("no column 'nope'", unknown.Message);
+            Assert.Equal(versions, Versions(path));
+        });
+    }
+
+    /// <summary>A merge of a source matching target row 2 twice (and holding 11), by its clauses.</summary>
+    public static TheoryData<string, string> Cardinality => new()
+    {
+        { "update whose condition takes neither", null },
+        { "unconditional delete", "1:a:p 3:c:p 4:d:q" },
+        { "conditional delete", null },
+        { "two deletes", null },
+        { "update of rows no source row matches", null },
+        { "unconditional delete and insert", "1:a:p 3:c:p 4:d:q 11:z:p" },
+        { "unconditional delete and delete of rows no source row matches", "1:a:p 3:c:p" },
+        { "insert only", "1:a:p 2:b:p 3:c:p 4:d:q 11:z:p" },
+    };
+
+    [Theory]
+    [MemberData(nameof(Cardinality))]
+    public void A_target_row_two_source_rows_match_fails_the_merge_as_in_Delta(string clauses, string expected)
+    {
+        InTable(path =>
+        {
+            Table(path, new() { ["delta.enableChangeDataFeed"] = "true" });
+            int versions = Versions(path);
+            using DataFrame source = DataFrame.From<Row>([new(2, "x", "p"), new(2, "y", "p"), new(11, "z", "p")]);
+            DeltaMergeBuilder merge = source.MergeDeltaOrdered(path, ["id"]);
+            merge = clauses switch
+            {
+                "update whose condition takes neither" => merge.WhenMatchedUpdate(m => m.Source("s") == "never"),
+                "unconditional delete" => merge.WhenMatchedDelete(),
+                "conditional delete" => merge.WhenMatchedDelete(m => m.Source("s") == "x"),
+                "two deletes" => merge.WhenMatchedDelete(m => m.Source("s") == "q").WhenMatchedDelete(),
+                "update of rows no source row matches" => merge.WhenNotMatchedBySourceUpdate(s => s.Set("s", Lit("Z"))),
+                "unconditional delete and insert" => merge.WhenMatchedDelete().WhenNotMatchedInsert(),
+                "unconditional delete and delete of rows no source row matches" => merge.WhenMatchedDelete().WhenNotMatchedBySourceDelete(Col("id") == 4),
+                _ => merge.WhenNotMatchedInsert(),
+            };
+            if (expected is null)
+            {
+                Assert.Contains("more than one source row", Assert.Throws<DeltaException>(merge.Execute).Message);
+                Assert.Equal(versions, Versions(path));
+                return;
+            }
+            merge.Execute();
+            Assert.Equal(expected, string.Join(" ", Rows(path)));
+            if (clauses.StartsWith("unconditional delete", StringComparison.Ordinal))
+            {
+                // Row 2 deleted once: counted once, one change.
+                Assert.Equal(1L, Metric(LastCommit(path), "numTargetRowsMatchedDeleted"));
+                long version = Versions(path) - 1;
+                using DataFrame changes = Delta.ReadChangeDataFeed(path, version, version).Filter(Col("_change_type") == "delete" & Col("id") == 2L).Collect();
+                Assert.Equal(1, changes.Height);
+            }
+        });
+    }
+
+    [Fact]
+    public void Defaults_fill_and_generated_columns_follow_the_columns_a_clause_gives()
+    {
+        InTable(path =>
+        {
+            Delta.CreateTable(path, new PolarsSchema().Add("id", DataType.Int64).Add("s", DataType.String).Add("g", DataType.Int64),
+                generatedColumns: [new DeltaGeneratedColumn("g", "id * 10")], columnDefaults: [new DeltaColumnDefault("s", "'dflt'")]);
+            using (DataFrame rows = DataFrame.From<Key>([new(1, "a"), new(2, "b")])) rows.WriteDelta(path, mode: DeltaSaveMode.Append);
+
+            // Insert of named columns: s takes its default, g is computed. Update of 1's id: g follows it. 2 untouched.
+            using (DataFrame source = DataFrame.From<Key>([new(1, "A"), new(5, "E")]))
+                source.MergeDeltaOrdered(path, ["id"])
+                    .WhenMatchedUpdate(set: s => s.Set("id", m => m.Source("id") + 100))
+                    .WhenNotMatchedInsert(set: s => s.Set("id", m => m.Source("id")))
+                    .Execute();
+            using (DataFrame read = DataFrame.ReadDelta(path).Sort("id"))
+            {
+                Assert.Equal([2L, 5L, 101L], read["id"].ToArray<long>());
+                Assert.Equal(["b", "dflt", "a"], read["s"].ToArray<string>());
+                Assert.Equal([20L, 50L, 1010L], read["g"].ToArray<long>());
+            }
+
+            // Rows no source row matches: their id set, g recomputed.
+            using (DataFrame source = DataFrame.From<Key>([new(5, "E")]))
+                source.MergeDeltaOrdered(path, ["id"]).WhenNotMatchedBySourceUpdate(s => s.Set("id", m => m.Target("id") + 1)).Execute();
+            using (DataFrame read = DataFrame.ReadDelta(path).Sort("id"))
+                Assert.Equal([30L, 50L, 1020L], read["g"].ToArray<long>());
+
+            // One clause sets g, another does not: the other's rows compute it.
+            using (DataFrame source = DataFrame.From<Key>([new(5, "E"), new(7, "G")]))
+                source.MergeDeltaOrdered(path, ["id"])
+                    .WhenMatchedUpdate(set: s => s.Set("g", m => m.Target("id") * 10))
+                    .WhenNotMatchedInsert(set: s => s.Set("id", m => m.Source("id")).Set("s", m => m.Source("s")))
+                    .Execute();
+            using (DataFrame read = DataFrame.ReadDelta(path).Sort("id"))
+                Assert.Equal([30L, 50L, 70L, 1020L], read["g"].ToArray<long>());
+
+            // A generated column set: checked (its own value passes, another fails and commits nothing).
+            int versions = Versions(path);
+            using (DataFrame source = DataFrame.From<Key>([new(5, "E")]))
+            {
+                source.MergeDeltaOrdered(path, ["id"]).WhenMatchedUpdate(set: s => s.Set("g", m => m.Target("id") * 10)).Execute();
+                Assert.Equal(versions + 1, Versions(path));
+                Assert.ThrowsAny<DeltaException>(() => source.MergeDeltaOrdered(path, ["id"]).WhenMatchedUpdate(set: s => s.Set("g", Lit(1L))).Execute());
+                Assert.Equal(versions + 1, Versions(path));
+            }
+        });
+    }
+
+    [Fact]
+    public void Target_rows_no_source_row_matches_are_taken_from_every_file_not_only_those_of_the_source_keys()
+    {
+        InTable(path =>
+        {
+            Table(path);
+            using (DataFrame far = DataFrame.From<Row>([new(100, "x", "p"), new(101, "y", "q")])) far.WriteDelta(path, mode: DeltaSaveMode.Append);
+            using DataFrame source = DataFrame.From<Row>([new(2, "B", "p")]);
+            source.MergeDeltaOrdered(path, ["id"])
+                .WhenMatchedUpdate()
+                .WhenNotMatchedBySourceUpdate(s => s.Set("s", Lit("Z")), m => m.Target("id") >= 100L)
+                .Execute();
+            Assert.Equal(["1:a:p", "2:B:p", "3:c:p", "4:d:q", "100:Z:p", "101:Z:q"], Rows(path));
+        });
+    }
+
+    [Fact]
+    public void Identity_columns_left_out_of_an_insert_are_generated_and_set_ones_refused()
+    {
+        InTable(path =>
+        {
+            Delta.CreateTable(path, new PolarsSchema().Add("id", DataType.Int64).Add("k", DataType.Int64).Add("s", DataType.String),
+                identityColumns: [new DeltaIdentityColumn("id", Start: 100, Step: 10)]);
+            using DataFrame source = DataFrame.FromColumns(new { k = new[] { 1L, 2L }, s = new[] { "a", "b" } });
+            source.MergeDeltaOrdered(path, ["k"]).WhenNotMatchedInsert(set: s => s.Set("k", m => m.Source("k")).Set("s", m => m.Source("s"))).Execute();
+            // Which inserted row takes which value is not defined (in Spark neither).
+            using (DataFrame read = DataFrame.ReadDelta(path).Sort("id"))
+                Assert.Equal([100L, 110L], read["id"].ToArray<long>());
+
+            Assert.Contains("UPDATE on IDENTITY column id", Assert.Throws<DeltaException>(() =>
+                source.MergeDeltaOrdered(path, ["k"]).WhenMatchedUpdate(set: s => s.Set("id", Lit(7L))).Execute()).Message);
+            Assert.Contains("UPDATE on IDENTITY column id", Assert.Throws<DeltaException>(() =>
+                source.MergeDeltaOrdered(path, ["k"]).WhenNotMatchedBySourceUpdate(s => s.Set("id", Lit(7L))).Execute()).Message);
+            Assert.Contains("GENERATED ALWAYS AS IDENTITY", Assert.Throws<DeltaException>(() =>
+                source.MergeDeltaOrdered(path, ["k"]).WhenNotMatchedInsert(set: s => s.Set("id", Lit(7L)).Set("k", m => m.Source("k"))).Execute()).Message);
+        });
+    }
+
+    [Fact]
+    public void An_update_of_rows_no_source_row_matches_records_their_changes_and_keeps_their_row_ids()
+    {
+        InTable(path =>
+        {
+            Table(path, new() { ["delta.enableChangeDataFeed"] = "true", [DeltaTableProperties.EnableRowTracking] = "true" });
+            Dictionary<string, long> before;
+            using (DataFrame read = DataFrame.ReadDelta(path, rowIdColumn: "row_id"))
+                before = read["s"].ToArray<string>().Zip(read["row_id"].ToArray<long>()).ToDictionary(p => p.First, p => p.Second);
+
+            using (DataFrame source = DataFrame.From<Row>([new(2, "B", "p")]))
+                source.MergeDeltaOrdered(path, ["id"]).WhenNotMatchedBySourceUpdate(s => s.Set("s", Lit("Z")), m => m.Target("id") == 4L).Execute();
+
+            Assert.Equal(["1:a:p", "2:b:p", "3:c:p", "4:Z:q"], Rows(path));
+            using (DataFrame read = DataFrame.ReadDelta(path, rowIdColumn: "row_id").Filter(Col("id") == 4L))
+                Assert.Equal(before["d"], read["row_id"].ToArray<long>()[0]);
+            long version = Versions(path) - 1;
+            using DataFrame changes = Delta.ReadChangeDataFeed(path, version, version).Sort("_change_type").Collect();
+            Assert.Equal(["update_postimage", "update_preimage"], changes["_change_type"].ToArray<string>());
+            Assert.Equal(["Z", "d"], changes["s"].ToArray<string>());
+        });
+    }
+}

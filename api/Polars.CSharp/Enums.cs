@@ -961,14 +961,6 @@ internal static class EnumExtensions
         AvroCompression.Zstandard => CoreEnums.PlAvroCompression.Zstandard,
         _ => throw new ArgumentOutOfRangeException(nameof(compression), compression, null)
     };
-    internal static CoreEnums.PlMergeActionType ToNative(this MergeActionType condition) => condition switch
-    {
-        MergeActionType.MatchedUpdate => CoreEnums.PlMergeActionType.MatchedUpdate,
-        MergeActionType.MatchedDelete => CoreEnums.PlMergeActionType.MatchedDelete,
-        MergeActionType.NotMatchedInsert => CoreEnums.PlMergeActionType.NotMatchedInsert,
-        MergeActionType.NotMatchedBySourceDelete => CoreEnums.PlMergeActionType.NotMatchedBySourceDelete,
-        _ => throw new ArgumentOutOfRangeException(nameof(condition), condition, null)
-    };
     internal static CoreEnums.PlCatalogTableType ToNative(this CatalogTableType tableType) => tableType switch
     {
         CatalogTableType.External => CoreEnums.PlCatalogTableType.External,

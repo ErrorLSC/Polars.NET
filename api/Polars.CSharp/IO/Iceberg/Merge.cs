@@ -43,14 +43,8 @@ public sealed class IcebergMergeBuilder
     public IcebergMergeBuilder WhenMatchedUpdate(Func<MergeContext, Expr>? condition = null, Action<MergeSetterBuilder>? set = null) =>
         Add(MergeClauseKind.MatchedUpdate, condition, set);
 
-    /// <inheritdoc cref="WhenMatchedUpdate(Func{MergeContext, Expr}?, Action{MergeSetterBuilder}?)"/>
-    public IcebergMergeBuilder WhenMatchedUpdate(Expr condition, Action<MergeSetterBuilder>? set = null) => Add(MergeClauseKind.MatchedUpdate, _ => condition, set);
-
     /// <summary>Deletes the matched table rows (that meet <paramref name="condition"/>).</summary>
     public IcebergMergeBuilder WhenMatchedDelete(Func<MergeContext, Expr>? condition = null) => Add(MergeClauseKind.MatchedDelete, condition, null);
-
-    /// <inheritdoc cref="WhenMatchedDelete(Func{MergeContext, Expr}?)"/>
-    public IcebergMergeBuilder WhenMatchedDelete(Expr condition) => Add(MergeClauseKind.MatchedDelete, _ => condition, null);
 
     /// <summary>
     /// Inserts the source rows no table row matches (that meet <paramref name="condition"/>): the columns
@@ -59,10 +53,6 @@ public sealed class IcebergMergeBuilder
     /// </summary>
     public IcebergMergeBuilder WhenNotMatchedInsert(Func<MergeContext, Expr>? condition = null, Action<MergeSetterBuilder>? set = null) =>
         Add(MergeClauseKind.NotMatchedInsert, condition, set);
-
-    /// <inheritdoc cref="WhenNotMatchedInsert(Func{MergeContext, Expr}?, Action{MergeSetterBuilder}?)"/>
-    public IcebergMergeBuilder WhenNotMatchedInsert(Expr condition, Action<MergeSetterBuilder>? set = null) =>
-        Add(MergeClauseKind.NotMatchedInsert, _ => condition, set);
 
     /// <summary>
     /// Updates the table rows no source row matches (that meet <paramref name="condition"/>): the columns
@@ -76,9 +66,6 @@ public sealed class IcebergMergeBuilder
 
     /// <summary>Deletes the table rows no source row matches (that meet <paramref name="condition"/>). Reads the whole table.</summary>
     public IcebergMergeBuilder WhenNotMatchedBySourceDelete(Func<MergeContext, Expr>? condition = null) => Add(MergeClauseKind.NotMatchedBySourceDelete, condition, null);
-
-    /// <inheritdoc cref="WhenNotMatchedBySourceDelete(Func{MergeContext, Expr}?)"/>
-    public IcebergMergeBuilder WhenNotMatchedBySourceDelete(Expr condition) => Add(MergeClauseKind.NotMatchedBySourceDelete, _ => condition, null);
 
     /// <summary>Runs the merge, as one snapshot of the table.</summary>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No such table.</exception>

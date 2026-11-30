@@ -2204,7 +2204,22 @@ and DeltaMergeBuilder private (
     schemaName: string option,
     tableName: string option
 ) =
-    let actions = ResizeArray<MergeActionType * Expr>()
+    // The clauses in the order they are added: a condition over the target's and the source's columns, the setters.
+    let clauses = ResizeArray<Polars.NET.Core.Merging.MergeClauseKind * (MergeContext -> Expr) * SetterSpec option>()
+    let always: MergeContext -> Expr = fun _ -> pl.lit true
+
+    let add kind (condition: MergeContext -> Expr) set (builder: DeltaMergeBuilder) =
+        clauses.Add((kind, condition, set))
+        builder
+
+    // The table's rows, for setters that read the target frame.
+    let target () =
+        match catalog with
+        | Some cat -> cat.ScanCatalogTable(catalogName.Value, schemaName.Value, tableName.Value, ?cloudOptions = cloudOptions)
+        | None ->
+            let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            new LazyFrame(PolarsWrapper.ScanDelta(path.Value, Nullable(), Nullable(), Nullable(), ParallelStrategy.Auto.ToNative(), false, true, false, true,
+                                                  null, 0u, null, null, cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals, null, null, false))
 
     /// <summary>
     /// Physical Path Merge Builder
@@ -2222,42 +2237,78 @@ and DeltaMergeBuilder private (
     /// Update the matched target row with source data.
     /// </summary>
     member this.WhenMatchedUpdate(?condition: Expr) =
-        actions.Add((MergeActionType.MatchedUpdate, defaultArg condition (pl.lit true)))
-        this
+        let c = defaultArg condition (pl.lit true)
+        add Polars.NET.Core.Merging.MergeClauseKind.MatchedUpdate (fun _ -> c) None this
+
+    /// <summary>
+    /// Updates the matched target rows (that meet the condition): the columns the setters name, to their values over
+    /// the target's columns (<c>ctx.TargetCol</c>) and the source's (<c>ctx.SourceCol</c>).
+    /// </summary>
+    member this.WhenMatchedUpdate(set: SetterSpec, ?condition: MergeContext -> Expr) =
+        add Polars.NET.Core.Merging.MergeClauseKind.MatchedUpdate (defaultArg condition always) (Some set) this
 
     /// <summary>
     /// Delete the matched target row.
     /// </summary>
     member this.WhenMatchedDelete(?condition: Expr) =
-        actions.Add((MergeActionType.MatchedDelete, defaultArg condition (pl.lit true)))
-        this
+        let c = defaultArg condition (pl.lit true)
+        add Polars.NET.Core.Merging.MergeClauseKind.MatchedDelete (fun _ -> c) None this
 
     /// <summary>
     /// Insert a new row from the source data when it does not match any target row.
     /// </summary>
     member this.WhenNotMatchedInsert(?condition: Expr) =
-        actions.Add((MergeActionType.NotMatchedInsert, defaultArg condition (pl.lit true)))
-        this
+        let c = defaultArg condition (pl.lit true)
+        add Polars.NET.Core.Merging.MergeClauseKind.NotMatchedInsert (fun _ -> c) None this
+
+    /// <summary>
+    /// Inserts the source rows no target row matches (that meet the condition): the columns the setters name (the
+    /// others take their defaults, else null).
+    /// </summary>
+    member this.WhenNotMatchedInsert(set: SetterSpec, ?condition: MergeContext -> Expr) =
+        add Polars.NET.Core.Merging.MergeClauseKind.NotMatchedInsert (defaultArg condition always) (Some set) this
+
+    /// <summary>
+    /// Updates the target rows no source row matches (that meet the condition): the columns the setters name, from the
+    /// target's columns only (those rows have no source row). Reads the whole table.
+    /// </summary>
+    member this.WhenNotMatchedBySourceUpdate(set: SetterSpec, ?condition: MergeContext -> Expr) =
+        add Polars.NET.Core.Merging.MergeClauseKind.NotMatchedBySourceUpdate (defaultArg condition always) (Some set) this
 
     /// <summary>
     /// Delete the target row when it does not exist in the source data.
     /// </summary>
     member this.WhenNotMatchedBySourceDelete(?condition: Expr) =
-        actions.Add((MergeActionType.NotMatchedBySourceDelete, defaultArg condition (pl.lit true)))
-        this
+        let c = defaultArg condition (pl.lit true)
+        add Polars.NET.Core.Merging.MergeClauseKind.NotMatchedBySourceDelete (fun _ -> c) None this
 
     /// <summary>
     /// Executes the constructed merge operation against the Delta Table.
     /// </summary>
     member this.Execute() =
-        if actions.Count = 0 then
-            this.WhenMatchedUpdate() |> ignore
-            this.WhenNotMatchedInsert() |> ignore
+        // The target frame is opened only for setters that ask for it.
+        let frame = lazy (target ())
+        let ctx =
+            { SourceCol = fun name -> pl.col (name + Polars.NET.Core.Delta.DeltaKernelMerge.SourceSuffix)
+              TargetCol = pl.col
+              TargetFrame = Unchecked.defaultof<LazyFrame> }
 
-        let actionTypes = actions |> Seq.map (fun (t, _) -> t.ToNative()) |> Seq.toArray
-        let actionExprs = actions |> Seq.map (fun (_, expr) -> expr.CloneHandle()) |> Seq.toArray
+        let assignments (set: SetterSpec option) : System.Collections.Generic.IReadOnlyList<Polars.NET.Core.Merging.MergeAssignment> =
+            match set with
+            | None -> null
+            | Some spec ->
+                let map =
+                    match spec with
+                    | SetterSpec.Explicit m -> m
+                    | SetterSpec.Dynamic f -> f { ctx with TargetFrame = frame.Force() }
+                map |> Seq.map (fun kv -> Polars.NET.Core.Merging.MergeAssignment(kv.Key, kv.Value.CloneHandle())) |> ResizeArray :> System.Collections.Generic.IReadOnlyList<_>
 
-        let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals = 
+        let made =
+            clauses
+            |> Seq.map (fun (kind, condition, set) -> new Polars.NET.Core.Merging.MergeClause(kind, (condition ctx).CloneHandle(), assignments set))
+            |> ResizeArray
+
+        let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals =
             CloudOptions.ParseCloudOptions cloudOptions
 
         match catalog with
@@ -2269,18 +2320,16 @@ and DeltaMergeBuilder private (
                 tableName.Value,
                 sourceLf.CloneHandle(),
                 mergeKeys,
-                actionTypes,
-                actionExprs,
+                made,
                 canEvolve,
                 cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals
             )
         | None ->
             PolarsWrapper.DeltaMergeOrdered(
-                sourceLf.CloneHandle(), 
+                sourceLf.CloneHandle(),
                 path.Value,
                 mergeKeys,
-                actionTypes,
-                actionExprs,
+                made,
                 canEvolve,
                 cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals
             )

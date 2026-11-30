@@ -882,20 +882,18 @@ public class DeltaLakeTests(MinioFixture minio) : IClassFixture<MinioFixture>
         });
 
         // ==========================================
-        // Phase 3: Negative Test
+        // Phase 3: Without evolution NewCol is passed over (as Spark's UPDATE SET * / INSERT *)
         // ==========================================
-        var ex = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(() =>
+        sourceDf.MergeDeltaOrdered(
+            rootUrl,
+            mergeKeys: ["Id"],
+            cloudOptions: options
+        ).Execute();
+        using (var passedOver = LazyFrame.ScanDelta(rootUrl, cloudOptions: options).Sort("Id", false).Collect())
         {
-            sourceDf.MergeDeltaOrdered(
-                rootUrl,
-                mergeKeys: ["Id"],
-                cloudOptions: options
-            ).Execute();
-        });
-
-        Assert.Contains("Schema mismatch", ex.Message);
-        Assert.Contains("NewCol", ex.Message);
-        Assert.Contains("schema evolution", ex.Message);
+            Assert.Equal(["Id", "Val"], passedOver.ColumnNames);
+            Assert.Equal(["Updated_A", "New_B"], passedOver["Val"].ToArray<string>());
+        }
 
         // ==========================================
         // Phase 4: Evolution Test

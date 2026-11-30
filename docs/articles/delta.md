@@ -298,7 +298,7 @@ let changes = cdcStream.Collect()
 
 In complex ETL pipelines, out-of-order evaluations of matched and non-matched conditions can cause unexpected data overwrites.
 
-Polars.NET provides `MergeDeltaOrdered`, ensuring strict evaluation matching ANSI SQL MERGE semantics. As in Spark: a source row with a null key matches nothing, several source rows matching one target row are an error only when that row is updated or deleted, and source values are cast to the table's column types:
+Polars.NET provides `MergeDeltaOrdered`, ensuring strict evaluation matching ANSI SQL MERGE semantics. As in Spark with Delta: a source row with a null key matches nothing; a target row that several source rows match fails the merge, unless the merge only inserts or its one clause of matched rows is an unconditional delete; source values are cast to the table's column types, and source columns the table lacks are passed over unless `canEvolve` adds them:
 
 ::: code-group
 
@@ -339,6 +339,42 @@ sourceBatch.MergeDeltaOrdered("./lake/devices", [| "Id" |], canEvolve = true)
     .WhenMatchedDelete(Delta.Source("IsDeleted") .== pl.lit true)
     .WhenMatchedUpdate(Delta.Source("Reading") .> Delta.Target("Reading"))
     .WhenNotMatchedInsert()
+    .Execute()
+```
+
+:::
+
+Clauses can name the columns they set, as SQL `UPDATE SET col = …` and `INSERT (cols) VALUES (…)`; values see both sides. `WhenNotMatchedBySourceUpdate` updates the target rows no source row matches, from the target's columns only (it reads the whole table). A column a clause gives no value keeps the target's value in an update, and takes its default (else null, or an identity column's next value) in an insert; generated columns are computed from the new row, and checked where a clause sets them:
+
+::: code-group
+
+```csharp [C# (Fluent)]
+var readings = DataFrame.From<DeviceReading>([new(2, "A", 86.5), new(9, "Z", 12.0)]);
+
+readings.MergeDeltaOrdered("./lake/devices", ["Id"])
+    // Matched: only the reading changes, the device stays.
+    .WhenMatchedUpdate(set: s => s.Set("Reading", m => m.Source("Reading")))
+    // New: the id and reading; the other columns take their defaults.
+    .WhenNotMatchedInsert(set: s => s.Set("Id", m => m.Source("Id")).Set("Reading", m => m.Source("Reading")))
+    // Devices this batch did not report: marked stale.
+    .WhenNotMatchedBySourceUpdate(s => s.Set("IsDeleted", Lit(true)), m => m.Target("Reading") < 0.0)
+    .Execute();
+
+record DeviceReading(int Id, string Device, double Reading);
+```
+
+```fsharp [F# (Pipeline)]
+let readings =
+    DataFrame.create [
+        pl.series "Id" [ 2; 9 ]
+        pl.series "Device" [ "A"; "Z" ]
+        pl.series "Reading" [ 86.5; 12.0 ]
+    ]
+
+readings.MergeDeltaOrdered("./lake/devices", [| "Id" |])
+    .WhenMatchedUpdate(SetterSpec.Dynamic(fun m -> Map [ ("Reading", m.SourceCol "Reading") ]))
+    .WhenNotMatchedInsert(SetterSpec.Dynamic(fun m -> Map [ ("Id", m.SourceCol "Id"); ("Reading", m.SourceCol "Reading") ]))
+    .WhenNotMatchedBySourceUpdate(SetterSpec.Explicit(Map [ ("IsDeleted", pl.lit true) ]), (fun m -> m.TargetCol "Reading" .< pl.lit 0.0))
     .Execute()
 ```
 

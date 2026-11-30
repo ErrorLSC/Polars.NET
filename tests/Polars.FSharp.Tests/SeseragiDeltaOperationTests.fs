@@ -394,16 +394,9 @@ let ``Merge takes the first clause that holds, and not-matched-by-source sees th
               MergeClauseKind.MatchedUpdate, src "price" .> pl.col "price"
               MergeClauseKind.NotMatchedInsert, src "price" .> pl.lit 0.0
               MergeClauseKind.NotMatchedBySourceDelete, pl.col "category" .== pl.lit "seasonal" ]
-        // discontinued is not a table column: refused without evolution.
-        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> merge path source [ "id" ] clauses false |> ignore) |> ignore
-        use narrow = source.Drop("discontinued")
-        let clausesNarrow =
-            [ MergeClauseKind.MatchedDelete, src "price" .< pl.lit 6.0
-              MergeClauseKind.MatchedUpdate, src "price" .> pl.col "price"
-              MergeClauseKind.NotMatchedInsert, src "price" .> pl.lit 0.0
-              MergeClauseKind.NotMatchedBySourceDelete, pl.col "category" .== pl.lit "seasonal" ]
-
-        let r = merge path narrow [ "id" ] clausesNarrow false
+        // discontinued is not a table column: the clauses read it, the rows written pass it over (as Spark's).
+        let r = merge path source [ "id" ] clauses false
+        Assert.DoesNotContain("discontinued", Snapshot.Load(LocalFileSystem path).Schema.Fields |> Seq.map (fun f -> f.Name))
 
         // 1: deleted (first clause). 2: seasonal, not in source: deleted. 3: 35 > 30, updated. 4: 120 > 100, updated.
         // 5: price -1, not inserted. 6: inserted. 100: seasonal in a file outside the source's keys: deleted. 101 stays.
@@ -453,7 +446,9 @@ let ``Merge evolves the schema, and keeps target values of columns the source la
                 Series.create("price", [ 25.0; 30.0 ])
                 Series.create("stock", [ 5L; 6L ])
             |]
-        Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> merge path source [ "id" ] [] false |> ignore) |> ignore
+        // Without evolution stock is passed over (as Spark's); with it, added.
+        merge path source [ "id" ] [] false |> ignore
+        Assert.Equal<string list>([ "id"; "price"; "category" ], Snapshot.Load(LocalFileSystem path).Schema.Fields |> Seq.map (fun f -> f.Name) |> List.ofSeq)
         let r = merge path source [ "id" ] [] true
 
         Assert.True(r.SchemaEvolved)

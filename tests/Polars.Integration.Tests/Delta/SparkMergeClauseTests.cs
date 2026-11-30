@@ -1,0 +1,223 @@
+using System.Text.Json;
+using Kaminari.Seseragi.Lakehouse.Delta;
+using Polars.CSharp;
+using static Polars.CSharp.Polars;
+
+namespace Polars.Integration.Tests;
+
+/// <summary>
+/// Delta merges with assignments, updates of target rows no source row matches, and Delta's cardinality rule, twinned
+/// with Spark: Spark merges one of two equal tables by SQL, we merge the other through the public builder; the rows
+/// (read by Spark), the change feed, the commit's row counts and its clauses' actions must be the same.
+/// </summary>
+public class SparkMergeClauseTests
+{
+    private sealed record Change(long id, string s, string part, string op);
+
+    private sealed record Row(long id, string s, string part);
+
+    private static void InRoot(Action<string> body)
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"seseragi_merge_clause_{Guid.NewGuid():N}");
+        try
+        {
+            body(root);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    /// <summary>Two tables (spark, ours) made by the same Spark statements, {table} standing for each.</summary>
+    private static (string Spark, string Ours) Twins(string root, params string[] statements)
+    {
+        string spark = Path.Combine(root, "spark"), ours = Path.Combine(root, "ours");
+        foreach (string table in (string[])[spark, ours])
+            foreach (string statement in statements) LocalSpark.Run("sql", table, statement);
+        return (spark, ours);
+    }
+
+    private static string Rows(string table) => LocalSpark.Run("read", table)[0].RootElement.GetProperty("rows").GetRawText();
+
+    private static string Changes(string table) =>
+        LocalSpark.Run("read_changes", table)[1].RootElement.GetProperty("rows").GetRawText();
+
+    private static int Versions(string table) => Directory.GetFiles(Path.Combine(table, "_delta_log"), "*.json").Length;
+
+    private static readonly string[] Counts =
+    [
+        "numSourceRows", "numTargetRowsInserted", "numTargetRowsUpdated", "numTargetRowsDeleted", "numTargetRowsMatchedUpdated",
+        "numTargetRowsMatchedDeleted", "numTargetRowsNotMatchedBySourceUpdated", "numTargetRowsNotMatchedBySourceDeleted",
+    ];
+
+    /// <summary>The last commit's row counts and its clauses' actions (Spark's predicates are its own text).</summary>
+    private static string Commit(string table)
+    {
+        string last = Directory.GetFiles(Path.Combine(table, "_delta_log"), "*.json").Order(StringComparer.Ordinal).Last();
+        foreach (string line in File.ReadLines(last))
+        {
+            using JsonDocument action = JsonDocument.Parse(line);
+            if (!action.RootElement.TryGetProperty("commitInfo", out JsonElement info)) continue;
+            JsonElement metrics = info.GetProperty("operationMetrics"), parameters = info.GetProperty("operationParameters");
+            IEnumerable<string> counts = Counts.Select(k => $"{k}={metrics.GetProperty(k).GetString()}");
+            IEnumerable<string> actions = ((string[])["matchedPredicates", "notMatchedPredicates", "notMatchedBySourcePredicates"]).Select(k =>
+            {
+                using JsonDocument clauses = JsonDocument.Parse(parameters.GetProperty(k).GetString()!);
+                return $"{k}=[{string.Join(",", clauses.RootElement.EnumerateArray().Select(c => c.GetProperty("actionType").GetString()))}]";
+            });
+            return $"{info.GetProperty("operation").GetString()} {string.Join(" ", counts)} {string.Join(" ", actions)}";
+        }
+        throw new InvalidOperationException($"No commitInfo in {last}");
+    }
+
+    private static void Same(string what, string spark, string ours, bool changes = false)
+    {
+        Assert.True(Rows(spark) == Rows(ours), $"{what}: rows\n spark {Rows(spark)}\n ours  {Rows(ours)}");
+        Assert.Equal(Commit(spark), Commit(ours));
+        if (changes) Assert.True(Changes(spark) == Changes(ours), $"{what}: changes\n spark {Changes(spark)}\n ours  {Changes(ours)}");
+    }
+
+    [SparkTheory]
+    [Trait("DeltaKernel", "Spark")]
+    [InlineData("")]
+    [InlineData(", 'delta.enableDeletionVectors'='true'")]
+    [InlineData(", 'delta.enableChangeDataFeed'='true'")]
+    public void Clauses_with_assignments_commit_what_Spark_commits(string properties)
+    {
+        InRoot(root =>
+        {
+            (string spark, string ours) = Twins(root,
+                $"CREATE TABLE {{table}} (id BIGINT, s STRING DEFAULT 'dflt', part STRING) USING delta TBLPROPERTIES ('delta.feature.allowColumnDefaults'='supported'{properties})",
+                "INSERT INTO {table} (id, s, part) VALUES (1, 'a', 'p'), (2, 'b', 'p'), (3, 'c', 'p'), (4, 'd', 'q'), (5, 'e', 'p')");
+            Change[] changes = [new(2, "B", "p", "u"), new(3, "C", "p", "d"), new(9, "I", "q", "i"), new(10, "J", "r", "x")];
+            string values = string.Join(", ", changes.Select(c => $"({c.id}L, '{c.s}', '{c.part}', '{c.op}')"));
+
+            // Every clause: a matched delete, a matched update of one column from both sides, an insert of named columns
+            // (s takes its default), and the rows no source row matches updated in one partition and deleted by id.
+            LocalSpark.Run("sql", spark, $$"""
+                MERGE INTO {table} t USING (SELECT * FROM VALUES {{values}} AS v(id, s, part, op)) s ON t.id = s.id
+                WHEN MATCHED AND s.op = 'd' THEN DELETE
+                WHEN MATCHED THEN UPDATE SET s = concat(t.s, s.s)
+                WHEN NOT MATCHED AND s.op = 'i' THEN INSERT (id, part) VALUES (s.id, s.part)
+                WHEN NOT MATCHED BY SOURCE AND t.part = 'q' THEN UPDATE SET s = 'Z'
+                WHEN NOT MATCHED BY SOURCE AND t.id = 1 THEN DELETE
+                """);
+            using (DataFrame source = DataFrame.From<Change>(changes))
+                source.MergeDeltaOrdered(ours, ["id"])
+                    .WhenMatchedDelete(m => m.Source("op") == "d")
+                    .WhenMatchedUpdate(set: s => s.Set("s", m => ConcatString("", false, m.Target("s"), m.Source("s"))))
+                    .WhenNotMatchedInsert(m => m.Source("op") == "i", s => s.Set("id", m => m.Source("id")).Set("part", m => m.Source("part")))
+                    .WhenNotMatchedBySourceUpdate(s => s.Set("s", Lit("Z")), m => m.Target("part") == "q")
+                    .WhenNotMatchedBySourceDelete(m => m.Target("id") == 1L)
+                    .Execute();
+            Same("every clause", spark, ours, properties.Contains("ChangeDataFeed"));
+
+            // An upsert of whole rows from a source with a column the table lacks: passed over.
+            Change[] wider = [new(5, "E5", "q", "x"), new(11, "N11", "p", "y")];
+            string widerValues = string.Join(", ", wider.Select(c => $"({c.id}L, '{c.s}', '{c.part}', '{c.op}')"));
+            LocalSpark.Run("sql", spark, $"MERGE INTO {{table}} t USING (SELECT * FROM VALUES {widerValues} AS v(id, s, part, op)) s ON t.id = s.id "
+                                         + "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *");
+            using (DataFrame source = DataFrame.From<Change>(wider)) source.MergeDeltaOrdered(ours, ["id"]).Execute();
+            Same("an upsert with a column the table lacks", spark, ours, properties.Contains("ChangeDataFeed"));
+        });
+    }
+
+    [SparkFact]
+    [Trait("DeltaKernel", "Spark")]
+    public void Generated_columns_are_computed_and_checked_as_Spark_does()
+    {
+        InRoot(root =>
+        {
+            (string spark, string ours) = Twins(root,
+                "CREATE TABLE {table} (id BIGINT, s STRING, g BIGINT GENERATED ALWAYS AS (id * 10)) USING delta",
+                "INSERT INTO {table} (id, s) VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+            Row[] source = [new(2, "B", "-")];
+            const string Using = "MERGE INTO {table} t USING (SELECT * FROM VALUES (2L, 'B') AS v(id, s)) s ON t.id = s.id ";
+
+            // The rows no source row matches get a new id: g follows it; the matched row's s is set: g stays.
+            LocalSpark.Run("sql", spark, Using + "WHEN MATCHED THEN UPDATE SET s = s.s WHEN NOT MATCHED BY SOURCE AND t.id = 3 THEN UPDATE SET id = t.id + 100");
+            using (DataFrame rows = DataFrame.From<Row>(source))
+                rows.MergeDeltaOrdered(ours, ["id"])
+                    .WhenMatchedUpdate(set: s => s.Set("s", m => m.Source("s")))
+                    .WhenNotMatchedBySourceUpdate(s => s.Set("id", m => m.Target("id") + 100), m => m.Target("id") == 3L)
+                    .Execute();
+            Same("generated columns computed", spark, ours);
+
+            // A generated column set to its own value passes; to another fails, committing nothing.
+            LocalSpark.Run("sql", spark, Using + "WHEN MATCHED THEN UPDATE SET g = t.id * 10");
+            using (DataFrame rows = DataFrame.From<Row>(source))
+                rows.MergeDeltaOrdered(ours, ["id"]).WhenMatchedUpdate(set: s => s.Set("g", m => m.Target("id") * 10)).Execute();
+            Same("a generated column set to its value", spark, ours);
+            (int sparkVersions, int ourVersions) = (Versions(spark), Versions(ours));
+            Assert.Contains("DELTA_VIOLATE_CONSTRAINT_WITH_VALUES", Assert.Throws<InvalidOperationException>(() =>
+                LocalSpark.Run("sql", spark, Using + "WHEN MATCHED THEN UPDATE SET g = 1")).Message);
+            using (DataFrame rows = DataFrame.From<Row>(source))
+                Assert.ThrowsAny<DeltaException>(() => rows.MergeDeltaOrdered(ours, ["id"]).WhenMatchedUpdate(set: s => s.Set("g", Lit(1L))).Execute());
+            Assert.Equal((sparkVersions, ourVersions), (Versions(spark), Versions(ours)));
+        });
+    }
+
+    /// <summary>Spark's clauses and ours, of a source matching target row 2 twice (and holding 11).</summary>
+    public static TheoryData<string> Cardinality =>
+    [
+        "update whose condition takes neither", "unconditional delete", "conditional delete", "two deletes", "update of rows no source row matches",
+        "unconditional delete and insert", "unconditional delete and delete of rows no source row matches", "insert only",
+    ];
+
+    [SparkTheory]
+    [Trait("DeltaKernel", "Spark")]
+    [MemberData(nameof(Cardinality))]
+    public void Target_rows_two_source_rows_match_fail_the_merges_Spark_fails(string clauses)
+    {
+        InRoot(root =>
+        {
+            (string spark, string ours) = Twins(root,
+                "CREATE TABLE {table} (id BIGINT, s STRING, part STRING) USING delta TBLPROPERTIES ('delta.enableChangeDataFeed'='true')",
+                "INSERT INTO {table} VALUES (1, 'a', 'p'), (2, 'b', 'p'), (3, 'c', 'p'), (4, 'd', 'q')");
+            string sql = clauses switch
+            {
+                "update whose condition takes neither" => "WHEN MATCHED AND s.s = 'never' THEN UPDATE SET s = s.s",
+                "unconditional delete" => "WHEN MATCHED THEN DELETE",
+                "conditional delete" => "WHEN MATCHED AND s.s = 'x' THEN DELETE",
+                "two deletes" => "WHEN MATCHED AND s.s = 'q' THEN DELETE WHEN MATCHED THEN DELETE",
+                "update of rows no source row matches" => "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET s = 'Z'",
+                "unconditional delete and insert" => "WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT *",
+                "unconditional delete and delete of rows no source row matches" => "WHEN MATCHED THEN DELETE WHEN NOT MATCHED BY SOURCE AND t.id = 4 THEN DELETE",
+                _ => "WHEN NOT MATCHED THEN INSERT *",
+            };
+            using DataFrame source = DataFrame.From<Row>([new(2, "x", "p"), new(2, "y", "p"), new(11, "z", "p")]);
+            DeltaMergeBuilder merge = source.MergeDeltaOrdered(ours, ["id"]);
+            merge = clauses switch
+            {
+                "update whose condition takes neither" => merge.WhenMatchedUpdate(m => m.Source("s") == "never", s => s.Set("s", m => m.Source("s"))),
+                "unconditional delete" => merge.WhenMatchedDelete(),
+                "conditional delete" => merge.WhenMatchedDelete(m => m.Source("s") == "x"),
+                "two deletes" => merge.WhenMatchedDelete(m => m.Source("s") == "q").WhenMatchedDelete(),
+                "update of rows no source row matches" => merge.WhenNotMatchedBySourceUpdate(s => s.Set("s", Lit("Z"))),
+                "unconditional delete and insert" => merge.WhenMatchedDelete().WhenNotMatchedInsert(),
+                "unconditional delete and delete of rows no source row matches" => merge.WhenMatchedDelete().WhenNotMatchedBySourceDelete(Col("id") == 4L),
+                _ => merge.WhenNotMatchedInsert(),
+            };
+            Exception? sparkError = null;
+            try
+            {
+                LocalSpark.Run("sql", spark, $"MERGE INTO {{table}} t USING (SELECT * FROM VALUES (2L, 'x', 'p'), (2L, 'y', 'p'), (11L, 'z', 'p') AS v(id, s, part)) s ON t.id = s.id {sql}");
+            }
+            catch (InvalidOperationException e)
+            {
+                sparkError = e;
+            }
+            if (sparkError is not null)
+            {
+                Assert.Contains("DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE", sparkError.Message);
+                int versions = Versions(ours);
+                Assert.Contains("more than one source row", Assert.Throws<DeltaException>(merge.Execute).Message);
+                Assert.Equal(versions, Versions(ours));
+                return;
+            }
+            merge.Execute();
+            Same(clauses, spark, ours, changes: true);
+        });
+    }
+}

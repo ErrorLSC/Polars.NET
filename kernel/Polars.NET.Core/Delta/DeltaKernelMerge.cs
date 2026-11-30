@@ -39,6 +39,7 @@ internal static class DeltaKernelMerge
     private const string ActionColumn = "__seseragi_action";
     private const string InTarget = "__seseragi_in_target";
     private const string InSource = "__seseragi_in_source";
+    private const string ClauseColumn = "__seseragi_clause";
 
     private const int Keep = 0, Insert = 1, Update = 2, Delete = 3, Ignore = 4;
 
@@ -69,16 +70,14 @@ internal static class DeltaKernelMerge
         string tablePath, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve,
         CloudArgs? cloud)
     {
-        var owned = new List<ExprHandle>(clauses.Select(c => c.Condition));
+        var owned = new List<MergeClause>(clauses);
         try
         {
             if (keys.Length == 0) throw new ArgumentException("A merge needs at least one key.", nameof(keys));
-            if (clauses.Any(static c => c.Set is not null || c.Kind == MergeClauseKind.NotMatchedBySourceUpdate))
-                throw new NotSupportedException("Delta merges take whole-row updates and inserts and by-source deletes only.");
             if (clauses.Count == 0)
             {
                 clauses = [new(MergeClauseKind.MatchedUpdate, PolarsWrapper.Lit(true)), new(MergeClauseKind.NotMatchedInsert, PolarsWrapper.Lit(true))];
-                owned.AddRange(clauses.Select(c => c.Condition));
+                owned.AddRange(clauses);
             }
 
             using DmlTable table = DmlTable.Open(tablePath, cloud);
@@ -87,10 +86,13 @@ internal static class DeltaKernelMerge
             using DataFrameHandle sourceRows = PolarsWrapper.LazyCollect(source, PlEngine.Auto);
             source = null!;
             StructType sourceSchema = DeltaKernelWrite.WithTableMaps(DeltaKernelWrite.SchemaOf(sourceRows), snapshot.Schema);
-            StructType schema = Evolve(snapshot, sourceSchema, keys, canEvolve, out MetadataAction? newMetadata);
+            // Without evolution, source columns the table lacks are only read (Spark passes them over too).
+            StructType written = canEvolve ? sourceSchema : new StructType([.. sourceSchema.Fields.Where(f => snapshot.Schema.Field(f.Name) is not null)]);
+            StructType schema = Evolve(snapshot, written, keys, canEvolve, out MetadataAction? newMetadata);
+            Check(schema, clauses);
 
-            // Files that can hold a matching key; all of them when rows without a source match may be deleted.
-            bool bySource = clauses.Any(c => c.Kind == MergeClauseKind.NotMatchedBySourceDelete);
+            // Files that can hold a matching key; all of them when rows without a source match may be changed.
+            bool bySource = clauses.Any(c => c.Kind is MergeClauseKind.NotMatchedBySourceDelete or MergeClauseKind.NotMatchedBySourceUpdate);
             Predicate? keyRange = bySource ? null : KeyRange(sourceRows, snapshot, keys);
             IReadOnlyList<AddAction> candidates = keyRange is null ? snapshot.Files : snapshot.FilesMatching(keyRange);
 
@@ -104,17 +106,19 @@ internal static class DeltaKernelMerge
             // collects only which target rows change and how; the second runs the join again and streams the new
             // rows (and change data) into files, so changed rows are never held whole.
             LazyFrameHandle joined = Join(table, candidates, sourceRows, snapshot.Schema, sourceSchema, schema, keys);
-            ExprHandle action = ActionOf(clauses);
+            // Only a source whose keys repeat can match a target row more than once.
+            if (CardinalityChecked(clauses) && KeysRepeat(sourceRows, keys)) CheckCardinality(PolarsWrapper.LazyClone(joined), keys);
+            (ExprHandle clause, ExprHandle action) = ClauseOf(clauses);
             using LazyFrameHandle changed = PolarsWrapper.LazyFilter(
-                PolarsWrapper.LazyWithColumns(joined, [PolarsWrapper.Alias(action, ActionColumn)]),
+                PolarsWrapper.LazyWithColumns(joined, [PolarsWrapper.Alias(clause, ClauseColumn), PolarsWrapper.Alias(action, ActionColumn)]),
                 PolarsWrapper.IsIn(PolarsWrapper.Col(ActionColumn), Ints(Insert, Update, Delete), nullsEqual: false));
             using DataFrameHandle actions = PolarsWrapper.LazyCollect(
                 PolarsWrapper.LazySelect(PolarsWrapper.LazyClone(changed),
-                    [PolarsWrapper.Col(FileColumn), PolarsWrapper.Col(DeltaKernelScan.RowIndexColumn), PolarsWrapper.Col(ActionColumn)]),
+                    [PolarsWrapper.Col(FileColumn), PolarsWrapper.Col(DeltaKernelScan.RowIndexColumn), PolarsWrapper.Col(ActionColumn), PolarsWrapper.Col(ClauseColumn)]),
                 PlEngine.Auto);
 
             var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            var counts = Apply(table, candidates, actions, changed, schema, sourceSchema, generate, plan);
+            Counts counts = Apply(table, candidates, actions, changed, schema, sourceSchema, clauses, generate, plan);
             // The metadata goes in once the rows are planned: inserted rows move identity high water marks.
             newMetadata = DeltaKernelIdentity.WithMarks(newMetadata, snapshot.Metadata, DeltaKernelIdentity.Marks(generate, counts.Inserted));
             if (newMetadata is not null) transaction.SetMetadata(newMetadata);
@@ -128,6 +132,10 @@ internal static class DeltaKernelMerge
                        .WithMetric("numTargetRowsInserted", counts.Inserted)
                        .WithMetric("numTargetRowsUpdated", counts.Updated)
                        .WithMetric("numTargetRowsDeleted", counts.Deleted)
+                       .WithMetric("numTargetRowsMatchedUpdated", counts.MatchedUpdated)
+                       .WithMetric("numTargetRowsMatchedDeleted", counts.MatchedDeleted)
+                       .WithMetric("numTargetRowsNotMatchedBySourceUpdated", counts.BySourceUpdated)
+                       .WithMetric("numTargetRowsNotMatchedBySourceDeleted", counts.BySourceDeleted)
                        .WithMetric("numTargetRowsCopied", plan.CopiedRows)
                        .WithMetric("numOutputRows", counts.Inserted + counts.Updated + plan.CopiedRows)
                        .WithMetric("numTargetFilesAdded", plan.Adds.Count)
@@ -143,7 +151,7 @@ internal static class DeltaKernelMerge
         finally
         {
             source?.Dispose();
-            foreach (ExprHandle condition in owned) condition.Dispose();
+            foreach (MergeClause clause in owned) clause.Dispose();
         }
     }
 
@@ -231,7 +239,7 @@ internal static class DeltaKernelMerge
 
     /// <summary>
     /// The full join of the candidate files' rows (table columns, row index, file index, a target marker) and the
-    /// source (columns suffixed, cast to the table's types, a source marker) on the keys. Null keys do not match.
+    /// source (columns suffixed, those written cast to their types, a source marker) on the keys. Null keys do not match.
     /// </summary>
     private static LazyFrameHandle Join(
         DmlTable table, IReadOnlyList<AddAction> candidates, DataFrameHandle sourceRows, StructType tableSchema, StructType sourceSchema,
@@ -249,12 +257,14 @@ internal static class DeltaKernelMerge
         var columns = new List<ExprHandle>();
         foreach (StructField field in sourceSchema.Fields)
         {
-            // Every source column takes the type it is written as (a value that does not fit fails).
-            DeltaType type = writtenSchema.Field(field.Name)!.Type;
-            using DataTypeHandle engineType = DeltaKernelScan.EngineType(type);
-            columns.Add(PolarsWrapper.Alias(
-                PolarsWrapper.ExprCast(PolarsWrapper.Col(field.Name), PolarsWrapper.DataTypeExprFromDataType(engineType), strict: true, wrapNumerical: false),
-                field.Name + SourceSuffix));
+            // A source column written takes the type it is written as (a value that does not fit fails); others are only read.
+            ExprHandle value = PolarsWrapper.Col(field.Name);
+            if (writtenSchema.Field(field.Name) is { } written)
+            {
+                using DataTypeHandle engineType = DeltaKernelScan.EngineType(written.Type);
+                value = PolarsWrapper.ExprCast(value, PolarsWrapper.DataTypeExprFromDataType(engineType), strict: true, wrapNumerical: false);
+            }
+            columns.Add(PolarsWrapper.Alias(value, field.Name + SourceSuffix));
         }
         columns.Add(PolarsWrapper.Alias(PolarsWrapper.Lit(true), InSource));
         LazyFrameHandle sourceLf = PolarsWrapper.LazySelect(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(sourceRows)), [.. columns]);
@@ -291,44 +301,140 @@ internal static class DeltaKernelMerge
         }
     }
 
-    /// <summary>The action of each joined row: the first clause that takes it, in order.</summary>
-    private static ExprHandle ActionOf(IReadOnlyList<MergeClause> clauses)
+    /// <summary>
+    /// The index of the first clause, in order, that takes each joined row (-1: none), and its action (none: a source
+    /// row is not inserted, a target row stays).
+    /// </summary>
+    private static (ExprHandle Clause, ExprHandle Action) ClauseOf(IReadOnlyList<MergeClause> clauses)
     {
-        ExprHandle inTarget() => PolarsWrapper.IsNotNull(PolarsWrapper.Col(InTarget));
-        ExprHandle inSource() => PolarsWrapper.IsNotNull(PolarsWrapper.Col(InSource));
-        ExprHandle matched() => PolarsWrapper.And(inTarget(), inSource());
-        ExprHandle sourceOnly() => PolarsWrapper.And(inSource(), PolarsWrapper.Not(inTarget()));
-        ExprHandle targetOnly() => PolarsWrapper.And(inTarget(), PolarsWrapper.Not(inSource()));
+        static ExprHandle FromTarget() => PolarsWrapper.IsNotNull(PolarsWrapper.Col(InTarget));
+        static ExprHandle FromSource() => PolarsWrapper.IsNotNull(PolarsWrapper.Col(InSource));
+        static ExprHandle SourceOnly() => PolarsWrapper.And(FromSource(), PolarsWrapper.Not(FromTarget()));
 
-        // No clause: a source row is not inserted, a target row stays.
-        ExprHandle action = PolarsWrapper.IfElse(sourceOnly(), PolarsWrapper.Lit(Ignore), PolarsWrapper.Lit(Keep));
+        ExprHandle clause = PolarsWrapper.Lit(-1);
+        ExprHandle action = PolarsWrapper.IfElse(SourceOnly(), PolarsWrapper.Lit(Ignore), PolarsWrapper.Lit(Keep));
         for (int i = clauses.Count - 1; i >= 0; i--)
         {
-            var (state, result) = clauses[i].Kind switch
-            {
-                MergeClauseKind.MatchedUpdate => (matched(), Update),
-                MergeClauseKind.MatchedDelete => (matched(), Delete),
-                MergeClauseKind.NotMatchedInsert => (sourceOnly(), Insert),
-                _ => (targetOnly(), Delete),
-            };
+            int result = ActionOf(clauses[i].Kind);
             // A condition that is null does not take the row.
-            ExprHandle condition = PolarsWrapper.FillNull(PolarsWrapper.CloneExpr(clauses[i].Condition), PolarsWrapper.Lit(false));
-            action = PolarsWrapper.IfElse(PolarsWrapper.And(state, condition), PolarsWrapper.Lit(result), action);
+            ExprHandle Takes() => PolarsWrapper.And(clauses[i].Kind switch
+            {
+                MergeClauseKind.MatchedUpdate or MergeClauseKind.MatchedDelete => PolarsWrapper.And(FromTarget(), FromSource()),
+                MergeClauseKind.NotMatchedInsert => SourceOnly(),
+                _ => PolarsWrapper.And(FromTarget(), PolarsWrapper.Not(FromSource())),
+            }, PolarsWrapper.FillNull(PolarsWrapper.CloneExpr(clauses[i].Condition), PolarsWrapper.Lit(false)));
+            clause = PolarsWrapper.IfElse(Takes(), PolarsWrapper.Lit(i), clause);
+            action = PolarsWrapper.IfElse(Takes(), PolarsWrapper.Lit(result), action);
         }
-        return action;
+        return (clause, action);
+    }
+
+    private static int ActionOf(MergeClauseKind kind) => kind switch
+    {
+        MergeClauseKind.MatchedUpdate or MergeClauseKind.NotMatchedBySourceUpdate => Update,
+        MergeClauseKind.NotMatchedInsert => Insert,
+        _ => Delete,
+    };
+
+    /// <summary>Whether a clause is a condition-less one (the builders give <c>true</c> for none).</summary>
+    private static bool Unconditional(MergeClause clause)
+    {
+        using ExprHandle always = PolarsWrapper.Lit(true);
+        return PolarsWrapper.ExprToString(clause.Condition) == PolarsWrapper.ExprToString(always);
+    }
+
+    /// <summary>
+    /// Whether a target row matched by more than one source row fails the merge, as in Delta: unless the merge only
+    /// inserts, or its one clause of matched rows is an unconditional delete.
+    /// </summary>
+    private static bool CardinalityChecked(IReadOnlyList<MergeClause> clauses)
+    {
+        if (clauses.All(static c => c.Kind == MergeClauseKind.NotMatchedInsert)) return false;
+        MergeClause[] matched = [.. clauses.Where(static c => c.Kind is MergeClauseKind.MatchedUpdate or MergeClauseKind.MatchedDelete)];
+        return !(matched is [{ Kind: MergeClauseKind.MatchedDelete } only] && Unconditional(only));
+    }
+
+    /// <summary>Whether two source rows have the same keys, none null (null keys match nothing).</summary>
+    private static bool KeysRepeat(DataFrameHandle sourceRows, string[] keys)
+    {
+        ExprHandle notNull = keys.Select(k => PolarsWrapper.IsNotNull(PolarsWrapper.Col(k))).Aggregate(PolarsWrapper.And);
+        LazyFrameHandle counted = PolarsWrapper.LazyGroupByAgg(
+            PolarsWrapper.LazyFilter(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(sourceRows)), notNull),
+            [.. keys.Select(PolarsWrapper.Col)], [PolarsWrapper.Alias(PolarsWrapper.Len(), "n")], null, maintainOrder: false);
+        LazyFrameHandle repeated = PolarsWrapper.LazySlice(PolarsWrapper.LazyFilter(counted, PolarsWrapper.Gt(PolarsWrapper.Col("n"), PolarsWrapper.Lit(1))), 0, 1);
+        using DataFrameHandle first = PolarsWrapper.LazyCollect(repeated, PlEngine.Auto);
+        return PolarsWrapper.DataFrameHeight(first) > 0;
+    }
+
+    /// <summary>
+    /// Refuses a merge that matched a target row with more than one source row (the joined rows, consumed), naming its
+    /// keys.
+    /// </summary>
+    private static void CheckCardinality(LazyFrameHandle joined, string[] keys)
+    {
+        LazyFrameHandle matched = PolarsWrapper.LazyFilter(joined,
+            PolarsWrapper.And(PolarsWrapper.IsNotNull(PolarsWrapper.Col(InTarget)), PolarsWrapper.IsNotNull(PolarsWrapper.Col(InSource))));
+        LazyFrameHandle counted = PolarsWrapper.LazyGroupByAgg(matched, [PolarsWrapper.Col(FileColumn), PolarsWrapper.Col(DeltaKernelScan.RowIndexColumn)],
+        [
+            PolarsWrapper.Alias(PolarsWrapper.Len(), "n"),
+            .. keys.Select(k => PolarsWrapper.Alias(PolarsWrapper.First(PolarsWrapper.Col(k), ignoreNulls: false), k)),
+        ], null, maintainOrder: false);
+        LazyFrameHandle repeated = PolarsWrapper.LazySlice(PolarsWrapper.LazyFilter(counted, PolarsWrapper.Gt(PolarsWrapper.Col("n"), PolarsWrapper.Lit(1))), 0, 1);
+        using DataFrameHandle first = PolarsWrapper.LazyCollect(repeated, PlEngine.Auto);
+        if (PolarsWrapper.DataFrameHeight(first) == 0) return;
+        using JsonDocument row = DeltaKernelWrite.OneRow(first, [.. keys.Select(PolarsWrapper.Col), PolarsWrapper.Col("n")]);
+        string shown = string.Join(", ", keys.Select(k => $"{k}={row.RootElement.GetProperty(k)}"));
+        throw new DeltaException($"The merge matched a target row ({shown}) with {row.RootElement.GetProperty("n")} source rows, more than one source row: "
+                                 + "make the source's merge keys unique among the rows that match (only a merge whose one clause of matched rows "
+                                 + "is an unconditional delete, or one that only inserts, takes them).");
+    }
+
+    /// <summary>
+    /// Refuses what Delta refuses: a column set that is not the table's (or set twice by a clause); a clause of target
+    /// rows no source row matches that reads source columns, or that updates without assignments.
+    /// </summary>
+    private static void Check(StructType schema, IReadOnlyList<MergeClause> clauses)
+    {
+        foreach (MergeClause clause in clauses)
+        {
+            if (clause.Set is { } set)
+            {
+                foreach (MergeAssignment a in set)
+                {
+                    if (schema.Field(a.Column) is null)
+                        throw new DeltaException($"The table has no column '{a.Column}' to set (its columns: {string.Join(", ", schema.Fields.Select(f => f.Name))}).");
+                }
+                if (set.GroupBy(static a => a.Column, StringComparer.Ordinal).FirstOrDefault(static g => g.Count() > 1) is { } twice)
+                    throw new DeltaException($"A merge clause sets the column '{twice.Key}' twice.");
+            }
+            if (clause.Kind is MergeClauseKind.NotMatchedBySourceUpdate or MergeClauseKind.NotMatchedBySourceDelete)
+            {
+                if (clause.Kind == MergeClauseKind.NotMatchedBySourceUpdate && clause.Set is not { Count: > 0 })
+                    throw new DeltaException("A merge clause updating target rows no source row matches names the columns it sets: there is no source row to take.");
+                IEnumerable<ExprHandle> read = [clause.Condition, .. clause.Set?.Select(static a => a.Value) ?? []];
+                if (read.SelectMany(PolarsWrapper.RootNames).FirstOrDefault(static n => n.EndsWith(SourceSuffix, StringComparison.Ordinal)) is { } column)
+                    throw new DeltaException($"A merge clause of target rows no source row matches reads the source's column '{column[..^SourceSuffix.Length]}': "
+                                             + "those rows have no source row; read the target's columns only.");
+            }
+        }
     }
 
     // ------------------------------------------------------------------
     // Applying the plan
     // ------------------------------------------------------------------
 
-    private readonly record struct Counts(long Inserted, long Updated, long Deleted);
+    /// <summary>The rows a merge changed, target rows counted once each.</summary>
+    private readonly record struct Counts(long Inserted, long MatchedUpdated, long MatchedDeleted, long BySourceUpdated, long BySourceDeleted)
+    {
+        public long Updated => MatchedUpdated + BySourceUpdated;
+        public long Deleted => MatchedDeleted + BySourceDeleted;
+    }
 
     /// <param name="actions">The changed rows' file, row index and action (the first pass).</param>
     /// <param name="changed">The changed rows in full: the query, run again for what is written (the second pass).</param>
     private static Counts Apply(
         DmlTable table, IReadOnlyList<AddAction> candidates, DataFrameHandle actions, LazyFrameHandle changed, StructType schema,
-        StructType sourceSchema, IReadOnlyList<IdentityColumn> generate, DmlPlan plan)
+        StructType sourceSchema, IReadOnlyList<MergeClause> clauses, IReadOnlyList<IdentityColumn> generate, DmlPlan plan)
     {
         if (PolarsWrapper.DataFrameHeight(actions) == 0) return default;
         Snapshot snapshot = table.Snapshot;
@@ -338,36 +444,56 @@ internal static class DeltaKernelMerge
         // Target rows replaced or deleted, per candidate file.
         using RowsByFile hits = TouchedRows(
             PolarsWrapper.LazyFilter(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(actions)), Is(Update, Delete)));
-        long updated = Count(actions, Update), deleted = Count(actions, Delete), inserted = Count(actions, Insert);
+        long inserted = Count(actions, ClausesOf(clauses, MergeClauseKind.NotMatchedInsert));
+        long matchedUpdated = Count(actions, ClausesOf(clauses, MergeClauseKind.MatchedUpdate));
+        long bySourceUpdated = Count(actions, ClausesOf(clauses, MergeClauseKind.NotMatchedBySourceUpdate));
+        long bySourceDeleted = Count(actions, ClausesOf(clauses, MergeClauseKind.NotMatchedBySourceDelete));
+        // A target row an unconditional delete takes with several source rows is deleted once (Spark counts it once).
+        long touchedRows = hits.Sum(static h => (long)h.Value.Cardinality);
+        long matchedDeleted = touchedRows - matchedUpdated - bySourceUpdated - bySourceDeleted;
+        long updated = matchedUpdated + bySourceUpdated;
 
         var written = new List<LazyFrameHandle>();
         var changes = new List<LazyFrameHandle>();
         var marked = new List<(AddAction File, RoaringBitmap64 Rows)>();
         try
         {
-            // Updated and inserted rows: the source's values, the target's for columns the source lacks.
-            // Under row tracking an updated row keeps the target row's id (an inserted one has none: null) and takes
-            // the commit's version.
+            // Updated and inserted rows: the values their clause gives (an update's assignments or the source row over
+            // the target row, an insert's assignments or the source row). Under row tracking an updated row keeps the
+            // target row's id (an inserted one has none: null) and takes the commit's version.
             string[] rowIds = table.RowIdColumns;
             LazyFrameHandle newRows = table.Changed(PolarsWrapper.LazySelect(PolarsWrapper.LazyFilter(Rows(), Is(Insert, Update)),
-                [.. NewRowColumns(schema, snapshot.Schema, sourceSchema, generate), .. rowIds.Select(PolarsWrapper.Col), PolarsWrapper.Col(ActionColumn)]));
-            // Inserted rows take the defaults of columns the source lacks (Spark refuses such an insert instead); then
-            // generated columns the source lacks are computed from the new rows (an inserted row's, an updated row's
-            // new values: Spark's); one the source has is checked.
-            string[] sourceColumns = [.. sourceSchema.Fields.Select(f => f.Name)];
+            [
+                .. NewRowColumns(schema, snapshot.Schema, sourceSchema, clauses, generate), .. rowIds.Select(PolarsWrapper.Col),
+                PolarsWrapper.Col(ActionColumn), PolarsWrapper.Col(ClauseColumn),
+            ]));
+            // An inserted row takes the defaults of the columns its clause gives no value (Spark refuses a source that
+            // lacks a column for a whole-row insert instead); then each generated column its clause gives no value is
+            // computed from the new row (an inserted row's, an updated row's new values: Spark's); one given is checked.
             var defaults = DeltaColumnDefaults.Of(schema, DateTimeOffset.UtcNow);
-            HashSet<string> defaulted = defaults.Missing(sourceColumns);
-            if (defaulted.Count > 0)
-                newRows = defaults.Fill(newRows, defaulted, () => PolarsWrapper.Eq(PolarsWrapper.Col(ActionColumn), PolarsWrapper.Lit(Insert)));
+            foreach (string column in defaults.Names)
+            {
+                int[] giving = Giving(clauses, sourceSchema, column);
+                newRows = defaults.Fill(newRows, new HashSet<string>(StringComparer.Ordinal) { column }, () => PolarsWrapper.And(
+                    PolarsWrapper.Eq(PolarsWrapper.Col(ActionColumn), PolarsWrapper.Lit(Insert)), PolarsWrapper.Not(InClauses(giving))));
+            }
             var generated = DeltaGeneratedColumns.Of(schema);
-            HashSet<string> missing = generated.Missing(sourceColumns);
-            if (missing.Count > 0) newRows = generated.Compute(newRows, missing);
+            foreach (string column in generated.Names)
+            {
+                int[] giving = Giving(clauses, sourceSchema, column);
+                if (giving.Length == 0) newRows = generated.Compute(newRows, new HashSet<string>(StringComparer.Ordinal) { column });
+                else newRows = generated.Recompute(newRows, generated.Names.Where(n => n != column).ToHashSet(StringComparer.Ordinal),
+                    () => PolarsWrapper.Not(InClauses(giving)));
+            }
             written.Add(Project(PolarsWrapper.LazyClone(newRows), schema, rowIds));
 
             if (table.ChangeFeedEnabled)
             {
                 changes.Add(ChangeRows(PolarsWrapper.LazyFilter(Rows(), Is(Update)), schema, snapshot.Schema, rowIds, "update_preimage"));
-                changes.Add(ChangeRows(PolarsWrapper.LazyFilter(Rows(), Is(Delete)), schema, snapshot.Schema, rowIds, "delete"));
+                // A target row deleted with several source rows (an unconditional delete) is one change.
+                LazyFrameHandle deletes = PolarsWrapper.LazyUnique(PolarsWrapper.LazyFilter(Rows(), Is(Delete)),
+                    PolarsWrapper.SelectorCols([FileColumn, DeltaKernelScan.RowIndexColumn]), PlUniqueKeepStrategy.First, maintainOrder: false);
+                changes.Add(ChangeRows(deletes, schema, snapshot.Schema, rowIds, "delete"));
                 changes.Add(DmlTable.WithChangeType(Project(PolarsWrapper.LazyFilter(PolarsWrapper.LazyClone(newRows), Is(Update)), schema, rowIds), "update_postimage"));
                 changes.Add(DmlTable.WithChangeType(Project(PolarsWrapper.LazyFilter(PolarsWrapper.LazyClone(newRows), Is(Insert)), schema, rowIds), "insert"));
             }
@@ -403,7 +529,7 @@ internal static class DeltaKernelMerge
 
             if (changes.Count > 0)
                 plan.ChangeFiles.AddRange(DeltaKernelWrite.WriteChangeFiles(table, DmlTable.Concat(changes)!, schema));
-            return new Counts(inserted, updated, deleted);
+            return new Counts(inserted, matchedUpdated, matchedDeleted, bySourceUpdated, bySourceDeleted);
         }
         finally
         {
@@ -411,7 +537,10 @@ internal static class DeltaKernelMerge
         }
     }
 
-    /// <summary>The touched target rows per file; fails when a target row is matched by more than one source row.</summary>
+    /// <summary>
+    /// The touched target rows per file (a row taken with several source rows once: only an unconditional delete
+    /// takes such rows, the cardinality check refuses the others).
+    /// </summary>
     private static RowsByFile TouchedRows(LazyFrameHandle rows)
     {
         using DataFrameHandle df = PolarsWrapper.LazyCollect(
@@ -420,31 +549,24 @@ internal static class DeltaKernelMerge
         if (PolarsWrapper.DataFrameHeight(df) == 0) return result;
         int[] files = DmlTable.Int32Column(df, FileColumn);
         long[] positions = DmlTable.Int64Column(df, DeltaKernelScan.RowIndexColumn);
-        bool distinct;
         try
         {
-            distinct = result.Collect(files, positions);
+            result.Collect(files, positions);
         }
         catch
         {
             result.Dispose();
             throw;
         }
-        if (!distinct)
-        {
-            result.Dispose();
-            throw new DeltaException(
-                "The merge matched a target row with more than one source row and would update or delete it more than once. " +
-                "Make the source's merge keys unique among the rows that match.");
-        }
         return result;
     }
 
-    private static long Count(DataFrameHandle rows, int action)
+    /// <summary>The rows the clauses of <paramref name="indexes"/> take.</summary>
+    private static long Count(DataFrameHandle rows, int[] indexes)
     {
+        if (indexes.Length == 0) return 0;
         LazyFrameHandle lf = PolarsWrapper.LazySelect(
-            PolarsWrapper.LazyFilter(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(rows)),
-                PolarsWrapper.Eq(PolarsWrapper.Col(ActionColumn), PolarsWrapper.Lit(action))),
+            PolarsWrapper.LazyFilter(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(rows)), InClauses(indexes)),
             [PolarsWrapper.Alias(PolarsWrapper.Len(), "n")]);
         using DataFrameHandle df = PolarsWrapper.LazyCollect(lf, PlEngine.Auto);
         using JsonDocument row = DeltaKernelWrite.OneRow(df, [PolarsWrapper.Col("n")]);
@@ -452,50 +574,80 @@ internal static class DeltaKernelMerge
     }
 
     /// <summary>
-    /// The identity columns whose values inserted rows get generated (the source lacks them); refuses what Spark
-    /// refuses: updating an identity column from the source, inserting the source's values into a GENERATED
-    /// ALWAYS one.
+    /// The identity columns whose values inserted rows get generated (an insert clause gives them no value); refuses
+    /// what Spark refuses: an update clause giving an identity column a value, an insert clause giving a GENERATED
+    /// ALWAYS one a value.
     /// </summary>
     private static List<IdentityColumn> IdentityToGenerate(StructType tableSchema, StructType sourceSchema, IReadOnlyList<MergeClause> clauses)
     {
         var generate = new List<IdentityColumn>();
-        IReadOnlyList<IdentityColumn> identity;
-        identity = IdentityColumns.Of(tableSchema);
-        bool updates = clauses.Any(c => c.Kind == MergeClauseKind.MatchedUpdate);
-        bool inserts = clauses.Any(c => c.Kind == MergeClauseKind.NotMatchedInsert);
-        foreach (IdentityColumn column in identity)
+        foreach (IdentityColumn column in IdentityColumns.Of(tableSchema))
         {
-            bool inSource = sourceSchema.Field(column.Name) is not null;
-            if (inSource && updates) throw DeltaKernelIdentity.UpdateNotSupported(column.Name);
-            if (inSource && inserts && !column.AllowExplicitInsert) throw DeltaKernelIdentity.ExplicitInsert(column.Name);
-            if (!inSource && inserts) generate.Add(column);
+            bool generated = false;
+            foreach (MergeClause clause in clauses)
+            {
+                bool gives = Gives(clause, sourceSchema, column.Name);
+                switch (clause.Kind)
+                {
+                    case MergeClauseKind.MatchedUpdate or MergeClauseKind.NotMatchedBySourceUpdate when gives:
+                        throw DeltaKernelIdentity.UpdateNotSupported(column.Name);
+                    case MergeClauseKind.NotMatchedInsert when gives && !column.AllowExplicitInsert:
+                        throw DeltaKernelIdentity.ExplicitInsert(column.Name);
+                    case MergeClauseKind.NotMatchedInsert when !gives:
+                        generated = true;
+                        break;
+                }
+            }
+            if (generated) generate.Add(column);
         }
         return generate;
     }
 
     /// <summary>
-    /// The columns of updated and inserted rows over the written schema. Identity columns in
-    /// <paramref name="generate"/> get consecutive generated values in inserted rows.
+    /// Whether a clause that writes rows gives <paramref name="column"/> a value: its assignments name it, or (none) the
+    /// source has it.
     /// </summary>
-    private static IEnumerable<ExprHandle> NewRowColumns(StructType schema, StructType tableSchema, StructType sourceSchema, IReadOnlyList<IdentityColumn> generate)
+    private static bool Gives(MergeClause clause, StructType sourceSchema, string column) =>
+        clause.Kind is not (MergeClauseKind.MatchedDelete or MergeClauseKind.NotMatchedBySourceDelete)
+        && (clause.Set is { } set ? set.Any(a => a.Column == column) : sourceSchema.Field(column) is not null);
+
+    /// <summary>The indexes of the clauses that give <paramref name="column"/> a value.</summary>
+    private static int[] Giving(IReadOnlyList<MergeClause> clauses, StructType sourceSchema, string column) =>
+        [.. Enumerable.Range(0, clauses.Count).Where(i => Gives(clauses[i], sourceSchema, column))];
+
+    /// <summary>The indexes of the clauses of <paramref name="kind"/>.</summary>
+    private static int[] ClausesOf(IReadOnlyList<MergeClause> clauses, MergeClauseKind kind) =>
+        [.. Enumerable.Range(0, clauses.Count).Where(i => clauses[i].Kind == kind)];
+
+    /// <summary>Whether a row was taken by one of the clauses of <paramref name="indexes"/>.</summary>
+    private static ExprHandle InClauses(int[] indexes) => indexes.Length == 0
+        ? PolarsWrapper.Lit(false)
+        : PolarsWrapper.IsIn(PolarsWrapper.Col(ClauseColumn), Ints(indexes), nullsEqual: false);
+
+    /// <summary>
+    /// The columns of updated and inserted rows over the written schema: the value the row's clause gives (an
+    /// assignment, or the source's column for a clause of whole rows); else an update keeps the target's value and an
+    /// insert has none (or a generated identity: those in <paramref name="generate"/> get consecutive values).
+    /// </summary>
+    private static IEnumerable<ExprHandle> NewRowColumns(StructType schema, StructType tableSchema, StructType sourceSchema, IReadOnlyList<MergeClause> clauses,
+        IReadOnlyList<IdentityColumn> generate)
     {
         foreach (StructField field in schema.Fields)
         {
-            bool inSource = sourceSchema.Field(field.Name) is not null;
             bool inTable = tableSchema.Field(field.Name) is not null;
-            ExprHandle value;
-            if (inSource)
+            IdentityColumn? identity = generate.FirstOrDefault(c => c.Name == field.Name);
+            ExprHandle value = PolarsWrapper.LitNull();
+            for (int i = clauses.Count - 1; i >= 0; i--)
             {
-                value = PolarsWrapper.Col(field.Name + SourceSuffix);
-            }
-            else
-            {
-                // Not in the source: an update keeps the target's value, an insert has none (or a generated identity).
-                ExprHandle kept = inTable ? PolarsWrapper.Col(field.Name) : PolarsWrapper.LitNull();
-                IdentityColumn? identity = generate.FirstOrDefault(c => c.Name == field.Name);
-                ExprHandle inserted = identity is null ? PolarsWrapper.LitNull() : DeltaKernelIdentity.Value(identity, InsertOrdinal());
-                value = PolarsWrapper.IfElse(
-                    PolarsWrapper.Eq(PolarsWrapper.Col(ActionColumn), PolarsWrapper.Lit(Insert)), inserted, kept);
+                MergeClause clause = clauses[i];
+                if (clause.Kind is MergeClauseKind.MatchedDelete or MergeClauseKind.NotMatchedBySourceDelete) continue;
+                ExprHandle own = !Gives(clause, sourceSchema, field.Name)
+                    ? clause.Kind == MergeClauseKind.NotMatchedInsert
+                        ? identity is null ? PolarsWrapper.LitNull() : DeltaKernelIdentity.Value(identity, InsertOrdinal())
+                        : inTable ? PolarsWrapper.Col(field.Name) : PolarsWrapper.LitNull()
+                    : clause.Set is { } set ? PolarsWrapper.CloneExpr(set.First(a => a.Column == field.Name).Value)
+                    : PolarsWrapper.Col(field.Name + SourceSuffix);
+                value = PolarsWrapper.IfElse(PolarsWrapper.Eq(PolarsWrapper.Col(ClauseColumn), PolarsWrapper.Lit(i)), own, value);
             }
             using DataTypeHandle type = DeltaKernelScan.EngineType(field.Type);
             yield return PolarsWrapper.Alias(
@@ -548,10 +700,10 @@ internal static class DeltaKernelMerge
         string Clauses(Func<MergeClauseKind, bool> which) => JsonText.ObjectArray(clauses.Where(c => which(c.Kind)).Select(c => new Dictionary<string, string>
         {
             ["predicate"] = PolarsWrapper.ExprToString(c.Condition),
-            ["actionType"] = c.Kind is MergeClauseKind.MatchedUpdate ? "update" : c.Kind is MergeClauseKind.NotMatchedInsert ? "insert" : "delete",
+            ["actionType"] = ActionOf(c.Kind) switch { Update => "update", Insert => "insert", _ => "delete" },
         }));
         transaction.WithParameter("matchedPredicates", Clauses(k => k is MergeClauseKind.MatchedUpdate or MergeClauseKind.MatchedDelete))
                    .WithParameter("notMatchedPredicates", Clauses(k => k is MergeClauseKind.NotMatchedInsert))
-                   .WithParameter("notMatchedBySourcePredicates", Clauses(k => k is MergeClauseKind.NotMatchedBySourceDelete));
+                   .WithParameter("notMatchedBySourcePredicates", Clauses(k => k is MergeClauseKind.NotMatchedBySourceDelete or MergeClauseKind.NotMatchedBySourceUpdate));
     }
 }

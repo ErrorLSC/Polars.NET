@@ -590,3 +590,27 @@ let ``LINQ queries over ScanDelta leave out files the filter rules out`` () =
         Assert.ThrowsAny<exn>(fun () -> query { for r in rows do where (r.Id = 12L); select r.Id } |> Seq.toList |> ignore) |> ignore
     finally
         if Directory.Exists path then Directory.Delete(path, true)
+
+[<Fact>]
+let ``Delta merge clauses set named columns and update rows no source row matches`` () =
+    let testPath = Path.Combine(Path.GetTempPath(), $"delta_merge_set_{Guid.NewGuid()}")
+    try
+        let target = DataFrame.create [| Series.create("id", [ 1L; 2L; 3L ]); Series.create("name", [ "a"; "b"; "c" ]); Series.create("price", [ 1.0; 2.0; 3.0 ]) |]
+        target.WriteDelta(testPath, mode = DeltaSaveMode.Overwrite, mkdir = true)
+        let source = DataFrame.create [| Series.create("id", [ 2L; 9L ]); Series.create("name", [ "B"; "N" ]); Series.create("price", [ 20.0; 90.0 ]) |]
+
+        // 2: price set from the source, name kept. 9: inserted with id and name only. 1 and 3 (no source row): price doubled where id = 3.
+        source
+            .MergeDeltaOrdered(testPath, mergeKeys = [ "id" ])
+            .WhenMatchedUpdate(SetterSpec.Dynamic(fun m -> Map [ ("price", m.SourceCol "price") ]))
+            .WhenNotMatchedInsert(SetterSpec.Dynamic(fun m -> Map [ ("id", m.SourceCol "id"); ("name", m.SourceCol "name") ]))
+            .WhenNotMatchedBySourceUpdate(SetterSpec.Dynamic(fun m -> Map [ ("price", m.TargetCol "price" * pl.lit 2.0) ]), (fun m -> m.TargetCol "id" .== pl.lit 3L))
+            .Execute()
+
+        let read = LazyFrame.ScanDelta(testPath).Collect().Sort("id")
+        Assert.Equal<int64 list>([ 1L; 2L; 3L; 9L ], read.["id"].ToArray<int64>() |> List.ofArray)
+        Assert.Equal<string list>([ "a"; "b"; "c"; "N" ], read.["name"].ToArray<string>() |> List.ofArray)
+        Assert.Equal<Nullable<float> list>([ Nullable 1.0; Nullable 20.0; Nullable 6.0; Nullable() ], read.["price"].ToArray<Nullable<float>>() |> List.ofArray)
+    finally
+        if Directory.Exists testPath then
+            Directory.Delete(testPath, true)
