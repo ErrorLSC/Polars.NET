@@ -105,6 +105,7 @@ if [ "$tier" != quick ]; then
     test_run "UC managed tables" "$integration" "DeltaKernel=UnityManaged"
     test_run "Iceberg REST catalog" "$integration" "Iceberg=Rest"
     test_run "Iceberg on Polaris" "$integration" "Iceberg=Polaris"
+    test_run "Iceberg tables at paths" "$integration" "Iceberg=Path"
     test_run "file system contract" "$integration" "FileSystemContract=Local|FileSystemContract=Cloud"
 fi
 

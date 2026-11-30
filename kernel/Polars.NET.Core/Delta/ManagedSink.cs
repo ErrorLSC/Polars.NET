@@ -79,6 +79,17 @@ internal static class ManagedSink
     /// <param name="approxBytesPerFile">The size a file closes at on disk (the last rows cut to fit); 0 for no limit.</param>
     public static SinkResult Sink<TPartition>(
         IWritableFileSystem fileSystem, LazyFrameHandle rows, string[] keys, bool keysPreGrouped, StructField[] dataFields,
+        Func<DataFrameHandle?, TPartition> describe, Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile) =>
+        Sink(fileSystem, rows, keys, keysPreGrouped, schema => WriterSchema(schema, dataFields), describe, pathFor, options, approxBytesPerFile);
+
+    /// <summary>
+    /// As <see cref="Sink{TPartition}(IWritableFileSystem, LazyFrameHandle, string[], bool, StructField[], Func{DataFrameHandle?, TPartition}, Func{TPartition, long, string}, KernelWriteOptions, ulong)"/>,
+    /// the files' schema given by <paramref name="writerSchema"/>: from the first batch's schema, the schema the files
+    /// are written with (field ids in each field's metadata) and the paths of the columns to write as Parquet maps.
+    /// </summary>
+    public static SinkResult Sink<TPartition>(
+        IWritableFileSystem fileSystem, LazyFrameHandle rows, string[] keys, bool keysPreGrouped,
+        Func<Schema, (Schema Schema, IReadOnlySet<string>? Maps)> writerSchema,
         Func<DataFrameHandle?, TPartition> describe, Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile)
     {
         int rowGroupRows = options.RowGroupSize > 0 ? options.RowGroupSize : DefaultRowGroupRows;
@@ -154,15 +165,79 @@ internal static class ManagedSink
 
         // Keys as Hive takes them (an empty string is a null), the files written side by side on every processor.
         DatasetSinkSettings Settings(int columns) => new(
-            new TableFileStore(fileSystem), new DeltaParquetFormat(dataFields, options, rowGroupRows),
+            new TableFileStore(fileSystem), new ManagedParquetFormat(writerSchema, options, rowGroupRows),
             [.. Enumerable.Range(0, keys.Length)], [.. keys.Select(static _ => true)], [.. Enumerable.Range(keys.Length, columns - keys.Length)],
             (long)Math.Min(options.MaxRowsPerFile, long.MaxValue), (long)Math.Min(approxBytesPerFile, long.MaxValue), budget,
             Environment.ProcessorCount, options.SyncOnClose != PlSyncOnClose.None);
     }
 
     /// <summary>
-    /// Parquet files as Delta writes them: the writer schema (field ids, maps) and options taken from the first batch's
-    /// schema, then written as the dataset writers write theirs; the caller's rows always encoded at once.
+    /// Sinks <paramref name="rows"/> (consumed; every column written) as files split by keys computed from each chunk
+    /// (<paramref name="keysOf"/>: <paramref name="keyCount"/> columns of the chunk's length, disposed here; not written
+    /// into the files), by size on disk and by rows, as the other overloads do. A partition is described from its first
+    /// row of the keys (<paramref name="describe"/>); an empty string is a partition of its own, apart from null.
+    /// </summary>
+    public static SinkResult SinkKeyed<TPartition>(
+        IWritableFileSystem fileSystem, LazyFrameHandle rows, int keyCount, Func<RecordBatch, IArrowArray[]> keysOf,
+        Func<PartitionRow, TPartition> describe, Func<Schema, (Schema Schema, IReadOnlySet<string>? Maps)> writerSchema,
+        Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile)
+    {
+        int rowGroupRows = options.RowGroupSize > 0 ? options.RowGroupSize : DefaultRowGroupRows;
+        long budget = MemoryBudget;
+        DatasetSink<TPartition>? sink = null;
+        try
+        {
+            using CollectBatchesHandle batches = PolarsWrapper.LazyCollectBatches(rows, PlEngine.Streaming, options.MaintainOrder, (nuint)rowGroupRows);
+            while (true)
+            {
+                using DataFrameHandle batch = PolarsWrapper.CollectBatchesNext(batches, out bool done);
+                if (done) break;
+                List<RecordBatch> chunks = [.. Chunks(batch)];
+                List<IArrowArray> keys = [];
+                try
+                {
+                    if (chunks.Count == 0) continue;
+                    // Each chunk with its keys first; the keyed batches share the chunks' arrays (never disposed apart).
+                    List<RecordBatch> keyed = [];
+                    foreach (RecordBatch chunk in chunks)
+                    {
+                        IArrowArray[] chunkKeys = keysOf(chunk);
+                        keys.AddRange(chunkKeys);
+                        Field[] keyFields = [.. chunkKeys.Select(static (k, i) => new Field($"__partition_key_{i}", k.Data.DataType, true))];
+                        keyed.Add(new RecordBatch(new Schema([.. keyFields, .. chunk.Schema.FieldsList], null), [.. chunkKeys, .. chunk.Arrays], chunk.Length));
+                    }
+                    int columns = chunks[0].ColumnCount;
+                    sink ??= new DatasetSink<TPartition>(new DatasetSinkSettings(
+                        new TableFileStore(fileSystem), new ManagedParquetFormat(writerSchema, options, rowGroupRows),
+                        [.. Enumerable.Range(0, keyCount)], new bool[keyCount], [.. Enumerable.Range(keyCount, columns)],
+                        (long)Math.Min(options.MaxRowsPerFile, long.MaxValue), (long)Math.Min(approxBytesPerFile, long.MaxValue), budget,
+                        Environment.ProcessorCount, options.SyncOnClose != PlSyncOnClose.None), row => describe(row!.Value), pathFor);
+                    sink.Write(keyed, options.KeysPreGrouped);
+                }
+                finally
+                {
+                    foreach (IArrowArray key in keys) key.Dispose();
+                    foreach (RecordBatch chunk in chunks) chunk.Dispose();
+                }
+                sink?.HoldMemory();
+            }
+            if (sink is null) return new SinkResult([], 0);
+            return new SinkResult([.. sink.Finish().Select(static f => new Written(f.Path, f.Bytes, (ParquetFooter)f.Footer!))], sink.ClosedForMemory);
+        }
+        catch
+        {
+            sink?.GiveUp();
+            throw;
+        }
+        finally
+        {
+            sink?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Parquet files as the lakehouse tables write them: the writer schema (field ids, maps) and options taken from the
+    /// first batch's schema, then written as the dataset writers write theirs; the caller's rows always encoded at once.
     /// </summary>
     /// <remarks>
     /// A file written alone could take its rows as batches of its own (row groups encoded side by side), as a dataset
@@ -170,7 +245,8 @@ internal static class ManagedSink
     /// table 730–830 ms either way; three files 730–813 vs 815–840 ms), with 25–30 % more CPU and 1.6–1.8× the peak
     /// anonymous memory: the engine reading the rows keeps the processors busy already.
     /// </remarks>
-    private sealed class DeltaParquetFormat(StructField[] dataFields, KernelWriteOptions options, int rowGroupRows) : DatasetFileFormat
+    private sealed class ManagedParquetFormat(Func<Schema, (Schema Schema, IReadOnlySet<string>? Maps)> schemaOf, KernelWriteOptions options, int rowGroupRows)
+        : DatasetFileFormat
     {
         private ParquetFileFormat? _parquet;
 
@@ -178,7 +254,7 @@ internal static class ManagedSink
 
         public override void Prepare(Schema schema, bool sideBySide, int threads, bool measured)
         {
-            (Schema writerSchema, IReadOnlySet<string>? maps) = WriterSchema(schema, dataFields);
+            (Schema writerSchema, IReadOnlySet<string>? maps) = schemaOf(schema);
             _parquet = new ParquetFileFormat(WriterOptions(options, rowGroupRows, maps), takeBatches: false);
             _parquet.Prepare(writerSchema, sideBySide, threads, measured);
         }

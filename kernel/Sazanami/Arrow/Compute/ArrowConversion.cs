@@ -593,15 +593,6 @@ internal sealed unsafe class RelayoutConversion(IArrowType target) : ArrowConver
             : export.NewArray(length, nulls, [validity, (nint)views], []);
     }
 
-    /// <summary>The bytes of value <paramref name="i"/> of a string or binary array of any layout.</summary>
-    internal static ReadOnlySpan<byte> Bytes(IArrowArray values, int i) => values switch
-    {
-        BinaryArray b => b.GetBytes(i),
-        LargeBinaryArray b => b.GetBytes(i),
-        BinaryViewArray b => b.GetBytes(i),
-        _ => throw new NotSupportedException(values.Data.DataType.Name),
-    };
-
     /// <summary>The values of <paramref name="source"/> appended one by one to an array of <paramref name="target"/>.</summary>
     internal static NativeCArray* Copy(NativeBatchExport export, ArrayData source, IArrowType target)
     {
@@ -612,7 +603,7 @@ internal sealed unsafe class RelayoutConversion(IArrowType target) : ArrowConver
         for (int i = 0; i < source.Length; i++)
         {
             if (values.IsNull(i)) builder.AppendNull();
-            else bytes.Append(Bytes(values, i));
+            else bytes.Append(ArrowBytes.Of(values, i));
         }
         return builder.Export(export);
     }

@@ -326,7 +326,7 @@ internal sealed unsafe class GlobalDictionary : IDisposable
                     continue;
                 }
                 ReadOnlySpan<byte> value = values is not null
-                    ? RelayoutConversion.Bytes(values, j)
+                    ? ArrowBytes.Of(values, j)
                     : dictionary.Buffers[1].Span.Slice((dictionary.Offset + j) * _width, _width);
                 ids[j] = Add(value);
             }

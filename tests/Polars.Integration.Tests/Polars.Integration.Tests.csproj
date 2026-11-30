@@ -52,6 +52,8 @@
     <None Include="Spark/delta_interop.py" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Spark/iceberg_rest.py" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Python/polaris_tables.py" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Python/pyiceberg_read.py" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Spark/iceberg_path.py" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

@@ -103,7 +103,7 @@ internal static class MetadataFiles
     private static string Name(string path) => path[(path.LastIndexOf('/') + 1)..];
 
     /// <summary>A metadata file's JSON (decompressed when it is GZIP), or null when it does not exist.</summary>
-    private static NativeBufferWriter? Read(IFileSystem fileSystem, string path)
+    internal static NativeBufferWriter? Read(IFileSystem fileSystem, string path)
     {
         using FileBytes? bytes = fileSystem.ReadFile(path);
         if (bytes is null) return null;

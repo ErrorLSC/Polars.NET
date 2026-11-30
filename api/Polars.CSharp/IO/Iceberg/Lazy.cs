@@ -36,4 +36,64 @@ public partial class LazyFrame : IDisposable
         string? includePathColumn = null,
         CloudOptions? cloudOptions = null) =>
         new(IcebergKernelScan.Scan(location, snapshotId, reference, asOf, includePathColumn, CloudOptions.ToCloudArgs(cloudOptions)));
+
+    /// <summary>
+    /// Writes the rows to an Apache Iceberg table at a path (format version 2, as Iceberg's Hadoop catalog keeps it:
+    /// <c>metadata/vN.metadata.json</c> and <c>version-hint.text</c>) with Polars.NET's own Iceberg kernel, as one
+    /// snapshot; a table that is not there is created from the rows' columns (see <see cref="Iceberg.CreateTable"/>).
+    /// The rows are matched to the table's columns by name: a column the rows lack is written null (refused for a
+    /// required one), one the table lacks is refused, and each is cast to its column's type only where no value can
+    /// change (int to long, float to double, a decimal to a wider one). Data files are Parquet with field ids and the
+    /// metrics readers prune by, compressed as the table says (<c>write.parquet.compression-codec</c>) and cut at
+    /// <c>write.target-file-size-bytes</c>. A commit that another writer beat is made again on the table as it is then
+    /// (<c>commit.retry.*</c>). Spark, pyiceberg and other Iceberg readers read the table by its directory.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="mode">What to do with a table that is there: append to it (the default), refuse, or write nothing.</param>
+    /// <param name="overwriteWhere">Not written yet: must be null.</param>
+    /// <param name="partitionBy">The partition fields of a table this write creates; for a table that is there, its own
+    /// (or null).</param>
+    /// <param name="properties">The properties of a table this write creates (refused for one that is there).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is there (with
+    /// <see cref="IcebergSaveMode.ErrorIfExists"/>), is not one this writer writes (format version 1 or 3, a catalog's
+    /// table), the rows do not fit its columns, or the commit failed.</exception>
+    public void SinkIceberg(
+        string location,
+        IcebergSaveMode mode = IcebergSaveMode.Append,
+        Expr? overwriteWhere = null,
+        IEnumerable<IcebergPartitionField>? partitionBy = null,
+        IReadOnlyDictionary<string, string>? properties = null,
+        CloudOptions? cloudOptions = null)
+    {
+        if (overwriteWhere is not null)
+            throw new NotSupportedException("overwriteWhere is not written yet.");
+        IcebergPartitionField[] fields = [.. partitionBy ?? []];
+        IcebergKernelWrite.Write(CloneHandle(), location, mode switch
+            {
+                IcebergSaveMode.Append => IcebergKernelWriteMode.Append,
+                IcebergSaveMode.Overwrite => IcebergKernelWriteMode.Overwrite,
+                IcebergSaveMode.OverwritePartitions => IcebergKernelWriteMode.OverwritePartitions,
+                IcebergSaveMode.ErrorIfExists => IcebergKernelWriteMode.ErrorIfExists,
+                IcebergSaveMode.Ignore => IcebergKernelWriteMode.Ignore,
+                _ => throw new ArgumentOutOfRangeException(nameof(mode)),
+            },
+            [.. fields.Select(static f => f.Column)], [.. fields.Select(Iceberg.TransformText)], [.. fields.Select(static f => f.Name)],
+            properties, CloudOptions.ToCloudArgs(cloudOptions));
+    }
+}
+
+/// <summary>What an Iceberg write does with a table that is there already (one that is not is created).</summary>
+public enum IcebergSaveMode
+{
+    /// <summary>Adds the rows to the table.</summary>
+    Append,
+    /// <summary>Replaces the table's rows (with <c>overwriteWhere</c>, those it matches). Not written yet.</summary>
+    Overwrite,
+    /// <summary>Replaces the partitions the rows fall into. Not written yet.</summary>
+    OverwritePartitions,
+    /// <summary>Refuses to write.</summary>
+    ErrorIfExists,
+    /// <summary>Writes nothing.</summary>
+    Ignore,
 }

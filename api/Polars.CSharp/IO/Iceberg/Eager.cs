@@ -19,4 +19,18 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
         using var lf = LazyFrame.ScanIceberg(location, snapshotId, reference, asOf, includePathColumn, cloudOptions);
         return lf.CollectEagerRead();
     }
+
+    /// <summary>Writes the frame's rows to an Apache Iceberg table at a path, as <see cref="LazyFrame.SinkIceberg"/> writes them.</summary>
+    /// <inheritdoc cref="LazyFrame.SinkIceberg"/>
+    public void WriteIceberg(
+        string location,
+        IcebergSaveMode mode = IcebergSaveMode.Append,
+        Expr? overwriteWhere = null,
+        IEnumerable<IcebergPartitionField>? partitionBy = null,
+        IReadOnlyDictionary<string, string>? properties = null,
+        CloudOptions? cloudOptions = null)
+    {
+        using LazyFrame lf = Lazy();
+        lf.SinkIceberg(location, mode, overwriteWhere, partitionBy, properties, cloudOptions);
+    }
 }

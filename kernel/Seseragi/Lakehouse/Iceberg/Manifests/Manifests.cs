@@ -36,7 +36,8 @@ internal sealed record ManifestFile(
     long? ExistingRows,
     long? DeletedRows,
     IReadOnlyList<FieldSummary>? Partitions,
-    long? FirstRowId);
+    long? FirstRowId,
+    byte[]? KeyMetadata = null);
 
 /// <summary>A decimal partition value: the unscaled value and its scale.</summary>
 internal readonly record struct IcebergDecimal(Int128 Unscaled, int Scale);
@@ -99,7 +100,7 @@ internal static class ManifestReader
                 IArrowArray Col(int id) => batch.Column(Index(schema.FieldsList, id) ?? throw Missing(path, id));
                 IArrowArray? Opt(int id) => Index(schema.FieldsList, id) is int i ? batch.Column(i) : null;
                 IArrowArray manifestPath = Col(500), length = Col(501), spec = Col(502);
-                IArrowArray? content = Opt(517), seq = Opt(515), minSeq = Opt(516), added = Opt(503), partitions = Opt(507), firstRow = Opt(520);
+                IArrowArray? content = Opt(517), seq = Opt(515), minSeq = Opt(516), added = Opt(503), partitions = Opt(507), firstRow = Opt(520), key = Opt(519);
                 IArrowArray? addedFiles = Opt(504), existingFiles = Opt(505), deletedFiles = Opt(506), addedRows = Opt(512), existingRows = Opt(513), deletedRows = Opt(514);
                 for (int r = 0; r < batch.Length; r++)
                 {
@@ -107,7 +108,7 @@ internal static class ManifestReader
                         String(manifestPath, r) ?? throw Missing(path, 500), Long(length, r) ?? 0, (int)(Long(spec, r) ?? 0),
                         (ManifestContent)(Long(content, r) ?? 0), Long(seq, r) ?? 0, Long(minSeq, r) ?? 0, Long(added, r),
                         (int?)Long(addedFiles, r), (int?)Long(existingFiles, r), (int?)Long(deletedFiles, r),
-                        Long(addedRows, r), Long(existingRows, r), Long(deletedRows, r), Summaries(partitions, r), Long(firstRow, r)));
+                        Long(addedRows, r), Long(existingRows, r), Long(deletedRows, r), Summaries(partitions, r), Long(firstRow, r), Bytes(key, r)));
                 }
             }
         }

@@ -79,37 +79,7 @@ public sealed class IcebergRestFixture : IAsyncLifetime
     /// and SESERAGI_SPARK_JAVA_HOME, or keep the defaults (~/.cache/seseragi/iceberg-spark41-venv/bin/python and
     /// ~/.local/jdk-21).
     /// </summary>
-    public List<string[]> Spark(params string[] statements)
-    {
-        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        string python = Environment.GetEnvironmentVariable("SESERAGI_ICEBERG_SPARK_PYTHON")
-                        ?? Path.Combine(home, ".cache", "seseragi", "iceberg-spark41-venv", "bin", "python");
-        var start = new System.Diagnostics.ProcessStartInfo(python)
-        {
-            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
-            WorkingDirectory = Path.GetTempPath(),
-        };
-        start.ArgumentList.Add("-I");
-        start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Spark", "iceberg_rest.py"));
-        start.ArgumentList.Add(Url);
-        start.Environment["JAVA_HOME"] = Environment.GetEnvironmentVariable("SESERAGI_SPARK_JAVA_HOME") ?? Path.Combine(home, ".local", "jdk-21");
-        start.Environment["SPARK_USER"] = "spark";
-        start.Environment["HADOOP_USER_NAME"] = "spark";
-        using var process = System.Diagnostics.Process.Start(start)!;
-        process.StandardInput.Write(System.Text.Json.JsonSerializer.Serialize(statements, IcebergRestJson.Default.StringArray));
-        process.StandardInput.Close();
-        Task<string> errors = process.StandardError.ReadToEndAsync();
-        Task<string> read = process.StandardOutput.ReadToEndAsync();
-        if (!process.WaitForExit(TimeSpan.FromMinutes(10)))
-        {
-            process.Kill(entireProcessTree: true);
-            throw new TimeoutException("Spark did not finish within ten minutes.");
-        }
-        string output = read.Result;
-        if (process.ExitCode != 0) throw new InvalidOperationException($"Spark failed ({process.ExitCode}): {errors.Result[^Math.Min(4000, errors.Result.Length)..]}");
-        return [.. output.Split('\n', StringSplitOptions.RemoveEmptyEntries).Where(l => l.StartsWith('{'))
-            .Select(l => System.Text.Json.JsonDocument.Parse(l).RootElement.GetProperty("rows").EnumerateArray().Select(r => r.GetString()!).ToArray())];
-    }
+    public List<string[]> Spark(params string[] statements) => IcebergOracles.Spark("iceberg_rest.py", Url, statements);
 
     public Task InitializeAsync() => _container.StartAsync();
 

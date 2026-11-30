@@ -1,0 +1,394 @@
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Json;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+
+namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+
+/// <summary>A new table, as its first metadata file holds it (format version 2, no snapshot).</summary>
+/// <param name="TableUuid">Its uuid.</param>
+/// <param name="Location">Its location, as readers resolve the files under it.</param>
+/// <param name="Schema">Its schema (id 0).</param>
+/// <param name="LastColumnId">The highest field id it assigned.</param>
+/// <param name="Spec">Its partition spec (id 0).</param>
+/// <param name="SortOrder">Its sort order (id 0: unsorted, else 1).</param>
+/// <param name="Properties">Its properties.</param>
+/// <param name="CreatedMs">When it is created (milliseconds since the epoch).</param>
+internal sealed record NewTableMetadata(
+    string TableUuid, string Location, IcebergSchema Schema, int LastColumnId, PartitionSpec Spec, SortOrder SortOrder,
+    IReadOnlyDictionary<string, string> Properties, long CreatedMs);
+
+/// <summary>What a commit adds to a table's metadata: a snapshot that becomes the current one of <c>main</c>.</summary>
+/// <param name="Snapshot">The snapshot (its sequence number the table's new last one).</param>
+/// <param name="PreviousMetadataFile">The metadata file committed on (its full location), for the metadata log.</param>
+/// <param name="PreviousLastUpdatedMs">That file's <c>last-updated-ms</c>.</param>
+internal sealed record SnapshotCommit(Snapshot Snapshot, string PreviousMetadataFile, long PreviousLastUpdatedMs);
+
+/// <summary>
+/// Writes table metadata JSON (format version 2), as Iceberg's Java library lays it out. A commit rewrites only the
+/// members it changes (the sequence number, the time, the current snapshot, <c>main</c>, the snapshots and the logs)
+/// and copies every other member as the file it commits on has it, those this kernel does not model too (statistics,
+/// encryption keys, members of later versions of the spec): no table state is lost by a writer that does not know it.
+/// </summary>
+internal static class MetadataJson
+{
+    /// <summary>The format version this kernel writes.</summary>
+    public const int FormatVersion = 2;
+
+    /// <summary>The previous metadata files a table's log keeps when its properties do not say (<c>write.metadata.previous-versions-max</c>).</summary>
+    public const int DefaultPreviousVersionsMax = 100;
+
+    /// <summary>Text as it is (UTF-8, not escaped to <c>\uXXXX</c>), as Java writes it.</summary>
+    private static readonly JsonWriterOptions Options = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    /// <summary>The first metadata file of a new table.</summary>
+    public static NativeBufferWriter Create(NewTableMetadata table) => Document(w =>
+    {
+        w.WriteStartObject();
+        w.WriteNumber("format-version", FormatVersion);
+        w.WriteString("table-uuid", table.TableUuid);
+        w.WriteString("location", table.Location);
+        w.WriteNumber("last-sequence-number", 0);
+        w.WriteNumber("last-updated-ms", table.CreatedMs);
+        w.WriteNumber("last-column-id", table.LastColumnId);
+        w.WriteNumber("current-schema-id", table.Schema.SchemaId);
+        w.WriteStartArray("schemas");
+        WriteSchema(w, table.Schema);
+        w.WriteEndArray();
+        w.WriteNumber("default-spec-id", table.Spec.SpecId);
+        w.WriteStartArray("partition-specs");
+        WriteSpec(w, table.Spec);
+        w.WriteEndArray();
+        // Unpartitioned, the last partition id is 999: the first field of a later spec is 1000.
+        w.WriteNumber("last-partition-id", table.Spec.Fields.Count == 0 ? 999 : table.Spec.Fields.Max(static f => f.FieldId));
+        w.WriteNumber("default-sort-order-id", table.SortOrder.OrderId);
+        w.WriteStartArray("sort-orders");
+        if (table.SortOrder.OrderId != 0) WriteSortOrder(w, new SortOrder(0, []));
+        WriteSortOrder(w, table.SortOrder);
+        w.WriteEndArray();
+        w.WriteStartObject("properties");
+        foreach (var (key, value) in table.Properties) w.WriteString(key, value);
+        w.WriteEndObject();
+        w.WriteNumber("current-snapshot-id", -1);
+        w.WriteStartObject("refs");
+        w.WriteEndObject();
+        foreach (string empty in (string[])["snapshots", "statistics", "partition-statistics", "snapshot-log", "metadata-log"])
+        {
+            w.WriteStartArray(empty);
+            w.WriteEndArray();
+        }
+        w.WriteEndObject();
+    });
+
+    /// <summary>
+    /// The metadata after <paramref name="commit"/>: <paramref name="original"/> (the file committed on) with the
+    /// snapshot added and made <c>main</c>'s, the logs extended (the metadata log cut to
+    /// <paramref name="previousVersionsMax"/> entries, the oldest left out), every other member as it was.
+    /// </summary>
+    /// <exception cref="IcebergException">The original is not a JSON object.</exception>
+    public static NativeBufferWriter Commit(ReadOnlySpan<byte> original, SnapshotCommit commit, int previousVersionsMax)
+    {
+        Snapshot snapshot = commit.Snapshot;
+        (string Name, JsonSlot Value)[] members;
+        try
+        {
+            members = JsonFields.Members(original, JsonFields.Root(original), "The table metadata");
+        }
+        catch (Exception e) when (e is FormatException or JsonSyntaxException)
+        {
+            throw new IcebergException($"The table metadata is not valid: {e.Message}", e);
+        }
+
+        var buffer = new NativeBufferWriter(original.Length + 4096);
+        try
+        {
+            using var w = new Utf8JsonWriter(buffer, Options);
+            w.WriteStartObject();
+            HashSet<string> written = new(StringComparer.Ordinal);
+            foreach (var (name, value) in members)
+            {
+                written.Add(name);
+                if (!Changed(w, name, value, original)) Raw(w, name, original, value);
+            }
+            // Members the original lacks (writers of older versions of the spec leave some out).
+            foreach (string name in (string[])["last-sequence-number", "last-updated-ms", "current-snapshot-id", "refs", "snapshots", "snapshot-log", "metadata-log"])
+            {
+                if (!written.Contains(name)) Changed(w, name, default, original);
+            }
+            w.WriteEndObject();
+        }
+        catch
+        {
+            buffer.Dispose();
+            throw;
+        }
+        return buffer;
+
+        // Writes a member the commit changes; false for one it leaves as it is.
+        bool Changed(Utf8JsonWriter w, string name, JsonSlot value, ReadOnlySpan<byte> source)
+        {
+            switch (name)
+            {
+                case "last-sequence-number":
+                    w.WriteNumber(name, snapshot.SequenceNumber);
+                    return true;
+                case "last-updated-ms":
+                    w.WriteNumber(name, snapshot.TimestampMs);
+                    return true;
+                case "current-snapshot-id":
+                    w.WriteNumber(name, snapshot.SnapshotId);
+                    return true;
+                case "refs":
+                    WriteRefs(w, source, value, snapshot.SnapshotId);
+                    return true;
+                case "snapshots":
+                    w.WriteStartArray(name);
+                    CopyItems(w, source, value);
+                    WriteSnapshot(w, snapshot);
+                    w.WriteEndArray();
+                    return true;
+                case "snapshot-log":
+                    w.WriteStartArray(name);
+                    CopyItems(w, source, value);
+                    w.WriteStartObject();
+                    w.WriteNumber("timestamp-ms", snapshot.TimestampMs);
+                    w.WriteNumber("snapshot-id", snapshot.SnapshotId);
+                    w.WriteEndObject();
+                    w.WriteEndArray();
+                    return true;
+                case "metadata-log":
+                    w.WriteStartArray(name);
+                    JsonSlot[] kept = value.HasValue ? JsonFields.Items(source, value, "metadata-log") : [];
+                    // The new entry and the newest of the old ones, at most the most the table keeps.
+                    int keep = Math.Max(1, previousVersionsMax);
+                    foreach (JsonSlot item in kept.AsSpan(Math.Max(0, kept.Length + 1 - keep))) w.WriteRawValue(JsonFields.Text(source, item), skipInputValidation: true);
+                    w.WriteStartObject();
+                    w.WriteNumber("timestamp-ms", commit.PreviousLastUpdatedMs);
+                    w.WriteString("metadata-file", commit.PreviousMetadataFile);
+                    w.WriteEndObject();
+                    w.WriteEndArray();
+                    return true;
+                default:
+                    return false;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ parts
+
+    /// <summary>A schema (<c>{"type": "struct", "schema-id", "identifier-field-ids"?, "fields"}</c>).</summary>
+    public static void WriteSchema(Utf8JsonWriter w, IcebergSchema schema)
+    {
+        w.WriteStartObject();
+        w.WriteString("type", "struct");
+        w.WriteNumber("schema-id", schema.SchemaId);
+        if (schema.IdentifierFieldIds.Count > 0)
+        {
+            w.WriteStartArray("identifier-field-ids");
+            foreach (int id in schema.IdentifierFieldIds) w.WriteNumberValue(id);
+            w.WriteEndArray();
+        }
+        WriteFields(w, schema.Fields);
+        w.WriteEndObject();
+    }
+
+    private static void WriteFields(Utf8JsonWriter w, IReadOnlyList<IcebergField> fields)
+    {
+        w.WriteStartArray("fields");
+        foreach (IcebergField f in fields)
+        {
+            w.WriteStartObject();
+            w.WriteNumber("id", f.Id);
+            w.WriteString("name", f.Name);
+            w.WriteBoolean("required", f.Required);
+            w.WritePropertyName("type");
+            WriteType(w, f.Type);
+            if (f.Doc is not null) w.WriteString("doc", f.Doc);
+            if (f.InitialDefault is not null)
+            {
+                w.WritePropertyName("initial-default");
+                w.WriteRawValue(f.InitialDefault);
+            }
+            if (f.WriteDefault is not null)
+            {
+                w.WritePropertyName("write-default");
+                w.WriteRawValue(f.WriteDefault);
+            }
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+    }
+
+    /// <summary>A type: a primitive's name, or a struct, list or map object.</summary>
+    public static void WriteType(Utf8JsonWriter w, IcebergType type)
+    {
+        switch (type)
+        {
+            case IcebergPrimitive p:
+                w.WriteStringValue(p.ToString());
+                break;
+            case IcebergStruct s:
+                w.WriteStartObject();
+                w.WriteString("type", "struct");
+                WriteFields(w, s.Fields);
+                w.WriteEndObject();
+                break;
+            case IcebergList l:
+                w.WriteStartObject();
+                w.WriteString("type", "list");
+                w.WriteNumber("element-id", l.ElementId);
+                w.WritePropertyName("element");
+                WriteType(w, l.Element);
+                w.WriteBoolean("element-required", l.ElementRequired);
+                w.WriteEndObject();
+                break;
+            case IcebergMap m:
+                w.WriteStartObject();
+                w.WriteString("type", "map");
+                w.WriteNumber("key-id", m.KeyId);
+                w.WritePropertyName("key");
+                WriteType(w, m.Key);
+                w.WriteNumber("value-id", m.ValueId);
+                w.WritePropertyName("value");
+                WriteType(w, m.Value);
+                w.WriteBoolean("value-required", m.ValueRequired);
+                w.WriteEndObject();
+                break;
+            default:
+                throw new ArgumentException($"No Iceberg type is written for {type}.", nameof(type));
+        }
+    }
+
+    /// <summary>A partition spec (<c>{"spec-id", "fields"}</c>).</summary>
+    public static void WriteSpec(Utf8JsonWriter w, PartitionSpec spec)
+    {
+        w.WriteStartObject();
+        w.WriteNumber("spec-id", spec.SpecId);
+        w.WritePropertyName("fields");
+        WriteSpecFields(w, spec.Fields);
+        w.WriteEndObject();
+    }
+
+    /// <summary>A spec's fields (the array a manifest's <c>partition-spec</c> header holds).</summary>
+    public static void WriteSpecFields(Utf8JsonWriter w, IReadOnlyList<PartitionField> fields)
+    {
+        w.WriteStartArray();
+        foreach (PartitionField f in fields)
+        {
+            w.WriteStartObject();
+            w.WriteString("name", f.Name);
+            w.WriteString("transform", f.Transform.Text);
+            if (f.SourceIds.Count != 1) throw new ArgumentException($"Partition field '{f.Name}' has {f.SourceIds.Count} sources; format version 2 takes one.", nameof(fields));
+            w.WriteNumber("source-id", f.SourceIds[0]);
+            w.WriteNumber("field-id", f.FieldId);
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+    }
+
+    /// <summary>A sort order (<c>{"order-id", "fields"}</c>).</summary>
+    public static void WriteSortOrder(Utf8JsonWriter w, SortOrder order)
+    {
+        w.WriteStartObject();
+        w.WriteNumber("order-id", order.OrderId);
+        w.WriteStartArray("fields");
+        foreach (SortField f in order.Fields)
+        {
+            w.WriteStartObject();
+            w.WriteString("transform", f.Transform.Text);
+            if (f.SourceIds.Count != 1) throw new ArgumentException($"A sort field has {f.SourceIds.Count} sources; format version 2 takes one.", nameof(order));
+            w.WriteNumber("source-id", f.SourceIds[0]);
+            w.WriteString("direction", f.Descending ? "desc" : "asc");
+            w.WriteString("null-order", f.NullsFirst ? "nulls-first" : "nulls-last");
+            w.WriteEndObject();
+        }
+        w.WriteEndArray();
+        w.WriteEndObject();
+    }
+
+    /// <summary>A snapshot, its summary's operation first.</summary>
+    public static void WriteSnapshot(Utf8JsonWriter w, Snapshot snapshot)
+    {
+        w.WriteStartObject();
+        w.WriteNumber("sequence-number", snapshot.SequenceNumber);
+        w.WriteNumber("snapshot-id", snapshot.SnapshotId);
+        if (snapshot.ParentSnapshotId is long parent) w.WriteNumber("parent-snapshot-id", parent);
+        w.WriteNumber("timestamp-ms", snapshot.TimestampMs);
+        w.WriteStartObject("summary");
+        if (snapshot.Operation is { } operation) w.WriteString("operation", operation);
+        foreach (var (key, value) in snapshot.Summary)
+        {
+            if (key != "operation") w.WriteString(key, value);
+        }
+        w.WriteEndObject();
+        w.WriteString("manifest-list", snapshot.ManifestList ?? throw new ArgumentException("A snapshot of format version 2 has a manifest list.", nameof(snapshot)));
+        if (snapshot.SchemaId is int schema) w.WriteNumber("schema-id", schema);
+        w.WriteEndObject();
+    }
+
+    /// <summary>
+    /// The refs with <c>main</c> at <paramref name="snapshotId"/>: its other members (retention) and the other refs as
+    /// they were.
+    /// </summary>
+    private static void WriteRefs(Utf8JsonWriter w, ReadOnlySpan<byte> source, JsonSlot refs, long snapshotId)
+    {
+        w.WriteStartObject("refs");
+        bool main = false;
+        if (refs.HasValue)
+        {
+            foreach (var (name, value) in JsonFields.Members(source, refs, "refs"))
+            {
+                if (name != "main")
+                {
+                    Raw(w, name, source, value);
+                    continue;
+                }
+                main = true;
+                w.WriteStartObject(name);
+                w.WriteNumber("snapshot-id", snapshotId);
+                foreach (var (member, v) in JsonFields.Members(source, value, "the main branch"))
+                {
+                    if (member != "snapshot-id") Raw(w, member, source, v);
+                }
+                w.WriteEndObject();
+            }
+        }
+        if (!main)
+        {
+            w.WriteStartObject("main");
+            w.WriteNumber("snapshot-id", snapshotId);
+            w.WriteString("type", "branch");
+            w.WriteEndObject();
+        }
+        w.WriteEndObject();
+    }
+
+    private static void CopyItems(Utf8JsonWriter w, ReadOnlySpan<byte> source, JsonSlot array)
+    {
+        if (!array.HasValue) return;
+        foreach (JsonSlot item in JsonFields.Items(source, array, "a list of the table metadata")) w.WriteRawValue(JsonFields.Text(source, item), skipInputValidation: true);
+    }
+
+    private static void Raw(Utf8JsonWriter w, string name, ReadOnlySpan<byte> source, JsonSlot value)
+    {
+        w.WritePropertyName(name);
+        w.WriteRawValue(JsonFields.Text(source, value), skipInputValidation: true);
+    }
+
+    private static NativeBufferWriter Document(Action<Utf8JsonWriter> write)
+    {
+        var buffer = new NativeBufferWriter(4096);
+        try
+        {
+            using var w = new Utf8JsonWriter(buffer, Options);
+            write(w);
+        }
+        catch
+        {
+            buffer.Dispose();
+            throw;
+        }
+        return buffer;
+    }
+}

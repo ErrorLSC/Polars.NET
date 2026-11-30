@@ -70,7 +70,7 @@ public class ArrowLayoutTests
                     {
                         byte[]? expected = values[offset + i];
                         Assert.Equal(expected is null, result.IsNull(i));
-                        if (expected is not null) Assert.Equal(expected, RelayoutConversion.Bytes(result, i).ToArray());
+                        if (expected is not null) Assert.Equal(expected, ArrowBytes.Of(result, i).ToArray());
                     }
                 }
             }
@@ -226,7 +226,7 @@ public class ArrowLayoutTests
         {
             DictionaryArray d => Value(d.Dictionary, (int)DictionaryIndices.Read(d.Data, (IntegerType)((DictionaryType)d.Data.DataType).IndexType, i)),
             Int64Array a => a.GetValue(i)!.Value.ToString(),
-            _ => Encoding.UTF8.GetString(RelayoutConversion.Bytes(array, i)),
+            _ => Encoding.UTF8.GetString(ArrowBytes.Of(array, i)),
         };
     }
 

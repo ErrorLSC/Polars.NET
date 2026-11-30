@@ -1,0 +1,375 @@
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+
+namespace Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
+
+/// <summary>
+/// The partition of each row, as a spec's transforms give it: per partition field a key column computed from the
+/// rows (identity, bucket, truncate, year, month, day, hour, void), in native memory. Floats and doubles of an identity
+/// field are keyed by their bits (the spec tells partitions apart by them: -0.0 and 0.0 are two; NaN is one), so
+/// grouping keys never merge values the spec keeps apart. The partition values (as the manifests hold them) and the
+/// partition's path (as Iceberg's Java library names it) are read back from a row of the keys.
+/// </summary>
+internal sealed class PartitionKeys
+{
+    private const long MicrosPerDay = 86_400_000_000L, MicrosPerHour = 3_600_000_000L;
+
+    // Java's canonical NaNs (Float.NaN, Double.NaN): positive quiet NaNs. .NET's float.NaN and double.NaN have the sign bit set.
+    private const int FloatNaN = 0x7FC00000;
+    private const long DoubleNaN = 0x7FF8000000000000L;
+    private static readonly DateOnly Epoch = new(1970, 1, 1);
+
+    /// <summary>How a field's key column holds its values.</summary>
+    private enum Held : byte { Null, Int, Long, FloatBits, DoubleBits, Bool, String, Binary, Decimal }
+
+    private readonly record struct Key(PartitionField Field, int[] Path, IcebergPrimitive Source, IcebergPrimitive Result, Held Held);
+
+    private readonly Key[] _keys;
+
+    /// <param name="spec">The spec.</param>
+    /// <param name="schema">The table's schema; the rows' columns are its columns, in its order.</param>
+    /// <exception cref="IcebergException">A source is not a column of the rows (or inside a list or map), or a transform this writer does not apply.</exception>
+    public PartitionKeys(PartitionSpec spec, IcebergSchema schema)
+    {
+        _keys = [.. spec.Fields.Select(f =>
+        {
+            int[] path = PathOf(schema.Struct, f.SourceIds[0])
+                         ?? throw new IcebergException($"The source of partition field '{f.Name}' is not a column of the table (nor a field of one of its structs).");
+            var source = (IcebergPrimitive)schema.FindField(f.SourceIds[0])!.Type;
+            IcebergPrimitive result = Writing.ManifestWriter.ResultType(f, schema);
+            Held held = f.Transform.Kind == TransformKind.Void ? Held.Null : result.Kind switch
+            {
+                PrimitiveKind.Int or PrimitiveKind.Date => Held.Int,
+                PrimitiveKind.Long or PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz or PrimitiveKind.Time => Held.Long,
+                PrimitiveKind.Float => Held.FloatBits,
+                PrimitiveKind.Double => Held.DoubleBits,
+                PrimitiveKind.Boolean => Held.Bool,
+                PrimitiveKind.String => Held.String,
+                PrimitiveKind.Binary or PrimitiveKind.Fixed or PrimitiveKind.Uuid => Held.Binary,
+                PrimitiveKind.Decimal => Held.Decimal,
+                _ => throw new IcebergException($"The partition field '{f.Name}' has values of type {result}, which this writer does not partition by."),
+            };
+            return new Key(f, path, source, result, held);
+        })];
+    }
+
+    /// <summary>The number of key columns (the spec's fields).</summary>
+    public int Count => _keys.Length;
+
+    /// <summary>The key columns of a chunk of the rows, one per field (the caller disposes them).</summary>
+    public IArrowArray[] Compute(RecordBatch chunk)
+    {
+        var keys = new IArrowArray[_keys.Length];
+        try
+        {
+            for (int k = 0; k < _keys.Length; k++) keys[k] = Compute(_keys[k], Source(chunk, _keys[k].Path), chunk.Length);
+            return keys;
+        }
+        catch
+        {
+            foreach (IArrowArray? key in keys) key?.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>The Arrow fields of the key columns (named apart from any column).</summary>
+    public Field[] KeyFields(IReadOnlyList<IArrowArray> keys) =>
+        [.. keys.Select((k, i) => new Field($"__iceberg_partition_{i}", k.Data.DataType, true))];
+
+    /// <summary>The partition values of a row of the key columns, as the manifests hold them.</summary>
+    public object?[] Values(IReadOnlyList<IArrowArray> keys, int row)
+    {
+        var values = new object?[_keys.Length];
+        for (int k = 0; k < _keys.Length; k++)
+        {
+            IArrowArray a = keys[k];
+            if (a.IsNull(row)) continue;
+            values[k] = _keys[k].Held switch
+            {
+                Held.Int => ((Int32Array)a).GetValue(row),
+                Held.Long => ((Int64Array)a).GetValue(row),
+                Held.FloatBits => BitConverter.Int32BitsToSingle(((Int32Array)a).GetValue(row)!.Value),
+                Held.DoubleBits => BitConverter.Int64BitsToDouble(((Int64Array)a).GetValue(row)!.Value),
+                Held.Bool => ((BooleanArray)a).GetValue(row),
+                Held.String => Encoding.UTF8.GetString(ArrowBytes.Of(a, row)),
+                Held.Binary => ArrowBytes.Of(a, row).ToArray(),
+                Held.Decimal => new IcebergDecimal(Unscaled((Decimal128Array)a, row), _keys[k].Result.Scale),
+                _ => null,
+            };
+        }
+        return values;
+    }
+
+    /// <summary>
+    /// The directory of a partition's files under <c>data/</c>, as Java's <c>PartitionSpec.partitionToPath</c> names
+    /// it: <c>name=value</c> per field, the names and values URL-encoded, values in their human form (dates
+    /// <c>2026-01-02</c>, hours <c>2026-01-02-05</c>, months <c>2026-01</c>, binaries in base64, nulls <c>null</c>).
+    /// </summary>
+    public string PathOf(object?[] values)
+    {
+        var path = new StringBuilder();
+        for (int k = 0; k < _keys.Length; k++)
+        {
+            if (k > 0) path.Append('/');
+            path.Append(UrlEncode(_keys[k].Field.Name)).Append('=').Append(UrlEncode(Human(_keys[k], values[k])));
+        }
+        return path.ToString();
+    }
+
+    // ------------------------------------------------------------------ computing keys
+
+    private static IArrowArray Compute(Key key, IArrowArray source, int length)
+    {
+        Transform t = key.Field.Transform;
+        if (key.Held == Held.Null)
+        {
+            using var nulls = new NativeNullBuilder();
+            for (int i = 0; i < length; i++) nulls.AppendNull();
+            return nulls.ExportArray();
+        }
+        using NativeColumnBuilder builder = NativeColumnBuilder.Create(key.Held switch
+        {
+            Held.Int or Held.FloatBits => Int32Type.Default,
+            Held.Long or Held.DoubleBits => Int64Type.Default,
+            Held.Bool => BooleanType.Default,
+            Held.String => StringType.Default,
+            Held.Binary => BinaryType.Default,
+            Held.Decimal => new Decimal128Type(key.Result.Precision, key.Result.Scale),
+            _ => throw new InvalidOperationException(),
+        });
+        builder.Reserve(length);
+        for (int i = 0; i < length; i++)
+        {
+            if (source.IsNull(i))
+            {
+                builder.AppendNull();
+                continue;
+            }
+            switch (t.Kind)
+            {
+                case TransformKind.Identity:
+                    Identity(builder, key, source, i);
+                    break;
+                case TransformKind.Bucket:
+                    ((NativeFixedWidthBuilder<int>)builder).Append(IcebergBuckets.Of(Hash(key.Source, source, i), t.Parameter));
+                    break;
+                case TransformKind.Truncate:
+                    Truncate(builder, key, source, i, t.Parameter);
+                    break;
+                default:
+                    ((NativeFixedWidthBuilder<int>)builder).Append(Temporal(t.Kind, key.Source, source, i));
+                    break;
+            }
+        }
+        return builder.ExportArray();
+    }
+
+    private static void Identity(NativeColumnBuilder b, Key key, IArrowArray source, int i)
+    {
+        switch (key.Held)
+        {
+            case Held.Int: ((NativeFixedWidthBuilder<int>)b).Append((int)Integer(source, i)); break;
+            case Held.Long: ((NativeFixedWidthBuilder<long>)b).Append(Integer(source, i)); break;
+            case Held.FloatBits:
+            {
+                float f = ((FloatArray)source).GetValue(i)!.Value;
+                ((NativeFixedWidthBuilder<int>)b).Append(float.IsNaN(f) ? FloatNaN : BitConverter.SingleToInt32Bits(f));
+                break;
+            }
+            case Held.DoubleBits:
+            {
+                double d = ((DoubleArray)source).GetValue(i)!.Value;
+                ((NativeFixedWidthBuilder<long>)b).Append(double.IsNaN(d) ? DoubleNaN : BitConverter.DoubleToInt64Bits(d));
+                break;
+            }
+            case Held.Bool: ((NativeBooleanBuilder)b).Append(((BooleanArray)source).GetValue(i)!.Value); break;
+            case Held.String or Held.Binary: ((NativeBinaryBuilder)b).Append(ArrowBytes.Of(source, i)); break;
+            case Held.Decimal: ((NativeFixedWidthBuilder<Int128>)b).Append(Unscaled((Decimal128Array)source, i)); break;
+        }
+    }
+
+    private static void Truncate(NativeColumnBuilder b, Key key, IArrowArray source, int i, int width)
+    {
+        switch (key.Source.Kind)
+        {
+            case PrimitiveKind.Int:
+            {
+                int v = (int)Integer(source, i);
+                ((NativeFixedWidthBuilder<int>)b).Append(v - (((v % width) + width) % width));
+                break;
+            }
+            case PrimitiveKind.Long:
+            {
+                long v = Integer(source, i);
+                ((NativeFixedWidthBuilder<long>)b).Append(v - (((v % width) + width) % width));
+                break;
+            }
+            case PrimitiveKind.Decimal:
+            {
+                Int128 v = Unscaled((Decimal128Array)source, i);
+                ((NativeFixedWidthBuilder<Int128>)b).Append(v - (((v % width) + width) % width));
+                break;
+            }
+            case PrimitiveKind.String:
+            {
+                // The first `width` code points: their bytes end before the width-th lead byte after the first.
+                ReadOnlySpan<byte> s = ArrowBytes.Of(source, i);
+                int points = 0, end = 0;
+                for (; end < s.Length; end++)
+                {
+                    if ((s[end] & 0xC0) != 0x80 && points++ == width) break;
+                }
+                ((NativeBinaryBuilder)b).Append(s[..end]);
+                break;
+            }
+            case PrimitiveKind.Binary:
+            {
+                ReadOnlySpan<byte> s = ArrowBytes.Of(source, i);
+                ((NativeBinaryBuilder)b).Append(s[..Math.Min(width, s.Length)]);
+                break;
+            }
+            default:
+                throw new IcebergException($"The partition field '{key.Field.Name}' truncates a column of type {key.Source}.");
+        }
+    }
+
+    /// <summary>The year, month, day or hour of a date or timestamp (microseconds) since the epoch, floored.</summary>
+    private static int Temporal(TransformKind kind, IcebergPrimitive type, IArrowArray source, int i)
+    {
+        long value = Integer(source, i);
+        long days = type.Kind == PrimitiveKind.Date ? value : Math.DivRem(value, MicrosPerDay, out long r) - (r < 0 ? 1 : 0);
+        if (kind == TransformKind.Hour) return checked((int)(Math.DivRem(value, MicrosPerHour, out long h) - (h < 0 ? 1 : 0)));
+        if (kind == TransformKind.Day) return checked((int)days);
+        DateOnly date = Epoch.AddDays(checked((int)days));
+        return kind == TransformKind.Year ? date.Year - 1970 : (date.Year - 1970) * 12 + date.Month - 1;
+    }
+
+    /// <summary>A value's bucket hash (the spec's Appendix B): integers, dates, times and timestamps as longs, strings by their UTF-8 bytes.</summary>
+    private static int Hash(IcebergPrimitive type, IArrowArray source, int i) => type.Kind switch
+    {
+        PrimitiveKind.Int or PrimitiveKind.Long or PrimitiveKind.Date or PrimitiveKind.Time or PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz =>
+            IcebergBuckets.Hash(Integer(source, i)),
+        PrimitiveKind.String or PrimitiveKind.Binary or PrimitiveKind.Fixed or PrimitiveKind.Uuid => IcebergBuckets.Hash(ArrowBytes.Of(source, i)),
+        PrimitiveKind.Decimal => IcebergBuckets.HashDecimal(Unscaled((Decimal128Array)source, i)),
+        _ => throw new IcebergException($"No bucket is computed for values of type {type}."),
+    };
+
+    /// <summary>An integer, date (days) or timestamp (microseconds) value of the rows.</summary>
+    private static long Integer(IArrowArray a, int i) => a switch
+    {
+        Int32Array x => x.GetValue(i)!.Value,
+        Int64Array x => x.GetValue(i)!.Value,
+        Date32Array x => x.Values[i],
+        TimestampArray x => x.Values[i],
+        Time64Array x => x.Values[i],
+        Int16Array x => x.GetValue(i)!.Value,
+        Int8Array x => x.GetValue(i)!.Value,
+        _ => throw new IcebergException($"A partition source column came as {a.Data.DataType.Name}, not as integers."),
+    };
+
+    private static Int128 Unscaled(Decimal128Array a, int i) =>
+        MemoryMarshal.Cast<byte, Int128>(a.ValueBuffer.Span)[a.Offset + i];
+
+    /// <summary>The column at a path of struct field indices (a null struct makes its fields null).</summary>
+    private static IArrowArray Source(RecordBatch chunk, int[] path)
+    {
+        IArrowArray array = chunk.Column(path[0]);
+        for (int d = 1; d < path.Length; d++)
+        {
+            var parent = (StructArray)array;
+            if (parent.NullCount > 0)
+                throw new IcebergException("A partition source inside a struct that is null in some rows is not partitioned by yet.");
+            array = parent.Fields[path[d]];
+        }
+        return array;
+    }
+
+    private static int[]? PathOf(IcebergStruct s, int id)
+    {
+        for (int i = 0; i < s.Fields.Count; i++)
+        {
+            if (s.Fields[i].Id == id) return [i];
+            if (s.Fields[i].Type is IcebergStruct inner && PathOf(inner, id) is { } rest) return [i, .. rest];
+        }
+        return null;
+    }
+
+    // ------------------------------------------------------------------ paths
+
+    private static string Human(Key key, object? value)
+    {
+        if (value is null) return "null";
+        TransformKind t = key.Field.Transform.Kind;
+        return t switch
+        {
+            TransformKind.Year => (1970 + (int)value).ToString(CultureInfo.InvariantCulture),
+            TransformKind.Month => $"{1970 + Math.Floor((int)value / 12.0):0000}-{(((int)value % 12) + 12) % 12 + 1:00}",
+            TransformKind.Day => Epoch.AddDays((int)value).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            TransformKind.Hour => HourText((int)value),
+            TransformKind.Bucket => ((int)value).ToString(CultureInfo.InvariantCulture),
+            _ => key.Result.Kind switch
+            {
+                PrimitiveKind.Date => Epoch.AddDays((int)value).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                PrimitiveKind.Timestamp => Timestamp((long)value, zoned: false),
+                PrimitiveKind.TimestampTz => Timestamp((long)value, zoned: true),
+                PrimitiveKind.Float => JavaFloat((float)value),
+                PrimitiveKind.Double => JavaFloat((double)value),
+                PrimitiveKind.Boolean => (bool)value ? "true" : "false",
+                PrimitiveKind.Binary or PrimitiveKind.Fixed or PrimitiveKind.Uuid => Convert.ToBase64String((byte[])value),
+                PrimitiveKind.Decimal => DecimalText((IcebergDecimal)value),
+                _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? "",
+            },
+        };
+
+        static string HourText(int hours)
+        {
+            DateTime at = DateTime.UnixEpoch.AddHours(hours);
+            return at.ToString("yyyy-MM-dd-HH", CultureInfo.InvariantCulture);
+        }
+
+        static string Timestamp(long micros, bool zoned)
+        {
+            DateTime at = DateTime.UnixEpoch.AddTicks(micros * 10);
+            string fraction = (micros % 1_000_000 + 1_000_000) % 1_000_000 is long f and > 0 ? "." + f.ToString("000000", CultureInfo.InvariantCulture).TrimEnd('0') : "";
+            return at.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) + fraction + (zoned ? "+00:00" : "");
+        }
+
+        static string JavaFloat(double v)
+        {
+            if (double.IsNaN(v)) return "NaN";
+            if (double.IsInfinity(v)) return v > 0 ? "Infinity" : "-Infinity";
+            if (v == 0) return double.IsNegative(v) ? "-0.0" : "0.0";
+            string r = v.ToString("R", CultureInfo.InvariantCulture);
+            return r.Contains('.') || r.Contains('E') ? r : r + ".0";
+        }
+
+        static string DecimalText(IcebergDecimal d)
+        {
+            Int128 abs = Int128.Abs(d.Unscaled);
+            string digits = abs.ToString(CultureInfo.InvariantCulture).PadLeft(d.Scale + 1, '0');
+            string text = d.Scale == 0 ? digits : $"{digits[..^d.Scale]}.{digits[^d.Scale..]}";
+            return d.Unscaled < 0 ? "-" + text : text;
+        }
+    }
+
+    /// <summary>URL-encodes as Java's <c>URLEncoder.encode(s, UTF_8)</c>: letters, digits and <c>.-*_</c> kept, spaces as <c>+</c>, the rest as UTF-8 <c>%XX</c>.</summary>
+    internal static string UrlEncode(string s)
+    {
+        var text = new StringBuilder(s.Length);
+        foreach (byte b in Encoding.UTF8.GetBytes(s))
+        {
+            char c = (char)b;
+            if (char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '*' or '_') text.Append(c);
+            else if (c == ' ') text.Append('+');
+            else text.Append('%').Append(b.ToString("X2", CultureInfo.InvariantCulture));
+        }
+        return text.ToString();
+    }
+}

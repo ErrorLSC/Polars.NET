@@ -187,3 +187,58 @@ public sealed class IcebergPartitionRangeTests
         _ => throw new NotSupportedException($"{column.Data.DataType.Name} of {type}"),
     };
 }
+
+/// <summary>
+/// The partition keys the writer computes (<see cref="PartitionKeys"/>) on the corpus's partitioned tables as Spark and
+/// pyiceberg wrote them: for every row of every data file, every field's key is the value the file's manifest entry
+/// holds (identity, bucket, truncate, year, month, day, hour).
+/// </summary>
+public sealed class IcebergPartitionKeyTests
+{
+    public static TheoryData<string> Partitioned => ["part_identity_v1", "part_identity_v2", "part_truncate_v1", "part_truncate_v2",
+        "part_time_v1", "part_time_v2", "part_hours_v1", "part_hours_v2", "part_bucket_v1", "part_bucket_v2", "big_v2", "py_v1", "py_v2",
+        "eqdel_part_v2"];
+
+    [Theory]
+    [MemberData(nameof(Partitioned))]
+    public void Every_rows_keys_are_its_files_partition_values(string table)
+    {
+        TableMetadata m = MetadataFiles.Load(IcebergCorpus.Storage(table), IcebergCorpus.MetadataFile(table)).Metadata;
+        TableScan scan = TableScan.Plan(IcebergCorpus.Storage(table), m);
+        var store = new LocalFileStore();
+        int rows = 0;
+        foreach (ScanTask task in scan.Tasks)
+        {
+            var keys = new PartitionKeys(m.Spec(task.File.SpecId), scan.Schema);
+            using var dataset = ParquetDataset.Open([new ParquetDatasetFile(IcebergCorpus.Map(task.File.FilePath), task.File.FileSizeInBytes)], scan.DatasetOptions(store));
+            using var reader = dataset.OpenReader(TableScan.ReadOptions(new ParquetReadOptions { ViewTypes = false }));
+            string expected = Render(task.File.Partition);
+            foreach (RecordBatch batch in reader.ReadBatches())
+            {
+                using (batch)
+                {
+                    IArrowArray[] computed = keys.Compute(batch);
+                    try
+                    {
+                        for (int r = 0; r < batch.Length; r++, rows++)
+                            Assert.True(expected == Render(keys.Values(computed, r)), $"{table} {task.File.FilePath} row {r}: {Render(keys.Values(computed, r))}, the file says {expected}");
+                    }
+                    finally
+                    {
+                        foreach (IArrowArray key in computed) key.Dispose();
+                    }
+                }
+            }
+        }
+        Assert.True(rows > 0, $"{table}: no row checked");
+    }
+
+    /// <summary>Partition values by their single-value bytes (floats by their bits), nulls apart.</summary>
+    private static string Render(object?[] values) => string.Join(" | ", values.Select(v => v switch
+    {
+        null => "null",
+        float f => $"f:{BitConverter.SingleToInt32Bits(f):X8}",
+        double d => $"d:{BitConverter.DoubleToInt64Bits(d):X16}",
+        _ => $"{v.GetType().Name}:{Convert.ToHexString(Kaminari.Seseragi.Lakehouse.Iceberg.Writing.PathCommits.SingleValue(v))}",
+    }));
+}

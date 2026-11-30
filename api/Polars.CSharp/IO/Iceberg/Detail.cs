@@ -133,4 +133,55 @@ public static class Iceberg
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">Its metadata cannot be read.</exception>
     public static IcebergTableDetail Detail(string location, CloudOptions? cloudOptions = null) =>
         IcebergTableDetail.Of(IcebergKernelDetail.Detail(location, CloudOptions.ToCloudArgs(cloudOptions)));
+
+    /// <summary>
+    /// Creates an empty table of format version 2 at a path, as Iceberg's Hadoop catalog keeps one
+    /// (<c>metadata/v1.metadata.json</c> and <c>version-hint.text</c>): Spark, pyiceberg and other Iceberg readers read
+    /// it by its directory. Every column is optional. Types are taken without loss: integers of 8 to 32 bits (and
+    /// unsigned ones of 8 and 16) as <c>int</c>, 64-bit and unsigned 32-bit as <c>long</c>, categorical and enum columns
+    /// as <c>string</c>, datetimes as <c>timestamp</c> (with a time zone: <c>timestamptz</c>); nanosecond datetimes and
+    /// unsigned 64-bit integers are refused (format version 2 has no type for them; cast them first).
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="schema">The columns of the table.</param>
+    /// <param name="partitionBy">The partition fields, in order (see the factories of <see cref="IcebergPartitionField"/>); none when null.</param>
+    /// <param name="properties">Table properties; <c>write.parquet.compression-codec</c> is <c>zstd</c> unless given, as
+    /// Iceberg's Java library sets it.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">A table exists there, a column's type has no
+    /// Iceberg type, the partitioning is not valid (a column it lacks, a transform that does not apply to the column's type,
+    /// a name repeated or a column's), or a property is reserved (<c>format-version</c> may only be 2).</exception>
+    public static void CreateTable(
+        string location, IntoSchema schema, IEnumerable<IcebergPartitionField>? partitionBy = null,
+        IReadOnlyDictionary<string, string>? properties = null, CloudOptions? cloudOptions = null)
+    {
+        ArgumentNullException.ThrowIfNull(schema);
+        IcebergPartitionField[] fields = [.. partitionBy ?? []];
+        try
+        {
+            IcebergKernelWrite.CreateTable(location, schema.Consume().Handle, [.. fields.Select(static f => f.Column)],
+                [.. fields.Select(TransformText)], [.. fields.Select(static f => f.Name)], properties, CloudOptions.ToCloudArgs(cloudOptions));
+        }
+        finally
+        {
+            schema.DisposeTempSchema();
+        }
+    }
+
+    /// <summary>A partition field's transform as the spec writes it (<c>bucket[16]</c>).</summary>
+    internal static string TransformText(IcebergPartitionField field) => field.Transform switch
+    {
+        IcebergTransform.Identity => "identity",
+        IcebergTransform.Bucket => $"bucket[{Parameter(field)}]",
+        IcebergTransform.Truncate => $"truncate[{Parameter(field)}]",
+        IcebergTransform.Year => "year",
+        IcebergTransform.Month => "month",
+        IcebergTransform.Day => "day",
+        IcebergTransform.Hour => "hour",
+        IcebergTransform.Void => "void",
+        _ => throw new ArgumentException($"The partition field '{field.Name}' has a transform no table is partitioned by.", nameof(field)),
+    };
+
+    private static int Parameter(IcebergPartitionField field) =>
+        field.Parameter is int p and > 0 ? p : throw new ArgumentException($"The partition field '{field.Name}' needs a positive {field.Transform} parameter.", nameof(field));
 }

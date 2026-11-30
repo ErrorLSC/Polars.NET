@@ -2,6 +2,7 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Arrow.TypeSystem;
@@ -48,6 +49,27 @@ public class AvroGivenSchemaTests
     }
 
     // ---- Iceberg shapes ---------------------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task A_null_column_writes_a_record_without_fields()
+    {
+        // An unpartitioned Iceberg manifest's partition tuple: no bytes; reading gives the null column back.
+        AvroRecordSchema schema = S.Record("r", [Required("a", S.Long, 1), Required("partition", S.Record("r102", []), 102), Required("z", S.String, 3)]);
+        var batch = new RecordBatch(WithIds(("a", Int64Type.Default, false, 1), ("partition", NullType.Default, true, 102), ("z", StringType.Default, false, 3)),
+            [
+                new Int64Array.Builder().Append(7).Append(-1).Build(PooledArrowAllocator.Instance),
+                new NullArray(2),
+                new StringArray.Builder().Append("hi").Append("").Build(PooledArrowAllocator.Instance),
+            ], 2);
+
+        var (json, rows) = await RoundTrip(batch, schema);
+
+        Assert.Contains("""{"name":"partition","type":{"type":"record","name":"r102","fields":[]},"field-id":102}""", json);
+        Assert.Equal(["7 | null | \"hi\"", "-1 | null | \"\""], rows);
+        // Any other type for it is refused.
+        await Assert.ThrowsAnyAsync<Exception>(() => Write(new RecordBatch(WithIds(("partition", Int64Type.Default, true, 102)),
+            [new Int64Array.Builder().Append(1).Build(PooledArrowAllocator.Instance)], 1), S.Record("r", [Required("partition", S.Record("r102", []), 102)])));
+    }
 
     [Fact]
     public async Task An_iceberg_shaped_schema_is_written_exactly_and_reads_back()

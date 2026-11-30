@@ -92,6 +92,9 @@ internal static class AvroGivenSchema
         /// <summary>A column (with its nullability) written as an Avro type.</summary>
         public AvroEncoder Field(Field f, AvroSchema avro, string path)
         {
+            // A record without fields (an unpartitioned Iceberg manifest's partition tuple) holds nothing to write; Arrow
+            // has no struct without fields, so a null column stands for it, as reading gives one.
+            if (avro is AvroRecordSchema { Fields.Count: 0 } && f.DataType is NullType) return new NullEncoder();
             if (avro is AvroUnionSchema union)
             {
                 List<int> values = [.. Enumerable.Range(0, union.Branches.Count).Where(i => i != union.NullIndex)];
