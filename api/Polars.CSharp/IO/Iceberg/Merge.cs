@@ -38,7 +38,7 @@ public sealed class IcebergMergeBuilder
 
     /// <summary>
     /// Updates the matched table rows (that meet <paramref name="condition"/>): the columns <paramref name="set"/> names,
-    /// or (none) every column the source has, to the source's values.
+    /// or (none) every table column the source has, to the source's values (source columns the table lacks are passed over).
     /// </summary>
     public IcebergMergeBuilder WhenMatchedUpdate(Func<MergeContext, Expr>? condition = null, Action<MergeSetterBuilder>? set = null) =>
         Add(MergeClauseKind.MatchedUpdate, condition, set);
@@ -54,7 +54,8 @@ public sealed class IcebergMergeBuilder
 
     /// <summary>
     /// Inserts the source rows no table row matches (that meet <paramref name="condition"/>): the columns
-    /// <paramref name="set"/> names (the others null), or (none) the source row.
+    /// <paramref name="set"/> names (the others null), or (none) the source row (its columns the table lacks passed over,
+    /// table columns it lacks null).
     /// </summary>
     public IcebergMergeBuilder WhenNotMatchedInsert(Func<MergeContext, Expr>? condition = null, Action<MergeSetterBuilder>? set = null) =>
         Add(MergeClauseKind.NotMatchedInsert, condition, set);
@@ -82,7 +83,7 @@ public sealed class IcebergMergeBuilder
     /// <summary>Runs the merge, as one snapshot of the table.</summary>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No such table.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The merge is not valid for the table (a key or
-    /// a column set is not its own, the source has columns it lacks for a clause of whole rows), a table row is matched by
+    /// a column set is not its own, a clause of rows no source row matches reads the source), a table row is matched by
     /// more than one source row with an update of matched rows, or the commit failed.</exception>
     public void Execute()
     {

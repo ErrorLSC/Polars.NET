@@ -671,7 +671,8 @@ public sealed class IcebergScanTests
         var hooks = new IcebergKernelScan.ScanHooks(RowIndexColumn: "__pos");
         using var lf = new LazyFrame(IcebergKernelScan.Scan(IcebergCorpus.Storage(table), IcebergCorpus.MetadataFile(table), null, null, null, "__file",
             IcebergCorpus.Map, CloudArgs.Local, table, hooks: hooks));
-        using DataFrame df = lf.Select(Col("id").Cast(DataType.Int64), Col("__file"), Col("__pos")).Collect();
+        using LazyFrame selected = lf.Select(Col("id").Cast(DataType.Int64), Col("__file"), Col("__pos"));
+        using DataFrame df = selected.Collect();
         long[] ids = df["id"].ToArray<long>(), positions = df["__pos"].ToArray<long>();
         string[] files = df["__file"].ToArray<string>();
         Dictionary<string, long[]> raw = [];
@@ -688,17 +689,22 @@ public sealed class IcebergScanTests
         static long[] RawIds(string path)
         {
             List<long> all = [];
-            IEnumerable<Apache.Arrow.RecordBatch> batches;
             if (path.EndsWith(".avro", StringComparison.Ordinal))
             {
-                var avro = Kaminari.Seseragi.Files.Avro.AvroReader.Open(path, new Kaminari.Seseragi.Files.Avro.AvroReadOptions { Columns = ["id"] });
-                batches = avro.ReadBatches();
+                using var avro = Kaminari.Seseragi.Files.Avro.AvroReader.Open(path, new Kaminari.Seseragi.Files.Avro.AvroReadOptions { Columns = ["id"] });
+                Collect(avro.ReadBatches(), all);
             }
             else
             {
-                var parquet = Kaminari.Seseragi.Files.Parquet.ParquetFile.Open(path);
-                batches = parquet.OpenReader(new Kaminari.Seseragi.Files.Parquet.ParquetReadOptions { Columns = ["id"] }).ReadBatches();
+                using var parquet = Kaminari.Seseragi.Files.Parquet.ParquetFile.Open(path);
+                using var reader = parquet.OpenReader(new Kaminari.Seseragi.Files.Parquet.ParquetReadOptions { Columns = ["id"] });
+                Collect(reader.ReadBatches(), all);
             }
+            return [.. all];
+        }
+
+        static void Collect(IEnumerable<Apache.Arrow.RecordBatch> batches, List<long> all)
+        {
             foreach (Apache.Arrow.RecordBatch batch in batches)
             {
                 using (batch)
@@ -713,7 +719,6 @@ public sealed class IcebergScanTests
                         });
                 }
             }
-            return [.. all];
         }
     }
 

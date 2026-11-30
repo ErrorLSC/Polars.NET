@@ -43,9 +43,8 @@ internal static class IcebergMerge
     /// another writer's commit conflicts.
     /// </summary>
     /// <returns>The snapshot committed; null when the merge changed nothing.</returns>
-    /// <exception cref="IcebergException">A key or a column set is not the table's, the source has columns the table lacks
-    /// for a clause of whole rows, a clause of rows not matched by the source reads the source, or a table row is matched
-    /// by more than one source row with an update of matched rows.</exception>
+    /// <exception cref="IcebergException">A key or a column set is not the table's, a clause of rows not matched by the
+    /// source reads the source, or a table row is matched by more than one source row with an update of matched rows.</exception>
     public static Snapshot? Merge(IcebergTableFiles t, ICommitTarget target, DataFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses)
     {
         if (keys.Length == 0) throw new ArgumentException("A merge needs at least one key.", nameof(keys));
@@ -147,8 +146,8 @@ internal static class IcebergMerge
 
     /// <summary>
     /// Refuses what Spark refuses: a key that is not a column of both; a column set that is not the table's (or set twice
-    /// by a clause); source columns the table lacks for a clause of whole rows (no schema evolution on write); a clause of
-    /// rows not matched by the source that reads source columns, or that updates without assignments.
+    /// by a clause); a clause of rows not matched by the source that reads source columns, or that updates without
+    /// assignments. Source columns the table lacks are only read: a clause of whole rows passes them over, as Spark's.
     /// </summary>
     private static void Check(IcebergSchema schema, string[] keys, string[] sourceColumns, IReadOnlyList<MergeClause> clauses, string location)
     {
@@ -169,12 +168,6 @@ internal static class IcebergMerge
                 }
                 if (set.GroupBy(static a => a.Column, StringComparer.Ordinal).FirstOrDefault(static g => g.Count() > 1) is { } twice)
                     throw new IcebergException($"A merge clause sets the column '{twice.Key}' twice.");
-            }
-            else if (clause.Kind is MergeClauseKind.MatchedUpdate or MergeClauseKind.NotMatchedInsert
-                     && sourceColumns.Where(c => !table.Contains(c)).ToArray() is { Length: > 0 } extra)
-            {
-                throw new IcebergException($"The source has columns the table at {location} lacks ({string.Join(", ", extra)}), and a merge clause takes "
-                                           + "whole source rows: name the columns it sets, or leave those columns out of the source (writes do not add columns).");
             }
             if (clause.Kind is MergeClauseKind.NotMatchedBySourceUpdate or MergeClauseKind.NotMatchedBySourceDelete)
             {

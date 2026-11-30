@@ -273,13 +273,13 @@ Iceberg.Delete("./lake/readings", pl.col "Value" .< pl.lit 12.0)
 
 | Clause | Takes | Does |
 |---|---|---|
-| `WhenMatchedUpdate` | table rows a source row matches | sets the columns named (`set`), or every column the source has |
+| `WhenMatchedUpdate` | table rows a source row matches | sets the columns named (`set`), or every table column the source has |
 | `WhenMatchedDelete` | table rows a source row matches | deletes them |
 | `WhenNotMatchedInsert` | source rows no table row matches | inserts the columns named (the others null), or the source row |
 | `WhenNotMatchedBySourceUpdate` | table rows no source row matches | sets the columns named, from the table's columns only |
 | `WhenNotMatchedBySourceDelete` | table rows no source row matches | deletes them |
 
-With no clause, a merge updates the matched rows and inserts the others (an upsert). A key that is null matches nothing. With an update of matched rows, a table row that more than one source row matches fails the merge (as Spark's cardinality check). A clause that takes whole source rows refuses source columns the table lacks (writes do not add columns); name the columns instead. The clauses of rows no source row matches read the whole table; the others read only the files whose key range the source's keys fall into.
+With no clause, a merge updates the matched rows and inserts the others (an upsert). A key that is null matches nothing. With an update of matched rows, a table row that more than one source row matches fails the merge (as Spark's cardinality check). A clause that takes whole source rows passes over source columns the table lacks (as Spark; writes do not add columns); a table column the source lacks keeps its value in an update and is null in an insert (Spark refuses such a source). The clauses of rows no source row matches read the whole table; the others read only the files whose key range the source's keys fall into.
 
 The table's `write.update.mode` and `write.merge.mode` say how rows are changed, as Spark changes them: copy-on-write (the default) writes again the data files holding changed rows; merge-on-read writes the new rows to new data files and the rows they replace to position delete files. A merge that only inserts appends. When an update or a merge changes nothing, nothing is committed.
 

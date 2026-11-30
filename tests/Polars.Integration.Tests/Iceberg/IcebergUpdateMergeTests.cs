@@ -104,6 +104,14 @@ public class IcebergUpdateMergeTests
         using (DataFrame rows = DataFrame.From<Row>(upsert)) rows.MergeIceberg(ours, ["id"]).Execute();
         Same($"{mode}: an upsert", spark, ours);
 
+        // The same from a source with a column the table lacks: SET * and INSERT * pass it over.
+        Change[] wider = [new(11, "W11", "b", "x"), new(13, "N13", "c", "y")];
+        string widerValues = string.Join(", ", wider.Select(c => FormattableString.Invariant($"({c.id}L, '{c.s}', '{c.part}', '{c.op}')")));
+        wh.Spark($"MERGE INTO local.db.spark t USING (SELECT * FROM VALUES {widerValues} AS v(id, s, part, op)) s ON t.id = s.id "
+                 + "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *");
+        using (DataFrame rows = DataFrame.From<Change>(wider)) rows.MergeIceberg(ours, ["id"]).Execute();
+        Same($"{mode}: an upsert with a column the table lacks", spark, ours);
+
         Row[] inserts = [new(12, "N12", "b"), new(2, "dup", "a")];
         wh.Spark($"MERGE INTO local.db.spark t USING (SELECT * FROM VALUES {Values(inserts)} AS v(id, s, part)) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT *");
         using (DataFrame rows = DataFrame.From<Row>(inserts)) rows.MergeIceberg(ours, ["id"]).WhenNotMatchedInsert().Execute();

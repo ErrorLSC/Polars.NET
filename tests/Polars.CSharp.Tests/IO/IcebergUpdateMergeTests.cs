@@ -251,14 +251,36 @@ public class IcebergUpdateMergeTests
         Assert.Equal("append", Summary(empty)["operation"]);
     }
 
+    private sealed record Keyed(long id, string part);
+
+    [Theory]
+    [InlineData("copy-on-write")]
+    [InlineData("merge-on-read")]
+    public void Whole_rows_pass_over_source_columns_the_table_lacks_and_keep_or_null_those_the_source_lacks(string mode)
+    {
+        using var dir = new TempDirectory("iceberg-merge-");
+        string table = Table(dir, new() { ["write.merge.mode"] = mode });
+
+        // The source's op is no column of the table (Spark passes it over too).
+        using (DataFrame source = Sources(new Source(2, "a", 20, "u"), new Source(9, "c", 90, "i"))) source.MergeIceberg(table, ["id"]).Execute();
+        Assert.Equal(["1:a:1.5", "2:a:20", "3:a:7", "4:b:-1", "9:c:90"], Rows(table));
+
+        // A source without x (Spark refuses it): the updated row keeps its x, the inserted one has none.
+        using (DataFrame source = DataFrame.From<Keyed>([new(3, "b"), new(10, "c")])) source.MergeIceberg(table, ["id"]).Execute();
+        Assert.Equal(["1:a:1.5", "2:a:20", "3:b:7", "4:b:-1", "9:c:90", "10:c:null"], Rows(table));
+
+        // The same with clauses of whole rows.
+        using (DataFrame source = Sources(new Source(1, "b", 15, "u"), new Source(11, "c", 110, "i")))
+            source.MergeIceberg(table, ["id"]).WhenMatchedUpdate().WhenNotMatchedInsert().Execute();
+        Assert.Equal(["1:b:15", "2:a:20", "3:b:7", "4:b:-1", "9:c:90", "10:c:null", "11:c:110"], Rows(table));
+    }
+
     [Fact]
     public void Merges_the_table_cannot_take_are_refused()
     {
         using var dir = new TempDirectory("iceberg-merge-");
         string table = Table(dir);
         using DataFrame source = Sources(new Source(2, "a", 20, "u"));
-        var whole = Assert.Throws<IcebergException>(() => source.MergeIceberg(table, ["id"]).Execute());
-        Assert.Contains("(op)", whole.Message);
         // Named columns: the source's other columns are only read.
         source.MergeIceberg(table, ["id"]).WhenMatchedUpdate(set: s => s.Set("x", m => m.Source("x"))).Execute();
         Assert.Equal("2:a:20", Rows(table)[1]);

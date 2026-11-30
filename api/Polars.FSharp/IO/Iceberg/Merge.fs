@@ -26,8 +26,8 @@ type IcebergMergeBuilder internal (source: LazyFrame, keys: string array, table:
         builder
 
     /// <summary>
-    /// Updates the matched table rows (that meet the condition): the columns the setters name, or (none) every column
-    /// the source has, to the source's values.
+    /// Updates the matched table rows (that meet the condition): the columns the setters name, or (none) every table
+    /// column the source has, to the source's values (source columns the table lacks are passed over).
     /// </summary>
     member this.WhenMatchedUpdate(?condition: MergeContext -> Expr, ?set: SetterSpec) = add MergeClauseKind.MatchedUpdate condition set this
 
@@ -36,7 +36,7 @@ type IcebergMergeBuilder internal (source: LazyFrame, keys: string array, table:
 
     /// <summary>
     /// Inserts the source rows no table row matches (that meet the condition): the columns the setters name (the
-    /// others null), or (none) the source row.
+    /// others null), or (none) the source row (its columns the table lacks passed over, table columns it lacks null).
     /// </summary>
     member this.WhenNotMatchedInsert(?condition: MergeContext -> Expr, ?set: SetterSpec) = add MergeClauseKind.NotMatchedInsert condition set this
 
