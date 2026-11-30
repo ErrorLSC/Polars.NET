@@ -62,8 +62,43 @@ public class MinMaxTests
             Assert.Equal(values.Length - numbers.Length, nans);
             Assert.Equal(numbers.Length > 0, found);
             if (!found) return;
-            // Zeros compare equal: either sign may stand for them.
-            Assert.True(min == numbers.Min() && max == numbers.Max(), $"{min}..{max} for {numbers.Min()}..{numbers.Max()}");
+            // -0 below +0: the bounds are the model's in that order, to the bit.
+            T[] ordered = [.. numbers.Order(Comparer<T>.Create(Total))];
+            Assert.True(Same(min, ordered[0]) && Same(max, ordered[^1]), $"{min}..{max} for {ordered[0]}..{ordered[^1]}");
         }
     }
+
+    [Fact]
+    public void A_zero_bound_has_the_sign_of_the_zeros_there_are()
+    {
+        foreach (int n in Lengths)
+        {
+            for (int at = 0; at < Math.Min(n, 40); at++)
+            {
+                // Zeros of one sign, one of the other at each position, among positives or negatives (or alone).
+                foreach (double fill in (double[])[0d, -0d, 5d, -5d])
+                {
+                    foreach (double other in (double[])[0d, -0d])
+                    {
+                        double[] values = [.. Enumerable.Repeat(fill, n)];
+                        values[at] = other;
+                        Check<double>(values);
+                        Check<float>([.. values.Select(v => (float)v)]);
+                    }
+                }
+            }
+        }
+
+        static void Check<T>(T[] values) where T : unmanaged, System.Numerics.IFloatingPointIeee754<T>
+        {
+            Assert.True(MinMax.Floating<T>(values, out T min, out T max, out _));
+            T[] ordered = [.. values.Order(Comparer<T>.Create(Total))];
+            Assert.True(Same(min, ordered[0]) && Same(max, ordered[^1]), $"{min}..{max} for {ordered[0]}..{ordered[^1]} of {values.Length}");
+        }
+    }
+
+    private static int Total<T>(T a, T b) where T : System.Numerics.IFloatingPointIeee754<T> =>
+        a < b ? -1 : a > b ? 1 : T.IsNegative(b).CompareTo(T.IsNegative(a));
+
+    private static bool Same<T>(T a, T b) where T : System.Numerics.IFloatingPointIeee754<T> => a == b && T.IsNegative(a) == T.IsNegative(b);
 }

@@ -64,6 +64,12 @@ internal sealed class ParquetFooter : IDisposable
         return new ParquetFooter(bytes, thrift.Length, thrift.Length);
     }
 
+    /// <summary>
+    /// The exact bounds of the file's FLOAT and DOUBLE leaves, by column (null for other leaves and leaves without a
+    /// number; null without any), as the writer gathered them; a footer read elsewhere has none.
+    /// </summary>
+    public FloatingBounds?[]? Exact { get; internal set; }
+
     /// <summary>Whether the Thrift bytes are held (a footer as written, not disposed).</summary>
     public bool HasBytes => _bytes is not null;
 
@@ -87,4 +93,19 @@ internal sealed class ParquetFooter : IDisposable
         _bytes = null;
         Interlocked.Decrement(ref s_held);
     }
+}
+
+/// <summary>
+/// The exact bounds of a FLOAT or DOUBLE column's values (floats widened to doubles, exactly): NaN left out, -0 below
+/// +0, as Java's <c>Float.compare</c> orders them. The file's statistics may hold wider ones or none: a chunk holding a
+/// NaN gets no bounds there (parquet-mr ignores nan_count and orders NaN above every number), and a zero bound is
+/// written as -0 below and +0 above (the specification's rule). Iceberg's metrics are taken from these.
+/// </summary>
+internal readonly record struct FloatingBounds(double Min, double Max)
+{
+    /// <summary>The bounds of both.</summary>
+    public FloatingBounds Union(FloatingBounds other) =>
+        new(Compare(other.Min, Min) < 0 ? other.Min : Min, Compare(other.Max, Max) > 0 ? other.Max : Max);
+
+    private static int Compare(double a, double b) => a < b ? -1 : a > b ? 1 : double.IsNegative(b).CompareTo(double.IsNegative(a));
 }

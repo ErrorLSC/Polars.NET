@@ -18,6 +18,7 @@ namespace Polars.Integration.Tests.Iceberg;
 public class IcebergPathWriteTests
 {
     private sealed record Row(long id, string? s, double? d, DateOnly? dt, DateTime? ts);
+    private sealed record Timed(long id, TimeOnly? t);
 
     /// <summary>A warehouse directory for one test, removed after it.</summary>
     private sealed class Warehouse : IDisposable
@@ -97,21 +98,21 @@ public class IcebergPathWriteTests
 
     private const string Columns =
         "id BIGINT, i INT, s STRING, f FLOAT, d DOUBLE, dt DATE, ts TIMESTAMP, ntz TIMESTAMP_NTZ, dec DECIMAL(10,2), b BINARY, bo BOOLEAN, "
-        + "st STRUCT<a: INT, b: STRING>, l ARRAY<INT>";
+        + "st STRUCT<a: INT, b: STRING>, l ARRAY<INT>, fl ARRAY<DOUBLE>";
 
     // NaN, -0.0 (a SQL literal -0.0 is +0.0: cast from text), nulls, strings over 16 characters (one of them not ASCII),
     // a struct with a null field and a null struct, lists with nulls.
     private const string Rows = """
         SELECT /*+ COALESCE(1) */ * FROM VALUES
           (1L, 10, 'a', CAST(1.5 AS FLOAT), 2.5D, DATE'2026-01-01', TIMESTAMP'2026-01-01 05:06:07.123456', TIMESTAMP_NTZ'2026-01-01 05:06:07', 1.25BD,
-           X'0102', true, named_struct('a', 1, 'b', 'x'), array(1, 2)),
+           X'0102', true, named_struct('a', 1, 'b', 'x'), array(1, 2), array(1.5D, CAST('NaN' AS DOUBLE))),
           (2L, -3, 'abcdefghijklmnopqrstuvwxyz', CAST('NaN' AS FLOAT), CAST('-0.0' AS DOUBLE), DATE'2026-01-02', TIMESTAMP'2026-01-02 23:00:00',
-           TIMESTAMP_NTZ'2026-01-02 00:00:00', -7.50BD, X'FFFF', false, named_struct('a', CAST(NULL AS INT), 'b', 'yyyyyyyyyyyyyyyyyyyyyyyy'), array(CAST(NULL AS INT), 5)),
+           TIMESTAMP_NTZ'2026-01-02 00:00:00', -7.50BD, X'FFFF', false, named_struct('a', CAST(NULL AS INT), 'b', 'yyyyyyyyyyyyyyyyyyyyyyyy'), array(CAST(NULL AS INT), 5), array(CAST('-0.0' AS DOUBLE))),
           (3L, CAST(NULL AS INT), '日本語の文字列はとても長いですね。終わり', CAST(NULL AS FLOAT), CAST('NaN' AS DOUBLE), CAST(NULL AS DATE), CAST(NULL AS TIMESTAMP),
-           CAST(NULL AS TIMESTAMP_NTZ), CAST(NULL AS DECIMAL(10,2)), CAST(NULL AS BINARY), CAST(NULL AS BOOLEAN), CAST(NULL AS STRUCT<a: INT, b: STRING>), CAST(NULL AS ARRAY<INT>)),
+           CAST(NULL AS TIMESTAMP_NTZ), CAST(NULL AS DECIMAL(10,2)), CAST(NULL AS BINARY), CAST(NULL AS BOOLEAN), CAST(NULL AS STRUCT<a: INT, b: STRING>), CAST(NULL AS ARRAY<INT>), CAST(NULL AS ARRAY<DOUBLE>)),
           (4L, 7, 'z', CAST(0.0 AS FLOAT), 0.0D, DATE'1969-12-31', TIMESTAMP'1969-12-31 23:59:59.999999', TIMESTAMP_NTZ'1970-01-01 00:00:00', 0.01BD,
-           X'', true, named_struct('a', 4, 'b', CAST(NULL AS STRING)), array())
-        AS v(id, i, s, f, d, dt, ts, ntz, dec, b, bo, st, l)
+           X'', true, named_struct('a', 4, 'b', CAST(NULL AS STRING)), array(), array(CAST(NULL AS DOUBLE)))
+        AS v(id, i, s, f, d, dt, ts, ntz, dec, b, bo, st, l, fl)
         """;
 
     /// <summary>The data files of a table's current snapshot, by its manifests.</summary>
@@ -123,60 +124,37 @@ public class IcebergPathWriteTests
         return [.. scan.Tasks.Select(t => t.File)];
     }
 
-    /// <summary>A file's metrics; bounds of <paramref name="noBounds"/> left out, zeros of float columns (f, d) without their sign.</summary>
-    private static string Metrics(ContentFile f, ISet<int>? noBounds = null) => string.Join(" | ",
+    /// <summary>A file's metrics (bounds as hex: floats' to the bit, -0.0 apart from 0.0).</summary>
+    private static string Metrics(ContentFile f) => string.Join(" | ",
         "values " + string.Join(",", f.ValueCounts.OrderBy(p => p.Id).Select(p => $"{p.Id}:{p.Value}")),
         "nulls " + string.Join(",", f.NullValueCounts.OrderBy(p => p.Id).Select(p => $"{p.Id}:{p.Value}")),
         "nans " + string.Join(",", f.NanValueCounts.OrderBy(p => p.Id).Select(p => $"{p.Id}:{p.Value}")),
-        "lower " + string.Join(",", f.LowerBounds.Where(p => noBounds?.Contains(p.Id) != true).OrderBy(p => p.Id).Select(p => $"{p.Id}:{Bound(p.Id, p.Value)}")),
-        "upper " + string.Join(",", f.UpperBounds.Where(p => noBounds?.Contains(p.Id) != true).OrderBy(p => p.Id).Select(p => $"{p.Id}:{Bound(p.Id, p.Value)}")),
+        "lower " + string.Join(",", f.LowerBounds.OrderBy(p => p.Id).Select(p => $"{p.Id}:{Convert.ToHexString(p.Value)}")),
+        "upper " + string.Join(",", f.UpperBounds.OrderBy(p => p.Id).Select(p => $"{p.Id}:{Convert.ToHexString(p.Value)}")),
         "sizes " + string.Join(",", f.ColumnSizes.OrderBy(p => p.Id).Select(p => p.Id)),
         $"rows {f.RecordCount} sort {f.SortOrderId} splits {f.SplitOffsets?.Length}");
-
-    // Our Parquet chunks bound a zero as Parquet's specification says (min -0.0, max +0.0) where Java's metrics take
-    // the values' own sign: both hold every value; checked apart by ZerosAreBoundedSoundly.
-    private static string Bound(int id, byte[] value) => (id, Convert.ToHexString(value)) switch
-    {
-        (4, "00000080") => "00000000",
-        (5, "0000000000000080") => "0000000000000000",
-        (_, var hex) => hex,
-    };
-
-    /// <summary>Our float bounds hold Spark's: lower at most theirs, upper at least.</summary>
-    private static void ZerosAreBoundedSoundly(ContentFile theirs, ContentFile mine)
-    {
-        foreach (int id in (int[])[4, 5])
-        {
-            foreach (var (bounds, ours, below) in new[] { (theirs.LowerBounds, mine.LowerBounds, true), (theirs.UpperBounds, mine.UpperBounds, false) })
-            {
-                if (bounds.FirstOrDefault(p => p.Id == id) is not { Value: { } t } || ours.FirstOrDefault(p => p.Id == id) is not { Value: { } o }) continue;
-                double a = t.Length == 4 ? BitConverter.ToSingle(t) : BitConverter.ToDouble(t), b = o.Length == 4 ? BitConverter.ToSingle(o) : BitConverter.ToDouble(o);
-                Assert.True(below ? b <= a : b >= a, $"field {id}: our {(below ? "lower" : "upper")} bound {b} does not hold Spark's {a}");
-            }
-        }
-    }
 
     [Fact]
     public void The_same_rows_get_the_metrics_Spark_gives_them()
     {
         using var wh = new Warehouse();
         string spark = wh.Table("spark"), ours = wh.Table("ours");
-        wh.Spark($"CREATE TABLE local.db.spark ({Columns}) USING iceberg TBLPROPERTIES ('format-version'='2')", $"INSERT INTO local.db.spark {Rows}");
+        // f's metrics are counts only (the table's property): no bounds from either.
+        wh.Spark($"CREATE TABLE local.db.spark ({Columns}) USING iceberg TBLPROPERTIES ('format-version'='2', 'write.metadata.metrics.column.f'='counts')",
+            $"INSERT INTO local.db.spark {Rows}");
 
         using (DataFrame rows = DataFrame.ReadIceberg(spark))
         {
-            Polars.CSharp.Iceberg.CreateTable(ours, rows.Schema);
+            Polars.CSharp.Iceberg.CreateTable(ours, rows.Schema, properties: new Dictionary<string, string> { ["write.metadata.metrics.column.f"] = "counts" });
             rows.WriteIceberg(ours);
         }
 
         ContentFile theirs = Assert.Single(DataFiles(spark)), mine = Assert.Single(DataFiles(ours));
-        // A float column holding NaN gets no bounds from us (our Parquet chunks carry none then, for parquet-mr's sake,
-        // which orders NaN above every number): sound, it only prunes less. Every other metric is Spark's.
-        HashSet<int> withNan = [.. theirs.NanValueCounts.Where(p => p.Value > 0).Select(p => p.Id)];
-        Assert.Equal([4, 5], withNan.Order());
-        Assert.DoesNotContain(mine.LowerBounds.Concat(mine.UpperBounds), p => withNan.Contains(p.Id));
-        Assert.Equal(Metrics(theirs, withNan), Metrics(mine));
-        ZerosAreBoundedSoundly(theirs, mine);
+        // Every metric is Spark's, the bounds of the float columns holding NaN (f, d) and a -0.0 (d) too.
+        Assert.Equal([4, 5], theirs.NanValueCounts.Where(p => p.Value > 0).Select(p => p.Id).Order());
+        Assert.Contains(theirs.LowerBounds, p => p.Id == 5 && Convert.ToHexString(p.Value) == "0000000000000080");
+        Assert.DoesNotContain(theirs.LowerBounds, p => p.Id == 4);
+        Assert.Equal(Metrics(theirs), Metrics(mine));
         using DataFrame a = DataFrame.ReadIceberg(spark), b = DataFrame.ReadIceberg(ours);
         Assert.Equal(a.Sort(Col("id")).ToString(), b.Sort(Col("id")).ToString());
     }
@@ -296,9 +274,7 @@ public class IcebergPathWriteTests
         Assert.Equal(theirs.Keys.Order(StringComparer.Ordinal), mine.Keys.Order(StringComparer.Ordinal));
         foreach (var (partition, file) in theirs)
         {
-            HashSet<int> withNan = [.. file.NanValueCounts.Where(p => p.Value > 0).Select(p => p.Id)];
-            Assert.Equal(Metrics(file, withNan), Metrics(mine[partition], withNan));
-            ZerosAreBoundedSoundly(file, mine[partition]);
+            Assert.Equal(Metrics(file), Metrics(mine[partition]));
             // Our files lie in the directory of their partition, as Spark names it.
             Assert.Equal(Path.GetDirectoryName(file.FilePath)![spark.Length..], Path.GetDirectoryName(mine[partition].FilePath)![ours.Length..]);
         }
@@ -313,5 +289,31 @@ public class IcebergPathWriteTests
         using (DataFrame day = lf.Filter(Col("dt") == Lit(new DateOnly(2026, 1, 2))).Collect())
             Assert.Equal(2, day.Height);
         Assert.Equal(8, IcebergOracles.PyicebergRows(Polars.CSharp.Iceberg.Detail(ours).MetadataLocation!).Length);
+    }
+
+    [Fact]
+    public void Times_of_day_are_written_in_microseconds_and_pyiceberg_reads_and_prunes_them()
+    {
+        using var wh = new Warehouse();
+        string table = wh.Table("times");
+        TimeOnly[] times = [new(0, 0), new TimeOnly(1, 2, 3).Add(TimeSpan.FromTicks(1_234_560)), new TimeOnly(23, 59, 59).Add(TimeSpan.FromTicks(9_999_990)),
+            new(12, 30, 15), new(12, 30, 15, 500)];
+        using (DataFrame rows = DataFrame.From<Timed>([new(1, times[0]), new(2, times[1]), new(3, times[2]), new(4, null), new(5, times[3]), new(6, times[4])]))
+            rows.WriteIceberg(table, partitionBy: [IcebergPartitionField.Identity("t"), IcebergPartitionField.Bucket("t", 4)]);
+
+        // Partition directories as Java names them (LocalTime's text), the values read back as they were.
+        Assert.Equal(["t=00%3A00", "t=01%3A02%3A03.123456", "t=12%3A30%3A15", "t=12%3A30%3A15.500", "t=23%3A59%3A59.999999", "t=null"],
+            Directory.GetDirectories(Path.Combine(table, "data")).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+        using (DataFrame read = DataFrame.ReadIceberg(table))
+        using (DataFrame sorted = read.Sort(Col("id")))
+            Assert.Equal([times[0], times[1], times[2], null, times[3], times[4]], sorted["t"].ToArray<TimeOnly?>());
+        string metadata = Polars.CSharp.Iceberg.Detail(table).MetadataLocation!;
+        Assert.Equal(["""{"id": 1, "t": "00:00:00"}""", """{"id": 2, "t": "01:02:03.123456"}""", """{"id": 3, "t": "23:59:59.999999"}""", """{"id": 4, "t": null}""",
+            """{"id": 5, "t": "12:30:15"}""", """{"id": 6, "t": "12:30:15.500000"}"""],
+            IcebergOracles.PyicebergRows(metadata));
+        // pyiceberg prunes by our partition values (its own bucket of the literal) and metrics: the rows are still found.
+        Assert.Equal(["""{"id": 2, "t": "01:02:03.123456"}"""], IcebergOracles.PyicebergRows(metadata, "t = '01:02:03.123456'"));
+        Assert.Equal(4, IcebergOracles.PyicebergRows(metadata, "t >= '01:00:00'").Length);
+        Assert.Single(IcebergOracles.PyicebergRows(metadata, "t < '00:00:01'"));
     }
 }

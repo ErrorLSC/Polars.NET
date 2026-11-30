@@ -190,7 +190,7 @@ public static class IcebergKernelWrite
             var config = new MetricsConfig(schema, m.Properties);
             foreach (ManagedSink.Written file in sunk.Files)
                 files.Add(DataFileMetrics.Of(prefix + file.Relative, file.Size, file.Footer.Metadata.Thrift!, schema, config,
-                    partitionOf.GetValueOrDefault(file.Relative) ?? [], spec.SpecId));
+                    partitionOf.GetValueOrDefault(file.Relative) ?? [], spec.SpecId, file.Footer.Exact));
             PathCommits.Append(store, table, root, files);
         }
         catch
@@ -220,7 +220,8 @@ public static class IcebergKernelWrite
         };
         int level = p.TryGetValue("write.parquet.compression-level", out string? l) && int.TryParse(l, System.Globalization.NumberStyles.AllowLeadingSign,
             System.Globalization.CultureInfo.InvariantCulture, out int n) ? n : -1;
-        return new KernelWriteOptions(Compression: compression, CompressionLevel: level);
+        // Times of day in microseconds, Iceberg's unit (the engine's nanoseconds taken only when exact).
+        return new KernelWriteOptions(Compression: compression, CompressionLevel: level, TimeOfDayUnit: Apache.Arrow.Types.TimeUnit.Microsecond);
     }
 
     /// <summary>The size a data file is cut at on disk: <c>write.target-file-size-bytes</c>, 512 MiB by default.</summary>
@@ -321,6 +322,7 @@ public static class IcebergKernelWrite
                     PrimitiveKind.String => PolarsWrapper.NewPrimitiveType((int)PlDataType.String),
                     PrimitiveKind.Binary => PolarsWrapper.NewPrimitiveType((int)PlDataType.Binary),
                     PrimitiveKind.Date => PolarsWrapper.NewPrimitiveType((int)PlDataType.Date),
+                    PrimitiveKind.Time => PolarsWrapper.NewPrimitiveType((int)PlDataType.Time),
                     PrimitiveKind.Timestamp => PolarsWrapper.NewDateTimeType((byte)PlTimeUnit.Microseconds, null),
                     PrimitiveKind.TimestampTz => PolarsWrapper.NewDateTimeType((byte)PlTimeUnit.Microseconds, "UTC"),
                     PrimitiveKind.Decimal => PolarsWrapper.NewDecimalType(p.Precision, p.Scale),

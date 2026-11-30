@@ -48,7 +48,8 @@ internal sealed record KernelWriteOptions(
     int DataPageSize = 0,
     bool KeysPreGrouped = false,
     bool MaintainOrder = true,
-    PlSyncOnClose SyncOnClose = PlSyncOnClose.None)
+    PlSyncOnClose SyncOnClose = PlSyncOnClose.None,
+    Apache.Arrow.Types.TimeUnit? TimeOfDayUnit = null)
 {
     /// <summary>The defaults.</summary>
     public static KernelWriteOptions Default { get; } = new();

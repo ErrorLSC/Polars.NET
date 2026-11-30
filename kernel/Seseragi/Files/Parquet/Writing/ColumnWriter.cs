@@ -37,6 +37,9 @@ internal readonly record struct FinishedChunk(
     /// <summary>The bounds and types of a GEOMETRY or GEOGRAPHY chunk's values; null for other columns.</summary>
     public GeospatialStatistics? Geospatial { get; init; }
 
+    /// <summary>The exact bounds of a FLOAT or DOUBLE chunk's values (see <see cref="FloatingBounds"/>); null for other columns, or none.</summary>
+    public FloatingBounds? Exact { get; init; }
+
     public long CompressedSize => DictionaryPage.Length + DataPagesLength;
 
     /// <summary>Returns the pages' buffers to the pool, once they are in the file (the chunk owns them; the writer moved on).</summary>
@@ -354,7 +357,10 @@ internal abstract class ColumnWriter : IDisposable
             _dictionaryPage = new NativeBufferWriter(256);
         }
         return new FinishedChunk(dictionary?.WrittenMemory ?? default, dictionary, pages, _committedBytes, _uncompressed, [.. encodings], [.. stats], statistics, _chunkLevels,
-            columnIndex, offsetIndex, sizeStatistics, Bloom?.Finish(), owned, _encryptor is null ? -1 : RowGroup) { Geospatial = TakeGeospatial() };
+            columnIndex, offsetIndex, sizeStatistics, Bloom?.Finish(), owned, _encryptor is null ? -1 : RowGroup)
+        {
+            Geospatial = TakeGeospatial(), Exact = _settings.Statistics ? ExactBounds() : null,
+        };
 
         static bool Listed(List<PageEncodingStats> stats, PageType type, ParquetEncoding encoding)
         {
@@ -957,6 +963,9 @@ internal abstract class ColumnWriter : IDisposable
 
     /// <summary>The chunk's geospatial statistics (a GEOMETRY or GEOGRAPHY column), cleared for the next chunk; null for others.</summary>
     protected virtual GeospatialStatistics? TakeGeospatial() => null;
+
+    /// <summary>The exact bounds of the chunk's floating values (gathered with the statistics); null for other columns.</summary>
+    protected virtual FloatingBounds? ExactBounds() => null;
 
     protected abstract void ResetStatistics();
 }

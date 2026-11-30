@@ -303,7 +303,7 @@ internal static class WriteSchema
             Date64Type => Int32((a, o, n, dest) => Date64(a, o, n, dest, where), Element(ParquetType.Int32, new LogicalType(LogicalTypeKind.Date), ConvertedType.Date)),
             Time32Type t => Int32(t.Unit == TimeUnit.Second ? static (a, o, n, dest) => Scale(a, o, n, dest, 1000) : Copy<int>,
                 Element(ParquetType.Int32, Time(ParquetTimeUnit.Millis))),
-            Time64Type t => Int64(Copy<long>, Element(ParquetType.Int64, Time(t.Unit == TimeUnit.Nanosecond ? ParquetTimeUnit.Nanos : ParquetTimeUnit.Micros))),
+            Time64Type t => TimePlan(t),
             TimestampType t when options.Int96Timestamps => new(Element(ParquetType.Int96), s => new FixedColumnWriter<Int96, NoOrder<Int96>>(s, maxDef, maxRep,
                 Fixed<Int96>((a, o, n, dest) => ToInt96(a, o, n, dest, t.Unit, where), dictionary), default)),
             TimestampType t => TimestampPlan(t),
@@ -324,6 +324,13 @@ internal static class WriteSchema
                 Element(ParquetType.FixedLenByteArray, converted: ConvertedType.Interval, length: 12), 12, BytesOrder.None),
             _ => throw new NotSupportedException($"Column '{where}' is {fieldType.Name}, which this writer does not write."),
         };
+
+        LeafPlan TimePlan(Time64Type t)
+        {
+            TimeUnit stored = options.TimeOfDayUnit ?? t.Unit;
+            FixedSource<long> source = t.Unit == stored ? Copy<long> : (a, o, n, dest) => RescaleTime(a, o, n, dest, t.Unit, where);
+            return Int64(source, Element(ParquetType.Int64, Time(stored == TimeUnit.Nanosecond ? ParquetTimeUnit.Nanos : ParquetTimeUnit.Micros)));
+        }
 
         LeafPlan TimestampPlan(TimestampType t)
         {
@@ -479,6 +486,29 @@ internal static class WriteSchema
             if (!exact && !a.IsNull(offset + i))
                 throw new NotSupportedException($"Column '{column}' holds a timestamp ({v} {from}) that {to} cannot hold exactly.");
             destination[i] = result;
+        }
+    }
+
+    /// <summary>Times of day from <paramref name="from"/> into the other 64-bit unit (nanoseconds into microseconds only when exact).</summary>
+    private static void RescaleTime(IArrowArray a, int offset, int count, Span<long> destination, TimeUnit from, string column)
+    {
+        ReadOnlySpan<long> values = ArrowValues.Values<long>(a).Slice(offset, count);
+        if (from == TimeUnit.Microsecond)
+        {
+            for (int i = 0; i < values.Length; i++) destination[i] = unchecked(values[i] * 1000);
+            return;
+        }
+        for (int i = 0; i < values.Length; i++)
+        {
+            long v = values[i];
+            if (v % 1000 != 0 && !a.IsNull(offset + i))
+            {
+                long seconds = Math.DivRem(v, 1_000_000_000, out long nanos);
+                string text = $"{seconds / 3600:00}:{seconds / 60 % 60:00}:{seconds % 60:00}.{nanos:000000000}";
+                throw new NotSupportedException($"Column '{column}' holds the time {text}, which microseconds cannot hold exactly: truncate the "
+                                                + "times to whole microseconds first.");
+            }
+            destination[i] = v / 1000;
         }
     }
 

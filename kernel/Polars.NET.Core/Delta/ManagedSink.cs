@@ -281,6 +281,7 @@ internal static class ManagedSink
         StatisticsTruncateLength = null,
         StoreArrowSchema = false,
         MapColumns = maps,
+        TimeOfDayUnit = options.TimeOfDayUnit,
         LeaveOpen = true,
     };
 

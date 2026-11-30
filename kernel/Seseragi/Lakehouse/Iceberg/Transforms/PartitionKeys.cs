@@ -261,14 +261,14 @@ internal sealed class PartitionKeys
         _ => throw new IcebergException($"No bucket is computed for values of type {type}."),
     };
 
-    /// <summary>An integer, date (days) or timestamp (microseconds) value of the rows.</summary>
+    /// <summary>An integer, date (days), time or timestamp (microseconds) value of the rows.</summary>
     private static long Integer(IArrowArray a, int i) => a switch
     {
         Int32Array x => x.GetValue(i)!.Value,
         Int64Array x => x.GetValue(i)!.Value,
         Date32Array x => x.Values[i],
         TimestampArray x => x.Values[i],
-        Time64Array x => x.Values[i],
+        Time64Array x => ((Time64Type)x.Data.DataType).Unit == TimeUnit.Nanosecond ? x.Values[i] / 1000 : x.Values[i], // in microseconds
         Int16Array x => x.GetValue(i)!.Value,
         Int8Array x => x.GetValue(i)!.Value,
         _ => throw new IcebergException($"A partition source column came as {a.Data.DataType.Name}, not as integers."),
@@ -319,6 +319,7 @@ internal sealed class PartitionKeys
                 PrimitiveKind.Date => Epoch.AddDays((int)value).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                 PrimitiveKind.Timestamp => Timestamp((long)value, zoned: false),
                 PrimitiveKind.TimestampTz => Timestamp((long)value, zoned: true),
+                PrimitiveKind.Time => TimeText((long)value),
                 PrimitiveKind.Float => JavaFloat((float)value),
                 PrimitiveKind.Double => JavaFloat((double)value),
                 PrimitiveKind.Boolean => (bool)value ? "true" : "false",
@@ -339,6 +340,16 @@ internal sealed class PartitionKeys
             DateTime at = DateTime.UnixEpoch.AddTicks(micros * 10);
             string fraction = (micros % 1_000_000 + 1_000_000) % 1_000_000 is long f and > 0 ? "." + f.ToString("000000", CultureInfo.InvariantCulture).TrimEnd('0') : "";
             return at.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) + fraction + (zoned ? "+00:00" : "");
+        }
+
+        // As Java's LocalTime.toString: HH:mm, then :ss unless zero, then the fraction in groups of three digits.
+        static string TimeText(long micros)
+        {
+            long seconds = Math.DivRem(micros, 1_000_000, out long fraction);
+            string text = $"{seconds / 3600:00}:{seconds / 60 % 60:00}";
+            if (seconds % 60 == 0 && fraction == 0) return text;
+            text += $":{seconds % 60:00}";
+            return fraction == 0 ? text : fraction % 1000 == 0 ? $"{text}.{fraction / 1000:000}" : $"{text}.{fraction:000000}";
         }
 
         static string JavaFloat(double v)

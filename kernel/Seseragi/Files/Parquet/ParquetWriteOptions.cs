@@ -121,6 +121,13 @@ public sealed record ParquetWriteOptions
     /// </summary>
     public TimeUnit? TimestampUnit { get; init; }
 
+    /// <summary>
+    /// The unit times of day of 64-bit columns (Arrow <c>time64</c>) are stored in: microseconds or nanoseconds (null
+    /// keeps each column's own). Microseconds take only values they hold exactly; Iceberg's <c>time</c> is stored in
+    /// microseconds, and engines may hold nanoseconds.
+    /// </summary>
+    public TimeUnit? TimeOfDayUnit { get; init; }
+
     /// <summary>Whether timestamps are stored as INT96 (the legacy layout of old Spark and Hive), without statistics.</summary>
     public bool Int96Timestamps { get; init; }
 

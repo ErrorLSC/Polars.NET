@@ -36,6 +36,7 @@ internal interface IValueOrder<T> where T : unmanaged
 
     bool IsNaN(T value);
 
+    /// <summary>The order of values (floats: -0 below +0; NaN is never compared).</summary>
     int Compare(T a, T b);
 
     /// <summary>The PLAIN bytes of a bound (a zero lower bound as -0, a zero upper bound as +0).</summary>
@@ -78,7 +79,8 @@ internal readonly struct FloatOrder : IValueOrder<float>
     public bool Legacy => true;
     public bool Floating => true;
     public bool IsNaN(float value) => float.IsNaN(value);
-    public int Compare(float a, float b) => a.CompareTo(b);
+    // -0 below +0 (bounds of zeros keep their sign for the exact bounds; the file's are written as the spec says).
+    public int Compare(float a, float b) => a < b ? -1 : a > b ? 1 : float.IsNegative(b).CompareTo(float.IsNegative(a));
     public byte[] Bound(float value, bool upper) => BitConverter.GetBytes(value == 0 ? (upper ? 0f : -0f) : value);
 }
 
@@ -88,7 +90,8 @@ internal readonly struct DoubleOrder : IValueOrder<double>
     public bool Legacy => true;
     public bool Floating => true;
     public bool IsNaN(double value) => double.IsNaN(value);
-    public int Compare(double a, double b) => a.CompareTo(b);
+    // -0 below +0 (bounds of zeros keep their sign for the exact bounds; the file's are written as the spec says).
+    public int Compare(double a, double b) => a < b ? -1 : a > b ? 1 : double.IsNegative(b).CompareTo(double.IsNegative(a));
     public byte[] Bound(double value, bool upper) => BitConverter.GetBytes(value == 0 ? (upper ? 0d : -0d) : value);
 }
 
@@ -427,6 +430,15 @@ internal sealed class FixedColumnWriter<T, TOrder>(PageSettings settings, int ma
             Max = order.Legacy ? max : null,
             NanCount = order.Floating ? b.Nans : null,
         };
+    }
+
+    protected override FloatingBounds? ExactBounds()
+    {
+        if (!order.Floating || !_chunkBounds.Has) return null;
+        FixedBounds<T> b = _chunkBounds;
+        return typeof(T) == typeof(float)
+            ? new FloatingBounds(Unsafe.As<T, float>(ref b.Min), Unsafe.As<T, float>(ref b.Max))
+            : new FloatingBounds(Unsafe.As<T, double>(ref b.Min), Unsafe.As<T, double>(ref b.Max));
     }
 
     protected override void ResetStatistics()

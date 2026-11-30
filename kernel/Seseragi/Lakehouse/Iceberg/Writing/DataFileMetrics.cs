@@ -98,13 +98,19 @@ internal sealed class MetricsConfig
 /// <summary>
 /// A data file's metrics from its Parquet footer, as Iceberg's Java library takes them: each leaf's size on disk; for
 /// leaves outside lists and maps (at the top level or in structs) their value and null counts, NaN counts of floats
-/// and doubles, and bounds (NaN left out, as the writer leaves it out of the footer's) in Iceberg's single-value
-/// serialization, strings and binaries cut to the column's mode (the upper bound raised past the cut).
+/// and doubles, and bounds in Iceberg's single-value serialization, strings and binaries cut to the column's mode (the
+/// upper bound raised past the cut). The bounds of floats and doubles are the exact ones the writer gathered when it
+/// gives them (NaN left out, -0 below +0, as Java's metrics bound them), else the footer's.
 /// </summary>
 internal static class DataFileMetrics
 {
-    /// <summary>A data file of the table as its manifest entry describes it (no sequence numbers: a commit gives them).</summary>
-    public static ContentFile Of(string path, long size, FileMetaData footer, IcebergSchema schema, MetricsConfig config, object?[] partition, int specId)
+    /// <summary>
+    /// A data file of the table as its manifest entry describes it (no sequence numbers: a commit gives them); the
+    /// bounds of its floats and doubles from <paramref name="exact"/> (<see cref="ParquetFooter.Exact"/>, by column)
+    /// when given, else from the footer.
+    /// </summary>
+    public static ContentFile Of(string path, long size, FileMetaData footer, IcebergSchema schema, MetricsConfig config, object?[] partition, int specId,
+        FloatingBounds?[]? exact = null)
     {
         Dictionary<int, long> sizes = [], values = [], nulls = [], nans = [];
         Dictionary<int, byte[]> lower = [], upper = [];
@@ -128,12 +134,23 @@ internal static class DataFileMetrics
                 if (type.Kind is PrimitiveKind.Float or PrimitiveKind.Double)
                     nans[id] = stats?.NanCount is long nan && nans.GetValueOrDefault(id) >= 0 ? nans.GetValueOrDefault(id) + nan : long.MinValue;
                 if (!mode.Bounds) continue;
+                if (exact is not null && type.Kind is PrimitiveKind.Float or PrimitiveKind.Double) continue; // the exact bounds, below
                 // A group of nulls only (and NaN) has no bounds and changes none.
                 long nonNull = meta.NumValues - (stats?.NullCount ?? 0) - (stats?.NanCount ?? 0);
                 if (stats?.NullCount is not null && nonNull <= 0) continue;
                 Merge(id, Decode(stats?.MinValue ?? stats?.Min, leaf, type), lower, noLower, below: true);
                 Merge(id, Decode(stats?.MaxValue ?? stats?.Max, leaf, type), upper, noUpper, below: false);
             }
+        }
+
+        // A float or double leaf's exact bounds (a leaf without a number has none).
+        for (int c = 0; exact is not null && c < leaves.Length && c < exact.Length; c++)
+        {
+            if (exact[c] is not { } e || leaves[c] is not { FieldId: int id, Repeated: false } || !config[id].Bounds
+                || schema.FindField(id)?.Type is not IcebergPrimitive { Kind: PrimitiveKind.Float or PrimitiveKind.Double } type)
+                continue;
+            bool single = type.Kind == PrimitiveKind.Float;
+            (lower[id], upper[id]) = (Bound(e.Min, single), Bound(e.Max, single));
         }
 
         (int, byte[])[] lowerBounds = [.. lower.Where(p => !noLower.Contains(p.Key)).Select(p => (p.Key, Cut(p.Value, Kind(schema, p.Key), config[p.Key].Truncate, upper: false)))
@@ -161,6 +178,15 @@ internal static class DataFileMetrics
             SplitOffsets = [.. footer.RowGroups.Select(Start).Order()],
             SortOrderId = 0,
         };
+
+        // Iceberg's single-value serialization of a float or double: little-endian IEEE 754.
+        static byte[] Bound(double value, bool single)
+        {
+            byte[] bytes = new byte[single ? 4 : 8];
+            if (single) BinaryPrimitives.WriteSingleLittleEndian(bytes, (float)value);
+            else BinaryPrimitives.WriteDoubleLittleEndian(bytes, value);
+            return bytes;
+        }
 
         void Merge(int id, byte[]? value, Dictionary<int, byte[]> bounds, HashSet<int> unknown, bool below)
         {

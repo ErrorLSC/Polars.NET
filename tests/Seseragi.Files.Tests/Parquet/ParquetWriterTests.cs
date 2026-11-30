@@ -168,6 +168,43 @@ public sealed class ParquetWriterTests : IDisposable
     }
 
     [Fact]
+    public void Times_AreStoredInTheUnitAsked_NanosecondsInMicrosecondsOnlyWhenExact()
+    {
+        var nanos = new Time64Type(TimeUnit.Nanosecond);
+        var micros = new Time64Type(TimeUnit.Microsecond);
+        RecordBatch batch = Batch(
+            ("ns", Fixed(nanos, [(long?)0, 3_723_123_456_000, 86_399_999_999_000, null]), true),
+            ("us", Fixed(micros, [(long?)0, 3_723_123_456, 86_399_999_999, null]), true));
+
+        foreach (TimeUnit unit in (TimeUnit[])[TimeUnit.Microsecond, TimeUnit.Nanosecond])
+        {
+            string path = Path($"times_{unit}.parquet");
+            ParquetWriter.Write(path, batch.Schema, [batch], new ParquetWriteOptions { TimeOfDayUnit = unit, StoreArrowSchema = false });
+            using var file = ParquetFile.Open(path);
+            ParquetTimeUnit stored = unit == TimeUnit.Microsecond ? ParquetTimeUnit.Micros : ParquetTimeUnit.Nanos;
+            Assert.All(file.Metadata.Thrift!.Schema.Skip(1), e => Assert.Equal((LogicalTypeKind.Time, stored), (e.LogicalType!.Kind, e.LogicalType.Unit)));
+            using var reader = file.OpenReader();
+            using RecordBatch read = reader.ReadBatches().Single();
+            long factor = unit == TimeUnit.Microsecond ? 1 : 1000;
+            foreach (int c in (int[])[0, 1])
+            {
+                var column = (Time64Array)read.Column(c);
+                Assert.Equal(unit, ((Time64Type)column.Data.DataType).Unit);
+                Assert.Equal([0, 3_723_123_456 * factor, 86_399_999_999 * factor, null], Enumerable.Range(0, 4).Select(i => column.IsNull(i) ? (long?)null : column.Values[i]));
+            }
+            // The statistics are of the stored values.
+            Assert.Equal(86_399_999_999 * factor, BitConverter.ToInt64(file.Metadata.Thrift.RowGroups[0].Columns[0].MetaData!.Statistics!.MaxValue));
+        }
+
+        RecordBatch inexact = Batch(("t", Fixed(nanos, [(long?)1000, 3_723_123_456_789]), true));
+        string refused = Path("times_inexact.parquet");
+        Assert.Contains("holds the time 01:02:03.123456789, which microseconds cannot hold exactly", Assert.Throws<NotSupportedException>(() =>
+            ParquetWriter.Write(refused, inexact.Schema, [inexact], new ParquetWriteOptions { TimeOfDayUnit = TimeUnit.Microsecond })).Message);
+        Assert.False(File.Exists(refused));
+        Assert.Throws<ArgumentException>(() => ParquetWriter.Create(new MemoryStream(), batch.Schema, new ParquetWriteOptions { TimeOfDayUnit = TimeUnit.Millisecond }));
+    }
+
+    [Fact]
     public void Int96_ReadsInTheGivenZone_UnlessTheFileNamesOne()
     {
         var naive = new TimestampType(TimeUnit.Microsecond, (string?)null);

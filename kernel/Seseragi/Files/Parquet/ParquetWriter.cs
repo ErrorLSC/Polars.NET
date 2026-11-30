@@ -64,6 +64,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     private long _rowGroupRows, _totalRows, _position;
     private bool _started, _completed, _faulted, _aborted, _disposed;
     private ParquetFooter? _footerHeld; // once completed: the footer, its bytes in native memory (until taken or disposed)
+    private FloatingBounds?[]? _exact; // the exact bounds of the FLOAT and DOUBLE leaves so far, by column (see ParquetFooter.Exact)
     private byte[]? _footerBytes;       // once disposed with the footer neither taken nor parsed: its Thrift bytes
     private bool _footerTaken;
     private ParquetMetadata? _metadata;
@@ -109,6 +110,8 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             options.Validate();
             if (options.TimestampUnit == TimeUnit.Second)
                 throw new ArgumentException("Parquet stores no timestamps in seconds: TimestampUnit must be milliseconds, microseconds or nanoseconds.", nameof(options));
+            if (options.TimeOfDayUnit is TimeUnit.Second or TimeUnit.Millisecond)
+                throw new ArgumentException("TimeOfDayUnit is the unit of 64-bit times of day: microseconds or nanoseconds.", nameof(options));
             if (schema.FieldsList.Count == 0) throw new ArgumentException("A Parquet file needs at least one column.", nameof(schema));
             Schema = schema;
             Options = options;
@@ -1372,6 +1375,11 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                 encryptor, _encryptor?.CryptoMetaData(_paths[c], _plans[c].Path), _encryptor?.SeparatesMetadata(_paths[c]) ?? false,
                 _encryptor?.PlaintextFooter ?? false);
             if (chunk.BloomFilter is { } bitset) _bloomFilters.Add((placed, bitset));
+            if (chunk.Exact is { } exact)
+            {
+                _exact ??= new FloatingBounds?[finished.Length];
+                _exact[c] = _exact[c] is { } now ? now.Union(exact) : exact;
+            }
             uncompressed += chunk.UncompressedSize;
             compressed += size;
         }
@@ -1546,6 +1554,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                 ? ParquetFooter.Of(thrift.WrittenSpan)
                 : ParquetFooter.Encrypted(thrift.WrittenSpan, encryptor.StoredFooterLength(thrift.WrittenSpan.Length), encryptor.WriteStoredFooter,
                     encryptor.PlaintextFooter ? "PAR1"u8 : "PARE"u8);
+            footer.Exact = _exact;
             try
             {
                 await WriteBytesAsync(footer.FileTail, useAsync, ct).ConfigureAwait(false);

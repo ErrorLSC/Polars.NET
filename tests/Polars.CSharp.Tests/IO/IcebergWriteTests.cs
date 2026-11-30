@@ -15,6 +15,7 @@ public class IcebergWriteTests
     private sealed record Wide(long id, string s, double? d, bool? extra);
     private sealed record Floats(long id, double? x);
     private sealed record Unsigned(ulong id);
+    private sealed record Timed(long id, TimeOnly? t);
 
     private static long[] Ids(string table)
     {
@@ -152,5 +153,25 @@ public class IcebergWriteTests
         using DataFrame positive = lf.Filter(Col("x").IsNan()).Collect();
         Assert.Equal(2, positive.Height);
         Assert.Equal(["identity(x)", "bucket[2](id)"], Iceberg.Detail(table).PartitionBy.Select(p => p.ToString()));
+    }
+
+    [Fact]
+    public void Times_are_written_in_microseconds_and_a_time_with_nanoseconds_is_refused()
+    {
+        using var dir = new TempDirectory("iceberg-write-");
+        string table = Path.Combine(dir.Path, "t");
+        TimeOnly exact = new TimeOnly(1, 2, 3).Add(TimeSpan.FromTicks(1_234_560));
+        using (DataFrame rows = DataFrame.From<Timed>([new(1, exact), new(2, null)])) rows.WriteIceberg(table, partitionBy: [IcebergPartitionField.Bucket("t", 4)]);
+
+        Assert.Contains("\"name\":\"t\",\"required\":false,\"type\":\"time\"", File.ReadAllText(Iceberg.Detail(table).MetadataLocation!));
+        using (DataFrame read = DataFrame.ReadIceberg(table))
+        using (DataFrame sorted = read.Sort(Col("id")))
+            Assert.Equal([exact, null], sorted["t"].ToArray<TimeOnly?>());
+        // 100 ns past a microsecond: refused, nothing written.
+        using DataFrame inexact = DataFrame.From<Timed>([new(3, exact.Add(TimeSpan.FromTicks(1)))]);
+        Assert.Contains("holds the time 01:02:03.123456100, which microseconds cannot hold exactly",
+            Assert.Throws<NotSupportedException>(() => inexact.WriteIceberg(table)).Message);
+        Assert.Equal([1L, 2L], Ids(table));
+        Assert.Equal(1, Iceberg.Detail(table).SnapshotCount);
     }
 }

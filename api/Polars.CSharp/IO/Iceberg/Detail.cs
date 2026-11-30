@@ -139,8 +139,9 @@ public static class Iceberg
     /// (<c>metadata/v1.metadata.json</c> and <c>version-hint.text</c>): Spark, pyiceberg and other Iceberg readers read
     /// it by its directory. Every column is optional. Types are taken without loss: integers of 8 to 32 bits (and
     /// unsigned ones of 8 and 16) as <c>int</c>, 64-bit and unsigned 32-bit as <c>long</c>, categorical and enum columns
-    /// as <c>string</c>, datetimes as <c>timestamp</c> (with a time zone: <c>timestamptz</c>); nanosecond datetimes and
-    /// unsigned 64-bit integers are refused (format version 2 has no type for them; cast them first).
+    /// as <c>string</c>, datetimes as <c>timestamp</c> (with a time zone: <c>timestamptz</c>), times as <c>time</c>
+    /// (written in microseconds: a time with nanoseconds is refused when written); nanosecond datetimes and unsigned
+    /// 64-bit integers are refused (format version 2 has no type for them; cast them first).
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="schema">The columns of the table.</param>
