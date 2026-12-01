@@ -1541,6 +1541,7 @@ dependencies = [
  "polars-io",
  "polars-io-ext-ffi",
  "polars-lazy",
+ "polars-ooc",
  "polars-ops",
  "polars-parquet",
  "polars-plan",

@@ -25,6 +25,18 @@ public class IcebergSortOrderTests
 {
     private sealed record Row(long id, int? x, string s, string part);
 
+    private sealed record Uuid(string u);
+
+    private sealed record Inner(int? y, string z);
+
+    private sealed record Nested(long id, Inner st);
+
+    private sealed record OnlyZ(string z);
+
+    private sealed record Partial(long id, OnlyZ st);
+
+    private sealed record Money(long id, decimal? amount);
+
     private sealed record Typed(int? i, long? l, double? dec, string s, byte[] b, DateOnly? d, DateTimeOffset? ts, DateTime? naive);
 
     private static TableMetadata Metadata(string table) => MetadataFiles.Load(new LocalFileSystem(table)).Metadata;
@@ -173,7 +185,7 @@ public class IcebergSortOrderTests
         })];
         IcebergSchema schema = new(0, new IcebergStruct([new(1, "u", false, IcebergPrimitive.Uuid)]), []);
         var field = new SortField([1], MetadataParser.ParseTransform("identity"), false, true);
-        using DataFrame rows = DataFrame.FromColumns(new { u = texts });
+        using DataFrame rows = DataFrame.From<Uuid>([.. texts.Select(static t => new Uuid(t))]);
         using DataFrame keyed = rows.Select(new Expr(IcebergSortKeys.Key(field, schema, new Dictionary<string, IcebergType> { ["u"] = IcebergPrimitive.String }))
             .Rank(RankMethod.Dense).Cast(DataType.Int64).Alias("k"));
         // The bytes a uuid's text stands for: its hex digits, two to a byte, in order.
@@ -281,6 +293,35 @@ public class IcebergSortOrderTests
         int snapshots = Metadata(bucketed).Snapshots.Count;
         Iceberg.RewriteDataFiles(bucketed);
         Assert.Equal(snapshots, Metadata(bucketed).Snapshots.Count);
+    }
+
+    [Fact]
+    public void A_sort_field_the_rows_lack_is_null_and_wide_decimals_truncate()
+    {
+        using var dir = new TempDirectory("iceberg-sort-");
+        // A struct's field the rows' struct lacks: written null, the write not refused because the table is sorted by it.
+        string nested = Path.Combine(dir.Path, "n");
+        Iceberg.CreateTable(nested, PolarsSchema.From<Nested>(), sortOrder: [IcebergSortField.Desc("st.y"), IcebergSortField.Asc("id")]);
+        using (DataFrame rows = DataFrame.From<Partial>([new(3, new("c")), new(1, new("a")), new(2, new("b"))])) rows.WriteIceberg(nested);
+        string first = Assert.Single(DataFiles(nested)).FilePath;
+        using (DataFrame read = DataFrame.ReadParquet(first)) Assert.Equal([1L, 2, 3], read["id"].ToArray<long>());
+        // y descending, nulls last.
+        using (DataFrame rows = DataFrame.From<Nested>([new(6, new(null, "f")), new(5, new(1, "e")), new(4, new(2, "d"))])) rows.WriteIceberg(nested);
+        ContentFile second = Assert.Single(DataFiles(nested), f => f.FilePath != first);
+        using (DataFrame read = DataFrame.ReadParquet(second.FilePath)) Assert.Equal([4L, 5, 6], read["id"].ToArray<long>());
+
+        // A decimal of 38 digits, 18 of them after the point: truncated by its unscaled value without overflow.
+        string money = Path.Combine(dir.Path, "m");
+        decimal[] amounts = [9999.123456789012345678m, -9999.123456789012345678m, 0.000000000000000001m, -0.000000000000000001m, 1234.5m, 1234.4m, 1234.6m];
+        using (DataFrame rows = DataFrame.From<Money>([.. amounts.Select(static (a, i) => new Money(i, a))]))
+        using (DataFrame wide = rows.WithColumns(Col("amount").Cast(DataType.Decimal(38, 18))))
+        {
+            Iceberg.CreateTable(money, wide.Schema, sortOrder: [IcebergSortField.Asc("amount", IcebergTransform.Truncate, 10), IcebergSortField.Asc("id")]);
+            wide.WriteIceberg(money);
+        }
+        // truncate(10) of the unscaled values (10^-17 apart): -9999.12…, -0.000…01, 0.000…01, then 1234.4, 1234.5, 1234.6, 9999.12….
+        using (DataFrame read = DataFrame.ReadParquet(Assert.Single(DataFiles(money)).FilePath))
+            Assert.Equal([1L, 3, 2, 5, 4, 6, 0], read["id"].ToArray<long>());
     }
 
     // ------------------------------------------------------------------ compaction

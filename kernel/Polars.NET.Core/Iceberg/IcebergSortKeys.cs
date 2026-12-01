@@ -51,6 +51,8 @@ internal static class IcebergSortKeys
     {
         List<string> path = Path(schema.Struct, field.SourceIds[0]) ?? throw new InvalidOperationException("A sort source is not a column reached through structs.");
         var source = (IcebergPrimitive)schema.FindField(field.SourceIds[0])!.Type;
+        // A struct's field the rows' struct lacks is written null (as the sink reshapes the rows): so is its key.
+        if (path.Count > 1 && GivenAt(given, path) is null) return PolarsWrapper.LitNull();
         ExprHandle value = PolarsWrapper.Col(path[0]);
         foreach (string name in path.Skip(1)) value = PolarsWrapper.StructFieldByName(value, [name]);
         Transform t = field.Transform;
@@ -67,25 +69,14 @@ internal static class IcebergSortKeys
             (TransformKind.Day, _) => PolarsWrapper.FloorDiv(PolarsWrapper.DtTimestamp(value, PlTimeUnit.Microseconds), PolarsWrapper.Lit(MicrosPerDay)),
             (TransformKind.Hour, _) => PolarsWrapper.FloorDiv(PolarsWrapper.DtTimestamp(value, PlTimeUnit.Microseconds), PolarsWrapper.Lit(MicrosPerHour)),
             (TransformKind.Truncate, PrimitiveKind.Int or PrimitiveKind.Long) => PolarsWrapper.FloorDiv(value, PolarsWrapper.Lit((long)t.Parameter)),
-            // A decimal's truncation is of its unscaled value.
-            (TransformKind.Truncate, PrimitiveKind.Decimal) => PolarsWrapper.FloorDiv(Unscaled(value, source.Scale), PolarsWrapper.Lit((Int128)t.Parameter)),
+            // A decimal's truncation is of its unscaled value: the engine's physical value (an Int128).
+            (TransformKind.Truncate, PrimitiveKind.Decimal) => PolarsWrapper.FloorDiv(PolarsWrapper.ExprToPhysical(value), PolarsWrapper.Lit((Int128)t.Parameter)),
             (TransformKind.Truncate, PrimitiveKind.String) => PolarsWrapper.StrHead(value, PolarsWrapper.Lit((long)t.Parameter)),
             (TransformKind.Truncate, PrimitiveKind.Binary) => PolarsWrapper.BinHead(value, PolarsWrapper.Lit((long)t.Parameter)),
             _ => throw new InvalidOperationException($"The sort transform {t.Text} of a {source} column is not applied here."),
         };
 
         static ExprHandle Int32(ExprHandle e) => Cast(e, PolarsWrapper.NewPrimitiveType((int)PlDataType.Int32));
-
-        // The decimal as its unscaled integer: scaled up by 10^scale (exact), then an Int128.
-        static ExprHandle Unscaled(ExprHandle e, int scale) =>
-            Cast(PolarsWrapper.Mul(e, PolarsWrapper.Lit(Pow10(scale))), PolarsWrapper.NewPrimitiveType((int)PlDataType.Int128));
-
-        static Int128 Pow10(int n)
-        {
-            Int128 p = 1;
-            for (int i = 0; i < n; i++) p *= 10;
-            return p;
-        }
 
         static ExprHandle Cast(ExprHandle e, DataTypeHandle type)
         {

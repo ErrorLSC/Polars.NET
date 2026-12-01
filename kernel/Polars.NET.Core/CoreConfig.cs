@@ -51,6 +51,7 @@ internal static class CoreConfig
         OOCSpillPolicyKey,
         OOCSpillFormatKey,
         OOCMemoryBudgetFractionKey,
+        OOCMemoryBudgetMBKey,
         OOCSpillMinBytesKey,
         OOCSpillDirKey,
         JoinSampleLimitKey,
@@ -113,6 +114,8 @@ internal static class CoreConfig
         foreach (var varName in AllEnvKeys(extension))
         {
             string? envVal = Environment.GetEnvironmentVariable(varName);
+            // The memory budget's default is the library's, not a setting.
+            if (varName == OOCMemoryBudgetFractionKey && DefaultOOCMemoryBudgetApplied) envVal = null;
 
             if (ifSet && envVal == null)
                 continue;
@@ -865,11 +868,57 @@ internal static class CoreConfig
             PolarsWrapper.SetEnvVar(OOCSpillFormatKey, envValue);
         }
     }
-    private const string OOCMemoryBudgetFractionKey = "POLARS_OOC_MEMORY_BUDGET_FRACTION";
+    internal const string OOCMemoryBudgetFractionKey = "POLARS_OOC_MEMORY_BUDGET_FRACTION";
+
+    /// <summary>
+    /// The share of the memory the process may use (a container's limit, or the machine's) that the streaming engine's
+    /// data may take before it spills to disk; <see cref="DefaultOOCMemoryBudgetFraction"/> unless set (removing it, by
+    /// null here, the config indexer, a load or RestoreDefaults, restores it: <see cref="PolarsWrapper.SetEnvVar"/>).
+    /// </summary>
     public static double? OOCMemoryBudgetFraction
     {
         get => PolarsWrapper.ConfigGetOOCMemoryBudgetFraction();
-        set => PolarsWrapper.SetEnvVar(OOCMemoryBudgetFractionKey, value?.ToString());
+        set => PolarsWrapper.SetEnvVar(OOCMemoryBudgetFractionKey, value?.ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>
+    /// The engine's default <see cref="OOCMemoryBudgetFraction"/>: half the memory the process may use (Polars' own
+    /// default, 0.8, assumes the process is Polars alone on jemalloc; here the .NET runtime and glibc's retained memory
+    /// take some 1.7–2 GB outside the engine's count: measured, a sorted write of 100M rows under a 4 GiB limit was
+    /// killed at 0.8 and 0.6 and finished at 0.5 with 3.8 GB at its peak; under 2 GiB it needs 0.3 or less, which the
+    /// documentation tells users of smaller memory to set).
+    /// </summary>
+    public const double DefaultOOCMemoryBudgetFraction = 0.5;
+
+    /// <summary>
+    /// Gives the engine <see cref="DefaultOOCMemoryBudgetFraction"/> unless the environment sets a fraction: the native
+    /// side's variable only (the managed environment keeps what the user set, so a saved state holds only that).
+    /// </summary>
+    internal static void ApplyDefaultOOCMemoryBudget()
+    {
+        if (!DefaultOOCMemoryBudgetApplied && Environment.GetEnvironmentVariable(OOCMemoryBudgetFractionKey) is not null) return;
+        PolarsWrapper.SetNativeEnvVar(OOCMemoryBudgetFractionKey, DefaultOOCMemoryBudgetFraction.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        PolarsWrapper.ReloadEnvVar(OOCMemoryBudgetFractionKey);
+        DefaultOOCMemoryBudgetApplied = true;
+    }
+
+    /// <summary>
+    /// Whether the fraction in force is the default this library applied (not one the user set): a saved state leaves
+    /// it out. (On Windows the managed environment shows the native variable, so it cannot tell them apart by itself.)
+    /// </summary>
+    internal static bool DefaultOOCMemoryBudgetApplied { get; set; }
+
+    private const string OOCMemoryBudgetMBKey = "POLARS_OOC_MEMORY_BUDGET_MB";
+
+    /// <summary>
+    /// The memory the streaming engine's data may take before it spills to disk, in megabytes (1 MB = 1,000,000 bytes),
+    /// Python Polars' <c>Config.set_memory_budget</c>; the smaller of it and <see cref="OOCMemoryBudgetFraction"/> of
+    /// the memory applies. Null: the fraction alone.
+    /// </summary>
+    public static ulong? OOCMemoryBudgetMB
+    {
+        get => ulong.TryParse(Environment.GetEnvironmentVariable(OOCMemoryBudgetMBKey), System.Globalization.CultureInfo.InvariantCulture, out ulong mb) ? mb : null;
+        set => PolarsWrapper.SetEnvVar(OOCMemoryBudgetMBKey, value?.ToString(System.Globalization.CultureInfo.InvariantCulture));
     }
     private const string OOCSpillMinBytesKey = "POLARS_OOC_SPILL_MIN_BYTES";
     public static ulong? OOCSpillMinBytes
@@ -915,12 +964,13 @@ internal static class CoreConfig
         int.TryParse(Environment.GetEnvironmentVariable(key), out int value) && value > 0 ? value : null;
 
     // Sazanami owns the prefetch setting. Its POLARS_* environment name predates that project.
-#pragma warning disable CA2255 // Prefetch must see the variable before the first batch is read.
+#pragma warning disable CA2255 // Prefetch must see the variable before the first batch is read; the engine its memory budget before it runs.
     [ModuleInitializer]
     internal static void ImportLegacyEnvironment()
 #pragma warning restore CA2255
     {
         if (PositiveIntFromEnv(PrefetchBufferSizeKey) is { } prefetch) PrefetchOptions.DefaultBufferSize = prefetch;
+        ApplyDefaultOOCMemoryBudget();
     }
 
     // A saved state carries the prefetch size only as an environment variable.

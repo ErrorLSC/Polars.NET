@@ -26,6 +26,10 @@ polars-plan = { git = "https://github.com/ErrorLSC/polars", rev = "13427ae71d3d1
 polars-ops = { git = "https://github.com/ErrorLSC/polars", rev = "13427ae71d3d1c66d38bce53d0961821010231da" }
 polars-async = { git = "https://github.com/ErrorLSC/polars", rev = "13427ae71d3d1c66d38bce53d0961821010231da" }
 polars-config = { git = "https://github.com/ErrorLSC/polars", rev = "13427ae71d3d1c66d38bce53d0961821010231da" }
+# Out-of-core memory accounting (the global allocator in lib.rs). Without its default `fast_alloc` feature: the system
+# allocator (glibc malloc) stays underneath, as everything that frees the library's memory expects (jemalloc underneath
+# crashed: memory freed by the other allocator).
+polars-ooc = { git = "https://github.com/ErrorLSC/polars", rev = "13427ae71d3d1c66d38bce53d0961821010231da", default-features = false }
 # Managed readers as Polars IO plugins (file_reader.v1 / lazyframe_resolver.v1): the `polars` facade has no feature
 # for it, so the lazy crate and the contract crate are named directly (features unify with the facade's).
 polars-lazy = { git = "https://github.com/ErrorLSC/polars", rev = "13427ae71d3d1c66d38bce53d0961821010231da", features = ["io_plugin_ffi"] }

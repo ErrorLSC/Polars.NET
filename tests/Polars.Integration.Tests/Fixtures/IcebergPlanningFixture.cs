@@ -73,7 +73,9 @@ public sealed class IcebergPlanningFixture : IAsyncLifetime
             .WithCreateParameterModifier(p =>
             {
                 p.User = "0";
-                (p.HostConfig ??= new()).Binds = [$"{Warehouse}:{Warehouse}:Z", $"{classes}:/planning:ro,Z"];
+                // The classes with a shared label (z): another fixture's container mounts them too, and a private one (Z)
+                // given by the later container keeps the earlier from loading the classes it reads lazily.
+                (p.HostConfig ??= new()).Binds = [$"{Warehouse}:{Warehouse}:Z", $"{classes}:/planning:ro,z"];
             })
             .WithWaitStrategy(Wait.ForUnixContainer().UntilHttpRequestIsSucceeded(r => r.ForPort(Port).ForPath("/v1/config")))
             .Build();
@@ -204,7 +206,7 @@ public sealed class IcebergPlanningS3Fixture : IAsyncLifetime
                 ["SCAN_PLANNING_MODE"] = "server", ["STRIP_LOAD_CREDENTIALS"] = "true",
             })
             .WithCommand("java", "-cp", "/usr/lib/iceberg-rest/iceberg-rest-adapter.jar:/planning", "org.apache.iceberg.rest.PlanningServer")
-            .WithCreateParameterModifier(p => (p.HostConfig ??= new()).Binds = [$"{classes}:/planning:ro,Z"])
+            .WithCreateParameterModifier(p => (p.HostConfig ??= new()).Binds = [$"{classes}:/planning:ro,z"])
             .WithWaitStrategy(Wait.ForUnixContainer().UntilHttpRequestIsSucceeded(r => r.ForPort(8181).ForPath("/v1/config")))
             .Build();
         await _server.StartAsync();

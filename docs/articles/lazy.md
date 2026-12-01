@@ -299,6 +299,36 @@ use result = lf.Collect(Engine.Streaming)
 
 :::
 
+### Spilling to disk: the memory budget
+
+Some operations hold their input before they emit anything: a sort, the build side of a join, the groups of a group-by. When the data they hold passes the streaming engine's **memory budget**, they spill it to disk and read it back as they go, so a query whose data does not fit in memory still completes. The budget is half the memory the process may use (a container's memory limit when it has one, else the machine's). Polars' own default is 80%; here the .NET runtime and the memory the system allocator keeps for reuse take a share outside the engine's count. **With less than 4 GB of memory** (a small container), lower the budget yourself: with 2 GB, a share of 0.3 or less (`POLARS_OOC_MEMORY_BUDGET_FRACTION=0.3`), or a budget of a few hundred megabytes. Lower it too for a process that does more than run queries.
+
+The budget counts the memory the engine allocates itself, as it reads files with its own readers (`ScanParquet`, `ScanCsv`, `ScanIpc`, ...) and computes. Rows Polars.NET's managed readers hand to it (Delta and Iceberg scans, and the rewrites that read them, such as Iceberg compaction) and frames built from .NET objects live in Polars.NET's own native memory, which the engine does not count: a sort or join over them spills only once what the engine allocates itself passes the budget, so give such queries a lower budget, or the memory their input takes.
+
+
+
+* `Pl.Config.SetMemoryBudget(mb)` (F#: `Config.memoryBudget`): a budget in megabytes (1 MB = 1,000,000 bytes), as Python Polars' `Config.set_memory_budget`; the smaller of it and the share of the memory applies.
+* `POLARS_OOC_MEMORY_BUDGET_FRACTION`: the share itself (0.5 unless set).
+* `POLARS_OOC_SPILL_DIR`: where the spilled data goes; by default a `polars-<user>/spill` directory under `/var/tmp` on Linux (on disk, unlike `/tmp` on many systems), under the temporary directory elsewhere. It must be writable (a read-only file system makes a query that spills fail), and set before the first query spills: the engine makes its directory for the process there then and keeps using it.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Pl = Polars.CSharp.Polars;
+
+Pl.Config.SetMemoryBudget(2_000); // the streaming engine spills past 2 GB
+```
+
+```fsharp [F# (Pipeline)]
+open Polars.FSharp
+
+Config.withConfig [ Config.memoryBudget (ChunkSet.Set 2_000UL) ] (fun () ->
+    // queries run here spill past 2 GB
+    ())
+```
+
+:::
+
 ---
 
 ## 6. Asynchronous Streaming (`IAsyncEnumerable`)

@@ -19,6 +19,8 @@ namespace Polars.Integration.Tests.Iceberg;
 [Trait("Iceberg", "Path")]
 public class IcebergSortOrderTests
 {
+    private sealed record Reading(long id, int? x, string s, DateTimeOffset? ts);
+
     private static IEnumerable<string> Twins(string name, params string[] statements) =>
         [.. statements.Select(s => s.Replace("{t}", $"local.db.{name}_spark")), .. statements.Select(s => s.Replace("{t}", $"local.db.{name}_ours"))];
 
@@ -120,13 +122,8 @@ public class IcebergSortOrderTests
             "ALTER TABLE local.db.w WRITE ORDERED BY x DESC NULLS LAST");
         string t = wh.Table("w");
         var random = new Random(3);
-        using (DataFrame rows = DataFrame.FromColumns(new
-               {
-                   id = Enumerable.Range(0, 3000).Select(static i => (long)i).ToArray(),
-                   x = Enumerable.Range(0, 3000).Select(i => i % 17 == 0 ? (int?)null : random.Next(-5000, 5000)).ToArray(),
-                   s = Enumerable.Range(0, 3000).Select(static i => i.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToArray(),
-                   ts = Enumerable.Range(0, 3000).Select(static i => (DateTimeOffset?)DateTimeOffset.UnixEpoch.AddMinutes(i)).ToArray(),
-               }))
+        using (DataFrame rows = DataFrame.From<Reading>([.. Enumerable.Range(0, 3000).Select(i => new Reading(i, i % 17 == 0 ? null : random.Next(-5000, 5000),
+                   i.ToString(System.Globalization.CultureInfo.InvariantCulture), DateTimeOffset.UnixEpoch.AddMinutes(i)))]))
             rows.WriteIceberg(t);
         AssertXDescending(t, disjoint: true);
         Assert.All(wh.Spark("Q:SELECT CAST(sort_order_id AS STRING) FROM local.db.w.files")[0], static id => Assert.Equal("1", id));
@@ -170,8 +167,8 @@ public class IcebergSortOrderTests
             "ALTER TABLE local.db.b WRITE ORDERED BY bucket(4, id)");
         string t = wh.Table("b");
         Assert.Equal(IcebergTransform.Bucket, Assert.Single(Polars.CSharp.Iceberg.Detail(t).SortOrder).Transform);
-        using (DataFrame rows = DataFrame.FromColumns(new { id = new long[] { 3, 1, 2 }, x = new int?[] { 1, 2, 3 }, s = new[] { "c", "a", "b" },
-                   ts = new DateTimeOffset?[] { DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch } }))
+        using (DataFrame rows = DataFrame.From<Reading>([new(3, 1, "c", DateTimeOffset.UnixEpoch), new(1, 2, "a", DateTimeOffset.UnixEpoch),
+                   new(2, 3, "b", DateTimeOffset.UnixEpoch)]))
             rows.WriteIceberg(t);
         ContentFile file = Assert.Single(DataFiles(t));
         Assert.Equal(0, file.SortOrderId);

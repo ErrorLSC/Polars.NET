@@ -204,15 +204,14 @@ public sealed class IcebergSortOrderTests
         using NativeBufferWriter json = MetadataJson.Commit(created.WrittenSpan, new MetadataCommit(change, "/t/metadata/v1.metadata.json", 1, 2), 10);
         TableMetadata after = MetadataParser.Parse(json.WrittenSpan);
         Assert.Equal((1, 2), (after.DefaultSortOrderId, after.SortOrders.Count));
-        Assert.Equal(new SortField[] { Desc(2) }.Select(static f => (f.SourceIds[0], f.Transform.Text, f.Descending, f.NullsFirst)),
-            SortOrders.Default(after).Fields.Select(static f => (f.SourceIds[0], f.Transform.Text, f.Descending, f.NullsFirst)));
+        Assert.Equal([(2, "identity", true, false)], SortOrders.Default(after).Fields.Select(static f => (f.SourceIds[0], f.Transform.Text, f.Descending, f.NullsFirst)));
         // Made default again by id only.
         TableChange back = Order(after)!;
         using NativeBufferWriter again = MetadataJson.Commit(json.WrittenSpan, new MetadataCommit(back, "/t/metadata/v2.metadata.json", 2, 3), 10);
         TableMetadata reverted = MetadataParser.Parse(again.WrittenSpan);
         Assert.Equal((0, 2), (reverted.DefaultSortOrderId, reverted.SortOrders.Count));
         // Metadata without the members (older writers): both written.
-        byte[] bare = Encoding.UTF8.GetBytes("""{"format-version":2,"table-uuid":"u","location":"/t","last-sequence-number":0,"last-updated-ms":1,"last-column-id":1,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}],"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"last-partition-id":999,"properties":{},"current-snapshot-id":-1,"refs":{},"snapshots":[],"snapshot-log":[],"metadata-log":[]}""");
+        ReadOnlySpan<byte> bare = """{"format-version":2,"table-uuid":"u","location":"/t","last-sequence-number":0,"last-updated-ms":1,"last-column-id":1,"current-schema-id":0,"schemas":[{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"id","required":false,"type":"long"}]}],"default-spec-id":0,"partition-specs":[{"spec-id":0,"fields":[]}],"last-partition-id":999,"properties":{},"current-snapshot-id":-1,"refs":{},"snapshots":[],"snapshot-log":[],"metadata-log":[]}"""u8;
         TableMetadata old = MetadataParser.Parse(bare);
         TableChange first = Order(old, F("id"))!;
         using NativeBufferWriter filled = MetadataJson.Commit(bare, new MetadataCommit(first, "/t/metadata/v1.metadata.json", 1, 2), 10);

@@ -21,6 +21,10 @@ The native library moves from Polars 0.55 to the Rust code of Python Polars 2.2.
 * `TopK` and `BottomK` give their values in no particular order, as Polars documents; sort the result to order it.
 * `Expr.Cast` and `Series.Cast` no longer turn text into `Date`, `Datetime` or `Time` (strict or not): the engine refuses it since Polars 2.0, with an error that names the fix. Parse the text with `Str.ToDate()`, `Str.ToDatetime()` or `Str.ToTime()`, which also take a format. LINQ queries and SQL `CAST` / `TRY_CAST` keep converting ISO 8601 text: a date, or a date and a time after `T` or a space (seconds optional); as a `DATE`, a date-time gives its date, as PostgreSQL and Spark do. `TRY_CAST` of a literal that is no date is NULL (it failed the query's translation).
 
+### New
+
+* The streaming engine spills to disk: a sort, a join's build side or a group-by whose data passes its memory budget writes it to disk and reads it back, so queries over the engine's own readers whose data does not fit in memory complete. Rows from Polars.NET's managed readers (Delta, Iceberg) and frames built from .NET objects are not in the engine's count (they spill once the engine's own allocations pass the budget). The native library now counts its allocations for the engine (Polars' `polars_ooc` accounting over the same system allocator; without it Polars never spilled). The budget is half the memory the process may use (a container's limit, else the machine's; Polars' own default is 80%, which left no room for the .NET runtime and the memory glibc keeps; with less than 4 GB, lower it): `Pl.Config.SetMemoryBudget(mb)` (F#: `Config.memoryBudget`) sets one in megabytes, as Python Polars' `Config.set_memory_budget`; `POLARS_OOC_MEMORY_BUDGET_FRACTION` sets the share and `POLARS_OOC_SPILL_DIR` where the data goes (by default `/var/tmp/polars-<user>/spill` on Linux).
+
 ## Parquet: more engine options, and Parquet modular encryption
 
 ### New

@@ -26,7 +26,8 @@ public class IcebergUpdateMergeTests
     private static string[] Rows(string table)
     {
         using DataFrame read = DataFrame.ReadIceberg(table);
-        using DataFrame sorted = read.Sort(Col("id"));
+        // By id, then x: rows of one id (repeated source rows) come in no promised order.
+        using DataFrame sorted = read.Sort([Col("id"), Col("x")]);
         long[] ids = sorted["id"].ToArray<long>();
         string[] parts = sorted["part"].ToArray<string>();
         double?[] xs = sorted["x"].ToArray<double?>();
