@@ -1,5 +1,6 @@
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -29,7 +30,11 @@ public sealed record TableDetail(
     /// <param name="fileSystem">The table storage.</param>
     /// <param name="table">The latest state of the table.</param>
     /// <param name="location">Where the table is, as reported.</param>
-    public static TableDetail Of(IFileSystem fileSystem, Snapshot table, string location)
+    public static TableDetail Of(IFileSystem fileSystem, Snapshot table, string location) =>
+        DualMode.Sync(OfAsync(fileSystem, table, location, async: false, default));
+
+    /// <inheritdoc cref="Of"/>
+    public static async ValueTask<TableDetail> OfAsync(IFileSystem fileSystem, Snapshot table, string location, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -41,7 +46,8 @@ public sealed record TableDetail(
             table.Metadata.Description,
             location,
             table.Metadata.CreatedTime is long created ? DateTimeOffset.FromUnixTimeMilliseconds(created) : null,
-            CommitTimeline.Load(fileSystem, table.Metadata).TimestampOf(table.Version),
+            await (await CommitTimeline.LoadAsync(fileSystem, table.Metadata, async, cancellationToken).ConfigureAwait(false))
+                .TimestampOfAsync(table.Version, async, cancellationToken).ConfigureAwait(false),
             table.Version,
             [.. table.PartitionColumns],
             [.. Clustering.Fields(table.Schema, clustered).Select(Clustering.LogicalName)],

@@ -5,6 +5,8 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Polars.NET.Core.Merging;
 using Polars.NET.Core.Wrappers;
+using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Helpers;
 
 namespace Polars.NET.Core.Iceberg;
 
@@ -25,14 +27,19 @@ internal static class IcebergUpdate
     /// </summary>
     /// <returns>The snapshot committed; null when no row matched.</returns>
     /// <exception cref="IcebergException">A column set is not the table's, or set twice.</exception>
-    public static Snapshot? Update(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, IReadOnlyList<MergeAssignment> set)
+    public static Snapshot? Update(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, IReadOnlyList<MergeAssignment> set) =>
+        DualMode.Sync(UpdateAsync(t, target, predicate, set, async: false, default));
+
+    /// <inheritdoc cref="Update"/>
+    /// <remarks>The engine's part (rows found, files written) runs as <see cref="EngineWork"/>; the commit is awaited.</remarks>
+    public static async ValueTask<Snapshot?> UpdateAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, IReadOnlyList<MergeAssignment> set,
+        bool async, CancellationToken cancellationToken)
     {
         for (int attempt = 1; ; attempt++)
         {
             TableMetadata m = target.Metadata;
             if (m.CurrentSnapshot is not { } snapshot) return null;
             Check(m.CurrentSchema, set, t.Location);
-            var scans = new PlannedScans(t, m, snapshot);
             TableLocations locations = TableLocations.Of(m);
             IWritableFileSystem store = t.Files(locations);
             IsolationLevel isolation = Isolation.Of(m.Properties, "update");
@@ -40,61 +47,70 @@ internal static class IcebergUpdate
             Dictionary<string, DeletedRows> positions = [];
             try
             {
-                SnapshotOperation operation;
+                SnapshotOperation? operation = await EngineWork.RunAsync(Plan, async, cancellationToken).ConfigureAwait(false);
+                if (operation is null) return null;
+                return await operation.CommitAsync(target, store, locations, async, cancellationToken).ConfigureAwait(false);
+            }
+            catch (IcebergCommitConflictException) when (attempt <= RetryPolicy.Of(m.Properties).Retries)
+            {
+                // Made again on the table as the other writer left it: these files are not the table's.
+                await IcebergKernelWrite.DeleteDataFilesAsync(t, m, written, async).ConfigureAwait(false);
+                await target.RefreshAsync(async, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is not IcebergCommitStateUnknownException)
+            {
+                await IcebergKernelWrite.DeleteDataFilesAsync(t, m, written, async).ConfigureAwait(false);
+                throw;
+            }
+            finally
+            {
+                foreach (DeletedRows rows in positions.Values) rows.Dispose();
+            }
+
+            // The engine's part: the rows found and the files written (each noted in written as soon as it is); null
+            // when no row matches.
+            SnapshotOperation? Plan(CancellationToken token)
+            {
+                var scans = new PlannedScans(t, m, snapshot);
                 if (!IcebergRowLevel.MergeOnRead(m, t.Location, "update"))
                 {
                     // Every file holding a matching row, written again: its rows, those matching updated.
                     IcebergCopyOnWrite.Found found = IcebergCopyOnWrite.Find(scans, predicate);
                     HashSet<string> files = [.. found.Whole.Concat(found.Partial).Select(f => f.FilePath)];
                     if (files.Count == 0) return null;
+                    token.ThrowIfCancellationRequested();
                     LazyFrameHandle rows = PolarsWrapper.LazySelect(scans.Rows(files), Updated(m.CurrentSchema, set, Matches(predicate)));
-                    written = IcebergKernelWrite.WriteDataFiles(t, m, rows, null);
-                    operation = new OverwriteFiles
+                    written = IcebergKernelWrite.WriteDataFiles(t, m, rows, null, token);
+                    return new OverwriteFiles
                     {
                         Added = written, Removed = files, BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = found.Pushed, Isolation = isolation,
                     };
                 }
-                else
+
+                // The matching rows: their positions deleted, their updated values written as new rows.
+                IcebergRowLevel.Candidates candidates = IcebergRowLevel.Find(scans, predicate);
+                if (candidates.Files.Count == 0) return null;
+                HashSet<string> candidateFiles = candidates.Files.Keys.ToHashSet(StringComparer.Ordinal);
+                positions = IcebergMergeOnRead.Positions(scans, candidateFiles, predicate);
+                if (positions.Count == 0) return null;
+                token.ThrowIfCancellationRequested();
+                // A column of the rows goes along: a selection of literals alone (every column set to one) would make one row.
+                LazyFrameHandle updatedRows = PolarsWrapper.LazySelect(PolarsWrapper.LazySelect(
+                        PolarsWrapper.LazyFilter(scans.Rows(candidateFiles, paths: true), PolarsWrapper.CloneExpr(predicate)),
+                        [.. Updated(m.CurrentSchema, set, null), PolarsWrapper.Col(PlannedScans.FileColumn)]),
+                    [.. m.CurrentSchema.Fields.Select(f => PolarsWrapper.Col(f.Name))]);
+                List<ContentFile> updated = IcebergKernelWrite.WriteDataFiles(t, m, updatedRows, null, token);
+                written = [.. updated];
+                token.ThrowIfCancellationRequested();
+                HashSet<string> merged = new(StringComparer.Ordinal);
+                List<ContentFile> deletes = IcebergMergeOnRead.WriteDeleteFiles(t, m, locations, store, candidates.Files, positions, merged);
+                written.AddRange(deletes);
+                return new RowDelta
                 {
-                    // The matching rows: their positions deleted, their updated values written as new rows.
-                    IcebergRowLevel.Candidates candidates = IcebergRowLevel.Find(scans, predicate);
-                    if (candidates.Files.Count == 0) return null;
-                    HashSet<string> files = candidates.Files.Keys.ToHashSet(StringComparer.Ordinal);
-                    positions = IcebergMergeOnRead.Positions(scans, files, predicate);
-                    if (positions.Count == 0) return null;
-                    // A column of the rows goes along: a selection of literals alone (every column set to one) would make one row.
-                    LazyFrameHandle rows = PolarsWrapper.LazySelect(PolarsWrapper.LazySelect(
-                            PolarsWrapper.LazyFilter(scans.Rows(files, paths: true), PolarsWrapper.CloneExpr(predicate)),
-                            [.. Updated(m.CurrentSchema, set, null), PolarsWrapper.Col(PlannedScans.FileColumn)]),
-                        [.. m.CurrentSchema.Fields.Select(f => PolarsWrapper.Col(f.Name))]);
-                    List<ContentFile> updated = IcebergKernelWrite.WriteDataFiles(t, m, rows, null);
-                    written = [.. updated];
-                    HashSet<string> merged = new(StringComparer.Ordinal);
-                    List<ContentFile> deletes = IcebergMergeOnRead.WriteDeleteFiles(t, m, locations, store, candidates.Files, positions, merged);
-                    written.AddRange(deletes);
-                    operation = new RowDelta
-                    {
-                        AddedRows = updated, AddedDeletes = deletes, RemovedDeletes = merged,
-                        ReferencedDataFiles = positions.Keys.ToHashSet(StringComparer.Ordinal), Command = RowLevelCommand.Update,
-                        BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation,
-                    };
-                }
-                return operation.Commit(target, store, locations);
-            }
-            catch (IcebergCommitConflictException) when (attempt <= RetryPolicy.Of(m.Properties).Retries)
-            {
-                // Made again on the table as the other writer left it: these files are not the table's.
-                IcebergKernelWrite.DeleteDataFiles(t, m, written);
-                target.Refresh();
-            }
-            catch (Exception e) when (e is not IcebergCommitStateUnknownException)
-            {
-                IcebergKernelWrite.DeleteDataFiles(t, m, written);
-                throw;
-            }
-            finally
-            {
-                foreach (DeletedRows rows in positions.Values) rows.Dispose();
+                    AddedRows = updated, AddedDeletes = deletes, RemovedDeletes = merged,
+                    ReferencedDataFiles = positions.Keys.ToHashSet(StringComparer.Ordinal), Command = RowLevelCommand.Update,
+                    BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation,
+                };
             }
         }
     }

@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Storage.Azure;
 using Kaminari.Seseragi.Lakehouse.Storage.S3;
 
@@ -23,9 +24,10 @@ public sealed class RenewableCredentials
     private static readonly TimeSpan MaxMargin = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan RetryAfterFailure = TimeSpan.FromSeconds(1);
 
-    private readonly Func<VendedCredentials> _fetch;
+    private readonly Func<bool, CancellationToken, ValueTask<VendedCredentials>> _fetch;
     private readonly Func<DateTimeOffset> _clock;
     private readonly object _lock = new();
+    private readonly SemaphoreSlim _renewing = new(1, 1); // one asynchronous renewal at a time
     private VendedCredentials? _current;
     private DateTimeOffset _renewAt;
 
@@ -33,6 +35,18 @@ public sealed class RenewableCredentials
     /// <param name="initial">Credentials already fetched, used first.</param>
     /// <param name="clock">The current time (tests move it).</param>
     public RenewableCredentials(Func<VendedCredentials> fetch, VendedCredentials? initial = null, Func<DateTimeOffset>? clock = null)
+        : this(Blocking(fetch ?? throw new ArgumentNullException(nameof(fetch))), initial, clock)
+    {
+    }
+
+    /// <param name="fetch">
+    /// Fetches fresh credentials, asynchronously or (false) on the calling thread; its exceptions are reported to the
+    /// store that asked.
+    /// </param>
+    /// <param name="initial">Credentials already fetched, used first.</param>
+    /// <param name="clock">The current time (tests move it).</param>
+    public RenewableCredentials(Func<bool, CancellationToken, ValueTask<VendedCredentials>> fetch, VendedCredentials? initial = null,
+        Func<DateTimeOffset>? clock = null)
     {
         _fetch = fetch ?? throw new ArgumentNullException(nameof(fetch));
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
@@ -63,7 +77,7 @@ public sealed class RenewableCredentials
             {
                 try
                 {
-                    Accept(_fetch(), now);
+                    Accept(DualMode.Sync(_fetch(false, CancellationToken.None)), now);
                 }
                 catch (Exception) when (_current?.Expires is { } expires && expires > now)
                 {
@@ -75,6 +89,54 @@ public sealed class RenewableCredentials
             return _current;
         }
     }
+
+    /// <summary>
+    /// <see cref="Current"/>, asynchronously: a renewal due is awaited (one at a time; those arriving meanwhile take its
+    /// result) without holding a thread.
+    /// </summary>
+    public async ValueTask<VendedCredentials> CurrentAsync(CancellationToken cancellationToken)
+    {
+        if (Fresh(out VendedCredentials? held)) return held!;
+        await _renewing.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (Fresh(out held)) return held!;
+            DateTimeOffset now = _clock();
+            try
+            {
+                VendedCredentials fresh = await _fetch(true, cancellationToken).ConfigureAwait(false);
+                lock (_lock)
+                {
+                    Accept(fresh, now);
+                    return _current!;
+                }
+            }
+            catch (Exception) when (!cancellationToken.IsCancellationRequested && StillValid(now) is { } valid)
+            {
+                return valid;
+            }
+        }
+        finally
+        {
+            _renewing.Release();
+        }
+    }
+
+    /// <summary>
+    /// After a failed renewal: the credentials held when they still work (asked for again at most once a second), else null.
+    /// </summary>
+    private VendedCredentials? StillValid(DateTimeOffset now)
+    {
+        lock (_lock)
+        {
+            if (_current?.Expires is not { } expires || expires <= now) return null;
+            _renewAt = Min(now + RetryAfterFailure, expires);
+            return _current;
+        }
+    }
+
+    private static Func<bool, CancellationToken, ValueTask<VendedCredentials>> Blocking(Func<VendedCredentials> fetch) =>
+        (_, _) => ValueTask.FromResult(fetch());
 
     /// <summary>Whether the credentials held need no renewal now (asking does not fetch).</summary>
     internal bool Fresh(out VendedCredentials? current)
@@ -111,13 +173,14 @@ public sealed class RenewableCredentials
         private VendedCredentials? _from;
         private T? _value;
 
-        /// <summary>Without blocking when the vended credentials need no renewal; else renewed on the thread pool.</summary>
-        public override ValueTask<T> GetAsync(CancellationToken cancellationToken) =>
-            source.Fresh(out _) ? ValueTask.FromResult(Get()) : new ValueTask<T>(Task.Run(Get, cancellationToken));
+        /// <summary>The credentials, a renewal due awaited (see <see cref="RenewableCredentials.CurrentAsync"/>).</summary>
+        public override async ValueTask<T> GetAsync(CancellationToken cancellationToken) =>
+            Project(await source.CurrentAsync(cancellationToken).ConfigureAwait(false));
 
-        public override T Get()
+        public override T Get() => Project(source.Current(out _));
+
+        private T Project(VendedCredentials current)
         {
-            VendedCredentials current = source.Current(out _);
             lock (_lock)
             {
                 if (!ReferenceEquals(current, _from))

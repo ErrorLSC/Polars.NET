@@ -8,7 +8,7 @@ namespace Kaminari.Seseragi.Lakehouse.Storage;
 /// A table on an object store, rooted at a location such as <c>s3://bucket/dir/table</c>. Paths are relative to the
 /// root; absolute URIs (percent-encoded, as a table log writes them) are read inside or outside the root.
 /// </summary>
-public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable, IAsyncFileSystem
+public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
 {
     private readonly string _rootUrl;
     private readonly string _bucket;
@@ -76,7 +76,7 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable, IAsync
     }
 
     /// <inheritdoc/>
-    public IReadOnlyList<FileEntry> List(string directory, string? startFrom = null)
+    public async ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken)
     {
         string prefix = DirectoryPrefix(Key(directory));
         string entryPrefix = EntryPrefix(directory);
@@ -93,21 +93,22 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable, IAsync
 
         // Listing after the offset skips the start of a long log; the offset itself is excluded by the store, so the
         // file named exactly that is asked for on its own.
-        foreach (ObjectInfo info in _client.List(prefix, delimited: true, startFrom is null ? null : prefix + startFrom))
+        foreach (ObjectInfo info in await _client.ListAsync(prefix, delimited: true, startFrom is null ? null : prefix + startFrom, async, cancellationToken)
+                     .ConfigureAwait(false))
             Add(info);
-        if (!string.IsNullOrEmpty(startFrom) && _client.Head(prefix + startFrom) is { } exact)
+        if (!string.IsNullOrEmpty(startFrom) && await _client.HeadAsync(prefix + startFrom, async, cancellationToken).ConfigureAwait(false) is { } exact)
             Add(exact);
 
         return Sorted(names.Values);
     }
 
     /// <inheritdoc/>
-    public IReadOnlyList<FileEntry> ListAll(string directory)
+    public async ValueTask<IReadOnlyList<FileEntry>> ListAllAsync(string directory, bool async, CancellationToken cancellationToken)
     {
         string prefix = DirectoryPrefix(Key(directory));
         string entryPrefix = EntryPrefix(directory);
         var entries = new List<FileEntry>();
-        foreach (ObjectInfo info in _client.List(prefix, delimited: false, startAfter: null))
+        foreach (ObjectInfo info in await _client.ListAsync(prefix, delimited: false, startAfter: null, async, cancellationToken).ConfigureAwait(false))
         {
             if (!info.Key.StartsWith(prefix, StringComparison.Ordinal) || info.Key.EndsWith('/')) continue;
             string relative = info.Key[prefix.Length..];
@@ -124,41 +125,26 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable, IAsync
     }
 
     /// <inheritdoc/>
-    public bool TryReadAll(string path, IBufferWriter<byte> into)
+    public ValueTask<bool> TryReadAllAsync(string path, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(into);
         var (client, key) = Resolve(path);
-        return client.Get(key, into);
+        return client.GetAsync(key, into, async, cancellationToken);
     }
 
     /// <inheritdoc/>
-    public int ReadRange(string path, long offset, Span<byte> destination)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        var (client, key) = Resolve(path);
-        if (destination.IsEmpty) return client.Head(key) is null ? -1 : 0;
-        return client.GetRange(key, offset, destination);
-    }
-
-    /// <inheritdoc/>
-    public bool CanReadTails => true;
-
-    /// <inheritdoc/>
-    public FileTail? ReadTail(string path, int length)
-    {
-        ArgumentOutOfRangeException.ThrowIfNegative(length);
-        var (client, key) = Resolve(path);
-        return client.GetTail(key, length) is var (tail, size) ? new FileTail(tail, size) : null;
-    }
-
-    /// <inheritdoc/>
-    public async ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, CancellationToken cancellationToken)
+    /// <remarks>
+    /// A read at a version the object no longer has fails with an <see cref="IOException"/>; other failures of the
+    /// store keep their <see cref="StorageException"/> (callers tell credentials problems by its status).
+    /// </remarks>
+    public async ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         var (client, key) = Resolve(path);
         try
         {
-            return await client.ReadRangeAsync(key, offset, destination, version, cancellationToken).ConfigureAwait(false) is { } read
+            return await client.ReadRangeAsync(key, offset, destination, version, async, cancellationToken).ConfigureAwait(false) is { } read
                 ? new FileRead(read.Count, read.Version)
                 : null;
         }
@@ -166,47 +152,28 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable, IAsync
         {
             throw new IOException($"the file changed while it was read (it is no longer at version {version})", e);
         }
-        catch (StorageException e)
-        {
-            throw new IOException(e.Message, e);
-        }
     }
 
     /// <inheritdoc/>
-    public async ValueTask<FileTail?> ReadTailAsync(string path, int length, CancellationToken cancellationToken)
+    public bool CanReadTails => true;
+
+    /// <inheritdoc/>
+    public async ValueTask<FileTail?> ReadTailAsync(string path, int length, bool async, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
         var (client, key) = Resolve(path);
-        try
-        {
-            return await client.GetTailAsync(key, length, cancellationToken).ConfigureAwait(false) is { } tail
-                ? new FileTail(tail.Tail, tail.Size, tail.Version)
-                : null;
-        }
-        catch (StorageException e)
-        {
-            throw new IOException(e.Message, e);
-        }
-    }
-
-    /// <summary>The files below a directory, at any depth (listed on the thread pool: listings are paged requests).</summary>
-    public async ValueTask<IReadOnlyList<FileEntry>> ListAllAsync(string directory, CancellationToken cancellationToken)
-    {
-        try
-        {
-            return await Task.Run(() => ListAll(directory), cancellationToken).ConfigureAwait(false);
-        }
-        catch (StorageException e)
-        {
-            throw new IOException(e.Message, e);
-        }
+        return await client.GetTailAsync(key, length, async, cancellationToken).ConfigureAwait(false) is { } tail
+            ? new FileTail(tail.Tail, tail.Size, tail.Version)
+            : null;
     }
 
     /// <inheritdoc/>
-    public bool TryCreate(string path, ReadOnlyMemory<byte> content) => _client.PutIfAbsent(Key(path), content);
+    public ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken) =>
+        _client.PutIfAbsentAsync(Key(path), content, async, cancellationToken);
 
     /// <inheritdoc/>
-    public void Overwrite(string path, ReadOnlyMemory<byte> content) => _client.Put(Key(path), content);
+    public ValueTask OverwriteAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken) =>
+        _client.PutAsync(Key(path), content, async, cancellationToken);
 
     /// <summary>The size of the parts of streamed writes (stores take 5 MiB at least, but the last part).</summary>
     internal int UploadPartSize { get; set; } = 10 * 1024 * 1024;
@@ -226,12 +193,12 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable, IAsync
         new CloudWriteStream(_client, Key(path), createOnly, UploadPartSize, UploadConcurrency, MaxUploadParts);
 
     /// <inheritdoc/>
-    public bool Delete(string path)
+    public async ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken)
     {
         // Stores answer a delete of a missing object as a success; ask first so the answer means the same everywhere.
         string key = Key(path);
-        if (_client.Head(key) is null) return false;
-        _client.Delete(key);
+        if (await _client.HeadAsync(key, async, cancellationToken).ConfigureAwait(false) is null) return false;
+        await _client.DeleteAsync(key, async, cancellationToken).ConfigureAwait(false);
         return true;
     }
 }

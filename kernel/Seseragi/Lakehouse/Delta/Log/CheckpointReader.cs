@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.ExceptionServices;
 using Apache.Arrow;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
@@ -39,11 +40,16 @@ internal static class CheckpointReader
     /// <param name="size">The file's size as a listing or the log gives it; 0 or less when unknown.</param>
     /// <param name="content">What to read.</param>
     /// <exception cref="DeltaException">The file is gone, is not a valid Parquet file, or holds invalid actions.</exception>
-    public static List<DeltaAction> Read(IFileSystem fileSystem, string path, long size, CheckpointContent content)
+    public static List<DeltaAction> Read(IFileSystem fileSystem, string path, long size, CheckpointContent content) =>
+        DualMode.Sync(ReadAsync(fileSystem, path, size, content, async: false, default));
+
+    /// <inheritdoc cref="Read"/>
+    public static async ValueTask<List<DeltaAction>> ReadAsync(IFileSystem fileSystem, string path, long size, CheckpointContent content, bool async,
+        CancellationToken cancellationToken)
     {
         try
         {
-            using ParquetFile file = Open(fileSystem, path, size);
+            using ParquetFile file = await OpenAsync(fileSystem, path, size, async, cancellationToken).ConfigureAwait(false);
             Apache.Arrow.Schema schema = file.Schema;
             List<string[]> columns = Projection(schema, content);
             if (columns.Count == 0) return [];
@@ -54,9 +60,10 @@ internal static class CheckpointReader
             {
                 ColumnPaths = columns, BatchSize = BatchSize, BinaryAsString = true, ViewTypes = false, MaxDegreeOfParallelism = 1,
             });
+            IAsyncEnumerable<RecordBatch> batches = DualMode.Enumerate(async, reader.ReadBatches, () => reader.ReadBatchesAsync(cancellationToken));
             return file.Metadata.RowCount <= InlineRows || Environment.ProcessorCount == 1
-                ? ReadInline(reader.ReadBatches(), instantLeaves)
-                : ReadSideBySide(reader.ReadBatches(), instantLeaves);
+                ? await ReadInlineAsync(batches, instantLeaves).ConfigureAwait(false)
+                : await ReadSideBySideAsync(batches, instantLeaves, async).ConfigureAwait(false);
         }
         catch (Exception e) when (e is ParquetFormatException or NotSupportedException)
         {
@@ -68,11 +75,11 @@ internal static class CheckpointReader
         }
     }
 
-    private static List<DeltaAction> ReadInline(IEnumerable<RecordBatch> batches, IReadOnlySet<string>? instantLeaves)
+    private static async ValueTask<List<DeltaAction>> ReadInlineAsync(IAsyncEnumerable<RecordBatch> batches, IReadOnlySet<string>? instantLeaves)
     {
         using var converter = new Converter(instantLeaves);
         List<DeltaAction> actions = [];
-        foreach (RecordBatch batch in batches)
+        await foreach (RecordBatch batch in batches.ConfigureAwait(false))
         {
             using (batch) converter.Read(batch, actions);
         }
@@ -82,9 +89,10 @@ internal static class CheckpointReader
     /// <summary>
     /// Decodes the batches here and makes their actions on the thread pool, at most one batch per core in flight. The
     /// first failure in row order is thrown (as reading the batches one by one would throw it), once every batch in
-    /// flight is done.
+    /// flight is done. A blocking read waits for a free slot (and at the end for the batches in flight) on its thread.
     /// </summary>
-    private static List<DeltaAction> ReadSideBySide(IEnumerable<RecordBatch> batches, IReadOnlySet<string>? instantLeaves)
+    private static async ValueTask<List<DeltaAction>> ReadSideBySideAsync(IAsyncEnumerable<RecordBatch> batches, IReadOnlySet<string>? instantLeaves,
+        bool async)
     {
         int width = Environment.ProcessorCount;
         using var slots = new SemaphoreSlim(width);
@@ -93,16 +101,17 @@ internal static class CheckpointReader
         List<Part> parts = [];
         ExceptionDispatchInfo? decodeFailure = null;
         int failed = 0;
-        IEnumerator<RecordBatch> source = batches.GetEnumerator();
+        IAsyncEnumerator<RecordBatch> source = batches.GetAsyncEnumerator();
         try
         {
             while (true)
             {
-                slots.Wait();
+                if (async) await slots.WaitAsync().ConfigureAwait(false);
+                else slots.Wait();
                 RecordBatch batch;
                 try
                 {
-                    if (Volatile.Read(ref failed) != 0 || !source.MoveNext())
+                    if (Volatile.Read(ref failed) != 0 || !await source.MoveNextAsync().ConfigureAwait(false))
                     {
                         slots.Release();
                         break;
@@ -140,8 +149,10 @@ internal static class CheckpointReader
         finally
         {
             // Nothing the batches use is freed while one is read; the parts never throw.
-            foreach (Part part in parts) part.Done.Wait();
-            source.Dispose();
+            Task all = Task.WhenAll(parts.Select(static p => p.Done));
+            if (async) await all.ConfigureAwait(false);
+            else all.Wait();
+            await source.DisposeAsync().ConfigureAwait(false);
             foreach (Converter converter in made) converter.Dispose();
         }
 
@@ -180,14 +191,20 @@ internal static class CheckpointReader
         }
     }
 
-    private static ParquetFile Open(IFileSystem fileSystem, string path, long size)
+    private static async ValueTask<ParquetFile> OpenAsync(IFileSystem fileSystem, string path, long size, bool async, CancellationToken cancellationToken)
     {
         if (size <= 0 && fileSystem is ITailReadable { CanReadTails: true } tails)
-            size = (tails.ReadTail(path, 8) ?? throw new FileNotFoundException($"{path} does not exist.", path)).Size;
-        if (size > 0) return ParquetFile.Open(new FileSystemRandomAccess(fileSystem, path, size));
+            size = (await tails.ReadTailAsync(path, 8, async, cancellationToken).ConfigureAwait(false)
+                    ?? throw new FileNotFoundException($"{path} does not exist.", path)).Size;
+        if (size > 0)
+        {
+            var source = new FileSystemRandomAccess(fileSystem, path, size);
+            return async ? await ParquetFile.OpenAsync(source, cancellationToken: cancellationToken).ConfigureAwait(false) : ParquetFile.Open(source);
+        }
 
         // No size to go by (a sidecar the log gives none for, on a store that cannot read tails): the whole file.
-        FileBytes bytes = fileSystem.ReadFile(path) ?? throw new FileNotFoundException($"{path} does not exist.", path);
+        FileBytes bytes = await fileSystem.ReadFileAsync(path, async, cancellationToken).ConfigureAwait(false)
+                          ?? throw new FileNotFoundException($"{path} does not exist.", path);
         return ParquetFile.Open(bytes.Memory, owner: bytes); // the file frees the bytes
     }
 

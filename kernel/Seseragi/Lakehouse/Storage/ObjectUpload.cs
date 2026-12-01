@@ -31,7 +31,7 @@ internal abstract class ObjectUpload(string key, bool create)
 
     /// <summary>Uploads the part at <paramref name="index"/> (not the last one: see <see cref="CompleteAsync"/>).</summary>
     /// <exception cref="StorageException">The store refused the part or could not be reached.</exception>
-    public abstract Task<UploadedPart> PutPartAsync(int index, ReadOnlyMemory<byte> content, CancellationToken cancellationToken);
+    public abstract ValueTask<UploadedPart> PutPartAsync(int index, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken);
 
     /// <summary>
     /// Uploads <paramref name="last"/> (possibly empty) after <paramref name="parts"/> and makes the object visible.
@@ -40,12 +40,13 @@ internal abstract class ObjectUpload(string key, bool create)
     /// </summary>
     /// <param name="parts">Every part uploaded so far, in index order without gaps.</param>
     /// <param name="last">The object's last bytes.</param>
+    /// <param name="async">Whether to run asynchronously (false: on the calling thread, complete when it returns).</param>
     /// <param name="cancellationToken">Cancels the requests.</param>
     /// <exception cref="StorageException">The store failed; whether the object was written is then unknown.</exception>
-    public abstract Task<bool> CompleteAsync(IReadOnlyList<UploadedPart> parts, ReadOnlyMemory<byte> last, CancellationToken cancellationToken);
+    public abstract ValueTask<bool> CompleteAsync(IReadOnlyList<UploadedPart> parts, ReadOnlyMemory<byte> last, bool async, CancellationToken cancellationToken);
 
     /// <summary>Gives the upload up: its parts are removed where the store keeps them. Aborting twice is harmless.</summary>
-    public abstract Task AbortAsync(CancellationToken cancellationToken);
+    public abstract ValueTask AbortAsync(bool async, CancellationToken cancellationToken);
 
     /// <summary>Checks that <paramref name="parts"/> run from 0 without gaps.</summary>
     protected static void CheckOrder(IReadOnlyList<UploadedPart> parts)

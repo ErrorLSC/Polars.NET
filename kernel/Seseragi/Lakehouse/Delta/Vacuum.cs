@@ -1,6 +1,7 @@
 using System.Globalization;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -40,7 +41,11 @@ public static class Vacuum
     /// <exception cref="DeltaException">The retention is too short, or the table cannot be written by this kernel.</exception>
     public static VacuumResult Run(
         IWritableFileSystem fileSystem, Snapshot snapshot, TimeSpan? retention = null, bool enforceRetention = true, bool dryRun = false,
-        VacuumMode mode = VacuumMode.Lite, DateTimeOffset? now = null)
+        VacuumMode mode = VacuumMode.Lite, DateTimeOffset? now = null) =>
+        DualMode.Sync(RunAsync(fileSystem, snapshot, retention, enforceRetention, dryRun, mode, now, async: false, default));
+
+    /// <inheritdoc cref="Run"/>
+    public static async ValueTask<VacuumResult> RunAsync(IWritableFileSystem fileSystem, Snapshot snapshot, TimeSpan? retention, bool enforceRetention, bool dryRun, VacuumMode mode, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(snapshot);
@@ -70,7 +75,7 @@ public static class Vacuum
         var victims = new List<(string Path, long Size)>();
         if (mode == VacuumMode.Full)
         {
-            foreach (FileEntry entry in fileSystem.ListAll(""))
+            foreach (FileEntry entry in await fileSystem.ListAllAsync("", async, cancellationToken).ConfigureAwait(false))
             {
                 if (IsHidden(entry.Path) || referenced.Contains(entry.Path)) continue;
                 if (entry.LastModified.ToUnixTimeMilliseconds() >= cutoff) continue; // maybe a write about to commit
@@ -85,8 +90,8 @@ public static class Vacuum
                 if (removed.DeletionTimestamp is null || removed.DeletionTimestamp >= cutoff) continue;
                 string path = Uri.UnescapeDataString(removed.Path);
                 if (!IsInside(path)) continue;
-                if (!referenced.Contains(path) && seen.Add(path) && Exists(fileSystem, path)) victims.Add((path, removed.Size ?? 0));
-                if (VectorFile(removed.DeletionVector) is string vector && !referenced.Contains(vector) && seen.Add(vector) && Exists(fileSystem, vector))
+                if (!referenced.Contains(path) && seen.Add(path) && await fileSystem.ExistsAsync(path, async, cancellationToken).ConfigureAwait(false)) victims.Add((path, removed.Size ?? 0));
+                if (VectorFile(removed.DeletionVector) is string vector && !referenced.Contains(vector) && seen.Add(vector) && await fileSystem.ExistsAsync(vector, async, cancellationToken).ConfigureAwait(false))
                     victims.Add((vector, 0));
             }
         }
@@ -102,30 +107,30 @@ public static class Vacuum
 
         // As Spark: a commit before and after, without actions, so the history shows the vacuum.
         static string Millis(TimeSpan t) => ((long)t.TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
-        Transaction.Start(fileSystem, snapshot, "VACUUM START")
+        await Transaction.Start(fileSystem, snapshot, "VACUUM START")
             .WithParameter("retentionCheckEnabled", enforceRetention ? "true" : "false")
             .WithParameter("specifiedRetentionMillis", Millis(keep))
             .WithParameter("defaultRetentionMillis", Millis(tableRetention))
             .WithMetric("numFilesToDelete", victims.Count)
             .WithMetric("sizeOfDataToDelete", bytes)
-            .Commit(clock);
+            .CommitAsync(clock, async, cancellationToken).ConfigureAwait(false);
 
         var deleted = new List<string>(victims.Count);
         long deletedBytes = 0;
         foreach (var (path, size) in victims)
         {
-            if (!fileSystem.Delete(path)) continue;
+            if (!(await fileSystem.DeleteAsync(path, async, cancellationToken).ConfigureAwait(false))) continue;
             deleted.Add(path);
             deletedBytes += size;
         }
 
         int directories = emptyCandidates.Count(fileSystem.DeleteDirectoryIfEmpty);
 
-        Transaction.Start(fileSystem, snapshot, "VACUUM END")
+        await Transaction.Start(fileSystem, snapshot, "VACUUM END")
             .WithParameter("status", "COMPLETED")
             .WithMetric("numDeletedFiles", deleted.Count)
             .WithMetric("numVacuumedDirectories", directories)
-            .Commit(clock);
+            .CommitAsync(clock, async, cancellationToken).ConfigureAwait(false);
         return new VacuumResult(deleted, deletedBytes, DryRun: false, directories);
     }
 
@@ -161,5 +166,4 @@ public static class Vacuum
         return false;
     }
 
-    private static bool Exists(IFileSystem fileSystem, string path) => fileSystem.Exists(path);
 }

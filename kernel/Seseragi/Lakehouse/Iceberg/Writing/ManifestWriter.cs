@@ -10,6 +10,7 @@ using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Sazanami.Concurrency;
 using S = Kaminari.Seseragi.Files.Avro.AvroSchema;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
@@ -107,7 +108,11 @@ internal static class ManifestWriter
     /// <summary>Writes a manifest of data files (or of delete files: <paramref name="content"/>); returns its length (for the manifest list).</summary>
     /// <exception cref="IcebergException">A file is at the path already.</exception>
     public static long WriteManifest(IWritableFileSystem fileSystem, string path, IcebergSchema schema, PartitionSpec spec, IReadOnlyList<ManifestEntry> entries,
-        ManifestContent content = ManifestContent.Data)
+        ManifestContent content = ManifestContent.Data) =>
+        DualMode.Sync(WriteManifestAsync(fileSystem, path, schema, spec, entries, content, async: false, default));
+
+    /// <inheritdoc cref="WriteManifest"/>
+    public static async ValueTask<long> WriteManifestAsync(IWritableFileSystem fileSystem, string path, IcebergSchema schema, PartitionSpec spec, IReadOnlyList<ManifestEntry> entries, ManifestContent content, bool async, CancellationToken cancellationToken)
     {
         IcebergStruct partition = PartitionType(spec, schema);
         IcebergStruct entry = Entry(partition);
@@ -120,13 +125,17 @@ internal static class ManifestWriter
             ["content"] = content == ManifestContent.Data ? "data"u8.ToArray() : "deletes"u8.ToArray(),
             ["iceberg.schema"] = Json(w => MetadataJson.WriteSchema(w, new IcebergSchema(0, entry, []))),
         };
-        return Write(fileSystem, path, entry, "manifest_entry", header, root => AppendEntries(root, partition, entries), entries.Count);
+        return await WriteAsync(fileSystem, path, entry, "manifest_entry", header, root => AppendEntries(root, partition, entries), entries.Count, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Writes a manifest list of a snapshot; returns its length.</summary>
     /// <exception cref="IcebergException">A file is at the path already.</exception>
     public static long WriteList(IWritableFileSystem fileSystem, string path, long snapshotId, long? parentSnapshotId, long sequenceNumber,
-        IReadOnlyList<ManifestFile> manifests)
+        IReadOnlyList<ManifestFile> manifests) =>
+        DualMode.Sync(WriteListAsync(fileSystem, path, snapshotId, parentSnapshotId, sequenceNumber, manifests, async: false, default));
+
+    /// <inheritdoc cref="WriteList"/>
+    public static async ValueTask<long> WriteListAsync(IWritableFileSystem fileSystem, string path, long snapshotId, long? parentSnapshotId, long sequenceNumber, IReadOnlyList<ManifestFile> manifests, bool async, CancellationToken cancellationToken)
     {
         Dictionary<string, byte[]> header = new(StringComparer.Ordinal)
         {
@@ -136,11 +145,10 @@ internal static class ManifestWriter
             ["iceberg.schema"] = Json(w => MetadataJson.WriteSchema(w, new IcebergSchema(0, ListEntry, []))),
         };
         if (parentSnapshotId is long parent) header["parent-snapshot-id"] = Ascii(parent);
-        return Write(fileSystem, path, ListEntry, "manifest_file", header, root => AppendManifests(root, manifests), manifests.Count);
+        return await WriteAsync(fileSystem, path, ListEntry, "manifest_file", header, root => AppendManifests(root, manifests), manifests.Count, async, cancellationToken).ConfigureAwait(false);
     }
 
-    private static long Write(IWritableFileSystem fileSystem, string path, IcebergStruct type, string recordName, Dictionary<string, byte[]> header,
-        Action<NativeStructBuilder> fill, int rows)
+    private static async ValueTask<long> WriteAsync(IWritableFileSystem fileSystem, string path, IcebergStruct type, string recordName, Dictionary<string, byte[]> header, Action<NativeStructBuilder> fill, int rows, bool async, CancellationToken cancellationToken)
     {
         Schema arrow = ArrowSchema(type);
         AvroRecordSchema avro = (AvroRecordSchema)ToAvro(type, recordName, new Dictionary<string, AvroSchema>(StringComparer.Ordinal));
@@ -158,7 +166,7 @@ internal static class ManifestWriter
             writer.Complete();
         }
         long length = stream.Length;
-        if (!fileSystem.TryCreate(path, buffer.Memory[..(int)length]))
+        if (!await fileSystem.TryCreateAsync(path, buffer.Memory[..(int)length], async, cancellationToken).ConfigureAwait(false))
             throw new IcebergException($"The file '{path}' exists already; a metadata file is never replaced.");
         return length;
     }

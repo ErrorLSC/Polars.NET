@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Identifiers;
 using Kaminari.Sazanami.Json;
@@ -122,7 +123,6 @@ internal sealed partial class IcebergRestClient : IDisposable
     private readonly string? _warehouse;
     private readonly CatalogTransport _transport;
     private readonly bool _anonymous;
-    private readonly object _lock = new();
     private Session? _session;
     private volatile bool _disposed;
 
@@ -161,22 +161,30 @@ internal sealed partial class IcebergRestClient : IDisposable
 
     /// <summary>The namespaces directly under <paramref name="parent"/> (the top level for null or none), each by its levels.</summary>
     /// <exception cref="CatalogException">The catalog refused it (a parent it lacks: status 404) or could not be reached.</exception>
-    public List<string[]> ListNamespaces(string[]? parent = null)
+    public List<string[]> ListNamespaces(string[]? parent = null) =>
+        DualMode.Sync(ListNamespacesAsync(parent, async: false, default));
+
+    /// <inheritdoc cref="ListNamespaces"/>
+    public async ValueTask<List<string[]>> ListNamespacesAsync(string[]? parent, bool async, CancellationToken cancellationToken)
     {
-        Session session = Require(ListNamespacesEndpoint, "listing namespaces");
+        Session session = await RequireAsync(async, cancellationToken, ListNamespacesEndpoint, "listing namespaces").ConfigureAwait(false);
         string url = $"{session.Base}/namespaces";
         if (parent is { Length: > 0 }) url += $"?parent={Path(session, parent, nameof(parent))}";
         List<string[]> namespaces = [];
-        Pages(session, url, NamespacesPage, (s, item) => namespaces.Add(CatalogJson.Strings(s, item)));
+        await PagesAsync(async, cancellationToken, session, url, NamespacesPage, (s, item) => namespaces.Add(CatalogJson.Strings(s, item))).ConfigureAwait(false);
         return namespaces;
     }
 
     /// <summary>Creates a namespace with properties.</summary>
     /// <returns>The namespace's properties as the catalog keeps them (it may add some, such as <c>location</c>).</returns>
     /// <exception cref="CatalogException">It exists (status 409), or the catalog refused it or could not be reached.</exception>
-    public Dictionary<string, string> CreateNamespace(string[] ns, IReadOnlyDictionary<string, string>? properties = null)
+    public Dictionary<string, string> CreateNamespace(string[] ns, IReadOnlyDictionary<string, string>? properties = null) =>
+        DualMode.Sync(CreateNamespaceAsync(ns, properties, async: false, default));
+
+    /// <inheritdoc cref="CreateNamespace"/>
+    public async ValueTask<Dictionary<string, string>> CreateNamespaceAsync(string[] ns, IReadOnlyDictionary<string, string>? properties, bool async, CancellationToken cancellationToken)
     {
-        Session session = Require(CreateNamespaceEndpoint, "creating namespaces");
+        Session session = await RequireAsync(async, cancellationToken, CreateNamespaceEndpoint, "creating namespaces").ConfigureAwait(false);
         string[] levels = Levels(ns, nameof(ns));
         using NativeBufferWriter body = CatalogJson.Write(w =>
         {
@@ -187,34 +195,46 @@ internal sealed partial class IcebergRestClient : IDisposable
             foreach (var (key, value) in properties ?? EmptyProperties) w.WriteString(key, value);
             w.WriteEndObject();
         });
-        using HttpAnswer answer = Mutate(session, HttpMethod.Post, $"{session.Base}/namespaces", body.WrittenMemory);
+        using HttpAnswer answer = await MutateAsync(async, cancellationToken, session, HttpMethod.Post, $"{session.Base}/namespaces", body.WrittenMemory).ConfigureAwait(false);
         return NamespaceProperties(answer);
     }
 
     /// <summary>Whether the namespace exists (by <c>HEAD</c> when the server serves it, else by loading it).</summary>
     /// <exception cref="CatalogException">The catalog could not answer.</exception>
-    public bool NamespaceExists(string[] ns)
+    public bool NamespaceExists(string[] ns) =>
+        DualMode.Sync(NamespaceExistsAsync(ns, async: false, default));
+
+    /// <inheritdoc cref="NamespaceExists"/>
+    public async ValueTask<bool> NamespaceExistsAsync(string[] ns, bool async, CancellationToken cancellationToken)
     {
-        Session session = Current();
+        Session session = await CurrentAsync(async, cancellationToken).ConfigureAwait(false);
         string url = $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}";
-        return Exists(session, NamespaceExistsEndpoint, LoadNamespaceEndpoint, url, "loading namespaces");
+        return await ExistsAsync(async, cancellationToken, session, NamespaceExistsEndpoint, LoadNamespaceEndpoint, url, "loading namespaces").ConfigureAwait(false);
     }
 
     /// <summary>The namespace's properties.</summary>
     /// <exception cref="CatalogException">The namespace does not exist (status 404), or the catalog could not answer.</exception>
-    public Dictionary<string, string> NamespaceProperties(string[] ns)
+    public Dictionary<string, string> NamespaceProperties(string[] ns) =>
+        DualMode.Sync(NamespacePropertiesAsync(ns, async: false, default));
+
+    /// <inheritdoc cref="NamespaceProperties(string[])"/>
+    public async ValueTask<Dictionary<string, string>> NamespacePropertiesAsync(string[] ns, bool async, CancellationToken cancellationToken)
     {
-        Session session = Require(LoadNamespaceEndpoint, "loading namespaces");
-        using HttpAnswer answer = Send(HttpMethod.Get, $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}");
+        Session session = await RequireAsync(async, cancellationToken, LoadNamespaceEndpoint, "loading namespaces").ConfigureAwait(false);
+        using HttpAnswer answer = await SendAsync(async, cancellationToken, HttpMethod.Get, $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}").ConfigureAwait(false);
         return NamespaceProperties(answer);
     }
 
     /// <summary>Sets and removes properties of a namespace.</summary>
     /// <exception cref="CatalogException">The namespace does not exist (status 404), a property is both set and removed
     /// (status 422), or the catalog refused it or could not be reached.</exception>
-    public IcebergNamespaceUpdate UpdateNamespaceProperties(string[] ns, IReadOnlyDictionary<string, string>? updates, IEnumerable<string>? removals)
+    public IcebergNamespaceUpdate UpdateNamespaceProperties(string[] ns, IReadOnlyDictionary<string, string>? updates, IEnumerable<string>? removals) =>
+        DualMode.Sync(UpdateNamespacePropertiesAsync(ns, updates, removals, async: false, default));
+
+    /// <inheritdoc cref="UpdateNamespaceProperties"/>
+    public async ValueTask<IcebergNamespaceUpdate> UpdateNamespacePropertiesAsync(string[] ns, IReadOnlyDictionary<string, string>? updates, IEnumerable<string>? removals, bool async, CancellationToken cancellationToken)
     {
-        Session session = Require(NamespacePropertiesEndpoint, "changing namespace properties");
+        Session session = await RequireAsync(async, cancellationToken, NamespacePropertiesEndpoint, "changing namespace properties").ConfigureAwait(false);
         string path = Path(session, ns, nameof(ns));
         string[] removed = [.. removals ?? []];
         using NativeBufferWriter body = CatalogJson.Write(w =>
@@ -226,7 +246,7 @@ internal sealed partial class IcebergRestClient : IDisposable
             foreach (var (key, value) in updates ?? EmptyProperties) w.WriteString(key, value);
             w.WriteEndObject();
         });
-        using HttpAnswer answer = Mutate(session, HttpMethod.Post, $"{session.Base}/namespaces/{path}/properties", body.WrittenMemory);
+        using HttpAnswer answer = await MutateAsync(async, cancellationToken, session, HttpMethod.Post, $"{session.Base}/namespaces/{path}/properties", body.WrittenMemory).ConfigureAwait(false);
         ReadOnlySpan<byte> s = answer.Body;
         Span<JsonSlot> f = stackalloc JsonSlot[UpdateNames.Length];
         CatalogJson.Fields(s, CatalogJson.Root(s), UpdateNames, f);
@@ -236,10 +256,14 @@ internal sealed partial class IcebergRestClient : IDisposable
     /// <summary>Drops an empty namespace.</summary>
     /// <exception cref="CatalogException">The namespace does not exist (status 404), is not empty (status 409), or the
     /// catalog refused it or could not be reached.</exception>
-    public void DropNamespace(string[] ns)
+    public void DropNamespace(string[] ns) =>
+        DualMode.Sync(DropNamespaceAsync(ns, async: false, default));
+
+    /// <inheritdoc cref="DropNamespace"/>
+    public async ValueTask DropNamespaceAsync(string[] ns, bool async, CancellationToken cancellationToken)
     {
-        Session session = Require(DropNamespaceEndpoint, "dropping namespaces");
-        using HttpAnswer answer = Mutate(session, HttpMethod.Delete, $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}", null);
+        Session session = await RequireAsync(async, cancellationToken, DropNamespaceEndpoint, "dropping namespaces").ConfigureAwait(false);
+        using HttpAnswer answer = await MutateAsync(async, cancellationToken, session, HttpMethod.Delete, $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}", null).ConfigureAwait(false);
     }
 
     // ------------------------------------------------------------------
@@ -248,41 +272,53 @@ internal sealed partial class IcebergRestClient : IDisposable
 
     /// <summary>The names of the tables in a namespace.</summary>
     /// <exception cref="CatalogException">The namespace does not exist (status 404), or the catalog could not answer.</exception>
-    public List<string> ListTables(string[] ns)
+    public List<string> ListTables(string[] ns) =>
+        DualMode.Sync(ListTablesAsync(ns, async: false, default));
+
+    /// <inheritdoc cref="ListTables"/>
+    public async ValueTask<List<string>> ListTablesAsync(string[] ns, bool async, CancellationToken cancellationToken)
     {
-        Session session = Require(ListTablesEndpoint, "listing tables");
+        Session session = await RequireAsync(async, cancellationToken, ListTablesEndpoint, "listing tables").ConfigureAwait(false);
         List<string> tables = [];
-        Pages(session, $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables", TablesPage, (s, item) =>
+        await PagesAsync(async, cancellationToken, session, $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables", TablesPage, (s, item) =>
         {
             Span<JsonSlot> f = stackalloc JsonSlot[IdentifierNames.Length];
             CatalogJson.Fields(s, item, IdentifierNames, f);
             tables.Add(CatalogJson.Required(s, f[1], "name"));
-        });
+        }).ConfigureAwait(false);
         return tables;
     }
 
     /// <summary>Whether the table exists (by <c>HEAD</c> when the server serves it, else by loading it).</summary>
     /// <exception cref="CatalogException">The catalog could not answer.</exception>
-    public bool TableExists(string[] ns, string table)
+    public bool TableExists(string[] ns, string table) =>
+        DualMode.Sync(TableExistsAsync(ns, table, async: false, default));
+
+    /// <inheritdoc cref="TableExists"/>
+    public async ValueTask<bool> TableExistsAsync(string[] ns, string table, bool async, CancellationToken cancellationToken)
     {
-        Session session = Current();
+        Session session = await CurrentAsync(async, cancellationToken).ConfigureAwait(false);
         string url = $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}";
-        return Exists(session, TableExistsEndpoint, LoadTableEndpoint, url, "loading tables");
+        return await ExistsAsync(async, cancellationToken, session, TableExistsEndpoint, LoadTableEndpoint, url, "loading tables").ConfigureAwait(false);
     }
 
     /// <summary>Loads a table: its metadata, settings and the credentials the catalog vends for its files.</summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table (status 404).</exception>
     /// <exception cref="IcebergException">The answer's metadata is not valid table metadata.</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
-    public IcebergRestTable LoadTable(string[] ns, string table)
+    public IcebergRestTable LoadTable(string[] ns, string table) =>
+        DualMode.Sync(LoadTableAsync(ns, table, async: false, default));
+
+    /// <inheritdoc cref="LoadTable"/>
+    public async ValueTask<IcebergRestTable> LoadTableAsync(string[] ns, string table, bool async, CancellationToken cancellationToken)
     {
-        Session session = Require(LoadTableEndpoint, "loading tables");
+        Session session = await RequireAsync(async, cancellationToken, LoadTableEndpoint, "loading tables").ConfigureAwait(false);
         string url = $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}";
         string name = $"{string.Join('.', ns)}.{table}";
         HttpAnswer answer;
         try
         {
-            answer = Send(HttpMethod.Get, url, headers: VendedCredentials);
+            answer = await SendAsync(async, cancellationToken, HttpMethod.Get, url, headers: VendedCredentials).ConfigureAwait(false);
         }
         catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
         {
@@ -300,9 +336,13 @@ internal sealed partial class IcebergRestClient : IDisposable
     /// </summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog no longer has the table.</exception>
     /// <exception cref="CatalogException">The catalog refused it or could not be reached.</exception>
-    public (FrozenDictionary<string, string> Config, IcebergStorageCredential[] StorageCredentials) LoadCredentials(string[] ns, string table)
+    public (FrozenDictionary<string, string> Config, IcebergStorageCredential[] StorageCredentials) LoadCredentials(string[] ns, string table) =>
+        DualMode.Sync(LoadCredentialsAsync(ns, table, async: false, default));
+
+    /// <inheritdoc cref="LoadCredentials"/>
+    public async ValueTask<(FrozenDictionary<string, string> Config, IcebergStorageCredential[] StorageCredentials)> LoadCredentialsAsync(string[] ns, string table, bool async, CancellationToken cancellationToken)
     {
-        Session session = Current();
+        Session session = await CurrentAsync(async, cancellationToken).ConfigureAwait(false);
         if (!session.Endpoints.Contains(LoadCredentialsEndpoint))
         {
             IcebergRestTable loaded = LoadTable(ns, table);
@@ -312,7 +352,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         HttpAnswer answer;
         try
         {
-            answer = Send(HttpMethod.Get, url);
+            answer = await SendAsync(async, cancellationToken, HttpMethod.Get, url).ConfigureAwait(false);
         }
         catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
         {
@@ -333,13 +373,17 @@ internal sealed partial class IcebergRestClient : IDisposable
     /// </summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
-    public void DropTable(string[] ns, string table, bool purge)
+    public void DropTable(string[] ns, string table, bool purge) =>
+        DualMode.Sync(DropTableAsync(ns, table, purge, async: false, default));
+
+    /// <inheritdoc cref="DropTable"/>
+    public async ValueTask DropTableAsync(string[] ns, string table, bool purge, bool async, CancellationToken cancellationToken)
     {
-        Session session = Require(DropTableEndpoint, "dropping tables");
+        Session session = await RequireAsync(async, cancellationToken, DropTableEndpoint, "dropping tables").ConfigureAwait(false);
         string url = $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}{(purge ? "?purgeRequested=true" : "")}";
         try
         {
-            using HttpAnswer answer = Mutate(session, HttpMethod.Delete, url, null);
+            using HttpAnswer answer = await MutateAsync(async, cancellationToken, session, HttpMethod.Delete, url, null).ConfigureAwait(false);
         }
         catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
         {
@@ -350,9 +394,13 @@ internal sealed partial class IcebergRestClient : IDisposable
     /// <summary>Renames a table, possibly into another namespace.</summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table (or no such namespace to move it to).</exception>
     /// <exception cref="CatalogException">A table of the new name exists (status 409), or the catalog refused it otherwise.</exception>
-    public void RenameTable(string[] ns, string table, string[] toNamespace, string toTable)
+    public void RenameTable(string[] ns, string table, string[] toNamespace, string toTable) =>
+        DualMode.Sync(RenameTableAsync(ns, table, toNamespace, toTable, async: false, default));
+
+    /// <inheritdoc cref="RenameTable"/>
+    public async ValueTask RenameTableAsync(string[] ns, string table, string[] toNamespace, string toTable, bool async, CancellationToken cancellationToken)
     {
-        Session session = Require(RenameTableEndpoint, "renaming tables");
+        Session session = await RequireAsync(async, cancellationToken, RenameTableEndpoint, "renaming tables").ConfigureAwait(false);
         string[] from = Levels(ns, nameof(ns)), to = Levels(toNamespace, nameof(toNamespace));
         Name(table);
         Name(toTable);
@@ -363,7 +411,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         });
         try
         {
-            using HttpAnswer answer = Mutate(session, HttpMethod.Post, $"{session.Base}/tables/rename", body.WrittenMemory);
+            using HttpAnswer answer = await MutateAsync(async, cancellationToken, session, HttpMethod.Post, $"{session.Base}/tables/rename", body.WrittenMemory).ConfigureAwait(false);
         }
         catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
         {
@@ -384,9 +432,13 @@ internal sealed partial class IcebergRestClient : IDisposable
     /// <summary>Registers a table the catalog does not know yet, from its metadata file.</summary>
     /// <exception cref="CatalogException">A table of that name exists (status 409), the namespace does not (status 404), or
     /// the catalog refused it otherwise (a metadata file it cannot read).</exception>
-    public void RegisterTable(string[] ns, string table, string metadataLocation)
+    public void RegisterTable(string[] ns, string table, string metadataLocation) =>
+        DualMode.Sync(RegisterTableAsync(ns, table, metadataLocation, async: false, default));
+
+    /// <inheritdoc cref="RegisterTable"/>
+    public async ValueTask RegisterTableAsync(string[] ns, string table, string metadataLocation, bool async, CancellationToken cancellationToken)
     {
-        Session session = Require(RegisterTableEndpoint, "registering tables");
+        Session session = await RequireAsync(async, cancellationToken, RegisterTableEndpoint, "registering tables").ConfigureAwait(false);
         ArgumentException.ThrowIfNullOrWhiteSpace(metadataLocation);
         string path = Path(session, ns, nameof(ns));
         Name(table);
@@ -395,7 +447,7 @@ internal sealed partial class IcebergRestClient : IDisposable
             w.WriteString("name", table);
             w.WriteString("metadata-location", metadataLocation);
         });
-        using HttpAnswer answer = Mutate(session, HttpMethod.Post, $"{session.Base}/namespaces/{path}/register", body.WrittenMemory);
+        using HttpAnswer answer = await MutateAsync(async, cancellationToken, session, HttpMethod.Post, $"{session.Base}/namespaces/{path}/register", body.WrittenMemory).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -408,9 +460,13 @@ internal sealed partial class IcebergRestClient : IDisposable
     /// <exception cref="CatalogException">A table of that name exists (status 409), the namespace does not (404), or the
     /// catalog refused it otherwise.</exception>
     public IcebergRestTable CreateTable(string[] ns, string table, IcebergSchema schema, PartitionSpec spec, SortOrder order,
-        IReadOnlyDictionary<string, string> properties, string? location, bool stage)
+        IReadOnlyDictionary<string, string> properties, string? location, bool stage) =>
+        DualMode.Sync(CreateTableAsync(ns, table, schema, spec, order, properties, location, stage, async: false, default));
+
+    /// <inheritdoc cref="CreateTable"/>
+    public async ValueTask<IcebergRestTable> CreateTableAsync(string[] ns, string table, IcebergSchema schema, PartitionSpec spec, SortOrder order, IReadOnlyDictionary<string, string> properties, string? location, bool stage, bool async, CancellationToken cancellationToken)
     {
-        Session session = Require(CreateTableEndpoint, "creating tables");
+        Session session = await RequireAsync(async, cancellationToken, CreateTableEndpoint, "creating tables").ConfigureAwait(false);
         string path = Path(session, ns, nameof(ns));
         Name(table);
         using NativeBufferWriter body = CatalogJson.Write(w =>
@@ -428,8 +484,8 @@ internal sealed partial class IcebergRestClient : IDisposable
             foreach (var (key, value) in properties) w.WriteString(key, value);
             w.WriteEndObject();
         });
-        using HttpAnswer answer = Mutate(session, HttpMethod.Post, $"{session.Base}/namespaces/{path}/tables", body.WrittenMemory,
-            headers: VendedCredentials);
+        using HttpAnswer answer = await MutateAsync(async, cancellationToken, session, HttpMethod.Post, $"{session.Base}/namespaces/{path}/tables", body.WrittenMemory,
+            headers: VendedCredentials).ConfigureAwait(false);
         return ReadTable(answer.Body, $"{string.Join('.', ns)}.{table}");
     }
 
@@ -442,9 +498,13 @@ internal sealed partial class IcebergRestClient : IDisposable
     /// not known.</exception>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table (404).</exception>
     /// <exception cref="CatalogException">The catalog refused the commit otherwise (it is not the table's).</exception>
-    public IcebergRestTable? CommitTable(string[] ns, string table, Action<Utf8JsonWriter> requirements, Action<Utf8JsonWriter> updates)
+    public IcebergRestTable? CommitTable(string[] ns, string table, Action<Utf8JsonWriter> requirements, Action<Utf8JsonWriter> updates) =>
+        DualMode.Sync(CommitTableAsync(ns, table, requirements, updates, async: false, default));
+
+    /// <inheritdoc cref="CommitTable"/>
+    public async ValueTask<IcebergRestTable?> CommitTableAsync(string[] ns, string table, Action<Utf8JsonWriter> requirements, Action<Utf8JsonWriter> updates, bool async, CancellationToken cancellationToken)
     {
-        Session session = Require(UpdateTableEndpoint, "committing to tables");
+        Session session = await RequireAsync(async, cancellationToken, UpdateTableEndpoint, "committing to tables").ConfigureAwait(false);
         string name = $"{string.Join('.', ns)}.{table}";
         string url = $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}";
         using NativeBufferWriter body = CatalogJson.Write(w =>
@@ -459,7 +519,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         HttpAnswer answer;
         try
         {
-            answer = Mutate(session, HttpMethod.Post, url, body.WrittenMemory);
+            answer = await MutateAsync(async, cancellationToken, session, HttpMethod.Post, url, body.WrittenMemory).ConfigureAwait(false);
         }
         catch (CatalogException e) when (e.StatusCode == HttpStatusCode.Conflict)
         {
@@ -491,13 +551,13 @@ internal sealed partial class IcebergRestClient : IDisposable
 
     private delegate void ItemReader(ReadOnlySpan<byte> source, JsonSlot item);
 
-    private HttpAnswer Send(HttpMethod method, string url, ReadOnlyMemory<byte>? body = null, bool idempotent = false,
-        IReadOnlyList<KeyValuePair<string, string>>? headers = null)
+    private async ValueTask<HttpAnswer> SendAsync(bool async, CancellationToken cancellationToken, HttpMethod method, string url,
+        ReadOnlyMemory<byte>? body = null, bool idempotent = false, IReadOnlyList<KeyValuePair<string, string>>? headers = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         try
         {
-            return _transport.SendAsync(method, url, body, async: false, default, idempotent, headers).GetAwaiter().GetResult();
+            return await _transport.SendAsync(method, url, body, async, cancellationToken, idempotent, headers).ConfigureAwait(false);
         }
         catch (CatalogException e) when (e.StatusCode == HttpStatusCode.Unauthorized && _anonymous)
         {
@@ -507,41 +567,46 @@ internal sealed partial class IcebergRestClient : IDisposable
     }
 
     /// <summary>A request that changes the catalog: with an idempotency key when the server takes them (and then safe to retry).</summary>
-    private HttpAnswer Mutate(Session session, HttpMethod method, string url, ReadOnlyMemory<byte>? body,
-        IReadOnlyList<KeyValuePair<string, string>>? headers = null) =>
+    private ValueTask<HttpAnswer> MutateAsync(bool async, CancellationToken cancellationToken, Session session, HttpMethod method, string url,
+        ReadOnlyMemory<byte>? body, IReadOnlyList<KeyValuePair<string, string>>? headers = null) =>
         session.Idempotency
-            ? Send(method, url, body, idempotent: true, headers: [new("Idempotency-Key", Uuid7.New().ToString()), .. headers ?? []])
-            : Send(method, url, body, headers: headers);
+            ? SendAsync(async, cancellationToken, method, url, body, idempotent: true, headers: [new("Idempotency-Key", Uuid7.New().ToString()), .. headers ?? []])
+            : SendAsync(async, cancellationToken, method, url, body, headers: headers);
 
     /// <summary>
     /// Reads every page of a list: the first asked for with an empty <c>pageToken</c>, the next ones with the
     /// <c>next-page-token</c> of the one before, each with the session's page size; <paramref name="names"/>: the
     /// list's name, then the token's.
     /// </summary>
-    private void Pages(Session session, string url, byte[][] names, ItemReader read)
+    private async ValueTask PagesAsync(bool async, CancellationToken cancellationToken, Session session, string url, byte[][] names, ItemReader read)
     {
         string token = "";
         string query = $"{url}{(url.Contains('?') ? '&' : '?')}pageSize={session.PageSize}&pageToken=";
-        Span<JsonSlot> f = stackalloc JsonSlot[2];
         do
         {
             string page = query + Uri.EscapeDataString(token);
-            using HttpAnswer answer = Send(HttpMethod.Get, page);
-            ReadOnlySpan<byte> s = answer.Body;
-            CatalogJson.Fields(s, CatalogJson.Root(s), names, f);
-            foreach (JsonSlot item in CatalogJson.Items(s, f[0])) read(s, item);
-            token = CatalogJson.Str(s, f[1]) ?? "";
+            using HttpAnswer answer = await SendAsync(async, cancellationToken, HttpMethod.Get, page).ConfigureAwait(false);
+            token = ReadPage(answer.Body, names, read);
         }
         while (token.Length > 0);
+
+        static string ReadPage(ReadOnlySpan<byte> s, byte[][] names, ItemReader read)
+        {
+            Span<JsonSlot> f = stackalloc JsonSlot[2];
+            CatalogJson.Fields(s, CatalogJson.Root(s), names, f);
+            foreach (JsonSlot item in CatalogJson.Items(s, f[0])) read(s, item);
+            return CatalogJson.Str(s, f[1]) ?? "";
+        }
     }
 
-    private bool Exists(Session session, string headEndpoint, string getEndpoint, string url, string what)
+    private async ValueTask<bool> ExistsAsync(bool async, CancellationToken cancellationToken, Session session, string headEndpoint, string getEndpoint,
+        string url, string what)
     {
         bool head = session.Endpoints.Contains(headEndpoint);
         if (!head && !session.Endpoints.Contains(getEndpoint)) throw NotServed(getEndpoint, what);
         try
         {
-            using HttpAnswer answer = Send(head ? HttpMethod.Head : HttpMethod.Get, url);
+            using HttpAnswer answer = await SendAsync(async, cancellationToken, head ? HttpMethod.Head : HttpMethod.Get, url).ConfigureAwait(false);
             return true;
         }
         catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
@@ -595,34 +660,38 @@ internal sealed partial class IcebergRestClient : IDisposable
     // ------------------------------------------------------------------
 
     /// <summary>The configuration, asked for once (again after a failure).</summary>
-    private Session Current()
+    private Session Current() => DualMode.Sync(CurrentAsync(async: false, default));
+
+    /// <summary>
+    /// The configuration, asked for once (again after a failure); callers arriving together before it is known may each
+    /// ask (the first answer is kept).
+    /// </summary>
+    private async ValueTask<Session> CurrentAsync(bool async, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_session is { } session) return session;
-        lock (_lock)
-        {
-            return _session ??= Configure();
-        }
+        if (Volatile.Read(ref _session) is { } session) return session;
+        Session configured = await ConfigureAsync(async, cancellationToken).ConfigureAwait(false);
+        return Interlocked.CompareExchange(ref _session, configured, null) ?? configured;
     }
 
     /// <summary>The configuration when the server serves <paramref name="endpoint"/>.</summary>
     /// <exception cref="CatalogException">It does not.</exception>
-    private Session Require(string endpoint, string what)
+    private async ValueTask<Session> RequireAsync(bool async, CancellationToken cancellationToken, string endpoint, string what)
     {
-        Session session = Current();
+        Session session = await CurrentAsync(async, cancellationToken).ConfigureAwait(false);
         return session.Endpoints.Contains(endpoint) ? session : throw NotServed(endpoint, what);
     }
 
     private static CatalogException NotServed(string endpoint, string what) =>
         new($"The catalog does not serve {what}: its configuration does not list the endpoint '{endpoint}'.");
 
-    private Session Configure()
+    private async ValueTask<Session> ConfigureAsync(bool async, CancellationToken cancellationToken)
     {
         string url = _warehouse is null ? $"{_uri}/v1/config" : $"{_uri}/v1/config?warehouse={Uri.EscapeDataString(_warehouse)}";
         HttpAnswer answer;
         try
         {
-            answer = Send(HttpMethod.Get, url);
+            answer = await SendAsync(async, cancellationToken, HttpMethod.Get, url).ConfigureAwait(false);
         }
         catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound && e is not CatalogAuthorizationException)
         {

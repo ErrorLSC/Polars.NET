@@ -1,4 +1,5 @@
 using System.Globalization;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
@@ -74,7 +75,11 @@ public static partial class AlterTable
     /// <exception cref="DeltaException">A property cannot be set on this table, or the table cannot be written by this kernel.</exception>
     public static long? SetProperties(
         IWritableFileSystem fileSystem, Snapshot table, IReadOnlyDictionary<string, string> properties, bool refuseUnknown = true,
-        DateTimeOffset? now = null)
+        DateTimeOffset? now = null) =>
+        DualMode.Sync(SetPropertiesAsync(fileSystem, table, properties, refuseUnknown, now, async: false, default));
+
+    /// <inheritdoc cref="SetProperties"/>
+    public static async ValueTask<long?> SetPropertiesAsync(IWritableFileSystem fileSystem, Snapshot table, IReadOnlyDictionary<string, string> properties, bool refuseUnknown, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -88,7 +93,7 @@ public static partial class AlterTable
         }
         // Spark checks the retentions set together (not against the table's other properties).
         Intervals.ValidateSet(recorded.GroupBy(p => p.Key).ToDictionary(g => g.Key, g => g.Last().Value));
-        return change.Commit(fileSystem, recorded, now);
+        return await change.CommitAsync(fileSystem, recorded, now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -105,7 +110,11 @@ public static partial class AlterTable
     /// <exception cref="DeltaException">A feature is not one this kernel supports, or the protocol would have to be raised when that is not allowed.</exception>
     public static long? AddFeatures(
         IWritableFileSystem fileSystem, Snapshot table, IEnumerable<string> features, bool allowProtocolIncrease = true,
-        DateTimeOffset? now = null)
+        DateTimeOffset? now = null) =>
+        DualMode.Sync(AddFeaturesAsync(fileSystem, table, features, allowProtocolIncrease, now, async: false, default));
+
+    /// <inheritdoc cref="AddFeatures"/>
+    public static async ValueTask<long?> AddFeaturesAsync(IWritableFileSystem fileSystem, Snapshot table, IEnumerable<string> features, bool allowProtocolIncrease, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -129,7 +138,7 @@ public static partial class AlterTable
             throw new DeltaException(
                 $"Adding the feature needs protocol version {protocol.MinReaderVersion}/{protocol.MinWriterVersion} (reader/writer); " +
                 $"the table is at {table.Protocol.MinReaderVersion}/{table.Protocol.MinWriterVersion} and raising it is not allowed.");
-        return change.Commit(fileSystem, recorded, now);
+        return await change.CommitAsync(fileSystem, recorded, now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -139,7 +148,11 @@ public static partial class AlterTable
     /// <c>NONE</c> on a table that is not clustered.
     /// </summary>
     /// <exception cref="DeltaException">The table is partitioned, or the columns cannot cluster it.</exception>
-    public static long? ClusterBy(IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<string> columns, DateTimeOffset? now = null)
+    public static long? ClusterBy(IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<string> columns, DateTimeOffset? now = null) =>
+        DualMode.Sync(ClusterByAsync(fileSystem, table, columns, now, async: false, default));
+
+    /// <inheritdoc cref="ClusterBy"/>
+    public static async ValueTask<long?> ClusterByAsync(IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<string> columns, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -156,7 +169,7 @@ public static partial class AlterTable
         ProtocolAction protocol = TableFeatures.WithFeatures(table.Protocol, [Clustering.Feature]);
         if (!ReferenceEquals(protocol, table.Protocol)) transaction.SetProtocol(protocol);
         transaction.Add(Clustering.DomainFor(resolved.Select(Clustering.PhysicalPath)));
-        return transaction.Commit(now);
+        return await transaction.CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The operation name of <see cref="ClusterBy"/> in <c>commitInfo</c>, as Spark records it.</summary>
@@ -285,7 +298,8 @@ public static partial class AlterTable
         }
 
         /// <summary>Commits the change; null when there is none.</summary>
-        public long? Commit(IWritableFileSystem fileSystem, List<KeyValuePair<string, string>> recorded, DateTimeOffset? now)
+        public async ValueTask<long?> CommitAsync(IWritableFileSystem fileSystem, List<KeyValuePair<string, string>> recorded, DateTimeOffset? now, bool async,
+            CancellationToken cancellationToken)
         {
             ProtocolAction protocol = Protocol();
             MetadataAction current = table.Metadata;
@@ -294,7 +308,8 @@ public static partial class AlterTable
             if (IsOn(_configuration, CommitTimeline.InCommitTimestampsKey) && !IsOn(current.Configuration, CommitTimeline.InCommitTimestampsKey))
             {
                 // Turned on now: in-commit timestamps start with this commit, after the time of the one before.
-                long previous = CommitTimeline.Load(fileSystem, current).TimestampOf(table.Version).ToUnixTimeMilliseconds();
+                CommitTimeline timeline = await CommitTimeline.LoadAsync(fileSystem, current, async, cancellationToken).ConfigureAwait(false);
+                long previous = (await timeline.TimestampOfAsync(table.Version, async, cancellationToken).ConfigureAwait(false)).ToUnixTimeMilliseconds();
                 long timestamp = Math.Max(clock.ToUnixTimeMilliseconds(), previous + 1);
                 _configuration[CommitTimeline.EnablementVersionKey] = (table.Version + 1).ToString(CultureInfo.InvariantCulture);
                 _configuration[CommitTimeline.EnablementTimestampKey] = timestamp.ToString(CultureInfo.InvariantCulture);
@@ -330,7 +345,7 @@ public static partial class AlterTable
             if (protocolChanges) transaction.SetProtocol(protocol);
             if (metadataChanges) transaction.SetMetadata(metadata);
             foreach (AddAction add in backfill) transaction.Add(add);
-            return transaction.Commit(clock);
+            return await transaction.CommitAsync(clock, async, cancellationToken).ConfigureAwait(false);
         }
 
         /// <summary>A file added again as it is, to get row ids; no data changes.</summary>

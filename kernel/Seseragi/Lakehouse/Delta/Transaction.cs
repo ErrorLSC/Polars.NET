@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -218,14 +219,31 @@ public sealed class Transaction
     /// written as a staged file, ratified by the catalog, then published to the log. Commits other writers left
     /// unpublished are published first, in order. Once ratified the commit stands: publishing it is best effort.
     /// </remarks>
-    public long Commit(DateTimeOffset? now = null, int maxRetries = 20)
+    public long Commit(DateTimeOffset? now = null, int maxRetries = 20) => DualMode.Sync(CommitAsync(now, maxRetries, async: false, default));
+
+    /// <inheritdoc cref="Commit"/>
+    /// <param name="now">The writer's clock; the current time when null.</param>
+    /// <param name="async">Whether to run asynchronously (false: on the calling thread, complete when it returns).</param>
+    /// <param name="cancellationToken">
+    /// Cancels the commit until the commit file (or, for a catalog-managed table, the staged commit) is written; from
+    /// then on the commit runs to its end, so that it is either made or not.
+    /// </param>
+    public ValueTask<long> CommitAsync(DateTimeOffset? now, bool async, CancellationToken cancellationToken) =>
+        CommitAsync(now, 20, async, cancellationToken);
+
+    /// <inheritdoc cref="CommitAsync(DateTimeOffset?, bool, CancellationToken)"/>
+    /// <param name="now">The writer's clock; the current time when null.</param>
+    /// <param name="maxRetries">How often to move past concurrent commits before giving up.</param>
+    /// <param name="async">Whether to run asynchronously (false: on the calling thread, complete when it returns).</param>
+    /// <param name="cancellationToken">Cancels the commit until the commit request is sent.</param>
+    public async ValueTask<long> CommitAsync(DateTimeOffset? now, int maxRetries, bool async, CancellationToken cancellationToken)
     {
         ProtocolAction protocol = _protocol ?? _read?.Protocol ?? throw new DeltaProtocolException("A new table needs a protocol action.");
         MetadataAction metadata = _metadata ?? _read?.Metadata ?? throw new DeltaProtocolException("A new table needs a metaData action.");
         TableFeatures.EnsureWritable(protocol, metadata);
         Validate(metadata);
         long timestamp = (now ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds();
-        ICatalogCommitter? catalog = ManagingCatalog(protocol, metadata);
+        ICatalogCommitter? catalog = await ManagingCatalogAsync(protocol, metadata, async, cancellationToken).ConfigureAwait(false);
 
         // Suspension is read from the metadata this commit leaves (Spark reads the snapshot's): one ALTER can then
         // lift it and turn tracking on, with the backfilled files getting their ids in that same commit.
@@ -235,7 +253,7 @@ public sealed class Transaction
         long version = ReadVersion + 1;
         for (int attempt = 0; ; attempt++)
         {
-            long? inCommitTimestamp = InCommitTimestamp(metadata, timestamp, version - 1);
+            long? inCommitTimestamp = await InCommitTimestampAsync(metadata, timestamp, version - 1, async, cancellationToken).ConfigureAwait(false);
             var actions = new List<DeltaAction>(_actions.Count + 4)
             {
                 // The commitInfo goes first: with in-commit timestamps the protocol requires it there.
@@ -258,9 +276,11 @@ public sealed class Transaction
             }
 
             byte[] content = ActionWriter.WriteCommit(actions);
+            cancellationToken.ThrowIfCancellationRequested();
+            // From here an attempt runs uncancelled: a commit whose request is on its way either lands or does not.
             if (catalog is null
-                    ? _fileSystem.TryCreate(LogFile.CommitPath(version), content)
-                    : TryCommitThroughCatalog(catalog, version, content, inCommitTimestamp!.Value))
+                    ? await _fileSystem.TryCreateAsync(LogFile.CommitPath(version), content, async, CancellationToken.None).ConfigureAwait(false)
+                    : await TryCommitThroughCatalogAsync(catalog, version, content, inCommitTimestamp!.Value, async).ConfigureAwait(false))
             {
                 // As Delta Spark lays out a new catalog-managed table: writers whose storage needs the directory to
                 // exist (Hadoop's local file system) stage their commits there.
@@ -272,8 +292,8 @@ public sealed class Transaction
             if (attempt >= maxRetries) throw new DeltaCommitConflictException(version, $"still behind after {maxRetries} retries");
 
             // Check every commit made since the last attempt, then try after the newest of them.
-            if (catalog is not null) _catalogLog = catalog.GetLog();
-            while (ReadCommit(version) is { } winner)
+            if (catalog is not null) _catalogLog = await catalog.GetLogAsync(async, cancellationToken).ConfigureAwait(false);
+            while (await ReadCommitAsync(version, async, cancellationToken).ConfigureAwait(false) is { } winner)
             {
                 CheckConflicts(version, winner);
                 version++;
@@ -285,7 +305,8 @@ public sealed class Transaction
     /// The catalog to commit through, for a catalog-managed table (whose storage must bring it); null for a table
     /// committed to by path.
     /// </summary>
-    private ICatalogCommitter? ManagingCatalog(ProtocolAction protocol, MetadataAction metadata)
+    private async ValueTask<ICatalogCommitter?> ManagingCatalogAsync(ProtocolAction protocol, MetadataAction metadata, bool async,
+        CancellationToken cancellationToken)
     {
         if (!CatalogManaged.IsCatalogManaged(protocol)) return null;
         if (_read is null && !_createsForCatalog)
@@ -296,33 +317,36 @@ public sealed class Transaction
             throw new DeltaProtocolException("A catalog-managed table needs in-commit timestamps (delta.enableInCommitTimestamps = true).");
         // Version 0 is written by path, published, before the catalog registers the table.
         if (catalog is null) return null;
-        _catalogLog = catalog.GetLog();
+        _catalogLog = await catalog.GetLogAsync(async, cancellationToken).ConfigureAwait(false);
         return catalog;
     }
 
     /// <summary>The commit of <paramref name="version"/> (for a catalog-managed table, as its catalog has it), or null.</summary>
-    private List<DeltaAction>? ReadCommit(long version) => CatalogManaged.ReadCommit(_fileSystem, _catalogLog, version);
+    private ValueTask<List<DeltaAction>?> ReadCommitAsync(long version, bool async, CancellationToken cancellationToken) =>
+        CatalogManaged.ReadCommitAsync(_fileSystem, _catalogLog, version, async, cancellationToken);
 
     /// <summary>
     /// Offers the commit to the catalog: publishes what others ratified before it, writes it as a staged file, has
-    /// the catalog ratify it, then publishes it. False when another writer's commit took the version.
+    /// the catalog ratify it, then publishes it. False when another writer's commit took the version. Not cancelled:
+    /// it is the commit itself.
     /// </summary>
-    private bool TryCommitThroughCatalog(ICatalogCommitter catalog, long version, byte[] content, long inCommitTimestamp)
+    private async ValueTask<bool> TryCommitThroughCatalogAsync(ICatalogCommitter catalog, long version, byte[] content, long inCommitTimestamp, bool async)
     {
-        long published = PublishRatifiedBefore(version);
+        CancellationToken none = CancellationToken.None;
+        long published = await PublishRatifiedBeforeAsync(version, async).ConfigureAwait(false);
         string name = CatalogManaged.NewStagedName(version);
         string staged = CatalogManaged.StagedPath(name);
-        if (!_fileSystem.TryCreate(staged, content))
+        if (!await _fileSystem.TryCreateAsync(staged, content, async, none).ConfigureAwait(false))
             throw new DeltaException($"The staged commit {staged} exists already.");
-        DateTimeOffset written = _fileSystem.List(CatalogManaged.StagedDirectory, name)
+        DateTimeOffset written = (await _fileSystem.ListAsync(CatalogManaged.StagedDirectory, name, async, none).ConfigureAwait(false))
             .Where(f => f.Path == staged).Select(f => f.LastModified).DefaultIfEmpty(DateTimeOffset.UtcNow).First();
         var commit = new CatalogCommit(
             version, name, content.Length, written, inCommitTimestamp, published, _read!.Protocol, _read.Metadata,
             _protocol, _metadata, [.. _actions.OfType<DomainMetadataAction>()]);
-        if (catalog.Ratify(commit) == CatalogCommitOutcome.Conflict) return false;
+        if (await catalog.RatifyAsync(commit, async, none).ConfigureAwait(false) == CatalogCommitOutcome.Conflict) return false;
 
         // Ratified: the version is this commit's whatever happens next. A later writer publishes it if this one cannot.
-        TryPublish(version, content);
+        await TryPublishAsync(version, content, async).ConfigureAwait(false);
         return true;
     }
 
@@ -330,13 +354,16 @@ public sealed class Transaction
     /// Publishes, in order, the commits before <paramref name="version"/> the catalog ratified but nobody published,
     /// so that the log has no gap once this commit is published. Returns the newest version published without a gap.
     /// </summary>
-    private long PublishRatifiedBefore(long version)
+    private async ValueTask<long> PublishRatifiedBeforeAsync(long version, bool async)
     {
+        CancellationToken none = CancellationToken.None;
         foreach (RatifiedCommit commit in (_catalogLog?.Commits ?? []).Where(c => c.Version < version).OrderBy(c => c.Version))
         {
-            if (_fileSystem.List(LogFile.LogDirectory, $"{commit.Version:D20}").Any(f => f.Path == LogFile.CommitPath(commit.Version))) continue;
-            using FileBytes? content = _fileSystem.ReadFile(CatalogManaged.StagedPath(commit.FileName));
-            if (content is null || !TryPublish(commit.Version, content.Memory)) return commit.Version - 1;
+            if ((await _fileSystem.ListAsync(LogFile.LogDirectory, $"{commit.Version:D20}", async, none).ConfigureAwait(false))
+                .Any(f => f.Path == LogFile.CommitPath(commit.Version)))
+                continue;
+            using FileBytes? content = await _fileSystem.ReadFileAsync(CatalogManaged.StagedPath(commit.FileName), async, none).ConfigureAwait(false);
+            if (content is null || !await TryPublishAsync(commit.Version, content.Memory, async).ConfigureAwait(false)) return commit.Version - 1;
         }
         return version - 1;
     }
@@ -345,11 +372,11 @@ public sealed class Transaction
     /// Copies a ratified commit to <c>_delta_log</c>. Best effort: false when it could not be written (an existing
     /// file holds the same ratified commit, which counts as published).
     /// </summary>
-    private bool TryPublish(long version, ReadOnlyMemory<byte> content)
+    private async ValueTask<bool> TryPublishAsync(long version, ReadOnlyMemory<byte> content, bool async)
     {
         try
         {
-            _fileSystem.TryCreate(LogFile.CommitPath(version), content);
+            await _fileSystem.TryCreateAsync(LogFile.CommitPath(version), content, async, CancellationToken.None).ConfigureAwait(false);
             return true;
         }
         catch (Exception e)
@@ -431,7 +458,8 @@ public sealed class Transaction
         protocol.MinWriterVersion >= 7 && (protocol.WriterFeatures ?? []).Contains(TableFeatures.DeletionVectors);
 
     /// <summary>The in-commit timestamp to write, or null when the table does not use them.</summary>
-    private long? InCommitTimestamp(MetadataAction metadata, long now, long previousVersion)
+    private async ValueTask<long?> InCommitTimestampAsync(MetadataAction metadata, long now, long previousVersion, bool async,
+        CancellationToken cancellationToken)
     {
         if (!InCommitTimestampsOn(metadata)) return null;
         if (_read is null) return now; // on from the first version
@@ -447,7 +475,7 @@ public sealed class Transaction
         }
 
         // Strictly after the previous commit's own in-commit timestamp, whatever the clock says.
-        List<DeltaAction> previous = ReadCommit(previousVersion)
+        List<DeltaAction> previous = await ReadCommitAsync(previousVersion, async, cancellationToken).ConfigureAwait(false)
             ?? throw new DeltaException($"The commit of version {previousVersion} is missing.");
         long? last = (previous.OfType<CommitInfoAction>().FirstOrDefault()?.InCommitTimestamp) ?? throw new DeltaException($"The commit of version {previousVersion} has no in-commit timestamp.");
         return Math.Max(now, last.Value + 1);

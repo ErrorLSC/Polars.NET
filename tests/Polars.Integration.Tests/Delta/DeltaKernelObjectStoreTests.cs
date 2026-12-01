@@ -1,5 +1,6 @@
 using Azure.Storage.Blobs;
 using Kaminari.Seseragi.Lakehouse.Delta;
+using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.CSharp;
 using Polars.Integration.Tests.Fixtures;
 using Polars.NET.Core.Delta;

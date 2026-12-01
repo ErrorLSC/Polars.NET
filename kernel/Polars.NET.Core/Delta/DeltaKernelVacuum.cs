@@ -1,5 +1,6 @@
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Polars.NET.Core.Exceptions;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Delta;
 
@@ -17,13 +18,28 @@ internal static class DeltaKernelVacuum
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
     public static VacuumResult Vacuum(
         string tablePath, double? retentionHours = null, bool enforceRetention = true, bool dryRun = false, bool full = false,
-        CloudArgs? cloud = null)
+        CloudArgs? cloud = null) =>
+        DualMode.Sync(VacuumAsync(tablePath, retentionHours, enforceRetention, dryRun, full, cloud, async: false, default));
+
+    /// <inheritdoc cref="Vacuum"/>
+    /// <param name="async">Whether to run asynchronously (false: on the calling thread, complete when it returns).</param>
+    /// <param name="cancellationToken">Cancels the vacuum between its deletes.</param>
+    public static async ValueTask<VacuumResult> VacuumAsync(
+        string tablePath, double? retentionHours, bool enforceRetention, bool dryRun, bool full, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken)
     {
         if (retentionHours < 0) throw new ArgumentOutOfRangeException(nameof(retentionHours), "The retention cannot be negative.");
-        using DmlTable table = DmlTable.Open(tablePath, cloud);
-        return Kaminari.Seseragi.Lakehouse.Delta.Vacuum.Run(
-            table.FileSystem, table.Snapshot,
-            retentionHours is double hours ? TimeSpan.FromHours(hours) : null,
-            enforceRetention, dryRun, full ? VacuumMode.Full : VacuumMode.Lite);
+        DmlTable table = await DmlTable.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await Kaminari.Seseragi.Lakehouse.Delta.Vacuum.RunAsync(
+                table.FileSystem, table.Snapshot,
+                retentionHours is double hours ? TimeSpan.FromHours(hours) : null,
+                enforceRetention, dryRun, full ? VacuumMode.Full : VacuumMode.Lite, null, async, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            await table.CloseAsync(async).ConfigureAwait(false);
+        }
     }
 }

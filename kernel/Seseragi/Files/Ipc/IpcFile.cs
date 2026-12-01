@@ -3,6 +3,7 @@ using System.Linq.Expressions;
 using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.Ipc;
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Ipc;
 
@@ -75,7 +76,7 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
 
     /// <summary>The number of record batches (of a stream, the whole stream scanned the first time).</summary>
     /// <exception cref="IpcFormatException">The stream is damaged.</exception>
-    public int BatchCount => Stream is { } stream ? IpcIO.Sync(stream.CountAsync(false, default)) : Footer.RecordBatches.Length;
+    public int BatchCount => Stream is { } stream ? DualMode.Sync(stream.CountAsync(false, default)) : Footer.RecordBatches.Length;
 
     /// <summary>Opens a reader of the batches.</summary>
     /// <exception cref="ArgumentException">A column named in the options is not in the file.</exception>
@@ -129,8 +130,8 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
     public IReadOnlyDictionary<string, string> GetBatchMetadata(int index)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(index);
-        if (!IpcIO.Sync(HasBatchAsync(index, false, default))) throw new ArgumentOutOfRangeException(nameof(index), index, "There is no such batch.");
-        return ToDictionary(IpcIO.Sync(IpcIO.MessageAsync(Source, BatchBlock(index), false, default)).Metadata);
+        if (!DualMode.Sync(HasBatchAsync(index, false, default))) throw new ArgumentOutOfRangeException(nameof(index), index, "There is no such batch.");
+        return ToDictionary(DualMode.Sync(IpcIO.MessageAsync(Source, BatchBlock(index), false, default)).Metadata);
     }
 
     /// <summary>The rows of the file's record batches (their messages read: a request each on a store; a stream's from its whole scan).</summary>
@@ -162,7 +163,7 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
     /// <see cref="FileStream"/> instead (<see cref="Open(Stream, bool)"/>) for a file that may change while it is read.
     /// </summary>
     /// <exception cref="IpcFormatException">The file is not an Arrow IPC file, or its footer is damaged.</exception>
-    public static IpcFile Open(string path) => IpcIO.Sync(OpenCoreAsync(path, useAsync: false, default));
+    public static IpcFile Open(string path) => DualMode.Sync(OpenCoreAsync(path, useAsync: false, default));
 
     /// <summary>
     /// Opens a stream from its current position, read at offsets (a stream that cannot seek is first copied into native
@@ -170,15 +171,15 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
     /// fails. A stream is never read through a memory mapping.
     /// </summary>
     /// <exception cref="IpcFormatException">The data is not an Arrow IPC file, or its footer is damaged.</exception>
-    public static IpcFile Open(Stream stream, bool leaveOpen = false) => IpcIO.Sync(OpenCoreAsync(stream, leaveOpen, useAsync: false, default, mappable: false));
+    public static IpcFile Open(Stream stream, bool leaveOpen = false) => DualMode.Sync(OpenCoreAsync(stream, leaveOpen, useAsync: false, default, mappable: false));
 
     /// <summary>Opens a file held in memory (batches are copied out of it: they never point into it).</summary>
     /// <exception cref="IpcFormatException">The data is not an Arrow IPC file, or its footer is damaged.</exception>
-    public static IpcFile Open(ReadOnlyMemory<byte> bytes) => IpcIO.Sync(OpenCoreAsync(new MemoryRandomAccess(bytes), null, useAsync: false, default));
+    public static IpcFile Open(ReadOnlyMemory<byte> bytes) => DualMode.Sync(OpenCoreAsync(new MemoryRandomAccess(bytes), null, useAsync: false, default));
 
     /// <summary>Opens data read at offsets (say, an object in a store); the caller keeps ownership of the source.</summary>
     /// <exception cref="IpcFormatException">The data is not an Arrow IPC file, or its footer is damaged.</exception>
-    public static IpcFile Open(IRandomAccess source) => IpcIO.Sync(OpenCoreAsync(source, null, useAsync: false, default));
+    public static IpcFile Open(IRandomAccess source) => DualMode.Sync(OpenCoreAsync(source, null, useAsync: false, default));
 
     /// <inheritdoc cref="Open(string)"/>
     public static ValueTask<IpcFile> OpenAsync(string path, CancellationToken cancellationToken = default) =>

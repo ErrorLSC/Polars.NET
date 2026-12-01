@@ -31,18 +31,18 @@ public class ObjectUploadTests
     /// <summary>Uploads the parts (all at once where the upload allows it), then completes with the last bytes.</summary>
     private static async Task<bool> Upload(ObjectStoreClient client, string key, bool create, byte[][] parts, byte[] last)
     {
-        ObjectUpload upload = await client.StartUploadAsync(key, create, CancellationToken.None);
+        ObjectUpload upload = await client.StartUploadAsync(key, create, async: true, CancellationToken.None);
         UploadedPart[] done;
         if (upload.MaxConcurrency > 1)
         {
-            done = await Task.WhenAll(parts.Select((part, i) => upload.PutPartAsync(i, part, CancellationToken.None)));
+            done = await Task.WhenAll(parts.Select((part, i) => upload.PutPartAsync(i, part, async: true, CancellationToken.None).AsTask()));
         }
         else
         {
             done = new UploadedPart[parts.Length];
-            for (int i = 0; i < parts.Length; i++) done[i] = await upload.PutPartAsync(i, parts[i], CancellationToken.None);
+            for (int i = 0; i < parts.Length; i++) done[i] = await upload.PutPartAsync(i, parts[i], async: true, CancellationToken.None);
         }
-        return await upload.CompleteAsync(done, last, CancellationToken.None);
+        return await upload.CompleteAsync(done, last, async: true, CancellationToken.None);
     }
 
     // ---- S3 ----
@@ -149,11 +149,11 @@ public class ObjectUploadTests
     {
         using var store = new FakeS3();
         S3Client client = S3(store);
-        ObjectUpload upload = await client.StartUploadAsync("k", create: false, CancellationToken.None);
-        await upload.PutPartAsync(0, Bytes(10, 1), CancellationToken.None);
+        ObjectUpload upload = await client.StartUploadAsync("k", create: false, async: true, CancellationToken.None);
+        await upload.PutPartAsync(0, Bytes(10, 1), async: true, CancellationToken.None);
         Assert.Equal(1, store.OpenUploads);
-        await upload.AbortAsync(CancellationToken.None);
-        await upload.AbortAsync(CancellationToken.None);
+        await upload.AbortAsync(async: true, CancellationToken.None);
+        await upload.AbortAsync(async: true, CancellationToken.None);
         Assert.Equal(0, store.OpenUploads);
         Assert.Empty(store.Objects);
     }
@@ -162,9 +162,9 @@ public class ObjectUploadTests
     public async Task S3_PartsGivenOutOfOrder_AreRefused()
     {
         using var store = new FakeS3();
-        ObjectUpload upload = await S3(store).StartUploadAsync("k", create: false, CancellationToken.None);
-        UploadedPart part = await upload.PutPartAsync(1, Bytes(10, 1), CancellationToken.None);
-        await Assert.ThrowsAsync<ArgumentException>(() => upload.CompleteAsync([part], ReadOnlyMemory<byte>.Empty, CancellationToken.None));
+        ObjectUpload upload = await S3(store).StartUploadAsync("k", create: false, async: true, CancellationToken.None);
+        UploadedPart part = await upload.PutPartAsync(1, Bytes(10, 1), async: true, CancellationToken.None);
+        await Assert.ThrowsAsync<ArgumentException>(() => upload.CompleteAsync([part], ReadOnlyMemory<byte>.Empty, async: true, CancellationToken.None).AsTask());
     }
 
     // ---- Azure ----
@@ -219,10 +219,10 @@ public class ObjectUploadTests
         // Another writer's commit discards our uncommitted blocks: our commit then names blocks that do not exist.
         using var store = new FakeAzureBlocks();
         ObjectStoreClient client = Azure(store);
-        ObjectUpload upload = await client.StartUploadAsync("t/k", create: true, CancellationToken.None);
-        UploadedPart part = await upload.PutPartAsync(0, Bytes(10, 1), CancellationToken.None);
+        ObjectUpload upload = await client.StartUploadAsync("t/k", create: true, async: true, CancellationToken.None);
+        UploadedPart part = await upload.PutPartAsync(0, Bytes(10, 1), async: true, CancellationToken.None);
         store.PutByOther("t/k", [9]);
-        Assert.False(await upload.CompleteAsync([part], Bytes(2, 2), CancellationToken.None));
+        Assert.False(await upload.CompleteAsync([part], Bytes(2, 2), async: true, CancellationToken.None));
         Assert.Equal([9], store.Objects["t/k"]);
     }
 
@@ -230,8 +230,8 @@ public class ObjectUploadTests
     public async Task Azure_AnotherCreateOfAMissingBlobWithoutOurBlocks_IsAnError()
     {
         using var store = new FakeAzureBlocks();
-        ObjectUpload upload = await Azure(store).StartUploadAsync("t/k", create: true, CancellationToken.None);
-        var e = await Assert.ThrowsAsync<StorageException>(() => upload.CompleteAsync([new UploadedPart(0, "bm9uZQ==")], ReadOnlyMemory<byte>.Empty, CancellationToken.None));
+        ObjectUpload upload = await Azure(store).StartUploadAsync("t/k", create: true, async: true, CancellationToken.None);
+        var e = await Assert.ThrowsAsync<StorageException>(() => upload.CompleteAsync([new UploadedPart(0, "bm9uZQ==")], ReadOnlyMemory<byte>.Empty, async: true, CancellationToken.None).AsTask());
         Assert.Equal("InvalidBlockList", e.Code);
     }
 
@@ -268,10 +268,10 @@ public class ObjectUploadTests
     public async Task Gcs_AbortingAMultipartUpload_RemovesIt()
     {
         using var store = new FakeGcs();
-        ObjectUpload upload = await Gcs(store).StartUploadAsync("k", create: false, CancellationToken.None);
-        await upload.PutPartAsync(0, Bytes(5, 1), CancellationToken.None);
-        await upload.AbortAsync(CancellationToken.None);
-        await upload.AbortAsync(CancellationToken.None);
+        ObjectUpload upload = await Gcs(store).StartUploadAsync("k", create: false, async: true, CancellationToken.None);
+        await upload.PutPartAsync(0, Bytes(5, 1), async: true, CancellationToken.None);
+        await upload.AbortAsync(async: true, CancellationToken.None);
+        await upload.AbortAsync(async: true, CancellationToken.None);
         Assert.Equal(0, store.OpenUploads);
         Assert.Empty(store.Objects);
     }
@@ -357,12 +357,12 @@ public class ObjectUploadTests
     public async Task Gcs_AResumableUpload_TakesOnePartAtATime_InOrder_AndAborts()
     {
         using var store = new FakeGcs();
-        ObjectUpload upload = await Gcs(store).StartUploadAsync("k", create: true, CancellationToken.None);
+        ObjectUpload upload = await Gcs(store).StartUploadAsync("k", create: true, async: true, CancellationToken.None);
         Assert.Equal(1, upload.MaxConcurrency);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => upload.PutPartAsync(1, Bytes(Quantum, 1), CancellationToken.None));
-        await upload.PutPartAsync(0, Bytes(Quantum, 1), CancellationToken.None);
-        await upload.AbortAsync(CancellationToken.None);
-        await upload.AbortAsync(CancellationToken.None);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => upload.PutPartAsync(1, Bytes(Quantum, 1), async: true, CancellationToken.None).AsTask());
+        await upload.PutPartAsync(0, Bytes(Quantum, 1), async: true, CancellationToken.None);
+        await upload.AbortAsync(async: true, CancellationToken.None);
+        await upload.AbortAsync(async: true, CancellationToken.None);
         Assert.Equal(0, store.OpenUploads);
         Assert.Empty(store.Objects);
     }

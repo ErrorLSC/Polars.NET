@@ -1,5 +1,6 @@
 using System.Buffers;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.IO;
 
@@ -42,6 +43,17 @@ public abstract class FileWriteStream : Stream
     /// </summary>
     /// <param name="publish">Stores the file's content; returns false when the file was not created (see <see cref="Commit"/>).</param>
     public static FileWriteStream Buffered(Func<ReadOnlyMemory<byte>, bool> publish)
+    {
+        ArgumentNullException.ThrowIfNull(publish);
+        return new BufferedFileWriteStream((content, _, _) => ValueTask.FromResult(publish(content)));
+    }
+
+    /// <summary>
+    /// <see cref="Buffered(Func{ReadOnlyMemory{byte}, bool})"/> for storage written in either mode: <paramref name="publish"/>
+    /// gets whether the commit is asynchronous (<see cref="CommitAsync"/>) or not (<see cref="Commit"/>, which needs the
+    /// task complete when it returns).
+    /// </summary>
+    public static FileWriteStream Buffered(Func<ReadOnlyMemory<byte>, bool, CancellationToken, ValueTask<bool>> publish)
     {
         ArgumentNullException.ThrowIfNull(publish);
         return new BufferedFileWriteStream(publish);
@@ -241,7 +253,7 @@ public abstract class FileWriteStream : Stream
 }
 
 /// <summary>Holds the bytes in native memory (<see cref="NativeBufferWriter"/>); at commit, hands them to one call.</summary>
-internal sealed class BufferedFileWriteStream(Func<ReadOnlyMemory<byte>, bool> publish) : FileWriteStream
+internal sealed class BufferedFileWriteStream(Func<ReadOnlyMemory<byte>, bool, CancellationToken, ValueTask<bool>> publish) : FileWriteStream
 {
     private NativeBufferWriter? _bytes = new();
 
@@ -249,7 +261,9 @@ internal sealed class BufferedFileWriteStream(Func<ReadOnlyMemory<byte>, bool> p
 
     protected override void WriteCore(ReadOnlySpan<byte> buffer) => _bytes!.Write(buffer);
 
-    protected override bool CommitCore() => publish(_bytes!.WrittenMemory);
+    protected override bool CommitCore() => DualMode.Sync(publish(_bytes!.WrittenMemory, false, CancellationToken.None));
+
+    protected override ValueTask<bool> CommitCoreAsync(CancellationToken cancellationToken) => publish(_bytes!.WrittenMemory, true, cancellationToken);
 
     protected override void Abort() => Free();
 

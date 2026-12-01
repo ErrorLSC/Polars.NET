@@ -2,6 +2,7 @@ using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Exceptions;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Delta;
 
@@ -14,26 +15,44 @@ internal static class DeltaKernelHistory
     /// <summary>Brings the table back to a version, or to the version current at a time.</summary>
     public static RestoreResult Restore(
         string tablePath, long? version = null, DateTimeOffset? timestamp = null, bool ignoreMissingFiles = false,
-        bool protocolDowngradeAllowed = false, CloudArgs? cloud = null)
+        bool protocolDowngradeAllowed = false, CloudArgs? cloud = null) =>
+        DualMode.Sync(RestoreAsync(tablePath, version, timestamp, ignoreMissingFiles, protocolDowngradeAllowed, cloud, async: false, default));
+
+    /// <inheritdoc cref="Restore"/>
+    public static async ValueTask<RestoreResult> RestoreAsync(
+        string tablePath, long? version, DateTimeOffset? timestamp, bool ignoreMissingFiles, bool protocolDowngradeAllowed, CloudArgs? cloud,
+        bool async, CancellationToken cancellationToken)
     {
         if (version.HasValue == timestamp.HasValue) throw new ArgumentException("Give a version or a time to restore to, not both.");
-        using DmlTable table = DmlTable.Open(tablePath, cloud);
-        Snapshot target = version is long v
-            ? Snapshot.Load(table.FileSystem, v)
-            : Snapshot.LoadAsOf(table.FileSystem, timestamp!.Value);
-        RestoreResult result = Kaminari.Seseragi.Lakehouse.Delta.Restore.Run(
-            table.FileSystem, table.Snapshot, target, ignoreMissingFiles, protocolDowngradeAllowed);
-        if (result.Version is long committed) DeltaKernelWrite.TryCheckpoint(table.FileSystem, tablePath, committed, cloud);
-        return result;
+        DmlTable table = await DmlTable.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Snapshot target = version is long v
+                ? await Snapshot.LoadAsync(table.FileSystem, v, async, cancellationToken).ConfigureAwait(false)
+                : await Snapshot.LoadAsOfAsync(table.FileSystem, timestamp!.Value, async, cancellationToken).ConfigureAwait(false);
+            RestoreResult result = await Kaminari.Seseragi.Lakehouse.Delta.Restore.RunAsync(
+                table.FileSystem, table.Snapshot, target, ignoreMissingFiles, protocolDowngradeAllowed, null, async, cancellationToken).ConfigureAwait(false);
+            if (result.Version is long committed)
+                await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, committed, cloud, async).ConfigureAwait(false);
+            return result;
+        }
+        finally
+        {
+            await table.CloseAsync(async).ConfigureAwait(false);
+        }
     }
 
     /// <summary>The newest <paramref name="limit"/> commits (0: all), newest first.</summary>
-    public static List<HistoryEntry> Read(string tablePath, int limit = 0, CloudArgs? cloud = null)
+    public static List<HistoryEntry> Read(string tablePath, int limit = 0, CloudArgs? cloud = null) =>
+        DualMode.Sync(ReadAsync(tablePath, limit, cloud, async: false, default));
+
+    /// <inheritdoc cref="Read"/>
+    public static async ValueTask<List<HistoryEntry>> ReadAsync(string tablePath, int limit, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         var (fileSystem, root) = TableStorage.Open(tablePath, cloud);
         try
         {
-            return History.Read(fileSystem, limit);
+            return await History.ReadAsync(fileSystem, limit, async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {

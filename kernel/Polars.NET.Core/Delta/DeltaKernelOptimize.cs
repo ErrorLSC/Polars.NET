@@ -12,6 +12,8 @@ using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;
+using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Helpers;
 
 namespace Polars.NET.Core.Delta;
 
@@ -55,16 +57,52 @@ internal static class DeltaKernelOptimize
     public static DeltaOptimizeResult Optimize(
         string tablePath, long targetFileSize = 128L * 1024 * 1024, IReadOnlyDictionary<string, string?>? partitionFilters = null,
         string[]? zOrderColumns = null, CloudArgs? cloud = null, bool full = false, CubeSizes? cubeSizes = null) =>
-        // Retried as a whole on a commit conflict (the files to compact are chosen anew).
-        ConflictRetry.Run(() => OptimizeOnce(tablePath, targetFileSize, partitionFilters, zOrderColumns, cloud, full, cubeSizes ?? CubeSizes.Default));
+        DualMode.Sync(OptimizeAsync(tablePath, targetFileSize, partitionFilters, zOrderColumns, cloud, full, cubeSizes, async: false, default));
 
-    private static DeltaOptimizeResult OptimizeOnce(
-        string tablePath, long targetFileSize, IReadOnlyDictionary<string, string?>? partitionFilters,
-        string[]? zOrderColumns, CloudArgs? cloud, bool full, CubeSizes cubeSizes)
+    /// <inheritdoc cref="Optimize"/>
+    /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
+    /// <param name="cancellationToken">Cancels the optimize until its commit is sent (the files written are then deleted).</param>
+    public static ValueTask<DeltaOptimizeResult> OptimizeAsync(
+        string tablePath, long targetFileSize, IReadOnlyDictionary<string, string?>? partitionFilters, string[]? zOrderColumns, CloudArgs? cloud,
+        bool full, CubeSizes? cubeSizes, bool async, CancellationToken cancellationToken)
     {
         if (targetFileSize <= 0) throw new ArgumentOutOfRangeException(nameof(targetFileSize), "The target file size must be positive.");
         if (zOrderColumns is { Length: 0 }) zOrderColumns = null;
-        using DmlTable table = DmlTable.Open(tablePath, cloud);
+        CubeSizes cubes = cubeSizes ?? CubeSizes.Default;
+        // Retried as a whole on a commit conflict (the files to compact are chosen anew).
+        return ConflictRetry.RunAsync(
+            (a, ct) => RunAsync(tablePath, cloud, table => PlanOptimize(table, targetFileSize, partitionFilters, zOrderColumns, full, cubes, ct), a, ct),
+            async, cancellationToken);
+    }
+
+    /// <summary>A commit planned: the transaction, the files it removes and adds, and how many files were considered.</summary>
+    private sealed record Pending(Transaction Transaction, DmlPlan Plan, int ConsideredFiles);
+
+    /// <summary>
+    /// Opens the table, runs the engine's part (<paramref name="prepare"/>: null when there is nothing to do) and commits
+    /// what it planned; the table closed whatever happens (its files deleted again unless committed).
+    /// </summary>
+    private static async ValueTask<DeltaOptimizeResult> RunAsync(
+        string tablePath, CloudArgs? cloud, Func<DmlTable, Pending?> prepare, bool async, CancellationToken cancellationToken)
+    {
+        DmlTable table = await DmlTable.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            Pending? pending = await EngineWork.RunAsync(_ => prepare(table), async, cancellationToken).ConfigureAwait(false);
+            return pending is null
+                ? new DeltaOptimizeResult(null, 0, 0, 0, 0, 0)
+                : await CommitAsync(table, tablePath, pending, cloud, async, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            await table.CloseAsync(async).ConfigureAwait(false);
+        }
+    }
+
+    private static Pending? PlanOptimize(
+        DmlTable table, long targetFileSize, IReadOnlyDictionary<string, string?>? partitionFilters, string[]? zOrderColumns, bool full,
+        CubeSizes cubeSizes, CancellationToken cancellationToken)
+    {
         Snapshot snapshot = table.Snapshot;
         if (Clustering.PhysicalColumns(snapshot.DomainMetadata) is { Count: > 0 } clustering)
         {
@@ -72,7 +110,7 @@ internal static class DeltaKernelOptimize
                 throw new DeltaException(
                     $"OPTIMIZE for a Delta table with clustering cannot specify ZORDER BY. Please remove ZORDER BY ({string.Join(", ", zOrderColumns)}).");
             if (partitionFilters is { Count: > 0 }) PartitionFilters(snapshot, partitionFilters); // no partitions: always refused
-            return Cluster(table, tablePath, Clustering.Fields(snapshot.Schema, clustering), targetFileSize, full, cubeSizes, cloud);
+            return Cluster(table, Clustering.Fields(snapshot.Schema, clustering), targetFileSize, full, cubeSizes, cancellationToken);
         }
         if (full) throw new DeltaException("OPTIMIZE FULL is only supported for clustered tables.");
         List<(string Column, string? Value)> filters = PartitionFilters(snapshot, partitionFilters);
@@ -84,11 +122,11 @@ internal static class DeltaKernelOptimize
         List<List<AddAction>> bins = zOrderColumns is null
             ? [.. partitions.SelectMany(files => CompactionBins(files, targetFileSize))]
             : partitions; // Z-ordering rewrites every file of a chosen partition
-        if (bins.Count == 0) return new DeltaOptimizeResult(null, 0, 0, 0, 0, 0);
+        if (bins.Count == 0) return null;
 
         var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         foreach (List<AddAction> bin in bins)
-            Rewrite(table, bin, zOrderColumns, targetFileSize, plan);
+            Rewrite(table, bin, zOrderColumns, targetFileSize, plan, cancellationToken);
 
         var transaction = Transaction.Start(table.FileSystem, snapshot, "OPTIMIZE");
         // Rewriting reads the files: a concurrent change to one of them is a conflict; new files are not.
@@ -97,12 +135,14 @@ internal static class DeltaKernelOptimize
             .WithParameter("zOrderBy", JsonText.StringArray(zOrderColumns ?? []))
             .WithParameter("clusterBy", "[]")
             .WithParameter("auto", false);
-        return Commit(table, tablePath, transaction, plan, partitions.Sum(p => p.Count), cloud);
+        return new Pending(transaction, plan, partitions.Sum(p => p.Count));
     }
 
     /// <summary>Commits an optimize's plan with Spark's metrics, then a checkpoint when due.</summary>
-    private static DeltaOptimizeResult Commit(DmlTable table, string tablePath, Transaction transaction, DmlPlan plan, int consideredFiles, CloudArgs? cloud)
+    private static async ValueTask<DeltaOptimizeResult> CommitAsync(
+        DmlTable table, string tablePath, Pending pending, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
+        (Transaction transaction, DmlPlan plan, int consideredFiles) = pending;
         foreach (RemoveAction remove in plan.Removes) transaction.Add(remove);
         foreach (AddAction add in plan.Adds) transaction.Add(add);
         long removedBytes = plan.Removes.Sum(r => r.Size ?? 0), addedBytes = plan.Adds.Sum(a => a.Size);
@@ -123,8 +163,8 @@ internal static class DeltaKernelOptimize
                        .WithMetric("p75FileSize", Percentile(0.75));
         }
 
-        long version = transaction.Commit();
-        DeltaKernelWrite.TryCheckpoint(table.FileSystem, tablePath, version, cloud);
+        long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
+        await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, version, cloud, async).ConfigureAwait(false);
         return new DeltaOptimizeResult(version, plan.Removes.Count, plan.Adds.Count, removedBytes, addedBytes, vectorsRemoved);
     }
 
@@ -196,36 +236,49 @@ internal static class DeltaKernelOptimize
     internal static DeltaOptimizeResult? Reorg(
         string tablePath, CloudArgs? cloud, Func<DmlTable, IReadOnlyList<AddAction>> choose, long targetFileSize = 128L * 1024 * 1024,
         string predicate = "[]") =>
-        ConflictRetry.Run(() =>
+        DualMode.Sync(ReorgAsync(tablePath, cloud, choose, targetFileSize, predicate, async: false, default));
+
+    /// <inheritdoc cref="Reorg"/>
+    internal static async ValueTask<DeltaOptimizeResult?> ReorgAsync(
+        string tablePath, CloudArgs? cloud, Func<DmlTable, IReadOnlyList<AddAction>> choose, long targetFileSize, string predicate, bool async,
+        CancellationToken cancellationToken)
+    {
+        // Its own table and rollback: the files it writes are deleted again only if its own commit fails.
+        DeltaOptimizeResult result = await ConflictRetry.RunAsync(
+            (a, ct) => RunAsync(tablePath, cloud, table => PlanReorg(table, choose, targetFileSize, predicate, ct), a, ct),
+            async, cancellationToken).ConfigureAwait(false);
+        return result.Version is null ? null : result;
+    }
+
+    private static Pending? PlanReorg(
+        DmlTable table, Func<DmlTable, IReadOnlyList<AddAction>> choose, long targetFileSize, string predicate, CancellationToken cancellationToken)
+    {
+        Snapshot snapshot = table.Snapshot;
+        IReadOnlyList<AddAction> files = choose(table);
+        if (files.Count == 0) return null;
+
+        var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        if (Clustering.PhysicalColumns(snapshot.DomainMetadata) is { Count: > 0 } clustering)
         {
-            // Its own table and rollback: the files it writes are deleted again only if its own commit fails.
-            using DmlTable table = DmlTable.Open(tablePath, cloud);
-            Snapshot snapshot = table.Snapshot;
-            IReadOnlyList<AddAction> files = choose(table);
-            if (files.Count == 0) return (DeltaOptimizeResult?)null;
+            // On a clustered table Spark rewrites through clustering: the files become new cubes of the
+            // current clustering columns.
+            List<StructField[]> columns = Clustering.Fields(snapshot.Schema, clustering);
+            string cubeColumns = JsonText.StringArray([.. columns.Select(Clustering.LogicalName)]);
+            foreach (List<AddAction> cube in CubeBins([.. files], CubeSizes.Default))
+                ClusterCube(table, cube, columns, targetFileSize, cubeColumns, plan, cancellationToken);
+            foreach (AddAction file in files) plan.Remove(file, dataChange: false);
+        }
+        else
+        {
+            foreach (List<AddAction> bin in ByPartition(snapshot, files).SelectMany(p => Pack(p, targetFileSize)))
+                Rewrite(table, bin, null, targetFileSize, plan, cancellationToken);
+        }
 
-            var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            if (Clustering.PhysicalColumns(snapshot.DomainMetadata) is { Count: > 0 } clustering)
-            {
-                // On a clustered table Spark rewrites through clustering: the files become new cubes of the
-                // current clustering columns.
-                List<StructField[]> columns = Clustering.Fields(snapshot.Schema, clustering);
-                string cubeColumns = JsonText.StringArray([.. columns.Select(Clustering.LogicalName)]);
-                foreach (List<AddAction> cube in CubeBins([.. files], CubeSizes.Default))
-                    ClusterCube(table, cube, columns, targetFileSize, cubeColumns, plan);
-                foreach (AddAction file in files) plan.Remove(file, dataChange: false);
-            }
-            else
-            {
-                foreach (List<AddAction> bin in ByPartition(snapshot, files).SelectMany(p => Pack(p, targetFileSize)))
-                    Rewrite(table, bin, null, targetFileSize, plan);
-            }
-
-            var transaction = Transaction.Start(table.FileSystem, snapshot, "REORG");
-            transaction.ReadFiles(files);
-            transaction.WithParameter("predicate", predicate).WithParameter("applyPurge", true);
-            return Commit(table, tablePath, transaction, plan, files.Count, cloud);
-        });
+        var transaction = Transaction.Start(table.FileSystem, snapshot, "REORG");
+        transaction.ReadFiles(files);
+        transaction.WithParameter("predicate", predicate).WithParameter("applyPurge", true);
+        return new Pending(transaction, plan, files.Count);
+    }
 
     /// <summary>
     /// Spark's <c>REORG TABLE … APPLY (PURGE)</c>: rewrites the files with deletion vectors and the files that still
@@ -237,14 +290,19 @@ internal static class DeltaKernelOptimize
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
     /// <param name="partitionFilters">Only partitions whose partition columns have these values (text as in the log;
     /// null: the column is null), as Spark's <c>REORG TABLE … WHERE</c>; null or empty: the whole table.</param>
-    internal static DeltaOptimizeResult? Purge(string tablePath, CloudArgs? cloud, IReadOnlyDictionary<string, string?>? partitionFilters = null)
+    internal static DeltaOptimizeResult? Purge(string tablePath, CloudArgs? cloud, IReadOnlyDictionary<string, string?>? partitionFilters = null) =>
+        DualMode.Sync(PurgeAsync(tablePath, cloud, partitionFilters, async: false, default));
+
+    /// <inheritdoc cref="Purge"/>
+    internal static ValueTask<DeltaOptimizeResult?> PurgeAsync(
+        string tablePath, CloudArgs? cloud, IReadOnlyDictionary<string, string?>? partitionFilters, bool async, CancellationToken cancellationToken)
     {
-        if (partitionFilters is not { Count: > 0 }) return Reorg(tablePath, cloud, PurgeFiles);
-        return Reorg(tablePath, cloud, table =>
+        if (partitionFilters is not { Count: > 0 }) return ReorgAsync(tablePath, cloud, PurgeFiles, 128L * 1024 * 1024, "[]", async, cancellationToken);
+        return ReorgAsync(tablePath, cloud, table =>
         {
             List<(string Column, string? Value)> filters = PartitionFilters(table.Snapshot, partitionFilters);
             return [.. PurgeFiles(table).Where(file => InPartitions(table.Snapshot, file, filters))];
-        }, predicate: WherePredicate(partitionFilters));
+        }, 128L * 1024 * 1024, WherePredicate(partitionFilters), async, cancellationToken);
     }
 
     /// <summary>
@@ -293,7 +351,7 @@ internal static class DeltaKernelOptimize
     }
 
     /// <summary>Replaces the files of a bin (all of one partition) with files holding their live rows.</summary>
-    private static void Rewrite(DmlTable table, List<AddAction> bin, string[]? zOrderColumns, long target, DmlPlan plan)
+    private static void Rewrite(DmlTable table, List<AddAction> bin, string[]? zOrderColumns, long target, DmlPlan plan, CancellationToken cancellationToken)
     {
         StructType schema = table.Snapshot.Schema;
         LazyFrameHandle rows = DmlTable.Concat([.. bin.Select(f => table.ScanFile(f))])!;
@@ -309,7 +367,8 @@ internal static class DeltaKernelOptimize
             long files = Math.Max(1, (inputBytes + target - 1) / target);
             maxRows = (ulong)Math.Max(1, (height + files - 1) / files);
         }
-        foreach (AddAction add in DeltaKernelWrite.WriteFiles(table, rows, schema, plan.Now, checkNotNull: false, maxRows, approxBytesPerFile: 0))
+        foreach (AddAction add in DeltaKernelWrite.WriteFiles(table, rows, schema, plan.Now, checkNotNull: false, maxRows, approxBytesPerFile: 0,
+                     cancellationToken: cancellationToken))
             plan.Adds.Add(Rearranged(add));
         foreach (AddAction file in bin) plan.Remove(file, dataChange: false);
     }
@@ -345,8 +404,8 @@ internal static class DeltaKernelOptimize
     /// no commit. In Spark's order (new files, then by cube id) the files are packed into cubes of about
     /// <see cref="CubeSizes.Target"/>, each clustered on its own; one commit for all.
     /// </summary>
-    private static DeltaOptimizeResult Cluster(
-        DmlTable table, string tablePath, List<StructField[]> columns, long target, bool full, CubeSizes cubeSizes, CloudArgs? cloud)
+    private static Pending? Cluster(
+        DmlTable table, List<StructField[]> columns, long target, bool full, CubeSizes cubeSizes, CancellationToken cancellationToken)
     {
         Snapshot snapshot = table.Snapshot;
         string[] names = [.. columns.Select(Clustering.LogicalName)];
@@ -367,11 +426,11 @@ internal static class DeltaKernelOptimize
             : [];
         // A single cube alone is left as it is (Spark's filterOutSingleZCubes); two small ones are merged.
         if (fresh.Count == 0 && stale.Count == 0 && smallCubes.Select(CubeId).Distinct().Count() <= 1)
-            return new DeltaOptimizeResult(null, 0, 0, 0, 0, 0);
+            return null;
         List<AddAction> files = [.. fresh, .. smallCubes, .. stale];
 
         var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        foreach (List<AddAction> cube in CubeBins(files, cubeSizes)) ClusterCube(table, cube, columns, target, cubeColumns, plan);
+        foreach (List<AddAction> cube in CubeBins(files, cubeSizes)) ClusterCube(table, cube, columns, target, cubeColumns, plan, cancellationToken);
         foreach (AddAction file in files) plan.Remove(file, dataChange: false);
 
         var transaction = Transaction.Start(table.FileSystem, snapshot, "OPTIMIZE");
@@ -382,7 +441,7 @@ internal static class DeltaKernelOptimize
                    .WithParameter("auto", false)
                    .WithParameter("isFull", full)
                    .WithParameter("zOrderBy", "[]");
-        return Commit(table, tablePath, transaction, plan, files.Count, cloud);
+        return new Pending(transaction, plan, files.Count);
     }
 
     /// <summary>
@@ -414,7 +473,7 @@ internal static class DeltaKernelOptimize
     /// besides the sample; nothing is collected but the sample.
     /// </summary>
     private static void ClusterCube(
-        DmlTable table, List<AddAction> files, List<StructField[]> columns, long target, string cubeColumns, DmlPlan plan)
+        DmlTable table, List<AddAction> files, List<StructField[]> columns, long target, string cubeColumns, DmlPlan plan, CancellationToken cancellationToken)
     {
         long totalRows = files.Sum(f => Math.Max(0, (f.ParsedStats?.NumRecords ?? 0) - (f.DeletionVector?.Cardinality ?? 0)));
         long totalBytes = files.Sum(f => f.Size);
@@ -456,7 +515,8 @@ internal static class DeltaKernelOptimize
             [Clustering.CubeColumnsTag] = cubeColumns,
         };
         foreach (AddAction add in DeltaKernelWrite.WriteFiles(
-                     table, bucketed, table.Snapshot.Schema, plan.Now, checkNotNull: false, maxRows, approxBytesPerFile: 0, bucketColumn: BucketColumn))
+                     table, bucketed, table.Snapshot.Schema, plan.Now, checkNotNull: false, maxRows, approxBytesPerFile: 0, bucketColumn: BucketColumn,
+                     cancellationToken: cancellationToken))
             plan.Adds.Add(Rearranged(add, tags, Clustering.Provider));
     }
 

@@ -31,19 +31,21 @@ internal sealed class PathTarget(IWritableFileSystem fileSystem, PathTable table
 
     public TableMetadata Metadata => _current.Metadata;
 
-    public bool TryCommit(Snapshot snapshot)
+    public async ValueTask<bool> TryCommitAsync(Snapshot snapshot, bool async)
     {
         TableMetadata now = _current.Metadata;
         string previous = $"{now.Location.TrimEnd('/')}/{PathTables.MetadataPath(_current.Version)}";
         using NativeBufferWriter json = MetadataJson.Commit(_current.Text, new SnapshotCommit(snapshot, previous, now.LastUpdatedMs), PreviousVersionsMax(now));
-        if (!fileSystem.TryCreate(PathTables.MetadataPath(_current.Version + 1), json.WrittenMemory)) return false;
-        PathTables.WriteHint(fileSystem, _current.Version + 1);
+        if (!await fileSystem.TryCreateAsync(PathTables.MetadataPath(_current.Version + 1), json.WrittenMemory, async, CancellationToken.None).ConfigureAwait(false))
+            return false;
+        await PathTables.WriteHintAsync(fileSystem, _current.Version + 1, async, CancellationToken.None).ConfigureAwait(false);
         return true;
     }
 
-    public void Refresh()
+    public async ValueTask RefreshAsync(bool async, CancellationToken cancellationToken)
     {
-        PathTable again = PathTables.Load(fileSystem, location) ?? throw new IcebergException($"The table at {location} is gone.");
+        PathTable again = await PathTables.LoadAsync(fileSystem, location, async, cancellationToken).ConfigureAwait(false)
+                          ?? throw new IcebergException($"The table at {location} is gone.");
         if (!ReferenceEquals(_current, _given)) _current.Dispose();
         _current = again;
     }

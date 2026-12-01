@@ -4,6 +4,8 @@ using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Skipping;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;
+using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Helpers;
 
 namespace Polars.NET.Core.Delta;
 
@@ -33,12 +35,21 @@ internal static class DeltaKernelDelete
     /// <param name="fileFilter">Optional: a predicate that every deleted row satisfies, used to leave out files that
     /// hold none (and to narrow what counts as a conflicting concurrent write). It does not choose rows.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static DeltaDeleteResult Delete(string tablePath, ExprHandle? predicate, Predicate? fileFilter = null, CloudArgs? cloud = null)
+    public static DeltaDeleteResult Delete(string tablePath, ExprHandle? predicate, Predicate? fileFilter = null, CloudArgs? cloud = null) =>
+        DualMode.Sync(DeleteAsync(tablePath, predicate, fileFilter, cloud, async: false, default));
+
+    /// <inheritdoc cref="Delete"/>
+    /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
+    /// <param name="cancellationToken">Cancels the delete until its commit is sent (the files written are then deleted).</param>
+    public static async ValueTask<DeltaDeleteResult> DeleteAsync(
+        string tablePath, ExprHandle? predicate, Predicate? fileFilter, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         // Retried as a whole on a commit conflict, each attempt with its own copy of the predicate.
         try
         {
-            return ConflictRetry.Run(() => DeleteOnce(tablePath, predicate is null ? null : PolarsWrapper.CloneExpr(predicate), fileFilter, cloud));
+            return await ConflictRetry.RunAsync(
+                (a, ct) => DeleteOnceAsync(tablePath, predicate is null ? null : PolarsWrapper.CloneExpr(predicate), fileFilter, cloud, a, ct),
+                async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -46,57 +57,69 @@ internal static class DeltaKernelDelete
         }
     }
 
-    private static DeltaDeleteResult DeleteOnce(string tablePath, ExprHandle? predicate, Predicate? fileFilter, CloudArgs? cloud)
+    private static async ValueTask<DeltaDeleteResult> DeleteOnceAsync(
+        string tablePath, ExprHandle? predicate, Predicate? fileFilter, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
+        DmlTable? opened = null;
         try
         {
             if (predicate is null && fileFilter is not null)
                 throw new ArgumentException("A file filter narrows a predicate; without a predicate every row is deleted.", nameof(fileFilter));
 
-            using DmlTable table = DmlTable.Open(tablePath, cloud);
-            Snapshot snapshot = table.Snapshot;
-            IReadOnlyList<AddAction> candidates = fileFilter is null ? snapshot.Files : snapshot.FilesMatching(fileFilter);
+            DmlTable table = opened = await DmlTable.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
+            (Transaction transaction, DmlPlan plan, long deleted)? planned = await EngineWork.RunAsync(Prepare, async, cancellationToken).ConfigureAwait(false);
+            if (planned is not var (transaction, plan, deleted)) return new DeltaDeleteResult(null, 0, 0, 0, 0, 0, 0);
 
-            var transaction = Transaction.Start(table.FileSystem, snapshot, "DELETE");
-            transaction.ReadPredicate(fileFilter).ReadFiles(candidates);
-            string predicateText = predicate is null ? "true" : PolarsWrapper.ExprToString(predicate);
-            transaction.WithParameter("predicate", JsonText.StringArray([predicateText]));
-
-            var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            long deleted = 0;
-            if (predicate is null)
-            {
-                // Every row: remove every file. The change data feed derives the deleted rows from the removes.
-                foreach (AddAction file in candidates)
-                {
-                    plan.Remove(file);
-                    deleted += table.LiveRows(file);
-                }
-            }
-            else
-            {
-                using RowsByFile hits = table.MatchingRows(candidates, predicate);
-                predicate = null; // consumed
-                deleted = hits.TotalRows;
-                PlanFiles(table, candidates, hits, plan);
-            }
-
-            if (plan.IsEmpty) return new DeltaDeleteResult(null, 0, 0, 0, 0, 0, 0);
-
-            plan.AddTo(transaction);
-            transaction.WithMetric("numDeletedRows", deleted);
-            long version = transaction.Commit();
-            DeltaKernelWrite.TryCheckpoint(table.FileSystem, tablePath, version, cloud);
+            long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
+            await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, version, cloud, async).ConfigureAwait(false);
             return new DeltaDeleteResult(
                 version, deleted, plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, plan.Rewritten, plan.ChangeFiles.Count);
+
+            // The engine's part: the matching rows found and the files planned (rewrites written); null when no row matches.
+            (Transaction, DmlPlan, long)? Prepare(CancellationToken token)
+            {
+                Snapshot snapshot = table.Snapshot;
+                IReadOnlyList<AddAction> candidates = fileFilter is null ? snapshot.Files : snapshot.FilesMatching(fileFilter);
+
+                var transaction = Transaction.Start(table.FileSystem, snapshot, "DELETE");
+                transaction.ReadPredicate(fileFilter).ReadFiles(candidates);
+                string predicateText = predicate is null ? "true" : PolarsWrapper.ExprToString(predicate);
+                transaction.WithParameter("predicate", JsonText.StringArray([predicateText]));
+
+                var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                long deleted = 0;
+                if (predicate is null)
+                {
+                    // Every row: remove every file. The change data feed derives the deleted rows from the removes.
+                    foreach (AddAction file in candidates)
+                    {
+                        plan.Remove(file);
+                        deleted += table.LiveRows(file);
+                    }
+                }
+                else
+                {
+                    using RowsByFile hits = table.MatchingRows(candidates, predicate);
+                    predicate = null; // consumed
+                    deleted = hits.TotalRows;
+                    PlanFiles(table, candidates, hits, plan, token);
+                }
+
+                if (plan.IsEmpty) return null;
+
+                plan.AddTo(transaction);
+                transaction.WithMetric("numDeletedRows", deleted);
+                return (transaction, plan, deleted);
+            }
         }
         finally
         {
             predicate?.Dispose();
+            if (opened is not null) await opened.CloseAsync(async).ConfigureAwait(false);
         }
     }
 
-    private static void PlanFiles(DmlTable table, IReadOnlyList<AddAction> candidates, RowsByFile hits, DmlPlan plan)
+    private static void PlanFiles(DmlTable table, IReadOnlyList<AddAction> candidates, RowsByFile hits, DmlPlan plan, CancellationToken cancellationToken)
     {
         Snapshot snapshot = table.Snapshot;
         bool useVectors = table.DeletionVectorsEnabled;
@@ -134,12 +157,13 @@ internal static class DeltaKernelDelete
             LazyFrameHandle? kept = DmlTable.Concat(keptFrames);
             if (kept is not null)
                 // The rows a DELETE keeps are not checked against the constraints (as Spark).
-                plan.Adds.AddRange(DeltaKernelWrite.WriteFiles(table, kept, snapshot.Schema, plan.Now, checkNotNull: false, checkConstraints: false));
+                plan.Adds.AddRange(DeltaKernelWrite.WriteFiles(table, kept, snapshot.Schema, plan.Now, checkNotNull: false, checkConstraints: false,
+                    cancellationToken: cancellationToken));
 
             // On a table with the change data feed, every deleted row is written as change data.
             LazyFrameHandle? all = DmlTable.Concat(deletedFrames);
             if (all is not null)
-                plan.ChangeFiles.AddRange(DeltaKernelWrite.WriteChangeFiles(table, DmlTable.WithChangeType(all, "delete"), snapshot.Schema));
+                plan.ChangeFiles.AddRange(DeltaKernelWrite.WriteChangeFiles(table, DmlTable.WithChangeType(all, "delete"), snapshot.Schema, cancellationToken));
         }
         finally
         {

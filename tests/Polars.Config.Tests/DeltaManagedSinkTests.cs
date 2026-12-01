@@ -610,14 +610,24 @@ public sealed class DeltaManagedSinkTests : IDisposable
     {
         private readonly Kaminari.Seseragi.Lakehouse.Engine.LocalFileSystem _disk = new(root);
 
-        public IReadOnlyList<Kaminari.Seseragi.Lakehouse.Engine.FileEntry> List(string directory, string? startFrom = null) => _disk.List(directory, startFrom);
-        public bool TryReadAll(string path, System.Buffers.IBufferWriter<byte> into) => _disk.TryReadAll(path, into);
-        public int ReadRange(string path, long offset, Span<byte> destination) => _disk.ReadRange(path, offset, destination);
-        public bool TryCreate(string path, ReadOnlyMemory<byte> content) =>
-            refused is not null && path.Contains(refused, StringComparison.Ordinal) ? throw new IOException($"Refused to create {path}.") : _disk.TryCreate(path, content);
-        public void Overwrite(string path, ReadOnlyMemory<byte> content) => _disk.Overwrite(path, content);
-        public bool Delete(string path) => _disk.Delete(path);
-        public IReadOnlyList<Kaminari.Seseragi.Lakehouse.Engine.FileEntry> ListAll(string directory) => _disk.ListAll(directory);
+        public ValueTask<IReadOnlyList<Kaminari.Seseragi.Lakehouse.Engine.FileEntry>> ListAsync(string directory, string? startFrom, bool async,
+            CancellationToken cancellationToken) =>
+            _disk.ListAsync(directory, startFrom, async, cancellationToken);
+        public ValueTask<bool> TryReadAllAsync(string path, System.Buffers.IBufferWriter<byte> into, bool async, CancellationToken cancellationToken) =>
+            _disk.TryReadAllAsync(path, into, async, cancellationToken);
+        public ValueTask<Kaminari.Seseragi.Lakehouse.Engine.FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version,
+            bool async, CancellationToken cancellationToken) =>
+            _disk.ReadRangeAsync(path, offset, destination, version, async, cancellationToken);
+        public ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken) =>
+            refused is not null && path.Contains(refused, StringComparison.Ordinal)
+                ? throw new IOException($"Refused to create {path}.")
+                : _disk.TryCreateAsync(path, content, async, cancellationToken);
+        public ValueTask OverwriteAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken) =>
+            _disk.OverwriteAsync(path, content, async, cancellationToken);
+        public ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken) => _disk.DeleteAsync(path, async, cancellationToken);
+        public ValueTask<IReadOnlyList<Kaminari.Seseragi.Lakehouse.Engine.FileEntry>> ListAllAsync(string directory, bool async,
+            CancellationToken cancellationToken) =>
+            _disk.ListAllAsync(directory, async, cancellationToken);
     }
 
     [Fact]

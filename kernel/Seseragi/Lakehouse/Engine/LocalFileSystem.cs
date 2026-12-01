@@ -4,7 +4,10 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Kaminari.Seseragi.Lakehouse.Engine;
 
-/// <summary>A table on the local disk.</summary>
+/// <summary>
+/// A table on the local disk. Reads and writes are done on the calling thread in both modes (the runtime's
+/// asynchronous file access on Linux is the thread pool's blocking calls, and local reads do not wait on a network).
+/// </summary>
 public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
 {
     private readonly string _root;
@@ -35,7 +38,13 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     }
 
     /// <inheritdoc/>
-    public IReadOnlyList<FileEntry> List(string directory, string? startFrom = null)
+    public ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return ValueTask.FromResult(List(directory, startFrom));
+    }
+
+    private IReadOnlyList<FileEntry> List(string directory, string? startFrom)
     {
         var dir = new DirectoryInfo(Resolve(directory));
         if (!dir.Exists) return [];
@@ -59,7 +68,13 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     }
 
     /// <inheritdoc/>
-    public bool TryReadAll(string path, IBufferWriter<byte> into)
+    public ValueTask<bool> TryReadAllAsync(string path, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return ValueTask.FromResult(TryReadAll(path, into));
+    }
+
+    private bool TryReadAll(string path, IBufferWriter<byte> into)
     {
         ArgumentNullException.ThrowIfNull(into);
         SafeFileHandle file;
@@ -92,7 +107,13 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     public bool CanReadTails => true;
 
     /// <inheritdoc/>
-    public FileTail? ReadTail(string path, int length)
+    public ValueTask<FileTail?> ReadTailAsync(string path, int length, bool async, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return ValueTask.FromResult(ReadTail(path, length));
+    }
+
+    private FileTail? ReadTail(string path, int length)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
         try
@@ -116,7 +137,14 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     }
 
     /// <inheritdoc/>
-    public int ReadRange(string path, long offset, Span<byte> destination)
+    public ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return ValueTask.FromResult(ReadRange(path, offset, destination.Span) is var read and >= 0 ? new FileRead(read, null) : (FileRead?)null);
+    }
+
+    private int ReadRange(string path, long offset, Span<byte> destination)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
         SafeFileHandle file;
@@ -142,10 +170,11 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     }
 
     /// <inheritdoc/>
-    public bool TryCreate(string path, ReadOnlyMemory<byte> content)
+    public ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         string target = Resolve(path);
-        return LocalFileWrites.Publish(LocalFileWrites.WriteTemp(target, content), target, createOnly: true);
+        return ValueTask.FromResult(LocalFileWrites.Publish(LocalFileWrites.WriteTemp(target, content), target, createOnly: true));
     }
 
     /// <inheritdoc/>
@@ -153,7 +182,13 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     public FileWriteStream OpenWrite(string path, bool createOnly) => LocalFileWrites.OpenWrite(Resolve(path), createOnly);
 
     /// <inheritdoc/>
-    public IReadOnlyList<FileEntry> ListAll(string directory)
+    public ValueTask<IReadOnlyList<FileEntry>> ListAllAsync(string directory, bool async, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return ValueTask.FromResult(ListAll(directory));
+    }
+
+    private IReadOnlyList<FileEntry> ListAll(string directory)
     {
         var dir = new DirectoryInfo(Resolve(directory));
         if (!dir.Exists) return [];
@@ -206,19 +241,22 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     }
 
     /// <inheritdoc/>
-    public bool Delete(string path)
+    public ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         string target = Resolve(path);
-        if (!File.Exists(target)) return false;
+        if (!File.Exists(target)) return ValueTask.FromResult(false);
         File.Delete(target);
-        return true;
+        return ValueTask.FromResult(true);
     }
 
     /// <inheritdoc/>
-    public void Overwrite(string path, ReadOnlyMemory<byte> content)
+    public ValueTask OverwriteAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         string target = Resolve(path);
         LocalFileWrites.Publish(LocalFileWrites.WriteTemp(target, content), target, createOnly: false);
+        return ValueTask.CompletedTask;
     }
 
 }

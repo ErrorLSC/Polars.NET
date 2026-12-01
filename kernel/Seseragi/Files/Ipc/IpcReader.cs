@@ -64,7 +64,7 @@ public sealed class IpcReader : IDisposable
     /// row counts (once per reader).
     /// </summary>
     /// <exception cref="IpcFormatException">The batch or a dictionary is damaged or invalid.</exception>
-    public RecordBatch ReadBatch(int index) => IpcIO.Sync(ReadOneAsync(index, false, default));
+    public RecordBatch ReadBatch(int index) => DualMode.Sync(ReadOneAsync(index, false, default));
 
     /// <inheritdoc cref="ReadBatch"/>
     public ValueTask<RecordBatch> ReadBatchAsync(int index, CancellationToken cancellationToken = default) => ReadOneAsync(index, true, cancellationToken);
@@ -132,9 +132,9 @@ public sealed class IpcReader : IDisposable
     private IEnumerable<RecordBatch> ReadSequential()
     {
         long left = _options.MaxRows ?? long.MaxValue, next = 0;
-        for (int i = 0; left > 0 && IpcIO.Sync(_file.HasBatchAsync(i, false, default)); i++)
+        for (int i = 0; left > 0 && DualMode.Sync(_file.HasBatchAsync(i, false, default)); i++)
         {
-            RecordBatch batch = _decoding.Deliver(IpcIO.Sync(ReadBatchCoreAsync(i, left, false, default)), ref next);
+            RecordBatch batch = _decoding.Deliver(DualMode.Sync(ReadBatchCoreAsync(i, left, false, default)), ref next);
             TrimDictionaries(i);
             if (Skip(batch)) continue;
             left -= batch.Length;
@@ -165,11 +165,11 @@ public sealed class IpcReader : IDisposable
     {
         long left = _options.MaxRows ?? long.MaxValue, next = 0;
         if (left == 0) yield break;
-        IpcIO.Sync(ReadDictionariesAsync(false, default));
+        DualMode.Sync(ReadDictionariesAsync(false, default));
         using OrderedWindow<IpcDecoded> window = Window(false, default);
         try
         {
-            for (int i = 0; left > 0 && IpcIO.Sync(Ahead(window, i, false, default)); i++)
+            for (int i = 0; left > 0 && DualMode.Sync(Ahead(window, i, false, default)); i++)
             {
                 RecordBatch batch = _decoding.Deliver(window.Take(i).GetAwaiter().GetResult(), ref next);
                 TrimDictionaries(i);

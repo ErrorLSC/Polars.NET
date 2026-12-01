@@ -286,9 +286,12 @@ public class CatalogManagedTests
         /// <summary>Runs once, when the next commit reaches the catalog (another writer winning the race).</summary>
         public Action? BeforeRatify { get; set; }
 
-        public CatalogLog GetLog() => new(_latest, [.. _ratified]);
+        public ValueTask<CatalogLog> GetLogAsync(bool async, CancellationToken cancellationToken) => ValueTask.FromResult(new CatalogLog(_latest, [.. _ratified]));
 
-        public CatalogCommitOutcome Ratify(CatalogCommit commit)
+        public ValueTask<CatalogCommitOutcome> RatifyAsync(CatalogCommit commit, bool async, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(Ratify(commit));
+
+        private CatalogCommitOutcome Ratify(CatalogCommit commit)
         {
             if (Failure is not null) throw Failure;
             if (BeforeRatify is { } race)
@@ -317,15 +320,11 @@ public class CatalogManagedTests
     }
 
     /// <summary>Storage on which publishing a commit file always fails.</summary>
-    private sealed class FailingPublishes(MemoryFileSystem inner) : IWritableFileSystem
+    private sealed class FailingPublishes(MemoryFileSystem inner) : ForwardingFileSystem(inner)
     {
-        public bool TryCreate(string path, ReadOnlyMemory<byte> content) =>
-            path.StartsWith("_delta_log/0", StringComparison.Ordinal) ? throw new IOException("publish failed") : inner.TryCreate(path, content);
-        public void Overwrite(string path, ReadOnlyMemory<byte> content) => inner.Overwrite(path, content);
-        public bool Delete(string path) => inner.Delete(path);
-        public IReadOnlyList<FileEntry> ListAll(string directory) => inner.ListAll(directory);
-        public IReadOnlyList<FileEntry> List(string directory, string? startFrom = null) => inner.List(directory, startFrom);
-        public bool TryReadAll(string path, System.Buffers.IBufferWriter<byte> into) => inner.TryReadAll(path, into);
-        public int ReadRange(string path, long offset, Span<byte> destination) => inner.ReadRange(path, offset, destination);
+        public override ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken) =>
+            path.StartsWith("_delta_log/0", StringComparison.Ordinal)
+                ? throw new IOException("publish failed")
+                : base.TryCreateAsync(path, content, async, cancellationToken);
     }
 }

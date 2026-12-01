@@ -76,7 +76,8 @@ public enum ObjectStoreBackend
 /// <summary>
 /// A table on an object store (or a local path). S3 locations are served by the managed clients
 /// (<see cref="CloudStorage"/>) when they implement the given settings; anything else goes through the native store
-/// the engine itself uses, with the same credentials and retry settings.
+/// the engine itself uses, with the same credentials and retry settings. The native store has blocking calls only:
+/// through it, asynchronous calls complete on the calling thread too.
 /// </summary>
 public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, IDisposable
 {
@@ -152,13 +153,14 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
         TimeSpan.FromMilliseconds(cloud.RetryMaxBackoffMs));
 
     /// <inheritdoc/>
-    public IReadOnlyList<FileEntry> List(string directory, string? startFrom = null)
+    public ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken)
     {
-        if (_managed is not null) return _managed.List(directory, startFrom);
+        if (_managed is not null) return _managed.ListAsync(directory, startFrom, async, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         NativeBindings.pl_storage_list(_handle!, directory, startFrom, out FfiBuffer raw);
         byte[] bytes = NativeBuffer.TakeToArray(raw);
         ErrorHelper.CheckVoid();
-        return Parse(bytes, directory);
+        return ValueTask.FromResult<IReadOnlyList<FileEntry>>(Parse(bytes, directory));
     }
 
     /// <summary>Entries from the native listing text: <c>path TAB size TAB milliseconds</c> per line, paths relative to <paramref name="directory"/>.</summary>
@@ -185,40 +187,43 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
     }
 
     /// <inheritdoc/>
-    public IReadOnlyList<FileEntry> ListAll(string directory)
+    public ValueTask<IReadOnlyList<FileEntry>> ListAllAsync(string directory, bool async, CancellationToken cancellationToken)
     {
-        if (_managed is not null) return _managed.ListAll(directory);
+        if (_managed is not null) return _managed.ListAllAsync(directory, async, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         NativeBindings.pl_storage_list_all(_handle!, directory, out FfiBuffer raw);
         byte[] bytes = NativeBuffer.TakeToArray(raw);
         ErrorHelper.CheckVoid();
-        return Parse(bytes, directory);
+        return ValueTask.FromResult<IReadOnlyList<FileEntry>>(Parse(bytes, directory));
     }
 
     /// <inheritdoc/>
-    public bool TryReadAll(string path, IBufferWriter<byte> into)
+    public ValueTask<bool> TryReadAllAsync(string path, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(into);
-        if (_managed is not null) return _managed.TryReadAll(path, into);
-        return Read(path, 0, -1, (bytes, writer) =>
+        if (_managed is not null) return _managed.TryReadAllAsync(path, into, async, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        return ValueTask.FromResult(Read(path, 0, -1, (bytes, writer) =>
         {
             writer.Write(bytes);
             return bytes.Length;
-        }, into) >= 0;
+        }, into) >= 0);
     }
 
     /// <inheritdoc/>
     public bool CanReadTails => true;
 
     /// <inheritdoc/>
-    public FileTail? ReadTail(string path, int length)
+    public ValueTask<FileTail?> ReadTailAsync(string path, int length, bool async, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
-        if (_managed is not null) return _managed.ReadTail(path, length);
-        if (Outside(ref path) is { } store) return store.ReadTail(path, length);
+        if (_managed is not null) return _managed.ReadTailAsync(path, length, async, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (Outside(ref path) is { } store) return store.ReadTailAsync(path, length, async, cancellationToken);
         NativeBindings.pl_storage_read_tail(_handle!, path, (ulong)length, out FfiBuffer raw, out ulong size, out bool found);
         byte[] bytes = NativeBuffer.TakeToArray(raw);
         ErrorHelper.CheckVoid();
-        return found ? new FileTail(bytes, (long)size) : null;
+        return ValueTask.FromResult(found ? new FileTail(bytes, (long)size) : (FileTail?)null);
     }
 
     /// <summary>
@@ -246,10 +251,29 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
     }
 
     /// <inheritdoc/>
-    public unsafe int ReadRange(string path, long offset, Span<byte> destination)
+    /// <remarks>The native store tells no versions (<paramref name="version"/> is not checked there).</remarks>
+    public ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        if (_managed is not null) return _managed.ReadRange(path, offset, destination);
+        if (_managed is not null) return _managed.ReadRangeAsync(path, offset, destination, version, async, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        int read;
+        if (destination.IsEmpty)
+        {
+            // Whether the file exists: one byte read, none reported.
+            Span<byte> one = stackalloc byte[1];
+            read = NativeRange(path, offset, one) < 0 ? -1 : 0;
+        }
+        else
+        {
+            read = NativeRange(path, offset, destination.Span);
+        }
+        return ValueTask.FromResult(read >= 0 ? new FileRead(read, null) : (FileRead?)null);
+    }
+
+    private unsafe int NativeRange(string path, long offset, Span<byte> destination)
+    {
         fixed (byte* into = destination)
         {
             // The span cannot cross into the callback: its fixed address and length can.
@@ -289,14 +313,20 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
     }
 
     /// <inheritdoc/>
-    public bool TryCreate(string path, ReadOnlyMemory<byte> content) =>
-        _managed is not null ? _managed.TryCreate(path, content) : Put(path, content, createOnly: true);
+    public ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
+    {
+        if (_managed is not null) return _managed.TryCreateAsync(path, content, async, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        return ValueTask.FromResult(Put(path, content, createOnly: true));
+    }
 
     /// <inheritdoc/>
-    public void Overwrite(string path, ReadOnlyMemory<byte> content)
+    public ValueTask OverwriteAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
-        if (_managed is not null) _managed.Overwrite(path, content);
-        else Put(path, content, createOnly: false);
+        if (_managed is not null) return _managed.OverwriteAsync(path, content, async, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        Put(path, content, createOnly: false);
+        return ValueTask.CompletedTask;
     }
 
     /// <inheritdoc/>
@@ -305,12 +335,13 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
         _managed is not null ? _managed.OpenWrite(path, createOnly) : IWritableFileSystem.Buffered(this, path, createOnly);
 
     /// <inheritdoc/>
-    public bool Delete(string path)
+    public ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken)
     {
-        if (_managed is not null) return _managed.Delete(path);
+        if (_managed is not null) return _managed.DeleteAsync(path, async, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         NativeBindings.pl_storage_delete(_handle!, path, out bool deleted);
         ErrorHelper.CheckVoid();
-        return deleted;
+        return ValueTask.FromResult(deleted);
     }
 
     private unsafe bool Put(string path, ReadOnlyMemory<byte> content, bool createOnly)

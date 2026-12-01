@@ -247,10 +247,7 @@ public class AzureDirectoryRangeTests
     [Fact]
     public void ARangeOfADirectory_IsNoFile()
     {
-        using var server = new FakeHttpServer(r => r.Method == "HEAD" ? (200, "") : (416, ""))
-        {
-            ResponseHeaders = ["x-ms-resource-type: directory"],
-        };
+        using var server = new FakeHttpServer(r => r.Method == "HEAD" ? new FakeAnswer(200, "", ["x-ms-resource-type: directory"]) : new FakeAnswer(416));
         var fs = Open(server);
         Assert.Null(fs.ReadRange("dir", 0, 1));
         Assert.Equal(["GET", "HEAD"], server.Requests.Select(r => r.Method));

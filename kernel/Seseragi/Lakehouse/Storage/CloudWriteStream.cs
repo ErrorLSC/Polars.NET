@@ -1,5 +1,6 @@
 using System.Globalization;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Files.IO;
 
@@ -36,7 +37,7 @@ internal sealed class CloudWriteStream(ObjectStoreClient client, string key, boo
     {
         while (!buffer.IsEmpty)
         {
-            if (_filled == partSize) SendPartAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
+            if (_filled == partSize) DualMode.Sync(SendPartAsync(async: false, CancellationToken.None));
             buffer = buffer[Copy(buffer)..];
         }
     }
@@ -45,7 +46,7 @@ internal sealed class CloudWriteStream(ObjectStoreClient client, string key, boo
     {
         while (!buffer.IsEmpty)
         {
-            if (_filled == partSize) await SendPartAsync(cancellationToken).ConfigureAwait(false);
+            if (_filled == partSize) await SendPartAsync(async: true, cancellationToken).ConfigureAwait(false);
             buffer = buffer[Copy(buffer.Span)..];
         }
     }
@@ -64,7 +65,7 @@ internal sealed class CloudWriteStream(ObjectStoreClient client, string key, boo
     }
 
     /// <summary>Sends the full buffer as the next part (starting the upload first), once fewer parts than allowed are in flight.</summary>
-    private async ValueTask SendPartAsync(CancellationToken cancellationToken)
+    private async ValueTask SendPartAsync(bool async, CancellationToken cancellationToken)
     {
         ThrowIfAPartFailed();
         // The part sent now is followed by one more at least (the bytes that overflowed).
@@ -75,7 +76,7 @@ internal sealed class CloudWriteStream(ObjectStoreClient client, string key, boo
         }
         try
         {
-            _upload ??= await client.StartUploadAsync(key, createOnly, cancellationToken).ConfigureAwait(false);
+            _upload ??= await client.StartUploadAsync(key, createOnly, async, cancellationToken).ConfigureAwait(false);
         }
         catch (StorageException e)
         {
@@ -86,7 +87,9 @@ internal sealed class CloudWriteStream(ObjectStoreClient client, string key, boo
         _running.RemoveAll(static part => part.IsCompleted);
         while (_running.Count >= limit)
         {
-            await Task.WhenAny(_running).WaitAsync(cancellationToken).ConfigureAwait(false);
+            // The parts go up in parallel on the thread pool (in either mode); a blocking writer waits here for one.
+            if (async) await Task.WhenAny(_running).WaitAsync(cancellationToken).ConfigureAwait(false);
+            else Task.WaitAny([.. _running], cancellationToken);
             _running.RemoveAll(static part => part.IsCompleted);
         }
         ThrowIfAPartFailed();
@@ -108,7 +111,7 @@ internal sealed class CloudWriteStream(ObjectStoreClient client, string key, boo
     {
         try
         {
-            return await upload.PutPartAsync(index, buffer.Memory[..length], _abort.Token).ConfigureAwait(false);
+            return await upload.PutPartAsync(index, buffer.Memory[..length], async: true, _abort.Token).ConfigureAwait(false);
         }
         finally
         {
@@ -129,25 +132,17 @@ internal sealed class CloudWriteStream(ObjectStoreClient client, string key, boo
         }
     }
 
-    protected override bool CommitCore()
-    {
-        try
-        {
-            return _upload is null ? PutWhole() : CompleteAsync(CancellationToken.None).AsTask().GetAwaiter().GetResult();
-        }
-        finally
-        {
-            ReturnBuffer();
-        }
-    }
+    protected override bool CommitCore() => DualMode.Sync(CommitAsync(async: false, CancellationToken.None));
 
-    protected override async ValueTask<bool> CommitCoreAsync(CancellationToken cancellationToken)
+    protected override ValueTask<bool> CommitCoreAsync(CancellationToken cancellationToken) => CommitAsync(async: true, cancellationToken);
+
+    private async ValueTask<bool> CommitAsync(bool async, CancellationToken cancellationToken)
     {
         try
         {
             return _upload is null
-                ? await PutWholeAsync(cancellationToken).ConfigureAwait(false)
-                : await CompleteAsync(cancellationToken).ConfigureAwait(false);
+                ? await PutWholeAsync(async, cancellationToken).ConfigureAwait(false)
+                : await CompleteAsync(async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -156,29 +151,13 @@ internal sealed class CloudWriteStream(ObjectStoreClient client, string key, boo
     }
 
     /// <summary>The whole file in one request.</summary>
-    private bool PutWhole()
+    private async ValueTask<bool> PutWholeAsync(bool async, CancellationToken cancellationToken)
     {
         ReadOnlyMemory<byte> content = _buffer is null ? ReadOnlyMemory<byte>.Empty : _buffer.Memory[.._filled];
         try
         {
-            if (createOnly) return client.PutIfAbsent(key, content);
-            client.Put(key, content);
-            return true;
-        }
-        catch (StorageException e)
-        {
-            throw new IOException(e.Message, e);
-        }
-    }
-
-    /// <inheritdoc cref="PutWhole"/>
-    private async Task<bool> PutWholeAsync(CancellationToken cancellationToken)
-    {
-        ReadOnlyMemory<byte> content = _buffer is null ? ReadOnlyMemory<byte>.Empty : _buffer.Memory[.._filled];
-        try
-        {
-            if (createOnly) return await client.PutIfAbsentAsync(key, content, cancellationToken).ConfigureAwait(false);
-            await client.PutAsync(key, content, cancellationToken).ConfigureAwait(false);
+            if (createOnly) return await client.PutIfAbsentAsync(key, content, async, cancellationToken).ConfigureAwait(false);
+            await client.PutAsync(key, content, async, cancellationToken).ConfigureAwait(false);
             return true;
         }
         catch (StorageException e)
@@ -188,12 +167,13 @@ internal sealed class CloudWriteStream(ObjectStoreClient client, string key, boo
     }
 
     /// <summary>Waits for the parts, then completes the upload with the bytes left.</summary>
-    private async ValueTask<bool> CompleteAsync(CancellationToken cancellationToken)
+    private async ValueTask<bool> CompleteAsync(bool async, CancellationToken cancellationToken)
     {
         UploadedPart[] parts;
         try
         {
-            parts = await Task.WhenAll(_parts).WaitAsync(cancellationToken).ConfigureAwait(false);
+            Task<UploadedPart[]> all = Task.WhenAll(_parts);
+            parts = async ? await all.WaitAsync(cancellationToken).ConfigureAwait(false) : all.GetAwaiter().GetResult();
         }
         catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
@@ -203,7 +183,7 @@ internal sealed class CloudWriteStream(ObjectStoreClient client, string key, boo
         try
         {
             ReadOnlyMemory<byte> last = _buffer is null ? ReadOnlyMemory<byte>.Empty : _buffer.Memory[.._filled];
-            return await _upload!.CompleteAsync(parts, last, cancellationToken).ConfigureAwait(false);
+            return await _upload!.CompleteAsync(parts, last, async, cancellationToken).ConfigureAwait(false);
         }
         catch (StorageException e)
         {
@@ -211,23 +191,28 @@ internal sealed class CloudWriteStream(ObjectStoreClient client, string key, boo
         }
     }
 
-    protected override void Abort() => AbortAsync().AsTask().GetAwaiter().GetResult();
+    protected override void Abort() => DualMode.Sync(AbortAsync(async: false));
 
-    protected override async ValueTask AbortAsync()
+    protected override ValueTask AbortAsync() => AbortAsync(async: true);
+
+    private async ValueTask AbortAsync(bool async)
     {
         try
         {
             // Parts still in flight finish (cancelled) first: one landing after the abort would stay on the store.
-            await _abort.CancelAsync().ConfigureAwait(false);
+            if (async) await _abort.CancelAsync().ConfigureAwait(false);
+            else _abort.Cancel();
             try
             {
-                await Task.WhenAll(_parts).ConfigureAwait(false);
+                Task all = Task.WhenAll(_parts);
+                if (async) await all.ConfigureAwait(false);
+                else all.GetAwaiter().GetResult();
             }
             catch (Exception)
             {
                 // Failed or cancelled: either way no longer in flight.
             }
-            if (_upload is not null) await _upload.AbortAsync(CancellationToken.None).ConfigureAwait(false);
+            if (_upload is not null) await _upload.AbortAsync(async, CancellationToken.None).ConfigureAwait(false);
         }
         finally
         {

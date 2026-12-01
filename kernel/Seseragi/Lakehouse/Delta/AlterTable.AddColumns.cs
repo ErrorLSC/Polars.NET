@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -33,7 +34,11 @@ public static partial class AlterTable
     /// <param name="now">The writer's clock; the current time when null.</param>
     /// <exception cref="DeltaException">A column exists already (names compare without regard to case), its parent is
     /// not a struct or does not exist, or <c>After</c> names no field of its struct.</exception>
-    public static long AddColumns(IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<NewColumn> columns, DateTimeOffset? now = null)
+    public static long AddColumns(IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<NewColumn> columns, DateTimeOffset? now = null) =>
+        DualMode.Sync(AddColumnsAsync(fileSystem, table, columns, now, async: false, default));
+
+    /// <inheritdoc cref="AddColumns"/>
+    public static async ValueTask<long> AddColumnsAsync(IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<NewColumn> columns, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -88,6 +93,6 @@ public static partial class AlterTable
             .WithParameter("columns", "[" + string.Join(",", recorded) + "]")
             .SetMetadata(metadata);
         if (!ReferenceEquals(protocol, table.Protocol)) transaction.SetProtocol(protocol);
-        return transaction.Commit(now);
+        return await transaction.CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
     }
 }

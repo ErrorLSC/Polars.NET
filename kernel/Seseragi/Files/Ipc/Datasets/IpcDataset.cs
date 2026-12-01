@@ -6,6 +6,7 @@ using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.Compute;
 using Apache.Arrow.Types;
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Ipc;
 
@@ -104,17 +105,17 @@ public sealed class IpcDataset : IDisposable, IAsyncDisposable
     /// The first file (every file, united by name) is not an Arrow IPC file, or (united) no type holds a column's types in two files.
     /// </exception>
     public static IpcDataset Open(string pathOrGlob, IpcDatasetOptions? options = null) =>
-        DatasetFiles.Sync(OpenCoreAsync([pathOrGlob ?? throw new ArgumentNullException(nameof(pathOrGlob))], options, useAsync: false, default));
+        DualMode.Sync(OpenCoreAsync([pathOrGlob ?? throw new ArgumentNullException(nameof(pathOrGlob))], options, useAsync: false, default));
 
     /// <summary>Opens the dataset of several paths, directories or globs, read in the order given.</summary>
     /// <inheritdoc cref="Open(string, IpcDatasetOptions?)"/>
     public static IpcDataset Open(IEnumerable<string> pathsOrGlobs, IpcDatasetOptions? options = null) =>
-        DatasetFiles.Sync(OpenCoreAsync([.. pathsOrGlobs ?? throw new ArgumentNullException(nameof(pathsOrGlobs))], options, useAsync: false, default));
+        DualMode.Sync(OpenCoreAsync([.. pathsOrGlobs ?? throw new ArgumentNullException(nameof(pathsOrGlobs))], options, useAsync: false, default));
 
     /// <summary>Opens the dataset of files known beforehand (no listing): read in the order given.</summary>
     /// <inheritdoc cref="Open(string, IpcDatasetOptions?)"/>
     public static IpcDataset Open(IEnumerable<IpcDatasetFile> files, IpcDatasetOptions? options = null) =>
-        DatasetFiles.Sync(OpenCoreAsync([.. files ?? throw new ArgumentNullException(nameof(files))], options, useAsync: false, default));
+        DualMode.Sync(OpenCoreAsync([.. files ?? throw new ArgumentNullException(nameof(files))], options, useAsync: false, default));
 
     /// <inheritdoc cref="Open(string, IpcDatasetOptions?)"/>
     public static ValueTask<IpcDataset> OpenAsync(string pathOrGlob, IpcDatasetOptions? options = null, CancellationToken cancellationToken = default) =>

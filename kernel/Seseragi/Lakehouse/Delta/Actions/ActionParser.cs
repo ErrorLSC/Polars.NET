@@ -3,6 +3,7 @@ using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Encodings;
 using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Text;
@@ -32,9 +33,12 @@ public static class ActionParser
     /// does not exist.
     /// </summary>
     /// <exception cref="DeltaException">A line is not valid JSON or an action lacks a required field.</exception>
-    public static List<DeltaAction>? ParseFile(IFileSystem fileSystem, string path)
+    public static List<DeltaAction>? ParseFile(IFileSystem fileSystem, string path) => DualMode.Sync(ParseFileAsync(fileSystem, path, async: false, default));
+
+    /// <inheritdoc cref="ParseFile"/>
+    public static async ValueTask<List<DeltaAction>?> ParseFileAsync(IFileSystem fileSystem, string path, bool async, CancellationToken cancellationToken)
     {
-        using FileBytes? content = fileSystem.ReadFile(path);
+        using FileBytes? content = await fileSystem.ReadFileAsync(path, async, cancellationToken).ConfigureAwait(false);
         return content is null ? null : ParseCommit(content.Memory);
     }
 

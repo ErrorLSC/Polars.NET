@@ -4,6 +4,7 @@ using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Parquet;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -34,19 +35,23 @@ public static class ConvertToDelta
     /// <param name="now">The writer's clock; the current time when null.</param>
     /// <exception cref="DeltaException">The directory holds no file, a file is not Parquet or holds a type Delta has
     /// not, the files' columns disagree, or a file's directories do not match the partition columns.</exception>
-    public static long? Convert(IWritableFileSystem fileSystem, StructType? partitionSchema, bool collectStatistics = true, DateTimeOffset? now = null)
+    public static long? Convert(IWritableFileSystem fileSystem, StructType? partitionSchema, bool collectStatistics = true, DateTimeOffset? now = null) =>
+        DualMode.Sync(ConvertAsync(fileSystem, partitionSchema, collectStatistics, now, async: false, default));
+
+    /// <inheritdoc cref="Convert"/>
+    public static async ValueTask<long?> ConvertAsync(IWritableFileSystem fileSystem, StructType? partitionSchema, bool collectStatistics, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         IReadOnlyList<StructField> partitions = partitionSchema?.Fields ?? [];
-        if (Log.LogSegment.ListCommits(fileSystem).Count > 0) return null;
+        if ((await Log.LogSegment.ListCommitsAsync(fileSystem, async, cancellationToken).ConfigureAwait(false)).Count > 0) return null;
 
-        FileEntry[] files = [.. fileSystem.ListAll("").Where(f => !f.Path.Split('/').Any(part => part.StartsWith('_') || part.StartsWith('.'))).OrderBy(f => f.Path, StringComparer.Ordinal)];
+        FileEntry[] files = [.. (await fileSystem.ListAllAsync("", async, cancellationToken).ConfigureAwait(false)).Where(f => !f.Path.Split('/').Any(part => part.StartsWith('_') || part.StartsWith('.'))).OrderBy(f => f.Path, StringComparer.Ordinal)];
         if (files.Length == 0) throw new DeltaException("No file found in the directory: there is nothing to convert.");
 
         (long Size, ParquetMetadata Footer)[] footers;
         try
         {
-            footers = ParquetFooters.Read(fileSystem, [.. files.Select(f => f.Path)]);
+            footers = await ParquetFooters.ReadAsync(fileSystem, [.. files.Select(f => f.Path)], async, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception e) when (e is InvalidDataException or DeltaException or FormatException)
         {
@@ -86,7 +91,7 @@ public static class ConvertToDelta
                 Stats = collectStatistics ? FileStatistics.FromParquet(footers[i].Footer, data.Fields) : null,
             });
         }
-        return transaction.Commit(now);
+        return await transaction.CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

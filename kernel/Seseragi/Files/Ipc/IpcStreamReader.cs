@@ -4,6 +4,7 @@ using System.Threading.Channels;
 using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.Ipc;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Ipc;
 
@@ -79,7 +80,7 @@ public sealed class IpcStreamReader : IDisposable, IAsyncDisposable
     public static IpcStreamReader Open(Stream stream, IpcReadOptions? options = null, bool leaveOpen = false)
     {
         options = Validated(stream, options, leaveOpen);
-        return IpcIO.Sync(OpenCoreAsync(stream, _ => options, leaveOpen, false, default));
+        return DualMode.Sync(OpenCoreAsync(stream, _ => options, leaveOpen, false, default));
     }
 
     /// <summary>The options checked before anything is read (a stream the reader would own is disposed when they are out of range).</summary>
@@ -131,7 +132,7 @@ public sealed class IpcStreamReader : IDisposable, IAsyncDisposable
 
     /// <summary>Reads the next record batch (applying the dictionary batches before it); null at the end of the stream or after <see cref="IpcReadOptions.MaxRows"/>.</summary>
     /// <exception cref="IpcFormatException">A message is damaged or invalid, or the stream ends inside one.</exception>
-    public RecordBatch? ReadNext() => IpcIO.Sync(ReadNextCoreAsync(false, default));
+    public RecordBatch? ReadNext() => DualMode.Sync(ReadNextCoreAsync(false, default));
 
     /// <inheritdoc cref="ReadNext"/>
     public ValueTask<RecordBatch?> ReadNextAsync(CancellationToken cancellationToken = default) => ReadNextCoreAsync(true, cancellationToken);

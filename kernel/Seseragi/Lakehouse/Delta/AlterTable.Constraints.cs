@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -29,7 +30,11 @@ public static partial class AlterTable
     /// <param name="expression">The expression, stored as given (trimmed).</param>
     /// <param name="now">The writer's clock; the current time when null.</param>
     /// <exception cref="DeltaException">The table has a constraint of that name (in any case), or the name is empty.</exception>
-    public static long AddConstraint(IWritableFileSystem fileSystem, Snapshot table, string name, string expression, DateTimeOffset? now = null)
+    public static long AddConstraint(IWritableFileSystem fileSystem, Snapshot table, string name, string expression, DateTimeOffset? now = null) =>
+        DualMode.Sync(AddConstraintAsync(fileSystem, table, name, expression, now, async: false, default));
+
+    /// <inheritdoc cref="AddConstraint"/>
+    public static async ValueTask<long> AddConstraintAsync(IWritableFileSystem fileSystem, Snapshot table, string name, string expression, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -54,7 +59,7 @@ public static partial class AlterTable
             .ReadPredicate(null)
             .SetMetadata(WithSchema(table.Metadata, table.Schema, table.PartitionColumns, configuration));
         if (!ReferenceEquals(protocol, table.Protocol)) transaction.SetProtocol(protocol);
-        return transaction.Commit(now);
+        return await transaction.CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -68,7 +73,11 @@ public static partial class AlterTable
     /// <param name="ifExists">Skip a missing constraint instead of failing.</param>
     /// <param name="now">The writer's clock; the current time when null.</param>
     /// <exception cref="DeltaException">The table has no such constraint and <paramref name="ifExists"/> is not set.</exception>
-    public static long? DropConstraint(IWritableFileSystem fileSystem, Snapshot table, string name, bool ifExists = false, DateTimeOffset? now = null)
+    public static long? DropConstraint(IWritableFileSystem fileSystem, Snapshot table, string name, bool ifExists = false, DateTimeOffset? now = null) =>
+        DualMode.Sync(DropConstraintAsync(fileSystem, table, name, ifExists, now, async: false, default));
+
+    /// <inheritdoc cref="DropConstraint"/>
+    public static async ValueTask<long?> DropConstraintAsync(IWritableFileSystem fileSystem, Snapshot table, string name, bool ifExists, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -82,12 +91,12 @@ public static partial class AlterTable
         }
         string expression = table.Metadata.Configuration[key];
         var configuration = table.Metadata.Configuration.Where(p => p.Key != key).ToDictionary(StringComparer.Ordinal);
-        return Transaction.Start(fileSystem, table, DropConstraintOperation)
+        return await Transaction.Start(fileSystem, table, DropConstraintOperation)
             .WithParameter("name", name)
             .WithParameter("expr", expression)
             .WithParameter("existed", "true")
             .SetMetadata(WithSchema(table.Metadata, table.Schema, table.PartitionColumns, configuration))
-            .Commit(now);
+            .CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -100,7 +109,11 @@ public static partial class AlterTable
     /// <param name="expression">The default, stored as given (trimmed).</param>
     /// <param name="now">The writer's clock; the current time when null.</param>
     /// <exception cref="DeltaException">The column does not exist, is nested, or is a generated or identity column.</exception>
-    public static long SetColumnDefault(IWritableFileSystem fileSystem, Snapshot table, string column, string expression, DateTimeOffset? now = null)
+    public static long SetColumnDefault(IWritableFileSystem fileSystem, Snapshot table, string column, string expression, DateTimeOffset? now = null) =>
+        DualMode.Sync(SetColumnDefaultAsync(fileSystem, table, column, expression, now, async: false, default));
+
+    /// <inheritdoc cref="SetColumnDefault"/>
+    public static async ValueTask<long> SetColumnDefaultAsync(IWritableFileSystem fileSystem, Snapshot table, string column, string expression, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -114,7 +127,7 @@ public static partial class AlterTable
             .WithParameter("column", StructType.FieldJson(changed, field.Name, typeName: true))
             .SetMetadata(WithSchema(table.Metadata, WithTopLevel(table.Schema, changed), table.PartitionColumns, table.Metadata.Configuration));
         if (!ReferenceEquals(protocol, table.Protocol)) transaction.SetProtocol(protocol);
-        return transaction.Commit(now);
+        return await transaction.CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -126,17 +139,21 @@ public static partial class AlterTable
     /// <param name="column">A top-level column, any case.</param>
     /// <param name="now">The writer's clock; the current time when null.</param>
     /// <exception cref="DeltaException">The column does not exist or is nested.</exception>
-    public static long? DropColumnDefault(IWritableFileSystem fileSystem, Snapshot table, string column, DateTimeOffset? now = null)
+    public static long? DropColumnDefault(IWritableFileSystem fileSystem, Snapshot table, string column, DateTimeOffset? now = null) =>
+        DualMode.Sync(DropColumnDefaultAsync(fileSystem, table, column, now, async: false, default));
+
+    /// <inheritdoc cref="DropColumnDefault"/>
+    public static async ValueTask<long?> DropColumnDefaultAsync(IWritableFileSystem fileSystem, Snapshot table, string column, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
         StructField field = TopLevelColumn(table.Schema, column);
         if (!field.Metadata.ContainsKey(Constraints.CurrentDefaultKey)) return null;
         StructField changed = Copy(field, metadata: field.Metadata.Where(p => p.Key != Constraints.CurrentDefaultKey).ToDictionary(StringComparer.Ordinal));
-        return Transaction.Start(fileSystem, table, ChangeColumnOperation)
+        return await Transaction.Start(fileSystem, table, ChangeColumnOperation)
             .WithParameter("column", StructType.FieldJson(changed, field.Name, typeName: true))
             .SetMetadata(WithSchema(table.Metadata, WithTopLevel(table.Schema, changed), table.PartitionColumns, table.Metadata.Configuration))
-            .Commit(now);
+            .CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

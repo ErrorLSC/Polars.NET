@@ -10,6 +10,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.IO.Plugins;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Iceberg;
 
@@ -39,7 +40,16 @@ public static class IcebergKernelScan
     /// later, when the frame runs, fails with the same exception.</exception>
     public static LazyFrameHandle Scan(
         string location, long? snapshotId = null, string? reference = null, DateTimeOffset? asOf = null,
-        string? includePathColumn = null, CloudArgs? cloud = null)
+        string? includePathColumn = null, CloudArgs? cloud = null) =>
+        DualMode.Sync(ScanAsync(location, snapshotId, reference, asOf, includePathColumn, cloud, async: false, default));
+
+    /// <inheritdoc cref="Scan(string, long?, string?, DateTimeOffset?, string?, CloudArgs?)"/>
+    /// <param name="async">Whether the table's metadata and manifest list are read, and its scan planned, asynchronously
+    /// (the schema of its first data file is read in place).</param>
+    /// <param name="cancellationToken">Cancels the reads that make the frame; the frame's runs are not.</param>
+    public static ValueTask<LazyFrameHandle> ScanAsync(
+        string location, long? snapshotId, string? reference, DateTimeOffset? asOf, string? includePathColumn, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         CheckOptions(snapshotId, reference, asOf, includePathColumn);
@@ -48,7 +58,7 @@ public static class IcebergKernelScan
         // The table's storage (its metadata and manifests, read while the frame is made and as its runs plan): kept by
         // the scan, released with it.
         IFileSystem fileSystem = Url(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
-        return Scan(fileSystem, metadataFile, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, location,
+        return ScanAsync(fileSystem, metadataFile, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, location, async, cancellationToken,
             owner: fileSystem as IDisposable);
 
         string Resolve(string path) => DeltaKernelScan.Combine(root, path);
@@ -69,7 +79,15 @@ public static class IcebergKernelScan
     internal static LazyFrameHandle Scan(
         IFileSystem fileSystem, string? metadataFile, long? snapshotId, string? reference, DateTimeOffset? asOf,
         string? includePathColumn, Func<string, string> resolve, CloudArgs cloud, string shown, Action<ScanReport>? reports = null,
-        IDisposable? owner = null, TableMetadata? loaded = null, ScanHooks? hooks = null, IRemotePlanner? planner = null)
+        IDisposable? owner = null, TableMetadata? loaded = null, ScanHooks? hooks = null, IRemotePlanner? planner = null) =>
+        DualMode.Sync(ScanAsync(fileSystem, metadataFile, snapshotId, reference, asOf, includePathColumn, resolve, cloud, shown, async: false, default,
+            reports, owner, loaded, hooks, planner));
+
+    /// <inheritdoc cref="Scan(IFileSystem, string?, long?, string?, DateTimeOffset?, string?, Func{string, string}, CloudArgs, string, Action{ScanReport}?, IDisposable?, TableMetadata?, ScanHooks?, IRemotePlanner?)"/>
+    internal static async ValueTask<LazyFrameHandle> ScanAsync(
+        IFileSystem fileSystem, string? metadataFile, long? snapshotId, string? reference, DateTimeOffset? asOf,
+        string? includePathColumn, Func<string, string> resolve, CloudArgs cloud, string shown, bool async, CancellationToken cancellationToken,
+        Action<ScanReport>? reports = null, IDisposable? owner = null, TableMetadata? loaded = null, ScanHooks? hooks = null, IRemotePlanner? planner = null)
     {
         DeltaKernelScan.ManagedStorage? storage = null;
         IDisposable? probe = null;
@@ -78,12 +96,13 @@ public static class IcebergKernelScan
         try
         {
             CheckOptions(snapshotId, reference, asOf, includePathColumn);
-            TableMetadata metadata = loaded ?? MetadataFiles.Load(fileSystem, metadataFile).Metadata;
+            TableMetadata metadata = loaded ?? (await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false)).Metadata;
             // The snapshot and its manifest list: the manifests are read as runs need them.
-            TableScan scan = TableScan.Plan(fileSystem, metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds()), planner);
+            TableScan scan = await TableScan.PlanAsync(fileSystem, metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds()), planner,
+                async, cancellationToken).ConfigureAwait(false);
             // The data files (and delete files) are read through a store of the bucket (or container) of each, opened as
             // they come (the first data file's, or the table location's, tells local files from buckets).
-            ContentFile? first = scan.FirstDataFile();
+            ContentFile? first = await scan.FirstDataFileAsync(async, cancellationToken).ConfigureAwait(false);
             storage = DeltaKernelScan.ManagedStorage.Open([resolve(first?.FilePath ?? metadata.Location)], cloud);
             string? rowIndex = hooks?.RowIndexColumn;
             ParquetDatasetOptions options = scan.DatasetOptions(storage.Store, includePathColumn, rowIndex);

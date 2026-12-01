@@ -5,6 +5,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Seseragi.Files.Csv.Reading;
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Csv;
 
@@ -102,17 +103,17 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
     /// <exception cref="FileNotFoundException">No file is found.</exception>
     /// <exception cref="CsvFormatException">A file the columns are inferred from cannot be read, or its columns are not the dataset's (the message names it).</exception>
     public static CsvDataset Open(string pathOrGlob, CsvDatasetOptions? options = null) =>
-        DatasetFiles.Sync(OpenCoreAsync([pathOrGlob ?? throw new ArgumentNullException(nameof(pathOrGlob))], options, useAsync: false, default));
+        DualMode.Sync(OpenCoreAsync([pathOrGlob ?? throw new ArgumentNullException(nameof(pathOrGlob))], options, useAsync: false, default));
 
     /// <summary>Opens the dataset of several paths, directories or globs, read in the order given.</summary>
     /// <inheritdoc cref="Open(string, CsvDatasetOptions?)"/>
     public static CsvDataset Open(IEnumerable<string> pathsOrGlobs, CsvDatasetOptions? options = null) =>
-        DatasetFiles.Sync(OpenCoreAsync([.. pathsOrGlobs ?? throw new ArgumentNullException(nameof(pathsOrGlobs))], options, useAsync: false, default));
+        DualMode.Sync(OpenCoreAsync([.. pathsOrGlobs ?? throw new ArgumentNullException(nameof(pathsOrGlobs))], options, useAsync: false, default));
 
     /// <summary>Opens the dataset of files known beforehand (no listing): read in the order given.</summary>
     /// <inheritdoc cref="Open(string, CsvDatasetOptions?)"/>
     public static CsvDataset Open(IEnumerable<CsvDatasetFile> files, CsvDatasetOptions? options = null) =>
-        DatasetFiles.Sync(OpenCoreAsync([.. files ?? throw new ArgumentNullException(nameof(files))], options, useAsync: false, default));
+        DualMode.Sync(OpenCoreAsync([.. files ?? throw new ArgumentNullException(nameof(files))], options, useAsync: false, default));
 
     /// <inheritdoc cref="Open(string, CsvDatasetOptions?)"/>
     public static ValueTask<CsvDataset> OpenAsync(string pathOrGlob, CsvDatasetOptions? options = null, CancellationToken cancellationToken = default) =>

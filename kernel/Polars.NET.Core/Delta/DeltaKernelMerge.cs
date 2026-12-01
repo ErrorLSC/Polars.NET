@@ -9,6 +9,8 @@ using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Merging;
 using Polars.NET.Core.Wrappers;
+using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Helpers;
 
 namespace Polars.NET.Core.Delta;
 
@@ -51,13 +53,22 @@ internal static class DeltaKernelMerge
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
     public static DeltaMergeResult Merge(
         string tablePath, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve = false,
-        CloudArgs? cloud = null)
+        CloudArgs? cloud = null) =>
+        DualMode.Sync(MergeAsync(tablePath, source, keys, clauses, canEvolve, cloud, async: false, default));
+
+    /// <inheritdoc cref="Merge"/>
+    /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
+    /// <param name="cancellationToken">Cancels the merge until its commit is sent (the files written are then deleted).</param>
+    public static async ValueTask<DeltaMergeResult> MergeAsync(
+        string tablePath, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve, CloudArgs? cloud,
+        bool async, CancellationToken cancellationToken)
     {
         // Retried as a whole on a commit conflict, each attempt with its own copies of the source and conditions.
         try
         {
-            return ConflictRetry.Run(() => MergeOnce(
-                tablePath, PolarsWrapper.LazyClone(source), keys, [.. clauses.Select(static c => c.Copy())], canEvolve, cloud));
+            return await ConflictRetry.RunAsync((a, ct) => MergeOnceAsync(
+                tablePath, PolarsWrapper.LazyClone(source), keys, [.. clauses.Select(static c => c.Copy())], canEvolve, cloud, a, ct),
+                async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -66,11 +77,12 @@ internal static class DeltaKernelMerge
         }
     }
 
-    private static DeltaMergeResult MergeOnce(
+    private static async ValueTask<DeltaMergeResult> MergeOnceAsync(
         string tablePath, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve,
-        CloudArgs? cloud)
+        CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         var owned = new List<MergeClause>(clauses);
+        DmlTable? opened = null;
         try
         {
             if (keys.Length == 0) throw new ArgumentException("A merge needs at least one key.", nameof(keys));
@@ -80,78 +92,88 @@ internal static class DeltaKernelMerge
                 owned.AddRange(clauses);
             }
 
-            using DmlTable table = DmlTable.Open(tablePath, cloud);
-            Snapshot snapshot = table.Snapshot;
+            DmlTable table = opened = await DmlTable.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
+            (Transaction? transaction, DeltaMergeResult result) = await EngineWork.RunAsync(Prepare, async, cancellationToken).ConfigureAwait(false);
+            if (transaction is null) return result;
+            long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
+            await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, version, cloud, async).ConfigureAwait(false);
+            return result with { Version = version };
 
-            using DataFrameHandle sourceRows = PolarsWrapper.LazyCollect(source, PlEngine.Auto);
-            source = null!;
-            StructType sourceSchema = DeltaKernelWrite.WithTableMaps(DeltaKernelWrite.SchemaOf(sourceRows), snapshot.Schema);
-            // Without evolution, source columns the table lacks are only read (Spark passes them over too).
-            StructType written = canEvolve ? sourceSchema : new StructType([.. sourceSchema.Fields.Where(f => snapshot.Schema.Field(f.Name) is not null)]);
-            StructType schema = Evolve(snapshot, written, keys, canEvolve, out MetadataAction? newMetadata);
-            Check(schema, clauses);
+            // The engine's part: the source read, the join planned and run, the new files written; the transaction
+            // to commit (null when the merge changes nothing) and what it did.
+            (Transaction?, DeltaMergeResult) Prepare(CancellationToken token)
+            {
+                Snapshot snapshot = table.Snapshot;
 
-            // Files that can hold a matching key; all of them when rows without a source match may be changed.
-            bool bySource = clauses.Any(c => c.Kind is MergeClauseKind.NotMatchedBySourceDelete or MergeClauseKind.NotMatchedBySourceUpdate);
-            Predicate? keyRange = bySource ? null : KeyRange(sourceRows, snapshot, keys);
-            IReadOnlyList<AddAction> candidates = keyRange is null ? snapshot.Files : snapshot.FilesMatching(keyRange);
+                using DataFrameHandle sourceRows = PolarsWrapper.LazyCollect(source, PlEngine.Auto);
+                source = null!;
+                StructType sourceSchema = DeltaKernelWrite.WithTableMaps(DeltaKernelWrite.SchemaOf(sourceRows), snapshot.Schema);
+                // Without evolution, source columns the table lacks are only read (Spark passes them over too).
+                StructType written = canEvolve ? sourceSchema : new StructType([.. sourceSchema.Fields.Where(f => snapshot.Schema.Field(f.Name) is not null)]);
+                StructType schema = Evolve(snapshot, written, keys, canEvolve, out MetadataAction? newMetadata);
+                Check(schema, clauses);
 
-            List<IdentityColumn> generate = IdentityToGenerate(snapshot.Schema, sourceSchema, clauses);
+                // Files that can hold a matching key; all of them when rows without a source match may be changed.
+                bool bySource = clauses.Any(c => c.Kind is MergeClauseKind.NotMatchedBySourceDelete or MergeClauseKind.NotMatchedBySourceUpdate);
+                Predicate? keyRange = bySource ? null : KeyRange(sourceRows, snapshot, keys);
+                IReadOnlyList<AddAction> candidates = keyRange is null ? snapshot.Files : snapshot.FilesMatching(keyRange);
 
-            var transaction = Transaction.Start(table.FileSystem, snapshot, "MERGE");
-            transaction.ReadPredicate(keyRange).ReadFiles(candidates);
-            RecordParameters(transaction, keys, clauses);
+                List<IdentityColumn> generate = IdentityToGenerate(snapshot.Schema, sourceSchema, clauses);
 
-            // The rows the clauses change, with their action. Planned in two passes, as Spark does: the first
-            // collects only which target rows change and how; the second runs the join again and streams the new
-            // rows (and change data) into files, so changed rows are never held whole.
-            LazyFrameHandle joined = Join(table, candidates, sourceRows, snapshot.Schema, sourceSchema, schema, keys);
-            // Only a source whose keys repeat can match a target row more than once.
-            if (CardinalityChecked(clauses) && KeysRepeat(sourceRows, keys)) CheckCardinality(PolarsWrapper.LazyClone(joined), keys);
-            (ExprHandle clause, ExprHandle action) = ClauseOf(clauses);
-            using LazyFrameHandle changed = PolarsWrapper.LazyFilter(
-                PolarsWrapper.LazyWithColumns(joined, [PolarsWrapper.Alias(clause, ClauseColumn), PolarsWrapper.Alias(action, ActionColumn)]),
-                PolarsWrapper.IsIn(PolarsWrapper.Col(ActionColumn), Ints(Insert, Update, Delete), nullsEqual: false));
-            using DataFrameHandle actions = PolarsWrapper.LazyCollect(
-                PolarsWrapper.LazySelect(PolarsWrapper.LazyClone(changed),
-                    [PolarsWrapper.Col(FileColumn), PolarsWrapper.Col(DeltaKernelScan.RowIndexColumn), PolarsWrapper.Col(ActionColumn), PolarsWrapper.Col(ClauseColumn)]),
-                PlEngine.Auto);
+                var transaction = Transaction.Start(table.FileSystem, snapshot, "MERGE");
+                transaction.ReadPredicate(keyRange).ReadFiles(candidates);
+                RecordParameters(transaction, keys, clauses);
 
-            var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            Counts counts = Apply(table, candidates, actions, changed, schema, sourceSchema, clauses, generate, plan);
-            // The metadata goes in once the rows are planned: inserted rows move identity high water marks.
-            newMetadata = DeltaKernelIdentity.WithMarks(newMetadata, snapshot.Metadata, DeltaKernelIdentity.Marks(generate, counts.Inserted));
-            if (newMetadata is not null) transaction.SetMetadata(newMetadata);
+                // The rows the clauses change, with their action. Planned in two passes, as Spark does: the first
+                // collects only which target rows change and how; the second runs the join again and streams the new
+                // rows (and change data) into files, so changed rows are never held whole.
+                LazyFrameHandle joined = Join(table, candidates, sourceRows, snapshot.Schema, sourceSchema, schema, keys);
+                // Only a source whose keys repeat can match a target row more than once.
+                if (CardinalityChecked(clauses) && KeysRepeat(sourceRows, keys)) CheckCardinality(PolarsWrapper.LazyClone(joined), keys);
+                (ExprHandle clause, ExprHandle action) = ClauseOf(clauses);
+                using LazyFrameHandle changed = PolarsWrapper.LazyFilter(
+                    PolarsWrapper.LazyWithColumns(joined, [PolarsWrapper.Alias(clause, ClauseColumn), PolarsWrapper.Alias(action, ActionColumn)]),
+                    PolarsWrapper.IsIn(PolarsWrapper.Col(ActionColumn), Ints(Insert, Update, Delete), nullsEqual: false));
+                using DataFrameHandle actions = PolarsWrapper.LazyCollect(
+                    PolarsWrapper.LazySelect(PolarsWrapper.LazyClone(changed),
+                        [PolarsWrapper.Col(FileColumn), PolarsWrapper.Col(DeltaKernelScan.RowIndexColumn), PolarsWrapper.Col(ActionColumn), PolarsWrapper.Col(ClauseColumn)]),
+                    PlEngine.Auto);
 
-            long sourceCount = PolarsWrapper.DataFrameHeight(sourceRows);
-            if (plan.IsEmpty && newMetadata is null)
-                return new DeltaMergeResult(null, sourceCount, 0, 0, 0, 0, 0, 0, 0, 0, false);
+                var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                Counts counts = Apply(table, candidates, actions, changed, schema, sourceSchema, clauses, generate, plan, token);
+                // The metadata goes in once the rows are planned: inserted rows move identity high water marks.
+                newMetadata = DeltaKernelIdentity.WithMarks(newMetadata, snapshot.Metadata, DeltaKernelIdentity.Marks(generate, counts.Inserted));
+                if (newMetadata is not null) transaction.SetMetadata(newMetadata);
 
-            plan.AddTo(transaction);
-            transaction.WithMetric("numSourceRows", sourceCount)
-                       .WithMetric("numTargetRowsInserted", counts.Inserted)
-                       .WithMetric("numTargetRowsUpdated", counts.Updated)
-                       .WithMetric("numTargetRowsDeleted", counts.Deleted)
-                       .WithMetric("numTargetRowsMatchedUpdated", counts.MatchedUpdated)
-                       .WithMetric("numTargetRowsMatchedDeleted", counts.MatchedDeleted)
-                       .WithMetric("numTargetRowsNotMatchedBySourceUpdated", counts.BySourceUpdated)
-                       .WithMetric("numTargetRowsNotMatchedBySourceDeleted", counts.BySourceDeleted)
-                       .WithMetric("numTargetRowsCopied", plan.CopiedRows)
-                       .WithMetric("numOutputRows", counts.Inserted + counts.Updated + plan.CopiedRows)
-                       .WithMetric("numTargetFilesAdded", plan.Adds.Count)
-                       .WithMetric("numTargetFilesRemoved", plan.Removes.Count)
-                       .WithMetric("numTargetChangeFilesAdded", plan.ChangeFiles.Count)
-                       .WithMetric("numTargetDeletionVectorsAdded", plan.VectorsAdded);
-            long version = transaction.Commit();
-            DeltaKernelWrite.TryCheckpoint(table.FileSystem, tablePath, version, cloud);
-            return new DeltaMergeResult(
-                version, sourceCount, counts.Inserted, counts.Updated, counts.Deleted, plan.CopiedRows,
-                plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, plan.ChangeFiles.Count, newMetadata is not null);
+                long sourceCount = PolarsWrapper.DataFrameHeight(sourceRows);
+                if (plan.IsEmpty && newMetadata is null)
+                    return (null, new DeltaMergeResult(null, sourceCount, 0, 0, 0, 0, 0, 0, 0, 0, false));
+
+                plan.AddTo(transaction);
+                transaction.WithMetric("numSourceRows", sourceCount)
+                           .WithMetric("numTargetRowsInserted", counts.Inserted)
+                           .WithMetric("numTargetRowsUpdated", counts.Updated)
+                           .WithMetric("numTargetRowsDeleted", counts.Deleted)
+                           .WithMetric("numTargetRowsMatchedUpdated", counts.MatchedUpdated)
+                           .WithMetric("numTargetRowsMatchedDeleted", counts.MatchedDeleted)
+                           .WithMetric("numTargetRowsNotMatchedBySourceUpdated", counts.BySourceUpdated)
+                           .WithMetric("numTargetRowsNotMatchedBySourceDeleted", counts.BySourceDeleted)
+                           .WithMetric("numTargetRowsCopied", plan.CopiedRows)
+                           .WithMetric("numOutputRows", counts.Inserted + counts.Updated + plan.CopiedRows)
+                           .WithMetric("numTargetFilesAdded", plan.Adds.Count)
+                           .WithMetric("numTargetFilesRemoved", plan.Removes.Count)
+                           .WithMetric("numTargetChangeFilesAdded", plan.ChangeFiles.Count)
+                           .WithMetric("numTargetDeletionVectorsAdded", plan.VectorsAdded);
+                return (transaction, new DeltaMergeResult(
+                    null, sourceCount, counts.Inserted, counts.Updated, counts.Deleted, plan.CopiedRows,
+                    plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, plan.ChangeFiles.Count, newMetadata is not null));
+            }
         }
         finally
         {
             source?.Dispose();
             foreach (MergeClause clause in owned) clause.Dispose();
+            if (opened is not null) await opened.CloseAsync(async).ConfigureAwait(false);
         }
     }
 
@@ -434,7 +456,8 @@ internal static class DeltaKernelMerge
     /// <param name="changed">The changed rows in full: the query, run again for what is written (the second pass).</param>
     private static Counts Apply(
         DmlTable table, IReadOnlyList<AddAction> candidates, DataFrameHandle actions, LazyFrameHandle changed, StructType schema,
-        StructType sourceSchema, IReadOnlyList<MergeClause> clauses, IReadOnlyList<IdentityColumn> generate, DmlPlan plan)
+        StructType sourceSchema, IReadOnlyList<MergeClause> clauses, IReadOnlyList<IdentityColumn> generate, DmlPlan plan,
+        CancellationToken cancellationToken)
     {
         if (PolarsWrapper.DataFrameHeight(actions) == 0) return default;
         Snapshot snapshot = table.Snapshot;
@@ -524,11 +547,12 @@ internal static class DeltaKernelMerge
             plan.MarkDeleted(table, marked);
             if (written.Count > 0 && (inserted > 0 || updated > 0 || plan.Rewritten > 0))
             {
-                plan.Adds.AddRange(DeltaKernelWrite.WriteFiles(table, DmlTable.Concat(written)!, schema, plan.Now, checkNotNull: true));
+                plan.Adds.AddRange(DeltaKernelWrite.WriteFiles(table, DmlTable.Concat(written)!, schema, plan.Now, checkNotNull: true,
+                    cancellationToken: cancellationToken));
             }
 
             if (changes.Count > 0)
-                plan.ChangeFiles.AddRange(DeltaKernelWrite.WriteChangeFiles(table, DmlTable.Concat(changes)!, schema));
+                plan.ChangeFiles.AddRange(DeltaKernelWrite.WriteChangeFiles(table, DmlTable.Concat(changes)!, schema, cancellationToken));
             return new Counts(inserted, matchedUpdated, matchedDeleted, bySourceUpdated, bySourceDeleted);
         }
         finally

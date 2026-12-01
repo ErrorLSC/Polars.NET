@@ -50,6 +50,24 @@ internal sealed class RestSigV4Auth(string region, string service, CredentialSou
     }
 
     /// <inheritdoc/>
+    /// <remarks>The credentials are fetched (or renewed) here, in the mode of the request; signing then finds them held.</remarks>
+    public async ValueTask PrepareAsync(bool async, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await credentials.GetAsync(async, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            throw NoCredentials(e);
+        }
+    }
+
+    private static CatalogAuthorizationException NoCredentials(Exception e) => new(
+        "No AWS credentials to sign the catalog's requests with (looked for in AWS_ACCESS_KEY_ID and the other AWS_* variables, "
+        + $"~/.aws, a web identity, a container's and the instance's credentials): {e.Message}", e);
+
+    /// <inheritdoc/>
     public void Authorize(HttpRequestMessage request, ReadOnlySpan<byte> body)
     {
         DateTimeOffset time = (clock ?? (() => DateTimeOffset.UtcNow))();
@@ -61,9 +79,7 @@ internal sealed class RestSigV4Auth(string region, string service, CredentialSou
         catch (Exception e) when (e is not OperationCanceledException)
         {
             // Not a network failure of the catalog's request: told as what it is, and not retried as one.
-            throw new CatalogAuthorizationException(
-                "No AWS credentials to sign the catalog's requests with (looked for in AWS_ACCESS_KEY_ID and the other AWS_* variables, "
-                + $"~/.aws, a web identity, a container's and the instance's credentials): {e.Message}", e);
+            throw NoCredentials(e);
         }
         string payloadHash = body.IsEmpty ? SigV4.EmptyPayloadHash : SigV4.Hash(body);
         Uri uri = request.RequestUri!;

@@ -4,6 +4,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Json.Reading;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Json;
 
@@ -101,17 +102,17 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
     /// <exception cref="JsonFormatException">A file the columns are inferred from is not JSON of the layout read (the message names it).</exception>
     /// <exception cref="JsonValueException">The records the columns are inferred from hold values no type holds together.</exception>
     public static JsonDataset Open(string pathOrGlob, JsonDatasetOptions? options = null) =>
-        DatasetFiles.Sync(OpenCoreAsync([pathOrGlob ?? throw new ArgumentNullException(nameof(pathOrGlob))], options, useAsync: false, default));
+        DualMode.Sync(OpenCoreAsync([pathOrGlob ?? throw new ArgumentNullException(nameof(pathOrGlob))], options, useAsync: false, default));
 
     /// <summary>Opens the dataset of several paths, directories or globs, read in the order given.</summary>
     /// <inheritdoc cref="Open(string, JsonDatasetOptions?)"/>
     public static JsonDataset Open(IEnumerable<string> pathsOrGlobs, JsonDatasetOptions? options = null) =>
-        DatasetFiles.Sync(OpenCoreAsync([.. pathsOrGlobs ?? throw new ArgumentNullException(nameof(pathsOrGlobs))], options, useAsync: false, default));
+        DualMode.Sync(OpenCoreAsync([.. pathsOrGlobs ?? throw new ArgumentNullException(nameof(pathsOrGlobs))], options, useAsync: false, default));
 
     /// <summary>Opens the dataset of files known beforehand (no listing): read in the order given.</summary>
     /// <inheritdoc cref="Open(string, JsonDatasetOptions?)"/>
     public static JsonDataset Open(IEnumerable<JsonDatasetFile> files, JsonDatasetOptions? options = null) =>
-        DatasetFiles.Sync(OpenCoreAsync([.. files ?? throw new ArgumentNullException(nameof(files))], options, useAsync: false, default));
+        DualMode.Sync(OpenCoreAsync([.. files ?? throw new ArgumentNullException(nameof(files))], options, useAsync: false, default));
 
     /// <inheritdoc cref="Open(string, JsonDatasetOptions?)"/>
     public static ValueTask<JsonDataset> OpenAsync(string pathOrGlob, JsonDatasetOptions? options = null, CancellationToken cancellationToken = default) =>

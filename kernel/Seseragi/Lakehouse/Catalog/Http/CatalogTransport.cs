@@ -9,6 +9,12 @@ namespace Kaminari.Seseragi.Lakehouse.Catalog.Http;
 /// <summary>How the requests of a catalog are authorized: each attempt of a request is authorized afresh.</summary>
 internal interface ICatalogAuth
 {
+    /// <summary>
+    /// Gets ready to authorize the next request (fetches or renews a token, credentials), in the mode of the request:
+    /// called before it is sent, so <see cref="Authorize"/> then only adds what is held. By default nothing to do.
+    /// </summary>
+    ValueTask PrepareAsync(bool async, CancellationToken cancellationToken) => ValueTask.CompletedTask;
+
     /// <summary>Adds the authorization of <paramref name="request"/>, whose body is <paramref name="body"/> (empty for none).</summary>
     void Authorize(HttpRequestMessage request, ReadOnlySpan<byte> body);
 
@@ -118,11 +124,10 @@ internal sealed class CatalogTransport
         bool idempotent, IReadOnlyList<KeyValuePair<string, string>>? headers, string? contentType)
     {
         HttpSender sender = idempotent || method == HttpMethod.Get || method == HttpMethod.Head ? _retrying : _once;
+        if (_auth is { } auth) await auth.PrepareAsync(async, cancellationToken).ConfigureAwait(false);
         try
         {
-            return async
-                ? await sender.SendAsync(Build, ReadAsync, cancellationToken: cancellationToken).ConfigureAwait(false)
-                : sender.Send(Build, Read);
+            return await sender.SendAsync(Build, ReadAsync, alsoRetry: null, async, cancellationToken).ConfigureAwait(false);
         }
         catch (HttpRetriesExhaustedException e) when (e.InnerException is OperationCanceledException)
         {
@@ -133,10 +138,8 @@ internal sealed class CatalogTransport
             throw new CatalogException($"{method} {Path(url)} failed: {e.InnerException!.Message}", e.InnerException);
         }
 
-        HttpAnswer Read(HttpResponseMessage response, bool retried) => Answer(response, HttpSender.ReadBody(response), retried);
-
-        async Task<HttpAnswer> ReadAsync(HttpResponseMessage response, bool retried, CancellationToken ct) =>
-            Answer(response, await HttpSender.ReadBodyAsync(response, ct).ConfigureAwait(false), retried);
+        async ValueTask<HttpAnswer> ReadAsync(HttpResponseMessage response, bool retried, bool a, CancellationToken ct) =>
+            Answer(response, await HttpSender.ReadBodyAsync(response, a, ct).ConfigureAwait(false), retried);
 
         HttpAnswer Answer(HttpResponseMessage response, NativeBufferWriter? received, bool retried)
         {

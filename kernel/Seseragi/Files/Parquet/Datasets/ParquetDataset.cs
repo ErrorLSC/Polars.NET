@@ -6,6 +6,7 @@ using Apache.Arrow.Types;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet.Schema;
+using static Kaminari.Sazanami.Concurrency.DualMode;
 
 namespace Kaminari.Seseragi.Files.Parquet;
 
@@ -281,8 +282,6 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
 
     /// <inheritdoc/>
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-
-    internal static T Sync<T>(ValueTask<T> task) => DatasetFiles.Sync(task);
 
     private static async ValueTask<ParquetDataset> OpenCoreAsync(string[] inputs, ParquetDatasetOptions? options, bool useAsync, CancellationToken ct)
     {

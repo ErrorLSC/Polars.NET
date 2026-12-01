@@ -2,6 +2,7 @@ using System.Text;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
@@ -14,13 +15,17 @@ internal static class PathTables
 {
     /// <summary>Creates a table at the root of <paramref name="fileSystem"/>: its first metadata file, then the hint.</summary>
     /// <exception cref="IcebergException">A table is there already (or another writer created one meanwhile).</exception>
-    public static void Create(IWritableFileSystem fileSystem, NewTableMetadata table, string shown)
+    public static void Create(IWritableFileSystem fileSystem, NewTableMetadata table, string shown) =>
+        DualMode.Sync(CreateAsync(fileSystem, table, shown, async: false, default));
+
+    /// <inheritdoc cref="Create"/>
+    public static async ValueTask CreateAsync(IWritableFileSystem fileSystem, NewTableMetadata table, string shown, bool async, CancellationToken cancellationToken)
     {
-        RefuseExisting(fileSystem, shown);
+        await RefuseExistingAsync(fileSystem, shown, async, cancellationToken).ConfigureAwait(false);
         using NativeBufferWriter json = MetadataJson.Create(table);
-        if (!fileSystem.TryCreate(MetadataPath(1), json.WrittenMemory))
+        if (!await fileSystem.TryCreateAsync(MetadataPath(1), json.WrittenMemory, async, cancellationToken).ConfigureAwait(false))
             throw new IcebergException($"An Iceberg table was created at {shown} meanwhile.");
-        WriteHint(fileSystem, 1);
+        await WriteHintAsync(fileSystem, 1, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The metadata file of version <paramref name="version"/>, relative to the table.</summary>
@@ -28,12 +33,17 @@ internal static class PathTables
 
     /// <summary>Names version <paramref name="version"/> in the hint (readers that find it lagging follow the versions after it).</summary>
     public static void WriteHint(IWritableFileSystem fileSystem, int version) =>
-        fileSystem.Overwrite("metadata/version-hint.text", Encoding.ASCII.GetBytes(version.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        DualMode.Sync(WriteHintAsync(fileSystem, version, async: false, default));
+
+    /// <inheritdoc cref="WriteHint"/>
+    public static async ValueTask WriteHintAsync(IWritableFileSystem fileSystem, int version, bool async, CancellationToken cancellationToken) =>
+        await fileSystem.OverwriteAsync("metadata/version-hint.text", Encoding.ASCII.GetBytes(version.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Refuses a location that holds a table's metadata already (any metadata file, a hint).</summary>
-    private static void RefuseExisting(IWritableFileSystem fileSystem, string shown)
+    private static async ValueTask RefuseExistingAsync(IWritableFileSystem fileSystem, string shown, bool async, CancellationToken cancellationToken)
     {
-        IReadOnlyList<FileEntry> files = fileSystem.List("metadata");
+        IReadOnlyList<FileEntry> files = await fileSystem.ListAsync("metadata", null, async, cancellationToken).ConfigureAwait(false);
         if (files.Any(static f => f.Path.EndsWith(".metadata.json", StringComparison.Ordinal) || f.Path.EndsWith(".metadata.json.gz", StringComparison.Ordinal)
                                   || f.Path.EndsWith("version-hint.text", StringComparison.Ordinal)))
             throw new IcebergException($"An Iceberg table exists at {shown} already.");
@@ -45,13 +55,17 @@ internal static class PathTables
     /// <returns>Null when there is no table; the caller disposes the table.</returns>
     /// <exception cref="IcebergException">The table is not of format version 2, its current metadata file is not a
     /// path table's (<c>vN.metadata.json</c>), or its metadata names another location.</exception>
-    public static PathTable? Load(IFileSystem fileSystem, string location)
+    public static PathTable? Load(IFileSystem fileSystem, string location) =>
+        DualMode.Sync(LoadAsync(fileSystem, location, async: false, default));
+
+    /// <inheritdoc cref="Load"/>
+    public static async ValueTask<PathTable?> LoadAsync(IFileSystem fileSystem, string location, bool async, CancellationToken cancellationToken)
     {
         TableMetadata metadata;
         string path;
         try
         {
-            (metadata, path) = MetadataFiles.Load(fileSystem);
+            (metadata, path) = await MetadataFiles.LoadAsync(fileSystem, null, async, cancellationToken).ConfigureAwait(false);
         }
         catch (IcebergTableNotFoundException)
         {
@@ -69,7 +83,7 @@ internal static class PathTables
         if (!SameLocation(metadata.Location, location))
             throw new IcebergException($"The table at {location} names its location '{metadata.Location}' in its metadata; a table is written where its "
                                        + "metadata says it is.");
-        return new PathTable(metadata, version, MetadataFiles.Read(fileSystem, path)!);
+        return new PathTable(metadata, version, (await MetadataFiles.ReadAsync(fileSystem, path, async, cancellationToken).ConfigureAwait(false))!);
     }
 
     /// <summary>Whether a metadata location names the directory a table was opened at (<c>file:</c> forms of a local path alike).</summary>

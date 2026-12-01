@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
@@ -26,7 +27,11 @@ public static partial class AlterTable
     /// <exception cref="DeltaException">A property cannot be removed this way, or the table does not have it and
     /// <paramref name="ifExists"/> is not set.</exception>
     public static long? UnsetProperties(
-        IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<string> keys, bool ifExists = false, DateTimeOffset? now = null)
+        IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<string> keys, bool ifExists = false, DateTimeOffset? now = null) =>
+        DualMode.Sync(UnsetPropertiesAsync(fileSystem, table, keys, ifExists, now, async: false, default));
+
+    /// <inheritdoc cref="UnsetProperties"/>
+    public static async ValueTask<long?> UnsetPropertiesAsync(IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<string> keys, bool ifExists, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -52,11 +57,11 @@ public static partial class AlterTable
         }
         if (!removed) return null;
 
-        return Transaction.Start(fileSystem, table, UnsetPropertiesOperation)
+        return await Transaction.Start(fileSystem, table, UnsetPropertiesOperation)
             .WithParameter("properties", JsonText.StringArray(keys))
             .WithParameter("ifExists", ifExists)
             .SetMetadata(WithSchema(table.Metadata, table.Schema, table.PartitionColumns, configuration))
-            .Commit(now);
+            .CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Why a property cannot be removed by <see cref="UnsetProperties"/>; null when it can.</summary>

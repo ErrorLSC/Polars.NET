@@ -2,6 +2,7 @@ using System.Globalization;
 using System.IO.Compression;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 
@@ -19,10 +20,14 @@ internal static class MetadataFiles
     /// <param name="metadataFile">The metadata file to read (absolute, or relative to the root); null finds it.</param>
     /// <exception cref="IcebergTableNotFoundException">No metadata file is there.</exception>
     /// <exception cref="IcebergException">The metadata is not valid, or the current file cannot be told.</exception>
-    public static (TableMetadata Metadata, string Path) Load(IFileSystem fileSystem, string? metadataFile = null)
+    public static (TableMetadata Metadata, string Path) Load(IFileSystem fileSystem, string? metadataFile = null) =>
+        DualMode.Sync(LoadAsync(fileSystem, metadataFile, async: false, default));
+
+    /// <inheritdoc cref="Load"/>
+    public static async ValueTask<(TableMetadata Metadata, string Path)> LoadAsync(IFileSystem fileSystem, string? metadataFile, bool async, CancellationToken cancellationToken)
     {
-        string path = metadataFile ?? Current(fileSystem);
-        using NativeBufferWriter text = Read(fileSystem, path)
+        string path = metadataFile ?? await CurrentAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
+        using NativeBufferWriter text = await ReadAsync(fileSystem, path, async, cancellationToken).ConfigureAwait(false)
             ?? throw new IcebergTableNotFoundException($"The metadata file '{path}' does not exist.");
         try
         {
@@ -35,10 +40,10 @@ internal static class MetadataFiles
     }
 
     /// <summary>The current metadata file of a Hadoop-style table (see the class).</summary>
-    private static string Current(IFileSystem fileSystem)
+    private static async ValueTask<string> CurrentAsync(IFileSystem fileSystem, bool async, CancellationToken cancellationToken)
     {
-        IReadOnlyList<FileEntry> files = fileSystem.List("metadata");
-        if (fileSystem.ReadFile("metadata/version-hint.text") is { } hint)
+        IReadOnlyList<FileEntry> files = await fileSystem.ListAsync("metadata", null, async, cancellationToken).ConfigureAwait(false);
+        if (await fileSystem.ReadFileAsync("metadata/version-hint.text", async, cancellationToken).ConfigureAwait(false) is { } hint)
         {
             using (hint)
             {
@@ -103,9 +108,13 @@ internal static class MetadataFiles
     private static string Name(string path) => path[(path.LastIndexOf('/') + 1)..];
 
     /// <summary>A metadata file's JSON (decompressed when it is GZIP), or null when it does not exist.</summary>
-    internal static NativeBufferWriter? Read(IFileSystem fileSystem, string path)
+    internal static NativeBufferWriter? Read(IFileSystem fileSystem, string path) =>
+        DualMode.Sync(ReadAsync(fileSystem, path, async: false, default));
+
+    /// <inheritdoc cref="Read"/>
+    internal static async ValueTask<NativeBufferWriter?> ReadAsync(IFileSystem fileSystem, string path, bool async, CancellationToken cancellationToken)
     {
-        using FileBytes? bytes = fileSystem.ReadFile(path);
+        using FileBytes? bytes = await fileSystem.ReadFileAsync(path, async, cancellationToken).ConfigureAwait(false);
         if (bytes is null) return null;
         var text = new NativeBufferWriter();
         try

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Engine;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta.Log;
@@ -27,22 +28,26 @@ internal sealed class LogSegment
     /// <param name="fileSystem">The table storage.</param>
     /// <param name="version">The version wanted, or null for the latest.</param>
     /// <param name="useCheckpoints">False to start from commit 0 whatever the checkpoints (tests compare the two).</param>
-    public static LogSegment Find(IFileSystem fileSystem, long? version, bool useCheckpoints)
+    public static LogSegment Find(IFileSystem fileSystem, long? version, bool useCheckpoints) =>
+        DualMode.Sync(FindAsync(fileSystem, version, useCheckpoints, async: false, default));
+
+    /// <inheritdoc cref="Find"/>
+    public static async ValueTask<LogSegment> FindAsync(IFileSystem fileSystem, long? version, bool useCheckpoints, bool async, CancellationToken cancellationToken)
     {
         // A catalog-managed table is what its catalog says: asked once, before listing.
-        CatalogLog? log = CatalogManaged.CatalogOf(fileSystem)?.GetLog();
+        CatalogLog? log = await CatalogLogAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
 
         // The hint lets a long log be listed from its last checkpoint on. It may be stale or missing, and it is of
         // no use for a version before it; then the whole log is listed.
-        long? hint = useCheckpoints ? ReadLastCheckpointHint(fileSystem) : null;
+        long? hint = useCheckpoints ? await ReadLastCheckpointHintAsync(fileSystem, async, cancellationToken).ConfigureAwait(false) : null;
         if (hint is long from && (version is null || version >= from))
         {
-            List<LogFile> tail = Listed(fileSystem, $"{from:D20}", log);
+            List<LogFile> tail = await ListedAsync(fileSystem, $"{from:D20}", log, async, cancellationToken).ConfigureAwait(false);
             LogSegment? segment = TryBuild(tail, version, useCheckpoints, requireCheckpoint: true, out _);
             if (segment is not null) return segment;
         }
 
-        List<LogFile> all = Listed(fileSystem, null, log);
+        List<LogFile> all = await ListedAsync(fileSystem, null, log, async, cancellationToken).ConfigureAwait(false);
         return TryBuild(all, version, useCheckpoints, requireCheckpoint: false, out string? error)
             ?? throw (all.Count == 0 || error is null
                 ? new DeltaTableNotFoundException("No Delta table found: the log directory holds no commit.")
@@ -50,30 +55,45 @@ internal sealed class LogSegment
     }
 
     /// <summary>The commit files still present in the log, oldest first (for a catalog-managed table, as its catalog has them).</summary>
-    public static List<LogFile> ListCommits(IFileSystem fileSystem)
+    public static List<LogFile> ListCommits(IFileSystem fileSystem) => DualMode.Sync(ListCommitsAsync(fileSystem, async: false, default));
+
+    /// <inheritdoc cref="ListCommits"/>
+    public static async ValueTask<List<LogFile>> ListCommitsAsync(IFileSystem fileSystem, bool async, CancellationToken cancellationToken)
     {
-        List<LogFile> commits = Listed(fileSystem, null, CatalogManaged.CatalogOf(fileSystem)?.GetLog());
+        CatalogLog? log = await CatalogLogAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
+        List<LogFile> commits = await ListedAsync(fileSystem, null, log, async, cancellationToken).ConfigureAwait(false);
         commits.RemoveAll(static f => f.Kind != LogFileKind.Commit);
         commits.Sort(static (a, b) => a.Version.CompareTo(b.Version));
         return commits;
     }
 
-    private static List<LogFile> Listed(IFileSystem fileSystem, string? startFrom, CatalogLog? log) =>
-        log is null ? ListLog(fileSystem, startFrom) : CatalogManaged.Apply(ListLog(fileSystem, startFrom), log);
+    /// <summary>What the table's managing catalog holds of its log; null when no catalog manages it.</summary>
+    private static async ValueTask<CatalogLog?> CatalogLogAsync(IFileSystem fileSystem, bool async, CancellationToken cancellationToken) =>
+        CatalogManaged.CatalogOf(fileSystem) is { } catalog ? await catalog.GetLogAsync(async, cancellationToken).ConfigureAwait(false) : null;
 
-    internal static List<LogFile> ListLog(IFileSystem fileSystem, string? startFrom)
+    private static async ValueTask<List<LogFile>> ListedAsync(IFileSystem fileSystem, string? startFrom, CatalogLog? log, bool async,
+        CancellationToken cancellationToken)
+    {
+        List<LogFile> listed = await ListLogAsync(fileSystem, startFrom, async, cancellationToken).ConfigureAwait(false);
+        return log is null ? listed : CatalogManaged.Apply(listed, log);
+    }
+
+    internal static List<LogFile> ListLog(IFileSystem fileSystem, string? startFrom) => DualMode.Sync(ListLogAsync(fileSystem, startFrom, async: false, default));
+
+    /// <inheritdoc cref="ListLog"/>
+    internal static async ValueTask<List<LogFile>> ListLogAsync(IFileSystem fileSystem, string? startFrom, bool async, CancellationToken cancellationToken)
     {
         var files = new List<LogFile>();
-        foreach (FileEntry entry in fileSystem.List(LogFile.LogDirectory, startFrom))
+        foreach (FileEntry entry in await fileSystem.ListAsync(LogFile.LogDirectory, startFrom, async, cancellationToken).ConfigureAwait(false))
         {
             if (LogFile.TryParse(entry, out LogFile file)) files.Add(file);
         }
         return files;
     }
 
-    private static long? ReadLastCheckpointHint(IFileSystem fileSystem)
+    private static async ValueTask<long?> ReadLastCheckpointHintAsync(IFileSystem fileSystem, bool async, CancellationToken cancellationToken)
     {
-        using FileBytes? bytes = fileSystem.ReadFile($"{LogFile.LogDirectory}/_last_checkpoint");
+        using FileBytes? bytes = await fileSystem.ReadFileAsync($"{LogFile.LogDirectory}/_last_checkpoint", async, cancellationToken).ConfigureAwait(false);
         if (bytes is null) return null;
         try
         {

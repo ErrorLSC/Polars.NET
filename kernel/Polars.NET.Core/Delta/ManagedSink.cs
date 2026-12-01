@@ -73,8 +73,8 @@ internal static class ManagedSink
     /// and by rows. <paramref name="describe"/> describes a partition from a one-row frame of its rows (null without
     /// keys), once, when its first rows come; <paramref name="pathFor"/> names its file of an index (0, 1, …), when the
     /// file opens (calls are serialized). A file is committed when it is full, or at the end. No rows, no file. On a
-    /// failure every open file is given up (nothing of it stays) and the first error, in the order of the rows,
-    /// rethrown; files committed before stay for the caller to remove. The files are written by the shared
+    /// failure (a cancellation too) every open file is given up and the files committed before are deleted again:
+    /// nothing of a failed sink stays; the first error, in the order of the rows, is rethrown. The files are written by the shared
     /// <see cref="DatasetSink{TPartition}"/> (as the dataset writers write theirs).
     /// </summary>
     /// <param name="keysPreGrouped">Whether the rows come grouped by their keys (each partition's rows together): then
@@ -82,21 +82,24 @@ internal static class ManagedSink
     /// <param name="approxBytesPerFile">The size a file closes at on disk (the last rows cut to fit); 0 for no limit.</param>
     public static SinkResult Sink<TPartition>(
         IWritableFileSystem fileSystem, LazyFrameHandle rows, string[] keys, bool keysPreGrouped, StructField[] dataFields,
-        Func<DataFrameHandle?, TPartition> describe, Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile) =>
-        Sink(fileSystem, rows, keys, keysPreGrouped, schema => WriterSchema(schema, dataFields), describe, pathFor, options, approxBytesPerFile);
+        Func<DataFrameHandle?, TPartition> describe, Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile,
+        CancellationToken cancellationToken = default) =>
+        Sink(fileSystem, rows, keys, keysPreGrouped, schema => WriterSchema(schema, dataFields), describe, pathFor, options, approxBytesPerFile,
+            cancellationToken: cancellationToken);
 
     /// <summary>
     /// As <see cref="Sink{TPartition}(IWritableFileSystem, LazyFrameHandle, string[], bool, StructField[], Func{DataFrameHandle?, TPartition}, Func{TPartition, long, string}, KernelWriteOptions, ulong)"/>,
     /// the files' schema given by <paramref name="writerSchema"/>: from the first batch's schema, the schema the files
     /// are written with (field ids in each field's metadata) and the paths of the columns to write as Parquet maps.
     /// Each chunk is shown to <paramref name="inspect"/> first (it may throw to refuse the rows); its last
-    /// <paramref name="trailing"/> columns are not written.
+    /// <paramref name="trailing"/> columns are not written. A cancellation is seen between the engine's batches: the
+    /// engine stops, the open files are given up (as on a failure) and <see cref="OperationCanceledException"/> thrown.
     /// </summary>
     public static SinkResult Sink<TPartition>(
         IWritableFileSystem fileSystem, LazyFrameHandle rows, string[] keys, bool keysPreGrouped,
         Func<Schema, (Schema Schema, IReadOnlySet<string>? Maps)> writerSchema,
         Func<DataFrameHandle?, TPartition> describe, Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile,
-        Action<RecordBatch>? inspect = null, int trailing = 0, DatasetFileFormat? format = null)
+        Action<RecordBatch>? inspect = null, int trailing = 0, DatasetFileFormat? format = null, CancellationToken cancellationToken = default)
     {
         int rowGroupRows = options.RowGroupSize > 0 ? options.RowGroupSize : DefaultRowGroupRows;
         long budget = MemoryBudget;
@@ -109,8 +112,10 @@ internal static class ManagedSink
             using CollectBatchesHandle batches = PolarsWrapper.LazyCollectBatches(rows, PlEngine.Streaming, options.MaintainOrder, (nuint)rowGroupRows);
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested(); // disposing the batches then stops the engine
                 using DataFrameHandle batch = PolarsWrapper.CollectBatchesNext(batches, out bool done);
                 if (done) break;
+                cancellationToken.ThrowIfCancellationRequested();
                 if (keys.Length == 0)
                 {
                     // Without keys each chunk is written as it comes and let go: a frame's chunks are not held together.
@@ -155,7 +160,7 @@ internal static class ManagedSink
         }
         catch
         {
-            sink?.GiveUp();
+            GiveUp(fileSystem, sink);
             throw;
         }
         finally
@@ -191,7 +196,7 @@ internal static class ManagedSink
         IWritableFileSystem fileSystem, LazyFrameHandle rows, int keyCount, Func<RecordBatch, IArrowArray[]> keysOf,
         Func<PartitionRow, TPartition> describe, Func<Schema, (Schema Schema, IReadOnlySet<string>? Maps)> writerSchema,
         Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile,
-        Action<RecordBatch>? inspect = null, int trailing = 0, DatasetFileFormat? format = null)
+        Action<RecordBatch>? inspect = null, int trailing = 0, DatasetFileFormat? format = null, CancellationToken cancellationToken = default)
     {
         int rowGroupRows = options.RowGroupSize > 0 ? options.RowGroupSize : DefaultRowGroupRows;
         long budget = MemoryBudget;
@@ -201,8 +206,10 @@ internal static class ManagedSink
             using CollectBatchesHandle batches = PolarsWrapper.LazyCollectBatches(rows, PlEngine.Streaming, options.MaintainOrder, (nuint)rowGroupRows);
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested(); // disposing the batches then stops the engine
                 using DataFrameHandle batch = PolarsWrapper.CollectBatchesNext(batches, out bool done);
                 if (done) break;
+                cancellationToken.ThrowIfCancellationRequested();
                 List<RecordBatch> chunks = [.. Chunks(batch)];
                 List<IArrowArray> keys = [];
                 try
@@ -238,12 +245,33 @@ internal static class ManagedSink
         }
         catch
         {
-            sink?.GiveUp();
+            GiveUp(fileSystem, sink);
             throw;
         }
         finally
         {
             sink?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A failed sink: its open files given up, then the files it committed deleted again (best effort: a file that
+    /// cannot be deleted is left, the failure reported stays the first one).
+    /// </summary>
+    private static void GiveUp<TPartition>(IWritableFileSystem fileSystem, DatasetSink<TPartition>? sink)
+    {
+        if (sink is null) return;
+        sink.GiveUp();
+        foreach (SunkFile<TPartition> file in sink.Landed())
+        {
+            try
+            {
+                fileSystem.Delete(file.Path);
+            }
+            catch (Exception e)
+            {
+                System.Diagnostics.Trace.TraceWarning($"Could not delete {file.Path} after a failed write: {e.Message}");
+            }
         }
     }
 

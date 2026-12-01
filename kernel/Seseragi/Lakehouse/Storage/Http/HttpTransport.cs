@@ -133,6 +133,52 @@ internal static class HttpTransport
         }
     }
 
+    /// <summary>
+    /// <see cref="Send"/>, one implementation for both modes (<paramref name="async"/> false: done on the calling thread,
+    /// complete when it returns).
+    /// </summary>
+    public static async ValueTask<StoreResponse> SendAsync(
+        Func<HttpRequestMessage> build, RetrySettings retry, Func<HttpStatusCode, bool>? alsoRetry, bool metadata, HttpOptions? http,
+        bool async, CancellationToken cancellationToken)
+    {
+        var (store, metadataClient) = ClientsFor(http ?? HttpOptions.Default);
+        try
+        {
+            using HttpAnswer answer = await new HttpSender(metadata ? metadataClient : store, retry)
+                .SendAsync(build, alsoRetry, async, cancellationToken).ConfigureAwait(false);
+            return StoreResponse.From(answer);
+        }
+        catch (HttpRetriesExhaustedException e)
+        {
+            throw new StorageException(e.Message, inner: e.InnerException);
+        }
+    }
+
+    /// <summary>
+    /// Sends the request <paramref name="build"/> makes and hands the answer (its body not read) to
+    /// <paramref name="read"/> with whether an earlier attempt was made and the mode to read in; one implementation for
+    /// both modes (see <see cref="SendAsync(Func{HttpRequestMessage}, RetrySettings, Func{HttpStatusCode, bool}?, bool, HttpOptions?, bool, CancellationToken)"/>).
+    /// </summary>
+    public static async ValueTask<T> SendAsync<T>(
+        Func<HttpRequestMessage> build, Func<HttpResponseMessage, bool, bool, CancellationToken, ValueTask<T>> read, RetrySettings retry,
+        Func<HttpStatusCode, bool>? alsoRetry, HttpOptions? http, bool async, CancellationToken cancellationToken)
+    {
+        var (store, _) = ClientsFor(http ?? HttpOptions.Default);
+        try
+        {
+            return await new HttpSender(store, retry).SendAsync(build, read, alsoRetry, async, cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRetriesExhaustedException e)
+        {
+            throw new StorageException(e.Message, inner: e.InnerException);
+        }
+    }
+
+    /// <summary>Reads an answer's whole body (none for a HEAD) into a <see cref="StoreResponse"/>, in either mode.</summary>
+    public static async ValueTask<StoreResponse> BufferAsync(HttpResponseMessage response, bool retried, bool async, CancellationToken cancellationToken) =>
+        new(response.StatusCode, response.Headers, response.Content.Headers,
+            await HttpSender.ReadBodyAsync(response, async, cancellationToken).ConfigureAwait(false), retried);
+
     /// <summary>Reads an answer's whole body (none for a HEAD) into a <see cref="StoreResponse"/>.</summary>
     public static async Task<StoreResponse> Buffer(HttpResponseMessage response, bool retried, CancellationToken cancellationToken) =>
         new(response.StatusCode, response.Headers, response.Content.Headers,

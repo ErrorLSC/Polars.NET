@@ -5,6 +5,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Sazanami.Arrow.Builders;
 using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Delta;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Iceberg;
 
@@ -28,7 +29,11 @@ public static class IcebergKernelDetail
     /// <summary>The detail of the table at <paramref name="location"/> (its directory or a metadata file), at its current metadata.</summary>
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="IcebergException">Its metadata cannot be read.</exception>
-    public static IcebergDetailInfo Detail(string location, CloudArgs? cloud = null)
+    public static IcebergDetailInfo Detail(string location, CloudArgs? cloud = null) => DualMode.Sync(DetailAsync(location, cloud, async: false, default));
+
+    /// <inheritdoc cref="Detail"/>
+    /// <param name="async">Whether the metadata is read asynchronously.</param>
+    public static async ValueTask<IcebergDetailInfo> DetailAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(location);
@@ -36,7 +41,7 @@ public static class IcebergKernelDetail
         IFileSystem fileSystem = root.Contains("://", StringComparison.Ordinal) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
         try
         {
-            (TableMetadata metadata, string path) = MetadataFiles.Load(fileSystem, metadataFile);
+            (TableMetadata metadata, string path) = await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false);
             // The file as a reader (or a catalog registering the table) opens it: the loader names it under the root.
             return Of(metadata, DeltaKernelScan.Combine(root, path));
         }
@@ -53,7 +58,11 @@ public static class IcebergKernelDetail
     /// </summary>
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="IcebergException">Its metadata cannot be read.</exception>
-    public static DataFrameHandle Snapshots(string location, CloudArgs? cloud = null)
+    public static DataFrameHandle Snapshots(string location, CloudArgs? cloud = null) => DualMode.Sync(SnapshotsAsync(location, cloud, async: false, default));
+
+    /// <inheritdoc cref="Snapshots(string, CloudArgs?)"/>
+    /// <param name="async">Whether the metadata is read asynchronously.</param>
+    public static async ValueTask<DataFrameHandle> SnapshotsAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(location);
@@ -61,7 +70,7 @@ public static class IcebergKernelDetail
         IFileSystem fileSystem = root.Contains("://", StringComparison.Ordinal) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
         try
         {
-            return Snapshots(MetadataFiles.Load(fileSystem, metadataFile).Metadata);
+            return Snapshots((await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false)).Metadata);
         }
         finally
         {

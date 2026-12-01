@@ -2,6 +2,7 @@ using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Exceptions;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Delta;
 
@@ -27,7 +28,11 @@ internal static class DeltaKernelClone
     /// <exception cref="Exceptions.PolarsException">The two are in buckets of different providers.</exception>
     public static long Clone(
         string sourcePath, string targetPath, long? version, DateTimeOffset? timestamp, IReadOnlyDictionary<string, string>? properties,
-        CloudArgs? cloud = null)
+        CloudArgs? cloud = null) =>
+        DualMode.Sync(CloneAsync(sourcePath, targetPath, version, timestamp, properties, cloud, async: false, default));
+
+    /// <inheritdoc cref="Clone"/>
+    public static async ValueTask<long> CloneAsync(string sourcePath, string targetPath, long? version, DateTimeOffset? timestamp, IReadOnlyDictionary<string, string>? properties, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(sourcePath);
         ArgumentException.ThrowIfNullOrEmpty(targetPath);
@@ -45,14 +50,14 @@ internal static class DeltaKernelClone
         IWritableFileSystem target = TableStorage.Open(targetPath, cloud).Store;
         try
         {
-            Snapshot latest = DeltaKernelWrite.TryLoad(source, sourcePath, cloud) ?? throw new DeltaTableNotFoundException($"No Delta table at {sourcePath}.");
+            Snapshot latest = await DeltaKernelWrite.TryLoadAsync(source, sourcePath, cloud, async, cancellationToken).ConfigureAwait(false) ?? throw new DeltaTableNotFoundException($"No Delta table at {sourcePath}.");
             if (CatalogManaged.IsCatalogManaged(latest.Protocol))
                 throw new DeltaException($"Cannot clone {sourcePath}: it is a catalog-managed table, read through its catalog only.");
-            Snapshot snapshot = version is long v ? Snapshot.Load(source, v)
-                : timestamp is DateTimeOffset t ? Snapshot.LoadAsOf(source, t)
+            Snapshot snapshot = version is long v ? await Snapshot.LoadAsync(source, v, async, cancellationToken).ConfigureAwait(false)
+                : timestamp is DateTimeOffset t ? await Snapshot.LoadAsOfAsync(source, t, async, cancellationToken).ConfigureAwait(false)
                 : latest;
             TableFeatures.EnsureReadable(snapshot.Protocol, snapshot.Metadata);
-            if (target.ListAll("").Count > 0)
+            if ((await target.ListAllAsync("", async, cancellationToken).ConfigureAwait(false)).Count > 0)
                 throw new DeltaException($"Cannot clone into {targetPath}: the location is not empty.");
 
             // In-commit timestamps of the source start at a version of its own: the clone has them from version 0.
@@ -87,7 +92,7 @@ internal static class DeltaKernelClone
                 .WithMetric("sourceNumOfFiles", snapshot.Files.Count);
             foreach (DomainMetadataAction domain in snapshot.DomainMetadata.Values) transaction.Add(domain);
             foreach (AddAction file in snapshot.Files) transaction.Add(Referenced(file, sourceRoot));
-            return transaction.Commit();
+            return await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -142,14 +147,18 @@ internal static class DeltaKernelConvert
     /// <param name="partitionSchema">The partition columns and their types; null for none.</param>
     /// <param name="collectStatistics">Give each file the statistics of its footer.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static long? Convert(string path, Kaminari.Seseragi.Lakehouse.Delta.Schema.StructType? partitionSchema, bool collectStatistics, CloudArgs? cloud = null)
+    public static long? Convert(string path, Kaminari.Seseragi.Lakehouse.Delta.Schema.StructType? partitionSchema, bool collectStatistics, CloudArgs? cloud = null) =>
+        DualMode.Sync(ConvertAsync(path, partitionSchema, collectStatistics, cloud, async: false, default));
+
+    /// <inheritdoc cref="Convert"/>
+    public static async ValueTask<long?> ConvertAsync(string path, Kaminari.Seseragi.Lakehouse.Delta.Schema.StructType? partitionSchema, bool collectStatistics, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         IWritableFileSystem store = TableStorage.Open(path, cloud).Store;
         try
         {
-            long? version = ConvertToDelta.Convert(store, partitionSchema, collectStatistics);
-            if (version is long committed) DeltaKernelWrite.TryCheckpoint(store, path, committed, cloud);
+            long? version = await ConvertToDelta.ConvertAsync(store, partitionSchema, collectStatistics, null, async, cancellationToken).ConfigureAwait(false);
+            if (version is long committed) await DeltaKernelWrite.TryCheckpointAsync(store, path, committed, cloud, async).ConfigureAwait(false);
             return version;
         }
         finally

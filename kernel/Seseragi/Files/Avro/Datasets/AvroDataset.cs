@@ -3,6 +3,7 @@ using System.Linq.Expressions;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Avro;
 
@@ -104,17 +105,17 @@ public sealed class AvroDataset : IDisposable, IAsyncDisposable
     /// The first file (every file, united by name) is not an Avro object container file, or (united) no type holds a column's types in two files.
     /// </exception>
     public static AvroDataset Open(string pathOrGlob, AvroDatasetOptions? options = null) =>
-        DatasetFiles.Sync(OpenCoreAsync([pathOrGlob ?? throw new ArgumentNullException(nameof(pathOrGlob))], options, default));
+        DualMode.Sync(OpenCoreAsync([pathOrGlob ?? throw new ArgumentNullException(nameof(pathOrGlob))], options, default));
 
     /// <summary>Opens the dataset of several paths, directories or globs, read in the order given.</summary>
     /// <inheritdoc cref="Open(string, AvroDatasetOptions?)"/>
     public static AvroDataset Open(IEnumerable<string> pathsOrGlobs, AvroDatasetOptions? options = null) =>
-        DatasetFiles.Sync(OpenCoreAsync([.. pathsOrGlobs ?? throw new ArgumentNullException(nameof(pathsOrGlobs))], options, default));
+        DualMode.Sync(OpenCoreAsync([.. pathsOrGlobs ?? throw new ArgumentNullException(nameof(pathsOrGlobs))], options, default));
 
     /// <summary>Opens the dataset of files known beforehand (no listing): read in the order given.</summary>
     /// <inheritdoc cref="Open(string, AvroDatasetOptions?)"/>
     public static AvroDataset Open(IEnumerable<AvroDatasetFile> files, AvroDatasetOptions? options = null) =>
-        DatasetFiles.Sync(OpenCoreAsync([.. files ?? throw new ArgumentNullException(nameof(files))], options, default));
+        DualMode.Sync(OpenCoreAsync([.. files ?? throw new ArgumentNullException(nameof(files))], options, default));
 
     /// <inheritdoc cref="Open(string, AvroDatasetOptions?)"/>
     public static ValueTask<AvroDataset> OpenAsync(string pathOrGlob, AvroDatasetOptions? options = null, CancellationToken cancellationToken = default) =>

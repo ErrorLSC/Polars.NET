@@ -6,6 +6,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Wrappers;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Iceberg;
 
@@ -26,14 +27,19 @@ internal static class IcebergRowLevel
 
     /// <summary>
     /// Deletes the rows <paramref name="predicate"/> matches (not consumed) as the table's <c>write.delete.mode</c>
-    /// says: copy-on-write (<see cref="IcebergCopyOnWrite.ReplaceRows"/>, the default) or merge-on-read
-    /// (<see cref="IcebergMergeOnRead.Delete"/>).
+    /// says: copy-on-write (<see cref="IcebergCopyOnWrite.ReplaceRowsAsync"/>, the default) or merge-on-read
+    /// (<see cref="IcebergMergeOnRead.DeleteAsync"/>).
     /// </summary>
     /// <returns>The snapshot committed; null when nothing matched (nothing is committed).</returns>
     public static Snapshot? Delete(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate) =>
+        DualMode.Sync(DeleteAsync(t, target, predicate, async: false, default));
+
+    /// <inheritdoc cref="Delete"/>
+    public static ValueTask<Snapshot?> DeleteAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, bool async,
+        CancellationToken cancellationToken) =>
         MergeOnRead(target.Metadata, t.Location, "delete")
-            ? IcebergMergeOnRead.Delete(t, target, predicate)
-            : IcebergCopyOnWrite.ReplaceRows(t, target, predicate, [], overwrite: false);
+            ? IcebergMergeOnRead.DeleteAsync(t, target, predicate, async, cancellationToken)
+            : IcebergCopyOnWrite.ReplaceRowsAsync(t, target, predicate, [], overwrite: false, async, cancellationToken);
 
     /// <summary>
     /// Whether the table's row-level <paramref name="operation"/>s (<c>delete</c>, <c>update</c>, <c>merge</c>) are

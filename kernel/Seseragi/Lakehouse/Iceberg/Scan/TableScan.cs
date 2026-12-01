@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Samidare.IR;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
@@ -33,7 +34,22 @@ internal interface IRemotePlanner
     /// the filter's columns are those of the snapshot's schema when <paramref name="useSnapshotSchema"/>, else the
     /// table's current schema.
     /// </summary>
-    IReadOnlyList<ScanTask> Plan(TableMetadata metadata, long snapshotId, bool useSnapshotSchema, ScalarExpr? filter);
+    /// <param name="metadata">The table's metadata.</param>
+    /// <param name="snapshotId">The snapshot.</param>
+    /// <param name="useSnapshotSchema">Whether the filter is in the snapshot's schema (else the table's current one).</param>
+    /// <param name="filter">The rows wanted; null for every one.</param>
+    /// <param name="async">Whether to run asynchronously (false: on the calling thread, complete when it returns).</param>
+    /// <param name="cancellationToken">Cancels the planning.</param>
+    ValueTask<IReadOnlyList<ScanTask>> PlanAsync(TableMetadata metadata, long snapshotId, bool useSnapshotSchema, ScalarExpr? filter, bool async,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>The blocking form of <see cref="IRemotePlanner"/>'s call (done on the calling thread).</summary>
+internal static class RemotePlanners
+{
+    /// <inheritdoc cref="IRemotePlanner.PlanAsync"/>
+    public static IReadOnlyList<ScanTask> Plan(this IRemotePlanner planner, TableMetadata metadata, long snapshotId, bool useSnapshotSchema, ScalarExpr? filter) =>
+        DualMode.Sync(planner.PlanAsync(metadata, snapshotId, useSnapshotSchema, filter, async: false, default));
 }
 
 /// <summary>
@@ -95,19 +111,35 @@ internal sealed class TableScan
         }
     }
 
+    /// <inheritdoc cref="Tasks"/>
+    public async ValueTask<IReadOnlyList<ScanTask>> TasksAsync(bool async, CancellationToken cancellationToken)
+    {
+        lock (_lock)
+        {
+            if (_all is { } all) return all;
+        }
+        IReadOnlyList<ScanTask> tasks = (await TasksForAsync(null, null, async, cancellationToken).ConfigureAwait(false)).Tasks;
+        lock (_lock) return _all ??= tasks;
+    }
+
     /// <summary>
     /// The scan of the snapshot <paramref name="selector"/> picks (its manifest list read, not its manifests); with
     /// <paramref name="remote"/>, planned by the catalog (no manifest read).
     /// </summary>
     /// <exception cref="IcebergException">The snapshot does not exist, or its manifest list cannot be read.</exception>
-    public static TableScan Plan(IFileSystem fileSystem, TableMetadata metadata, SnapshotSelector? selector = null, IRemotePlanner? remote = null)
+    public static TableScan Plan(IFileSystem fileSystem, TableMetadata metadata, SnapshotSelector? selector = null, IRemotePlanner? remote = null) =>
+        DualMode.Sync(PlanAsync(fileSystem, metadata, selector, remote, async: false, default));
+
+    /// <inheritdoc cref="Plan"/>
+    public static async ValueTask<TableScan> PlanAsync(IFileSystem fileSystem, TableMetadata metadata, SnapshotSelector? selector, IRemotePlanner? remote,
+        bool async, CancellationToken cancellationToken)
     {
         selector ??= SnapshotSelector.Current;
         (Snapshot? snapshot, bool ownSchema) = Choose(metadata, selector);
         IcebergSchema schema = ownSchema && snapshot?.SchemaId is int id ? metadata.Schema(id) : metadata.CurrentSchema;
         if (snapshot is null) return new TableScan(fileSystem, metadata, null, schema, []);
         if (remote is not null) return new TableScan(fileSystem, metadata, snapshot, schema, [], remote, ownSchema);
-        return new TableScan(fileSystem, metadata, snapshot, schema, [.. ManifestsOf(fileSystem, snapshot)]);
+        return new TableScan(fileSystem, metadata, snapshot, schema, [.. await ManifestsOfAsync(fileSystem, snapshot, async, cancellationToken).ConfigureAwait(false)]);
     }
 
     /// <summary>
@@ -117,16 +149,22 @@ internal sealed class TableScan
     /// plans asks it with <paramref name="filter"/> (null: every file; no manifest read).
     /// </summary>
     /// <exception cref="IcebergException">A manifest cannot be read, or the catalog's planning failed.</exception>
-    public (IReadOnlyList<ScanTask> Tasks, int ManifestsRead) TasksFor(DataFileSkipping? skipping, ScalarExpr? filter)
+    public (IReadOnlyList<ScanTask> Tasks, int ManifestsRead) TasksFor(DataFileSkipping? skipping, ScalarExpr? filter) =>
+        DualMode.Sync(TasksForAsync(skipping, filter, async: false, default));
+
+    /// <inheritdoc cref="TasksFor"/>
+    public async ValueTask<(IReadOnlyList<ScanTask> Tasks, int ManifestsRead)> TasksForAsync(DataFileSkipping? skipping, ScalarExpr? filter, bool async,
+        CancellationToken cancellationToken)
     {
-        if (_remote is not null) return (Snapshot is null ? [] : _remote.Plan(Metadata, Snapshot.SnapshotId, _ownSchema, filter), 0);
+        if (_remote is not null)
+            return (Snapshot is null ? [] : await _remote.PlanAsync(Metadata, Snapshot.SnapshotId, _ownSchema, filter, async, cancellationToken).ConfigureAwait(false), 0);
         List<ContentFile> data = [], deletes = [];
         int read = 0;
         foreach (ManifestFile manifest in Manifests)
         {
             if (skipping is not null && !skipping.MightMatch(manifest)) continue;
             read++;
-            foreach (ContentFile file in Entries(manifest))
+            foreach (ContentFile file in await EntriesAsync(manifest, async, cancellationToken).ConfigureAwait(false))
             {
                 if (file.Status == EntryStatus.Deleted) continue;
                 if (file.Content != FileContent.Data) deletes.Add(file);
@@ -138,13 +176,16 @@ internal sealed class TableScan
 
     /// <summary>A live data file of the snapshot (the first, in the order of its manifests), reading manifests until one is found; null for none.</summary>
     /// <exception cref="IcebergException">A manifest cannot be read.</exception>
-    public ContentFile? FirstDataFile()
+    public ContentFile? FirstDataFile() => DualMode.Sync(FirstDataFileAsync(async: false, default));
+
+    /// <inheritdoc cref="FirstDataFile"/>
+    public async ValueTask<ContentFile?> FirstDataFileAsync(bool async, CancellationToken cancellationToken)
     {
-        if (_remote is not null) return Tasks.Count > 0 ? Tasks[0].File : null;
+        if (_remote is not null) return await TasksAsync(async, cancellationToken).ConfigureAwait(false) is { Count: > 0 } tasks ? tasks[0].File : null;
         foreach (ManifestFile manifest in Manifests)
         {
             if (manifest.Content != ManifestContent.Data) continue;
-            foreach (ContentFile file in Entries(manifest))
+            foreach (ContentFile file in await EntriesAsync(manifest, async, cancellationToken).ConfigureAwait(false))
             {
                 if (file.Status != EntryStatus.Deleted && file.Content == FileContent.Data) return file;
             }
@@ -153,13 +194,13 @@ internal sealed class TableScan
     }
 
     /// <summary>A manifest's entries (read the first time it is asked for, kept).</summary>
-    private ContentFile[] Entries(ManifestFile manifest)
+    private async ValueTask<ContentFile[]> EntriesAsync(ManifestFile manifest, bool async, CancellationToken cancellationToken)
     {
         lock (_lock)
         {
             if (_entries.TryGetValue(manifest.Path, out ContentFile[]? known)) return known;
         }
-        ContentFile[] entries = [.. ManifestReader.ReadEntries(_fileSystem, manifest)];
+        ContentFile[] entries = [.. await ManifestReader.ReadEntriesAsync(_fileSystem, manifest, async, cancellationToken).ConfigureAwait(false)];
         lock (_lock) return _entries.TryAdd(manifest.Path, entries) ? entries : _entries[manifest.Path];
     }
 
@@ -195,11 +236,15 @@ internal sealed class TableScan
         return (metadata.CurrentSnapshot, false);
     }
 
-    private static IEnumerable<ManifestFile> ManifestsOf(IFileSystem fileSystem, Snapshot snapshot)
+    private static async ValueTask<IReadOnlyList<ManifestFile>> ManifestsOfAsync(IFileSystem fileSystem, Snapshot snapshot, bool async,
+        CancellationToken cancellationToken)
     {
-        if (snapshot.ManifestList is { } list) return ManifestReader.ReadList(fileSystem, list);
+        if (snapshot.ManifestList is { } list) return await ManifestReader.ReadListAsync(fileSystem, list, async, cancellationToken).ConfigureAwait(false);
         // v1 snapshots may list their manifests inline: each names its spec in its header.
-        return [.. snapshot.Manifests!.Select(m => ManifestReader.Inline(m, ManifestReader.HeaderSpecId(fileSystem, m) ?? 0))];
+        List<ManifestFile> manifests = [];
+        foreach (string m in snapshot.Manifests!)
+            manifests.Add(ManifestReader.Inline(m, await ManifestReader.HeaderSpecIdAsync(fileSystem, m, async, cancellationToken).ConfigureAwait(false) ?? 0));
+        return manifests;
     }
 
     /// <summary>The delete files that apply to each data file (see the class).</summary>

@@ -106,11 +106,11 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
         IAsyncEnumerator<RecordBatch> batches = ReadCoreAsync(useAsync: false, default).GetAsyncEnumerator();
         try
         {
-            while (DatasetFiles.Sync(batches.MoveNextAsync())) yield return batches.Current;
+            while (DualMode.Sync(batches.MoveNextAsync())) yield return batches.Current;
         }
         finally
         {
-            DatasetFiles.Sync(Done(batches.DisposeAsync()));
+            DualMode.Sync(Done(batches.DisposeAsync()));
         }
 
         static async ValueTask<bool> Done(ValueTask disposing)

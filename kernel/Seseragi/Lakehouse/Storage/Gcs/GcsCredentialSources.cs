@@ -24,7 +24,7 @@ internal static class GcsCredentialSources
 
     /// <summary>The metadata server: its host name first, then its address.</summary>
     public static CachedCredential<string> MetadataServer(string host, string ip, RetrySettings retry, Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
-        new(() =>
+        new(async (async, ct) =>
         {
             StoreResponse? answer = null;
             StorageException? failure = null;
@@ -33,13 +33,13 @@ internal static class GcsCredentialSources
             {
                 try
                 {
-                    answer = HttpTransport.Send(() =>
+                    answer = await HttpTransport.SendAsync(() =>
                     {
                         var request = new HttpRequestMessage(HttpMethod.Get,
                             $"http://{server}/computeMetadata/v1/instance/service-accounts/default/token?audience=https%3A%2F%2Fwww.googleapis.com%2Foauth2%2Fv4%2Ftoken");
                         request.Headers.TryAddWithoutValidation("Metadata-Flavor", "Google");
                         return request;
-                    }, retry, metadata: true, http: http);
+                    }, retry, alsoRetry: null, metadata: true, http, async, ct).ConfigureAwait(false);
                     if (answer.IsSuccess) break;
                     failure = new StorageException($"The metadata server {server} answered HTTP {(int)answer.Status}.", answer.Status);
                     answer.Dispose();
@@ -73,9 +73,9 @@ internal static class GcsCredentialSources
     public static CachedCredential<string> AuthorizedUser(
         string clientId, string clientSecret, string refreshToken, RetrySettings retry, string? tokenUri = null,
         Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
-        new(() =>
+        new(async (async, ct) =>
         {
-            using StoreResponse response = HttpTransport.Send(() => new HttpRequestMessage(HttpMethod.Post, tokenUri ?? DefaultTokenUri)
+            using StoreResponse response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Post, tokenUri ?? DefaultTokenUri)
             {
                 Content = new FormUrlEncodedContent(
                 [
@@ -84,7 +84,7 @@ internal static class GcsCredentialSources
                     new("client_secret", clientSecret),
                     new("refresh_token", refreshToken),
                 ]),
-            }, retry, http: http);
+            }, retry, alsoRetry: null, metadata: false, http, async, ct).ConfigureAwait(false);
             if (!response.IsSuccess)
                 throw new StorageException($"Failed to refresh the gcloud user's token: HTTP {(int)response.Status}.", response.Status);
             return Token(response.BodyMemory, "Google's token endpoint", clock);

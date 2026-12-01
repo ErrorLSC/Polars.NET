@@ -48,7 +48,7 @@ public class UnityCatalogCommitterTests
     public void TheLog_IsTheCatalogsLatestVersion_AndTheCommitsItHolds()
     {
         var (committer, handler) = Committer(_ => throw new InvalidOperationException());
-        CatalogLog log = committer.GetLog();
+        CatalogLog log = Kaminari.Sazanami.Concurrency.DualMode.Sync(committer.GetLogAsync(async: false, default));
         Assert.Equal(1, log.LatestVersion);
         RatifiedCommit commit = Assert.Single(log.Commits);
         Assert.Equal((1L, "00000000000000000001.3225533a-ba0b-4eaa-906d-ee156343a614.json", 1759L, 1794455332158L),
@@ -110,14 +110,14 @@ public class UnityCatalogCommitterTests
     public void TheCatalogsAnswer_DecidesTheOutcome(HttpStatusCode status, CatalogCommitOutcome expected)
     {
         var (committer, _) = Committer(_ => (status, status == HttpStatusCode.OK ? LoadResponse : """{"error":{"type":"CommitVersionConflictException"}}"""));
-        Assert.Equal(expected, committer.Ratify(Commit(2)));
+        Assert.Equal(expected, Ratify(committer, Commit(2)));
     }
 
     [Fact]
     public void ARefusal_IsDefinite()
     {
         var (committer, handler) = Committer(_ => (HttpStatusCode.BadRequest, """{"error":{"message":"Commit version must be the next version"}}"""));
-        Assert.Throws<CatalogCommitRejectedException>(() => committer.Ratify(Commit(2)));
+        Assert.Throws<CatalogCommitRejectedException>(() => Ratify(committer, Commit(2)));
         Assert.Single(handler.Requests, r => r.Method == HttpMethod.Post);
     }
 
@@ -126,7 +126,7 @@ public class UnityCatalogCommitterTests
     {
         int posts = 0;
         var (committer, handler) = Committer(_ => ++posts == 1 ? throw new HttpRequestException("connection reset") : (HttpStatusCode.OK, LoadResponse));
-        Assert.Equal(CatalogCommitOutcome.Ratified, committer.Ratify(Commit(2)));
+        Assert.Equal(CatalogCommitOutcome.Ratified, Ratify(committer, Commit(2)));
         StubHandler.Recorded[] sent = [.. handler.Requests.Where(r => r.Method == HttpMethod.Post)];
         Assert.Equal(2, sent.Length);
         Assert.Equal(sent[0].Body, sent[1].Body);
@@ -136,7 +136,7 @@ public class UnityCatalogCommitterTests
     public void TwoLostAnswers_LeaveTheOutcomeUnknown()
     {
         var (committer, _) = Committer(_ => (HttpStatusCode.ServiceUnavailable, "{}"));
-        Assert.Throws<CatalogCommitOutcomeUnknownException>(() => committer.Ratify(Commit(2)));
+        Assert.Throws<CatalogCommitOutcomeUnknownException>(() => Ratify(committer, Commit(2)));
     }
 
     // ---- What the catalog requires of a managed table (UC 0.7 checks it only on protocol changes) ----
@@ -190,10 +190,13 @@ public class UnityCatalogCommitterTests
     {
         var (committer, handler) = Committer(_ => (HttpStatusCode.OK, LoadResponse));
         MetadataAction read = Metadata(Schema, Required), changed = Metadata(Schema, [.. Required.Where(p => p.Item1 != "delta.enableDeletionVectors"), ("delta.enableDeletionVectors", "false")]);
-        var refusal = Assert.Throws<CatalogCommitRejectedException>(() => committer.Ratify(Commit(2, metadata: changed, read: read)));
+        var refusal = Assert.Throws<CatalogCommitRejectedException>(() => Ratify(committer, Commit(2, metadata: changed, read: read)));
         Assert.Equal(
             "The commit of version 2 of probe.s.t3 is refused: The catalog requires the table property 'delta.enableDeletionVectors'='true' of a managed table, but 'delta.enableDeletionVectors'='false' was given. Leave it out.",
             refusal.Message);
         Assert.DoesNotContain(handler.Requests, r => r.Method == HttpMethod.Post);
     }
+
+    private static CatalogCommitOutcome Ratify(ICatalogCommitter committer, CatalogCommit commit) =>
+        Kaminari.Sazanami.Concurrency.DualMode.Sync(committer.RatifyAsync(commit, async: false, default));
 }

@@ -1,4 +1,5 @@
 using System.Buffers;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -63,12 +64,15 @@ public sealed class CatalogCommitOutcomeUnknownException(string message, Excepti
 public interface ICatalogCommitter
 {
     /// <summary>Asks the catalog for the table's latest version and the ratified commits it holds.</summary>
-    CatalogLog GetLog();
+    /// <param name="async">Whether to run asynchronously (false: on the calling thread, complete when it returns).</param>
+    /// <param name="cancellationToken">Cancels the call.</param>
+    ValueTask<CatalogLog> GetLogAsync(bool async, CancellationToken cancellationToken);
 
     /// <summary>Offers a staged commit to the catalog.</summary>
     /// <exception cref="CatalogCommitRejectedException">The catalog refused it; it did not happen.</exception>
     /// <exception cref="CatalogCommitOutcomeUnknownException">Whether it happened is not known.</exception>
-    CatalogCommitOutcome Ratify(CatalogCommit commit);
+    /// <inheritdoc cref="GetLogAsync"/>
+    ValueTask<CatalogCommitOutcome> RatifyAsync(CatalogCommit commit, bool async, CancellationToken cancellationToken);
 }
 
 /// <summary>Storage of a table whose catalog manages it: the kernel reads and commits through <see cref="Catalog"/>.</summary>
@@ -95,18 +99,21 @@ public sealed class CatalogManagedFileSystem(IWritableFileSystem inner, ICatalog
     public void Dispose() => (Inner as IDisposable)?.Dispose();
 
     /// <inheritdoc/>
-    public bool TryCreate(string path, ReadOnlyMemory<byte> content) => Inner.TryCreate(path, content);
+    public ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken) =>
+        Inner.TryCreateAsync(path, content, async, cancellationToken);
     /// <inheritdoc/>
-    public void Overwrite(string path, ReadOnlyMemory<byte> content) => Inner.Overwrite(path, content);
+    public ValueTask OverwriteAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken) =>
+        Inner.OverwriteAsync(path, content, async, cancellationToken);
     /// <inheritdoc/>
     public FileWriteStream OpenWrite(string path, bool createOnly) => Inner.OpenWrite(path, createOnly);
     /// <inheritdoc/>
-    public bool Delete(string path) =>
+    public ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken) =>
         path.StartsWith(LogFile.LogDirectory + "/", StringComparison.Ordinal)
             ? throw new DeltaProtocolException($"The table is catalog-managed: its log files are not deleted by its writers ({path}).")
-            : Inner.Delete(path);
+            : Inner.DeleteAsync(path, async, cancellationToken);
     /// <inheritdoc/>
-    public IReadOnlyList<FileEntry> ListAll(string directory) => Inner.ListAll(directory);
+    public ValueTask<IReadOnlyList<FileEntry>> ListAllAsync(string directory, bool async, CancellationToken cancellationToken) =>
+        Inner.ListAllAsync(directory, async, cancellationToken);
     /// <inheritdoc/>
     public IReadOnlyList<string> ListDirectories(string directory) => Inner.ListDirectories(directory);
     /// <inheritdoc/>
@@ -115,16 +122,21 @@ public sealed class CatalogManagedFileSystem(IWritableFileSystem inner, ICatalog
     /// <inheritdoc/>
     public void CreateDirectory(string directory) => Inner.CreateDirectory(directory);
     /// <inheritdoc/>
-    public IReadOnlyList<FileEntry> List(string directory, string? startFrom = null) => Inner.List(directory, startFrom);
+    public ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken) =>
+        Inner.ListAsync(directory, startFrom, async, cancellationToken);
     /// <inheritdoc/>
-    public bool TryReadAll(string path, IBufferWriter<byte> into) => Inner.TryReadAll(path, into);
+    public ValueTask<bool> TryReadAllAsync(string path, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken) =>
+        Inner.TryReadAllAsync(path, into, async, cancellationToken);
     /// <inheritdoc/>
-    public int ReadRange(string path, long offset, Span<byte> destination) => Inner.ReadRange(path, offset, destination);
+    public ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
+        CancellationToken cancellationToken) =>
+        Inner.ReadRangeAsync(path, offset, destination, version, async, cancellationToken);
     /// <inheritdoc/>
     public bool CanReadTails => Inner is ITailReadable { CanReadTails: true };
     /// <inheritdoc/>
-    public FileTail? ReadTail(string path, int length) =>
-        Inner is ITailReadable tails ? tails.ReadTail(path, length) : throw new NotSupportedException("The wrapped storage cannot read tails.");
+    public ValueTask<FileTail?> ReadTailAsync(string path, int length, bool async, CancellationToken cancellationToken) =>
+        Inner is ITailReadable tails ? tails.ReadTailAsync(path, length, async, cancellationToken)
+            : throw new NotSupportedException("The wrapped storage cannot read tails.");
 }
 
 /// <summary>Where catalog-managed tables keep their commits, and how the kernel finds a table's catalog.</summary>
@@ -170,16 +182,21 @@ public static class CatalogManaged
     /// The content of the commit of <paramref name="version"/>: the catalog's staged file when it holds the version,
     /// else the published file; null when neither exists.
     /// </summary>
-    internal static List<DeltaAction>? ReadCommit(IFileSystem fileSystem, CatalogLog? log, long version)
+    internal static List<DeltaAction>? ReadCommit(IFileSystem fileSystem, CatalogLog? log, long version) =>
+        DualMode.Sync(ReadCommitAsync(fileSystem, log, version, async: false, default));
+
+    /// <inheritdoc cref="ReadCommit"/>
+    internal static ValueTask<List<DeltaAction>?> ReadCommitAsync(IFileSystem fileSystem, CatalogLog? log, long version, bool async,
+        CancellationToken cancellationToken)
     {
         if (log is not null)
         {
-            if (version > log.LatestVersion) return null;
+            if (version > log.LatestVersion) return ValueTask.FromResult<List<DeltaAction>?>(null);
             foreach (RatifiedCommit commit in log.Commits)
             {
-                if (commit.Version == version) return ActionParser.ParseFile(fileSystem, StagedPath(commit.FileName));
+                if (commit.Version == version) return ActionParser.ParseFileAsync(fileSystem, StagedPath(commit.FileName), async, cancellationToken);
             }
         }
-        return ActionParser.ParseFile(fileSystem, LogFile.CommitPath(version));
+        return ActionParser.ParseFileAsync(fileSystem, LogFile.CommitPath(version), async, cancellationToken);
     }
 }

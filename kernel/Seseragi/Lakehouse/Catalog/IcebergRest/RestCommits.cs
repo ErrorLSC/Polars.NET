@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
@@ -20,10 +21,10 @@ internal sealed class RestTarget(IcebergRestClient client, string[] ns, string t
 
     public TableMetadata Metadata => Current.Metadata;
 
-    public bool TryCommit(Snapshot snapshot)
+    public async ValueTask<bool> TryCommitAsync(Snapshot snapshot, bool async)
     {
         TableMetadata m = Current.Metadata;
-        IcebergRestTable? committed = client.CommitTable(ns, table, w =>
+        IcebergRestTable? committed = await client.CommitTableAsync(ns, table, w =>
         {
             if (m.TableUuid is { } uuid)
             {
@@ -38,13 +39,14 @@ internal sealed class RestTarget(IcebergRestClient client, string[] ns, string t
             if (m.CurrentSnapshotId is long parent) w.WriteNumber("snapshot-id", parent);
             else w.WriteNull("snapshot-id");
             w.WriteEndObject();
-        }, w => RestUpdates.Snapshot(w, snapshot));
+        }, w => RestUpdates.Snapshot(w, snapshot), async, CancellationToken.None).ConfigureAwait(false);
         if (committed is null) return false;
         Current = committed;
         return true;
     }
 
-    public void Refresh() => Current = client.LoadTable(ns, table);
+    public async ValueTask RefreshAsync(bool async, CancellationToken cancellationToken) =>
+        Current = await client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
 
     public void Dispose()
     {
@@ -67,19 +69,22 @@ internal sealed class StagedTarget(IcebergRestClient client, string[] ns, string
 
     /// <summary>Makes the table with no snapshot (nothing was written).</summary>
     /// <exception cref="IcebergException">Another writer made a table of the name meanwhile.</exception>
-    public void CommitCreate() => Commit(null);
+    public void CommitCreate() => DualMode.Sync(CommitCreateAsync(async: false));
+
+    /// <inheritdoc cref="CommitCreate"/>
+    public ValueTask CommitCreateAsync(bool async) => CommitAsync(null, async);
 
     /// <exception cref="IcebergException">Another writer made a table of the name meanwhile.</exception>
-    public bool TryCommit(Snapshot snapshot)
+    public async ValueTask<bool> TryCommitAsync(Snapshot snapshot, bool async)
     {
-        Commit(snapshot);
+        await CommitAsync(snapshot, async).ConfigureAwait(false);
         return true;
     }
 
-    private void Commit(Snapshot? snapshot)
+    private async ValueTask CommitAsync(Snapshot? snapshot, bool async)
     {
         TableMetadata m = Current.Metadata;
-        IcebergRestTable? committed = client.CommitTable(ns, table, static w =>
+        IcebergRestTable? committed = await client.CommitTableAsync(ns, table, static w =>
         {
             w.WriteStartObject();
             w.WriteString("type", "assert-create");
@@ -115,7 +120,7 @@ internal sealed class StagedTarget(IcebergRestClient client, string[] ns, string
                 w.WriteEndObject();
             });
             if (snapshot is not null) RestUpdates.Snapshot(w, snapshot);
-        });
+        }, async, CancellationToken.None).ConfigureAwait(false);
         Current = committed ?? throw new IcebergException($"Another writer made a table {Name} while this write created it; write to it again.");
     }
 
@@ -128,7 +133,8 @@ internal sealed class StagedTarget(IcebergRestClient client, string[] ns, string
     }
 
     /// <exception cref="InvalidOperationException">Always: a staged table's first commit is never lost to another (it fails).</exception>
-    public void Refresh() => throw new InvalidOperationException("A staged table is not read again.");
+    public ValueTask RefreshAsync(bool async, CancellationToken cancellationToken) =>
+        throw new InvalidOperationException("A staged table is not read again.");
 
     public void Dispose()
     {

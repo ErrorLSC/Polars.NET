@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -35,7 +36,11 @@ public static partial class AlterTable
     /// </summary>
     /// <exception cref="DeltaException">The table has no column mapping, the column does not exist, or the new name
     /// is taken (names compare without regard to case, so changing only the case of a name is refused as in Spark).</exception>
-    public static long RenameColumn(IWritableFileSystem fileSystem, Snapshot table, string column, string newName, DateTimeOffset? now = null)
+    public static long RenameColumn(IWritableFileSystem fileSystem, Snapshot table, string column, string newName, DateTimeOffset? now = null) =>
+        DualMode.Sync(RenameColumnAsync(fileSystem, table, column, newName, now, async: false, default));
+
+    /// <inheritdoc cref="RenameColumn"/>
+    public static async ValueTask<long> RenameColumnAsync(IWritableFileSystem fileSystem, Snapshot table, string column, string newName, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -62,11 +67,11 @@ public static partial class AlterTable
         var configuration = new Dictionary<string, string>(table.Metadata.Configuration);
         RewriteStatsColumns(configuration, steps, entry => [.. newSteps.Select(s => s.Name), .. entry.Skip(steps.Count)]);
 
-        return Transaction.Start(fileSystem, table, RenameColumnOperation)
+        return await Transaction.Start(fileSystem, table, RenameColumnOperation)
             .WithParameter("oldColumnPath", Display(steps))
             .WithParameter("newColumnPath", Display(newSteps))
             .SetMetadata(WithSchema(table.Metadata, renamed, partitionColumns, configuration))
-            .Commit(now);
+            .CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -83,7 +88,11 @@ public static partial class AlterTable
     /// <exception cref="DeltaException">The table has no column mapping, a column does not exist, is (or holds) a
     /// partition or clustering column, or dropping would leave the table or a struct without fields.</exception>
     public static long? DropColumns(
-        IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<string> columns, bool ifExists = false, DateTimeOffset? now = null)
+        IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<string> columns, bool ifExists = false, DateTimeOffset? now = null) =>
+        DualMode.Sync(DropColumnsAsync(fileSystem, table, columns, ifExists, now, async: false, default));
+
+    /// <inheritdoc cref="DropColumns"/>
+    public static async ValueTask<long?> DropColumnsAsync(IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<string> columns, bool ifExists, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -130,10 +139,10 @@ public static partial class AlterTable
         }
         if (dropped.Count == 0) return null;
 
-        return Transaction.Start(fileSystem, table, DropColumnsOperation)
+        return await Transaction.Start(fileSystem, table, DropColumnsOperation)
             .WithParameter("columns", JsonText.StringArray(dropped))
             .SetMetadata(WithSchema(table.Metadata, schema, table.PartitionColumns, configuration))
-            .Commit(now);
+            .CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -143,7 +152,11 @@ public static partial class AlterTable
     /// </summary>
     /// <exception cref="DeltaException">Type widening is not on, the column does not exist or is not of a primitive
     /// type, or the change is not a widening (or needs a table feature the table lacks).</exception>
-    public static long? ChangeColumnType(IWritableFileSystem fileSystem, Snapshot table, string column, DeltaType type, DateTimeOffset? now = null)
+    public static long? ChangeColumnType(IWritableFileSystem fileSystem, Snapshot table, string column, DeltaType type, DateTimeOffset? now = null) =>
+        DualMode.Sync(ChangeColumnTypeAsync(fileSystem, table, column, type, now, async: false, default));
+
+    /// <inheritdoc cref="ChangeColumnType"/>
+    public static async ValueTask<long?> ChangeColumnTypeAsync(IWritableFileSystem fileSystem, Snapshot table, string column, DeltaType type, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -173,10 +186,10 @@ public static partial class AlterTable
         StructField recorded = steps[^1].Kind == StepKind.Field
             ? Copy(FieldAt(schema, steps), type: type)
             : new StructField { Name = shown, Type = type, Nullable = steps[^1].Kind != StepKind.Key && ContainsNull(TypeAt(schema, steps[..^1])) };
-        return Transaction.Start(fileSystem, table, ChangeColumnOperation)
+        return await Transaction.Start(fileSystem, table, ChangeColumnOperation)
             .WithParameter("column", StructType.FieldJson(recorded, shown))
             .SetMetadata(changed)
-            .Commit(now);
+            .CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
 
         static bool ContainsNull(DeltaType container) => container switch
         {
@@ -191,7 +204,11 @@ public static partial class AlterTable
     /// … DROP NOT NULL</c>. Committed even when it already may, as Spark commits it. Returns the version committed.
     /// </summary>
     /// <exception cref="DeltaException">The column does not exist, is a map key, or is an identity column.</exception>
-    public static long DropNotNull(IWritableFileSystem fileSystem, Snapshot table, string column, DateTimeOffset? now = null)
+    public static long DropNotNull(IWritableFileSystem fileSystem, Snapshot table, string column, DateTimeOffset? now = null) =>
+        DualMode.Sync(DropNotNullAsync(fileSystem, table, column, now, async: false, default));
+
+    /// <inheritdoc cref="DropNotNull"/>
+    public static async ValueTask<long> DropNotNullAsync(IWritableFileSystem fileSystem, Snapshot table, string column, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -233,7 +250,11 @@ public static partial class AlterTable
     /// as Spark commits it. Returns the version committed.
     /// </summary>
     /// <exception cref="DeltaException">The column does not exist, or names an array element or a map key or value.</exception>
-    public static long SetComment(IWritableFileSystem fileSystem, Snapshot table, string column, string comment, DateTimeOffset? now = null)
+    public static long SetComment(IWritableFileSystem fileSystem, Snapshot table, string column, string comment, DateTimeOffset? now = null) =>
+        DualMode.Sync(SetCommentAsync(fileSystem, table, column, comment, now, async: false, default));
+
+    /// <inheritdoc cref="SetComment"/>
+    public static async ValueTask<long> SetCommentAsync(IWritableFileSystem fileSystem, Snapshot table, string column, string comment, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -262,7 +283,11 @@ public static partial class AlterTable
     /// <param name="now">The writer's clock; the current time when null.</param>
     /// <exception cref="DeltaException">The column or <paramref name="after"/> does not exist, or the column names an
     /// array element or a map key or value.</exception>
-    public static long MoveColumn(IWritableFileSystem fileSystem, Snapshot table, string column, string? after, DateTimeOffset? now = null)
+    public static long MoveColumn(IWritableFileSystem fileSystem, Snapshot table, string column, string? after, DateTimeOffset? now = null) =>
+        DualMode.Sync(MoveColumnAsync(fileSystem, table, column, after, now, async: false, default));
+
+    /// <inheritdoc cref="MoveColumn"/>
+    public static async ValueTask<long> MoveColumnAsync(IWritableFileSystem fileSystem, Snapshot table, string column, string? after, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);

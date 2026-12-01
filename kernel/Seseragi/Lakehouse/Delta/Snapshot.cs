@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
@@ -95,10 +96,22 @@ public sealed class Snapshot
     /// Reads the table; without <paramref name="useCheckpoints"/> from the commits alone (which works only while the
     /// log still starts at version 0): tests compare the two.
     /// </summary>
-    internal static Snapshot Load(IFileSystem fileSystem, long? version, bool useCheckpoints)
+    internal static Snapshot Load(IFileSystem fileSystem, long? version, bool useCheckpoints) =>
+        DualMode.Sync(LoadAsync(fileSystem, version, useCheckpoints, async: false, default));
+
+    /// <inheritdoc cref="Load(IFileSystem, long?)"/>
+    /// <param name="fileSystem">The table storage.</param>
+    /// <param name="version">The version to read, or null for the latest.</param>
+    /// <param name="async">Whether to run asynchronously (false: on the calling thread, complete when it returns).</param>
+    /// <param name="cancellationToken">Cancels the reading.</param>
+    public static ValueTask<Snapshot> LoadAsync(IFileSystem fileSystem, long? version, bool async, CancellationToken cancellationToken) =>
+        LoadAsync(fileSystem, version, useCheckpoints: true, async, cancellationToken);
+
+    private static async ValueTask<Snapshot> LoadAsync(IFileSystem fileSystem, long? version, bool useCheckpoints, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
-        (LogSegment segment, LogReplay replay) = Replay(fileSystem, version, useCheckpoints, CheckpointContent.All);
+        (LogSegment segment, LogReplay replay) = await ReplayAsync(fileSystem, version, useCheckpoints, CheckpointContent.All, async, cancellationToken)
+            .ConfigureAwait(false);
         return new Snapshot
         {
             Version = segment.Version,
@@ -119,29 +132,35 @@ public sealed class Snapshot
     /// <exception cref="DeltaTableNotFoundException">The location holds no Delta table.</exception>
     /// <exception cref="DeltaProtocolException">The table needs a feature this kernel does not implement.</exception>
     /// <exception cref="DeltaException">The version does not exist or the log is not valid.</exception>
-    internal static TableHead LoadHead(IFileSystem fileSystem, long? version = null)
+    internal static TableHead LoadHead(IFileSystem fileSystem, long? version = null) =>
+        DualMode.Sync(LoadHeadAsync(fileSystem, version, async: false, default));
+
+    /// <inheritdoc cref="LoadHead"/>
+    internal static async ValueTask<TableHead> LoadHeadAsync(IFileSystem fileSystem, long? version, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
-        (LogSegment segment, LogReplay replay) = Replay(fileSystem, version, useCheckpoints: true, CheckpointContent.ProtocolAndMetadata);
+        (LogSegment segment, LogReplay replay) = await ReplayAsync(fileSystem, version, useCheckpoints: true, CheckpointContent.ProtocolAndMetadata,
+            async, cancellationToken).ConfigureAwait(false);
         return new TableHead(segment.Version, replay.Protocol!, replay.Metadata!);
     }
 
     /// <summary>Replays the log up to a version and checks that the result can be read.</summary>
-    private static (LogSegment Segment, LogReplay Replay) Replay(IFileSystem fileSystem, long? version, bool useCheckpoints, CheckpointContent content)
+    private static async ValueTask<(LogSegment Segment, LogReplay Replay)> ReplayAsync(
+        IFileSystem fileSystem, long? version, bool useCheckpoints, CheckpointContent content, bool async, CancellationToken cancellationToken)
     {
-        LogSegment segment = LogSegment.Find(fileSystem, version, useCheckpoints);
+        LogSegment segment = await LogSegment.FindAsync(fileSystem, version, useCheckpoints, async, cancellationToken).ConfigureAwait(false);
 
         // Newest first: the commits from the last one back, then the checkpoint they build on.
         var replay = new LogReplay();
         for (int i = segment.Commits.Count - 1; i >= 0; i--)
         {
             LogFile commit = segment.Commits[i];
-            replay.Apply(ActionParser.ParseFile(fileSystem, commit.Entry.Path)
+            replay.Apply(await ActionParser.ParseFileAsync(fileSystem, commit.Entry.Path, async, cancellationToken).ConfigureAwait(false)
                 ?? throw new DeltaException($"The commit of version {commit.Version} disappeared while reading the log."));
         }
         foreach (LogFile file in segment.Checkpoint)
         {
-            ApplyCheckpointFile(fileSystem, replay, file, content);
+            await ApplyCheckpointFileAsync(fileSystem, replay, file, content, async, cancellationToken).ConfigureAwait(false);
         }
 
         ProtocolAction protocol = replay.Protocol ?? throw new DeltaException("The log holds no protocol action.");
@@ -184,25 +203,31 @@ public sealed class Snapshot
     /// <paramref name="timestamp"/>. A time after the last commit gives the latest version.
     /// </summary>
     /// <exception cref="DeltaException">The time is before the earliest commit still in the log.</exception>
-    public static Snapshot LoadAsOf(IFileSystem fileSystem, DateTimeOffset timestamp)
+    public static Snapshot LoadAsOf(IFileSystem fileSystem, DateTimeOffset timestamp) =>
+        DualMode.Sync(LoadAsOfAsync(fileSystem, timestamp, async: false, default));
+
+    /// <inheritdoc cref="LoadAsOf"/>
+    public static async ValueTask<Snapshot> LoadAsOfAsync(IFileSystem fileSystem, DateTimeOffset timestamp, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
-        long version = CommitTimeline.Load(fileSystem).VersionAsOf(timestamp);
-        return Load(fileSystem, version);
+        CommitTimeline timeline = await CommitTimeline.LoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
+        long version = await timeline.VersionAsOfAsync(timestamp, async, cancellationToken).ConfigureAwait(false);
+        return await LoadAsync(fileSystem, version, async, cancellationToken).ConfigureAwait(false);
     }
 
-    private static void ApplyCheckpointFile(IFileSystem fileSystem, LogReplay replay, LogFile file, CheckpointContent content)
+    private static async ValueTask ApplyCheckpointFileAsync(IFileSystem fileSystem, LogReplay replay, LogFile file, CheckpointContent content, bool async,
+        CancellationToken cancellationToken)
     {
         string path = file.Entry.Path;
         List<DeltaAction> actions;
         if (path.EndsWith(".json", StringComparison.Ordinal))
         {
-            actions = ActionParser.ParseFile(fileSystem, path)
+            actions = await ActionParser.ParseFileAsync(fileSystem, path, async, cancellationToken).ConfigureAwait(false)
                 ?? throw new DeltaException($"The checkpoint {path} disappeared while reading the log.");
         }
         else
         {
-            actions = CheckpointReader.Read(fileSystem, path, file.Entry.Size, content);
+            actions = await CheckpointReader.ReadAsync(fileSystem, path, file.Entry.Size, content, async, cancellationToken).ConfigureAwait(false);
         }
         replay.Apply(actions);
         if (content != CheckpointContent.All) return;
@@ -215,7 +240,8 @@ public sealed class Snapshot
             string sidecarPath = sidecar.Path.Contains("://", StringComparison.Ordinal)
                 ? sidecar.Path
                 : $"{LogFile.LogDirectory}/_sidecars/{sidecar.Path}";
-            replay.Apply(CheckpointReader.Read(fileSystem, sidecarPath, sidecar.SizeInBytes, CheckpointContent.All));
+            replay.Apply(await CheckpointReader.ReadAsync(fileSystem, sidecarPath, sidecar.SizeInBytes, CheckpointContent.All, async, cancellationToken)
+                .ConfigureAwait(false));
         }
     }
 }

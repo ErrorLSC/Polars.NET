@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using Apache.Arrow;
 using Kaminari.Samidare.Config;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Ipc;
 
@@ -35,7 +36,7 @@ public sealed class IpcStreamReader<[DynamicallyAccessedMembers(DynamicallyAcces
     /// <exception cref="ArgumentException">The stream has no column for a member, or the options are out of range.</exception>
     /// <exception cref="NotSupportedException">A conjunct of <paramref name="where"/> cannot be pushed down and the client evaluation policy is Strict.</exception>
     public static IpcStreamReader<T> Open(Stream stream, Expression<Func<T, bool>>? where = null, IpcReadOptions? options = null, bool leaveOpen = false) =>
-        IpcIO.Sync(OpenCoreAsync(stream, where, options, leaveOpen, false, default));
+        DualMode.Sync(OpenCoreAsync(stream, where, options, leaveOpen, false, default));
 
     /// <inheritdoc cref="Open"/>
     public static ValueTask<IpcStreamReader<T>> OpenAsync(Stream stream, Expression<Func<T, bool>>? where = null, IpcReadOptions? options = null,

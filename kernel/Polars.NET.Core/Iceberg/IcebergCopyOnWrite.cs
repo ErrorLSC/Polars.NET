@@ -9,6 +9,8 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Wrappers;
+using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Helpers;
 
 namespace Polars.NET.Core.Iceberg;
 
@@ -80,48 +82,61 @@ internal static class IcebergCopyOnWrite
     /// </summary>
     /// <returns>The snapshot committed; null when nothing matched and nothing was added (nothing is committed).</returns>
     /// <remarks>The files of <paramref name="added"/> stay the caller's to remove when this throws.</remarks>
-    public static Snapshot? ReplaceRows(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, IReadOnlyList<ContentFile> added, bool overwrite)
+    public static Snapshot? ReplaceRows(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, IReadOnlyList<ContentFile> added, bool overwrite) =>
+        DualMode.Sync(ReplaceRowsAsync(t, target, predicate, added, overwrite, async: false, default));
+
+    /// <inheritdoc cref="ReplaceRows"/>
+    /// <remarks>The engine's part (files found, rows kept written again) runs as <see cref="EngineWork"/>; the commit is awaited.</remarks>
+    public static async ValueTask<Snapshot?> ReplaceRowsAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate,
+        IReadOnlyList<ContentFile> added, bool overwrite, bool async, CancellationToken cancellationToken)
     {
         for (int attempt = 1; ; attempt++)
         {
             TableMetadata m = target.Metadata;
-            PlannedScans? scans = m.CurrentSnapshot is { } snapshot ? new PlannedScans(t, m, snapshot) : null;
-            Found found = scans is null ? Found.None : Find(scans, predicate);
-            if (found.Whole.Count + found.Partial.Count == 0 && added.Count == 0) return null;
-            List<ContentFile> rewritten = found.Partial.Count == 0
-                ? []
-                : IcebergKernelWrite.WriteDataFiles(t, m, KeptRows(scans!, found.Partial, predicate), null);
-            HashSet<string> removed = [.. found.Whole.Concat(found.Partial).Select(f => f.FilePath)];
-            IsolationLevel isolation = Isolation.Of(m.Properties, "delete");
-            SnapshotOperation operation = overwrite || rewritten.Count > 0 || added.Count > 0
-                ? new OverwriteFiles
-                {
-                    Added = [.. added, .. rewritten], Removed = removed, BaseSnapshotId = m.CurrentSnapshot?.SnapshotId, ConflictDetectionFilter = found.Pushed,
-                    Isolation = isolation,
-                    // An overwrite by a predicate takes the delete files of the partitions it takes whole, as Java's by a row
-                    // filter; a delete that writes files again keeps them (Java's copy-on-write delete names its files).
-                    RowFilter = overwrite ? RowFilter.Of(m, found.KeptPushed) : null,
-                }
-                : new DeleteFiles
-                {
-                    Removed = removed, RowFilter = RowFilter.Of(m, found.KeptPushed), BaseSnapshotId = m.CurrentSnapshot?.SnapshotId,
-                    ConflictDetectionFilter = found.Pushed, Isolation = isolation,
-                };
+            List<ContentFile> rewritten = [];
             try
             {
+                SnapshotOperation? operation = await EngineWork.RunAsync(Plan, async, cancellationToken).ConfigureAwait(false);
+                if (operation is null) return null;
                 TableLocations locations = TableLocations.Of(m);
-                return operation.Commit(target, t.Files(locations), locations);
+                return await operation.CommitAsync(target, t.Files(locations), locations, async, cancellationToken).ConfigureAwait(false);
             }
             catch (IcebergCommitConflictException) when (attempt <= RetryPolicy.Of(m.Properties).Retries)
             {
                 // Made again on the table as the other writer left it: these rewrites are not the table's.
-                IcebergKernelWrite.DeleteDataFiles(t, m, rewritten);
-                target.Refresh();
+                await IcebergKernelWrite.DeleteDataFilesAsync(t, m, rewritten, async).ConfigureAwait(false);
+                await target.RefreshAsync(async, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception e) when (e is not IcebergCommitStateUnknownException)
             {
-                IcebergKernelWrite.DeleteDataFiles(t, m, rewritten);
+                await IcebergKernelWrite.DeleteDataFilesAsync(t, m, rewritten, async).ConfigureAwait(false);
                 throw;
+            }
+
+            // The engine's part: the files found, those holding rows kept written again; null when nothing changes.
+            SnapshotOperation? Plan(CancellationToken token)
+            {
+                PlannedScans? scans = m.CurrentSnapshot is { } snapshot ? new PlannedScans(t, m, snapshot) : null;
+                Found found = scans is null ? Found.None : Find(scans, predicate);
+                if (found.Whole.Count + found.Partial.Count == 0 && added.Count == 0) return null;
+                token.ThrowIfCancellationRequested();
+                if (found.Partial.Count > 0) rewritten = IcebergKernelWrite.WriteDataFiles(t, m, KeptRows(scans!, found.Partial, predicate), null, token);
+                HashSet<string> removed = [.. found.Whole.Concat(found.Partial).Select(f => f.FilePath)];
+                IsolationLevel isolation = Isolation.Of(m.Properties, "delete");
+                return overwrite || rewritten.Count > 0 || added.Count > 0
+                    ? new OverwriteFiles
+                    {
+                        Added = [.. added, .. rewritten], Removed = removed, BaseSnapshotId = m.CurrentSnapshot?.SnapshotId, ConflictDetectionFilter = found.Pushed,
+                        Isolation = isolation,
+                        // An overwrite by a predicate takes the delete files of the partitions it takes whole, as Java's by a row
+                        // filter; a delete that writes files again keeps them (Java's copy-on-write delete names its files).
+                        RowFilter = overwrite ? RowFilter.Of(m, found.KeptPushed) : null,
+                    }
+                    : new DeleteFiles
+                    {
+                        Removed = removed, RowFilter = RowFilter.Of(m, found.KeptPushed), BaseSnapshotId = m.CurrentSnapshot?.SnapshotId,
+                        ConflictDetectionFilter = found.Pushed, Isolation = isolation,
+                    };
             }
         }
     }

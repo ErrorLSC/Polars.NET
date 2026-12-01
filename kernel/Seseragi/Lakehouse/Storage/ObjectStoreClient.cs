@@ -1,5 +1,6 @@
 using System.Buffers;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
 namespace Kaminari.Seseragi.Lakehouse.Storage;
@@ -18,73 +19,50 @@ internal sealed record ObjectTail(byte[] Tail, long Size, string? Version);
 
 /// <summary>
 /// The requests a file system needs from one bucket (or container) of an object store. Keys are plain text, never
-/// percent-encoded; a client encodes them for its protocol.
+/// percent-encoded; a client encodes them for its protocol. Every request has one implementation for both modes: with
+/// <c>async: false</c> it is sent and read on the calling thread and the task is complete when the call returns.
 /// </summary>
 internal abstract class ObjectStoreClient
 {
     /// <summary>The object's size and time, or null when there is none.</summary>
-    public abstract ObjectInfo? Head(string key);
+    public abstract ValueTask<ObjectInfo?> HeadAsync(string key, bool async, CancellationToken cancellationToken);
 
     /// <summary>Appends the whole object to <paramref name="into"/>; false, nothing written, when there is none.</summary>
-    public abstract bool Get(string key, IBufferWriter<byte> into);
+    public abstract ValueTask<bool> GetAsync(string key, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken);
 
     /// <summary>
-    /// Reads the bytes of the object from <paramref name="offset"/> into <paramref name="destination"/> (fewer when the
-    /// object ends first, none when it ends before the offset); the bytes read, or -1 when there is no object.
+    /// Reads the bytes of the object from <paramref name="offset"/> into <paramref name="destination"/> (fewer when it
+    /// ends first, none when it ends before the offset), requiring its version to be <paramref name="version"/> when
+    /// given; null when there is no object. The answer tells the object's size and version when the store sends them.
     /// </summary>
-    public abstract int GetRange(string key, long offset, Span<byte> destination);
+    /// <exception cref="StorageException">The store failed; with status 412 when the object is not of that version.</exception>
+    public abstract ValueTask<RangeRead?> ReadRangeAsync(string key, long offset, Memory<byte> destination, string? version, bool async,
+        CancellationToken cancellationToken);
+
+    /// <summary>A read of no bytes: whether the object exists (null when it does not).</summary>
+    protected async ValueTask<RangeRead?> EmptyRangeAsync(string key, bool async, CancellationToken cancellationToken) =>
+        await HeadAsync(key, async, cancellationToken).ConfigureAwait(false) is { } info ? new RangeRead(0, info.Size, null) : null;
+
+    /// <summary>
+    /// The last <paramref name="length"/> bytes of the object (all of it when shorter), its size and version (when the
+    /// store tells it), or null when there is none. By default its properties, then a ranged read; stores with suffix
+    /// ranges do it in one request.
+    /// </summary>
+    public virtual async ValueTask<ObjectTail?> GetTailAsync(string key, int length, bool async, CancellationToken cancellationToken)
+    {
+        if (await HeadAsync(key, async, cancellationToken).ConfigureAwait(false) is not { } info) return null;
+        int count = (int)Math.Min(length, info.Size);
+        if (count == 0) return new ObjectTail([], info.Size, null);
+        byte[] tail = new byte[count]; // a tail stays managed (a FileTail holds it)
+        if (await ReadRangeAsync(key, info.Size - count, tail, null, async, cancellationToken).ConfigureAwait(false) is not { } read) return null;
+        return new ObjectTail(read.Count == count ? tail : tail[..read.Count], info.Size, read.Version);
+    }
 
     /// <summary>Whether the object holds exactly <paramref name="content"/> (read into native memory).</summary>
-    protected bool Holds(string key, ReadOnlySpan<byte> content)
+    protected async ValueTask<bool> HoldsAsync(string key, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
         using var stored = new NativeBufferWriter(content.Length + 1);
-        return Get(key, stored) && content.SequenceEqual(stored.WrittenSpan);
-    }
-
-    /// <summary>
-    /// A ranged answer's bytes into <paramref name="destination"/>: 206 (its bytes), 200 (the whole object sent: the
-    /// range cut from it), 416 (the object ends before the offset: none); -1 for 404; null for another answer.
-    /// </summary>
-    internal static int? RangeAnswer(StoreResponse response, long offset, Span<byte> destination)
-    {
-        switch (response.Status)
-        {
-            case System.Net.HttpStatusCode.NotFound:
-                return -1;
-            case System.Net.HttpStatusCode.RequestedRangeNotSatisfiable:
-                return 0;
-            case System.Net.HttpStatusCode.PartialContent:
-            {
-                int count = Math.Min(response.Body.Length, destination.Length);
-                response.Body[..count].CopyTo(destination);
-                return count;
-            }
-            case System.Net.HttpStatusCode.OK:
-            {
-                // The store ignored the range and sent everything.
-                ReadOnlySpan<byte> all = response.Body;
-                if (offset >= all.Length) return 0;
-                int count = (int)Math.Min(destination.Length, all.Length - offset);
-                all.Slice((int)offset, count).CopyTo(destination);
-                return count;
-            }
-            default:
-                return null;
-        }
-    }
-
-    /// <summary>
-    /// The last <paramref name="length"/> bytes of the object (all of it when shorter) and its size, or null when
-    /// there is none. By default its properties, then a ranged read; stores with suffix ranges do it in one request.
-    /// </summary>
-    public virtual (byte[] Tail, long Size)? GetTail(string key, int length)
-    {
-        if (Head(key) is not { } info) return null;
-        int count = (int)Math.Min(length, info.Size);
-        if (count == 0) return ([], info.Size);
-        byte[] tail = new byte[count]; // a tail stays managed (a FileTail holds it)
-        int read = GetRange(key, info.Size - count, tail);
-        return read < 0 ? null : (read == count ? tail : tail[..read], info.Size);
+        return await GetAsync(key, stored, async, cancellationToken).ConfigureAwait(false) && content.Span.SequenceEqual(stored.WrittenSpan);
     }
 
     /// <summary>
@@ -104,37 +82,13 @@ internal abstract class ObjectStoreClient
     }
 
     /// <summary>
-    /// Reads the bytes of the object from <paramref name="offset"/> into <paramref name="destination"/> (fewer when it
-    /// ends first, none when it ends before the offset), requiring its version to be <paramref name="version"/> when
-    /// given; null when there is no object. The answer tells the object's size and version when the store sends them.
-    /// By default a synchronous ranged read, unversioned.
-    /// </summary>
-    /// <exception cref="StorageException">The store failed; with status 412 when the object is not of that version.</exception>
-    public virtual Task<RangeRead?> ReadRangeAsync(string key, long offset, Memory<byte> destination, string? version, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        int read = GetRange(key, offset, destination.Span);
-        return Task.FromResult<RangeRead?>(read < 0 ? null : new RangeRead(read, null, null));
-    }
-
-    /// <summary>
-    /// The last <paramref name="length"/> bytes of the object (all of it when shorter), its size and version (when the
-    /// store tells it), or null when there is none. By default <see cref="GetTail"/>, unversioned.
-    /// </summary>
-    public virtual Task<ObjectTail?> GetTailAsync(string key, int length, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult<ObjectTail?>(GetTail(key, length) is var (tail, size) ? new ObjectTail(tail, size, null) : null);
-    }
-
-    /// <summary>
     /// Reads a ranged answer into <paramref name="destination"/>: 206 (its bytes), 200 (the whole object sent: the range
     /// cut from it), 416 (the object ends before the offset: none); null for 404; <paramref name="failure"/> otherwise.
     /// An answer of another version (<paramref name="version"/>) than <paramref name="required"/> fails with 412 too:
     /// a store (or an emulator) that does not check the condition is checked here.
     /// </summary>
-    internal static async Task<RangeRead?> ReadRangeAnswer(HttpResponseMessage response, long offset, Memory<byte> destination,
-        string? version, string? required, Func<StoreResponse, StorageException> failure, CancellationToken ct)
+    internal static async ValueTask<RangeRead?> ReadRangeAnswer(HttpResponseMessage response, long offset, Memory<byte> destination,
+        string? version, string? required, Func<StoreResponse, StorageException> failure, bool async, CancellationToken ct)
     {
         if (required is not null && version is not null && version != required && response.IsSuccessStatusCode)
             throw new StorageException($"Failed to read: the object is at version {version}, not {required}.", System.Net.HttpStatusCode.PreconditionFailed);
@@ -147,68 +101,103 @@ internal abstract class ObjectStoreClient
             case System.Net.HttpStatusCode.PartialContent:
             {
                 int count = (int)Math.Min(destination.Length, response.Content.Headers.ContentLength ?? destination.Length);
-                Stream body = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                Stream body = async ? await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false) : response.Content.ReadAsStream(ct);
                 await using (body.ConfigureAwait(false))
-                    count = await body.ReadAtLeastAsync(destination[..count], count, throwOnEndOfStream: true, ct).ConfigureAwait(false);
+                {
+                    count = async
+                        ? await body.ReadAtLeastAsync(destination[..count], count, throwOnEndOfStream: true, ct).ConfigureAwait(false)
+                        : body.ReadAtLeast(destination.Span[..count], count, throwOnEndOfStream: true);
+                }
                 return new RangeRead(count, response.Content.Headers.ContentRange?.Length, version);
             }
             case System.Net.HttpStatusCode.OK:
             {
                 // The store ignored the range and sends everything: skip to the offset.
-                Stream body = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                Stream body = async ? await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false) : response.Content.ReadAsStream(ct);
                 await using (body.ConfigureAwait(false))
                 {
                     using var scratch = new NativeBufferWriter((int)Math.Min(offset, 81920) + 1);
                     Memory<byte> skip = scratch.GetMemory((int)Math.Min(offset, 81920) + 1);
                     for (long left = offset; left > 0;)
                     {
-                        int n = await body.ReadAsync(skip[..(int)Math.Min(left, skip.Length)], ct).ConfigureAwait(false);
+                        Memory<byte> piece = skip[..(int)Math.Min(left, skip.Length)];
+                        int n = async ? await body.ReadAsync(piece, ct).ConfigureAwait(false) : body.Read(piece.Span);
                         if (n == 0) return new RangeRead(0, response.Content.Headers.ContentLength, version);
                         left -= n;
                     }
-                    int count = await body.ReadAtLeastAsync(destination, destination.Length, throwOnEndOfStream: false, ct).ConfigureAwait(false);
+                    int count = async
+                        ? await body.ReadAtLeastAsync(destination, destination.Length, throwOnEndOfStream: false, ct).ConfigureAwait(false)
+                        : body.ReadAtLeast(destination.Span, destination.Length, throwOnEndOfStream: false);
                     return new RangeRead(count, response.Content.Headers.ContentLength, version);
                 }
             }
             default:
             {
-                using StoreResponse answer = await HttpTransport.Buffer(response, retried: false, ct).ConfigureAwait(false);
+                using StoreResponse answer = await HttpTransport.BufferAsync(response, retried: false, async, ct).ConfigureAwait(false);
                 throw failure(answer);
             }
         }
     }
 
     /// <summary>Creates the object only when none exists, atomically; false when one exists.</summary>
-    public abstract bool PutIfAbsent(string key, ReadOnlyMemory<byte> content);
+    public abstract ValueTask<bool> PutIfAbsentAsync(string key, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken);
 
     /// <summary>Writes the object, replacing any existing one.</summary>
-    public abstract void Put(string key, ReadOnlyMemory<byte> content);
-
-    /// <summary>
-    /// <see cref="PutIfAbsent"/> without holding a thread while the request is on its way (a store's client overrides
-    /// it; by default it runs on the thread pool).
-    /// </summary>
-    public virtual Task<bool> PutIfAbsentAsync(string key, ReadOnlyMemory<byte> content, CancellationToken cancellationToken) =>
-        Task.Run(() => PutIfAbsent(key, content), cancellationToken);
-
-    /// <summary><see cref="Put"/> without holding a thread while the request is on its way (see <see cref="PutIfAbsentAsync"/>).</summary>
-    public virtual Task PutAsync(string key, ReadOnlyMemory<byte> content, CancellationToken cancellationToken) =>
-        Task.Run(() => Put(key, content), cancellationToken);
+    public abstract ValueTask PutAsync(string key, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken);
 
     /// <summary>
     /// Starts writing an object in parts (see <see cref="ObjectUpload"/>); with <paramref name="create"/>, completing
     /// it only creates the object when none exists.
     /// </summary>
     /// <exception cref="StorageException">The store refused to start the upload.</exception>
-    public abstract Task<ObjectUpload> StartUploadAsync(string key, bool create, CancellationToken cancellationToken);
+    public abstract ValueTask<ObjectUpload> StartUploadAsync(string key, bool create, bool async, CancellationToken cancellationToken);
 
     /// <summary>Deletes the object; a missing object is not an error.</summary>
-    public abstract void Delete(string key);
+    public abstract ValueTask DeleteAsync(string key, bool async, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// One page of a listing (see <see cref="ListAsync"/>), from <paramref name="token"/> (null: the first page): its
+    /// objects and the token of the next page (null after the last).
+    /// </summary>
+    protected abstract ValueTask<(List<ObjectInfo> Objects, string? Next)> ListPageAsync(
+        string prefix, bool delimited, string? startAfter, string? token, bool async, CancellationToken cancellationToken);
 
     /// <summary>
     /// Objects whose key starts with <paramref name="prefix"/>, in the store's order. <paramref name="delimited"/>
     /// keeps only those without a further <c>/</c> after the prefix; <paramref name="startAfter"/> keeps only keys
     /// greater than it.
     /// </summary>
-    public abstract IEnumerable<ObjectInfo> List(string prefix, bool delimited, string? startAfter);
+    public async ValueTask<List<ObjectInfo>> ListAsync(string prefix, bool delimited, string? startAfter, bool async, CancellationToken cancellationToken)
+    {
+        List<ObjectInfo> all = [];
+        string? token = null;
+        do
+        {
+            (List<ObjectInfo> objects, token) = await ListPageAsync(prefix, delimited, startAfter, token, async, cancellationToken).ConfigureAwait(false);
+            all.AddRange(objects);
+        }
+        while (token is not null);
+        return all;
+    }
+
+    // Blocking forms, for callers that are synchronous throughout.
+
+    /// <inheritdoc cref="HeadAsync"/>
+    public ObjectInfo? Head(string key) => DualMode.Sync(HeadAsync(key, async: false, default));
+
+    /// <inheritdoc cref="GetAsync"/>
+    public bool Get(string key, IBufferWriter<byte> into) => DualMode.Sync(GetAsync(key, into, async: false, default));
+
+    /// <inheritdoc cref="PutIfAbsentAsync"/>
+    public bool PutIfAbsent(string key, ReadOnlyMemory<byte> content) => DualMode.Sync(PutIfAbsentAsync(key, content, async: false, default));
+
+    /// <inheritdoc cref="PutAsync"/>
+    public void Put(string key, ReadOnlyMemory<byte> content) => DualMode.Sync(PutAsync(key, content, async: false, default));
+
+    /// <inheritdoc cref="DeleteAsync"/>
+    public void Delete(string key) => DualMode.Sync(DeleteAsync(key, async: false, default));
+
+    /// <inheritdoc cref="ListAsync"/>
+    public List<ObjectInfo> List(string prefix, bool delimited, string? startAfter) =>
+        DualMode.Sync(ListAsync(prefix, delimited, startAfter, async: false, default));
 }

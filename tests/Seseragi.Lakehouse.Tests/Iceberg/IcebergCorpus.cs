@@ -74,11 +74,15 @@ internal static class IcebergCorpus
     {
         private readonly LocalFileSystem _local = new(Map(generatedTableDirectory));
 
-        public IReadOnlyList<FileEntry> List(string directory, string? startFrom = null) => _local.List(Map(directory), startFrom);
+        public ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken) =>
+            _local.ListAsync(Map(directory), startFrom, async, cancellationToken);
 
-        public bool TryReadAll(string path, IBufferWriter<byte> into) => _local.TryReadAll(Map(path), into);
+        public ValueTask<bool> TryReadAllAsync(string path, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken) =>
+            _local.TryReadAllAsync(Map(path), into, async, cancellationToken);
 
-        public int ReadRange(string path, long offset, Span<byte> destination) => _local.ReadRange(Map(path), offset, destination);
+        public ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
+            CancellationToken cancellationToken) =>
+            _local.ReadRangeAsync(Map(path), offset, destination, version, async, cancellationToken);
     }
 
     /// <summary>

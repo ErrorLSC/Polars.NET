@@ -6,6 +6,7 @@ using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Catalog.Http;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Catalog.Unity;
 
@@ -22,16 +23,25 @@ public sealed partial class UnityCatalogClient
     // ------------------------------------------------------------------
 
     /// <summary>Loads a Delta table through the Delta API: its id, latest version and the commits the catalog holds.</summary>
-    public UnityDeltaTable LoadDeltaTable(string catalogName, string schemaName, string tableName)
+    public UnityDeltaTable LoadDeltaTable(string catalogName, string schemaName, string tableName) =>
+        DualMode.Sync(LoadDeltaTableAsync(catalogName, schemaName, tableName, async: false, default));
+
+    /// <inheritdoc cref="LoadDeltaTable"/>
+    internal async ValueTask<UnityDeltaTable> LoadDeltaTableAsync(string catalogName, string schemaName, string tableName, bool async, CancellationToken ct)
     {
-        using HttpAnswer answer = SendCore(HttpMethod.Get, DeltaTablePath(catalogName, schemaName, tableName), null, false, default).GetAwaiter().GetResult();
+        using HttpAnswer answer = await SendCore(HttpMethod.Get, DeltaTablePath(catalogName, schemaName, tableName), null, async, ct).ConfigureAwait(false);
         return Read(answer, ReadDeltaTable);
     }
 
     /// <summary>Sends a Delta API table update (<c>requirements</c> and <c>updates</c>, as JSON).</summary>
     /// <exception cref="CatalogException">The catalog refused it (with its status code) or could not be reached.</exception>
     public void UpdateDeltaTable(string catalogName, string schemaName, string tableName, ReadOnlyMemory<byte> update) =>
-        SendOnly(HttpMethod.Post, DeltaTablePath(catalogName, schemaName, tableName), update, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(UpdateDeltaTableAsync(catalogName, schemaName, tableName, update, async: false, default));
+
+    /// <inheritdoc cref="UpdateDeltaTable"/>
+    internal ValueTask UpdateDeltaTableAsync(string catalogName, string schemaName, string tableName, ReadOnlyMemory<byte> update, bool async,
+        CancellationToken ct) =>
+        SendOnly(HttpMethod.Post, DeltaTablePath(catalogName, schemaName, tableName), update, async, ct);
 
     private static string DeltaTablePath(string catalogName, string schemaName, string tableName) =>
         $"/delta/v1/catalogs/{Escape(catalogName)}/schemas/{Escape(schemaName)}/tables/{Escape(tableName)}";
@@ -82,15 +92,15 @@ public sealed class UnityCatalogCommitter(UnityCatalogClient client, string cata
     private string? _tableUuid;
 
     /// <inheritdoc/>
-    public CatalogLog GetLog()
+    public async ValueTask<CatalogLog> GetLogAsync(bool async, CancellationToken cancellationToken)
     {
-        UnityDeltaTable table = Load();
+        UnityDeltaTable table = await LoadAsync(async, cancellationToken).ConfigureAwait(false);
         return new CatalogLog(table.LatestVersion, table.Commits);
     }
 
-    private UnityDeltaTable Load()
+    private async ValueTask<UnityDeltaTable> LoadAsync(bool async, CancellationToken cancellationToken)
     {
-        UnityDeltaTable table = client.LoadDeltaTable(catalogName, schemaName, tableName);
+        UnityDeltaTable table = await client.LoadDeltaTableAsync(catalogName, schemaName, tableName, async, cancellationToken).ConfigureAwait(false);
         _tableUuid = table.TableUuid;
         return table;
     }
@@ -100,19 +110,19 @@ public sealed class UnityCatalogCommitter(UnityCatalogClient client, string cata
     /// A request whose answer is lost (a broken connection, a server error) is sent again as it was: the catalog takes
     /// the same commit twice as once. When that does not settle it either, the outcome is unknown.
     /// </remarks>
-    public CatalogCommitOutcome Ratify(CatalogCommit commit)
+    public async ValueTask<CatalogCommitOutcome> RatifyAsync(CatalogCommit commit, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(commit);
         // Refused here, before the catalog sees it: the catalog itself would take it (see UnityManagedTables).
         if (commit.Metadata is { } metadata && UnityManagedTables.BrokenRequirement(commit.ReadMetadata.Configuration, metadata.Configuration) is { } broken)
             throw new CatalogCommitRejectedException(
                 $"The commit of version {commit.Version} of {catalogName}.{schemaName}.{tableName} is refused: {broken}");
-        using NativeBufferWriter request = UpdateRequest(_tableUuid ?? Load().TableUuid, commit);
+        using NativeBufferWriter request = UpdateRequest(_tableUuid ?? (await LoadAsync(async, cancellationToken).ConfigureAwait(false)).TableUuid, commit);
         for (int attempt = 0; ; attempt++)
         {
             try
             {
-                client.UpdateDeltaTable(catalogName, schemaName, tableName, request.WrittenMemory);
+                await client.UpdateDeltaTableAsync(catalogName, schemaName, tableName, request.WrittenMemory, async, cancellationToken).ConfigureAwait(false);
                 return CatalogCommitOutcome.Ratified;
             }
             catch (CatalogException e) when (e.StatusCode == HttpStatusCode.Conflict)

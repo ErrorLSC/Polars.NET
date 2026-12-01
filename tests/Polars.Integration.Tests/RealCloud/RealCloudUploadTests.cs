@@ -1,5 +1,6 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
+using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Storage;
 
 namespace Polars.Integration.Tests;
@@ -38,11 +39,11 @@ internal static class RealUploads
     public static async Task<(bool Done, byte[] Content)> UploadAsync(ObjectStoreClient client, string key, bool create, int seed)
     {
         byte[] a = Bytes(PartSize, seed), b = Bytes(PartSize, seed + 1), tail = Bytes(1234, seed + 2);
-        ObjectUpload upload = await client.StartUploadAsync(key, create, CancellationToken.None);
+        ObjectUpload upload = await client.StartUploadAsync(key, create, async: true, CancellationToken.None);
         UploadedPart[] parts = upload.MaxConcurrency > 1
-            ? await Task.WhenAll(upload.PutPartAsync(0, a, CancellationToken.None), upload.PutPartAsync(1, b, CancellationToken.None))
-            : [await upload.PutPartAsync(0, a, CancellationToken.None), await upload.PutPartAsync(1, b, CancellationToken.None)];
-        bool done = await upload.CompleteAsync(parts, tail, CancellationToken.None);
+            ? await Task.WhenAll(upload.PutPartAsync(0, a, async: true, CancellationToken.None).AsTask(), upload.PutPartAsync(1, b, async: true, CancellationToken.None).AsTask())
+            : [await upload.PutPartAsync(0, a, async: true, CancellationToken.None), await upload.PutPartAsync(1, b, async: true, CancellationToken.None)];
+        bool done = await upload.CompleteAsync(parts, tail, async: true, CancellationToken.None);
         return (done, [.. a, .. b, .. tail]);
     }
 
@@ -86,20 +87,20 @@ internal static class RealUploads
 
         // Another writer creates the key while our upload is open: ours is refused, theirs stays.
         string raced = $"{prefix}/raced.bin";
-        ObjectUpload upload = await client.StartUploadAsync(raced, create: true, CancellationToken.None);
-        UploadedPart part = await upload.PutPartAsync(0, Bytes(PartSize, 4), CancellationToken.None);
+        ObjectUpload upload = await client.StartUploadAsync(raced, create: true, async: true, CancellationToken.None);
+        UploadedPart part = await upload.PutPartAsync(0, Bytes(PartSize, 4), async: true, CancellationToken.None);
         Assert.True(client.PutIfAbsent(raced, "theirs"u8.ToArray()));
-        Assert.False(await upload.CompleteAsync([part], Bytes(10, 5), CancellationToken.None));
+        Assert.False(await upload.CompleteAsync([part], Bytes(10, 5), async: true, CancellationToken.None));
         Assert.Equal("theirs"u8.ToArray(), client.Get(raced));
 
         // An aborted upload leaves no object, and (where the store keeps parts) no upload to complete.
         string aborted = $"{prefix}/aborted.bin";
-        upload = await client.StartUploadAsync(aborted, create: false, CancellationToken.None);
-        part = await upload.PutPartAsync(0, Bytes(PartSize, 6), CancellationToken.None);
-        await upload.AbortAsync(CancellationToken.None);
-        await upload.AbortAsync(CancellationToken.None);
+        upload = await client.StartUploadAsync(aborted, create: false, async: true, CancellationToken.None);
+        part = await upload.PutPartAsync(0, Bytes(PartSize, 6), async: true, CancellationToken.None);
+        await upload.AbortAsync(async: true, CancellationToken.None);
+        await upload.AbortAsync(async: true, CancellationToken.None);
         if (abortRemovesTheUpload)
-            await Assert.ThrowsAsync<StorageException>(() => upload.CompleteAsync([part], Bytes(10, 7), CancellationToken.None));
+            await Assert.ThrowsAsync<StorageException>(() => upload.CompleteAsync([part], Bytes(10, 7), async: true, CancellationToken.None).AsTask());
         Assert.Null(client.Head(aborted));
     }
 }

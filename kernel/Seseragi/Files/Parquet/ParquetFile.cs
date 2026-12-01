@@ -7,6 +7,7 @@ using Kaminari.Seseragi.Files.Parquet.Encryption;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 using Kaminari.Seseragi.Files.Parquet.Thrift;
+using static Kaminari.Sazanami.Concurrency.DualMode;
 
 namespace Kaminari.Seseragi.Files.Parquet;
 
@@ -272,8 +273,6 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
     // ------------------------------------------------------------------
     // Opening: one sync and async path; the sync calls complete synchronously
     // ------------------------------------------------------------------
-
-    private static T Sync<T>(ValueTask<T> task) => task.IsCompleted ? task.Result : task.AsTask().GetAwaiter().GetResult();
 
     private static ValueTask<ParquetFile> OpenCoreAsync(string path, ParquetDecryptionOptions? decryption, bool useAsync, CancellationToken ct,
         bool smallInMemory = true)

@@ -28,14 +28,14 @@ internal static class AzureCredentialSources
 
     /// <summary>A service principal with a client secret (client credentials grant).</summary>
     public static CachedCredential<string> ClientSecret(string tokenUrl, string clientId, string clientSecret, RetrySettings retry, Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
-        new(() => OAuth(tokenUrl, [new("client_id", clientId), new("client_secret", clientSecret)], retry, clock, http), clock: clock)
+        new((async, ct) => OAuthAsync(tokenUrl, [new("client_id", clientId), new("client_secret", clientSecret)], retry, clock, http, async, ct), clock: clock)
         {
             Origin = $"client secret of {clientId} at {tokenUrl}",
         };
 
     /// <summary>Workload identity: the federated token the file holds (read for every fetch) as the client assertion.</summary>
     public static CachedCredential<string> WorkloadIdentity(string tokenUrl, string clientId, string tokenFile, RetrySettings retry, Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
-        new(() =>
+        new((async, ct) =>
         {
             string assertion;
             try
@@ -46,28 +46,29 @@ internal static class AzureCredentialSources
             {
                 throw new StorageException($"Cannot read the federated token file '{tokenFile}': {e.Message}", inner: e);
             }
-            return OAuth(tokenUrl,
+            return OAuthAsync(tokenUrl,
             [
                 new("client_id", clientId),
                 new("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"),
                 new("client_assertion", assertion),
-            ], retry, clock, http);
+            ], retry, clock, http, async, ct);
         }, clock: clock)
         {
             Origin = $"workload identity of {clientId} at {tokenUrl}",
         };
 
-    private static Temporary<string> OAuth(
-        string tokenUrl, List<KeyValuePair<string, string>> form, RetrySettings retry, Func<DateTimeOffset>? clock, HttpOptions? http)
+    private static async ValueTask<Temporary<string>> OAuthAsync(
+        string tokenUrl, List<KeyValuePair<string, string>> form, RetrySettings retry, Func<DateTimeOffset>? clock, HttpOptions? http,
+        bool async, CancellationToken cancellationToken)
     {
         form.Add(new("scope", StorageScope));
         form.Add(new("grant_type", "client_credentials"));
-        using StoreResponse response = HttpTransport.Send(() =>
+        using StoreResponse response = await HttpTransport.SendAsync(() =>
         {
             var request = new HttpRequestMessage(HttpMethod.Post, tokenUrl) { Content = new FormUrlEncodedContent(form) };
             request.Headers.TryAddWithoutValidation("Accept", "application/json");
             return request;
-        }, retry, http: http);
+        }, retry, alsoRetry: null, metadata: false, http, async, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccess) throw Failure(response, "get a token from Microsoft Entra ID");
         DateTimeOffset now = clock?.Invoke() ?? DateTimeOffset.UtcNow;
         return Parse(response.BodyMemory, "Microsoft Entra ID", root =>
@@ -91,18 +92,18 @@ internal static class AzureCredentialSources
         string url = endpoint + (endpoint.Contains('?') ? "&" : "?") + string.Join('&', query.Select(p =>
             PercentEncoding.Encode(p.Key, encodeSlash: true) + "=" + PercentEncoding.Encode(p.Value, encodeSlash: true)));
 
-        return new(() =>
+        return new(async (async, ct) =>
         {
             StoreResponse response;
             try
             {
-                response = HttpTransport.Send(() =>
+                response = await HttpTransport.SendAsync(() =>
                 {
                     var request = new HttpRequestMessage(HttpMethod.Get, url);
                     request.Headers.TryAddWithoutValidation("metadata", "true");
                     if (identityHeader is not null) request.Headers.TryAddWithoutValidation("x-identity-header", identityHeader);
                     return request;
-                }, retry, metadata: true, http: http);
+                }, retry, alsoRetry: null, metadata: true, http, async, ct).ConfigureAwait(false);
             }
             catch (StorageException e) when (e.Status is null)
             {
@@ -124,7 +125,7 @@ internal static class AzureCredentialSources
     /// <param name="program">The <c>az</c> program (tests use a stand-in).</param>
     /// <param name="clock">The current time.</param>
     public static CachedCredential<string> AzureCli(string? program = null, Func<DateTimeOffset>? clock = null) =>
-        new(() =>
+        new(async (async, ct) =>
         {
             var start = new ProcessStartInfo
             {
@@ -147,10 +148,20 @@ internal static class AzureCredentialSources
             try
             {
                 using Process process = Process.Start(start) ?? throw new StorageException("The Azure CLI could not be started.");
-                Task<string> errorText = process.StandardError.ReadToEndAsync();
-                output = process.StandardOutput.ReadToEnd();
-                error = errorText.GetAwaiter().GetResult();
-                process.WaitForExit();
+                // Both streams are read at once: a process blocked on a full pipe would never exit.
+                Task<string> errorText = process.StandardError.ReadToEndAsync(ct);
+                if (async)
+                {
+                    output = await process.StandardOutput.ReadToEndAsync(ct).ConfigureAwait(false);
+                    error = await errorText.ConfigureAwait(false);
+                    await process.WaitForExitAsync(ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    output = process.StandardOutput.ReadToEnd();
+                    error = errorText.GetAwaiter().GetResult();
+                    process.WaitForExit();
+                }
                 exitCode = process.ExitCode;
             }
             catch (System.ComponentModel.Win32Exception e)

@@ -1,4 +1,5 @@
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.CSharp;
 using Polars.Integration.Tests.Fixtures;
 using Polars.NET.Core.Delta;

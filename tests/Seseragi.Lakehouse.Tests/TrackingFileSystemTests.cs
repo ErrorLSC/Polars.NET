@@ -65,15 +65,11 @@ public class TrackingFileSystemTests
     }
 
     /// <summary>A store whose commit writes time out: the put may or may not have happened.</summary>
-    private sealed class FailingCommits(MemoryFileSystem inner) : IWritableFileSystem
+    private sealed class FailingCommits(MemoryFileSystem inner) : ForwardingFileSystem(inner)
     {
-        public bool TryCreate(string path, ReadOnlyMemory<byte> content) =>
-            path.StartsWith("_delta_log/", StringComparison.Ordinal) ? throw new IOException("timeout") : inner.TryCreate(path, content);
-        public void Overwrite(string path, ReadOnlyMemory<byte> content) => inner.Overwrite(path, content);
-        public bool Delete(string path) => inner.Delete(path);
-        public IReadOnlyList<FileEntry> ListAll(string directory) => inner.ListAll(directory);
-        public IReadOnlyList<FileEntry> List(string directory, string? startFrom = null) => inner.List(directory, startFrom);
-        public bool TryReadAll(string path, System.Buffers.IBufferWriter<byte> into) => inner.TryReadAll(path, into);
-        public int ReadRange(string path, long offset, Span<byte> destination) => inner.ReadRange(path, offset, destination);
+        public override ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken) =>
+            path.StartsWith("_delta_log/", StringComparison.Ordinal)
+                ? throw new IOException("timeout")
+                : base.TryCreateAsync(path, content, async, cancellationToken);
     }
 }

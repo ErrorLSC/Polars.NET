@@ -9,6 +9,7 @@ using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 
@@ -170,7 +171,7 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
     }
 
     /// <summary>Opens a delete file at its size from the manifest.</summary>
-    private IRandomAccess Open(ContentFile file) => DatasetFiles.Sync(_store.OpenAsync(new StoredFile(resolve(file.FilePath), file.FileSizeInBytes)));
+    private IRandomAccess Open(ContentFile file) => DualMode.Sync(_store.OpenAsync(new StoredFile(resolve(file.FilePath), file.FileSizeInBytes)));
 
     private static void Close(IRandomAccess? source)
     {

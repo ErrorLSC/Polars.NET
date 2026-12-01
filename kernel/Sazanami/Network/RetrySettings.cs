@@ -1,3 +1,5 @@
+using Kaminari.Sazanami.Concurrency;
+
 namespace Kaminari.Sazanami.Network;
 
 /// <summary>
@@ -46,4 +48,8 @@ internal sealed class Backoff(RetrySettings settings)
 
     /// <inheritdoc cref="Wait"/>
     public Task WaitAsync(TimeSpan? retryAfter, CancellationToken cancellationToken) => Task.Delay(Next(retryAfter), cancellationToken);
+
+    /// <summary>Waits before the next retry: on a timer, or (<paramref name="async"/> false) blocking the thread.</summary>
+    public ValueTask WaitAsync(TimeSpan? retryAfter, bool async, CancellationToken cancellationToken) =>
+        DualMode.Delay(Next(retryAfter), async, cancellationToken);
 }

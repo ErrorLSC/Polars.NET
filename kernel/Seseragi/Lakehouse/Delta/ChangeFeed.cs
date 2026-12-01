@@ -3,6 +3,7 @@ using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -123,11 +124,15 @@ public static class ChangeFeed
     /// <exception cref="DeltaException">A version is not in the log, the feed was not enabled, or the schema changed incompatibly.</exception>
     public static ChangeRange ReadRange(
         IFileSystem fileSystem, long startVersion, long? endVersion = null, bool requireEnabled = true,
-        bool allowSchemaChanges = false)
+        bool allowSchemaChanges = false) =>
+        DualMode.Sync(ReadRangeAsync(fileSystem, startVersion, endVersion, requireEnabled, allowSchemaChanges, async: false, default));
+
+    /// <inheritdoc cref="ReadRange"/>
+    public static async ValueTask<ChangeRange> ReadRangeAsync(IFileSystem fileSystem, long startVersion, long? endVersion, bool requireEnabled, bool allowSchemaChanges, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
 
-        CommitTimeline timeline = CommitTimeline.Load(fileSystem);
+        CommitTimeline timeline = await CommitTimeline.LoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
         long end = endVersion ?? timeline.LatestVersion;
         if (startVersion > end)
             throw new DeltaException($"The start version {startVersion} is after the end version {end}.");
@@ -140,14 +145,14 @@ public static class ChangeFeed
         MetadataAction? metadata = null;
         if (startVersion > 0)
         {
-            TableHead before = Snapshot.LoadHead(fileSystem, startVersion - 1);
+            TableHead before = await Snapshot.LoadHeadAsync(fileSystem, startVersion - 1, async, cancellationToken).ConfigureAwait(false);
             protocol = before.Protocol;
             metadata = before.Metadata;
         }
 
         // Spark reads a column-mapped table with the end version's schema, any other with the latest one.
-        TableHead latest = Snapshot.LoadHead(fileSystem);
-        Snapshot readSnapshot = Snapshot.Load(fileSystem, latest.ColumnMappingMode != ColumnMappingMode.None ? end : latest.Version);
+        TableHead latest = await Snapshot.LoadHeadAsync(fileSystem, null, async, cancellationToken).ConfigureAwait(false);
+        Snapshot readSnapshot = await Snapshot.LoadAsync(fileSystem, latest.ColumnMappingMode != ColumnMappingMode.None ? end : latest.Version, async, cancellationToken).ConfigureAwait(false);
         bool byPhysicalName = readSnapshot.ColumnMappingMode != ColumnMappingMode.None;
         StructType readSchema = readSnapshot.Schema;
         long? changedAt = null;
@@ -156,7 +161,7 @@ public static class ChangeFeed
         List<ChangeFile> result = [];
         for (long version = startVersion; version <= end; version++)
         {
-            List<DeltaAction> actions = ActionParser.ParseFile(fileSystem, LogFile.CommitPath(version))
+            List<DeltaAction> actions = (await ActionParser.ParseFileAsync(fileSystem, LogFile.CommitPath(version), async, cancellationToken).ConfigureAwait(false))
                 ?? throw new DeltaException($"The commit of version {version} disappeared while reading the log.");
 
             bool metadataChanged = false;
@@ -179,7 +184,7 @@ public static class ChangeFeed
             if (requireEnabled && !(metadata.Configuration.TryGetValue(EnableKey, out string? on) && string.Equals(on, "true", StringComparison.OrdinalIgnoreCase)))
                 throw new DeltaException($"The change data feed is not enabled at version {version}.");
 
-            AppendCommit(result, actions, version, timeline.TimestampOf(version));
+            AppendCommit(result, actions, version, await timeline.TimestampOfAsync(version, async, cancellationToken).ConfigureAwait(false));
         }
 
         if (changedAt is long at)
@@ -241,20 +246,24 @@ public static class ChangeFeed
     /// </summary>
     public static ChangeRange? ReadRangeBetween(
         IFileSystem fileSystem, DateTimeOffset start, DateTimeOffset? end = null, bool requireEnabled = true,
-        bool allowSchemaChanges = false)
+        bool allowSchemaChanges = false) =>
+        DualMode.Sync(ReadRangeBetweenAsync(fileSystem, start, end, requireEnabled, allowSchemaChanges, async: false, default));
+
+    /// <inheritdoc cref="ReadRangeBetween"/>
+    public static async ValueTask<ChangeRange?> ReadRangeBetweenAsync(IFileSystem fileSystem, DateTimeOffset start, DateTimeOffset? end, bool requireEnabled, bool allowSchemaChanges, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
 
-        CommitTimeline timeline = CommitTimeline.Load(fileSystem);
-        long? first = timeline.VersionAtOrAfter(start);
+        CommitTimeline timeline = await CommitTimeline.LoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
+        long? first = await timeline.VersionAtOrAfterAsync(start, async, cancellationToken).ConfigureAwait(false);
         if (first is null) return null;
         long last = timeline.LatestVersion;
         if (end is DateTimeOffset until)
         {
-            if (until < timeline.TimestampOf(timeline.EarliestVersion)) return null;
-            last = timeline.VersionAsOf(until);
+            if (until < (await timeline.TimestampOfAsync(timeline.EarliestVersion, async, cancellationToken).ConfigureAwait(false))) return null;
+            last = await timeline.VersionAsOfAsync(until, async, cancellationToken).ConfigureAwait(false);
         }
-        return first > last ? null : ReadRange(fileSystem, first.Value, last, requireEnabled, allowSchemaChanges);
+        return first > last ? null : await ReadRangeAsync(fileSystem, first.Value, last, requireEnabled, allowSchemaChanges, async, cancellationToken).ConfigureAwait(false);
     }
 
     private static void AppendCommit(List<ChangeFile> result, List<DeltaAction> actions, long version, DateTimeOffset timestamp)

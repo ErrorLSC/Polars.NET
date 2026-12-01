@@ -1,5 +1,7 @@
 using System.Runtime.CompilerServices;
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Engine;
 
@@ -7,9 +9,10 @@ namespace Kaminari.Seseragi.Lakehouse.Engine;
 /// A file system as a store of files datasets read (an <see cref="IFileStore"/>): paths are URLs below
 /// <see cref="Root"/> (such as <c>s3://bucket/dir/x.parquet</c> below <c>s3://bucket</c>), handed to the file system
 /// relative to its root. A file is opened by one read of its last bytes (its size, footer and version); later reads
-/// require that version, so a file replaced while it is read fails (<see cref="IOException"/>). Reads are asynchronous
-/// where the file system is (<see cref="IAsyncFileSystem"/>). Listing needs a file system that lists at any depth
-/// (<see cref="IWritableFileSystem"/> or <see cref="IAsyncFileSystem"/>) for recursive listings. A path not ending with
+/// require that version, so a file replaced while it is read fails (<see cref="IOException"/>). The store's
+/// asynchronous calls are the file system's asynchronous ones; a read of the blocking <see cref="IRandomAccess.ReadAt"/>
+/// is the file system's blocking one. Listing needs a file system that lists at any depth
+/// (<see cref="IWritableFileSystem"/>) for recursive listings. A path not ending with
 /// '/' names a file (the convention of object stores: nothing is asked to tell directories apart). Files are written
 /// (<see cref="IWritableFileStore"/>) through a writable file system (<see cref="IWritableFileSystem.OpenWrite"/>: a
 /// cloud upload, a local file renamed into place); a read-only one refuses writes.
@@ -63,13 +66,10 @@ public sealed class FileSystemStore : IWritableFileStore
         try
         {
             entries = recursive
-                ? _fileSystem switch
-                {
-                    IAsyncFileSystem async => await async.ListAllAsync(directory, cancellationToken).ConfigureAwait(false),
-                    IWritableFileSystem writable => await Task.Run(() => writable.ListAll(directory), cancellationToken).ConfigureAwait(false),
-                    _ => throw new NotSupportedException($"The file system of '{Root}' lists one directory at a time: give a glob without '**', or the files."),
-                }
-                : await Task.Run(() => _fileSystem.List(directory), cancellationToken).ConfigureAwait(false);
+                ? _fileSystem is IWritableFileSystem writable
+                    ? await writable.ListAllAsync(directory, async: true, cancellationToken).ConfigureAwait(false)
+                    : throw new NotSupportedException($"The file system of '{Root}' lists one directory at a time: give a glob without '**', or the files.")
+                : await _fileSystem.ListAsync(directory, null, async: true, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not (IOException or NotSupportedException or OperationCanceledException))
         {
@@ -90,8 +90,7 @@ public sealed class FileSystemStore : IWritableFileStore
     public async ValueTask<bool> DeleteAsync(string path, CancellationToken cancellationToken = default)
     {
         IWritableFileSystem writable = Writable;
-        string relative = Relative(path);
-        return await Task.Run(() => writable.Delete(relative), cancellationToken).ConfigureAwait(false);
+        return await writable.DeleteAsync(Relative(path), async: true, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>The file at a path, from a read of its last byte; null when there is none.</summary>
@@ -114,12 +113,9 @@ public sealed class FileSystemStore : IWritableFileStore
         string relative = Relative(path);
         try
         {
-            return _fileSystem switch
-            {
-                IAsyncFileSystem async => await async.ReadTailAsync(relative, length, cancellationToken).ConfigureAwait(false),
-                ITailReadable { CanReadTails: true } tails => await Task.Run(() => tails.ReadTail(relative, length), cancellationToken).ConfigureAwait(false),
-                _ => throw new NotSupportedException($"The file system of '{Root}' cannot read a file's end without its size: list its files first."),
-            };
+            return _fileSystem is ITailReadable { CanReadTails: true } tails
+                ? await tails.ReadTailAsync(relative, length, async: true, cancellationToken).ConfigureAwait(false)
+                : throw new NotSupportedException($"The file system of '{Root}' cannot read a file's end without its size: list its files first.");
         }
         catch (Exception e) when (e is not (IOException or NotSupportedException or OperationCanceledException))
         {
@@ -137,28 +133,20 @@ public sealed class FileSystemStore : IWritableFileStore
 
         public StoredFile Stored => new(path, length, null, Volatile.Read(ref _version));
 
-        public int ReadAt(long offset, Span<byte> destination)
+        public unsafe int ReadAt(long offset, Span<byte> destination)
         {
             int count = (int)Math.Clamp(length - offset, 0, destination.Length);
             if (count == 0 || Held(offset, destination[..count])) return count;
-            byte[] rented = System.Buffers.ArrayPool<byte>.Shared.Rent(count);
-            try
-            {
-                int read = ReadAsync(offset, rented.AsMemory(0, count), CancellationToken.None).AsTask().GetAwaiter().GetResult();
-                rented.AsSpan(0, read).CopyTo(destination);
-                return read;
-            }
-            finally
-            {
-                System.Buffers.ArrayPool<byte>.Shared.Return(rented);
-            }
+            // The span as memory for the one blocking read: it completes before the span is unpinned.
+            fixed (byte* pointer = destination)
+                return DualMode.Sync(ReadAsync(offset, new PointerMemory(pointer, count).Memory, async: false, CancellationToken.None));
         }
 
         public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken)
         {
             int count = (int)Math.Clamp(length - offset, 0, destination.Length);
             if (count == 0 || Held(offset, destination.Span[..count])) return ValueTask.FromResult(count);
-            return ReadAsync(offset, destination[..count], cancellationToken);
+            return ReadAsync(offset, destination[..count], async: true, cancellationToken);
         }
 
         private bool Held(long offset, Span<byte> destination)
@@ -168,19 +156,15 @@ public sealed class FileSystemStore : IWritableFileStore
             return true;
         }
 
-        private async ValueTask<int> ReadAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken)
+        private async ValueTask<int> ReadAsync(long offset, Memory<byte> destination, bool async, CancellationToken cancellationToken)
         {
             try
             {
-                if (store._fileSystem is IAsyncFileSystem async)
-                {
-                    FileRead read = await async.ReadRangeAsync(relative, offset, destination, Volatile.Read(ref _version), cancellationToken).ConfigureAwait(false)
-                        ?? throw new FileNotFoundException($"'{path}' no longer exists.", path);
-                    if (read.Version is not null) Interlocked.CompareExchange(ref _version, read.Version, null); // required from now on
-                    return read.Count;
-                }
-                int count = await Task.Run(() => store._fileSystem.ReadRange(relative, offset, destination.Span), cancellationToken).ConfigureAwait(false);
-                return count >= 0 ? count : throw new FileNotFoundException($"'{path}' no longer exists.", path);
+                FileRead read = await store._fileSystem.ReadRangeAsync(relative, offset, destination, Volatile.Read(ref _version), async, cancellationToken)
+                                    .ConfigureAwait(false)
+                                ?? throw new FileNotFoundException($"'{path}' no longer exists.", path);
+                if (read.Version is not null) Interlocked.CompareExchange(ref _version, read.Version, null); // required from now on
+                return read.Count;
             }
             catch (Exception e) when (e is not (IOException or OperationCanceledException))
             {

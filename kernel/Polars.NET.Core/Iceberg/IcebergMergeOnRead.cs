@@ -12,6 +12,8 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Wrappers;
+using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Helpers;
 
 namespace Polars.NET.Core.Iceberg;
 
@@ -33,67 +35,79 @@ internal static class IcebergMergeOnRead
     /// meanwhile do not conflict.
     /// </summary>
     /// <returns>The snapshot committed; null when nothing matched (nothing is committed).</returns>
-    public static Snapshot? Delete(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate)
+    public static Snapshot? Delete(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate) =>
+        DualMode.Sync(DeleteAsync(t, target, predicate, async: false, default));
+
+    /// <inheritdoc cref="Delete"/>
+    /// <remarks>The engine's part (rows found, delete files written) runs as <see cref="EngineWork"/>; the commit is awaited.</remarks>
+    public static async ValueTask<Snapshot?> DeleteAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, bool async,
+        CancellationToken cancellationToken)
     {
         for (int attempt = 1; ; attempt++)
         {
             TableMetadata m = target.Metadata;
             if (m.CurrentSnapshot is not { } snapshot) return null;
-            var scans = new PlannedScans(t, m, snapshot);
-            IcebergRowLevel.Candidates candidates = IcebergRowLevel.Find(scans, predicate);
-            if (candidates.Files.Count == 0) return null;
             TableLocations locations = TableLocations.Of(m);
             IWritableFileSystem store = t.Files(locations);
             IsolationLevel isolation = Isolation.Of(m.Properties, "delete");
-            SnapshotOperation operation;
             List<ContentFile> written = [];
             Dictionary<string, DeletedRows> positions = [];
             try
             {
-                if (candidates.Mixed.Count == 0)
-                {
-                    // Every row of every candidate matches by the metadata: the data files go, with the delete files of the
-                    // partitions the predicate takes whole (others stay, as Java leaves them).
-                    operation = new DeleteFiles
-                    {
-                        Removed = candidates.Files.Keys.ToHashSet(StringComparer.Ordinal), RowFilter = RowFilter.Of(m, candidates.KeptPushed),
-                        BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation,
-                    };
-                }
-                else
-                {
-                    positions = Positions(scans, candidates.Files.Keys.ToHashSet(StringComparer.Ordinal), predicate);
-                    if (positions.Count == 0) return null;
-                    HashSet<string> merged = new(StringComparer.Ordinal);
-                    written = WriteDeleteFiles(t, m, locations, store, candidates.Files, positions, merged);
-                    operation = new RowDelta
-                    {
-                        AddedDeletes = written, RemovedDeletes = merged, ReferencedDataFiles = positions.Keys.ToHashSet(StringComparer.Ordinal),
-                        Command = RowLevelCommand.Delete, BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation,
-                    };
-                }
-                return operation.Commit(target, store, locations);
+                SnapshotOperation? operation = await EngineWork.RunAsync(Plan, async, cancellationToken).ConfigureAwait(false);
+                if (operation is null) return null;
+                return await operation.CommitAsync(target, store, locations, async, cancellationToken).ConfigureAwait(false);
             }
             catch (IcebergCommitConflictException) when (attempt <= RetryPolicy.Of(m.Properties).Retries)
             {
                 // Made again on the table as the other writer left it: these delete files are not the table's.
-                Remove(store, locations, written);
-                target.Refresh();
+                await RemoveAsync(store, locations, written, async).ConfigureAwait(false);
+                await target.RefreshAsync(async, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception e) when (e is not IcebergCommitStateUnknownException)
             {
-                Remove(store, locations, written);
+                await RemoveAsync(store, locations, written, async).ConfigureAwait(false);
                 throw;
             }
             finally
             {
                 foreach (DeletedRows rows in positions.Values) rows.Dispose();
             }
+
+            // The engine's part: the rows found and the delete files written; null when no row matches.
+            SnapshotOperation? Plan(CancellationToken token)
+            {
+                var scans = new PlannedScans(t, m, snapshot);
+                IcebergRowLevel.Candidates candidates = IcebergRowLevel.Find(scans, predicate);
+                if (candidates.Files.Count == 0) return null;
+                if (candidates.Mixed.Count == 0)
+                {
+                    // Every row of every candidate matches by the metadata: the data files go, with the delete files of the
+                    // partitions the predicate takes whole (others stay, as Java leaves them).
+                    return new DeleteFiles
+                    {
+                        Removed = candidates.Files.Keys.ToHashSet(StringComparer.Ordinal), RowFilter = RowFilter.Of(m, candidates.KeptPushed),
+                        BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation,
+                    };
+                }
+                positions = Positions(scans, candidates.Files.Keys.ToHashSet(StringComparer.Ordinal), predicate);
+                if (positions.Count == 0) return null;
+                token.ThrowIfCancellationRequested();
+                HashSet<string> merged = new(StringComparer.Ordinal);
+                written = WriteDeleteFiles(t, m, locations, store, candidates.Files, positions, merged);
+                return new RowDelta
+                {
+                    AddedDeletes = written, RemovedDeletes = merged, ReferencedDataFiles = positions.Keys.ToHashSet(StringComparer.Ordinal),
+                    Command = RowLevelCommand.Delete, BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation,
+                };
+            }
         }
 
-        static void Remove(IWritableFileSystem store, TableLocations locations, List<ContentFile> files)
+        // Not cancelled: these files are removed whatever stopped the commit.
+        static async ValueTask RemoveAsync(IWritableFileSystem store, TableLocations locations, List<ContentFile> files, bool async)
         {
-            foreach (ContentFile file in files) store.Delete(locations.Relative(file.FilePath));
+            foreach (ContentFile file in files)
+                await store.DeleteAsync(locations.Relative(file.FilePath), async, CancellationToken.None).ConfigureAwait(false);
         }
     }
 

@@ -25,8 +25,6 @@ internal static class DatasetFiles
 
     private static readonly Lazy<HuggingFaceFileStore> DefaultHuggingFace = new(() => new HuggingFaceFileStore());
 
-    internal static T Sync<T>(ValueTask<T> task) => task.IsCompleted ? task.Result : task.AsTask().GetAwaiter().GetResult();
-
     /// <summary>The files the inputs name, in order; where Hive keys start in their paths (null: no partitions from paths).</summary>
     /// <exception cref="FileNotFoundException">No file is found.</exception>
     public static async ValueTask<(IFileStore Store, List<(string Path, long? Size, StoredFile? Listed)> Files, int? HiveStart)> ExpandAsync(string[] inputs, DatasetOptions options,

@@ -62,13 +62,13 @@ type private CheckpointCounting(inner: IFileSystem) =
     member val Reads = System.Collections.Concurrent.ConcurrentBag<string>() with get
 
     interface IFileSystem with
-        member _.List(directory, startFrom) = inner.List(directory, startFrom)
-        member this.TryReadAll(path, into) =
+        member _.ListAsync(directory, startFrom, async, cancellationToken) = inner.ListAsync(directory, startFrom, async, cancellationToken)
+        member this.TryReadAllAsync(path, into, async, cancellationToken) =
             if path.Contains ".checkpoint." || path.Contains "_sidecars/" then this.Reads.Add path
-            inner.TryReadAll(path, into)
-        member this.ReadRange(path: string, offset: int64, destination: Span<byte>) =
+            inner.TryReadAllAsync(path, into, async, cancellationToken)
+        member this.ReadRangeAsync(path, offset, destination, version, async, cancellationToken) =
             if path.Contains ".checkpoint." || path.Contains "_sidecars/" then this.Reads.Add path
-            inner.ReadRange(path, offset, destination)
+            inner.ReadRangeAsync(path, offset, destination, version, async, cancellationToken)
 
 /// A whole file as an array (for assertions; the kernel reads into native memory), or null when missing.
 let private readAll (fs: IFileSystem) (path: string) : byte[] =

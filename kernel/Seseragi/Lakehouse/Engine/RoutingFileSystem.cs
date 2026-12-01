@@ -34,38 +34,39 @@ public sealed class RoutingFileSystem(Func<string, IWritableFileSystem> open) : 
         [.. entries.Select(e => e with { Path = $"{bucket}/{e.Path}" })];
 
     /// <inheritdoc/>
-    public IReadOnlyList<FileEntry> List(string directory, string? startFrom = null)
+    public async ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken)
     {
         var (system, bucket, key) = Route(directory);
-        return Named(bucket, system.List(key, startFrom));
+        return Named(bucket, await system.ListAsync(key, startFrom, async, cancellationToken).ConfigureAwait(false));
     }
 
     /// <inheritdoc/>
-    public bool TryReadAll(string path, IBufferWriter<byte> into)
+    public ValueTask<bool> TryReadAllAsync(string path, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken)
     {
         var (system, _, key) = Route(path);
-        return system.TryReadAll(key, into);
+        return system.TryReadAllAsync(key, into, async, cancellationToken);
     }
 
     /// <inheritdoc/>
-    public int ReadRange(string path, long offset, Span<byte> destination)
+    public ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
+        CancellationToken cancellationToken)
     {
         var (system, _, key) = Route(path);
-        return system.ReadRange(key, offset, destination);
+        return system.ReadRangeAsync(key, offset, destination, version, async, cancellationToken);
     }
 
     /// <inheritdoc/>
-    public bool TryCreate(string path, ReadOnlyMemory<byte> content)
+    public ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
         var (system, _, key) = Route(path);
-        return system.TryCreate(key, content);
+        return system.TryCreateAsync(key, content, async, cancellationToken);
     }
 
     /// <inheritdoc/>
-    public void Overwrite(string path, ReadOnlyMemory<byte> content)
+    public ValueTask OverwriteAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
         var (system, _, key) = Route(path);
-        system.Overwrite(key, content);
+        return system.OverwriteAsync(key, content, async, cancellationToken);
     }
 
     /// <inheritdoc/>
@@ -76,17 +77,17 @@ public sealed class RoutingFileSystem(Func<string, IWritableFileSystem> open) : 
     }
 
     /// <inheritdoc/>
-    public bool Delete(string path)
+    public ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken)
     {
         var (system, _, key) = Route(path);
-        return system.Delete(key);
+        return system.DeleteAsync(key, async, cancellationToken);
     }
 
     /// <inheritdoc/>
-    public IReadOnlyList<FileEntry> ListAll(string directory)
+    public async ValueTask<IReadOnlyList<FileEntry>> ListAllAsync(string directory, bool async, CancellationToken cancellationToken)
     {
         var (system, bucket, key) = Route(directory);
-        return Named(bucket, system.ListAll(key));
+        return Named(bucket, await system.ListAllAsync(key, async, cancellationToken).ConfigureAwait(false));
     }
 
     /// <inheritdoc/>

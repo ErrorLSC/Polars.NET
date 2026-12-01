@@ -5,6 +5,7 @@ using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.Ipc;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Ipc;
 
@@ -267,10 +268,10 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
     /// </summary>
     /// <exception cref="ArgumentException">The batch does not match the schema.</exception>
     /// <exception cref="InvalidOperationException">In the file format, a dictionary changes other than by growing.</exception>
-    public void Write(RecordBatch batch) => IpcIO.Sync(WriteCoreAsync(batch, null, false, default));
+    public void Write(RecordBatch batch) => DualMode.Sync(WriteCoreAsync(batch, null, false, default));
 
     /// <summary>Writes a batch with custom metadata on its message.</summary>
-    public void Write(RecordBatch batch, IReadOnlyDictionary<string, string> metadata) => IpcIO.Sync(WriteCoreAsync(batch, metadata, false, default));
+    public void Write(RecordBatch batch, IReadOnlyDictionary<string, string> metadata) => DualMode.Sync(WriteCoreAsync(batch, metadata, false, default));
 
     /// <inheritdoc cref="Write(RecordBatch)"/>
     public ValueTask WriteAsync(RecordBatch batch, CancellationToken cancellationToken = default) => WriteCoreAsync(batch, null, true, cancellationToken);
@@ -280,7 +281,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
         WriteCoreAsync(batch, metadata, true, cancellationToken);
 
     /// <summary>Writes what is still missing (the schema when no batch came, the end-of-stream marker, a file's footer) and flushes the stream.</summary>
-    public void Complete() => IpcIO.Sync(CompleteCoreAsync(false, default));
+    public void Complete() => DualMode.Sync(CompleteCoreAsync(false, default));
 
     /// <inheritdoc cref="Complete"/>
     public ValueTask CompleteAsync(CancellationToken cancellationToken = default) => CompleteCoreAsync(true, cancellationToken);

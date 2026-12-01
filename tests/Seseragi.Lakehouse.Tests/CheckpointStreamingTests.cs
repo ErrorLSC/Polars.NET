@@ -9,12 +9,12 @@ namespace Seseragi.Lakehouse.Tests;
 public class CheckpointStreamingTests
 {
     /// <summary>A store whose streamed files fail after some bytes (as a connection dropping mid-upload), counting aborts and bytes.</summary>
-    private sealed class FailingStore(MemoryFileSystem inner, long failAfter) : IWritableFileSystem
+    private sealed class FailingStore(MemoryFileSystem inner, long failAfter) : ForwardingFileSystem(inner)
     {
         public int Aborts;
         public long Written;
 
-        public FileWriteStream OpenWrite(string path, bool createOnly) => new Failing(((IWritableFileSystem)inner).OpenWrite(path, createOnly), failAfter, this);
+        public override FileWriteStream OpenWrite(string path, bool createOnly) => new Failing(base.OpenWrite(path, createOnly), failAfter, this);
 
         private sealed class Failing(FileWriteStream inner, long failAfter, FailingStore owner) : FileWriteStream
         {
@@ -38,14 +38,6 @@ public class CheckpointStreamingTests
 
             protected override void Release() => inner.Dispose();
         }
-
-        public bool TryCreate(string path, ReadOnlyMemory<byte> content) => inner.TryCreate(path, content);
-        public void Overwrite(string path, ReadOnlyMemory<byte> content) => inner.Overwrite(path, content);
-        public bool Delete(string path) => inner.Delete(path);
-        public IReadOnlyList<FileEntry> ListAll(string directory) => inner.ListAll(directory);
-        public IReadOnlyList<FileEntry> List(string directory, string? startFrom = null) => inner.List(directory, startFrom);
-        public bool TryReadAll(string path, System.Buffers.IBufferWriter<byte> into) => inner.TryReadAll(path, into);
-        public int ReadRange(string path, long offset, Span<byte> destination) => inner.ReadRange(path, offset, destination);
     }
 
     private static MetadataAction Metadata(params (string Key, string Value)[] configuration) => new()

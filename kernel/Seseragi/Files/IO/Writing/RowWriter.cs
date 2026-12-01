@@ -2,6 +2,7 @@ using System.Runtime.ExceptionServices;
 using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Buffers;
+using static Kaminari.Sazanami.Concurrency.DualMode;
 
 namespace Kaminari.Seseragi.Files.IO.Writing;
 
@@ -128,12 +129,6 @@ internal sealed class RowWriter<TCell>
         if (_completed || _disposed) return;
         _aborted = true;
         _stopping = true;
-    }
-
-    private static void Sync(ValueTask task)
-    {
-        if (task.IsCompletedSuccessfully) return;
-        task.AsTask().GetAwaiter().GetResult();
     }
 
     private void CheckWritable()

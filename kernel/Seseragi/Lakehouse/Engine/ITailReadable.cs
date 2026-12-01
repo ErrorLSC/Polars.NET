@@ -13,14 +13,15 @@ public readonly record struct FileTail(byte[] Bytes, long Size, string? Version 
 public interface ITailReadable
 {
     /// <summary>
-    /// Whether <see cref="ReadTail"/> can be used (a wrapper or a dispatching file system may say no; callers then
+    /// Whether <see cref="ReadTailAsync"/> can be used (a wrapper or a dispatching file system may say no; callers then
     /// list for sizes and read ranges).
     /// </summary>
     bool CanReadTails { get; }
 
     /// <summary>
-    /// The last <paramref name="length"/> bytes of a file (all of them when it is shorter) with its size, or null
-    /// when it does not exist. Safe to call from several threads at once.
+    /// The last <paramref name="length"/> bytes of a file (all of them when it is shorter) with its size and version
+    /// (when the storage tells it), or null when it does not exist. Safe to call from several threads at once.
     /// </summary>
-    FileTail? ReadTail(string path, int length);
+    /// <inheritdoc cref="IFileSystem.ListAsync" path="/param[@name='async']"/>
+    ValueTask<FileTail?> ReadTailAsync(string path, int length, bool async, CancellationToken cancellationToken);
 }

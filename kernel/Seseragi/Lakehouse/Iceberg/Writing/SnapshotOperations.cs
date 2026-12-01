@@ -50,6 +50,11 @@ internal abstract class SnapshotOperation
     public Snapshot Commit(ICommitTarget target, IWritableFileSystem files, TableLocations locations) =>
         SnapshotProducer.Commit(target, files, locations, Change(target.Metadata));
 
+    /// <inheritdoc cref="Commit"/>
+    public ValueTask<Snapshot> CommitAsync(ICommitTarget target, IWritableFileSystem files, TableLocations locations, bool async,
+        CancellationToken cancellationToken) =>
+        SnapshotProducer.CommitAsync(target, files, locations, Change(target.Metadata), async, cancellationToken);
+
     /// <summary>
     /// With serializable isolation, whether a data file another writer added may hold a row the operation is for, by the
     /// engine's filter <paramref name="filter"/> (Java's conflict detection filter; every file without one); null with

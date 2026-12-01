@@ -6,6 +6,8 @@ using Kaminari.Seseragi.Lakehouse.Skipping;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;
+using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Helpers;
 
 namespace Polars.NET.Core.Delta;
 
@@ -41,14 +43,23 @@ internal static class DeltaKernelUpdate
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
     public static DeltaUpdateResult Update(
         string tablePath, ExprHandle? predicate, IReadOnlyList<(string Column, ExprHandle Value)> assignments,
-        Predicate? fileFilter = null, CloudArgs? cloud = null)
+        Predicate? fileFilter = null, CloudArgs? cloud = null) =>
+        DualMode.Sync(UpdateAsync(tablePath, predicate, assignments, fileFilter, cloud, async: false, default));
+
+    /// <inheritdoc cref="Update"/>
+    /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
+    /// <param name="cancellationToken">Cancels the update until its commit is sent (the files written are then deleted).</param>
+    public static async ValueTask<DeltaUpdateResult> UpdateAsync(
+        string tablePath, ExprHandle? predicate, IReadOnlyList<(string Column, ExprHandle Value)> assignments,
+        Predicate? fileFilter, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         // Retried as a whole on a commit conflict, each attempt with its own copies of the expressions.
         try
         {
-            return ConflictRetry.Run(() => UpdateOnce(
+            return await ConflictRetry.RunAsync((a, ct) => UpdateOnceAsync(
                 tablePath, predicate is null ? null : PolarsWrapper.CloneExpr(predicate),
-                [.. assignments.Select(a => (a.Column, PolarsWrapper.CloneExpr(a.Value)))], fileFilter, cloud));
+                [.. assignments.Select(a => (a.Column, PolarsWrapper.CloneExpr(a.Value)))], fileFilter, cloud, a, ct), async, cancellationToken)
+                .ConfigureAwait(false);
         }
         finally
         {
@@ -57,10 +68,11 @@ internal static class DeltaKernelUpdate
         }
     }
 
-    private static DeltaUpdateResult UpdateOnce(
+    private static async ValueTask<DeltaUpdateResult> UpdateOnceAsync(
         string tablePath, ExprHandle? predicate, IReadOnlyList<(string Column, ExprHandle Value)> assignments,
-        Predicate? fileFilter, CloudArgs? cloud)
+        Predicate? fileFilter, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
+        DmlTable? opened = null;
         try
         {
             if (assignments.Count == 0) throw new ArgumentException("An update sets at least one column.", nameof(assignments));
@@ -69,7 +81,7 @@ internal static class DeltaKernelUpdate
             var duplicate = assignments.GroupBy(a => a.Column, StringComparer.Ordinal).FirstOrDefault(g => g.Count() > 1);
             if (duplicate is not null) throw new ArgumentException($"The column '{duplicate.Key}' is set twice.", nameof(assignments));
 
-            using DmlTable table = DmlTable.Open(tablePath, cloud);
+            DmlTable table = opened = await DmlTable.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
             Snapshot snapshot = table.Snapshot;
             var identity = IdentityColumns.Of(snapshot.Schema).Select(c => c.Name).ToHashSet(StringComparer.Ordinal);
             foreach (var (column, _) in assignments)
@@ -88,30 +100,46 @@ internal static class DeltaKernelUpdate
             // Every live row matches without a predicate.
             ExprHandle matchAll = predicate ?? PolarsWrapper.Lit(true);
             predicate = null;
-            using RowsByFile hits = table.MatchingRows(candidates, matchAll);
-            long updated = hits.TotalRows;
-            if (updated == 0) return new DeltaUpdateResult(null, 0, 0, 0, 0, 0, 0, 0);
+            (DmlPlan plan, long updated)? planned;
+            try
+            {
+                planned = await EngineWork.RunAsync(Prepare, async, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                matchAll.Dispose(); // consumed by the work; released here when it was cancelled before it began
+            }
+            if (planned is not var (plan, updated)) return new DeltaUpdateResult(null, 0, 0, 0, 0, 0, 0, 0);
 
-            var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            Apply(table, candidates, hits, assignments, plan);
-            plan.AddTo(transaction);
-            transaction.WithMetric("numUpdatedRows", updated);
-
-            long version = transaction.Commit();
-            DeltaKernelWrite.TryCheckpoint(table.FileSystem, tablePath, version, cloud);
+            long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
+            await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, version, cloud, async).ConfigureAwait(false);
             return new DeltaUpdateResult(
                 version, updated, plan.CopiedRows, plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, plan.Rewritten, plan.ChangeFiles.Count);
+
+            // The engine's part: the matching rows found and the new files written; null when no row matches.
+            (DmlPlan, long)? Prepare(CancellationToken token)
+            {
+                using RowsByFile hits = table.MatchingRows(candidates, matchAll);
+                long updated = hits.TotalRows;
+                if (updated == 0) return null;
+                var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                Apply(table, candidates, hits, assignments, plan, token);
+                plan.AddTo(transaction);
+                transaction.WithMetric("numUpdatedRows", updated);
+                return (plan, updated);
+            }
         }
         finally
         {
             predicate?.Dispose();
             foreach (var (_, value) in assignments) value.Dispose();
+            if (opened is not null) await opened.CloseAsync(async).ConfigureAwait(false);
         }
     }
 
     private static void Apply(
         DmlTable table, IReadOnlyList<AddAction> candidates, RowsByFile hits,
-        IReadOnlyList<(string Column, ExprHandle Value)> assignments, DmlPlan plan)
+        IReadOnlyList<(string Column, ExprHandle Value)> assignments, DmlPlan plan, CancellationToken cancellationToken)
     {
         Snapshot snapshot = table.Snapshot;
         bool useVectors = table.DeletionVectorsEnabled;
@@ -152,7 +180,7 @@ internal static class DeltaKernelUpdate
 
             LazyFrameHandle? newRows = DmlTable.Concat(written);
             if (newRows is not null)
-                plan.Adds.AddRange(DeltaKernelWrite.WriteFiles(table, newRows, snapshot.Schema, plan.Now, checkNotNull: true));
+                plan.Adds.AddRange(DeltaKernelWrite.WriteFiles(table, newRows, snapshot.Schema, plan.Now, checkNotNull: true, cancellationToken: cancellationToken));
 
             if (preimages.Count > 0)
             {
@@ -161,7 +189,7 @@ internal static class DeltaKernelUpdate
                     DmlTable.WithChangeType(DmlTable.Concat(preimages)!, "update_preimage"),
                     DmlTable.WithChangeType(DmlTable.Concat(postimages)!, "update_postimage"),
                 };
-                plan.ChangeFiles.AddRange(DeltaKernelWrite.WriteChangeFiles(table, DmlTable.Concat(changes)!, snapshot.Schema));
+                plan.ChangeFiles.AddRange(DeltaKernelWrite.WriteChangeFiles(table, DmlTable.Concat(changes)!, snapshot.Schema, cancellationToken));
             }
         }
         finally

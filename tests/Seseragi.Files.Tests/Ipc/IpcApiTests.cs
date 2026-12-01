@@ -6,6 +6,7 @@ using Kaminari.Sazanami.Arrow.Ipc;
 using Kaminari.Sazanami.Compression;
 using Kaminari.Seseragi.Files.Ipc;
 using Seseragi.Files.Tests.Parquet;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Seseragi.Files.Tests.Ipc;
 
@@ -126,7 +127,7 @@ public class IpcApiTests
             IpcBlock last = file.BatchBlock(batches - 1);
             var map = source.Map(out long start)!; // the source's mapping (it keeps the hold)
             IpcBlock past = last with { Offset = map.Length - last.MetadataLength + 1 };
-            var e = Assert.Throws<IpcFormatException>(() => IpcIO.Sync(IpcIO.MessageAsync(source, map, start, past, useAsync: false, default)));
+            var e = Assert.Throws<IpcFormatException>(() => DualMode.Sync(IpcIO.MessageAsync(source, map, start, past, useAsync: false, default)));
             Assert.Contains("reaches past the file", e.Message);
         }
         finally

@@ -5,7 +5,7 @@ using Kaminari.Seseragi.Lakehouse.Delta.Log;
 
 namespace Seseragi.Lakehouse.Tests;
 
-/// <summary>A table held in memory, built commit by commit.</summary>
+/// <summary>A table held in memory, built commit by commit. Its calls complete at once in both modes.</summary>
 internal sealed class MemoryFileSystem : IWritableFileSystem
 {
     private readonly SortedDictionary<string, (byte[] Content, DateTimeOffset Modified)> _files = new(StringComparer.Ordinal);
@@ -19,9 +19,9 @@ internal sealed class MemoryFileSystem : IWritableFileSystem
     public MemoryFileSystem Commit(long version, params string[] actionLines) =>
         Put(LogFile.CommitPath(version), string.Join("\n", actionLines), DateTimeOffset.UnixEpoch.AddSeconds(version));
 
-    public IReadOnlyList<FileEntry> List(string directory, string? startFrom = null)
+    public ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken)
     {
-        lock (_files) return ListLocked(directory, startFrom);
+        lock (_files) return ValueTask.FromResult<IReadOnlyList<FileEntry>>(ListLocked(directory, startFrom));
     }
 
     private List<FileEntry> ListLocked(string directory, string? startFrom)
@@ -39,31 +39,33 @@ internal sealed class MemoryFileSystem : IWritableFileSystem
         return result;
     }
 
-    public bool TryCreate(string path, ReadOnlyMemory<byte> content)
+    public ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
         lock (_files)
         {
-            if (_files.ContainsKey(path)) return false;
+            if (_files.ContainsKey(path)) return ValueTask.FromResult(false);
             _files[path] = (content.ToArray(), DateTimeOffset.UtcNow);
-            return true;
+            return ValueTask.FromResult(true);
         }
     }
 
-    public IReadOnlyList<FileEntry> ListAll(string directory)
+    public ValueTask<IReadOnlyList<FileEntry>> ListAllAsync(string directory, bool async, CancellationToken cancellationToken)
     {
         string prefix = directory.Length == 0 ? "" : directory.TrimEnd('/') + "/";
         lock (_files)
-            return [.. _files.Where(f => f.Key.StartsWith(prefix, StringComparison.Ordinal)).Select(f => new FileEntry(f.Key, f.Value.Content.Length, f.Value.Modified))];
+            return ValueTask.FromResult<IReadOnlyList<FileEntry>>([.. _files.Where(f => f.Key.StartsWith(prefix, StringComparison.Ordinal))
+                .Select(f => new FileEntry(f.Key, f.Value.Content.Length, f.Value.Modified))]);
     }
 
-    public bool Delete(string path)
+    public ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken)
     {
-        lock (_files) return _files.Remove(path);
+        lock (_files) return ValueTask.FromResult(_files.Remove(path));
     }
 
-    public void Overwrite(string path, ReadOnlyMemory<byte> content)
+    public ValueTask OverwriteAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
         lock (_files) _files[path] = (content.ToArray(), DateTimeOffset.UtcNow);
+        return ValueTask.CompletedTask;
     }
 
     /// <summary>Sets the modification time of a file.</summary>
@@ -82,28 +84,29 @@ internal sealed class MemoryFileSystem : IWritableFileSystem
     /// <summary>The paths read whole, in order.</summary>
     public List<string> Reads { get; } = [];
 
-    public bool TryReadAll(string path, System.Buffers.IBufferWriter<byte> into)
+    public ValueTask<bool> TryReadAllAsync(string path, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken)
     {
         lock (_files)
         {
             Reads.Add(path);
-            if (!_files.TryGetValue(path, out var file)) return false;
+            if (!_files.TryGetValue(path, out var file)) return ValueTask.FromResult(false);
             into.Write(file.Content);
-            return true;
+            return ValueTask.FromResult(true);
         }
     }
 
     /// <summary>The ranges read, in order.</summary>
     public List<(string Path, long Offset, int Length)> RangeReads { get; } = [];
 
-    public int ReadRange(string path, long offset, Span<byte> destination)
+    public ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
+        CancellationToken cancellationToken)
     {
         lock (_files) RangeReads.Add((path, offset, destination.Length));
-        if (!_files.TryGetValue(path, out var file)) return -1;
-        if (offset >= file.Content.Length) return 0;
+        if (!_files.TryGetValue(path, out var file)) return ValueTask.FromResult<FileRead?>(null);
+        if (offset >= file.Content.Length) return ValueTask.FromResult<FileRead?>(new FileRead(0, null));
         int count = (int)Math.Min(destination.Length, file.Content.Length - offset);
-        file.Content.AsSpan((int)offset, count).CopyTo(destination);
-        return count;
+        file.Content.AsSpan((int)offset, count).CopyTo(destination.Span);
+        return ValueTask.FromResult<FileRead?>(new FileRead(count, null));
     }
 }
 

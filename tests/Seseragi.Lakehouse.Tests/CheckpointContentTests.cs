@@ -1,6 +1,7 @@
 using System.Text;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
+using Kaminari.Seseragi.Lakehouse.Engine;
 
 namespace Seseragi.Lakehouse.Tests;
 

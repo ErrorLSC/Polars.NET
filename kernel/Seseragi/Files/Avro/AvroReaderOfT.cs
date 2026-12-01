@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using Apache.Arrow;
 using Kaminari.Seseragi.Files.IO;
+using static Kaminari.Sazanami.Concurrency.DualMode;
 
 namespace Kaminari.Seseragi.Files.Avro;
 
@@ -78,8 +79,6 @@ public sealed class AvroReader<[DynamicallyAccessedMembers(DynamicallyAccessedMe
         }, useAsync, ct).ConfigureAwait(false);
         return new AvroReader<T>(reader, plan!, options.Threads);
     }
-
-    private static AvroReader<T> Sync(ValueTask<AvroReader<T>> opening) => opening.IsCompleted ? opening.Result : opening.AsTask().GetAwaiter().GetResult();
 
     /// <summary>
     /// Whether the rows are filtered exactly by the reader as they are decoded (else <c>where</c>, or the part of it the

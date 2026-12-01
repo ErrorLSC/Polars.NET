@@ -34,17 +34,17 @@ internal static class AwsCredentialSources
     public static CachedCredential<AwsCredential> Instance(string endpoint, bool imdsv1Fallback, RetrySettings retry, Func<DateTimeOffset>? clock = null, HttpOptions? http = null)
     {
         endpoint = endpoint.TrimEnd('/');
-        return new(() =>
+        return new(async (async, ct) =>
         {
             StoreResponse tokenResponse;
             try
             {
-                tokenResponse = HttpTransport.Send(() =>
+                tokenResponse = await HttpTransport.SendAsync(() =>
                 {
                     var request = new HttpRequestMessage(HttpMethod.Put, $"{endpoint}/latest/api/token");
                     request.Headers.TryAddWithoutValidation("X-aws-ec2-metadata-token-ttl-seconds", "600");
                     return request;
-                }, retry, metadata: true, http: http);
+                }, retry, alsoRetry: null, metadata: true, http, async, ct).ConfigureAwait(false);
             }
             catch (StorageException e) when (e.Status is null)
             {
@@ -64,10 +64,12 @@ internal static class AwsCredentialSources
                 if (token is not null) request.Headers.TryAddWithoutValidation("X-aws-ec2-metadata-token", token);
                 return request;
             }
-            using StoreResponse roleResponse = HttpTransport.Send(() => Get($"{endpoint}/{CredentialsPath}/"), retry, metadata: true, http: http);
+            using StoreResponse roleResponse = await HttpTransport.SendAsync(() => Get($"{endpoint}/{CredentialsPath}/"), retry, alsoRetry: null,
+                metadata: true, http, async, ct).ConfigureAwait(false);
             if (!roleResponse.IsSuccess) throw Failure(roleResponse, "find the instance's role in the instance metadata service");
             string role = Encoding.UTF8.GetString(roleResponse.Body);
-            using StoreResponse credentials = HttpTransport.Send(() => Get($"{endpoint}/{CredentialsPath}/{role}"), retry, metadata: true, http: http);
+            using StoreResponse credentials = await HttpTransport.SendAsync(() => Get($"{endpoint}/{CredentialsPath}/{role}"), retry, alsoRetry: null,
+                metadata: true, http, async, ct).ConfigureAwait(false);
             if (!credentials.IsSuccess) throw Failure(credentials, "get the instance role's credentials");
             return FromJson(credentials.BodyMemory, "the instance metadata service");
         }, clock: clock) { Origin = $"instance metadata {endpoint}" + (imdsv1Fallback ? " (IMDSv1 fallback)" : "") };
@@ -75,24 +77,25 @@ internal static class AwsCredentialSources
 
     /// <summary>An ECS task role: the credentials endpoint plus the task's relative URI.</summary>
     public static CachedCredential<AwsCredential> Task(string url, RetrySettings retry, Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
-        new(() =>
+        new(async (async, ct) =>
         {
-            using StoreResponse response = HttpTransport.Send(() => new HttpRequestMessage(HttpMethod.Get, url), retry, http: http);
+            using StoreResponse response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url), retry, alsoRetry: null,
+                metadata: false, http, async, ct).ConfigureAwait(false);
             if (!response.IsSuccess) throw Failure(response, "get the task role's credentials");
             return FromJson(response.BodyMemory, "the container credentials endpoint");
         }, clock: clock) { Origin = $"task role {url}" };
 
     /// <summary>EKS Pod Identity: the full URI, authorized with the token the file holds (read for every fetch).</summary>
     public static CachedCredential<AwsCredential> Pod(string url, string tokenFile, RetrySettings retry, Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
-        new(() =>
+        new(async (async, ct) =>
         {
             string token = ReadTokenFile(tokenFile, "EKS Pod Identity token").TrimEnd('\r', '\n');
-            using StoreResponse response = HttpTransport.Send(() =>
+            using StoreResponse response = await HttpTransport.SendAsync(() =>
             {
                 var request = new HttpRequestMessage(HttpMethod.Get, url);
                 request.Headers.TryAddWithoutValidation("Authorization", token);
                 return request;
-            }, retry, http: http);
+            }, retry, alsoRetry: null, metadata: false, http, async, ct).ConfigureAwait(false);
             if (!response.IsSuccess) throw Failure(response, "get the pod's credentials");
             return FromJson(response.BodyMemory, "the container credentials endpoint");
         }, clock: clock) { Origin = $"pod identity {url}" };
@@ -111,7 +114,7 @@ internal static class AwsCredentialSources
     public static CachedCredential<AwsCredential> WebIdentity(
         string tokenFile, string roleArn, string sessionName, string endpoint, RetrySettings retry, bool allowHttp = false,
         Func<DateTimeOffset>? clock = null, HttpOptions? http = null) =>
-        new(() =>
+        new(async (async, ct) =>
         {
             if (!allowHttp && !endpoint.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
                 throw new StorageException("The STS endpoint for web identity credentials must use https.");
@@ -127,7 +130,8 @@ internal static class AwsCredentialSources
             };
             string url = endpoint + (endpoint.Contains('?') ? "&" : "?") + string.Join('&', query.Select(p =>
                 PercentEncoding.Encode(p.Key, encodeSlash: true) + "=" + PercentEncoding.Encode(p.Value, encodeSlash: true)));
-            using StoreResponse response = HttpTransport.Send(() => new HttpRequestMessage(HttpMethod.Post, url), retry, http: http);
+            using StoreResponse response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Post, url), retry, alsoRetry: null,
+                metadata: false, http, async, ct).ConfigureAwait(false);
             if (!response.IsSuccess) throw Failure(response, "assume the role with the web identity token");
             return FromStsXml(response.OpenBody());
         }, clock: clock) { Origin = $"web identity {roleArn} at {endpoint}" };

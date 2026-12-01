@@ -1,6 +1,7 @@
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -15,18 +16,22 @@ public static class History
 {
     /// <param name="fileSystem">The table storage.</param>
     /// <param name="limit">The number of newest commits; 0 for all.</param>
-    public static List<HistoryEntry> Read(IFileSystem fileSystem, int limit = 0)
+    public static List<HistoryEntry> Read(IFileSystem fileSystem, int limit = 0) =>
+        DualMode.Sync(ReadAsync(fileSystem, limit, async: false, default));
+
+    /// <inheritdoc cref="Read"/>
+    public static async ValueTask<List<HistoryEntry>> ReadAsync(IFileSystem fileSystem, int limit, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         if (limit < 0) throw new ArgumentOutOfRangeException(nameof(limit), "The limit cannot be negative.");
-        CommitTimeline timeline = CommitTimeline.Load(fileSystem);
+        CommitTimeline timeline = await CommitTimeline.LoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
         var entries = new List<HistoryEntry>();
         for (long version = timeline.LatestVersion; version >= timeline.EarliestVersion; version--)
         {
             if (limit > 0 && entries.Count == limit) break;
-            if (ActionParser.ParseFile(fileSystem, LogFile.CommitPath(version)) is not { } actions) continue; // only a checkpoint left for it
+            if ((await ActionParser.ParseFileAsync(fileSystem, LogFile.CommitPath(version), async, cancellationToken).ConfigureAwait(false)) is not { } actions) continue; // only a checkpoint left for it
             CommitInfoAction? info = actions.OfType<CommitInfoAction>().FirstOrDefault();
-            entries.Add(new HistoryEntry(version, timeline.TimestampOf(version), info));
+            entries.Add(new HistoryEntry(version, await timeline.TimestampOfAsync(version, async, cancellationToken).ConfigureAwait(false), info));
         }
         return entries;
     }

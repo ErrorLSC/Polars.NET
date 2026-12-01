@@ -14,6 +14,7 @@ using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
@@ -135,7 +136,11 @@ internal static class PositionDeleteFiles
     /// </summary>
     /// <exception cref="IcebergException">A file is at the path already.</exception>
     public static ContentFile Write(IWritableFileSystem files, string relative, string location, PositionDeleteFormat format,
-        IReadOnlyList<DeletedRows> rows, int specId, object?[] partition)
+        IReadOnlyList<DeletedRows> rows, int specId, object?[] partition) =>
+        DualMode.Sync(WriteAsync(files, relative, location, format, rows, specId, partition, async: false, default));
+
+    /// <inheritdoc cref="Write"/>
+    public static async ValueTask<ContentFile> WriteAsync(IWritableFileSystem files, string relative, string location, PositionDeleteFormat format, IReadOnlyList<DeletedRows> rows, int specId, object?[] partition, bool async, CancellationToken cancellationToken)
     {
         DeletedRows[] ordered = [.. rows.Where(static r => r.Count > 0).OrderBy(static r => r.DataFile, StringComparer.Ordinal)];
         if (ordered.Length == 0) throw new ArgumentException("A position delete file deletes at least one row.", nameof(rows));
@@ -188,7 +193,7 @@ internal static class PositionDeleteFiles
                 footer = writer.Metadata.Thrift;
             }
             size = stream.Position;
-            if (!stream.Commit()) throw new IcebergException($"The file '{location}' exists already; a delete file is never replaced.");
+            if (!(async ? await stream.CommitAsync(cancellationToken).ConfigureAwait(false) : stream.Commit())) throw new IcebergException($"The file '{location}' exists already; a delete file is never replaced.");
         }
         finally
         {

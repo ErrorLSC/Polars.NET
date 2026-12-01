@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
@@ -26,7 +27,14 @@ internal static class SnapshotProducer
     /// the table changed into one this writer does not commit to.</exception>
     public static Snapshot? Append(IWritableFileSystem fileSystem, PathTable table, string location, IReadOnlyList<ContentFile> files,
         IWritableFileSystem? filesStore = null) =>
-        files.Count == 0 ? null : Commit(fileSystem, table, location, new SnapshotChange { Added = files }, filesStore);
+        DualMode.Sync(AppendAsync(fileSystem, table, location, files, filesStore, async: false, default));
+
+    /// <inheritdoc cref="Append"/>
+    public static async ValueTask<Snapshot?> AppendAsync(IWritableFileSystem fileSystem, PathTable table, string location, IReadOnlyList<ContentFile> files,
+        IWritableFileSystem? filesStore, bool async, CancellationToken cancellationToken) =>
+        files.Count == 0
+            ? null
+            : await CommitAsync(fileSystem, table, location, new SnapshotChange { Added = files }, filesStore, async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
     /// Commits <paramref name="change"/> to the table at a path (see <see cref="Commit(ICommitTarget, IWritableFileSystem, TableLocations, SnapshotChange)"/>):
@@ -38,13 +46,18 @@ internal static class SnapshotProducer
     /// <param name="change">The change.</param>
     /// <param name="filesStore">The storage rooted at <see cref="TableLocations.Root"/>, when the table's properties place
     /// its files outside its location; null for <paramref name="fileSystem"/>.</param>
-    public static Snapshot Commit(IWritableFileSystem fileSystem, PathTable table, string location, SnapshotChange change, IWritableFileSystem? filesStore = null)
+    public static Snapshot Commit(IWritableFileSystem fileSystem, PathTable table, string location, SnapshotChange change, IWritableFileSystem? filesStore = null) =>
+        DualMode.Sync(CommitAsync(fileSystem, table, location, change, filesStore, async: false, default));
+
+    /// <inheritdoc cref="Commit(IWritableFileSystem, PathTable, string, SnapshotChange, IWritableFileSystem?)"/>
+    public static async ValueTask<Snapshot> CommitAsync(IWritableFileSystem fileSystem, PathTable table, string location, SnapshotChange change,
+        IWritableFileSystem? filesStore, bool async, CancellationToken cancellationToken)
     {
         TableLocations locations = TableLocations.Of(table.Metadata);
         if (filesStore is null && !PathTables.SameLocation(locations.Root, table.Metadata.Location))
             throw new InvalidOperationException($"The table at {location} places its files under {locations.Root}: give the storage rooted there.");
         using var target = new PathTarget(fileSystem, table, location);
-        return Commit(target, filesStore ?? fileSystem, locations, change);
+        return await CommitAsync(target, filesStore ?? fileSystem, locations, change, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -67,7 +80,21 @@ internal static class SnapshotProducer
     /// kept (they may be the table's).</exception>
     /// <exception cref="IcebergException">The commit failed: other writers committed first every time it was tried, or
     /// the table changed into one this writer does not commit to.</exception>
-    public static Snapshot Commit(ICommitTarget target, IWritableFileSystem files, TableLocations locations, SnapshotChange change)
+    public static Snapshot Commit(ICommitTarget target, IWritableFileSystem files, TableLocations locations, SnapshotChange change) =>
+        DualMode.Sync(CommitAsync(target, files, locations, change, async: false, default));
+
+    /// <inheritdoc cref="Commit(ICommitTarget, IWritableFileSystem, TableLocations, SnapshotChange)"/>
+    /// <param name="target">The table.</param>
+    /// <param name="files">The storage of the table's files.</param>
+    /// <param name="locations">Where the table's new files go.</param>
+    /// <param name="change">What the snapshot changes.</param>
+    /// <param name="async">Whether to run asynchronously (false: on the calling thread, complete when it returns).</param>
+    /// <param name="cancellationToken">
+    /// Cancels the commit until a snapshot is offered to the table (its files then removed); an offered snapshot is not
+    /// cancelled: it either becomes the table's or not.
+    /// </param>
+    public static async ValueTask<Snapshot> CommitAsync(ICommitTarget target, IWritableFileSystem files, TableLocations locations, SnapshotChange change,
+        bool async, CancellationToken cancellationToken)
     {
         TableMetadata m = target.Metadata;
         IcebergSchema schema = m.CurrentSchema;
@@ -84,8 +111,8 @@ internal static class SnapshotProducer
             {
                 string location = locations.MetadataFile($"{commitId}-m0.avro");
                 ours.Add(locations.Relative(location));
-                long manifestLength = ManifestWriter.WriteManifest(files, locations.Relative(location), schema, spec,
-                    [.. added.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, null, null, f))]);
+                long manifestLength = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), schema, spec,
+                    [.. added.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, null, null, f))], ManifestContent.Data, async, cancellationToken).ConfigureAwait(false);
                 // Its sequence numbers are the snapshot's, set at each attempt.
                 addedManifest = new ManifestFile(location, manifestLength, spec.SpecId, ManifestContent.Data, 0, 0, snapshotId,
                     added.Count, 0, 0, added.Sum(static f => f.RecordCount), 0, 0, PartitionSummaries.Of(spec, schema, added), null);
@@ -98,8 +125,8 @@ internal static class SnapshotProducer
                 List<ContentFile> deletes = [.. bySpec];
                 string location = locations.MetadataFile($"{commitId}-m{ours.Count}.avro");
                 ours.Add(locations.Relative(location));
-                long manifestLength = ManifestWriter.WriteManifest(files, locations.Relative(location), schema, deleteSpec,
-                    [.. deletes.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, null, null, f))], ManifestContent.Deletes);
+                long manifestLength = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), schema, deleteSpec,
+                    [.. deletes.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, null, null, f))], ManifestContent.Deletes, async, cancellationToken).ConfigureAwait(false);
                 addedDeleteManifests.Add(new ManifestFile(location, manifestLength, deleteSpec.SpecId, ManifestContent.Deletes, 0, 0, snapshotId,
                     deletes.Count, 0, 0, deletes.Sum(static f => f.RecordCount), 0, 0, PartitionSummaries.Of(deleteSpec, schema, deletes), null));
             }
@@ -113,8 +140,8 @@ internal static class SnapshotProducer
                 Snapshot? parent = now.CurrentSnapshot;
                 if (parent is not null && parent.ManifestList is null)
                     throw new IcebergException($"The current snapshot of the table {name} lists its manifests inline (format version 1); it cannot be written to.");
-                IReadOnlyList<ManifestFile> manifests = parent?.ManifestList is { } list ? ManifestReader.ReadList(files, locations.Relative(list)) : [];
-                if (attempt > 1) CommitValidation.Validate(files, locations, now, change, manifests, name);
+                IReadOnlyList<ManifestFile> manifests = parent?.ManifestList is { } list ? await ManifestReader.ReadListAsync(files, locations.Relative(list), async, cancellationToken).ConfigureAwait(false) : [];
+                if (attempt > 1) await CommitValidation.ValidateAsync(files, locations, now, change, manifests, name, async, cancellationToken).ConfigureAwait(false);
 
                 // The manifests of this attempt, as Java lists them: the data manifests (the one added first), then the
                 // delete manifests (those added first); the current ones kept, rewritten without the removed files, or left out.
@@ -135,7 +162,7 @@ internal static class SnapshotProducer
                         kept++;
                         continue;
                     }
-                    IReadOnlyList<ContentFile> entries = ManifestReader.ReadEntries(files, manifest with { Path = locations.Relative(manifest.Path) });
+                    IReadOnlyList<ContentFile> entries = await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, async, cancellationToken).ConfigureAwait(false);
                     List<ContentFile> live = [.. entries.Where(static e => e.Status != EntryStatus.Deleted)];
                     List<ContentFile> gone = [.. live.Where(removes)];
                     if (gone.Count == 0)
@@ -146,7 +173,7 @@ internal static class SnapshotProducer
                     }
                     string location = locations.MetadataFile($"{Guid.NewGuid()}-m{rewritten + 1}.avro");
                     attemptFiles.Add(locations.Relative(location));
-                    into.Add(Rewrite(files, locations, now, manifest, location, live, gone, snapshotId, sequence));
+                    into.Add(await RewriteAsync(files, locations, now, manifest, location, live, gone, snapshotId, sequence, async, cancellationToken).ConfigureAwait(false));
                     (data ? removed : removedDeletes).AddRange(gone);
                     rewritten++;
                 }
@@ -158,26 +185,27 @@ internal static class SnapshotProducer
 
                 string listLocation = locations.MetadataFile($"snap-{snapshotId}-{attempt}-{commitId}.avro");
                 attemptFiles.Add(locations.Relative(listLocation));
-                ManifestWriter.WriteList(files, locations.Relative(listLocation), snapshotId, parent?.SnapshotId, sequence, listed);
+                await ManifestWriter.WriteListAsync(files, locations.Relative(listLocation), snapshotId, parent?.SnapshotId, sequence, listed, async, cancellationToken).ConfigureAwait(false);
 
                 long timestamp = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), now.LastUpdatedMs);
                 var snapshot = new Snapshot(snapshotId, parent?.SnapshotId, sequence, timestamp, listLocation, null,
                     SnapshotSummary.Of(parent, change, removed, removedDeletes, (addedManifest is null ? 0 : 1) + addedDeleteManifests.Count + rewritten, kept, rewritten),
                     schema.SchemaId, null, null);
-                if (target.TryCommit(snapshot)) return snapshot;
+                cancellationToken.ThrowIfCancellationRequested();
+                if (await target.TryCommitAsync(snapshot, async).ConfigureAwait(false)) return snapshot;
                 // Another writer committed first: this attempt's list and rewritten manifests are not the table's.
-                foreach (string file in attemptFiles) files.Delete(file);
+                foreach (string file in attemptFiles) await files.DeleteAsync(file, async, CancellationToken.None).ConfigureAwait(false);
                 attemptFiles.Clear();
                 if (attempt > retry.Retries)
                     throw new IcebergException($"The commit to the table {name} failed {attempt} times: other writers committed first each time.");
-                Thread.Sleep(retry.Wait(attempt));
-                target.Refresh();
+                await DualMode.Delay(retry.Wait(attempt), async, cancellationToken).ConfigureAwait(false);
+                await target.RefreshAsync(async, cancellationToken).ConfigureAwait(false);
             }
         }
         catch (Exception e) when (e is not IcebergCommitStateUnknownException)
         {
-            // Nothing of this commit is the table's yet: its manifests and lists go.
-            foreach (string file in ours.Concat(attemptFiles)) files.Delete(file);
+            // Nothing of this commit is the table's yet: its manifests and lists go (whatever stopped it, a cancellation too).
+            foreach (string file in ours.Concat(attemptFiles)) await files.DeleteAsync(file, async, CancellationToken.None).ConfigureAwait(false);
             throw;
         }
     }
@@ -186,8 +214,7 @@ internal static class SnapshotProducer
     /// A manifest written again without <paramref name="gone"/>: those entries <c>DELETED</c> by this snapshot, the
     /// other live ones <c>EXISTING</c>, each with its sequence numbers and the snapshot that added it.
     /// </summary>
-    private static ManifestFile Rewrite(IWritableFileSystem files, TableLocations locations, TableMetadata m, ManifestFile manifest, string location,
-        List<ContentFile> live, List<ContentFile> gone, long snapshotId, long sequence)
+    private static async ValueTask<ManifestFile> RewriteAsync(IWritableFileSystem files, TableLocations locations, TableMetadata m, ManifestFile manifest, string location, List<ContentFile> live, List<ContentFile> gone, long snapshotId, long sequence, bool async, CancellationToken cancellationToken)
     {
         HashSet<ContentFile> removed = new(gone, ReferenceEqualityComparer.Instance);
         List<ManifestEntry> entries = [];
@@ -203,7 +230,7 @@ internal static class SnapshotProducer
             existing.Add(f);
         }
         PartitionSpec spec = m.Spec(manifest.SpecId);
-        long length = ManifestWriter.WriteManifest(files, locations.Relative(location), m.CurrentSchema, spec, entries, manifest.Content);
+        long length = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), m.CurrentSchema, spec, entries, manifest.Content, async, cancellationToken).ConfigureAwait(false);
         return new ManifestFile(location, length, manifest.SpecId, manifest.Content, sequence,
             existing.Count == 0 ? sequence : existing.Min(static f => f.DataSequenceNumber), snapshotId,
             0, existing.Count, gone.Count, 0, existing.Sum(static f => f.RecordCount), gone.Sum(static f => f.RecordCount),

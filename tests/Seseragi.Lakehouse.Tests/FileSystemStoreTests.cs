@@ -148,15 +148,19 @@ public sealed class FileSystemStoreTests : IDisposable
     /// <summary>A file system with only the read contract (one directory at a time, no tails).</summary>
     private sealed class OneLevel(IFileSystem inner) : IFileSystem
     {
-        public IReadOnlyList<FileEntry> List(string directory, string? startFrom = null) => inner.List(directory, startFrom);
+        public ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken) =>
+            inner.ListAsync(directory, startFrom, async, cancellationToken);
 
-        public bool TryReadAll(string path, System.Buffers.IBufferWriter<byte> into) => inner.TryReadAll(path, into);
+        public ValueTask<bool> TryReadAllAsync(string path, System.Buffers.IBufferWriter<byte> into, bool async, CancellationToken cancellationToken) =>
+            inner.TryReadAllAsync(path, into, async, cancellationToken);
 
-        public int ReadRange(string path, long offset, Span<byte> destination) => inner.ReadRange(path, offset, destination);
+        public ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
+            CancellationToken cancellationToken) =>
+            inner.ReadRangeAsync(path, offset, destination, version, async, cancellationToken);
     }
 
     /// <summary>A local file system with versions (a counter per write), read asynchronously, conditions checked.</summary>
-    private sealed class Versioned(LocalFileSystem inner) : IWritableFileSystem, IAsyncFileSystem
+    private sealed class Versioned(LocalFileSystem inner) : ForwardingFileSystem(inner)
     {
         private readonly Dictionary<string, int> _versions = [];
         private int _versionedReads, _rangeReads;
@@ -170,25 +174,14 @@ public sealed class FileSystemStoreTests : IDisposable
             lock (_versions) return _versions.GetValueOrDefault(path).ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
 
-        public IReadOnlyList<FileEntry> List(string directory, string? startFrom = null) => inner.List(directory, startFrom);
-
-        public IReadOnlyList<FileEntry> ListAll(string directory) => inner.ListAll(directory);
-
-        public bool TryReadAll(string path, System.Buffers.IBufferWriter<byte> into) => inner.TryReadAll(path, into);
-
-        public int ReadRange(string path, long offset, Span<byte> destination) => inner.ReadRange(path, offset, destination);
-
-        public bool TryCreate(string path, ReadOnlyMemory<byte> content) => inner.TryCreate(path, content);
-
-        public void Overwrite(string path, ReadOnlyMemory<byte> content)
+        public override async ValueTask OverwriteAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
         {
-            inner.Overwrite(path, content);
+            await base.OverwriteAsync(path, content, async, cancellationToken);
             lock (_versions) _versions[path] = _versions.GetValueOrDefault(path) + 1;
         }
 
-        public bool Delete(string path) => inner.Delete(path);
-
-        public ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, CancellationToken cancellationToken)
+        public override async ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
+            CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _rangeReads);
             if (version is not null)
@@ -196,15 +189,11 @@ public sealed class FileSystemStoreTests : IDisposable
                 Interlocked.Increment(ref _versionedReads);
                 if (version != Version(path)) throw new IOException("the file changed while it was read");
             }
-            if (inner.ReadRange(path, offset, destination.Length) is not { } bytes) return ValueTask.FromResult<FileRead?>(null);
-            bytes.CopyTo(destination);
-            return ValueTask.FromResult<FileRead?>(new FileRead(bytes.Length, Version(path)));
+            return await base.ReadRangeAsync(path, offset, destination, null, async, cancellationToken) is { } read
+                ? read with { Version = Version(path) }
+                : null;
         }
 
-        public ValueTask<FileTail?> ReadTailAsync(string path, int length, CancellationToken cancellationToken) =>
-            ValueTask.FromResult(inner.ReadTail(path, length) is { } tail ? tail with { Version = Version(path) } : (FileTail?)null);
-
-        public ValueTask<IReadOnlyList<FileEntry>> ListAllAsync(string directory, CancellationToken cancellationToken) =>
-            ValueTask.FromResult(inner.ListAll(directory));
-    }
-}
+        public override async ValueTask<FileTail?> ReadTailAsync(string path, int length, bool async, CancellationToken cancellationToken) =>
+            await base.ReadTailAsync(path, length, async, cancellationToken) is { } tail ? tail with { Version = Version(path) } : null;
+    }}

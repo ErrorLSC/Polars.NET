@@ -104,11 +104,11 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable
         IAsyncEnumerator<RecordBatch> batches = ReadCoreAsync(useAsync: false, default).GetAsyncEnumerator();
         try
         {
-            while (IpcIO.Sync(batches.MoveNextAsync())) yield return batches.Current;
+            while (DualMode.Sync(batches.MoveNextAsync())) yield return batches.Current;
         }
         finally
         {
-            IpcIO.Sync(batches.DisposeAsync());
+            DualMode.Sync(batches.DisposeAsync());
         }
     }
 

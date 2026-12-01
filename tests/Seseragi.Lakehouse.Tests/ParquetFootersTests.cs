@@ -7,30 +7,29 @@ namespace Seseragi.Lakehouse.Tests;
 public class ParquetFootersTests
 {
     /// <summary>Counts the calls a reader makes; reads tails only when told it may.</summary>
-    private sealed class Counting(IWritableFileSystem inner, bool tails) : IFileSystem, ITailReadable
+    private sealed class Counting(IWritableFileSystem inner, bool tails) : ForwardingFileSystem(inner)
     {
         public int Lists, Tails, Ranges;
 
-        public bool CanReadTails => tails;
+        public override bool CanReadTails => tails;
 
-        public FileTail? ReadTail(string path, int length)
+        public override ValueTask<FileTail?> ReadTailAsync(string path, int length, bool async, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref Tails);
-            return ((ITailReadable)inner).ReadTail(path, length);
+            return base.ReadTailAsync(path, length, async, cancellationToken);
         }
 
-        public IReadOnlyList<FileEntry> List(string directory, string? startFrom = null)
+        public override ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref Lists);
-            return inner.List(directory, startFrom);
+            return base.ListAsync(directory, startFrom, async, cancellationToken);
         }
 
-        public bool TryReadAll(string path, System.Buffers.IBufferWriter<byte> into) => inner.TryReadAll(path, into);
-
-        public int ReadRange(string path, long offset, Span<byte> destination)
+        public override ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
+            CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref Ranges);
-            return inner.ReadRange(path, offset, destination);
+            return base.ReadRangeAsync(path, offset, destination, version, async, cancellationToken);
         }
     }
 

@@ -213,6 +213,9 @@ public sealed class FakeS3 : FakeUploadStore
                 return Objects.TryGetValue(key, out byte[]? content)
                     ? new FakeAnswer(200, Encoding.UTF8.GetString(content))
                     : new FakeAnswer(404, "<Error><Code>NoSuchKey</Code></Error>");
+            case "DELETE":
+                Objects.Remove(key);
+                return new FakeAnswer(204); // S3 answers a delete of a missing key the same way
             default:
                 return new FakeAnswer(405);
         }

@@ -4,6 +4,7 @@ using System.IO.Hashing;
 using Kaminari.Sazanami.Bitmaps;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta.Actions;
 
@@ -29,14 +30,18 @@ public sealed class DeletionVector(RoaringBitmap64 rows) : IDisposable
 
     /// <summary>Reads the deletion vector a descriptor points at.</summary>
     /// <exception cref="DeltaException">The vector is missing, damaged, or not in the format of the protocol.</exception>
-    public static DeletionVector Read(IFileSystem fileSystem, DeletionVectorDescriptor descriptor)
+    public static DeletionVector Read(IFileSystem fileSystem, DeletionVectorDescriptor descriptor) =>
+        DualMode.Sync(ReadAsync(fileSystem, descriptor, async: false, default));
+
+    /// <inheritdoc cref="Read"/>
+    public static async ValueTask<DeletionVector> ReadAsync(IFileSystem fileSystem, DeletionVectorDescriptor descriptor, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(descriptor);
         RoaringBitmap64 rows = descriptor.StorageType switch
         {
             "i" => DecodeInline(descriptor),
-            "u" or "p" => DecodeFromFile(fileSystem, descriptor),
+            "u" or "p" => await DecodeFromFileAsync(fileSystem, descriptor, async, cancellationToken).ConfigureAwait(false),
             _ => throw new DeltaException($"Unknown deletion vector storage type '{descriptor.StorageType}'."),
         };
         if (rows.Cardinality != descriptor.Cardinality)
@@ -63,7 +68,8 @@ public sealed class DeletionVector(RoaringBitmap64 rows) : IDisposable
     }
 
     /// <summary>The rows of a vector stored in a file: its block read into native memory, checked and decoded.</summary>
-    private static RoaringBitmap64 DecodeFromFile(IFileSystem fileSystem, DeletionVectorDescriptor descriptor)
+    private static async ValueTask<RoaringBitmap64> DecodeFromFileAsync(IFileSystem fileSystem, DeletionVectorDescriptor descriptor, bool async,
+        CancellationToken cancellationToken)
     {
         string path = descriptor.FilePath();
         int offset = descriptor.Offset ?? 0;
@@ -71,8 +77,9 @@ public sealed class DeletionVector(RoaringBitmap64 rows) : IDisposable
 
         // At the offset: the size (4 bytes, big-endian), the vector, then its CRC-32 (4 bytes, big-endian).
         using var buffer = new NativeBufferWriter(size + 8);
-        Span<byte> block = buffer.GetSpan(size + 8)[..(size + 8)];
-        int read = fileSystem.ReadRange(path, offset, block);
+        Memory<byte> memory = buffer.GetMemory(size + 8)[..(size + 8)];
+        int read = await fileSystem.ReadRangeAsync(path, offset, memory, null, async, cancellationToken).ConfigureAwait(false) is { } done ? done.Count : -1;
+        Span<byte> block = memory.Span;
         if (read < size + 8 || BinaryPrimitives.ReadInt32BigEndian(block) != size)
             throw NotConformant(path, read < 0 ? "the file is not at the path the protocol derives" : "the size field does not match");
 
@@ -158,7 +165,11 @@ public sealed class DeletionVector(RoaringBitmap64 rows) : IDisposable
     /// 0 for the table root. See <see cref="FilePrefixes.ForDeletionVectors"/>.</param>
     /// <exception cref="DeltaException">The file could not be created.</exception>
     public static IReadOnlyList<DeletionVectorDescriptor> WriteFile(
-        IWritableFileSystem fileSystem, IReadOnlyList<DeletionVector> vectors, int prefixLength = 0)
+        IWritableFileSystem fileSystem, IReadOnlyList<DeletionVector> vectors, int prefixLength = 0) =>
+        DualMode.Sync(WriteFileAsync(fileSystem, vectors, prefixLength, async: false, default));
+
+    /// <inheritdoc cref="WriteFile"/>
+    public static async ValueTask<IReadOnlyList<DeletionVectorDescriptor>> WriteFileAsync(IWritableFileSystem fileSystem, IReadOnlyList<DeletionVector> vectors, int prefixLength, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(vectors);
@@ -186,7 +197,7 @@ public sealed class DeletionVector(RoaringBitmap64 rows) : IDisposable
         id.TryWriteBytes(uuid, bigEndian: true, out _);
         string encodedId = prefix + Z85.Encode(uuid);
         string path = prefix.Length == 0 ? $"deletion_vector_{id:D}.bin" : $"{prefix}/deletion_vector_{id:D}.bin";
-        if (!fileSystem.TryCreate(path, file.WrittenMemory))
+        if (!(await fileSystem.TryCreateAsync(path, file.WrittenMemory, async, cancellationToken).ConfigureAwait(false)))
             throw new DeltaException($"The deletion vector file {path} already exists.");
 
         return [.. placed.Select(p => new DeletionVectorDescriptor

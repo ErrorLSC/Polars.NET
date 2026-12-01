@@ -6,6 +6,7 @@ using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -49,13 +50,17 @@ public static class Checkpoints
     /// <param name="snapshot">The state to write.</param>
     /// <param name="now">The clock that decides which tombstones have expired; the current time when null.</param>
     /// <returns>The table-relative path of the checkpoint.</returns>
-    public static string Write(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now = null)
+    public static string Write(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now = null) =>
+        DualMode.Sync(WriteAsync(fileSystem, snapshot, now, async: false, default));
+
+    /// <inheritdoc cref="Write"/>
+    public static async ValueTask<string> WriteAsync(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(snapshot);
         // A catalog-managed table gets checkpoints only for published versions (the protocol's rule).
         if (CatalogManaged.IsCatalogManaged(snapshot.Protocol)
-            && !fileSystem.List(LogFile.LogDirectory, $"{snapshot.Version:D20}").Any(f => f.Path == LogFile.CommitPath(snapshot.Version)))
+            && !(await fileSystem.ListAsync(LogFile.LogDirectory, $"{snapshot.Version:D20}", async, cancellationToken).ConfigureAwait(false)).Any(f => f.Path == LogFile.CommitPath(snapshot.Version)))
             throw new DeltaException($"Version {snapshot.Version} is not published yet: a checkpoint waits until it is.");
 
         RemoveAction[] tombstones = LiveTombstones(snapshot, now);
@@ -86,7 +91,7 @@ public static class Checkpoints
             using FileWriteStream file = fileSystem.OpenWrite(path, createOnly: true);
             actionCount = ActionWriter.WriteCommit(actions, file);
             sizeInBytes = file.Position;
-            if (!file.Commit()) throw new DeltaException($"The checkpoint {path} already exists.");
+            if (!(async ? await file.CommitAsync(cancellationToken).ConfigureAwait(false) : file.Commit())) throw new DeltaException($"The checkpoint {path} already exists.");
         }
         else
         {
@@ -95,7 +100,8 @@ public static class Checkpoints
             using FileWriteStream file = fileSystem.OpenWrite(path, createOnly: false);
             actionCount = WriteParquet(file, snapshot, tombstones);
             sizeInBytes = file.Position;
-            file.Commit();
+            if (async) await file.CommitAsync(cancellationToken).ConfigureAwait(false);
+            else file.Commit();
         }
 
         var hint = new System.Buffers.ArrayBufferWriter<byte>(256); // a few hundred bytes
@@ -117,8 +123,8 @@ public static class Checkpoints
             json.WriteEndObject();
         }
         // The hint only ever moves forward; a stale or missing one costs readers a longer listing, nothing more.
-        if (LastCheckpointVersion(fileSystem) < snapshot.Version)
-            fileSystem.Overwrite($"{LogFile.LogDirectory}/_last_checkpoint", hint.WrittenMemory);
+        if (await LastCheckpointVersionAsync(fileSystem, async, cancellationToken).ConfigureAwait(false) < snapshot.Version)
+            await fileSystem.OverwriteAsync($"{LogFile.LogDirectory}/_last_checkpoint", hint.WrittenMemory, async, cancellationToken).ConfigureAwait(false);
         return path;
     }
 
@@ -208,11 +214,11 @@ public static class Checkpoints
         DefaultRowCommitVersion = r.DefaultRowCommitVersion,
     };
 
-    private static long LastCheckpointVersion(IFileSystem fileSystem)
+    private static async ValueTask<long> LastCheckpointVersionAsync(IFileSystem fileSystem, bool async, CancellationToken cancellationToken)
     {
         try
         {
-            using FileBytes? bytes = fileSystem.ReadFile($"{LogFile.LogDirectory}/_last_checkpoint");
+            using FileBytes? bytes = await fileSystem.ReadFileAsync($"{LogFile.LogDirectory}/_last_checkpoint", async, cancellationToken).ConfigureAwait(false);
             if (bytes is null) return -1;
             using JsonDocument doc = JsonDocument.Parse(bytes.Memory);
             return doc.RootElement.TryGetProperty("version", out JsonElement v) && v.TryGetInt64(out long version) ? version : -1;

@@ -7,6 +7,7 @@ using Kaminari.Seseragi.Lakehouse.Catalog.Http;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
 
@@ -30,42 +31,58 @@ internal sealed partial class IcebergRestClient
 
     /// <summary>Asks the catalog to plan a scan of a table (the request's members written by <paramref name="request"/>).</summary>
     /// <exception cref="CatalogException">The catalog does not plan scans, refused, or could not be reached.</exception>
-    public IcebergPlanAnswer PlanTableScan(string[] ns, string table, TableMetadata metadata, Action<Utf8JsonWriter> request)
+    public IcebergPlanAnswer PlanTableScan(string[] ns, string table, TableMetadata metadata, Action<Utf8JsonWriter> request) =>
+        DualMode.Sync(PlanTableScanAsync(ns, table, metadata, request, async: false, default));
+
+    /// <inheritdoc cref="PlanTableScan"/>
+    public async ValueTask<IcebergPlanAnswer> PlanTableScanAsync(string[] ns, string table, TableMetadata metadata, Action<Utf8JsonWriter> request, bool async, CancellationToken cancellationToken)
     {
-        Session session = Require(PlanTableScanEndpoint, "scan planning (the table asks for it: scan-planning-mode=server)");
+        Session session = await RequireAsync(async, cancellationToken, PlanTableScanEndpoint, "scan planning (the table asks for it: scan-planning-mode=server)").ConfigureAwait(false);
         using var body = CatalogJson.Write(request);
-        using HttpAnswer answer = Send(HttpMethod.Post, $"{TableUrl(session, ns, table)}/plan", body.WrittenMemory);
+        using HttpAnswer answer = await SendAsync(async, cancellationToken, HttpMethod.Post, $"{TableUrl(session, ns, table)}/plan", body.WrittenMemory).ConfigureAwait(false);
         return ReadPlan(answer.Body, metadata, "completed");
     }
 
     /// <summary>The result of an asynchronous plan.</summary>
     /// <exception cref="CatalogException">The catalog does not serve it, refused (a plan it no longer knows: 404), or could not be reached.</exception>
-    public IcebergPlanAnswer FetchPlanningResult(string[] ns, string table, TableMetadata metadata, string planId)
+    public IcebergPlanAnswer FetchPlanningResult(string[] ns, string table, TableMetadata metadata, string planId) =>
+        DualMode.Sync(FetchPlanningResultAsync(ns, table, metadata, planId, async: false, default));
+
+    /// <inheritdoc cref="FetchPlanningResult"/>
+    public async ValueTask<IcebergPlanAnswer> FetchPlanningResultAsync(string[] ns, string table, TableMetadata metadata, string planId, bool async, CancellationToken cancellationToken)
     {
-        Session session = Require(FetchPlanningResultEndpoint, "the results of asynchronous scan planning");
-        using HttpAnswer answer = Send(HttpMethod.Get, $"{TableUrl(session, ns, table)}/plan/{Uri.EscapeDataString(planId)}");
+        Session session = await RequireAsync(async, cancellationToken, FetchPlanningResultEndpoint, "the results of asynchronous scan planning").ConfigureAwait(false);
+        using HttpAnswer answer = await SendAsync(async, cancellationToken, HttpMethod.Get, $"{TableUrl(session, ns, table)}/plan/{Uri.EscapeDataString(planId)}").ConfigureAwait(false);
         return ReadPlan(answer.Body, metadata, "completed");
     }
 
     /// <summary>The tasks of a plan task.</summary>
     /// <exception cref="CatalogException">The catalog does not serve it, refused, or could not be reached.</exception>
-    public IcebergPlanAnswer FetchScanTasks(string[] ns, string table, TableMetadata metadata, string planTask)
+    public IcebergPlanAnswer FetchScanTasks(string[] ns, string table, TableMetadata metadata, string planTask) =>
+        DualMode.Sync(FetchScanTasksAsync(ns, table, metadata, planTask, async: false, default));
+
+    /// <inheritdoc cref="FetchScanTasks"/>
+    public async ValueTask<IcebergPlanAnswer> FetchScanTasksAsync(string[] ns, string table, TableMetadata metadata, string planTask, bool async, CancellationToken cancellationToken)
     {
-        Session session = Require(FetchScanTasksEndpoint, "the scan tasks of a plan");
+        Session session = await RequireAsync(async, cancellationToken, FetchScanTasksEndpoint, "the scan tasks of a plan").ConfigureAwait(false);
         using var body = CatalogJson.Write(w => w.WriteString("plan-task", planTask));
-        using HttpAnswer answer = Send(HttpMethod.Post, $"{TableUrl(session, ns, table)}/tasks", body.WrittenMemory);
+        using HttpAnswer answer = await SendAsync(async, cancellationToken, HttpMethod.Post, $"{TableUrl(session, ns, table)}/tasks", body.WrittenMemory).ConfigureAwait(false);
         return ReadPlan(answer.Body, metadata, "completed");
     }
 
     /// <summary>Cancels a plan (its state released on the server); a plan the server no longer knows is no error.</summary>
     /// <exception cref="CatalogException">The catalog refused otherwise or could not be reached.</exception>
-    public void CancelPlanning(string[] ns, string table, string planId)
+    public void CancelPlanning(string[] ns, string table, string planId) =>
+        DualMode.Sync(CancelPlanningAsync(ns, table, planId, async: false, default));
+
+    /// <inheritdoc cref="CancelPlanning"/>
+    public async ValueTask CancelPlanningAsync(string[] ns, string table, string planId, bool async, CancellationToken cancellationToken)
     {
-        Session session = Current();
+        Session session = await CurrentAsync(async, cancellationToken).ConfigureAwait(false);
         if (!session.Endpoints.Contains(CancelPlanningEndpoint)) return;
         try
         {
-            using HttpAnswer answer = Send(HttpMethod.Delete, $"{TableUrl(session, ns, table)}/plan/{Uri.EscapeDataString(planId)}");
+            using HttpAnswer answer = await SendAsync(async, cancellationToken, HttpMethod.Delete, $"{TableUrl(session, ns, table)}/plan/{Uri.EscapeDataString(planId)}").ConfigureAwait(false);
         }
         catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
         {
@@ -109,24 +126,26 @@ internal sealed class IcebergRestPlanner(IcebergRestClient client, string[] ns, 
 
     /// <inheritdoc/>
     /// <remarks>The plan of every file of a snapshot is kept (a scan asks for it to learn its first file, then reads it).</remarks>
-    public IReadOnlyList<ScanTask> Plan(TableMetadata metadata, long snapshotId, bool useSnapshotSchema, ScalarExpr? filter)
+    public async ValueTask<IReadOnlyList<ScanTask>> PlanAsync(TableMetadata metadata, long snapshotId, bool useSnapshotSchema, ScalarExpr? filter, bool async,
+        CancellationToken cancellationToken)
     {
-        if (filter is not null) return Ask(metadata, snapshotId, useSnapshotSchema, filter);
+        if (filter is not null) return await AskAsync(metadata, snapshotId, useSnapshotSchema, filter, async, cancellationToken).ConfigureAwait(false);
         lock (_lock)
         {
             if (_everyFile is { } kept && ReferenceEquals(kept.Metadata, metadata) && kept.Snapshot == snapshotId && kept.OwnSchema == useSnapshotSchema)
                 return kept.Tasks;
         }
-        IReadOnlyList<ScanTask> tasks = Ask(metadata, snapshotId, useSnapshotSchema, null);
+        IReadOnlyList<ScanTask> tasks = await AskAsync(metadata, snapshotId, useSnapshotSchema, null, async, cancellationToken).ConfigureAwait(false);
         lock (_lock) _everyFile = (metadata, snapshotId, useSnapshotSchema, tasks);
         return tasks;
     }
 
-    private List<ScanTask> Ask(TableMetadata metadata, long snapshotId, bool useSnapshotSchema, ScalarExpr? filter)
+    private async ValueTask<List<ScanTask>> AskAsync(TableMetadata metadata, long snapshotId, bool useSnapshotSchema, ScalarExpr? filter, bool async,
+        CancellationToken cancellationToken)
     {
         IcebergSchema schema = useSnapshotSchema && metadata.FindSnapshot(snapshotId)?.SchemaId is int id ? metadata.Schema(id) : metadata.CurrentSchema;
         Action<Utf8JsonWriter>? expression = filter is null ? null : IcebergExpressions.Of(filter, schema);
-        IcebergPlanAnswer answer = client.PlanTableScan(ns, table, metadata, w =>
+        IcebergPlanAnswer answer = await client.PlanTableScanAsync(ns, table, metadata, w =>
         {
             w.WriteNumber("snapshot-id", snapshotId);
             if (useSnapshotSchema) w.WriteBoolean("use-snapshot-schema", true);
@@ -135,7 +154,7 @@ internal sealed class IcebergRestPlanner(IcebergRestClient client, string[] ns, 
                 w.WritePropertyName("filter");
                 expression(w);
             }
-        });
+        }, async, cancellationToken).ConfigureAwait(false);
         string name = $"{string.Join('.', ns)}.{table}";
         string? planId = answer.PlanId;
         bool settled = false;
@@ -149,9 +168,9 @@ internal sealed class IcebergRestPlanner(IcebergRestClient client, string[] ns, 
                 if (planId is null) throw new IcebergException($"The catalog planning the scan of {name} answered 'submitted' without a plan id.");
                 if (DateTimeOffset.UtcNow - started > LongestWait)
                     throw new IcebergException($"The catalog did not finish planning the scan of {name} (plan {planId}) within {LongestWait.TotalMinutes} minutes.");
-                Thread.Sleep(pause);
+                await DualMode.Delay(pause, async, cancellationToken).ConfigureAwait(false);
                 pause = TimeSpan.FromTicks(Math.Min(pause.Ticks * 2, LongestPause.Ticks));
-                answer = client.FetchPlanningResult(ns, table, metadata, planId);
+                answer = await client.FetchPlanningResultAsync(ns, table, metadata, planId, async, cancellationToken).ConfigureAwait(false);
                 Offer(answer);
             }
             if (answer.Status == "failed")
@@ -168,7 +187,7 @@ internal sealed class IcebergRestPlanner(IcebergRestClient client, string[] ns, 
             var pending = new Queue<string>(answer.PlanTasks);
             while (pending.TryDequeue(out string? planTask))
             {
-                IcebergPlanAnswer more = client.FetchScanTasks(ns, table, metadata, planTask);
+                IcebergPlanAnswer more = await client.FetchScanTasksAsync(ns, table, metadata, planTask, async, cancellationToken).ConfigureAwait(false);
                 Offer(more);
                 tasks.AddRange(more.Tasks);
                 foreach (string next in more.PlanTasks) pending.Enqueue(next);
@@ -178,12 +197,13 @@ internal sealed class IcebergRestPlanner(IcebergRestClient client, string[] ns, 
         }
         finally
         {
-            // A plan given up before its tasks were all fetched holds state on the server: released (as far as it can be).
+            // A plan given up before its tasks were all fetched (a failure, a cancellation) holds state on the server: released
+            // (as far as it can be), whatever cancelled the wait.
             if (!settled && planId is not null)
             {
                 try
                 {
-                    client.CancelPlanning(ns, table, planId);
+                    await client.CancelPlanningAsync(ns, table, planId, async, CancellationToken.None).ConfigureAwait(false);
                 }
                 catch (CatalogException)
                 {

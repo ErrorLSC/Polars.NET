@@ -13,8 +13,8 @@ internal sealed class TableFileStore(IWritableFileSystem fileSystem) : IWritable
     public FileWriteStream OpenWrite(string path, bool createOnly) => fileSystem.OpenWrite(path, createOnly);
 
     /// <inheritdoc/>
-    public async ValueTask<bool> DeleteAsync(string path, CancellationToken cancellationToken = default) =>
-        await Task.Run(() => fileSystem.Delete(path), cancellationToken).ConfigureAwait(false);
+    public ValueTask<bool> DeleteAsync(string path, CancellationToken cancellationToken = default) =>
+        fileSystem.DeleteAsync(path, async: true, cancellationToken);
 
     /// <summary>False: the store only writes.</summary>
     public bool CanList => false;

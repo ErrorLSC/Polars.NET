@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Sazanami.Network;
 
@@ -100,12 +101,17 @@ internal sealed class HttpSender(HttpClient client, RetrySettings retry)
     /// a HEAD); answers not retried, or once the retries ran out, are returned whatever their status.
     /// </summary>
     public HttpAnswer Send(Func<HttpRequestMessage> build, Func<HttpStatusCode, bool>? alsoRetry = null) =>
-        Send(build, (response, retried) => Buffer(response, retried), alsoRetry);
+        DualMode.Sync(SendAsync(build, BufferAsync, alsoRetry, async: false, default));
 
     /// <inheritdoc cref="Send(Func{HttpRequestMessage}, Func{HttpStatusCode, bool}?)"/>
     public Task<HttpAnswer> SendAsync(Func<HttpRequestMessage> build, Func<HttpStatusCode, bool>? alsoRetry = null,
         CancellationToken cancellationToken = default) =>
-        SendAsync(build, BufferAsync, alsoRetry, cancellationToken);
+        SendAsync(build, BufferAsync, alsoRetry, async: true, cancellationToken).AsTask();
+
+    /// <summary>The answer with its body read (see <see cref="Send(Func{HttpRequestMessage}, Func{HttpStatusCode, bool}?)"/>), synchronously or not.</summary>
+    public ValueTask<HttpAnswer> SendAsync(Func<HttpRequestMessage> build, Func<HttpStatusCode, bool>? alsoRetry, bool async,
+        CancellationToken cancellationToken) =>
+        SendAsync(build, BufferAsync, alsoRetry, async, cancellationToken);
 
     /// <summary>
     /// Sends the request <paramref name="build"/> makes and hands the answer (headers read, body not) to
@@ -118,38 +124,22 @@ internal sealed class HttpSender(HttpClient client, RetrySettings retry)
     /// <param name="retryOnly">When given, the only answers retried (instead of 408, 429, 5xx and <paramref name="alsoRetry"/>):
     /// for a request whose failure has another way out than sending it again.</param>
     public T Send<T>(Func<HttpRequestMessage> build, Func<HttpResponseMessage, bool, T> read, Func<HttpStatusCode, bool>? alsoRetry = null,
-        Func<HttpStatusCode, bool>? retryOnly = null)
-    {
-        var backoff = new Backoff(retry);
-        while (true)
-        {
-            bool retried = backoff.Retries > 0;
-            try
-            {
-                using HttpRequestMessage request = build();
-                Count();
-                using HttpResponseMessage response = client.Send(request, HttpCompletionOption.ResponseHeadersRead);
-                if (Retryable(response.StatusCode, alsoRetry, retryOnly) && backoff.CanRetry)
-                {
-                    backoff.Wait(RetryAfter(response));
-                    continue;
-                }
-                return read(response, retried);
-            }
-            catch (Exception e) when (Network(e) && backoff.CanRetry)
-            {
-                backoff.Wait();
-            }
-            catch (Exception e) when (Network(e))
-            {
-                throw new HttpRetriesExhaustedException(backoff.Retries, e);
-            }
-        }
-    }
+        Func<HttpStatusCode, bool>? retryOnly = null) =>
+        DualMode.Sync(SendAsync(build, (response, retried, _, _) => ValueTask.FromResult(read(response, retried)), alsoRetry, async: false, default, retryOnly));
 
     /// <inheritdoc cref="Send{T}"/>
-    public async Task<T> SendAsync<T>(Func<HttpRequestMessage> build, Func<HttpResponseMessage, bool, CancellationToken, Task<T>> read,
-        Func<HttpStatusCode, bool>? alsoRetry = null, CancellationToken cancellationToken = default, Func<HttpStatusCode, bool>? retryOnly = null)
+    public Task<T> SendAsync<T>(Func<HttpRequestMessage> build, Func<HttpResponseMessage, bool, CancellationToken, Task<T>> read,
+        Func<HttpStatusCode, bool>? alsoRetry = null, CancellationToken cancellationToken = default, Func<HttpStatusCode, bool>? retryOnly = null) =>
+        SendAsync(build, (response, retried, _, ct) => new ValueTask<T>(read(response, retried, ct)), alsoRetry, async: true, cancellationToken, retryOnly)
+            .AsTask();
+
+    /// <summary>
+    /// <see cref="Send{T}"/>, one implementation for both modes: with <paramref name="async"/> false every step (the
+    /// request, the reading, the waits between retries) is done on the calling thread and the task is complete when
+    /// it returns; <paramref name="read"/> gets the mode to read the answer in.
+    /// </summary>
+    public async ValueTask<T> SendAsync<T>(Func<HttpRequestMessage> build, Func<HttpResponseMessage, bool, bool, CancellationToken, ValueTask<T>> read,
+        Func<HttpStatusCode, bool>? alsoRetry, bool async, CancellationToken cancellationToken, Func<HttpStatusCode, bool>? retryOnly = null)
     {
         var backoff = new Backoff(retry);
         while (true)
@@ -160,10 +150,11 @@ internal sealed class HttpSender(HttpClient client, RetrySettings retry)
             {
                 using HttpRequestMessage request = build();
                 Count();
-                using HttpResponseMessage response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-                    .ConfigureAwait(false);
+                using HttpResponseMessage response = async
+                    ? await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false)
+                    : client.Send(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
                 if (!Retryable(response.StatusCode, alsoRetry, retryOnly) || !backoff.CanRetry)
-                    return await read(response, retried, cancellationToken).ConfigureAwait(false);
+                    return await read(response, retried, async, cancellationToken).ConfigureAwait(false);
                 retryAfter = RetryAfter(response);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -178,7 +169,7 @@ internal sealed class HttpSender(HttpClient client, RetrySettings retry)
             {
                 throw new HttpRetriesExhaustedException(backoff.Retries, e);
             }
-            await backoff.WaitAsync(retryAfter, cancellationToken).ConfigureAwait(false);
+            await backoff.WaitAsync(retryAfter, async, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -204,39 +195,31 @@ internal sealed class HttpSender(HttpClient client, RetrySettings retry)
         _ => null,
     };
 
-    private static HttpAnswer Buffer(HttpResponseMessage response, bool retried) =>
-        new(response.StatusCode, response.Headers, response.Content.Headers, ReadBody(response), retried);
-
-    private static async Task<HttpAnswer> BufferAsync(HttpResponseMessage response, bool retried, CancellationToken cancellationToken) =>
-        new(response.StatusCode, response.Headers, response.Content.Headers, await ReadBodyAsync(response, cancellationToken).ConfigureAwait(false), retried);
+    private static async ValueTask<HttpAnswer> BufferAsync(HttpResponseMessage response, bool retried, bool async, CancellationToken cancellationToken) =>
+        new(response.StatusCode, response.Headers, response.Content.Headers, await ReadBodyAsync(response, async, cancellationToken).ConfigureAwait(false), retried);
 
     /// <summary>An answer's whole body in native memory (none for a HEAD, or an empty body); the caller disposes it.</summary>
-    internal static NativeBufferWriter? ReadBody(HttpResponseMessage response)
-    {
-        if (response.RequestMessage?.Method == HttpMethod.Head) return null;
-        using Stream stream = response.Content.ReadAsStream();
-        var body = new NativeBufferWriter(InitialBody(response));
-        try
-        {
-            body.ReadFrom(stream);
-        }
-        catch
-        {
-            body.Dispose();
-            throw;
-        }
-        return Empty(body);
-    }
+    internal static NativeBufferWriter? ReadBody(HttpResponseMessage response) => DualMode.Sync(ReadBodyAsync(response, async: false, default));
 
     /// <inheritdoc cref="ReadBody"/>
-    internal static async Task<NativeBufferWriter?> ReadBodyAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    internal static Task<NativeBufferWriter?> ReadBodyAsync(HttpResponseMessage response, CancellationToken cancellationToken) =>
+        ReadBodyAsync(response, async: true, cancellationToken).AsTask();
+
+    /// <inheritdoc cref="ReadBody"/>
+    internal static async ValueTask<NativeBufferWriter?> ReadBodyAsync(HttpResponseMessage response, bool async, CancellationToken cancellationToken)
     {
         if (response.RequestMessage?.Method == HttpMethod.Head) return null;
-        Stream stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        Stream stream = async
+            ? await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false)
+            : response.Content.ReadAsStream(cancellationToken);
         var body = new NativeBufferWriter(InitialBody(response));
         try
         {
-            await using (stream.ConfigureAwait(false)) await body.ReadFromAsync(stream, cancellationToken).ConfigureAwait(false);
+            await using (stream.ConfigureAwait(false))
+            {
+                if (async) await body.ReadFromAsync(stream, cancellationToken).ConfigureAwait(false);
+                else body.ReadFrom(stream);
+            }
         }
         catch
         {

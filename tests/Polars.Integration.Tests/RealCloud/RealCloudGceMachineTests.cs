@@ -3,6 +3,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
+using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Delta;
 
 namespace Polars.Integration.Tests;

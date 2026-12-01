@@ -6,6 +6,7 @@ using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Delta;
 
@@ -19,19 +20,24 @@ internal static class ConflictRetry
     internal static int MaxAttempts =>
         int.TryParse(Environment.GetEnvironmentVariable("POLARS_DELTA_MAX_RETRIES"), out int n) && n > 0 ? n : 5;
 
-    internal static T Run<T>(Func<T> attempt)
+    internal static T Run<T>(Func<T> attempt) =>
+        DualMode.Sync(RunAsync((_, _) => ValueTask.FromResult(attempt()), async: false, default));
+
+    /// <inheritdoc cref="Run"/>
+    /// <remarks>The waits between attempts are timers, or (<paramref name="async"/> false) block the calling thread.</remarks>
+    internal static async ValueTask<T> RunAsync<T>(Func<bool, CancellationToken, ValueTask<T>> attempt, bool async, CancellationToken cancellationToken)
     {
         int max = MaxAttempts;
         for (int i = 1; ; i++)
         {
             try
             {
-                return attempt();
+                return await attempt(async, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception e) when (i < max && IsConflict(e))
             {
                 int wait = 50 << Math.Min(i - 1, 6);
-                Thread.Sleep(wait + Random.Shared.Next(wait));
+                await DualMode.Delay(TimeSpan.FromMilliseconds(wait + Random.Shared.Next(wait)), async, cancellationToken).ConfigureAwait(false);
             }
         }
     }
@@ -71,14 +77,17 @@ internal sealed class DmlTable : IDisposable
 
     /// <summary>Opens the table at its latest version.</summary>
     /// <exception cref="DeltaTableNotFoundException">There is no table at the path.</exception>
-    public static DmlTable Open(string tablePath, CloudArgs? cloud)
+    public static DmlTable Open(string tablePath, CloudArgs? cloud) => DualMode.Sync(OpenAsync(tablePath, cloud, async: false, default));
+
+    /// <inheritdoc cref="Open"/>
+    public static async ValueTask<DmlTable> OpenAsync(string tablePath, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         var (store, root) = TableStorage.Open(tablePath, cloud);
         // Files the operation writes are deleted again if it fails before its commit lands (see TrackingFileSystem).
         var fileSystem = new TrackingFileSystem(store);
         try
         {
-            Snapshot snapshot = DeltaKernelWrite.TryLoad(fileSystem, tablePath, cloud)
+            Snapshot snapshot = await DeltaKernelWrite.TryLoadAsync(fileSystem, tablePath, cloud, async, cancellationToken).ConfigureAwait(false)
                 ?? throw new DeltaTableNotFoundException($"No Delta table at {tablePath}.");
             // Every operation through here writes: refused before it reads or writes any data file, as Spark checks a
             // write when it starts (one with nothing to do would otherwise never reach the commit's check).
@@ -96,11 +105,15 @@ internal sealed class DmlTable : IDisposable
     /// Ends the operation: files it wrote are deleted when its commit certainly did not land (it failed, or never
     /// committed); after a commit, or when its fate is unknown, they stay. Then releases the storage.
     /// </summary>
-    public void Dispose()
+    public void Dispose() => DualMode.Sync(CloseAsync(async: false));
+
+    /// <inheritdoc cref="Dispose"/>
+    /// <remarks>Whatever stopped the operation (a cancellation too), its files are deleted to the end: not cancelled.</remarks>
+    public async ValueTask CloseAsync(bool async)
     {
         try
         {
-            FileSystem.Rollback();
+            await FileSystem.RollbackAsync(async, CancellationToken.None).ConfigureAwait(false);
         }
         finally
         {

@@ -2,6 +2,7 @@ using System.Globalization;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -31,7 +32,11 @@ public static class LogCleanup
     /// <param name="fileSystem">The table storage.</param>
     /// <param name="snapshot">The latest state of the table; its properties decide the retention.</param>
     /// <param name="now">The clock; the current time when null.</param>
-    public static IReadOnlyList<string> Run(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now = null)
+    public static IReadOnlyList<string> Run(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now = null) =>
+        DualMode.Sync(RunAsync(fileSystem, snapshot, now, async: false, default));
+
+    /// <inheritdoc cref="Run"/>
+    public static async ValueTask<IReadOnlyList<string>> RunAsync(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(snapshot);
@@ -41,7 +46,7 @@ public static class LogCleanup
         // The log of a catalog-managed table is cleaned up only where its catalog allows it (by default nowhere).
         if (CatalogManaged.IsCatalogManaged(snapshot.Protocol)) return [];
         DateTimeOffset cutoff = Floor((now ?? DateTimeOffset.UtcNow) - Retention(snapshot.Metadata), TimeSpan.FromDays(1));
-        return Clean(fileSystem, snapshot, cutoff);
+        return await CleanAsync(fileSystem, snapshot, cutoff, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -53,18 +58,22 @@ public static class LogCleanup
     /// <param name="fileSystem">The table storage.</param>
     /// <param name="snapshot">The latest state of the table, with the checkpoint the history may be truncated to.</param>
     /// <param name="now">The clock; the current time when null.</param>
-    public static IReadOnlyList<string> Truncate(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now = null)
+    public static IReadOnlyList<string> Truncate(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now = null) =>
+        DualMode.Sync(TruncateAsync(fileSystem, snapshot, now, async: false, default));
+
+    /// <inheritdoc cref="Truncate"/>
+    public static async ValueTask<IReadOnlyList<string>> TruncateAsync(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(snapshot);
         if (CatalogManaged.IsCatalogManaged(snapshot.Protocol)) return [];
         DateTimeOffset cutoff = Floor((now ?? DateTimeOffset.UtcNow) - TruncateHistoryRetention(snapshot.Metadata), TimeSpan.FromMinutes(1));
-        return Clean(fileSystem, snapshot, cutoff);
+        return await CleanAsync(fileSystem, snapshot, cutoff, async, cancellationToken).ConfigureAwait(false);
     }
 
-    private static IReadOnlyList<string> Clean(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset cutoff)
+    private static async ValueTask<IReadOnlyList<string>> CleanAsync(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset cutoff, bool async, CancellationToken cancellationToken)
     {
-        List<LogFile> files = LogSegment.ListLog(fileSystem, null);
+        List<LogFile> files = await LogSegment.ListLogAsync(fileSystem, null, async, cancellationToken).ConfigureAwait(false);
         long keepFrom = Boundary(files, snapshot.Version, cutoff);
         if (keepFrom <= 0) return [];
 
@@ -85,9 +94,9 @@ public static class LogCleanup
                 LogFileKind.CompactedCommit => file.EndVersion < keepFrom,
                 _ => false, // _last_checkpoint and anything unknown stay
             };
-            if (before && fileSystem.Delete(file.Entry.Path)) deleted.Add(file.Entry.Path);
+            if (before && (await fileSystem.DeleteAsync(file.Entry.Path, async, cancellationToken).ConfigureAwait(false))) deleted.Add(file.Entry.Path);
         }
-        deleted.AddRange(CleanSidecars(fileSystem, files.Where(f => f.Kind == LogFileKind.V2Checkpoint && f.Version >= keepFrom), cutoff));
+        deleted.AddRange(await CleanSidecarsAsync(fileSystem, files.Where(f => f.Kind == LogFileKind.V2Checkpoint && f.Version >= keepFrom), cutoff, async, cancellationToken).ConfigureAwait(false));
         return deleted;
     }
 
@@ -139,22 +148,22 @@ public static class LogCleanup
     /// Deletes sidecar files no remaining V2 checkpoint refers to, once they are past the retention. Only when every
     /// remaining V2 checkpoint is JSON, so its references can be read here; otherwise sidecars are left alone.
     /// </summary>
-    private static List<string> CleanSidecars(IWritableFileSystem fileSystem, IEnumerable<LogFile> remaining, DateTimeOffset cutoff)
+    private static async ValueTask<List<string>> CleanSidecarsAsync(IWritableFileSystem fileSystem, IEnumerable<LogFile> remaining, DateTimeOffset cutoff, bool async, CancellationToken cancellationToken)
     {
         var deleted = new List<string>();
         var referenced = new HashSet<string>(StringComparer.Ordinal);
         foreach (LogFile checkpoint in remaining)
         {
             if (!checkpoint.Entry.Path.EndsWith(".json", StringComparison.Ordinal)) return deleted;
-            if (ActionParser.ParseFile(fileSystem, checkpoint.Entry.Path) is not { } actions) return deleted;
+            if ((await ActionParser.ParseFileAsync(fileSystem, checkpoint.Entry.Path, async, cancellationToken).ConfigureAwait(false)) is not { } actions) return deleted;
             foreach (SidecarAction sidecar in actions.OfType<SidecarAction>())
                 referenced.Add(sidecar.Path);
         }
-        foreach (FileEntry entry in fileSystem.List($"{LogFile.LogDirectory}/_sidecars"))
+        foreach (FileEntry entry in (await fileSystem.ListAsync($"{LogFile.LogDirectory}/_sidecars", null, async, cancellationToken).ConfigureAwait(false)))
         {
             string name = entry.Path[(LogFile.LogDirectory.Length + "/_sidecars/".Length)..];
             if (referenced.Contains(name) || entry.LastModified > cutoff) continue;
-            if (fileSystem.Delete(entry.Path)) deleted.Add(entry.Path);
+            if (await fileSystem.DeleteAsync(entry.Path, async, cancellationToken).ConfigureAwait(false)) deleted.Add(entry.Path);
         }
         return deleted;
     }

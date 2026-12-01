@@ -4,6 +4,7 @@ using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Exceptions;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Delta;
 
@@ -39,7 +40,11 @@ internal static class DeltaKernelCreate
         string tablePath, StructType schema, string[]? partitionBy = null, IReadOnlyDictionary<string, string>? configuration = null,
         IReadOnlyList<KernelIdentityColumn>? identity = null, CloudArgs? cloud = null, string[]? clusterBy = null,
         IReadOnlyList<DeltaGeneratedColumn>? generated = null, IReadOnlyList<DeltaColumnDefault>? defaults = null) =>
-        CreateCore(tablePath, schema, partitionBy, configuration, identity, cloud, clusterBy, features: null, generated, defaults);
+        DualMode.Sync(CreateAsync(tablePath, schema, partitionBy, configuration, identity, cloud, clusterBy, generated, defaults, async: false, default));
+
+    /// <inheritdoc cref="Create"/>
+    public static async ValueTask<long> CreateAsync(string tablePath, StructType schema, string[]? partitionBy, IReadOnlyDictionary<string, string>? configuration, IReadOnlyList<KernelIdentityColumn>? identity, CloudArgs? cloud, string[]? clusterBy, IReadOnlyList<DeltaGeneratedColumn>? generated, IReadOnlyList<DeltaColumnDefault>? defaults, bool async, CancellationToken cancellationToken) =>
+        await CreateCoreAsync(tablePath, schema, partitionBy, configuration, identity, cloud, clusterBy, null, generated, defaults, Replacing.No, async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
     /// Replaces a table's definition, as Spark's <c>REPLACE TABLE</c> (<paramref name="orCreate"/>: <c>CREATE OR REPLACE
@@ -55,8 +60,12 @@ internal static class DeltaKernelCreate
         string tablePath, StructType schema, string[]? partitionBy, IReadOnlyDictionary<string, string>? configuration,
         IReadOnlyList<KernelIdentityColumn>? identity, CloudArgs? cloud, string[]? clusterBy,
         IReadOnlyList<DeltaGeneratedColumn>? generated, IReadOnlyList<DeltaColumnDefault>? defaults, bool orCreate) =>
-        CreateCore(tablePath, schema, partitionBy, configuration, identity, cloud, clusterBy, features: null, generated, defaults,
-            orCreate ? Replacing.OrCreate : Replacing.Replace);
+        DualMode.Sync(ReplaceAsync(tablePath, schema, partitionBy, configuration, identity, cloud, clusterBy, generated, defaults, orCreate, async: false, default));
+
+    /// <inheritdoc cref="Replace"/>
+    public static async ValueTask<long> ReplaceAsync(string tablePath, StructType schema, string[]? partitionBy, IReadOnlyDictionary<string, string>? configuration, IReadOnlyList<KernelIdentityColumn>? identity, CloudArgs? cloud, string[]? clusterBy, IReadOnlyList<DeltaGeneratedColumn>? generated, IReadOnlyList<DeltaColumnDefault>? defaults, bool orCreate, bool async, CancellationToken cancellationToken) =>
+        await CreateCoreAsync(tablePath, schema, partitionBy, configuration, identity, cloud, clusterBy, null, generated, defaults,
+            orCreate ? Replacing.OrCreate : Replacing.Replace, async, cancellationToken).ConfigureAwait(false);
 
     private enum Replacing { No, Replace, OrCreate }
 
@@ -81,21 +90,29 @@ internal static class DeltaKernelCreate
     public static CreatedTable CreateCatalogManaged(
         string location, StructType schema, string[]? partitionBy, IReadOnlyDictionary<string, string> configuration,
         IReadOnlyList<KernelIdentityColumn>? identity, CloudArgs? cloud, string[]? clusterBy, IReadOnlyList<string> features,
-        IReadOnlyList<DeltaGeneratedColumn>? generated = null, IReadOnlyList<DeltaColumnDefault>? defaults = null, bool orReplace = false)
+        IReadOnlyList<DeltaGeneratedColumn>? generated = null, IReadOnlyList<DeltaColumnDefault>? defaults = null, bool orReplace = false) =>
+        DualMode.Sync(CreateCatalogManagedAsync(location, schema, partitionBy, configuration, identity, cloud, clusterBy, features, generated, defaults, orReplace, async: false, default));
+
+    /// <inheritdoc cref="CreateCatalogManaged"/>
+    public static async ValueTask<CreatedTable> CreateCatalogManagedAsync(string location, StructType schema, string[]? partitionBy, IReadOnlyDictionary<string, string> configuration, IReadOnlyList<KernelIdentityColumn>? identity, CloudArgs? cloud, string[]? clusterBy, IReadOnlyList<string> features, IReadOnlyList<DeltaGeneratedColumn>? generated, IReadOnlyList<DeltaColumnDefault>? defaults, bool orReplace, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(features);
-        CreateCore(location, schema, partitionBy, configuration, identity, cloud, clusterBy, features, generated, defaults,
-            orReplace ? Replacing.OrCreate : Replacing.No);
-        return Version0(location, cloud);
+        await CreateCoreAsync(location, schema, partitionBy, configuration, identity, cloud, clusterBy, features, generated, defaults,
+            orReplace ? Replacing.OrCreate : Replacing.No, async, cancellationToken).ConfigureAwait(false);
+        return await Version0Async(location, cloud, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>What version 0 of the table at <paramref name="location"/> holds, as committed.</summary>
-    public static CreatedTable Version0(string location, CloudArgs? cloud)
+    public static CreatedTable Version0(string location, CloudArgs? cloud) =>
+        DualMode.Sync(Version0Async(location, cloud, async: false, default));
+
+    /// <inheritdoc cref="Version0"/>
+    public static async ValueTask<CreatedTable> Version0Async(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         IWritableFileSystem store = TableStorage.Open(location, cloud).Store;
         try
         {
-            IReadOnlyList<DeltaAction> actions = ActionParser.ParseFile(store, LogFile.CommitPath(0))
+            IReadOnlyList<DeltaAction> actions = await ActionParser.ParseFileAsync(store, LogFile.CommitPath(0), async, cancellationToken).ConfigureAwait(false)
                 ?? throw new DeltaException($"Version 0 of the table at {location} was not written.");
             CommitInfoAction info = actions.OfType<CommitInfoAction>().Single();
             return new CreatedTable(
@@ -110,10 +127,7 @@ internal static class DeltaKernelCreate
         }
     }
 
-    private static long CreateCore(
-        string tablePath, StructType schema, string[]? partitionBy, IReadOnlyDictionary<string, string>? configuration,
-        IReadOnlyList<KernelIdentityColumn>? identity, CloudArgs? cloud, string[]? clusterBy, IReadOnlyList<string>? features,
-        IReadOnlyList<DeltaGeneratedColumn>? generated, IReadOnlyList<DeltaColumnDefault>? defaults, Replacing replacing = Replacing.No)
+    private static async ValueTask<long> CreateCoreAsync(string tablePath, StructType schema, string[]? partitionBy, IReadOnlyDictionary<string, string>? configuration, IReadOnlyList<KernelIdentityColumn>? identity, CloudArgs? cloud, string[]? clusterBy, IReadOnlyList<string>? features, IReadOnlyList<DeltaGeneratedColumn>? generated, IReadOnlyList<DeltaColumnDefault>? defaults, Replacing replacing, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(schema);
         if (schema.Fields.Count == 0) throw new DeltaException("A table needs at least one column.");
@@ -122,7 +136,7 @@ internal static class DeltaKernelCreate
         IWritableFileSystem store = TableStorage.Open(tablePath, cloud).Store;
         try
         {
-            Snapshot? existing = DeltaKernelWrite.TryLoad(store, tablePath, cloud);
+            Snapshot? existing = await DeltaKernelWrite.TryLoadAsync(store, tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
             if (existing is not null && replacing == Replacing.No)
                 throw new DeltaException($"Table already exists at {tablePath} (a Delta table).");
             if (existing is null && replacing == Replacing.Replace)
@@ -201,7 +215,7 @@ internal static class DeltaKernelCreate
                 .WithParameter("clusterBy", JsonText.StringArray([.. clustered.Select(Clustering.LogicalName)]))
                 .WithParameter("properties", JsonText.Object(configuration ?? new Dictionary<string, string>()));
             if (clustered.Count > 0) transaction.Add(Clustering.DomainFor(clustered.Select(Clustering.PhysicalPath)));
-            return transaction.Commit();
+            return await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {

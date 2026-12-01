@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using Apache.Arrow;
 using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -89,10 +90,17 @@ internal static class ManifestReader
 
     /// <summary>The manifests a manifest list holds.</summary>
     /// <exception cref="IcebergException">The file is missing or not a manifest list.</exception>
-    public static IReadOnlyList<ManifestFile> ReadList(IFileSystem fileSystem, string path)
+    public static IReadOnlyList<ManifestFile> ReadList(IFileSystem fileSystem, string path) =>
+        DualMode.Sync(ReadListAsync(fileSystem, path, async: false, default));
+
+    /// <inheritdoc cref="ReadList"/>
+    public static async ValueTask<IReadOnlyList<ManifestFile>> ReadListAsync(IFileSystem fileSystem, string path, bool async, CancellationToken cancellationToken) =>
+        DecodeList(await FileAsync(fileSystem, path, "manifest list", async, cancellationToken).ConfigureAwait(false), path);
+
+    private static List<ManifestFile> DecodeList(FileBytes bytes, string path)
     {
         List<ManifestFile> manifests = [];
-        foreach (RecordBatch batch in Batches(fileSystem, path, "manifest list"))
+        foreach (RecordBatch batch in Batches(bytes, path, "manifest list"))
         {
             using (batch)
             {
@@ -124,11 +132,19 @@ internal static class ManifestReader
     /// inherited where the entries leave them null.
     /// </summary>
     /// <exception cref="IcebergException">The file is missing or not a manifest.</exception>
-    public static IReadOnlyList<ContentFile> ReadEntries(IFileSystem fileSystem, ManifestFile manifest)
+    public static IReadOnlyList<ContentFile> ReadEntries(IFileSystem fileSystem, ManifestFile manifest) =>
+        DualMode.Sync(ReadEntriesAsync(fileSystem, manifest, async: false, default));
+
+    /// <inheritdoc cref="ReadEntries"/>
+    public static async ValueTask<IReadOnlyList<ContentFile>> ReadEntriesAsync(IFileSystem fileSystem, ManifestFile manifest, bool async,
+        CancellationToken cancellationToken) =>
+        DecodeEntries(await FileAsync(fileSystem, manifest.Path, "manifest", async, cancellationToken).ConfigureAwait(false), manifest);
+
+    private static List<ContentFile> DecodeEntries(FileBytes bytes, ManifestFile manifest)
     {
         List<ContentFile> files = [];
         long inheritedRows = 0; // the rows of the data files before, whose first row ids are inherited
-        foreach (RecordBatch batch in Batches(fileSystem, manifest.Path, "manifest"))
+        foreach (RecordBatch batch in Batches(bytes, manifest.Path, "manifest"))
         {
             using (batch)
             {
@@ -195,18 +211,26 @@ internal static class ManifestReader
     }
 
     /// <summary>The partition spec id a manifest's header names (v1 manifests listed inline carry it there), or null.</summary>
-    public static int? HeaderSpecId(IFileSystem fileSystem, string path)
+    public static int? HeaderSpecId(IFileSystem fileSystem, string path) => DualMode.Sync(HeaderSpecIdAsync(fileSystem, path, async: false, default));
+
+    /// <inheritdoc cref="HeaderSpecId"/>
+    public static async ValueTask<int?> HeaderSpecIdAsync(IFileSystem fileSystem, string path, bool async, CancellationToken cancellationToken)
     {
-        using FileBytes bytes = fileSystem.ReadFile(path) ?? throw new IcebergException($"The manifest '{path}' does not exist.");
+        using FileBytes bytes = await FileAsync(fileSystem, path, "manifest", async, cancellationToken).ConfigureAwait(false);
         using var reader = AvroReader.Open(bytes.Memory);
         return reader.Metadata.TryGetValue("partition-spec-id", out byte[]? id)
             && int.TryParse(System.Text.Encoding.UTF8.GetString(id), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int specId)
             ? specId : null;
     }
 
-    private static IEnumerable<RecordBatch> Batches(IFileSystem fileSystem, string path, string what)
+    /// <summary>A manifest (list) read whole into native memory: the decoding then needs no more reads.</summary>
+    private static async ValueTask<FileBytes> FileAsync(IFileSystem fileSystem, string path, string what, bool async, CancellationToken cancellationToken) =>
+        await fileSystem.ReadFileAsync(path, async, cancellationToken).ConfigureAwait(false)
+        ?? throw new IcebergException($"The {what} '{path}' does not exist.");
+
+    /// <summary>The batches of a manifest (list) read whole; disposes <paramref name="bytes"/> once read.</summary>
+    private static IEnumerable<RecordBatch> Batches(FileBytes bytes, string path, string what)
     {
-        FileBytes bytes = fileSystem.ReadFile(path) ?? throw new IcebergException($"The {what} '{path}' does not exist.");
         AvroReader reader;
         try
         {

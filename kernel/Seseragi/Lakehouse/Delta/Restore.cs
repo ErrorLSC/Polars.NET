@@ -1,6 +1,7 @@
 using System.Globalization;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -30,7 +31,11 @@ public static class Restore
     /// <exception cref="DeltaException">Files of the target are missing, or the table cannot be written by this kernel.</exception>
     public static RestoreResult Run(
         IWritableFileSystem fileSystem, Snapshot current, Snapshot target, bool ignoreMissingFiles = false,
-        bool protocolDowngradeAllowed = false, DateTimeOffset? now = null)
+        bool protocolDowngradeAllowed = false, DateTimeOffset? now = null) =>
+        DualMode.Sync(RunAsync(fileSystem, current, target, ignoreMissingFiles, protocolDowngradeAllowed, now, async: false, default));
+
+    /// <inheritdoc cref="Run"/>
+    public static async ValueTask<RestoreResult> RunAsync(IWritableFileSystem fileSystem, Snapshot current, Snapshot target, bool ignoreMissingFiles, bool protocolDowngradeAllowed, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(current);
@@ -53,8 +58,8 @@ public static class Restore
         var restored = new List<AddAction>();
         foreach (AddAction file in target.Files.Where(f => !currentKeys.Contains(Key(f))))
         {
-            string? gone = !Exists(fileSystem, file.DecodedPath) ? file.DecodedPath
-                : file.DeletionVector is { StorageType: "u" } dv && !Exists(fileSystem, dv.FilePath()) ? dv.FilePath()
+            string? gone = !await fileSystem.ExistsAsync(file.DecodedPath, async, cancellationToken).ConfigureAwait(false) ? file.DecodedPath
+                : file.DeletionVector is { StorageType: "u" } dv && !await fileSystem.ExistsAsync(dv.FilePath(), async, cancellationToken).ConfigureAwait(false) ? dv.FilePath()
                 : null;
             if (gone is null) restored.Add(file);
             else missing.Add(gone);
@@ -119,7 +124,7 @@ public static class Restore
                    .WithMetric("removedFilesSize", removedBytes)
                    .WithMetric("numOfFilesAfterRestore", current.Files.Count - removed.Length + restored.Count)
                    .WithMetric("tableSizeAfterRestore", current.Files.Sum(f => f.Size) - removedBytes + restoredBytes);
-        long version = transaction.Commit(now);
+        long version = await transaction.CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
         return new RestoreResult(version, restored.Count, removed.Length, restoredBytes, removedBytes, missing);
     }
 
@@ -162,5 +167,4 @@ public static class Restore
         && a.Configuration.Count == b.Configuration.Count
         && a.Configuration.All(kv => b.Configuration.TryGetValue(kv.Key, out string? v) && v == kv.Value);
 
-    private static bool Exists(IFileSystem fileSystem, string path) => fileSystem.Exists(path);
 }
