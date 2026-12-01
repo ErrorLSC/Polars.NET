@@ -112,8 +112,8 @@ internal static class SnapshotProducer
                 string location = locations.MetadataFile($"{commitId}-m0.avro");
                 ours.Add(locations.Relative(location));
                 long manifestLength = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), schema, spec,
-                    [.. added.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, null, null, f))], ManifestContent.Data, async, cancellationToken).ConfigureAwait(false);
-                // Its sequence numbers are the snapshot's, set at each attempt.
+                    [.. added.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, change.AddedDataSequenceNumber, null, f))], ManifestContent.Data, async, cancellationToken).ConfigureAwait(false);
+                // Its sequence numbers are the snapshot's, set at each attempt (its files' data sequence number the change's, when it gives one).
                 addedManifest = new ManifestFile(location, manifestLength, spec.SpecId, ManifestContent.Data, 0, 0, snapshotId,
                     added.Count, 0, 0, added.Sum(static f => f.RecordCount), 0, 0, PartitionSummaries.Of(spec, schema, added), null);
             }
@@ -145,7 +145,7 @@ internal static class SnapshotProducer
 
                 // The manifests of this attempt, as Java lists them: the data manifests (the one added first), then the
                 // delete manifests (those added first); the current ones kept, rewritten without the removed files, or left out.
-                List<ManifestFile> listed = addedManifest is null ? [] : [addedManifest with { SequenceNumber = sequence, MinSequenceNumber = sequence }];
+                List<ManifestFile> listed = addedManifest is null ? [] : [addedManifest with { SequenceNumber = sequence, MinSequenceNumber = change.AddedDataSequenceNumber ?? sequence }];
                 List<ManifestFile> deleteManifests = [.. addedDeleteManifests.Select(d => d with { SequenceNumber = sequence, MinSequenceNumber = sequence })];
                 List<ContentFile> removed = [], removedDeletes = [];
                 int kept = 0, rewritten = 0;
@@ -238,7 +238,7 @@ internal static class SnapshotProducer
     }
 
     /// <summary>A snapshot id none of the table's snapshots has: random, positive.</summary>
-    private static long NewSnapshotId(TableMetadata m)
+    internal static long NewSnapshotId(TableMetadata m)
     {
         Span<byte> bytes = stackalloc byte[8];
         while (true)
@@ -303,6 +303,14 @@ internal sealed record SnapshotChange
 
     /// <summary>Whether a data file another writer added since <see cref="BaseSnapshotId"/> conflicts with the change; null: none does.</summary>
     public Func<ContentFile, bool>? ConflictsWith { get; init; }
+
+    /// <summary>
+    /// The data sequence number of the data files added (Java's <c>RewriteFiles.dataSequenceNumber</c>): a rewrite's
+    /// files keep the sequence number of the snapshot it read, so that the delete files committed after it (equality
+    /// deletes) still apply to their rows; null for the new snapshot's. With one, only position delete files that may
+    /// delete rows of a removed file conflict (<see cref="ConflictsWithDeletes"/>), not every delete file added.
+    /// </summary>
+    public long? AddedDataSequenceNumber { get; init; }
 
     /// <summary>Whether the summary says the partitions of the files added were replaced (<c>replace-partitions</c>).</summary>
     public bool ReplacePartitions { get; init; }

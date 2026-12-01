@@ -421,6 +421,76 @@ public static class Iceberg
         ? IcebergMaintenance.RemoveOrphanFilesAsync(location, olderThan, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken)
         : IcebergMaintenance.FindOrphanFilesAsync(location, olderThan, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken);
 
+    /// <summary>
+    /// Compacts the data files of an Apache Iceberg table at a path, as Spark's <c>rewrite_data_files</c> procedure does
+    /// by default (bin-packing): small files (and too large ones, and those deletes removed many rows of) are read with
+    /// their deletes applied and written again as files of about the table's target size
+    /// (<c>write.target-file-size-bytes</c>, 512 MiB), in one commit; the rows do not change.
+    /// <para>
+    /// A file is rewritten when its size is under 75% or over 180% of the target size, or when its position deletes
+    /// remove 30% of its rows or more; such files are taken partition by partition (those of older partition specs
+    /// together, written into the current spec), and a partition's only when it has 5 of them or more, more than the
+    /// target size of them, or a file deletes made heavy. With <paramref name="where"/>, only the files whose partition
+    /// values and column statistics show they may hold a row it matches are looked at (each rewritten whole). Delete files
+    /// that apply to no row any more go in the same commit. When nothing is to be rewritten, nothing is committed.
+    /// Another writer's commit meanwhile that removes a file being rewritten, or deletes rows of one by position, makes
+    /// the rewrite run again on the table as it is then; appends and equality deletes do not. Version 2 tables.
+    /// </para>
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="where">The rows whose data files may be rewritten, over the table's columns (a filter on partition
+    /// values and statistics: comparisons, <c>IsIn</c>, <c>IsNull</c>, <c>And</c>, <c>Or</c>); null for every file.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is not one this writer writes
+    /// (format version 1 or 3), <paramref name="where"/> cannot choose files by their metadata, or the commit failed.</exception>
+    /// <example>
+    /// <code>
+    /// Iceberg.RewriteDataFiles(location, where: Col("day") &lt; new DateOnly(2026, 12, 1));
+    /// </code>
+    /// </example>
+    public static void RewriteDataFiles(string location, Expr? where = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(RewriteDataFilesCore(location, where, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="RewriteDataFiles(string, Expr?, CloudOptions?)"/>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="where">The rows whose data files may be rewritten, over the table's columns; null for every file.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    public static Task RewriteDataFilesAsync(string location, Expr? where = null, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        RewriteDataFilesCore(location, where, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask RewriteDataFilesCore(string location, Expr? where, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken) =>
+        await IcebergMaintenance.RewriteDataFilesAsync(location, where?.CloneHandle(), CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken)
+            .ConfigureAwait(false);
+
+    /// <summary>
+    /// Rewrites the manifests of an Apache Iceberg table at a path, as Spark's <c>rewrite_manifests</c> procedure does:
+    /// the current snapshot's manifests of the current partition spec (data and delete manifests apart) are written again
+    /// as few manifests of about <c>commit.manifest.target-size-bytes</c> (8 MiB) each, the files of a partition
+    /// together, in one commit, so that scans read fewer manifests and skip more by partition. The files and rows do not
+    /// change. When the manifests are one already, nothing is committed. Version 2 tables.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is not one this writer writes
+    /// (format version 1 or 3), or the commit failed.</exception>
+    public static void RewriteManifests(string location, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(RewriteManifestsCore(location, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="RewriteManifests(string, CloudOptions?)"/>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent (the manifests written are then deleted); a commit sent is not cancelled.</param>
+    public static Task RewriteManifestsAsync(string location, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        RewriteManifestsCore(location, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask RewriteManifestsCore(string location, CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken) =>
+        await IcebergMaintenance.RewriteManifestsAsync(location, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken).ConfigureAwait(false);
+
     /// <summary>A partition field's transform as the spec writes it (<c>bucket[16]</c>).</summary>
     internal static string TransformText(IcebergPartitionField field) => field.Transform switch
     {

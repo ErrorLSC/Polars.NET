@@ -505,6 +505,52 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
         await _handle.ExpireSnapshotsAsync(ns, table, olderThan, retainLast, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
+    /// Compacts the data files of a table of the catalog, as <see cref="Iceberg.RewriteDataFiles"/> does at a path (the
+    /// files written with the credentials the catalog vends, the commit made through the catalog).
+    /// </summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="where">The rows whose data files may be rewritten, over the table's columns; null for every file.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication (beside the credentials the catalog vends).</param>
+    public void RewriteDataFiles(string[] ns, string table, Expr? where = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(RewriteDataFilesCore(ns, table, where, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="RewriteDataFiles(string[], string, Expr?, CloudOptions?)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="where">The rows whose data files may be rewritten, over the table's columns; null for every file.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication (beside the credentials the catalog vends).</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    public Task RewriteDataFilesAsync(string[] ns, string table, Expr? where = null, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        RewriteDataFilesCore(ns, table, where, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal async ValueTask RewriteDataFilesCore(string[] ns, string table, Expr? where, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken) =>
+        await _handle.RewriteDataFilesAsync(ns, table, where?.CloneHandle(), CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// Rewrites the manifests of a table of the catalog, as <see cref="Iceberg.RewriteManifests"/> does at a path (the
+    /// commit made through the catalog).
+    /// </summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication (beside the credentials the catalog vends).</param>
+    public void RewriteManifests(string[] ns, string table, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(RewriteManifestsCore(ns, table, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="RewriteManifests(string[], string, CloudOptions?)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication (beside the credentials the catalog vends).</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent (the manifests written are then deleted); a commit sent is not cancelled.</param>
+    public Task RewriteManifestsAsync(string[] ns, string table, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        RewriteManifestsCore(ns, table, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal async ValueTask RewriteManifestsCore(string[] ns, string table, CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken) =>
+        await _handle.RewriteManifestsAsync(ns, table, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
     /// The orphan files of a table of the catalog, as <see cref="Iceberg.FindOrphanFiles"/> finds them at a path (its
     /// location listed with the credentials the catalog vends, which must allow listing it).
     /// </summary>

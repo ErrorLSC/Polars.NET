@@ -442,6 +442,14 @@ Every scan Polars.NET runs itself (CSV, NDJSON, Excel, Avro, Delta tables with v
 * `IcebergRestCatalog` has the same three (`ExpireSnapshots(ns, table, ...)`, ...), committing through the catalog and reaching the files with the credentials it vends; F# alike; every one has an `...Async` form (an expiry is cancelled until its commit is sent).
 * Commits to a table with `write.metadata.delete-after-commit.enabled` delete the metadata files its log no longer names (`write.metadata.previous-versions-max`), as Iceberg's Java library does.
 
+## Iceberg: compaction and manifest rewrites
+
+### New
+
+* `Iceberg.RewriteDataFiles(location, where)` compacts a table's data files as Spark's `rewrite_data_files` does by default (bin-packing): files under 75% or over 180% of `write.target-file-size-bytes`, or whose position deletes remove 30% of their rows or more, are taken partition by partition (five or more of them, more than the target size of them, or a file deletes made heavy; files of older partition specs together, into the current spec), read with their deletes applied and written again as files of about the target size, in one `replace` commit. `where` limits it to the files whose partition values and statistics may match. Delete files that apply to no row any more go in the same commit (Spark leaves those of rewritten files in place). The new files keep the sequence number of the snapshot read: equality deletes committed meanwhile still apply, and only position deletes of a rewritten file or its removal by another writer make the rewrite run again. Format version 2 tables.
+* `Iceberg.RewriteManifests(location)` rewrites the current snapshot's manifests of the current partition spec (data and delete manifests apart) as Spark's `rewrite_manifests` does: as few manifests of about `commit.manifest.target-size-bytes` each, a partition's files together, every entry kept with its snapshot and sequence numbers.
+* `IcebergRestCatalog` has both (`RewriteDataFiles(ns, table, where)`, `RewriteManifests(ns, table)`); F# alike; every one has an `...Async` form, cancelled until its commit is sent (the files written are then deleted). Nothing is committed when there is nothing to rewrite.
+
 ## Iceberg: columns of every type written
 
 ### New

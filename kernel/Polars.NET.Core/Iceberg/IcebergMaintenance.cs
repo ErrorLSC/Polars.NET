@@ -4,14 +4,20 @@ using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+using Kaminari.Samidare.IR;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 using Polars.NET.Core.Delta;
+using Polars.NET.Core.Helpers;
+using Polars.NET.Core.Wrappers;
 
 namespace Polars.NET.Core.Iceberg;
 
 /// <summary>
-/// Table maintenance of Iceberg tables: expiring old snapshots (<see cref="ExpireSnapshots"/>) and removing orphan files
-/// (<see cref="OrphanFiles"/>), as Iceberg's Java library does them. Tables of every format version (1 to 3): neither
-/// writes data.
+/// Table maintenance of Iceberg tables, as Iceberg's Java library does it: expiring old snapshots
+/// (<see cref="ExpireSnapshots"/>) and removing orphan files (<see cref="OrphanFiles"/>), on tables of every format
+/// version (1 to 3: neither writes data); compacting data files (<see cref="RewriteDataFiles(string, ExprHandle?, CloudArgs?)"/>)
+/// and rewriting manifests (<see cref="RewriteManifests(string, CloudArgs?)"/>), on version 2 tables.
 /// </summary>
 internal static class IcebergMaintenance
 {
@@ -97,6 +103,139 @@ internal static class IcebergMaintenance
         using PathTable table = await LoadAsync(t, location, async, cancellationToken).ConfigureAwait(false);
         return await OrphansAsync(t, table.Metadata, $"at {location}", table.Location!, age, remove, async, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Compacts the data files of the table at a path (see <see cref="RewriteDataFilesAsync(IcebergTableFiles, ICommitTarget, ExprHandle?, bool, CancellationToken)"/>).
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="where">The rows whose files may be rewritten, over the table's columns (consumed); null for every file.</param>
+    /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
+    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="IcebergException">The table is not one this writer writes, <paramref name="where"/> cannot choose
+    /// files by their metadata, or the commit failed.</exception>
+    public static void RewriteDataFiles(string location, ExprHandle? where, CloudArgs? cloud) =>
+        DualMode.Sync(RewriteDataFilesAsync(location, where, cloud, async: false, default));
+
+    /// <inheritdoc cref="RewriteDataFiles(string, ExprHandle?, CloudArgs?)"/>
+    /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
+    /// <param name="cancellationToken">Cancels the rewrite until its commit is sent (the files written are then deleted).</param>
+    public static async ValueTask RewriteDataFilesAsync(string location, ExprHandle? where, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
+        await RewrittenAsync(location, where, cloud, async, cancellationToken).ConfigureAwait(false);
+
+    /// <inheritdoc cref="RewriteDataFilesAsync(string, ExprHandle?, CloudArgs?, bool, CancellationToken)"/>
+    /// <returns>The snapshot committed, or null (for tests).</returns>
+    internal static async ValueTask<Snapshot?> RewrittenAsync(string location, ExprHandle? where, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+    {
+        try
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(location);
+            using IcebergTableFiles t = IcebergKernelWrite.Open(location, cloud);
+            using PathTable table = await PathTables.LoadAsync(t.Store, t.Root, anyFormatVersion: false, async, cancellationToken).ConfigureAwait(false)
+                                    ?? throw new IcebergTableNotFoundException($"No Iceberg table is at {location}.");
+            using var target = new PathTarget(t.Store, table, t.Root);
+            return await RewriteDataFilesAsync(t, target, where, async, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            where?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Compacts the data files of the table <paramref name="target"/> holds, as Iceberg's Java library's
+    /// <c>rewrite_data_files</c> procedure does by default (<see cref="Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteDataFiles"/>):
+    /// the groups of small (or large, or much deleted) files, those <paramref name="where"/> may match when given, read
+    /// with their deletes applied and written again as files of about the table's target size, committed as one
+    /// <c>replace</c> snapshot, with the delete files that apply to nothing then. Nothing to rewrite commits nothing. A
+    /// commit another writer's conflicts with (a file rewritten gone, a position delete added to one) is made again on the
+    /// table as it is then, up to <c>commit.retry.num-retries</c> times.
+    /// </summary>
+    /// <param name="where">The rows whose files may be rewritten (not consumed); null for every file.</param>
+    /// <returns>The snapshot committed; null when nothing was rewritten.</returns>
+    internal static async ValueTask<Snapshot?> RewriteDataFilesAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle? where, bool async,
+        CancellationToken cancellationToken)
+    {
+        for (int attempt = 1; ; attempt++)
+        {
+            TableMetadata m = target.Metadata;
+            if (m.FormatVersion != MetadataJson.FormatVersion)
+                throw new IcebergException($"The table {target.Name} is of format version {m.FormatVersion}; rewriting data files writes version 2 tables only.");
+            List<ContentFile> written = [];
+            try
+            {
+                SnapshotChange? change = await EngineWork.RunAsync(Plan, async, cancellationToken).ConfigureAwait(false);
+                if (change is null) return null;
+                TableLocations locations = TableLocations.Of(m);
+                return await SnapshotProducer.CommitAsync(target, t.Files(locations), locations, change, async, cancellationToken).ConfigureAwait(false);
+            }
+            catch (IcebergCommitConflictException) when (attempt <= RetryPolicy.Of(m.Properties).Retries)
+            {
+                // Made again on the table as the other writer left it: these files are not the table's.
+                await IcebergKernelWrite.DeleteDataFilesAsync(t, m, written, async).ConfigureAwait(false);
+                await target.RefreshAsync(async, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is not IcebergCommitStateUnknownException)
+            {
+                await IcebergKernelWrite.DeleteDataFilesAsync(t, m, written, async).ConfigureAwait(false);
+                throw;
+            }
+
+            // The engine's part: the groups planned, their rows written again; null when nothing is rewritten.
+            SnapshotChange? Plan(CancellationToken token)
+            {
+                if (m.CurrentSnapshot is not { } start) return null;
+                var scans = new PlannedScans(t, m, start);
+                IReadOnlyList<ScanTask> all = scans.Plan(PolarsWrapper.Lit(true), null).Tasks, chosen = all;
+                if (where is not null)
+                {
+                    (chosen, ScalarExpr? pushed) = scans.Plan(PolarsWrapper.CloneExpr(where), null);
+                    if (pushed is null)
+                        throw new IcebergException($"The predicate a rewrite of the table {target.Name} was given cannot choose its data files by their partition "
+                                                   + "values and metrics: give one over the table's columns that a scan can filter files by (comparisons, IN, "
+                                                   + "IS NULL, AND, OR).");
+                }
+                List<RewriteGroup> groups = Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteDataFiles.Plan(m, chosen,
+                    (long)Math.Min(IcebergWriteSettings.TargetFileSize(m.Properties), long.MaxValue));
+                if (groups.Count == 0) return null;
+                foreach (RewriteGroup group in groups)
+                {
+                    token.ThrowIfCancellationRequested();
+                    written.AddRange(IcebergKernelWrite.WriteDataFiles(t, m, scans.Rows(group.Paths), null, token, (ulong)group.FileSize));
+                }
+                return Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteDataFiles.Change(start, all, groups, written);
+            }
+        }
+    }
+
+    /// <summary>Rewrites the manifests of the table at a path (see <see cref="Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteManifests"/>).</summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
+    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="IcebergException">The table is not one this writer writes, or the commit failed.</exception>
+    public static void RewriteManifests(string location, CloudArgs? cloud) =>
+        DualMode.Sync(RewriteManifestsAsync(location, cloud, async: false, default));
+
+    /// <inheritdoc cref="RewriteManifests(string, CloudArgs?)"/>
+    /// <param name="async">Whether to run asynchronously.</param>
+    /// <param name="cancellationToken">Cancels the rewrite until its commit is sent (the manifests written are then deleted).</param>
+    public static async ValueTask RewriteManifestsAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
+        await ManifestsRewrittenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
+
+    /// <inheritdoc cref="RewriteManifestsAsync(string, CloudArgs?, bool, CancellationToken)"/>
+    /// <returns>The snapshot committed, or null (for tests).</returns>
+    internal static async ValueTask<Snapshot?> ManifestsRewrittenAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(location);
+        using IcebergTableFiles t = IcebergKernelWrite.Open(location, cloud);
+        using PathTable table = await PathTables.LoadAsync(t.Store, t.Root, anyFormatVersion: false, async, cancellationToken).ConfigureAwait(false)
+                                ?? throw new IcebergTableNotFoundException($"No Iceberg table is at {location}.");
+        using var target = new PathTarget(t.Store, table, t.Root);
+        return await RewriteManifestsAsync(t, target, async, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Rewrites the manifests of the table <paramref name="target"/> holds, its files reached through <paramref name="t"/>.</summary>
+    internal static ValueTask<Snapshot?> RewriteManifestsAsync(IcebergTableFiles t, ICommitTarget target, bool async, CancellationToken cancellationToken) =>
+        Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteManifests.RunAsync(target, t.Files(TableLocations.Of(target.Metadata)), async, cancellationToken);
 
     /// <summary>Expires the snapshots of the table <paramref name="target"/> holds, its files reached through <paramref name="t"/>.</summary>
     internal static ValueTask<ExpiredSnapshots> ExpireAsync(IcebergTableFiles t, ICommitTarget target, TimeSpan? olderThan, int? retainLast, bool async,

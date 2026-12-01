@@ -391,6 +391,62 @@ type Iceberg =
         }
 
     /// <summary>
+    /// Compacts the data files of an Apache Iceberg table at a path, as Spark's <c>rewrite_data_files</c> procedure does
+    /// by default (bin-packing): small files (and too large ones, and those deletes removed many rows of) are read with
+    /// their deletes applied and written again as files of about the table's target size (<c>write.target-file-size-bytes</c>),
+    /// partition by partition, in one commit; the rows do not change. With <c>where</c>, only the files whose partition
+    /// values and statistics show they may hold a matching row are looked at. Delete files that apply to no row any more
+    /// go in the same commit. When nothing is to be rewritten, nothing is committed. Version 2 tables.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="where">The rows whose data files may be rewritten, over the table's columns (default: every file).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    static member RewriteDataFiles(location: string, ?where: Expr, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.RewriteDataFilesCore(false, CancellationToken.None, location, ?where = where, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Compacts the data files of an Apache Iceberg table at a path, as Spark's <c>rewrite_data_files</c> procedure does
+    /// by default (bin-packing); see Iceberg.RewriteDataFiles.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="where">The rows whose data files may be rewritten, over the table's columns (default: every file).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    static member RewriteDataFilesAsync(location: string, ?where: Expr, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.RewriteDataFilesCore(true, defaultArg cancellationToken CancellationToken.None, location, ?where = where, ?cloudOptions = cloudOptions)
+
+    static member internal RewriteDataFilesCore(async: bool, cancellationToken: CancellationToken, location: string, ?where: Expr,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let predicate = match where with Some w -> w.CloneHandle() | None -> null
+            do! IcebergMaintenance.RewriteDataFilesAsync(location, predicate, CloudOptions.ToCloudArgs cloudOptions, async = async,
+                    cancellationToken = cancellationToken)
+        }
+
+    /// <summary>
+    /// Rewrites the manifests of an Apache Iceberg table at a path, as Spark's <c>rewrite_manifests</c> procedure does: the
+    /// current snapshot's manifests of the current partition spec are written again as few manifests of about
+    /// <c>commit.manifest.target-size-bytes</c> (8 MiB), a partition's files together, in one commit. Files and rows do
+    /// not change. Version 2 tables.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    static member RewriteManifests(location: string, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.RewriteManifestsCore(false, CancellationToken.None, location, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>Rewrites the manifests of an Apache Iceberg table at a path, as Spark's <c>rewrite_manifests</c> procedure does; see Iceberg.RewriteManifests.</summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent (the manifests written are then deleted); a commit sent is not cancelled.</param>
+    static member RewriteManifestsAsync(location: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.RewriteManifestsCore(true, defaultArg cancellationToken CancellationToken.None, location, ?cloudOptions = cloudOptions)
+
+    static member internal RewriteManifestsCore(async: bool, cancellationToken: CancellationToken, location: string, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            do! IcebergMaintenance.RewriteManifestsAsync(location, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+        }
+
+    /// <summary>
     /// The snapshots of an Apache Iceberg table, as Spark's <c>snapshots</c> metadata table lists them: one row each, in
     /// the order of the metadata, with <c>committed_at</c> (UTC), <c>snapshot_id</c>, <c>parent_id</c> (null for the
     /// first), <c>operation</c> (<c>append</c>, <c>overwrite</c>, <c>delete</c>, <c>replace</c>), <c>manifest_list</c>
@@ -898,6 +954,41 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
         task {
             do! handle.ExpireSnapshotsAsync(ns, table, Option.toNullable olderThan, Option.toNullable retainLast, CloudOptions.ToCloudArgs cloudOptions,
                     async = async, cancellationToken = cancellationToken)
+        }
+
+    /// <summary>
+    /// Compacts the data files of a table of the catalog, as Iceberg.RewriteDataFiles does at a path (the files written
+    /// with the credentials the catalog vends, the commit made through the catalog).
+    /// </summary>
+    member this.RewriteDataFiles(ns: string array, table: string, ?where: Expr, ?cloudOptions: CloudOptions) : unit =
+        this.RewriteDataFilesCore(false, CancellationToken.None, ns, table, ?where = where, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Compacts the data files of a table of the catalog, as Iceberg.RewriteDataFiles does at a path (the files written
+    /// with the credentials the catalog vends, the commit made through the catalog).
+    /// </summary>
+    member this.RewriteDataFilesAsync(ns: string array, table: string, ?where: Expr, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.RewriteDataFilesCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, ?where = where, ?cloudOptions = cloudOptions)
+
+    member internal this.RewriteDataFilesCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string, ?where: Expr,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            let predicate = match where with Some w -> w.CloneHandle() | None -> null
+            do! handle.RewriteDataFilesAsync(ns, table, predicate, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+        }
+
+    /// <summary>Rewrites the manifests of a table of the catalog, as Iceberg.RewriteManifests does at a path (the commit made through the catalog).</summary>
+    member this.RewriteManifests(ns: string array, table: string, ?cloudOptions: CloudOptions) : unit =
+        this.RewriteManifestsCore(false, CancellationToken.None, ns, table, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>Rewrites the manifests of a table of the catalog, as Iceberg.RewriteManifests does at a path (the commit made through the catalog).</summary>
+    member this.RewriteManifestsAsync(ns: string array, table: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.RewriteManifestsCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, ?cloudOptions = cloudOptions)
+
+    member internal this.RewriteManifestsCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            do! handle.RewriteManifestsAsync(ns, table, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
         }
 
     /// <summary>The orphan files of a table of the catalog, as Iceberg.FindOrphanFiles finds them at a path (listed with the credentials the catalog vends).</summary>

@@ -430,17 +430,55 @@ Iceberg.RemoveOrphanFiles "./lake/readings"
 
 An expiry can be cancelled until its commit is sent; the files are then deleted whatever the token says. Deletion is tried for every file: files that cannot be deleted (the storage refuses) are told in an error after the commit, and are orphan files from then on.
 
+### Compacting data files and manifests
+
+Many small writes leave many small files (and many manifests), and merge-on-read deletes leave delete files every read applies. `Iceberg.RewriteDataFiles` compacts them as Spark's `rewrite_data_files` procedure does by default (bin-packing): the files are read with their deletes applied and written again as files of about the table's target size (`write.target-file-size-bytes`, 512 MiB), in one `replace` commit. The rows do not change.
+
+* A data file is rewritten when its size is under 75% or over 180% of the target size, or when its position deletes remove 30% of its rows or more.
+* Such files are taken partition by partition: a partition's only when it has five of them or more, more than the target size of them, or a file deletes made heavy. Files of an older partition spec are taken together and written into the current spec.
+* With `where`, only the files whose partition values and column statistics show they may hold a row it matches are looked at (each rewritten whole). A predicate that cannot choose files that way (a window, a shift) is refused.
+* Delete files that apply to no row any more go in the same commit: position deletes and deletion vectors of a rewritten file, and delete files older than every data file left. (Spark leaves the former in place.)
+* The new files keep the sequence number of the snapshot the rewrite read, so equality deletes committed meanwhile still apply to their rows.
+
+`Iceberg.RewriteManifests` rewrites the manifests of the current snapshot as Spark's `rewrite_manifests` does: those of the current partition spec (data and delete manifests apart) become as few manifests of about `commit.manifest.target-size-bytes` (8 MiB) each, the files of a partition together, so that a scan reads fewer manifests and skips more of them by partition. The files keep their snapshots and sequence numbers.
+
+When nothing is to be rewritten, nothing is committed. Both work on tables of format version 2 (`catalog.RewriteDataFiles(ns, table, ...)` and `catalog.RewriteManifests(ns, table)` for a REST catalog's), and can be cancelled until their commit is sent (the files written are then deleted). Sorting and z-ordering the rows of the files are not offered yet.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+using static Polars.CSharp.Polars;
+
+// Compact last month's partitions, then the manifests.
+Iceberg.RewriteDataFiles("./lake/readings", where: Col("Day") >= new DateOnly(2026, 11, 1));
+Iceberg.RewriteManifests("./lake/readings");
+```
+
+```fsharp [F# (Pipeline)]
+open System
+open Polars.FSharp
+
+// Compact last month's partitions, then the manifests.
+Iceberg.RewriteDataFiles("./lake/readings", where = (pl.col "Day" .>= pl.lit (DateOnly(2026, 11, 1))))
+Iceberg.RewriteManifests "./lake/readings"
+```
+
+:::
+
 ---
 
 ## 7. Concurrency
 
 A commit writes the next `metadata/vN.metadata.json` only if no other writer wrote it first (put-if-absent). A commit another writer beat is made again on the table as it is then, within the table's `commit.retry.*` settings. An overwrite or delete whose files the other writer removed, or (with serializable isolation, `write.delete.isolation-level`'s default) to which it added files that may hold rows it matches, is made again from the start on the new snapshot; with `snapshot` isolation only the removed files are checked. Delete files another writer added to the same data files do not conflict with a merge-on-read delete: both commit, and every row either deletes stays deleted. A merge-on-read update or merge is stricter, as Spark's: delete files another writer added in partitions it may change, or a delete file it replaces that another writer removed, make it again too (a row it rewrites might have been deleted meanwhile).
 
+A compaction (`RewriteDataFiles`) is made again when another writer removed a file it rewrites, or deleted rows of one by position; appends and equality deletes meanwhile do not conflict with it (its files keep the sequence number of the snapshot it read, so those deletes apply to them). A manifest rewrite keeps the manifests other writers added meanwhile, and is planned again when one it replaces is gone.
+
 ---
 
 ## 8. Asynchronous operations
 
-The writes, deletes, updates and merges have asynchronous forms (`WriteIcebergAsync`, `SinkIcebergAsync`, `Iceberg.DeleteAsync`, `Iceberg.UpdateAsync`, a merge builder's `ExecuteAsync`, `Iceberg.CreateTableAsync`, `Iceberg.ExpireSnapshotsAsync`, `Iceberg.FindOrphanFilesAsync`, `Iceberg.RemoveOrphanFilesAsync`), as do the reads of the metadata (`Iceberg.DetailAsync`, `Iceberg.SnapshotsAsync`, `LazyFrame.ScanIcebergAsync`, which make the frame) and every operation of a REST catalog (`ListNamespacesAsync`, `CreateTableAsync`, `ScanTableAsync`, `WriteTableAsync`, `DeleteAsync`, ...). They return a `Task` (F#: `Task`, with an optional `cancellationToken`).
+The writes, deletes, updates and merges have asynchronous forms (`WriteIcebergAsync`, `SinkIcebergAsync`, `Iceberg.DeleteAsync`, `Iceberg.UpdateAsync`, a merge builder's `ExecuteAsync`, `Iceberg.CreateTableAsync`, `Iceberg.ExpireSnapshotsAsync`, `Iceberg.FindOrphanFilesAsync`, `Iceberg.RemoveOrphanFilesAsync`, `Iceberg.RewriteDataFilesAsync`, `Iceberg.RewriteManifestsAsync`), as do the reads of the metadata (`Iceberg.DetailAsync`, `Iceberg.SnapshotsAsync`, `LazyFrame.ScanIcebergAsync`, which make the frame) and every operation of a REST catalog (`ListNamespacesAsync`, `CreateTableAsync`, `ScanTableAsync`, `WriteTableAsync`, `DeleteAsync`, ...). They return a `Task` (F#: `Task`, with an optional `cancellationToken`).
 
 An asynchronous operation awaits the metadata, the catalog, the uploads and the commit, and runs the engine's part (the queries that compute the rows and stream them into data files, and the position delete files it writes) on a thread of its own: the calling thread is free while it runs. A cancellation is honoured until the commit is sent: the engine stops at its next batch and the files written are deleted, so the table is left as it was. A write that would have made a table makes none, as Spark's `CREATE TABLE AS SELECT` that fails: a table at a path is made by the commit of its first rows (its first metadata file holds their snapshot), one in a REST catalog is staged and made by that commit (a catalog that makes it at once drops it again). Once sent, a commit is not cancelled.
 

@@ -366,6 +366,26 @@ let ``ExpireSnapshots keeps the newest snapshots, and orphan files are found and
     Assert.Empty(Iceberg.FindOrphanFiles(table, olderThan = TimeSpan.FromDays 1.0))
     Assert.Throws<ArgumentOutOfRangeException>(fun () -> Iceberg.RemoveOrphanFiles(table, olderThan = TimeSpan.FromHours 2.0)) |> ignore
 
+[<Fact>]
+let ``RewriteDataFiles merges small files and RewriteManifests their manifests, the rows unchanged`` () =
+    use dir = new TempDirectory("iceberg-fs-compaction-")
+    let table = dir.Path
+    for i in 1L .. 6L do
+        use rows = frame [ reading i "eu"; reading (i + 100L) "us" ]
+        rows.WriteIceberg(table, partitionBy = [ IcebergPartitionField.Identity "Region" ])
+    let before = rowsOf table
+    let dataFiles () = Directory.EnumerateFiles(Path.Combine(table, "data"), "*.parquet", SearchOption.AllDirectories) |> Seq.length
+
+    // Only eu's files may hold Id < 50: those six merge into one; us's six stay (until the next rewrite).
+    Iceberg.RewriteDataFiles(table, where = (pl.col "Id" .< pl.lit 50L))
+    Assert.Equal<string list>([ "append"; "append"; "append"; "append"; "append"; "append"; "replace" ], operations table)
+    Assert.Equal(13, dataFiles ())
+    Iceberg.RewriteDataFilesAsync(table).GetAwaiter().GetResult()
+    Iceberg.RewriteManifests(table)
+    Iceberg.RewriteManifestsAsync(table).GetAwaiter().GetResult() // nothing left to do: nothing committed
+    Assert.Equal<string list>([ "append"; "append"; "append"; "append"; "append"; "append"; "replace"; "replace"; "replace" ], operations table)
+    Assert.Equal<(int64 * string) list>(before, rowsOf table)
+
 type UuidRow = { id: int64; u: string }
 
 type Inner = { b: string; a: int }

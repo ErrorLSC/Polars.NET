@@ -373,5 +373,46 @@ public class IcebergRestMaintenanceTests(IcebergRestFixture rest) : IClassFixtur
         Assert.Equal(["1", "2", "3"], SparkRows(ns, "t"));
     }
 
+    [Fact]
+    public async Task Compacting_through_the_catalog_rewrites_what_Spark_rewrites()
+    {
+        using var catalog = new Polars.CSharp.IcebergRestCatalog(rest.Url);
+        string ns = IcebergRestFixture.NewNamespace();
+        catalog.CreateNamespace([ns]);
+        string[] make(string t) => [
+            $"CREATE TABLE rest.{ns}.{t} (id bigint, p string) USING iceberg PARTITIONED BY (p) TBLPROPERTIES ('format-version'='2', 'write.delete.mode'='merge-on-read')",
+            .. Enumerable.Range(0, 5).Select(i => $"INSERT INTO rest.{ns}.{t} VALUES ({i}, 'x'), ({i + 100}, 'x'), ({i + 10}, 'y'), ({i + 110}, 'y')"),
+            $"DELETE FROM rest.{ns}.{t} WHERE id IN (1, 11)"];
+        rest.Spark([.. make("s"), .. make("o"),
+            $"CALL rest.system.rewrite_data_files(table => '{ns}.s')", $"CALL rest.system.rewrite_manifests(table => '{ns}.s')"]);
+
+        catalog.RewriteDataFiles([ns], "o");
+        await catalog.RewriteManifestsAsync([ns], "o");
+
+        string Files(string t, string content) => rest.Spark($"Q:SELECT CAST(count(*) AS STRING) FROM rest.{ns}.{t}.{content}")[0][0];
+        // Five files of each partition into one, deletes applied; ours removes the delete files that named them (Spark keeps them).
+        Assert.Equal(("2", "2"), (Files("s", "data_files"), Files("o", "data_files")));
+        Assert.Equal(("2", "0"), (Files("s", "delete_files"), Files("o", "delete_files")));
+        Assert.Equal(("1", "1"), (Count(catalog, ns, "s", 0), Count(catalog, ns, "o", 0)));
+        Assert.Equal(SparkRows(ns, "s"), SparkRows(ns, "o"));
+        Assert.Equal(["0", "2", "3", "4", "10", "12", "13", "14", "100", "101", "102", "103", "104", "110", "111", "112", "113", "114"], SparkRows(ns, "o"));
+        Assert.Equal("replace", Metadata(catalog, ns, "o").CurrentSnapshot!.Summary["operation"]);
+        // Nothing left to do: nothing committed.
+        long current = Metadata(catalog, ns, "o").CurrentSnapshotId!.Value;
+        await catalog.RewriteDataFilesAsync([ns], "o", Polars.CSharp.Polars.Col("p") == Polars.CSharp.Polars.Lit("x"));
+        catalog.RewriteManifests([ns], "o");
+        Assert.Equal(current, Metadata(catalog, ns, "o").CurrentSnapshotId);
+    }
+
+    /// <summary>How many data (0) or delete (1) manifests the current snapshot of a table lists.</summary>
+    private string Count(Polars.CSharp.IcebergRestCatalog catalog, string ns, string table, int content)
+    {
+        TableMetadata m = Metadata(catalog, ns, table);
+        string list = m.CurrentSnapshot!.ManifestList!.Replace("file:", "");
+        var fs = new Kaminari.Seseragi.Lakehouse.Engine.LocalFileSystem(Path.GetDirectoryName(list)!);
+        return Kaminari.Seseragi.Lakehouse.Iceberg.Manifests.ManifestReader.ReadList(fs, Path.GetFileName(list))
+            .Count(f => (int)f.Content == content).ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
+
     private sealed record Row(long id, string p);
 }

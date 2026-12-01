@@ -466,6 +466,65 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     }
 
     /// <summary>
+    /// Compacts the data files of a table of the catalog, as <see cref="IcebergMaintenance.RewriteDataFiles(string, ExprHandle?, CloudArgs?)"/>
+    /// does at a path (the commit through the catalog).
+    /// </summary>
+    /// <param name="where">The rows whose files may be rewritten (consumed); null for every file.</param>
+    /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
+    /// <exception cref="IcebergException">The table is not one this writer writes, the predicate cannot choose files, or the commit failed.</exception>
+    /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
+    internal async ValueTask RewriteDataFilesAsync(string[] ns, string table, ExprHandle? where, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
+        await RewrittenAsync(ns, table, where, cloud, async, cancellationToken).ConfigureAwait(false);
+
+    /// <inheritdoc cref="RewriteDataFilesAsync"/>
+    /// <returns>The snapshot committed, or null (for tests).</returns>
+    internal async ValueTask<Snapshot?> RewrittenAsync(string[] ns, string table, ExprHandle? where, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+    {
+        try
+        {
+            IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
+            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+            using var target = new RestTarget(_client, ns, table, loaded);
+            return await IcebergMaintenance.RewriteDataFilesAsync(t, target, where, async, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (Denied(e))
+        {
+            throw WritesDenied(ns, table, e);
+        }
+        finally
+        {
+            where?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Rewrites the manifests of a table of the catalog, as <see cref="IcebergMaintenance.RewriteManifests(string, CloudArgs?)"/>
+    /// does at a path (the commit through the catalog).
+    /// </summary>
+    /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
+    /// <exception cref="IcebergException">The table is not one this writer writes, or the commit failed.</exception>
+    /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
+    internal async ValueTask RewriteManifestsAsync(string[] ns, string table, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
+        await ManifestsRewrittenAsync(ns, table, cloud, async, cancellationToken).ConfigureAwait(false);
+
+    /// <inheritdoc cref="RewriteManifestsAsync"/>
+    /// <returns>The snapshot committed, or null (for tests).</returns>
+    internal async ValueTask<Snapshot?> ManifestsRewrittenAsync(string[] ns, string table, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+    {
+        try
+        {
+            IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
+            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+            using var target = new RestTarget(_client, ns, table, loaded);
+            return await IcebergMaintenance.RewriteManifestsAsync(t, target, async, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (Denied(e))
+        {
+            throw WritesDenied(ns, table, e);
+        }
+    }
+
+    /// <summary>
     /// Finds (and with <paramref name="remove"/> deletes) the orphan files of a table of the catalog, as
     /// <see cref="IcebergMaintenance.FindOrphanFiles"/> finds them at a path: listed with the credentials the catalog vends.
     /// </summary>

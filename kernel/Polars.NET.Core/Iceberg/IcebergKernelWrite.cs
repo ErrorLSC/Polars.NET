@@ -394,8 +394,9 @@ public static class IcebergKernelWrite
     /// </summary>
     /// <param name="rows">The rows (consumed).</param>
     /// <param name="cancellationToken">Seen between the engine's batches: the engine stops and the files written are removed.</param>
+    /// <param name="fileSize">The size a file closes at; null for the table's target size (<c>write.target-file-size-bytes</c>).</param>
     internal static List<ContentFile> WriteDataFiles(IcebergTableFiles t, TableMetadata m, LazyFrameHandle rows, ExprHandle? mustMatch,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, ulong? fileSize = null)
     {
         string location = t.Location;
         TableLocations locations = TableLocations.Of(m);
@@ -436,14 +437,14 @@ public static class IcebergKernelWrite
         if (spec.Fields.Count == 0)
         {
             sunk = ManagedSink.Sink<object?>(store, shaped, [], false, exported => IcebergWriteColumns.WriterSchema(exported, schema),
-                static _ => null, (_, index) => Named(null, $"{index:D5}-0-{writeId}-00001{extension}"), options, IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing,
+                static _ => null, (_, index) => Named(null, $"{index:D5}-0-{writeId}-00001{extension}"), options, fileSize ?? IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing,
                 format, cancellationToken, reshape);
         }
         else
         {
             var keys = new PartitionKeys(spec, schema);
             sunk = ManagedSink.SinkKeyed(store, shaped, keys.Count, keys.Compute, row => keys.Values(row.Keys, row.Row),
-                exported => IcebergWriteColumns.WriterSchema(exported, schema), PathFor, options, IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing, format,
+                exported => IcebergWriteColumns.WriterSchema(exported, schema), PathFor, options, fileSize ?? IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing, format,
                 cancellationToken, reshape);
 
             string PathFor(object?[] values, long index)

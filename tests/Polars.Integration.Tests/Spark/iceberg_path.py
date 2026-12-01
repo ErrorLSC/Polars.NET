@@ -6,8 +6,9 @@ column) are printed as one JSON line: {"rows": [...]}; with "T:" (DESCRIBE, SHOW
 tabs; the others are run. Times are in UTC (spark.sql.session.timeZone). Two statements go through Iceberg's Java API
 (for what Spark SQL cannot make): "JCREATE:" + JSON {"name", "schema" (Iceberg schema JSON), "spec" ([kind, column,
 argument] for identity/bucket/truncate), "properties"} creates a table of format version 2; "JEQDELETE:" + JSON {"name",
-"columns" (dotted paths), "rows" (objects by column; a nested key's struct given as null by "<struct>": null)} commits
-one Parquet equality delete file of those rows.
+"columns" (dotted paths), "rows" (objects by column; a nested key's struct given as null by "<struct>": null), and for a
+partitioned table "partition" (the partition's values, of the table's spec)} commits one Parquet equality delete file of
+those rows.
 """
 import json
 import os
@@ -69,7 +70,14 @@ def java_eq_delete(c):
     factory = (getattr(jvm.org.apache.iceberg.data, "GenericFileWriterFactory$Builder")(tbl)
                .deleteFileFormat(jvm.org.apache.iceberg.FileFormat.PARQUET).equalityFieldIds(ids).equalityDeleteRowSchema(del_schema).build())
     files = jvm.org.apache.iceberg.io.OutputFileFactory.builderFor(tbl, 1, 7).format(jvm.org.apache.iceberg.FileFormat.PARQUET).build()
-    w = factory.newEqualityDeleteWriter(files.newOutputFile(), tbl.spec(), None)
+    spec = tbl.spec()
+    if "partition" in c:
+        part = jvm.org.apache.iceberg.data.GenericRecord.create(spec.partitionType())
+        for j, value in enumerate(c["partition"]):
+            part.set(j, value)
+        w = factory.newEqualityDeleteWriter(files.newOutputFile(spec, part), spec, part)
+    else:
+        w = factory.newEqualityDeleteWriter(files.newOutputFile(), spec, None)
 
     def record(struct_type, values, prefix):
         r = jvm.org.apache.iceberg.data.GenericRecord.create(struct_type)

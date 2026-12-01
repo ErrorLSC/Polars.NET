@@ -53,7 +53,8 @@ internal static class CommitValidation
                 if (f.Content == FileContent.Data && change.ConflictsWith?.Invoke(f) == true)
                     throw new IcebergCommitConflictException($"Another writer added a data file to the table {name} that may hold rows this change "
                                                              + $"is for ({f.FilePath}).");
-                if (f.Content != FileContent.Data && change.Required is { Count: > 0 })
+                // A rewrite that keeps its files' sequence number lets delete files through (ConflictsWithDeletes checks them).
+                if (f.Content != FileContent.Data && change.Required is { Count: > 0 } && change.AddedDataSequenceNumber is null)
                     throw new IcebergCommitConflictException($"Another writer added deletes to the table {name} while this change rewrote its files.");
                 if (f.Content != FileContent.Data && change.ConflictsWithDeletes?.Invoke(f) == true)
                     throw new IcebergCommitConflictException($"Another writer added deletes to the table {name} that may apply to rows this change "
