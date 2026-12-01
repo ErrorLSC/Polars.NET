@@ -43,7 +43,7 @@ internal static class PathTables
         NativeBufferWriter json = MetadataJson.Create(table);
         try
         {
-            return new PathTable(MetadataParser.Parse(json.WrittenSpan), 0, json);
+            return new PathTable(MetadataParser.Parse(json.WrittenSpan), 0, json, null);
         }
         catch
         {
@@ -83,7 +83,17 @@ internal static class PathTables
         DualMode.Sync(LoadAsync(fileSystem, location, async: false, default));
 
     /// <inheritdoc cref="Load"/>
-    public static async ValueTask<PathTable?> LoadAsync(IFileSystem fileSystem, string location, bool async, CancellationToken cancellationToken)
+    public static ValueTask<PathTable?> LoadAsync(IFileSystem fileSystem, string location, bool async, CancellationToken cancellationToken) =>
+        LoadAsync(fileSystem, location, anyFormatVersion: false, async, cancellationToken);
+
+    /// <inheritdoc cref="Load"/>
+    /// <param name="fileSystem">The table's storage.</param>
+    /// <param name="location">Where the table was opened (its location in the metadata must be this one).</param>
+    /// <param name="anyFormatVersion">Whether a table of any format version this kernel reads is loaded (for commits that
+    /// change only what every version holds alike: snapshots removed, refs); else version 2 only.</param>
+    /// <param name="async">Whether to run asynchronously.</param>
+    /// <param name="cancellationToken">Cancels the load.</param>
+    public static async ValueTask<PathTable?> LoadAsync(IFileSystem fileSystem, string location, bool anyFormatVersion, bool async, CancellationToken cancellationToken)
     {
         TableMetadata metadata;
         string path;
@@ -95,7 +105,7 @@ internal static class PathTables
         {
             return null;
         }
-        if (metadata.FormatVersion != MetadataJson.FormatVersion)
+        if (metadata.FormatVersion != MetadataJson.FormatVersion && !anyFormatVersion)
             throw new IcebergException(metadata.FormatVersion < MetadataJson.FormatVersion
                 ? $"The table at {location} is of format version {metadata.FormatVersion}; this writer writes version 2 tables only. Upgrade it in "
                   + "place first (set its property format-version to 2, as Spark's ALTER TABLE ... SET TBLPROPERTIES ('format-version'='2') does: "
@@ -107,19 +117,27 @@ internal static class PathTables
         if (!SameLocation(metadata.Location, location))
             throw new IcebergException($"The table at {location} names its location '{metadata.Location}' in its metadata; a table is written where its "
                                        + "metadata says it is.");
-        return new PathTable(metadata, version, (await MetadataFiles.ReadAsync(fileSystem, path, async, cancellationToken).ConfigureAwait(false))!);
+        return new PathTable(metadata, version, (await MetadataFiles.ReadAsync(fileSystem, path, async, cancellationToken).ConfigureAwait(false))!, path);
     }
 
     /// <summary>Whether a metadata location names the directory a table was opened at (<c>file:</c> forms of a local path alike).</summary>
-    internal static bool SameLocation(string metadataLocation, string opened)
-    {
-        return Plain(metadataLocation) == Plain(opened);
+    internal static bool SameLocation(string metadataLocation, string opened) => Plain(metadataLocation) == Plain(opened);
 
-        static string Plain(string location)
-        {
-            string l = location.Trim().TrimEnd('/');
-            if (l.StartsWith("file:", StringComparison.Ordinal)) l = "/" + l["file:".Length..].TrimStart('/');
-            return l;
-        }
+    /// <summary>
+    /// A file's location relative to <paramref name="directory"/> (<c>file:</c> forms of a local path alike), as a store
+    /// rooted there names it; null when the file is not under it.
+    /// </summary>
+    internal static string? Relative(string file, string directory)
+    {
+        string f = Plain(file), d = Plain(directory);
+        return f.Length > d.Length + 1 && f.StartsWith(d, StringComparison.Ordinal) && f[d.Length] == '/' ? f[(d.Length + 1)..] : null;
+    }
+
+    /// <summary>A location without the <c>file:</c> scheme of a local one (Spark's and Java's form of a local path) and a trailing slash.</summary>
+    internal static string Plain(string location)
+    {
+        string l = location.Trim().TrimEnd('/');
+        if (l.StartsWith("file:", StringComparison.Ordinal)) l = "/" + l["file:".Length..].TrimStart('/');
+        return l;
     }
 }

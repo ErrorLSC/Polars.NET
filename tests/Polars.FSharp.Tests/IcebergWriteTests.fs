@@ -342,3 +342,26 @@ let ``MergeIceberg takes each row by the first clause that holds, with named col
     // A source row that would update a table row two source rows match is refused.
     use repeated = frame [ reading 2L "a"; reading 2L "b" ]
     Assert.Throws<IcebergException>(fun () -> repeated.MergeIceberg(table, [ "Id" ]).Execute()) |> ignore
+
+[<Fact>]
+let ``ExpireSnapshots keeps the newest snapshots, and orphan files are found and removed`` () =
+    use dir = new TempDirectory("iceberg-fs-maintenance-")
+    let table = dir.Path
+    for i in 1L .. 3L do
+        use rows = frame [ reading i "eu" ]
+        rows.WriteIceberg(table)
+
+    Iceberg.ExpireSnapshots(table, olderThan = TimeSpan.Zero, retainLast = 2)
+    Assert.Equal<string list>([ "append"; "append" ], operations table)
+    Iceberg.ExpireSnapshotsAsync(table, olderThan = TimeSpan.Zero, retainLast = 1).GetAwaiter().GetResult()
+    Assert.Equal<string list>([ "append" ], operations table)
+    Assert.Equal<(int64 * string) list>([ 1L, "eu"; 2L, "eu"; 3L, "eu" ], rowsOf table)
+
+    let stray = System.IO.Path.Combine(table, "data", "stray.parquet")
+    System.IO.File.WriteAllText(stray, "x")
+    System.IO.File.SetLastWriteTimeUtc(stray, DateTime.UtcNow.AddDays -4.0)
+    Assert.Equal<string list>([ stray ], Iceberg.FindOrphanFiles(table))
+    Iceberg.RemoveOrphanFilesAsync(table).GetAwaiter().GetResult()
+    Assert.False(System.IO.File.Exists stray)
+    Assert.Empty(Iceberg.FindOrphanFiles(table, olderThan = TimeSpan.FromDays 1.0))
+    Assert.Throws<ArgumentOutOfRangeException>(fun () -> Iceberg.RemoveOrphanFiles(table, olderThan = TimeSpan.FromHours 2.0)) |> ignore

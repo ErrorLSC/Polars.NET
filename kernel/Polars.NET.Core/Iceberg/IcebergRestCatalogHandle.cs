@@ -436,6 +436,67 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         }
     }
 
+    /// <summary>
+    /// Expires the snapshots of a table of the catalog that no branch or tag keeps and deletes the files only they reached,
+    /// as <see cref="IcebergMaintenance.ExpireSnapshots"/> does at a path (the commit through the catalog).
+    /// </summary>
+    /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
+    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is false, the commit failed, or files could not be deleted.</exception>
+    /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
+    internal async ValueTask ExpireSnapshotsAsync(string[] ns, string table, TimeSpan? olderThan, int? retainLast, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken) =>
+        await ExpiredAsync(ns, table, olderThan, retainLast, cloud, async, cancellationToken).ConfigureAwait(false);
+
+    /// <inheritdoc cref="ExpireSnapshotsAsync"/>
+    /// <returns>What was removed (for tests).</returns>
+    internal async ValueTask<Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.ExpiredSnapshots> ExpiredAsync(string[] ns, string table, TimeSpan? olderThan,
+        int? retainLast, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+    {
+        try
+        {
+            IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
+            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+            using var target = new RestTarget(_client, ns, table, loaded);
+            return await IcebergMaintenance.ExpireAsync(t, target, olderThan, retainLast, async, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (Denied(e))
+        {
+            throw WritesDenied(ns, table, e);
+        }
+    }
+
+    /// <summary>
+    /// Finds (and with <paramref name="remove"/> deletes) the orphan files of a table of the catalog, as
+    /// <see cref="IcebergMaintenance.FindOrphanFiles"/> finds them at a path: listed with the credentials the catalog vends.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="olderThan"/> is less than 24 hours.</exception>
+    /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
+    /// <exception cref="IcebergException">The table's <c>gc.enabled</c> is false, its files are not where its metadata says,
+    /// the storage refused to list or delete them, or orphan files could not be deleted.</exception>
+    /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
+    internal ValueTask<List<string>> OrphanFilesAsync(string[] ns, string table, TimeSpan? olderThan, bool remove, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken) =>
+        OrphanFilesOfAgeAsync(ns, table, Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.OrphanFiles.Checked(olderThan), remove, cloud, async, cancellationToken);
+
+    /// <summary>As <see cref="OrphanFilesAsync"/>, files older than <paramref name="age"/>, any age (for tests on stores whose files cannot be made old).</summary>
+    internal async ValueTask<List<string>> OrphanFilesOfAgeAsync(string[] ns, string table, TimeSpan age, bool remove, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
+            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+            string metadataFile = loaded.MetadataLocation ?? throw new IcebergException($"The catalog sent {loaded.Name} without its metadata file.");
+            return await IcebergMaintenance.OrphansAsync(t, loaded.Metadata, loaded.Name, metadataFile, age, remove, async, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (Denied(e))
+        {
+            throw new IcebergException($"The storage refused to list or delete the files of {string.Join('.', ns)}.{table} with the credentials the catalog "
+                                       + $"vended ({e.Message}): removing orphan files lists the table's location and deletes files in it, which those "
+                                       + "credentials do not allow. Ask for the privilege to write the table's data.", e);
+        }
+    }
+
     /// <summary>The snapshots of a table of the catalog, as <see cref="IcebergKernelDetail.Snapshots(string, CloudArgs?)"/> lists them.</summary>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
     public DataFrameHandle Snapshots(string[] ns, string table) => DualMode.Sync(SnapshotsAsync(ns, table, async: false, default));

@@ -317,6 +317,110 @@ public static class Iceberg
         new(await IcebergKernelDetail.SnapshotsAsync(location, CloudOptions.ToCloudArgs(cloudOptions), async,
             cancellationToken).ConfigureAwait(false));
 
+    /// <summary>
+    /// Expires the old snapshots of an Apache Iceberg table at a path and deletes the files only they reached, as Spark's
+    /// <c>expire_snapshots</c> procedure does: the snapshots no branch or tag keeps go in one commit, then their manifest
+    /// lists, the manifests and data and delete files no kept snapshot reaches, and their statistics files are deleted.
+    /// <para>
+    /// Each branch keeps its newest snapshot, its newest <paramref name="retainLast"/> ones, and those younger than
+    /// <paramref name="olderThan"/>; a branch's own retention settings win over these (as Spark's). With neither given,
+    /// the table's say: <c>history.expire.max-snapshot-age-ms</c> (five days) and
+    /// <c>history.expire.min-snapshots-to-keep</c> (one). Tags keep their snapshots; branches and tags older than their
+    /// <c>max-ref-age-ms</c> (else <c>history.expire.max-ref-age-ms</c>) are removed, never <c>main</c>; snapshots no
+    /// branch or tag reaches go once older than <paramref name="olderThan"/>. Time travel to an expired snapshot is no
+    /// longer possible. When nothing expires, nothing is committed. Tables of format versions 1 to 3.
+    /// </para>
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="olderThan">The age past which snapshots expire; null for the table's setting (five days by default).</param>
+    /// <param name="retainLast">The fewest snapshots each branch keeps (1 or more); null for the table's setting (one by default).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="retainLast"/> is less than 1, or <paramref name="olderThan"/> is negative.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table's <c>gc.enabled</c> is false (its
+    /// files may be other tables' too), the commit failed, or files of the expired snapshots could not be deleted (the
+    /// snapshots are expired; those files are orphan files then).</exception>
+    /// <example>
+    /// <code>
+    /// Iceberg.ExpireSnapshots(location, olderThan: TimeSpan.FromDays(7), retainLast: 10);
+    /// </code>
+    /// </example>
+    public static void ExpireSnapshots(string location, TimeSpan? olderThan = null, int? retainLast = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(ExpireSnapshotsCore(location, olderThan, retainLast, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="ExpireSnapshots(string, TimeSpan?, int?, CloudOptions?)"/>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="olderThan">The age past which snapshots expire; null for the table's setting (five days by default).</param>
+    /// <param name="retainLast">The fewest snapshots each branch keeps (1 or more); null for the table's setting (one by default).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled (the files are then deleted).</param>
+    public static Task ExpireSnapshotsAsync(string location, TimeSpan? olderThan = null, int? retainLast = null, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        ExpireSnapshotsCore(location, olderThan, retainLast, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask ExpireSnapshotsCore(string location, TimeSpan? olderThan, int? retainLast, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken) =>
+        await IcebergMaintenance.ExpireSnapshotsAsync(location, olderThan, retainLast, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken)
+            .ConfigureAwait(false);
+
+    /// <summary>
+    /// The orphan files of an Apache Iceberg table at a path, as Spark's <c>remove_orphan_files</c> procedure finds them
+    /// (its dry run): the files under the table's location that no metadata of the table reaches (left by failed or
+    /// cancelled writes, or by other tools) and that are older than <paramref name="olderThan"/>, by their full locations.
+    /// <para>
+    /// Only the table's location is searched (a <c>write.data.path</c> elsewhere may hold other tables' files too); hidden
+    /// files and directories (names starting with <c>_</c> or <c>.</c>) are passed over. Nothing is deleted.
+    /// </para>
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="olderThan">The age a file must pass, 24 hours at least (a younger file may be a write's still
+    /// running); null for three days.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="olderThan"/> is less than 24 hours.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table's <c>gc.enabled</c> is false, or a
+    /// file its metadata reaches lies in another bucket or account at the same path.</exception>
+    public static List<string> FindOrphanFiles(string location, TimeSpan? olderThan = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(OrphanFilesCore(location, olderThan, remove: false, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="FindOrphanFiles(string, TimeSpan?, CloudOptions?)"/>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="olderThan">The age a file must pass, 24 hours at least; null for three days.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the search.</param>
+    public static Task<List<string>> FindOrphanFilesAsync(string location, TimeSpan? olderThan = null, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        OrphanFilesCore(location, olderThan, remove: false, cloudOptions, async: true, cancellationToken).AsTask();
+
+    /// <summary>
+    /// Removes the orphan files of an Apache Iceberg table at a path (those <see cref="FindOrphanFiles"/> finds), as
+    /// Spark's <c>remove_orphan_files</c> procedure does.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="olderThan">The age a file must pass, 24 hours at least (a younger file may be a write's still
+    /// running); null for three days.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="olderThan"/> is less than 24 hours.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table's <c>gc.enabled</c> is false, a
+    /// file its metadata reaches lies in another bucket or account at the same path, or orphan files could not be deleted.</exception>
+    public static void RemoveOrphanFiles(string location, TimeSpan? olderThan = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(OrphanFilesCore(location, olderThan, remove: true, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="RemoveOrphanFiles(string, TimeSpan?, CloudOptions?)"/>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="olderThan">The age a file must pass, 24 hours at least; null for three days.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the removal (the files removed so far stay removed: each was an orphan).</param>
+    public static Task RemoveOrphanFilesAsync(string location, TimeSpan? olderThan = null, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        OrphanFilesCore(location, olderThan, remove: true, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static ValueTask<List<string>> OrphanFilesCore(string location, TimeSpan? olderThan, bool remove, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken) => remove
+        ? IcebergMaintenance.RemoveOrphanFilesAsync(location, olderThan, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken)
+        : IcebergMaintenance.FindOrphanFilesAsync(location, olderThan, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken);
+
     /// <summary>A partition field's transform as the spec writes it (<c>bucket[16]</c>).</summary>
     internal static string TransformText(IcebergPartitionField field) => field.Transform switch
     {

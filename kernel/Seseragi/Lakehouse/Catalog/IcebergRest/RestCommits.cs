@@ -7,9 +7,10 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 namespace Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
 
 /// <summary>
-/// A table of an Iceberg REST catalog as a commit target: a snapshot is committed as Java's REST client commits one,
-/// requiring the table's UUID and <c>main</c> at the snapshot's parent (<c>assert-table-uuid</c>,
-/// <c>assert-ref-snapshot-id</c>), adding the snapshot and moving <c>main</c> to it; a failed requirement (409) is
+/// A table of an Iceberg REST catalog as a commit target: a change is committed as Java's REST client commits one,
+/// requiring the table's UUID and each ref the change was made for at its snapshot (<c>assert-table-uuid</c>,
+/// <c>assert-ref-snapshot-id</c>: for a snapshot, <c>main</c> at its parent), then its updates (a snapshot added and
+/// <c>main</c> moved to it; refs removed, snapshots removed with their statistics); a failed requirement (409) is
 /// another writer's commit first, and the table is loaded again.
 /// </summary>
 internal sealed class RestTarget(IcebergRestClient client, string[] ns, string table, IcebergRestTable loaded) : ICommitTarget
@@ -21,7 +22,7 @@ internal sealed class RestTarget(IcebergRestClient client, string[] ns, string t
 
     public TableMetadata Metadata => Current.Metadata;
 
-    public async ValueTask<bool> TryCommitAsync(Snapshot snapshot, bool async)
+    public async ValueTask<bool> TryCommitAsync(TableChange change, bool async)
     {
         TableMetadata m = Current.Metadata;
         IcebergRestTable? committed = await client.CommitTableAsync(ns, table, w =>
@@ -33,13 +34,16 @@ internal sealed class RestTarget(IcebergRestClient client, string[] ns, string t
                 w.WriteString("uuid", uuid);
                 w.WriteEndObject();
             }
-            w.WriteStartObject();
-            w.WriteString("type", "assert-ref-snapshot-id");
-            w.WriteString("ref", "main");
-            if (m.CurrentSnapshotId is long parent) w.WriteNumber("snapshot-id", parent);
-            else w.WriteNull("snapshot-id");
-            w.WriteEndObject();
-        }, w => RestUpdates.Snapshot(w, snapshot), async, CancellationToken.None).ConfigureAwait(false);
+            foreach (RefRequirement required in change.Requirements)
+            {
+                w.WriteStartObject();
+                w.WriteString("type", "assert-ref-snapshot-id");
+                w.WriteString("ref", required.Ref);
+                if (required.SnapshotId is long id) w.WriteNumber("snapshot-id", id);
+                else w.WriteNull("snapshot-id");
+                w.WriteEndObject();
+            }
+        }, w => RestUpdates.Write(w, change, m), async, CancellationToken.None).ConfigureAwait(false);
         if (committed is null) return false;
         Current = committed;
         return true;
@@ -75,8 +79,11 @@ internal sealed class StagedTarget(IcebergRestClient client, string[] ns, string
     public ValueTask CommitCreateAsync(bool async) => CommitAsync(null, async);
 
     /// <exception cref="IcebergException">Another writer made a table of the name meanwhile.</exception>
-    public async ValueTask<bool> TryCommitAsync(Snapshot snapshot, bool async)
+    /// <exception cref="InvalidOperationException">The change is not one snapshot (a staged table is made by its first).</exception>
+    public async ValueTask<bool> TryCommitAsync(TableChange change, bool async)
     {
+        if (change.Updates is not [TableUpdate.AddSnapshot { Snapshot: var snapshot }])
+            throw new InvalidOperationException("A staged table is made by a snapshot alone.");
         await CommitAsync(snapshot, async).ConfigureAwait(false);
         return true;
     }
@@ -141,9 +148,52 @@ internal sealed class StagedTarget(IcebergRestClient client, string[] ns, string
     }
 }
 
-/// <summary>The updates of a commit that adds a snapshot and moves <c>main</c> to it.</summary>
+/// <summary>The updates of a commit, as Java's REST client sends them.</summary>
 internal static class RestUpdates
 {
+    /// <summary>
+    /// The updates of <paramref name="change"/> made on <paramref name="m"/>: as Java's client expires snapshots, the refs
+    /// removed, then each snapshot removed by itself, then the statistics files of those that had them.
+    /// </summary>
+    public static void Write(Utf8JsonWriter w, TableChange change, TableMetadata m)
+    {
+        foreach (TableUpdate update in change.Updates)
+        {
+            switch (update)
+            {
+                case TableUpdate.AddSnapshot added:
+                    Snapshot(w, added.Snapshot);
+                    break;
+                case TableUpdate.RemoveRef removed:
+                    w.WriteStartObject();
+                    w.WriteString("action", "remove-snapshot-ref");
+                    w.WriteString("ref-name", removed.Name);
+                    w.WriteEndObject();
+                    break;
+                case TableUpdate.RemoveSnapshots removed:
+                    foreach (long id in removed.SnapshotIds)
+                    {
+                        w.WriteStartObject();
+                        w.WriteString("action", "remove-snapshots");
+                        w.WriteStartArray("snapshot-ids");
+                        w.WriteNumberValue(id);
+                        w.WriteEndArray();
+                        w.WriteEndObject();
+                    }
+                    foreach (StatisticsFile stats in m.Statistics.Where(s => removed.SnapshotIds.Contains(s.SnapshotId)).OrderBy(static s => s.Partition))
+                    {
+                        w.WriteStartObject();
+                        w.WriteString("action", stats.Partition ? "remove-partition-statistics" : "remove-statistics");
+                        w.WriteNumber("snapshot-id", stats.SnapshotId);
+                        w.WriteEndObject();
+                    }
+                    break;
+                default:
+                    throw new InvalidOperationException($"The update {update.GetType().Name} is not one a REST commit sends.");
+            }
+        }
+    }
+
     public static void Snapshot(Utf8JsonWriter w, Snapshot snapshot)
     {
         w.WriteStartObject();

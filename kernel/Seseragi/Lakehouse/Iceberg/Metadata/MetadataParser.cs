@@ -16,7 +16,8 @@ internal static class MetadataParser
     private static readonly byte[][] TopNames = JsonFields.Names(
         "format-version", "table-uuid", "location", "last-sequence-number", "last-updated-ms", "last-column-id", "schema", "schemas",
         "current-schema-id", "partition-spec", "partition-specs", "default-spec-id", "last-partition-id", "properties", "current-snapshot-id",
-        "snapshots", "snapshot-log", "metadata-log", "sort-orders", "default-sort-order-id", "refs", "next-row-id");
+        "snapshots", "snapshot-log", "metadata-log", "sort-orders", "default-sort-order-id", "refs", "next-row-id",
+        "statistics", "partition-statistics");
 
     /// <summary>The metadata in <paramref name="json"/> (UTF-8).</summary>
     /// <exception cref="IcebergException">The text is not valid table metadata, or of a format version this kernel does not read.</exception>
@@ -85,6 +86,7 @@ internal static class MetadataParser
             DefaultSortOrderId = JsonFields.Int32(s, f[19], "default-sort-order-id") ?? 0,
             Refs = refs,
             NextRowId = JsonFields.Int64(s, f[21], "next-row-id"),
+            Statistics = [.. Statistics(s, f[22], "statistics", false), .. Statistics(s, f[23], "partition-statistics", true)],
         };
     }
 
@@ -335,6 +337,27 @@ internal static class MetadataParser
         return new SnapshotRef(name, JsonFields.Int64(s, f[0], $"the snapshot of {at}") ?? throw new FormatException($"The {at} has no snapshot-id."),
             type == "tag", JsonFields.Int32(s, f[2], "min-snapshots-to-keep"), JsonFields.Int64(s, f[3], "max-snapshot-age-ms"),
             JsonFields.Int64(s, f[4], "max-ref-age-ms"));
+    }
+
+    private static readonly byte[][] StatisticsNames = JsonFields.Names("snapshot-id", "statistics-path");
+
+    /// <summary>The statistics files of a member (<c>statistics</c> or <c>partition-statistics</c>): what names them.</summary>
+    private static StatisticsFile[] Statistics(ReadOnlySpan<byte> s, JsonSlot slot, string member, bool partition)
+    {
+        if (!slot.HasValue) return [];
+        JsonSlot[] items = JsonFields.Items(s, slot, member);
+        var files = new StatisticsFile[items.Length];
+        Span<JsonSlot> f = stackalloc JsonSlot[StatisticsNames.Length];
+        for (int i = 0; i < items.Length; i++)
+        {
+            f.Clear();
+            JsonFields.Collect(s, items[i], StatisticsNames, f, $"An entry of {member}");
+            files[i] = new StatisticsFile(
+                JsonFields.Int64(s, f[0], "a statistics snapshot id") ?? throw new FormatException($"An entry of {member} has no snapshot-id."),
+                JsonFields.String(s, f[1], "a statistics path") ?? throw new FormatException($"An entry of {member} has no statistics-path."),
+                partition);
+        }
+        return files;
     }
 
     private static readonly byte[][] LogNames = JsonFields.Names("timestamp-ms", "snapshot-id", "metadata-file");

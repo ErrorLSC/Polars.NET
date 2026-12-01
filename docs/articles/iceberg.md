@@ -2,7 +2,7 @@
 
 [Apache Iceberg](https://iceberg.apache.org/) is an open table format: a table is a tree of metadata files (`metadata/vN.metadata.json`, manifest lists, Avro manifests) over Parquet data files, with snapshots, partitioning that readers prune by, row-level deletes and catalogs that keep track of the tables.
 
-**Polars.NET reads and writes Iceberg tables in managed code** (the Seseragi kernel), with no JVM and no Python: it plans each scan from the metadata and manifests, reads the data files with its own Parquet and Avro readers, and writes data files, manifests and metadata itself. Its behaviour is checked against Apache Spark 4.1 with Iceberg 1.12 and against pyiceberg 0.12 in both directions: tables either one writes, the other reads and writes. Tables are read from a path (as Iceberg's Hadoop tables keep them) or through a catalog that serves the [Iceberg REST catalog API](#_7-rest-catalogs).
+**Polars.NET reads and writes Iceberg tables in managed code** (the Seseragi kernel), with no JVM and no Python: it plans each scan from the metadata and manifests, reads the data files with its own Parquet and Avro readers, and writes data files, manifests and metadata itself. Its behaviour is checked against Apache Spark 4.1 with Iceberg 1.12 and against pyiceberg 0.12 in both directions: tables either one writes, the other reads and writes. Tables are read from a path (as Iceberg's Hadoop tables keep them) or through a catalog that serves the [Iceberg REST catalog API](#_9-rest-catalogs).
 
 * **Reading** (format versions 1 to 3): Parquet and Avro data files (a table may have both), columns matched by field id (through the table's name mapping for files written without ids), schema evolution, position deletes, deletion vectors and equality deletes applied, a column a file lacks read as its initial default.
 * **Writing** (format version 2): appends, overwrites (whole table, by a predicate, by partition), deletes, updates and merges (copy-on-write, or merge-on-read with position delete files), each one snapshot, with the partition transforms of the spec and the column metrics readers prune by.
@@ -385,15 +385,60 @@ printfn "%A rows in %A files, partitioned by %A" detail.NumRecords detail.NumFil
 
 ---
 
-## 6. Concurrency
+## 6. Table Maintenance
+
+Every commit adds a snapshot, and the files of old snapshots stay for time travel. `Iceberg.ExpireSnapshots` removes the snapshots no branch or tag keeps any longer, in one commit, then deletes the files only they reached: their manifest lists, the manifests and the data and delete files no kept snapshot reaches, and their statistics files. It keeps what Spark's `expire_snapshots` procedure keeps:
+
+* Each branch keeps its newest snapshot, its newest `retainLast` snapshots and those younger than `olderThan`. A branch's own retention settings (`WITH SNAPSHOT RETENTION`) win over these. With neither given, the table's properties say: `history.expire.max-snapshot-age-ms` (five days) and `history.expire.min-snapshots-to-keep` (one).
+* Each tag keeps its snapshot. A branch or tag older than its `max-ref-age-ms` (else the table's `history.expire.max-ref-age-ms`) is removed; `main` never is.
+* A snapshot no branch or tag reaches (a rolled-back one, a dropped branch's) goes once it is older than `olderThan`.
+
+When nothing expires, nothing is committed. Time travel to an expired snapshot is no longer possible. A table whose `gc.enabled` is `false` is refused (its files may be other tables' too), as Spark refuses it.
+
+`Iceberg.FindOrphanFiles` lists the files under the table's location that no metadata of the table reaches (left by failed writes or other tools), older than `olderThan`: three days unless given, 24 hours at least, since a younger file may belong to a write that is still running. `Iceberg.RemoveOrphanFiles` deletes them, as Spark's `remove_orphan_files` does. Only the table's location is searched (a `write.data.path` elsewhere may hold other tables' files), and hidden files and directories (names starting with `_` or `.`) are passed over.
+
+A table with `write.metadata.delete-after-commit.enabled` keeps only the newest `write.metadata.previous-versions-max` metadata files: each commit deletes those its metadata log leaves out. Expiry and orphan removal work on tables of format versions 1 to 3; a REST catalog's tables are maintained the same way (`catalog.ExpireSnapshots(ns, table, ...)`), with the credentials the catalog vends.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+
+// Keep a week of history, and at least the newest ten snapshots of each branch.
+Iceberg.ExpireSnapshots("./lake/readings", olderThan: TimeSpan.FromDays(7), retainLast: 10);
+
+List<string> orphans = Iceberg.FindOrphanFiles("./lake/readings");
+Console.WriteLine($"{orphans.Count} orphan files");
+Iceberg.RemoveOrphanFiles("./lake/readings");
+```
+
+```fsharp [F# (Pipeline)]
+open System
+open Polars.FSharp
+
+// Keep a week of history, and at least the newest ten snapshots of each branch.
+Iceberg.ExpireSnapshots("./lake/readings", olderThan = TimeSpan.FromDays 7.0, retainLast = 10)
+
+let orphans = Iceberg.FindOrphanFiles "./lake/readings"
+printfn "%d orphan files" orphans.Length
+Iceberg.RemoveOrphanFiles "./lake/readings"
+```
+
+:::
+
+An expiry can be cancelled until its commit is sent; the files are then deleted whatever the token says. Deletion is tried for every file: files that cannot be deleted (the storage refuses) are told in an error after the commit, and are orphan files from then on.
+
+---
+
+## 7. Concurrency
 
 A commit writes the next `metadata/vN.metadata.json` only if no other writer wrote it first (put-if-absent). A commit another writer beat is made again on the table as it is then, within the table's `commit.retry.*` settings. An overwrite or delete whose files the other writer removed, or (with serializable isolation, `write.delete.isolation-level`'s default) to which it added files that may hold rows it matches, is made again from the start on the new snapshot; with `snapshot` isolation only the removed files are checked. Delete files another writer added to the same data files do not conflict with a merge-on-read delete: both commit, and every row either deletes stays deleted. A merge-on-read update or merge is stricter, as Spark's: delete files another writer added in partitions it may change, or a delete file it replaces that another writer removed, make it again too (a row it rewrites might have been deleted meanwhile).
 
 ---
 
-## 7. Asynchronous operations
+## 8. Asynchronous operations
 
-The writes, deletes, updates and merges have asynchronous forms (`WriteIcebergAsync`, `SinkIcebergAsync`, `Iceberg.DeleteAsync`, `Iceberg.UpdateAsync`, a merge builder's `ExecuteAsync`, `Iceberg.CreateTableAsync`), as do the reads of the metadata (`Iceberg.DetailAsync`, `Iceberg.SnapshotsAsync`, `LazyFrame.ScanIcebergAsync`, which make the frame) and every operation of a REST catalog (`ListNamespacesAsync`, `CreateTableAsync`, `ScanTableAsync`, `WriteTableAsync`, `DeleteAsync`, ...). They return a `Task` (F#: `Task`, with an optional `cancellationToken`).
+The writes, deletes, updates and merges have asynchronous forms (`WriteIcebergAsync`, `SinkIcebergAsync`, `Iceberg.DeleteAsync`, `Iceberg.UpdateAsync`, a merge builder's `ExecuteAsync`, `Iceberg.CreateTableAsync`, `Iceberg.ExpireSnapshotsAsync`, `Iceberg.FindOrphanFilesAsync`, `Iceberg.RemoveOrphanFilesAsync`), as do the reads of the metadata (`Iceberg.DetailAsync`, `Iceberg.SnapshotsAsync`, `LazyFrame.ScanIcebergAsync`, which make the frame) and every operation of a REST catalog (`ListNamespacesAsync`, `CreateTableAsync`, `ScanTableAsync`, `WriteTableAsync`, `DeleteAsync`, ...). They return a `Task` (F#: `Task`, with an optional `cancellationToken`).
 
 An asynchronous operation awaits the metadata, the catalog, the uploads and the commit, and runs the engine's part (the queries that compute the rows and stream them into data files, and the position delete files it writes) on a thread of its own: the calling thread is free while it runs. A cancellation is honoured until the commit is sent: the engine stops at its next batch and the files written are deleted, so the table is left as it was. A write that would have made a table makes none, as Spark's `CREATE TABLE AS SELECT` that fails: a table at a path is made by the commit of its first rows (its first metadata file holds their snapshot), one in a REST catalog is staged and made by that commit (a catalog that makes it at once drops it again). Once sent, a commit is not cancelled.
 
@@ -429,7 +474,7 @@ A scan made asynchronously reads the schema of the table's first data file block
 
 ---
 
-## 8. REST Catalogs
+## 9. REST Catalogs
 
 `IcebergRestCatalog` works with catalogs that serve the Iceberg REST catalog API (it is checked against Apache Polaris and Apache Iceberg's REST fixture). It covers the catalog's namespaces and tables, and it scans and writes tables with the storage settings and credentials the catalog vends. Vended credentials are renewed before they expire. A catalog that plans the scans of a table itself (`scan-planning-mode` `server`) is asked to: scans, and the deletes, updates and merges of the table, send it the snapshot and the filter (the part an Iceberg expression can carry; the rest is applied to the rows read) and read the files it plans with their delete files, waiting while it plans asynchronously and fetching its plan in parts as it hands them out; credentials it vends with a plan read the files. A catalog that restricts reads (`read-restrictions`) is refused. Namespaces are given by their levels (`["sales"]`, `["sales", "eu"]`).
 

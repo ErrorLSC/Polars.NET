@@ -521,7 +521,7 @@ public static class IcebergKernelWrite
     }
 
     /// <summary>The table's storage, its location as the metadata names it (a local table by its full path) and the cloud settings.</summary>
-    private static IcebergTableFiles Open(string location, CloudArgs? cloud)
+    internal static IcebergTableFiles Open(string location, CloudArgs? cloud)
     {
         (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());
         if (metadataFile is not null)

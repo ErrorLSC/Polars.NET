@@ -213,4 +213,38 @@ public class IcebergMultiBucketTests(MinioFixture minio) : IClassFixture<MinioFi
         using (DataFrame read = DataFrame.ReadDelta(source, cloudOptions: Options()))
             Assert.Equal(3, read.Height);
     }
+
+    [Fact]
+    public async Task Expiry_and_orphan_files_of_a_table_in_a_bucket_go_through_the_store()
+    {
+        string bucket = NewBucket();
+        string location = $"s3://{bucket}/t";
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x")])) rows.WriteIceberg(location, cloudOptions: Options());
+        using (DataFrame rows = DataFrame.From<Row>([new(2, "b", "x")])) rows.WriteIceberg(location, cloudOptions: Options());
+        using (DataFrame rows = DataFrame.From<Row>([new(3, "c", "y")])) rows.WriteIceberg(location, IcebergSaveMode.Overwrite, cloudOptions: Options());
+        using AmazonS3Client s3 = S3();
+        async Task<string[]> Keys() =>
+            [.. ((await s3.ListObjectsV2Async(new ListObjectsV2Request { BucketName = bucket, Prefix = "t/" })).S3Objects ?? []).Select(static o => o.Key).Order(StringComparer.Ordinal)];
+        string[] before = await Keys();
+
+        await IcebergTables.ExpireSnapshotsAsync(location, TimeSpan.Zero, 1, Options());
+
+        string[] gone = [.. before.Except(await Keys())];
+        Assert.Equal(2, gone.Count(static k => k.Contains("/snap-", StringComparison.Ordinal)));
+        Assert.Equal(2, gone.Count(static k => k.StartsWith("t/data/", StringComparison.Ordinal))); // the overwritten rows' files
+        using (DataFrame read = DataFrame.ReadIceberg(location, cloudOptions: Options())) Assert.Equal([3L], read["id"].ToArray<long>());
+
+        // Objects in a bucket cannot be made old: files of any age, through the kernel's unchecked entry.
+        await s3.PutObjectAsync(new PutObjectRequest { BucketName = bucket, Key = "t/data/part=x/stray.parquet", ContentBody = "x" });
+        await s3.PutObjectAsync(new PutObjectRequest { BucketName = bucket, Key = "t/data/_temporary/x", ContentBody = "x" });
+        Assert.Empty(IcebergTables.FindOrphanFiles(location, cloudOptions: Options())); // all young
+        var cloud = CloudOptions.ToCloudArgs(Options());
+        Assert.Equal([$"{location}/data/part=x/stray.parquet"],
+            await Polars.NET.Core.Iceberg.IcebergMaintenance.OrphansOfAgeAsync(location, TimeSpan.Zero, cloud, remove: false, async: true, default));
+        await Polars.NET.Core.Iceberg.IcebergMaintenance.OrphansOfAgeAsync(location, TimeSpan.Zero, cloud, remove: true, async: false, default);
+        string[] after = await Keys();
+        Assert.DoesNotContain("t/data/part=x/stray.parquet", after);
+        Assert.Contains("t/data/_temporary/x", after);
+        using (DataFrame read = DataFrame.ReadIceberg(location, cloudOptions: Options())) Assert.Equal([3L], read["id"].ToArray<long>());
+    }
 }

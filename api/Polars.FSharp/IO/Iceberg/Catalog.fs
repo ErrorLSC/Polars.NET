@@ -302,6 +302,95 @@ type Iceberg =
         }
 
     /// <summary>
+    /// Expires the old snapshots of an Apache Iceberg table at a path and deletes the files only they reached, as Spark's
+    /// <c>expire_snapshots</c> procedure does: each branch keeps its newest snapshot, its newest <c>retainLast</c> ones and
+    /// those younger than <c>olderThan</c> (a branch's own retention settings win; with neither given, the table's
+    /// <c>history.expire.*</c> say: five days, one snapshot); tags keep their snapshots; refs past their
+    /// <c>max-ref-age-ms</c> go, never main. When nothing expires, nothing is committed. Tables of format versions 1 to 3.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="olderThan">The age past which snapshots expire (default: the table's setting).</param>
+    /// <param name="retainLast">The fewest snapshots each branch keeps, 1 or more (default: the table's setting).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    static member ExpireSnapshots(location: string, ?olderThan: TimeSpan, ?retainLast: int, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.ExpireSnapshotsCore(false, CancellationToken.None, location, ?olderThan = olderThan, ?retainLast = retainLast, ?cloudOptions = cloudOptions)
+            .GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Expires the old snapshots of an Apache Iceberg table at a path and deletes the files only they reached, as Spark's
+    /// <c>expire_snapshots</c> procedure does: each branch keeps its newest snapshot, its newest <c>retainLast</c> ones and
+    /// those younger than <c>olderThan</c> (a branch's own retention settings win; with neither given, the table's
+    /// <c>history.expire.*</c> say: five days, one snapshot); tags keep their snapshots; refs past their
+    /// <c>max-ref-age-ms</c> go, never main. When nothing expires, nothing is committed. Tables of format versions 1 to 3.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="olderThan">The age past which snapshots expire (default: the table's setting).</param>
+    /// <param name="retainLast">The fewest snapshots each branch keeps, 1 or more (default: the table's setting).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member ExpireSnapshotsAsync(location: string, ?olderThan: TimeSpan, ?retainLast: int, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.ExpireSnapshotsCore(true, defaultArg cancellationToken CancellationToken.None, location, ?olderThan = olderThan, ?retainLast = retainLast,
+            ?cloudOptions = cloudOptions)
+
+    static member internal ExpireSnapshotsCore(async: bool, cancellationToken: CancellationToken, location: string, ?olderThan: TimeSpan, ?retainLast: int,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            do! IcebergMaintenance.ExpireSnapshotsAsync(location, Option.toNullable olderThan, Option.toNullable retainLast, CloudOptions.ToCloudArgs cloudOptions,
+                    async = async, cancellationToken = cancellationToken)
+        }
+
+    /// <summary>
+    /// The orphan files of an Apache Iceberg table at a path, as Spark's <c>remove_orphan_files</c> procedure finds them
+    /// (its dry run): the files under the table's location that no metadata reaches and older than <c>olderThan</c>, by
+    /// their full locations. Only the table's location is searched; hidden files and directories (names starting with
+    /// <c>_</c> or <c>.</c>) are passed over.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="olderThan">The age a file must pass, 24 hours at least (default: three days).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    static member FindOrphanFiles(location: string, ?olderThan: TimeSpan, ?cloudOptions: CloudOptions) : string list =
+        Iceberg.OrphanFilesCore(false, CancellationToken.None, location, false, ?olderThan = olderThan, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>
+    /// The orphan files of an Apache Iceberg table at a path, as Spark's <c>remove_orphan_files</c> procedure finds them
+    /// (its dry run): the files under the table's location that no metadata reaches and older than <c>olderThan</c>, by
+    /// their full locations. Only the table's location is searched; hidden files and directories (names starting with
+    /// <c>_</c> or <c>.</c>) are passed over.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="olderThan">The age a file must pass, 24 hours at least (default: three days).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the search (a removal: the files removed so far stay removed).</param>
+    static member FindOrphanFilesAsync(location: string, ?olderThan: TimeSpan, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.OrphanFilesCore(true, defaultArg cancellationToken CancellationToken.None, location, false, ?olderThan = olderThan, ?cloudOptions = cloudOptions)
+
+    /// <summary>Removes the orphan files of an Apache Iceberg table at a path (those Iceberg.FindOrphanFiles finds), as Spark's <c>remove_orphan_files</c> does.</summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="olderThan">The age a file must pass, 24 hours at least (default: three days).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    static member RemoveOrphanFiles(location: string, ?olderThan: TimeSpan, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.OrphanFilesCore(false, CancellationToken.None, location, true, ?olderThan = olderThan, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+        |> ignore
+
+    /// <summary>Removes the orphan files of an Apache Iceberg table at a path (those Iceberg.FindOrphanFiles finds), as Spark's <c>remove_orphan_files</c> does.</summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="olderThan">The age a file must pass, 24 hours at least (default: three days).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the search (a removal: the files removed so far stay removed).</param>
+    static member RemoveOrphanFilesAsync(location: string, ?olderThan: TimeSpan, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) : Task =
+        Iceberg.OrphanFilesCore(true, defaultArg cancellationToken CancellationToken.None, location, true, ?olderThan = olderThan, ?cloudOptions = cloudOptions)
+
+    static member internal OrphanFilesCore(async: bool, cancellationToken: CancellationToken, location: string, remove: bool, ?olderThan: TimeSpan,
+        ?cloudOptions: CloudOptions) : Task<string list> =
+        task {
+            let args = CloudOptions.ToCloudArgs cloudOptions
+            let! files =
+                if remove then IcebergMaintenance.RemoveOrphanFilesAsync(location, Option.toNullable olderThan, args, async = async, cancellationToken = cancellationToken)
+                else IcebergMaintenance.FindOrphanFilesAsync(location, Option.toNullable olderThan, args, async = async, cancellationToken = cancellationToken)
+            return List.ofSeq files
+        }
+
+    /// <summary>
     /// The snapshots of an Apache Iceberg table, as Spark's <c>snapshots</c> metadata table lists them: one row each, in
     /// the order of the metadata, with <c>committed_at</c> (UTC), <c>snapshot_id</c>, <c>parent_id</c> (null for the
     /// first), <c>operation</c> (<c>append</c>, <c>overwrite</c>, <c>delete</c>, <c>replace</c>), <c>manifest_list</c>
@@ -785,6 +874,55 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
             let! __r1 = handle.DeleteAsync(ns, table, predicate.CloneHandle(), CloudOptions.ToCloudArgs cloudOptions, async = async,
                 cancellationToken = cancellationToken)
             return __r1
+        }
+
+    /// <summary>
+    /// Expires the old snapshots of a table of the catalog and deletes the files only they reached, as Iceberg.ExpireSnapshots
+    /// does at a path (the commit made through the catalog, the files deleted with the credentials it vends).
+    /// </summary>
+    member this.ExpireSnapshots(ns: string array, table: string, ?olderThan: TimeSpan, ?retainLast: int, ?cloudOptions: CloudOptions) : unit =
+        this.ExpireSnapshotsCore(false, CancellationToken.None, ns, table, ?olderThan = olderThan, ?retainLast = retainLast, ?cloudOptions = cloudOptions)
+            .GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Expires the old snapshots of a table of the catalog and deletes the files only they reached, as Iceberg.ExpireSnapshots
+    /// does at a path (the commit made through the catalog, the files deleted with the credentials it vends).
+    /// </summary>
+    member this.ExpireSnapshotsAsync(ns: string array, table: string, ?olderThan: TimeSpan, ?retainLast: int, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        this.ExpireSnapshotsCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, ?olderThan = olderThan, ?retainLast = retainLast,
+            ?cloudOptions = cloudOptions)
+
+    member internal this.ExpireSnapshotsCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string, ?olderThan: TimeSpan,
+        ?retainLast: int, ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            do! handle.ExpireSnapshotsAsync(ns, table, Option.toNullable olderThan, Option.toNullable retainLast, CloudOptions.ToCloudArgs cloudOptions,
+                    async = async, cancellationToken = cancellationToken)
+        }
+
+    /// <summary>The orphan files of a table of the catalog, as Iceberg.FindOrphanFiles finds them at a path (listed with the credentials the catalog vends).</summary>
+    member this.FindOrphanFiles(ns: string array, table: string, ?olderThan: TimeSpan, ?cloudOptions: CloudOptions) : string list =
+        this.OrphanFilesCore(false, CancellationToken.None, ns, table, false, ?olderThan = olderThan, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>The orphan files of a table of the catalog, as Iceberg.FindOrphanFiles finds them at a path (listed with the credentials the catalog vends).</summary>
+    member this.FindOrphanFilesAsync(ns: string array, table: string, ?olderThan: TimeSpan, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        this.OrphanFilesCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, false, ?olderThan = olderThan, ?cloudOptions = cloudOptions)
+
+    /// <summary>Removes the orphan files of a table of the catalog (those FindOrphanFiles finds), with the credentials the catalog vends.</summary>
+    member this.RemoveOrphanFiles(ns: string array, table: string, ?olderThan: TimeSpan, ?cloudOptions: CloudOptions) : unit =
+        this.OrphanFilesCore(false, CancellationToken.None, ns, table, true, ?olderThan = olderThan, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+        |> ignore
+
+    /// <summary>Removes the orphan files of a table of the catalog (those FindOrphanFiles finds), with the credentials the catalog vends.</summary>
+    member this.RemoveOrphanFilesAsync(ns: string array, table: string, ?olderThan: TimeSpan, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) : Task =
+        this.OrphanFilesCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, true, ?olderThan = olderThan, ?cloudOptions = cloudOptions)
+
+    member internal this.OrphanFilesCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string, remove: bool,
+        ?olderThan: TimeSpan, ?cloudOptions: CloudOptions) : Task<string list> =
+        task {
+            let! files = handle.OrphanFilesAsync(ns, table, Option.toNullable olderThan, remove, CloudOptions.ToCloudArgs cloudOptions, async = async,
+                            cancellationToken = cancellationToken)
+            return List.ofSeq files
         }
 
     /// <summary>The snapshots of a table of the catalog, as Iceberg.Snapshots lists them.</summary>

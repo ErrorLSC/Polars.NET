@@ -48,6 +48,17 @@ internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, 
         return ManagedStores.IsUrl(resolved) ? (Routing(), resolved) : (Files(locations), locations.Relative(location));
     }
 
+    /// <summary>
+    /// Where a file of the table (by its location as the metadata names it) is written or deleted: through the store of
+    /// its bucket when it is in one, else through the table's storage below its root; null for a local file outside it.
+    /// </summary>
+    public (IWritableFileSystem FileSystem, string Path)? Placing(string location, TableLocations locations)
+    {
+        string resolved = DeltaKernelScan.Combine(root, location);
+        if (ManagedStores.IsUrl(resolved)) return (Routing(), resolved);
+        return locations.SpansBuckets || PathTables.Relative(location, locations.Root) is not { } relative ? null : (Files(locations), relative);
+    }
+
     private RoutingFileSystem Routing()
     {
         if (!_others.TryGetValue("", out IWritableFileSystem? routing))

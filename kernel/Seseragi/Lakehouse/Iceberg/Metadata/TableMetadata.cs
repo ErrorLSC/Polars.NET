@@ -65,6 +65,12 @@ internal readonly record struct SnapshotLogEntry(long TimestampMs, long Snapshot
 /// <summary>An entry of the metadata log: a previous metadata file.</summary>
 internal readonly record struct MetadataLogEntry(long TimestampMs, string MetadataFile);
 
+/// <summary>A statistics file of a snapshot (an entry of <c>statistics</c>, or of <c>partition-statistics</c>).</summary>
+/// <param name="SnapshotId">The snapshot it describes.</param>
+/// <param name="Path">Where it is.</param>
+/// <param name="Partition">Whether it holds partition statistics.</param>
+internal sealed record StatisticsFile(long SnapshotId, string Path, bool Partition);
+
 /// <summary>A table's metadata, as one metadata file holds it (the spec's "Table Metadata").</summary>
 internal sealed record TableMetadata
 {
@@ -98,6 +104,9 @@ internal sealed record TableMetadata
 
     /// <summary>The next row id (v3 row lineage).</summary>
     public long? NextRowId { get; init; }
+
+    /// <summary>The statistics files of its snapshots (table and partition statistics).</summary>
+    public IReadOnlyList<StatisticsFile> Statistics { get; init; } = [];
 
     public IcebergSchema CurrentSchema => Schema(CurrentSchemaId);
 

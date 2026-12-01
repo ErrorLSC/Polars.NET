@@ -433,6 +433,15 @@ Every scan Polars.NET runs itself (CSV, NDJSON, Excel, Avro, Delta tables with v
 
 ---
 
+## Iceberg: table maintenance
+
+### New
+
+* `Iceberg.ExpireSnapshots(location, olderThan, retainLast)` removes the snapshots no branch or tag keeps, in one commit, and deletes the files only they reached (manifest lists, manifests, data and delete files, statistics files), keeping what Spark's `expire_snapshots` keeps: branches' and tags' own retention settings, the table's `history.expire.*` properties, refs past their age removed (never `main`), nothing committed when nothing expires; tables of format versions 1 to 3, refused when `gc.enabled` is `false`.
+* `Iceberg.FindOrphanFiles(location, olderThan)` lists the files under a table's location that no metadata reaches (older than three days unless given, 24 hours at least; hidden files passed over), as Spark's `remove_orphan_files` dry run finds them; `Iceberg.RemoveOrphanFiles` deletes them.
+* `IcebergRestCatalog` has the same three (`ExpireSnapshots(ns, table, ...)`, ...), committing through the catalog and reaching the files with the credentials it vends; F# alike; every one has an `...Async` form (an expiry is cancelled until its commit is sent).
+* Commits to a table with `write.metadata.delete-after-commit.enabled` delete the metadata files its log no longer names (`write.metadata.previous-versions-max`), as Iceberg's Java library does.
+
 ## Packaging
 
 * `native_shim.dll` (`Polars.NET.Native.win-x64`) links the C runtime statically and no longer needs the Visual C++ Redistributable (`VCRUNTIME140.dll`), which a clean Windows install lacks. It used to fail on first use with "Dll was not found" (#37). The release build now checks the DLL's imports.

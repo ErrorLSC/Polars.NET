@@ -79,6 +79,9 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
         _ => new(uri, warehouse, null, null, null, null, null),
     };
 
+    /// <summary>The kernel's handle of the catalog (for tests of what the public calls do not reach, such as orphan files of any age).</summary>
+    internal IcebergRestCatalogHandle Handle => _handle;
+
     /// <summary>The namespaces directly under <paramref name="parent"/> (the top level when null), each by its levels.</summary>
     public List<string[]> ListNamespaces(string[]? parent = null) =>
         DualMode.Sync(ListNamespacesCore(parent, async: false, default));
@@ -472,6 +475,80 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
         await _handle.UpdateAsync(ns, table, predicate?.CloneHandle(), [.. set.Keys], [.. set.Values.Select(static v => v.CloneHandle())],
             CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Expires the old snapshots of a table of the catalog and deletes the files only they reached, as
+    /// <see cref="Iceberg.ExpireSnapshots"/> does at a path (the commit made through the catalog, the files deleted with
+    /// the credentials it vends).
+    /// </summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="olderThan">The age past which snapshots expire; null for the table's setting (five days by default).</param>
+    /// <param name="retainLast">The fewest snapshots each branch keeps (1 or more); null for the table's setting (one by default).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication (beside the credentials the catalog vends).</param>
+    public void ExpireSnapshots(string[] ns, string table, TimeSpan? olderThan = null, int? retainLast = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(ExpireSnapshotsCore(ns, table, olderThan, retainLast, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="ExpireSnapshots(string[], string, TimeSpan?, int?, CloudOptions?)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="olderThan">The age past which snapshots expire; null for the table's setting (five days by default).</param>
+    /// <param name="retainLast">The fewest snapshots each branch keeps (1 or more); null for the table's setting (one by default).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication (beside the credentials the catalog vends).</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled (the files are then deleted).</param>
+    public Task ExpireSnapshotsAsync(string[] ns, string table, TimeSpan? olderThan = null, int? retainLast = null, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        ExpireSnapshotsCore(ns, table, olderThan, retainLast, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal async ValueTask ExpireSnapshotsCore(string[] ns, string table, TimeSpan? olderThan, int? retainLast, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken) =>
+        await _handle.ExpireSnapshotsAsync(ns, table, olderThan, retainLast, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// The orphan files of a table of the catalog, as <see cref="Iceberg.FindOrphanFiles"/> finds them at a path (its
+    /// location listed with the credentials the catalog vends, which must allow listing it).
+    /// </summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="olderThan">The age a file must pass, 24 hours at least; null for three days.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication (beside the credentials the catalog vends).</param>
+    public List<string> FindOrphanFiles(string[] ns, string table, TimeSpan? olderThan = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(OrphanFilesCore(ns, table, olderThan, remove: false, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="FindOrphanFiles(string[], string, TimeSpan?, CloudOptions?)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="olderThan">The age a file must pass, 24 hours at least; null for three days.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication (beside the credentials the catalog vends).</param>
+    /// <param name="cancellationToken">Cancels the search.</param>
+    public Task<List<string>> FindOrphanFilesAsync(string[] ns, string table, TimeSpan? olderThan = null, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        OrphanFilesCore(ns, table, olderThan, remove: false, cloudOptions, async: true, cancellationToken).AsTask();
+
+    /// <summary>
+    /// Removes the orphan files of a table of the catalog (those <see cref="FindOrphanFiles"/> finds), with the
+    /// credentials the catalog vends (which must allow listing its location and deleting files there).
+    /// </summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="olderThan">The age a file must pass, 24 hours at least; null for three days.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication (beside the credentials the catalog vends).</param>
+    public void RemoveOrphanFiles(string[] ns, string table, TimeSpan? olderThan = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(OrphanFilesCore(ns, table, olderThan, remove: true, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="RemoveOrphanFiles(string[], string, TimeSpan?, CloudOptions?)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="olderThan">The age a file must pass, 24 hours at least; null for three days.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication (beside the credentials the catalog vends).</param>
+    /// <param name="cancellationToken">Cancels the removal (the files removed so far stay removed: each was an orphan).</param>
+    public Task RemoveOrphanFilesAsync(string[] ns, string table, TimeSpan? olderThan = null, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        OrphanFilesCore(ns, table, olderThan, remove: true, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal ValueTask<List<string>> OrphanFilesCore(string[] ns, string table, TimeSpan? olderThan, bool remove, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken) =>
+        _handle.OrphanFilesAsync(ns, table, olderThan, remove, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken);
 
     /// <summary>The snapshots of a table of the catalog, as <see cref="Iceberg.Snapshots"/> lists them.</summary>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">The catalog has no such table.</exception>
