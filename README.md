@@ -35,7 +35,7 @@ I really dreamed that we can play with DataFrames in .NET just like python, now 
 * **Native Pushdown LINQ**: Compiles C# LINQ and F# query { } directly into Rust Polars physical plans then be optimized & executed natively. Verified with all 22 TPC-H benchmark and 99 TPCDS queries implemented in native LINQ without client-side fallback. Includes .Explain(), .ToDataFrame(), and joins between in-memory collections and DataFrames.
 * **High Performance**: Built on the Rust Polars engine and Apache Arrow columnar memory format. Delivers vectorized SIMD execution, query optimization (predicate and projection pushdown, common subplan elimination), and out-of-core streaming execution for larger-than-memory datasets.
 * **Deep .NET Ecosystem Integration**: First-class bridges to standard .NET abstractions, including `IAsyncEnumerable<T>` streaming, ADO.NET `IDataReader` / `DbDataReader` ingestion, ML.NET `IDataView` pipelines, and direct extraction into `System.Numerics.Tensors` (`ReadOnlyTensorSpan`) for numerical computing and model inference.
-* **Universal I/O & Storage**: Reads and writes Parquet, CSV, JSON/NDJSON, Arrow IPC, Excel, and Avro. Native integration with Arrow Database Connectivity (ADBC), Delta Lake (ACID transactions, time travel, and SQL MERGE) and Apache Iceberg (reads, writes, time travel and REST catalogs), targeting both local filesystems and cloud object storage (Amazon S3, Azure Blob, Google Cloud Storage).
+* **Universal I/O & Storage**: Reads and writes Parquet, CSV, JSON/NDJSON, Arrow IPC, Excel, and Avro. Native integration with Arrow Database Connectivity (ADBC), Delta Lake (ACID transactions, time travel, and SQL MERGE) and Apache Iceberg (reads, writes, deletes, updates and merges, schema and partition evolution, table maintenance, time travel and REST catalogs), targeting both local filesystems and cloud object storage (Amazon S3, Azure Blob, Google Cloud Storage).
 
 ---
 
@@ -187,7 +187,7 @@ Comprehensive documentation, architecture references, and API catalogs are avail
 | **Expressions** | [Expressions & Column Ops](https://errorlsc.github.io/Polars.NET/articles/expressions) | Vectorized computations, string, date/time, and math functions |
 | **Lazy Execution** | [LazyFrame & Streaming](https://errorlsc.github.io/Polars.NET/articles/lazy) | Predicate pushdown, projection pruning, and streaming engine |
 | **Lakehouse** | [Delta Lake & ACID Storage](https://errorlsc.github.io/Polars.NET/articles/delta) | Parquet scanning, Delta ACID transactions, and time-travel |
-| **Lakehouse** | [Apache Iceberg Tables](https://errorlsc.github.io/Polars.NET/articles/iceberg) | Managed Iceberg reads and writes, time travel, and REST catalogs |
+| **Lakehouse** | [Apache Iceberg Tables](https://errorlsc.github.io/Polars.NET/articles/iceberg) | Managed Iceberg reads and writes, merges, schema evolution, table maintenance, time travel, and REST catalogs |
 | **Time Series** | [Time Series & Analytics](https://errorlsc.github.io/Polars.NET/articles/timeseries) | Dynamic groupby, rolling windows, and interpolation |
 | **Ecosystem** | [Ecosystem & Native Interop](https://errorlsc.github.io/Polars.NET/articles/interop) | Apache Arrow, ADO.NET, ML.NET, Tensor, and Spans |
 | **C# Idioms** | [Idiomatic C# Practices](https://errorlsc.github.io/Polars.NET/articles/csharp-idioms) | SafeHandles, collection expressions, and fast-path row cursors |
