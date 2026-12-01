@@ -29,8 +29,13 @@
 # Logs go to $REGRESS_LOG_DIR (default: $TMPDIR/polars-regress); a summary table is printed at the end. The exit code
 # is non-zero when a build failed, a test failed (also alone), or a test assembly's native leak check did not run.
 #
+# Durations are results (AGENTS.md): each run's test durations are recorded (~/.cache/polars-regress, per
+# configuration) and compared with the last run's; tests 3x slower or faster, and groups that moved, are listed. A
+# group's time limit is 3 times its last duration (at least 2 minutes, 3 with containers); without one, 20 minutes.
+#
 # Limits (environment): REGRESS_JOBS (3), REGRESS_UNIT_MEM (8G), REGRESS_UNIT_CPU (400%), REGRESS_INT_MEM (8G),
-# REGRESS_INT_CPU (400%), REGRESS_TIMEOUT (40m per run). Not for performance runs: the CPU caps distort timings.
+# REGRESS_INT_CPU (400%), REGRESS_TIMEOUT (overrides every group's limit). Not for performance runs: the CPU caps
+# distort timings.
 set -u
 
 configuration=Debug
@@ -49,7 +54,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 2
 logs=${REGRESS_LOG_DIR:-${TMPDIR:-/tmp}/polars-regress}
 mkdir -p "$logs"
-rm -rf "$logs/status"
+rm -rf "$logs/status" "$logs/trx"
 rm -f "$logs"/*.log "$logs"/*.txt
 mkdir -p "$logs/status"
 
@@ -58,7 +63,9 @@ unit_mem=${REGRESS_UNIT_MEM:-8G}
 unit_cpu=${REGRESS_UNIT_CPU:-400%}
 int_mem=${REGRESS_INT_MEM:-8G}
 int_cpu=${REGRESS_INT_CPU:-400%}
-run_timeout=${REGRESS_TIMEOUT:-40m}
+run_timeout=${REGRESS_TIMEOUT:-}
+store=${REGRESS_DURATIONS:-$HOME/.cache/polars-regress}
+durations="$root/scripts/regress-durations.py"
 integration=tests/Polars.Integration.Tests
 
 # group → "lane|project|filter|title"
@@ -96,6 +103,9 @@ declare -A P=(
     [sql]="fsharp-sql linq-sql"
     [spark]="delta-spark iceberg-spark"
 )
+# Memory caps of groups that need more than REGRESS_UNIT_MEM / REGRESS_INT_MEM (measured: Seseragi.Files' large IPC
+# batches, then the Parquet ownership test in the same process, throw OutOfMemoryException at 8G, pass at 10G).
+declare -A M=([files]=12G)
 # Environment of a group's runs: the Spark groups switch the tests that start Spark on.
 declare -A E=([delta-spark]="SESERAGI_RUN_SPARK=1" [iceberg-spark]="SESERAGI_RUN_SPARK=1")
 
@@ -134,7 +144,7 @@ start_all=$SECONDS
 build_failed=0
 for p in "${!projects[@]}"; do
     echo "== build $(basename "$p") ($configuration)"
-    if ! dotnet build "$p" -c "$configuration" >"$logs/build_$(basename "$p").log" 2>&1; then
+    if ! dotnet build "$p" -c "$configuration" -nodeReuse:false >"$logs/build_$(basename "$p").log" 2>&1; then
         build_failed=1
         echo "   FAILED: see $logs/build_$(basename "$p").log"
     fi
@@ -150,18 +160,28 @@ run() {
     name=$(safe "$g")
     local mem=$unit_mem cpu=$unit_cpu
     [ "$lane" = int ] && { mem=$int_mem; cpu=$int_cpu; }
+    mem=${M[$g]:-$mem}
+    # The limit: a few times the group's last duration (durations are results), unless REGRESS_TIMEOUT is set.
+    local limit=$run_timeout note=
+    if [ -z "$limit" ]; then
+        local floor=120
+        [ "$lane" = int ] && floor=180
+        limit=$(python3 -I "$durations" limit "$store" "$configuration" "$g" "$floor")
+        if [ -n "$limit" ]; then limit="${limit}s"; else limit=20m; note=" (no recorded duration)"; fi
+    fi
     start=$SECONDS
-    echo "== start $title"
+    echo "== start $title (limit $limit$note)"
     env ${E[$g]:-} POLARS_NET_LEAK_REPORT="$logs/leaks_$name.txt" POLARS_NET_LEAK_CHECKED="$logs/checked_$name.txt" \
         systemd-run --user --scope -q -p MemoryMax="$mem" -p CPUQuota="$cpu" \
-        timeout "$run_timeout" dotnet test "$project" -c "$configuration" --no-build --blame-hang-timeout 5m \
+        timeout "$limit" dotnet test "$project" -c "$configuration" --no-build --blame-hang-timeout 5m \
+        --logger "trx;LogFileName=$name.trx" --results-directory "$logs/trx/$name" \
         ${filter:+--filter "$filter"} >"$logs/$name.log" 2>&1
     rc=$?
     result=$(grep -E "^(Passed|Failed)!" "$logs/$name.log" | tail -1 | sed -E 's/ - [^ ]+\.dll.*//; s/^ +//')
-    [ $rc -eq 124 ] && result="TIMEOUT after $run_timeout"
+    [ $rc -eq 124 ] && result="TIMEOUT after $limit (look into it: far beyond its usual time)"
     [ -z "$result" ] && result="exit $rc"
     grep -qx "$(basename "$project")" "$logs/checked_$name.txt" 2>/dev/null || result="$result; NATIVE LEAK CHECK DID NOT RUN"
-    printf '%s|%s|%s|%s|%s\n' "$title" $((SECONDS - start)) "$rc" "$result" "$project" >"$logs/status/$name"
+    printf '%s|%s|%s|%s|%s|%s|%s\n' "$title" $((SECONDS - start)) "$rc" "$result" "$project" "$g" "$limit" >"$logs/status/$name"
     echo "== done  $title ($((SECONDS - start)) s): $result"
 }
 
@@ -184,8 +204,8 @@ wait
 declare -A flaky=() failed_alone=()
 status() { # status GROUP: reads the run's status line (a run killed before it wrote one: failed)
     local f="$logs/status/$(safe "$1")"
-    if [ -f "$f" ]; then IFS='|' read -r title secs rc result project <"$f"
-    else title=$(field "$1" title); secs=0; rc=1; result="no result (killed?)"; project=$(field "$1" project); fi
+    if [ -f "$f" ]; then IFS='|' read -r title secs rc result project _ limit <"$f"
+    else title=$(field "$1" title); secs=0; rc=1; result="no result (killed?)"; project=$(field "$1" project); limit=5m; fi
 }
 for g in "${selected[@]}"; do
     name=$(safe "$g")
@@ -199,7 +219,7 @@ for g in "${selected[@]}"; do
     for n in "${names[@]}"; do rerun+="FullyQualifiedName=$(printf '%s' "$n" | sed -E 's/([\\()&|=!~,])/\\\1/g')|"; done
     rerun=${rerun%|}
     echo "== rerun alone: $title (${#names[@]} tests)"
-    env ${E[$g]:-} systemd-run --user --scope -q -p MemoryMax=8G -p CPUQuota=800% timeout 20m \
+    env ${E[$g]:-} systemd-run --user --scope -q -p MemoryMax=${M[$g]:-8G} -p CPUQuota=800% timeout "$limit" \
         dotnet test "$project" -c "$configuration" --no-build --blame-hang-timeout 5m --filter "$rerun" >"$logs/rerun_$name.log" 2>&1
     rerun_rc=$?
     # FLAKY only when every failed test ran again and passed (a filter that matches nothing exits 0 too).
@@ -232,6 +252,8 @@ if [ $failed -ne 0 ]; then
         grep -E "^\s+Failed [A-Za-z_]" "$logs/$(safe "$g").log" | sed -E 's/^\s+/    /' | head -20
     done
 fi
+echo
+python3 -I "$durations" report "$store" "$configuration" "$logs/status" "$logs/trx"
 cat "$logs"/leaks_*.txt 2>/dev/null >"$logs/native-leaks.txt"
 [ -s "$logs/native-leaks.txt" ] && echo "Native buffers leaked: see $logs/native-leaks.txt"
 exit $failed

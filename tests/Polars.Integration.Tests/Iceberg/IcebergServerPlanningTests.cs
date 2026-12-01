@@ -50,7 +50,7 @@ public class IcebergServerPlanningTests(IcebergPlanningFixture server) : IClassF
         return (ns, catalog.Detail([ns], "t").MetadataLocation!, catalog.Detail([ns], "v3").MetadataLocation!);
     }
 
-    [PlanningFact]
+    [PlanningSparkFact]
     public async Task Scans_the_catalog_plans_read_what_planning_from_the_metadata_reads()
     {
         using IcebergRestCatalog catalog = Catalog();
@@ -92,7 +92,7 @@ public class IcebergServerPlanningTests(IcebergPlanningFixture server) : IClassF
         Assert.Equal(expected, Rows(catalog.ScanTable([ns], "t").Filter(filter).Collect()));
     }
 
-    [PlanningFact]
+    [PlanningSparkFact]
     public async Task The_catalog_plans_with_the_filter_and_files_it_plans_out_are_not_read()
     {
         using IcebergRestCatalog catalog = Catalog();
@@ -110,7 +110,7 @@ public class IcebergServerPlanningTests(IcebergPlanningFixture server) : IClassF
         Assert.ThrowsAny<Exception>(() => catalog.ReadTable([ns], "t"));
     }
 
-    [PlanningFact]
+    [PlanningSparkFact]
     public async Task Time_travel_plans_the_snapshot_asked_for()
     {
         using IcebergRestCatalog catalog = Catalog();
@@ -128,7 +128,7 @@ public class IcebergServerPlanningTests(IcebergPlanningFixture server) : IClassF
         Assert.Contains("s2", catalog.ScanTable([ns], "t").Collect().Columns);
     }
 
-    [PlanningFact]
+    [PlanningSparkFact]
     public async Task Deletes_updates_and_merges_plan_their_files_through_the_catalog()
     {
         using IcebergRestCatalog catalog = Catalog();

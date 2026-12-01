@@ -142,6 +142,16 @@ public sealed class PlanningFactAttribute : FactAttribute
 }
 
 /// <summary>
+/// A <see cref="PlanningFactAttribute"/> whose test starts Spark too: off unless <see cref="SparkTests.Enabled"/>.
+/// </summary>
+public sealed class PlanningSparkFactAttribute : FactAttribute
+{
+    public PlanningSparkFactAttribute() =>
+        Skip = IcebergOracles.SparkSkipReason ?? (IcebergPlanningFixture.Available ? null
+            : $"No javac to compile the planning server with (looked for {Path.Combine(LocalSpark.JavaHome, "bin", "javac")}).");
+}
+
+/// <summary>
 /// The planning server of <see cref="IcebergPlanningFixture"/> over a MinIO warehouse (both on one container network):
 /// the catalog reads and writes its files with session credentials MinIO's STS issued (AssumeRole), loads tables
 /// without credentials and vends those with its plans (<c>include-credentials</c>); clients reach MinIO at

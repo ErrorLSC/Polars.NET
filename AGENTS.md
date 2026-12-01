@@ -75,6 +75,21 @@ native ops. Compared runs must do the same work: same data, same query or predic
 - Give `rg` (and `grep -r`) an explicit path: without one, `rg` reads standard input when it is not a terminal, and
   waits on it forever.
 
+### Durations are results
+
+How long a test takes is part of what it tests: a test that took 1 second and now takes 10 is a regression to look
+into, and one that got 10 times faster may have stopped doing its work. Either way it is a finding, not noise.
+
+- Know how long a run should take before starting it: from the last run's recorded durations, not a guess.
+- Set its time limit from that duration: a few times the expected time (with a floor of a couple of minutes for
+  container start-up), never a blanket `60m` or `150m`. A limit far above the expected time hides a hang for an
+  hour; a run that hits a limit set this way is itself the finding.
+- After a run, compare its durations (the whole run and the slowest tests) with the last ones and report what moved
+  beyond normal variation, with the numbers; then record the new durations.
+- `scripts/regress.sh` does this: it records every passed test's duration and every group's (in
+  `~/.cache/polars-regress`, per configuration), lists the tests 3 times slower or faster and the groups that moved,
+  and sets each group's limit to 3 times its last duration. Report what it lists; do not wave it off as load.
+
 ### Choosing what to run
 
 - Use `scripts/regress.sh` with the groups the change touches (`--dry-run` shows what a group or preset runs). Pick
@@ -82,7 +97,7 @@ native ops. Compared runs must do the same work: same data, same query or predic
   Non-performance runs may go in parallel (the script runs unit-test projects side by side, each with its own memory
   and CPU limits); integration tests that start containers stay one after another.
 - **Tests that start Spark are off by default** (`[SparkFact]`, `[SparkTheory]`, `[IcebergSparkFact]`,
-  `[IcebergSparkTheory]`, `[PlanningTheory]`: skipped unless `SESERAGI_RUN_SPARK=1`; `regress.sh spark` turns them on).
+  `[IcebergSparkTheory]`, `[PlanningSparkFact]`, `[PlanningTheory]`: skipped unless `SESERAGI_RUN_SPARK=1`; `regress.sh spark` turns them on).
   They take half an hour. Start them only with clear evidence that the change needs them: it changes what Spark reads
   or writes in a table (a Delta or Iceberg data file, log, manifest or metadata layout, a protocol feature), or it
   changes the Spark comparison itself. Say what that evidence is before starting them; "to be safe" is not evidence.
