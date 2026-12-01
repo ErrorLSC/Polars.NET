@@ -148,6 +148,36 @@ public class UnityManagedTableTests(UnityCatalogFixture uc) : IClassFixture<Unit
     }
 
     [SparkFact]
+    public async Task SparksTable_IsReadAndWrittenThroughTheCatalog_Asynchronously_AndSparkSeesEveryCommit()
+    {
+        var (catalog, table) = await SparksTableAsync();
+        using var client = new UnityCatalog(uc.Url, "");
+
+        using (LazyFrame scan = await client.ScanCatalogTableAsync(catalog, "s", "t"))
+        using (DataFrame read = scan.Sort("id").Collect())
+            Assert.Equal("(1, a) (2, b)", Rows(read));
+
+        // Append, delete, merge and update through the catalog, each awaited: the catalog-managed table's commits are the
+        // catalog's (ratified), as the blocking operations' are.
+        using (DataFrame more = DataFrame.From<Row>([new(3, "c")])) await more.Lazy().SinkCatalogTableAsync(client, catalog, "s", "t");
+        await client.DeleteCatalogRecordsAsync(catalog, "s", "t", Col("id") == 1);
+        using (DataFrame source = DataFrame.From<Row>([new(2, "m"), new(4, "d")]))
+            await source.Lazy().MergeCatalogRecords(client, catalog, "s", "t", ["id"]).WhenMatchedUpdate().WhenNotMatchedInsert().ExecuteAsync();
+        await client.UpdateCatalogRecordsAsync(catalog, "s", "t", Col("id") == 4, new Dictionary<string, Expr> { ["s"] = Lit("D") });
+
+        Assert.Equal("""[{"id":2,"s":"m"},{"id":3,"s":"c"},{"id":4,"s":"D"}]""", SparkRows(catalog, $"SELECT * FROM {table} ORDER BY id"));
+        using (JsonDocument state = Load(catalog)) Assert.Equal(5, state.RootElement.GetProperty("latest-table-version").GetInt64());
+        using (JsonDocument history = JsonDocument.Parse(SparkRows(catalog, $"DESCRIBE HISTORY {table}")))
+            Assert.Equal(4, history.RootElement.EnumerateArray().Count(r => r.GetProperty("engineInfo").GetString() == "Kaminari.Seseragi.Lakehouse"));
+
+        // A missing table: staged, version 0 written, registered, all awaited.
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a"), new(2, "b")])) await rows.Lazy().SinkCatalogTableAsync(client, catalog, "s", "made");
+        using (JsonDocument state = Load(catalog, "made"))
+            Assert.Equal("supported", state.RootElement.GetProperty("metadata").GetProperty("properties").GetProperty("delta.feature.catalogManaged").GetString());
+        Assert.Equal("""[{"id":1,"s":"a"},{"id":2,"s":"b"}]""", SparkRows(catalog, $"SELECT * FROM {catalog}.s.made ORDER BY id"));
+    }
+
+    [SparkFact]
     public async Task ByPath_TheTableIsRefused_AndMaintenanceSparkRefusesIsRefusedThroughTheCatalog()
     {
         var (catalog, _) = await SparksTableAsync();

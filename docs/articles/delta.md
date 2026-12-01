@@ -452,6 +452,52 @@ Writers coordinate through the log alone: a commit is a put-if-absent of the nex
 
 ---
 
+## 8. Asynchronous operations
+
+Every operation that changes a table has an asynchronous form: writes and sinks (`WriteDeltaAsync`, `SinkDeltaAsync`), deletes, updates and merges (`Delta.DeleteAsync`, `Delta.UpdateAsync`, `UpdateDeltaAsync`, a merge builder's `ExecuteAsync`), the table operations (`CreateTableAsync`, `ReplaceTableAsync`, the column and constraint changes, `OptimizeAsync`, `VacuumAsync`, `RestoreAsync`, `CloneAsync`, `ConvertToDeltaAsync`, the feature and property changes), and Unity Catalog's (`ScanCatalogTableAsync`, `SinkCatalogTableAsync`, `DeleteCatalogRecordsAsync`, ...). So do the reads of the log: `Delta.DetailAsync`, `Delta.HistoryAsync`, `LazyFrame.ScanDeltaAsync` and `Delta.ReadChangeDataFeedAsync` (they make the frame; running it is the engine's, as for any frame). They return a `Task` (F#: `Task`, with an optional `cancellationToken`); the blocking forms stay.
+
+An asynchronous operation awaits the log, the catalog, the uploads and the commit, and runs the engine's part (the queries that compute the rows and stream them into files) on a thread of its own: the calling thread is free while it runs. A blocking operation does it all on the calling thread, as before.
+
+A cancellation is honoured until the commit is sent: the engine stops at its next batch, and the files written are deleted, so the table is left as it was (a write that would have made the table makes none). Once the commit is sent it is not cancelled; it lands or fails as any commit, and a checkpoint or a catalog registration that follows it is not cancelled either.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using var cancel = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+using DataFrame batch = DataFrame.From<Device>([new(1, 0.5), new(2, -1.0), new(3, 2.5)]);
+
+await batch.WriteDeltaAsync("./lake/devices", cancellationToken: cancel.Token);
+await Delta.DeleteAsync("./lake/devices", Pl.Col("Reading") < 0, cancellationToken: cancel.Token);
+await batch.Lazy().MergeDeltaOrdered("./lake/devices", ["Id"]).ExecuteAsync(cancel.Token);
+
+DeltaTableDetail detail = await Delta.DetailAsync("./lake/devices");
+using LazyFrame devices = await LazyFrame.ScanDeltaAsync("./lake/devices");
+Console.WriteLine($"version {detail.Version}: {devices.Collect().Height} rows");
+
+record Device(long Id, double Reading);
+```
+
+```fsharp [F# (Pipeline)]
+task {
+    use cancel = new CancellationTokenSource(TimeSpan.FromMinutes 5.0)
+    let batch = DataFrame.create [| Series.create("Id", [ 1L; 2L; 3L ]); Series.create("Reading", [ 0.5; -1.0; 2.5 ]) |]
+
+    do! batch.WriteDeltaAsync("./lake/devices", cancellationToken = cancel.Token)
+    do! Delta.DeleteAsync("./lake/devices", pl.col "Reading" .< pl.lit 0.0, cancellationToken = cancel.Token)
+    do! batch.MergeDeltaOrdered("./lake/devices", [ "Id" ]).WhenMatchedUpdate().WhenNotMatchedInsert().ExecuteAsync(cancel.Token)
+
+    let! detail = Delta.DetailAsync "./lake/devices"
+    let! devices = LazyFrame.ScanDeltaAsync "./lake/devices"
+    printfn "version %d: %d rows" detail.Version (devices.Collect().Height)
+}
+```
+
+:::
+
+Stores the managed object store clients do not serve (reached through the engine's object store) are read and written blocking, also by the asynchronous operations.
+
+---
+
 ## More on Delta Lake
 
 * [Delta Lake: Advanced Table Features](/articles/delta-advanced) - Identity columns, row tracking, liquid clustering, and renaming, dropping and widening columns.

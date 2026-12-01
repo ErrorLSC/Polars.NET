@@ -116,6 +116,34 @@ public sealed class IcebergNewTableTests
         Assert.Throws<IcebergException>(() => PathTables.Create(fs, table, "t"));
     }
 
+    [Fact]
+    public async Task A_staged_table_is_made_by_its_first_commit_and_not_over_one_another_writer_made()
+    {
+        using var dir = new TempDirectory("iceberg-stage-");
+        var fs = new LocalFileSystem(dir.Path);
+        NewTableMetadata table = new("u", dir.Path, Table, 11, new PartitionSpec(0, []), new SortOrder(0, []), new Dictionary<string, string>(), 1);
+
+        using PathTable staged = await PathTables.StageAsync(fs, table, "t", async: true, default);
+        using PathTable racing = await PathTables.StageAsync(fs, table, "t", async: false, default);
+        Assert.Equal((0, "u"), (staged.Version, staged.Metadata.TableUuid));
+        Assert.False(Directory.Exists(Path.Combine(dir.Path, "metadata"))); // nothing written
+
+        using var target = new PathTarget(fs, staged, dir.Path);
+        Assert.True(target.Staged);
+        await target.CommitCreateAsync(async: true);
+        Assert.False(target.Staged);
+        Assert.Equal("1", File.ReadAllText(Path.Combine(dir.Path, "metadata", "version-hint.text")));
+        var (metadata, path) = MetadataFiles.Load(fs);
+        Assert.Equal(("metadata/v1.metadata.json", "u", 0), (path, metadata.TableUuid, metadata.Snapshots.Count));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => target.CommitCreateAsync(async: false).AsTask());
+
+        // Staged before the table was made, by another write: refused, the table made stays.
+        using var late = new PathTarget(fs, racing, dir.Path);
+        Assert.Contains("was created at", (await Assert.ThrowsAsync<IcebergException>(() => late.CommitCreateAsync(async: false).AsTask())).Message);
+        Assert.Contains("exists at t already", (await Assert.ThrowsAsync<IcebergException>(() => PathTables.StageAsync(fs, table, "t", false, default).AsTask())).Message);
+        Assert.Equal(["v1.metadata.json", "version-hint.text"], Directory.EnumerateFiles(Path.Combine(dir.Path, "metadata")).Select(Path.GetFileName).Order());
+    }
+
     private static IcebergStruct Unnumbered(IcebergStruct s) => new([.. s.Fields.Select(f => f with { Id = 0, Type = Unnumbered(f.Type) })]);
 
     private static IcebergType Unnumbered(IcebergType t) => t switch

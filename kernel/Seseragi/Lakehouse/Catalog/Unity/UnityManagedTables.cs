@@ -84,11 +84,15 @@ public sealed partial class UnityCatalogClient
 {
     /// <summary>Whether the Delta API knows the table.</summary>
     /// <exception cref="CatalogException">The catalog could not answer.</exception>
-    public bool DeltaTableExists(string catalogName, string schemaName, string tableName)
+    public bool DeltaTableExists(string catalogName, string schemaName, string tableName) =>
+        DeltaTableExistsCore(catalogName, schemaName, tableName, false, default).GetAwaiter().GetResult();
+
+    /// <inheritdoc cref="DeltaTableExists"/>
+    internal async ValueTask<bool> DeltaTableExistsCore(string catalogName, string schemaName, string tableName, bool async, CancellationToken ct)
     {
         try
         {
-            SendOnly(HttpMethod.Get, DeltaTablePath(catalogName, schemaName, tableName), null, false, default).GetAwaiter().GetResult();
+            await SendOnly(HttpMethod.Get, DeltaTablePath(catalogName, schemaName, tableName), null, async, ct).ConfigureAwait(false);
             return true;
         }
         catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
@@ -99,11 +103,15 @@ public sealed partial class UnityCatalogClient
 
     /// <summary>Stages a managed table (Delta API <c>staging-tables</c>): its id, location and what version 0 needs.</summary>
     /// <exception cref="CatalogException">The catalog refused it or could not be reached.</exception>
-    public UnityStagingTable CreateStagingTable(string catalogName, string schemaName, string tableName)
+    public UnityStagingTable CreateStagingTable(string catalogName, string schemaName, string tableName) =>
+        CreateStagingTableCore(catalogName, schemaName, tableName, false, default).GetAwaiter().GetResult();
+
+    /// <inheritdoc cref="CreateStagingTable"/>
+    internal async ValueTask<UnityStagingTable> CreateStagingTableCore(string catalogName, string schemaName, string tableName, bool async, CancellationToken ct)
     {
         using NativeBufferWriter body = WriteJson(w => w.WriteString("name", tableName));
-        using HttpAnswer answer = SendCore(HttpMethod.Post, $"{DeltaSchemaPath(catalogName, schemaName)}/staging-tables", body.WrittenMemory, false, default)
-            .GetAwaiter().GetResult();
+        using HttpAnswer answer = await SendCore(HttpMethod.Post, $"{DeltaSchemaPath(catalogName, schemaName)}/staging-tables", body.WrittenMemory, async, ct)
+            .ConfigureAwait(false);
         return Read(answer, ReadStagingTable);
     }
 
@@ -113,17 +121,25 @@ public sealed partial class UnityCatalogClient
     /// <param name="request">The request (JSON), as <c>UnityManagedTables.CreateRequest</c> writes it.</param>
     /// <exception cref="CatalogException">The catalog refused it (with its status code) or could not be reached.</exception>
     public void CreateDeltaTable(string catalogName, string schemaName, ReadOnlyMemory<byte> request) =>
-        SendOnly(HttpMethod.Post, $"{DeltaSchemaPath(catalogName, schemaName)}/tables", request, false, default).GetAwaiter().GetResult();
+        CreateDeltaTableCore(catalogName, schemaName, request, false, default).GetAwaiter().GetResult();
+
+    /// <inheritdoc cref="CreateDeltaTable"/>
+    internal ValueTask CreateDeltaTableCore(string catalogName, string schemaName, ReadOnlyMemory<byte> request, bool async, CancellationToken ct) =>
+        SendOnly(HttpMethod.Post, $"{DeltaSchemaPath(catalogName, schemaName)}/tables", request, async, ct);
 
     /// <summary>
     /// Fresh credentials for a staged table (Delta API <c>staging-tables/{id}/credentials</c>), for the writes of its
     /// version 0 that outlast the ones the staging gave: those for <paramref name="location"/>.
     /// </summary>
     /// <exception cref="CatalogException">The catalog refused it or could not be reached.</exception>
-    public TemporaryCredentials GetStagingTableCredentials(string tableId, string location)
+    public TemporaryCredentials GetStagingTableCredentials(string tableId, string location) =>
+        GetStagingTableCredentialsCore(tableId, location, false, default).GetAwaiter().GetResult();
+
+    /// <inheritdoc cref="GetStagingTableCredentials"/>
+    internal async ValueTask<TemporaryCredentials> GetStagingTableCredentialsCore(string tableId, string location, bool async, CancellationToken ct)
     {
-        using HttpAnswer answer = SendCore(HttpMethod.Get, $"/delta/v1/staging-tables/{Escape(tableId)}/credentials", null, false, default)
-            .GetAwaiter().GetResult();
+        using HttpAnswer answer = await SendCore(HttpMethod.Get, $"/delta/v1/staging-tables/{Escape(tableId)}/credentials", null, async, ct)
+            .ConfigureAwait(false);
         ReadOnlySpan<byte> s = answer.Body;
         return StagingCredentials(s, CatalogJson.Root(s), location);
     }

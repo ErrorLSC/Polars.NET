@@ -1,5 +1,6 @@
 using System.Globalization;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Polars.NET.Core;
 using Polars.NET.Core.Delta;
@@ -193,7 +194,7 @@ public class LakeAsyncTests
     }
 
     [Fact]
-    public async Task A_write_creating_an_Iceberg_table_cancelled_while_the_engine_writes_leaves_the_empty_table()
+    public async Task A_write_creating_an_Iceberg_table_cancelled_while_the_engine_writes_leaves_no_table()
     {
         using var dir = new TempDirectory("iceberg-async-cancel-");
         string table = Path.Combine(dir.Path, "t");
@@ -202,10 +203,23 @@ public class LakeAsyncTests
             table, IcebergKernelWriteMode.Append, null, ["part"], ["identity"], ["part"], new Dictionary<string, string> { ["write.target-file-size-bytes"] = SmallFiles },
             null, async: true, cancel.Token).AsTask());
 
-        // The table is made before its rows are written (as a path table is, by its first metadata file): it stays, empty.
+        // The table is made by the commit of its rows (as Spark's CREATE TABLE AS SELECT): no table, no file.
+        Assert.False(Directory.Exists(Path.Combine(table, "metadata")));
+        Assert.True(!Directory.Exists(table) || Files(table, "metadata").Length == 0);
+        Assert.Throws<IcebergTableNotFoundException>(() => IcebergRows(table));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_write_of_no_rows_creating_an_Iceberg_table_makes_it_empty(bool async)
+    {
+        using var dir = new TempDirectory("iceberg-async-empty-");
+        string table = Path.Combine(dir.Path, "t");
+        await IcebergKernelWrite.WriteAsync(Lazy([]), table, IcebergKernelWriteMode.Append, null, ["part"], ["identity"], ["part"], null, null, async, default);
         Assert.Equal(["v1.metadata.json", "version-hint.text"], MetadataNames(table));
-        Assert.Equal([], Files(table, "metadata"));
         Assert.Equal([], IcebergRows(table));
+        Assert.Equal(0, IcebergKernelDetail.Detail(table).SnapshotCount);
     }
 
     /// <summary>Iceberg operations cancelled as the engine writes their files: their rows go through <see cref="Cancelling"/>.</summary>

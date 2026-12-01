@@ -38,7 +38,8 @@ public class IcebergWriteTests
         IcebergTableDetail detail = Iceberg.Detail(table);
         Assert.Equal((2, 3, 4L, 3L), (detail.FormatVersion, detail.SnapshotCount, detail.NumRecords, detail.NumFiles));
         Assert.Equal("zstd", detail.Properties["write.parquet.compression-codec"]);
-        Assert.Equal("4", File.ReadAllText(Path.Combine(table, "metadata", "version-hint.text")));
+        // The first write made the table with its rows (one metadata file), each later one added one.
+        Assert.Equal("3", File.ReadAllText(Path.Combine(table, "metadata", "version-hint.text")));
     }
 
     /// <summary>
@@ -171,7 +172,7 @@ public class IcebergWriteTests
         // A table whose metadata names another location: refused.
         string moved = Path.Combine(dir.Path, "moved");
         Directory.CreateDirectory(Path.Combine(moved, "metadata"));
-        File.Copy(Path.Combine(table, "metadata", "v2.metadata.json"), Path.Combine(moved, "metadata", "v1.metadata.json"));
+        File.Copy(Path.Combine(table, "metadata", "v1.metadata.json"), Path.Combine(moved, "metadata", "v1.metadata.json"));
         Assert.Contains("names its location", Assert.Throws<IcebergException>(() => rows.WriteIceberg(moved)).Message);
     }
 

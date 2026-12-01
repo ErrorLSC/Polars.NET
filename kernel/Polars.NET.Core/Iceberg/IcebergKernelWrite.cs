@@ -81,7 +81,9 @@ public static class IcebergKernelWrite
 
     /// <summary>
     /// Writes rows to the table at a path (format version 2), creating it from the rows' columns (and
-    /// <paramref name="partitionColumns"/>, <paramref name="properties"/>) when there is none. The rows are aligned to the
+    /// <paramref name="partitionColumns"/>, <paramref name="properties"/>) when there is none: made by the commit of the
+    /// rows (its first metadata file holds their snapshot, as Spark's CREATE TABLE AS SELECT makes one), so that a write
+    /// that fails or is cancelled leaves no table. The rows are aligned to the
     /// table's columns by name: a column the rows lack is null (refused for a required one), one the table lacks is
     /// refused, and each is cast to its column's type where no value can change (int to long, float to double, a wider
     /// decimal); other types are refused. The data files are written by the managed Parquet writer (field ids, the
@@ -149,13 +151,20 @@ public static class IcebergKernelWrite
                             made = new NewTableMetadata(Guid.NewGuid().ToString(), t.Root, columns, lastColumnId, NewTables.Spec(columns, partitioning),
                                 new SortOrder(0, []), NewProperties(properties), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                         }
-                        await PathTables.CreateAsync(t.Store, made, location, async, cancellationToken).ConfigureAwait(false);
-                        table = (await PathTables.LoadAsync(t.Store, t.Root, async, cancellationToken).ConfigureAwait(false))!;
+                        // Staged, made by the commit of the rows (as Spark's CREATE TABLE AS SELECT makes one): a write that
+                        // fails leaves no table.
+                        table = await PathTables.StageAsync(t.Store, made, location, async, cancellationToken).ConfigureAwait(false);
                     }
                     owned = null;
                     using var target = new PathTarget(t.Store, table, t.Root);
                     await CommitAsync(t, target, rows, created ? IcebergKernelWriteMode.Append : mode, overwriteWhere, async, cancellationToken)
                         .ConfigureAwait(false);
+                    if (target.Staged)
+                    {
+                        // No rows: the table is made empty, unless the write was cancelled before.
+                        cancellationToken.ThrowIfCancellationRequested();
+                        await target.CommitCreateAsync(async).ConfigureAwait(false);
+                    }
                 }
                 finally
                 {

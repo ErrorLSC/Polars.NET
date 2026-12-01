@@ -1,5 +1,6 @@
 using Polars.NET.Core.Iceberg;
 using Polars.NET.Core.Merging;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.CSharp;
 
@@ -21,12 +22,12 @@ public sealed class IcebergMergeBuilder
     private readonly LazyFrame _source;
     private readonly string[] _keys;
     private readonly Func<LazyFrame> _table; // the table's rows, for selectors in setters (opened when first asked for)
-    private readonly Action<LazyFrame, string[], IReadOnlyList<MergeClause>> _merge;
+    private readonly TableMerge _merge;
     private readonly MergeContext _ctx = new(IcebergMerge.SourceSuffix);
     private readonly List<(MergeClauseKind Kind, Expr Condition, Dictionary<string, IntoExprColumn>? Set)> _clauses = [];
     private LazyFrame? _tableRows;
 
-    internal IcebergMergeBuilder(LazyFrame source, string[] keys, Func<LazyFrame> table, Action<LazyFrame, string[], IReadOnlyList<MergeClause>> merge)
+    internal IcebergMergeBuilder(LazyFrame source, string[] keys, Func<LazyFrame> table, TableMerge merge)
     {
         ArgumentNullException.ThrowIfNull(keys);
         if (keys.Length == 0) throw new ArgumentException("A merge needs at least one key.", nameof(keys));
@@ -72,11 +73,17 @@ public sealed class IcebergMergeBuilder
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The merge is not valid for the table (a key or
     /// a column set is not its own, a clause of rows no source row matches reads the source), a table row is matched by
     /// more than one source row with an update of matched rows, or the commit failed.</exception>
-    public void Execute()
+    public void Execute() => DualMode.Sync(ExecuteCore(async: false, default));
+
+    /// <inheritdoc cref="Execute"/>
+    /// <param name="cancellationToken">Cancels the merge until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    public Task ExecuteAsync(CancellationToken cancellationToken = default) => ExecuteCore(async: true, cancellationToken).AsTask();
+
+    private async ValueTask ExecuteCore(bool async, CancellationToken cancellationToken)
     {
         List<MergeClause> clauses = [.. _clauses.Select(c => new MergeClause(c.Kind, c.Condition.CloneHandle(),
             c.Set is null ? null : [.. c.Set.Select(static s => new MergeAssignment(s.Key, s.Value.Consume().CloneHandle()))]))];
-        _merge(_source, _keys, clauses);
+        await _merge(_source, _keys, clauses, async, cancellationToken).ConfigureAwait(false);
     }
 
     private IcebergMergeBuilder Add(MergeClauseKind kind, Func<MergeContext, Expr>? condition, Action<MergeSetterBuilder>? set)
@@ -113,7 +120,8 @@ public partial class LazyFrame
     /// </example>
     public IcebergMergeBuilder MergeIceberg(string location, string[] mergeKeys, CloudOptions? cloudOptions = null) =>
         new(this, mergeKeys, () => ScanIceberg(location, cloudOptions: cloudOptions),
-            (source, keys, clauses) => IcebergKernelWrite.Merge(location, source.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs(cloudOptions)));
+            (source, keys, clauses, async, cancellationToken) =>
+                IcebergKernelWrite.MergeAsync(location, source.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken));
 }
 
 public partial class DataFrame

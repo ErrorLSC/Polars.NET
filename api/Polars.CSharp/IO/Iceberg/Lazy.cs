@@ -1,4 +1,5 @@
 using Polars.NET.Core.Iceberg;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.CSharp;
 
@@ -28,14 +29,30 @@ public partial class LazyFrame : IDisposable
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table cannot be read (a snapshot it lacks, a
     /// file it cannot read), when the frame is made or when it runs.</exception>
-    public static LazyFrame ScanIceberg(
-        string location,
-        long? snapshotId = null,
-        string? reference = null,
-        DateTimeOffset? asOf = null,
-        string? includePathColumn = null,
-        CloudOptions? cloudOptions = null) =>
-        new(IcebergKernelScan.Scan(location, snapshotId, reference, asOf, includePathColumn, CloudOptions.ToCloudArgs(cloudOptions)));
+    public static LazyFrame ScanIceberg(string location, long? snapshotId = null, string? reference = null, DateTimeOffset? asOf = null,
+        string? includePathColumn = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(ScanIcebergCore(location, snapshotId, reference, asOf, includePathColumn, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="ScanIceberg(string, long?, string?, DateTimeOffset?, string?, CloudOptions?)"/>
+    /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files
+    /// (<c>…/metadata/v3.metadata.json</c>, as a catalog names it). For a directory the current metadata is found as
+    /// Iceberg's Hadoop tables find it: <c>metadata/version-hint.text</c>, else the highest <c>vN.metadata.json</c>.</param>
+    /// <param name="snapshotId">The snapshot to read; null for the current one.</param>
+    /// <param name="reference">The branch or tag whose snapshot to read; null for the current one. A branch is read in
+    /// the table's current schema, a tag (like a snapshot or a time) in its snapshot's.</param>
+    /// <param name="asOf">Read the snapshot that was current at this time; null for the current one.</param>
+    /// <param name="includePathColumn">Adds a last column of this name holding each row's data file, as the table's
+    /// manifests name it (Spark's <c>_file</c>).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication (AWS S3, Azure, GCP, etc).</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    public static Task<LazyFrame> ScanIcebergAsync(string location, long? snapshotId = null, string? reference = null, DateTimeOffset? asOf = null,
+        string? includePathColumn = null, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        ScanIcebergCore(location, snapshotId, reference, asOf, includePathColumn, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask<LazyFrame> ScanIcebergCore(string location, long? snapshotId, string? reference, DateTimeOffset? asOf,
+        string? includePathColumn, CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken) =>
+        new(await IcebergKernelScan.ScanAsync(location, snapshotId, reference, asOf, includePathColumn, CloudOptions.ToCloudArgs(cloudOptions),
+            async, cancellationToken).ConfigureAwait(false));
 
     /// <summary>
     /// Writes the rows to an Apache Iceberg table at a path (format version 2, as Iceberg's Hadoop catalog keeps it:
@@ -71,19 +88,35 @@ public partial class LazyFrame : IDisposable
     /// <see cref="IcebergSaveMode.ErrorIfExists"/>), is not one this writer writes (format version 1 or 3, a catalog's
     /// table), the rows do not fit its columns (or do not match <paramref name="overwriteWhere"/>), or the commit failed.</exception>
     /// <exception cref="ArgumentException"><paramref name="overwriteWhere"/> is given with another mode than Overwrite.</exception>
-    public void SinkIceberg(
-        string location,
-        IcebergSaveMode mode = IcebergSaveMode.Append,
-        Expr? overwriteWhere = null,
-        IEnumerable<IcebergPartitionField>? partitionBy = null,
-        IReadOnlyDictionary<string, string>? properties = null,
-        CloudOptions? cloudOptions = null)
+    public void SinkIceberg(string location, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
+        IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
+        CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(SinkIcebergCore(location, mode, overwriteWhere, partitionBy, properties, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="SinkIceberg(string, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, CloudOptions?)"/>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="mode">What to do with a table that is there: append to it (the default), replace its rows or partitions, refuse, or write nothing.</param>
+    /// <param name="overwriteWhere">With <see cref="IcebergSaveMode.Overwrite"/>, the rows replaced (a row for which it is
+    /// null is kept); null replaces every row. Refused with the other modes.</param>
+    /// <param name="partitionBy">The partition fields of a table this write creates; for a table that is there, its own
+    /// (or null).</param>
+    /// <param name="properties">The properties of a table this write creates (refused for one that is there).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    public Task SinkIcebergAsync(string location, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
+        IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
+        CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        SinkIcebergCore(location, mode, overwriteWhere, partitionBy, properties, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal async ValueTask SinkIcebergCore(string location, IcebergSaveMode mode, Expr? overwriteWhere,
+        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         IcebergPartitionField[] fields = [.. partitionBy ?? []];
-        IcebergKernelWrite.Write(CloneHandle(), location, KernelMode(mode),
+        await IcebergKernelWrite.WriteAsync(CloneHandle(), location, KernelMode(mode),
             overwriteWhere?.CloneHandle(),
             [.. fields.Select(static f => f.Column)], [.. fields.Select(Iceberg.TransformText)], [.. fields.Select(static f => f.Name)],
-            properties, CloudOptions.ToCloudArgs(cloudOptions));
+            properties, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken).ConfigureAwait(false);
     }
 
     internal static IcebergKernelWriteMode KernelMode(IcebergSaveMode mode) => mode switch

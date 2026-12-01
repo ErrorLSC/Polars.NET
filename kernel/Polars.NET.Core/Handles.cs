@@ -193,7 +193,7 @@ public sealed class CatalogHandle : IDisposable
     {
         var current = Vended(vended);
         ulong id = _credentials.GetOrAdd((tableId, write), key =>
-            Delta.HostCredentials.Register(new Kaminari.Seseragi.Lakehouse.Storage.RenewableCredentials(() => Fetch(key.TableId, key.Write), current)));
+            Delta.HostCredentials.Register(new Kaminari.Seseragi.Lakehouse.Storage.RenewableCredentials((a, ct) => FetchAsync(key.TableId, key.Write, a, ct), current)));
         Delta.HostCredentials.Get(id).Offer(current);
         return id;
     }
@@ -207,23 +207,25 @@ public sealed class CatalogHandle : IDisposable
     {
         var current = Vended(vended);
         ulong id = _stagingCredentials.GetOrAdd(stagingTableId, key =>
-            Delta.HostCredentials.Register(new Kaminari.Seseragi.Lakehouse.Storage.RenewableCredentials(() => FetchStaging(key, location), current)));
+            Delta.HostCredentials.Register(new Kaminari.Seseragi.Lakehouse.Storage.RenewableCredentials((a, ct) => FetchStagingAsync(key, location, a, ct), current)));
         Delta.HostCredentials.Get(id).Offer(current);
         return id;
     }
 
-    private Kaminari.Seseragi.Lakehouse.Storage.VendedCredentials FetchStaging(string stagingTableId, string location)
+    private async ValueTask<Kaminari.Seseragi.Lakehouse.Storage.VendedCredentials> FetchStagingAsync(string stagingTableId, string location, bool async,
+        CancellationToken cancellationToken)
     {
         if (_disposed)
             throw new ObjectDisposedException(nameof(CatalogHandle), "The Unity Catalog connection is closed, so the staged table's credentials cannot be renewed.");
-        return Vended(Client.GetStagingTableCredentials(stagingTableId, location));
+        return Vended(await Client.GetStagingTableCredentialsCore(stagingTableId, location, async, cancellationToken).ConfigureAwait(false));
     }
 
-    private Kaminari.Seseragi.Lakehouse.Storage.VendedCredentials Fetch(string tableId, bool write)
+    private async ValueTask<Kaminari.Seseragi.Lakehouse.Storage.VendedCredentials> FetchAsync(string tableId, bool write, bool async,
+        CancellationToken cancellationToken)
     {
         if (_disposed)
             throw new ObjectDisposedException(nameof(CatalogHandle), "The Unity Catalog connection is closed, so the table's credentials cannot be renewed.");
-        return Vended(Client.GetTableCredentials(tableId, write));
+        return Vended(await Client.GetTableCredentialsCore(tableId, write, async, cancellationToken).ConfigureAwait(false));
     }
 
     private static Kaminari.Seseragi.Lakehouse.Storage.VendedCredentials Vended(Kaminari.Seseragi.Lakehouse.Catalog.Unity.TemporaryCredentials credentials) =>

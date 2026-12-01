@@ -28,6 +28,30 @@ internal static class PathTables
         await WriteHintAsync(fileSystem, 1, async, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// A table to be created at the root of <paramref name="fileSystem"/> by its first commit, as Iceberg's create
+    /// transactions (Spark's CREATE TABLE AS SELECT) make one: nothing is written now; a <see cref="PathTarget"/> over it
+    /// creates the first metadata file with the first snapshot (or, with <see cref="PathTarget.CommitCreateAsync"/>,
+    /// without one), so a write that fails leaves no table.
+    /// </summary>
+    /// <returns>The table, of version 0 (none written); the caller disposes it.</returns>
+    /// <exception cref="IcebergException">A table is there already.</exception>
+    public static async ValueTask<PathTable> StageAsync(IWritableFileSystem fileSystem, NewTableMetadata table, string shown, bool async,
+        CancellationToken cancellationToken)
+    {
+        await RefuseExistingAsync(fileSystem, shown, async, cancellationToken).ConfigureAwait(false);
+        NativeBufferWriter json = MetadataJson.Create(table);
+        try
+        {
+            return new PathTable(MetadataParser.Parse(json.WrittenSpan), 0, json);
+        }
+        catch
+        {
+            json.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>The metadata file of version <paramref name="version"/>, relative to the table.</summary>
     public static string MetadataPath(int version) => $"metadata/v{version}.metadata.json";
 

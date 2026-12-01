@@ -1,4 +1,5 @@
 using Polars.NET.Core;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.CSharp;
 
@@ -22,15 +23,23 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
 
     /// <summary>Writes the frame's rows to an Apache Iceberg table at a path, as <see cref="LazyFrame.SinkIceberg"/> writes them.</summary>
     /// <inheritdoc cref="LazyFrame.SinkIceberg"/>
-    public void WriteIceberg(
-        string location,
-        IcebergSaveMode mode = IcebergSaveMode.Append,
-        Expr? overwriteWhere = null,
-        IEnumerable<IcebergPartitionField>? partitionBy = null,
-        IReadOnlyDictionary<string, string>? properties = null,
-        CloudOptions? cloudOptions = null)
+    public void WriteIceberg(string location, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
+        IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
+        CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(WriteIcebergCore(location, mode, overwriteWhere, partitionBy, properties, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="WriteIceberg(string, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, CloudOptions?)"/>
+    public Task WriteIcebergAsync(string location, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
+        IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
+        CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        WriteIcebergCore(location, mode, overwriteWhere, partitionBy, properties, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal async ValueTask WriteIcebergCore(string location, IcebergSaveMode mode, Expr? overwriteWhere,
+        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         using LazyFrame lf = Lazy();
-        lf.SinkIceberg(location, mode, overwriteWhere, partitionBy, properties, cloudOptions);
+        await lf.SinkIcebergCore(location, mode, overwriteWhere, partitionBy, properties, cloudOptions, async,
+            cancellationToken).ConfigureAwait(false);
     }
 }

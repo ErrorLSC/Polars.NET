@@ -11,7 +11,7 @@
 
 ## 1. Reading, Writing & Partitioning
 
-`WriteIceberg` (`DataFrame`) and `SinkIceberg` (`LazyFrame`, streamed) write the rows to the table at a path; a table that is not there is created from the rows' columns, partitioned by the fields given. `ScanIceberg` and `ReadIceberg` read it, by its directory (the current metadata is found as Iceberg's Hadoop tables find it: `metadata/version-hint.text`, else the highest `vN.metadata.json`) or by one of its metadata files, as a catalog names it.
+`WriteIceberg` (`DataFrame`) and `SinkIceberg` (`LazyFrame`, streamed) write the rows to the table at a path; a table that is not there is created from the rows' columns, partitioned by the fields given, by the commit of the rows: its first metadata file holds their snapshot, so a write that fails makes no table (as Spark's `CREATE TABLE AS SELECT`). `ScanIceberg` and `ReadIceberg` read it, by its directory (the current metadata is found as Iceberg's Hadoop tables find it: `metadata/version-hint.text`, else the highest `vN.metadata.json`) or by one of its metadata files, as a catalog names it.
 
 ::: code-group
 
@@ -391,7 +391,45 @@ A commit writes the next `metadata/vN.metadata.json` only if no other writer wro
 
 ---
 
-## 7. REST Catalogs
+## 7. Asynchronous operations
+
+The writes, deletes, updates and merges have asynchronous forms (`WriteIcebergAsync`, `SinkIcebergAsync`, `Iceberg.DeleteAsync`, `Iceberg.UpdateAsync`, a merge builder's `ExecuteAsync`, `Iceberg.CreateTableAsync`), as do the reads of the metadata (`Iceberg.DetailAsync`, `Iceberg.SnapshotsAsync`, `LazyFrame.ScanIcebergAsync`, which make the frame) and every operation of a REST catalog (`ListNamespacesAsync`, `CreateTableAsync`, `ScanTableAsync`, `WriteTableAsync`, `DeleteAsync`, ...). They return a `Task` (F#: `Task`, with an optional `cancellationToken`).
+
+An asynchronous operation awaits the metadata, the catalog, the uploads and the commit, and runs the engine's part (the queries that compute the rows and stream them into data files, and the position delete files it writes) on a thread of its own: the calling thread is free while it runs. A cancellation is honoured until the commit is sent: the engine stops at its next batch and the files written are deleted, so the table is left as it was. A write that would have made a table makes none, as Spark's `CREATE TABLE AS SELECT` that fails: a table at a path is made by the commit of its first rows (its first metadata file holds their snapshot), one in a REST catalog is staged and made by that commit (a catalog that makes it at once drops it again). Once sent, a commit is not cancelled.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using var cancel = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+using DataFrame readings = DataFrame.From<Reading>([new(1, "eu", 0.5), new(2, "us", 1.5)]);
+
+await readings.WriteIcebergAsync("./lake/readings", partitionBy: [IcebergPartitionField.Identity("Region")], cancellationToken: cancel.Token);
+await Iceberg.DeleteAsync("./lake/readings", Pl.Col("Value") < 1.0, cancellationToken: cancel.Token);
+IcebergTableDetail detail = await Iceberg.DetailAsync("./lake/readings");
+Console.WriteLine($"{detail.SnapshotCount} snapshots, {detail.NumRecords} rows");
+
+record Reading(long Id, string Region, double Value);
+```
+
+```fsharp [F# (Pipeline)]
+task {
+    use cancel = new CancellationTokenSource(TimeSpan.FromMinutes 5.0)
+    let readings = DataFrame.create [| Series.create("Id", [ 1L; 2L ]); Series.create("Region", [ "eu"; "us" ]); Series.create("Value", [ 0.5; 1.5 ]) |]
+
+    do! readings.WriteIcebergAsync("./lake/readings", partitionBy = [ IcebergPartitionField.Identity "Region" ], cancellationToken = cancel.Token)
+    do! Iceberg.DeleteAsync("./lake/readings", pl.col "Value" .< pl.lit 1.0, cancellationToken = cancel.Token)
+    let! detail = Iceberg.DetailAsync "./lake/readings"
+    printfn "%d snapshots" detail.SnapshotCount
+}
+```
+
+:::
+
+A scan made asynchronously reads the schema of the table's first data file blocking.
+
+---
+
+## 8. REST Catalogs
 
 `IcebergRestCatalog` works with catalogs that serve the Iceberg REST catalog API (it is checked against Apache Polaris and Apache Iceberg's REST fixture). It covers the catalog's namespaces and tables, and it scans and writes tables with the storage settings and credentials the catalog vends. Vended credentials are renewed before they expire. A catalog that plans the scans of a table itself (`scan-planning-mode` `server`) is asked to: scans, and the deletes, updates and merges of the table, send it the snapshot and the filter (the part an Iceberg expression can carry; the rest is applied to the rows read) and read the files it plans with their delete files, waiting while it plans asynchronously and fetching its plan in parts as it hands them out; credentials it vends with a plan read the files. A catalog that restricts reads (`read-restrictions`) is refused. Namespaces are given by their levels (`["sales"]`, `["sales", "eu"]`).
 

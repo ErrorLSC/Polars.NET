@@ -118,6 +118,108 @@ public class DeltaKernelCloudTests(MinioFixture minio) : IClassFixture<MinioFixt
         KernelObjectStoreCheck.VacuumWorks($"s3://{minio.BucketName}/kernel_vacuum_{Guid.NewGuid():N}", ToArgs(Options()));
     }
 
+    private sealed record Row(long id, string part, double x);
+
+    private sealed record Point(long id, double x);
+
+    private static string[] Rows(DataFrame df)
+    {
+        using DataFrame sorted = df.Sort(Polars.CSharp.Polars.Col("id"));
+        return [.. Enumerable.Range(0, (int)sorted.Height).Select(i =>
+            $"{sorted["id"].ToArray<long>()[i]}:{sorted["part"].ToArray<string>()[i]}:{sorted["x"].ToArray<double>()[i].ToString(System.Globalization.CultureInfo.InvariantCulture)}")];
+    }
+
+    private List<Amazon.S3.Model.S3Object> Objects(string prefix)
+    {
+        using var s3 = new Amazon.S3.AmazonS3Client(minio.AccessKey, minio.SecretKey,
+            new Amazon.S3.AmazonS3Config { ServiceURL = minio.Endpoint, ForcePathStyle = true, UseHttp = true });
+        return s3.ListObjectsV2Async(new Amazon.S3.Model.ListObjectsV2Request { BucketName = minio.BucketName, Prefix = prefix }).GetAwaiter().GetResult().S3Objects ?? [];
+    }
+
+    [Fact]
+    [Trait("DeltaKernel", "Cloud")]
+    public async Task Async_operations_on_S3_leave_the_tables_as_blocking_ones()
+    {
+        CloudOptions options = Options();
+        var set = new Dictionary<string, Expr> { ["x"] = Polars.CSharp.Polars.Col("x") * 2.0 };
+        Row[] first = [new(1, "a", 1.5), new(2, "a", 2.5), new(3, "b", -1)], source = [new(2, "a", 20), new(4, "c", 40)];
+        string[] expected = ["2:a:20", "3:b:-1", "4:c:40"];
+        foreach (bool async in (bool[])[false, true])
+        {
+            string delta = $"s3://{minio.BucketName}/kernel_async_{async}_{Guid.NewGuid():N}";
+            string iceberg = $"s3://{minio.BucketName}/iceberg_async_{async}_{Guid.NewGuid():N}";
+            using DataFrame rows = DataFrame.From(first), merged = DataFrame.From(source);
+            if (async)
+            {
+                await rows.WriteDeltaAsync(delta, cloudOptions: options);
+                await Delta.DeleteAsync(delta, Polars.CSharp.Polars.Col("id") == 1L, options);
+                await Delta.UpdateAsync(delta, Polars.CSharp.Polars.Col("part") == "a", set, options);
+                using (LazyFrame lf = merged.Lazy()) await lf.MergeDeltaOrdered(delta, ["id"], cloudOptions: options).ExecuteAsync();
+                await Delta.OptimizeAsync(delta, cloudOptions: options);
+                await Delta.VacuumAsync(delta, retentionHours: 0, enforceRetention: false, cloudOptions: options);
+                await rows.WriteIcebergAsync(iceberg, cloudOptions: options);
+                await Polars.CSharp.Iceberg.DeleteAsync(iceberg, Polars.CSharp.Polars.Col("id") == 1L, options);
+                await Polars.CSharp.Iceberg.UpdateAsync(iceberg, Polars.CSharp.Polars.Col("part") == "a", set, options);
+                await merged.MergeIceberg(iceberg, ["id"], options).ExecuteAsync();
+            }
+            else
+            {
+                rows.WriteDelta(delta, cloudOptions: options);
+                Delta.Delete(delta, Polars.CSharp.Polars.Col("id") == 1L, options);
+                Delta.Update(delta, Polars.CSharp.Polars.Col("part") == "a", set, options);
+                using (LazyFrame lf = merged.Lazy()) lf.MergeDeltaOrdered(delta, ["id"], cloudOptions: options).Execute();
+                Delta.Optimize(delta, cloudOptions: options);
+                Delta.Vacuum(delta, retentionHours: 0, enforceRetention: false, cloudOptions: options);
+                rows.WriteIceberg(iceberg, cloudOptions: options);
+                Polars.CSharp.Iceberg.Delete(iceberg, Polars.CSharp.Polars.Col("id") == 1L, options);
+                Polars.CSharp.Iceberg.Update(iceberg, Polars.CSharp.Polars.Col("part") == "a", set, options);
+                merged.MergeIceberg(iceberg, ["id"], options).Execute();
+            }
+            using (LazyFrame scan = await LazyFrame.ScanDeltaAsync(delta, cloudOptions: options))
+            using (DataFrame read = scan.Collect())
+                Assert.Equal(expected, Rows(read));
+            using (LazyFrame scan = await LazyFrame.ScanIcebergAsync(iceberg, cloudOptions: options))
+            using (DataFrame read = scan.Collect())
+                Assert.Equal(expected, Rows(read));
+        }
+    }
+
+    /// <summary>Batches of 50,000 points, the pull of batch <paramref name="cancelAt"/> cancelling <paramref name="cancel"/>.</summary>
+    private static IEnumerable<Apache.Arrow.RecordBatch> Batches(int count, CancellationTokenSource cancel, int cancelAt)
+    {
+        for (int b = 0; b < count; b++)
+        {
+            if (b + 1 == cancelAt) cancel.Cancel();
+            using DataFrame batch = DataFrame.From(Enumerable.Range(0, 50_000).Select(i => new Point(b * 50_000L + i, i)));
+            yield return batch.ToArrow();
+        }
+    }
+
+    [Fact]
+    [Trait("DeltaKernel", "Cloud")]
+    public async Task A_write_to_S3_cancelled_while_the_engine_writes_leaves_no_object()
+    {
+        CloudOptions options = Options();
+        using (DataFrame empty = DataFrame.From<Point>([]))
+        {
+            Apache.Arrow.Schema schema = empty.ToArrow().Schema;
+            foreach (string format in (string[])["delta", "iceberg"])
+            {
+                string prefix = $"cancelled_{format}_{Guid.NewGuid():N}";
+                using var cancel = new CancellationTokenSource();
+                // Small files, so that some are uploaded before the cancellation is seen.
+                using LazyFrame rows = LazyFrame.ScanRecordBatches(Batches(60, cancel, 12), schema);
+                string table = $"s3://{minio.BucketName}/{prefix}";
+                Task write = format == "delta"
+                    ? rows.SinkDeltaAsync(table, approxBytesPerFile: 256 * 1024, cloudOptions: options, cancellationToken: cancel.Token)
+                    : rows.SinkIcebergAsync(table, properties: new Dictionary<string, string> { ["write.target-file-size-bytes"] = "262144" },
+                        cloudOptions: options, cancellationToken: cancel.Token);
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => write);
+                Assert.Empty(Objects(prefix));
+            }
+        }
+    }
+
     [Fact]
     [Trait("DeltaKernel", "Cloud")]
     public void KernelStreamedWrites_OnS3() =>

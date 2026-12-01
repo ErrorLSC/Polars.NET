@@ -192,6 +192,53 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
     }
 
     [Fact]
+    public async Task The_catalogs_operations_run_asynchronously_and_commit_as_the_blocking_ones()
+    {
+        using IcebergRestCatalog catalog = Catalog();
+        string ns = IcebergRestFixture.NewNamespace();
+        await catalog.CreateNamespaceAsync([ns]);
+        Assert.True(await catalog.NamespaceExistsAsync([ns]));
+
+        // A write that makes the table (staged, made by its commit), then a delete, an update, a merge, all awaited.
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x"), new(2, "b", "x"), new(3, "c", "y")]))
+            await catalog.WriteTableAsync([ns], "t", rows, partitionBy: [IcebergPartitionField.Identity("part")],
+                properties: new Dictionary<string, string> { ["write.update.mode"] = "merge-on-read" });
+        Assert.Equal<string>(["t"], await catalog.ListTablesAsync([ns]));
+        await catalog.DeleteAsync([ns], "t", Col("id") == 1L);
+        await catalog.UpdateAsync([ns], "t", Col("id") == 2L, new Dictionary<string, Expr> { ["s"] = Lit("B") });
+        using (DataFrame rows = DataFrame.From<Row>([new(3, "C", "y"), new(4, "d", "z")]))
+            await catalog.MergeTable([ns], "t", rows, ["id"]).WhenMatchedUpdate().WhenNotMatchedInsert().ExecuteAsync();
+
+        string[] expected = ["2|B|x", "3|C|y", "4|d|z"];
+        using (LazyFrame scan = await catalog.ScanTableAsync([ns], "t"))
+        using (DataFrame read = scan.Sort(Col("id")).Collect())
+        {
+            string[] scanned = [.. Enumerable.Range(0, (int)read.Height).Select(i => $"{read["id"].ToArray<long>()[i]}|{read["s"].ToArray<string>()[i]}|{read["part"].ToArray<string>()[i]}")];
+            Assert.Equal(expected, scanned);
+        }
+        Assert.Equal(expected, Sparks(ns, "t"));
+        Assert.Equal(4, (await catalog.DetailAsync([ns], "t")).SnapshotCount);
+        using (DataFrame snapshots = await catalog.SnapshotsAsync([ns], "t"))
+            // The delete rewrites the file id 1 shares with id 2 (copy-on-write): an overwrite, as Spark commits it.
+            Assert.Equal(["append", "overwrite", "overwrite", "overwrite"], snapshots["operation"].ToArray<string>());
+
+        // Writers racing asynchronously: each commit made again on the table as the others left it, until it lands.
+        await catalog.CreateTableAsync([ns], "r", PolarsSchema.From<Row>(), properties: new Dictionary<string, string>
+        {
+            ["commit.retry.num-retries"] = "40", ["commit.retry.min-wait-ms"] = "5", ["commit.retry.max-wait-ms"] = "200",
+        });
+        await Task.WhenAll(Enumerable.Range(0, 6).Select(async w =>
+        {
+            using DataFrame rows = DataFrame.From<Row>([new(w, "s", "x")]);
+            await catalog.WriteTableAsync([ns], "r", rows);
+        }));
+        Assert.Equal(6, Sparks(ns, "r").Length);
+
+        await catalog.DropTableAsync([ns], "r", purge: true);
+        Assert.False(await catalog.TableExistsAsync([ns], "r"));
+    }
+
+    [Fact]
     public void Files_go_where_the_tables_properties_place_them()
     {
         using IcebergRestCatalog catalog = Catalog();

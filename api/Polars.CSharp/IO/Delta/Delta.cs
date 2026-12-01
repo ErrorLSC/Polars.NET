@@ -5,6 +5,7 @@ using Polars.NET.Core.Enums;
 using Polars.NET.Core.Wrappers;
 using Polars.NET.Core.Merging;
 using Kaminari.Sazanami.Json;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.CSharp;
 
@@ -203,11 +204,11 @@ public static class Delta
     {
         ArgumentNullException.ThrowIfNull(path);
         return new(new TypedTableTarget(() => LazyFrame.ScanDelta(path, cloudOptions: cloudOptions), global::Polars.NET.Core.Delta.DeltaKernelMerge.SourceSuffix,
-            (source, keys, clauses) =>
+            (source, keys, clauses, async, cancellationToken) =>
             {
                 var (provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, cloudKeys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-                PolarsWrapper.DeltaMergeOrdered(source.CloneHandle(), path, keys, clauses, false, provider.ToNative(),
-                    retries, timeout, initBackoff, maxBackoff, cacheTtl, cloudKeys, values);
+                return PolarsWrapper.DeltaMergeOrderedAsync(source.CloneHandle(), path, keys, clauses, false, provider.ToNative(),
+                    retries, timeout, initBackoff, maxBackoff, cacheTtl, cloudKeys, values, async, cancellationToken);
             }));
     }
 
@@ -248,17 +249,40 @@ public static class Delta
     /// <param name="cloudOptions">Cloud storage configuration.</param>
     /// <remarks>Fails when a table exists at the path, or when a declaration is not valid. CHECK constraints are added
     /// afterwards with <see cref="AddConstraint"/> (a <c>delta.constraints.*</c> property is refused).</remarks>
-    public static void CreateTable(
-        string path,
-        IntoSchema schema,
-        string[]? partitionBy = null,
-        IEnumerable<string>? clusterBy = null,
-        Dictionary<string, string>? properties = null,
-        IEnumerable<DeltaIdentityColumn>? identityColumns = null,
-        IEnumerable<DeltaGeneratedColumn>? generatedColumns = null,
-        IEnumerable<DeltaColumnDefault>? columnDefaults = null,
+    public static void CreateTable(string path, IntoSchema schema, string[]? partitionBy = null, IEnumerable<string>? clusterBy = null,
+        Dictionary<string, string>? properties = null, IEnumerable<DeltaIdentityColumn>? identityColumns = null,
+        IEnumerable<DeltaGeneratedColumn>? generatedColumns = null, IEnumerable<DeltaColumnDefault>? columnDefaults = null,
         CloudOptions? cloudOptions = null) =>
-        Define(path, schema, partitionBy, clusterBy, properties, identityColumns, generatedColumns, columnDefaults, cloudOptions, replace: false, orCreate: false);
+        DualMode.Sync(CreateTableCore(path, schema, partitionBy, clusterBy, properties, identityColumns, generatedColumns, columnDefaults,
+            cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="CreateTable(string, IntoSchema, string[], IEnumerable{string}, Dictionary{string, string}, IEnumerable{DeltaIdentityColumn}, IEnumerable{DeltaGeneratedColumn}, IEnumerable{DeltaColumnDefault}, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="schema">The columns of the table.</param>
+    /// <param name="partitionBy">Partition columns; none when null.</param>
+    /// <param name="clusterBy">Liquid clustering columns (dotted for nested fields, at most four), as Spark's
+    /// <c>CLUSTER BY</c>: <see cref="Optimize"/> clusters the table's data by them. Cannot be combined with
+    /// <paramref name="partitionBy"/>; the columns must be of a type with statistics and among the columns that get them.</param>
+    /// <param name="properties">Table properties, such as <see cref="DeltaTableProperties.EnableRowTracking"/>; the
+    /// features they turn on come into the protocol.</param>
+    /// <param name="identityColumns">Identity columns.</param>
+    /// <param name="generatedColumns">Generated columns, checked as Spark checks them (see <see cref="DeltaGeneratedColumn"/>).</param>
+    /// <param name="columnDefaults">Column defaults, checked as Spark checks them (see <see cref="DeltaColumnDefault"/>).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task CreateTableAsync(string path, IntoSchema schema, string[]? partitionBy = null, IEnumerable<string>? clusterBy = null,
+        Dictionary<string, string>? properties = null, IEnumerable<DeltaIdentityColumn>? identityColumns = null,
+        IEnumerable<DeltaGeneratedColumn>? generatedColumns = null, IEnumerable<DeltaColumnDefault>? columnDefaults = null,
+        CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        CreateTableCore(path, schema, partitionBy, clusterBy, properties, identityColumns, generatedColumns, columnDefaults, cloudOptions,
+            async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask CreateTableCore(string path, IntoSchema schema, string[]? partitionBy, IEnumerable<string>? clusterBy,
+        Dictionary<string, string>? properties, IEnumerable<DeltaIdentityColumn>? identityColumns,
+        IEnumerable<DeltaGeneratedColumn>? generatedColumns, IEnumerable<DeltaColumnDefault>? columnDefaults, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken) =>
+        await DefineCore(path, schema, partitionBy, clusterBy, properties, identityColumns, generatedColumns, columnDefaults, cloudOptions,
+            replace: false, orCreate: false, async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
     /// Replaces a table's definition, as Spark's <c>REPLACE TABLE</c> (with <paramref name="orCreate"/>, <c>CREATE OR
@@ -280,33 +304,54 @@ public static class Delta
     /// <param name="cloudOptions">Cloud storage configuration.</param>
     /// <remarks>Unlike Spark's <c>CREATE OR REPLACE TABLE delta.`path`</c>, which refuses a schema or partitioning that
     /// differs from the table's, any definition replaces the old one.</remarks>
-    public static void ReplaceTable(
-        string path,
-        IntoSchema schema,
-        string[]? partitionBy = null,
-        IEnumerable<string>? clusterBy = null,
-        Dictionary<string, string>? properties = null,
-        IEnumerable<DeltaIdentityColumn>? identityColumns = null,
-        IEnumerable<DeltaGeneratedColumn>? generatedColumns = null,
-        IEnumerable<DeltaColumnDefault>? columnDefaults = null,
-        bool orCreate = false,
+    public static void ReplaceTable(string path, IntoSchema schema, string[]? partitionBy = null, IEnumerable<string>? clusterBy = null,
+        Dictionary<string, string>? properties = null, IEnumerable<DeltaIdentityColumn>? identityColumns = null,
+        IEnumerable<DeltaGeneratedColumn>? generatedColumns = null, IEnumerable<DeltaColumnDefault>? columnDefaults = null, bool orCreate = false,
         CloudOptions? cloudOptions = null) =>
-        Define(path, schema, partitionBy, clusterBy, properties, identityColumns, generatedColumns, columnDefaults, cloudOptions, replace: true, orCreate);
+        DualMode.Sync(ReplaceTableCore(path, schema, partitionBy, clusterBy, properties, identityColumns, generatedColumns, columnDefaults, orCreate,
+            cloudOptions, async: false, default));
 
-    private static void Define(
-        string path, IntoSchema schema, string[]? partitionBy, IEnumerable<string>? clusterBy, Dictionary<string, string>? properties,
-        IEnumerable<DeltaIdentityColumn>? identityColumns, IEnumerable<DeltaGeneratedColumn>? generatedColumns,
-        IEnumerable<DeltaColumnDefault>? columnDefaults, CloudOptions? cloudOptions, bool replace, bool orCreate)
+    /// <inheritdoc cref="ReplaceTable(string, IntoSchema, string[], IEnumerable{string}, Dictionary{string, string}, IEnumerable{DeltaIdentityColumn}, IEnumerable{DeltaGeneratedColumn}, IEnumerable{DeltaColumnDefault}, bool, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="schema">The columns of the table.</param>
+    /// <param name="partitionBy">Partition columns; none when null.</param>
+    /// <param name="clusterBy">Liquid clustering columns (see <see cref="CreateTable"/>).</param>
+    /// <param name="properties">Table properties.</param>
+    /// <param name="identityColumns">Identity columns.</param>
+    /// <param name="generatedColumns">Generated columns.</param>
+    /// <param name="columnDefaults">Column defaults.</param>
+    /// <param name="orCreate">Create the table when there is none; otherwise that is refused.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task ReplaceTableAsync(string path, IntoSchema schema, string[]? partitionBy = null, IEnumerable<string>? clusterBy = null,
+        Dictionary<string, string>? properties = null, IEnumerable<DeltaIdentityColumn>? identityColumns = null,
+        IEnumerable<DeltaGeneratedColumn>? generatedColumns = null, IEnumerable<DeltaColumnDefault>? columnDefaults = null, bool orCreate = false,
+        CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        ReplaceTableCore(path, schema, partitionBy, clusterBy, properties, identityColumns, generatedColumns, columnDefaults, orCreate, cloudOptions,
+            async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask ReplaceTableCore(string path, IntoSchema schema, string[]? partitionBy, IEnumerable<string>? clusterBy,
+        Dictionary<string, string>? properties, IEnumerable<DeltaIdentityColumn>? identityColumns,
+        IEnumerable<DeltaGeneratedColumn>? generatedColumns, IEnumerable<DeltaColumnDefault>? columnDefaults, bool orCreate,
+        CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken) =>
+        await DefineCore(path, schema, partitionBy, clusterBy, properties, identityColumns, generatedColumns, columnDefaults, cloudOptions,
+            replace: true, orCreate, async, cancellationToken).ConfigureAwait(false);
+
+    private static async ValueTask DefineCore(string path, IntoSchema schema, string[]? partitionBy, IEnumerable<string>? clusterBy,
+        Dictionary<string, string>? properties, IEnumerable<DeltaIdentityColumn>? identityColumns,
+        IEnumerable<DeltaGeneratedColumn>? generatedColumns, IEnumerable<DeltaColumnDefault>? columnDefaults, CloudOptions? cloudOptions,
+        bool replace, bool orCreate, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(schema);
         DeltaIdentityColumn[] identity = identityColumns?.ToArray() ?? [];
         DeltaGeneratedColumn[] generated = generatedColumns?.ToArray() ?? [];
         DeltaColumnDefault[] defaults = columnDefaults?.ToArray() ?? [];
-        var (provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
+        var (provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys,
+            values) = CloudOptions.ParseCloudOptions(cloudOptions);
         // The schema is borrowed: only one made from a dictionary, names etc. is disposed afterwards.
         try
         {
-            PolarsWrapper.DeltaCreateTable(
+            await PolarsWrapper.DeltaCreateTableAsync(
                 path,
                 schema.Consume().Handle,
                 partitionBy,
@@ -330,7 +375,7 @@ public static class Delta
                 [.. defaults.Select(c => c.Column)],
                 [.. defaults.Select(c => c.Expression)],
                 replace,
-                orCreate);
+                orCreate, async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -349,14 +394,27 @@ public static class Delta
     /// <param name="cloudOptions">Cloud storage configuration.</param>
     /// <remarks>Fails when a column exists already (names compare without regard to case), its parent is not a struct,
     /// or <c>After</c> names no field of its struct; nothing is committed then.</remarks>
-    public static void AddColumns(string path, IEnumerable<DeltaNewColumn> columns, CloudOptions? cloudOptions = null)
+    public static void AddColumns(string path, IEnumerable<DeltaNewColumn> columns, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(AddColumnsCore(path, columns, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="AddColumns(string, IEnumerable{DeltaNewColumn}, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="columns">The columns, added in order (a later one may be placed after an earlier one).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task AddColumnsAsync(string path, IEnumerable<DeltaNewColumn> columns, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        AddColumnsCore(path, columns, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask AddColumnsCore(string path, IEnumerable<DeltaNewColumn> columns, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(columns);
         DeltaNewColumn[] added = [.. columns];
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DeltaAddColumns(
+        await PolarsWrapper.DeltaAddColumnsAsync(
             path, [.. added.Select(c => c.Column)], [.. added.Select(c => c.Type.Handle)], [.. added.Select(c => c.Comment)],
-            [.. added.Select(c => c.After)], [.. added.Select(c => c.First)], keys, values);
+            [.. added.Select(c => c.After)], [.. added.Select(c => c.First)], keys, values, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -371,11 +429,26 @@ public static class Delta
     /// <param name="keys">The properties; a <c>delta.</c> key matches without regard to case.</param>
     /// <param name="ifExists">Skip properties the table does not have instead of failing (Spark always skips them).</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    public static void UnsetTableProperties(string path, IEnumerable<string> keys, bool ifExists = false, CloudOptions? cloudOptions = null)
+    public static void UnsetTableProperties(string path, IEnumerable<string> keys, bool ifExists = false, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(UnsetTablePropertiesCore(path, keys, ifExists, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="UnsetTableProperties(string, IEnumerable{string}, bool, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="keys">The properties; a <c>delta.</c> key matches without regard to case.</param>
+    /// <param name="ifExists">Skip properties the table does not have instead of failing (Spark always skips them).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task UnsetTablePropertiesAsync(string path, IEnumerable<string> keys, bool ifExists = false, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        UnsetTablePropertiesCore(path, keys, ifExists, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask UnsetTablePropertiesCore(string path, IEnumerable<string> keys, bool ifExists, CloudOptions? cloudOptions,
+        bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(keys);
         var (_, _, _, _, _, _, cloudKeys, cloudValues) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DeltaUnsetTableProperties(path, [.. keys], ifExists, cloudKeys, cloudValues);
+        await PolarsWrapper.DeltaUnsetTablePropertiesAsync(path, [.. keys], ifExists, cloudKeys, cloudValues, async,
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -385,10 +458,21 @@ public static class Delta
     /// </summary>
     /// <param name="path">The table location: a local directory or a cloud URL.</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    public static DeltaTableDetail Detail(string path, CloudOptions? cloudOptions = null)
+    public static DeltaTableDetail Detail(string path, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(DetailCore(path, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="Detail(string, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task<DeltaTableDetail> DetailAsync(string path, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        DetailCore(path, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask<DeltaTableDetail> DetailCore(string path, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        return DeltaTableDetail.Of(PolarsWrapper.DeltaDetail(path, keys, values));
+        return DeltaTableDetail.Of(await PolarsWrapper.DeltaDetailAsync(path, keys, values, async, cancellationToken).ConfigureAwait(false));
     }
 
     /// <summary>
@@ -407,16 +491,29 @@ public static class Delta
     /// <param name="cloudOptions">Cloud storage configuration, for both tables.</param>
     /// <remarks>The clone reads the source's files: a <see cref="Vacuum"/> of the source that deletes files the clone
     /// still refers to breaks the clone, as in Spark.</remarks>
-    public static void Clone(
-        string sourcePath,
-        string targetPath,
-        long? version = null,
-        DateTimeOffset? asOf = null,
-        Dictionary<string, string>? properties = null,
-        CloudOptions? cloudOptions = null)
+    public static void Clone(string sourcePath, string targetPath, long? version = null, DateTimeOffset? asOf = null, Dictionary<string,
+        string>? properties = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(CloneCore(sourcePath, targetPath, version, asOf, properties, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="Clone(string, string, long?, DateTimeOffset?, Dictionary{string, string}, CloudOptions?)"/>
+    /// <param name="sourcePath">The table to clone: a local directory or a cloud URL.</param>
+    /// <param name="targetPath">Where the clone goes: an empty location on the same store (both local, or in the same
+    /// bucket or container, reached with the same <paramref name="cloudOptions"/>).</param>
+    /// <param name="version">The source version to clone; null for its latest.</param>
+    /// <param name="asOf">The source version current at this time; null for its latest. Not with <paramref name="version"/>.</param>
+    /// <param name="properties">Table properties set on the clone, over the source's.</param>
+    /// <param name="cloudOptions">Cloud storage configuration, for both tables.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task CloneAsync(string sourcePath, string targetPath, long? version = null, DateTimeOffset? asOf = null, Dictionary<string,
+        string>? properties = null, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        CloneCore(sourcePath, targetPath, version, asOf, properties, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask CloneCore(string sourcePath, string targetPath, long? version, DateTimeOffset? asOf, Dictionary<string,
+        string>? properties, CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken)
     {
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DeltaClone(sourcePath, targetPath, version, asOf, properties?.Keys.ToArray(), properties?.Values.ToArray(), keys, values);
+        await PolarsWrapper.DeltaCloneAsync(sourcePath, targetPath, version, asOf, properties?.Keys.ToArray(), properties?.Values.ToArray(), keys,
+            values, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -436,12 +533,32 @@ public static class Delta
     /// <remarks>The schema is the union of the files' columns; a column whose type differs between files is refused,
     /// as are types Delta has no counterpart for (times, nanosecond timestamps). Types are read as Spark reads them:
     /// unsigned integers widened, timestamps not adjusted to UTC as timestamps without time zone.</remarks>
-    public static void ConvertToDelta(string path, IntoSchema? partitionBy = null, bool collectStatistics = true, CloudOptions? cloudOptions = null)
+    public static void ConvertToDelta(string path, IntoSchema? partitionBy = null, bool collectStatistics = true,
+        CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(ConvertToDeltaCore(path, partitionBy, collectStatistics, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="ConvertToDelta(string, IntoSchema?, bool, CloudOptions?)"/>
+    /// <param name="path">The directory: a local directory or a cloud URL. Every file outside directories and files
+    /// whose names start with <c>_</c> or <c>.</c> is read as Parquet.</param>
+    /// <param name="partitionBy">The partition columns and their types, when the files lie in Hive directories
+    /// (<c>key=value</c>, percent-encoded, <c>__HIVE_DEFAULT_PARTITION__</c> for null); they come last in the table's
+    /// schema. Null for none.</param>
+    /// <param name="collectStatistics">Give each file the statistics of its footer (true, as Spark); false for none
+    /// (Spark's <c>NO STATISTICS</c>).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task ConvertToDeltaAsync(string path, IntoSchema? partitionBy = null, bool collectStatistics = true,
+        CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        ConvertToDeltaCore(path, partitionBy, collectStatistics, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask ConvertToDeltaCore(string path, IntoSchema? partitionBy, bool collectStatistics, CloudOptions? cloudOptions,
+        bool async, CancellationToken cancellationToken)
     {
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
         try
         {
-            PolarsWrapper.DeltaConvertToDelta(path, partitionBy?.Consume().Handle, collectStatistics, keys, values);
+            await PolarsWrapper.DeltaConvertToDeltaAsync(path, partitionBy?.Consume().Handle, collectStatistics, keys, values, async,
+                cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -461,12 +578,27 @@ public static class Delta
     /// <c>length(s) &lt; 10 OR s IS NULL</c>), deterministic, kept as written.</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
     /// <remarks>Timestamps are read in <see cref="SessionTimeZone"/>.</remarks>
-    public static void AddConstraint(string path, string name, string expression, CloudOptions? cloudOptions = null)
+    public static void AddConstraint(string path, string name, string expression, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(AddConstraintCore(path, name, expression, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="AddConstraint(string, string, string, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="name">The constraint's name, any case (kept lower-cased, as Spark keeps it); not one the table has.</param>
+    /// <param name="expression">A Boolean Spark SQL expression over the table's columns (<c>a &gt; 0</c>,
+    /// <c>length(s) &lt; 10 OR s IS NULL</c>), deterministic, kept as written.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task AddConstraintAsync(string path, string name, string expression, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        AddConstraintCore(path, name, expression, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask AddConstraintCore(string path, string name, string expression, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(expression);
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DeltaAddConstraint(path, name, expression, keys, values);
+        await PolarsWrapper.DeltaAddConstraintAsync(path, name, expression, keys, values, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -477,11 +609,25 @@ public static class Delta
     /// <param name="name">The constraint's name, any case.</param>
     /// <param name="ifExists">Skip a constraint the table does not have instead of failing (nothing is committed then).</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    public static void DropConstraint(string path, string name, bool ifExists = false, CloudOptions? cloudOptions = null)
+    public static void DropConstraint(string path, string name, bool ifExists = false, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(DropConstraintCore(path, name, ifExists, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="DropConstraint(string, string, bool, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="name">The constraint's name, any case.</param>
+    /// <param name="ifExists">Skip a constraint the table does not have instead of failing (nothing is committed then).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task DropConstraintAsync(string path, string name, bool ifExists = false, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        DropConstraintCore(path, name, ifExists, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask DropConstraintCore(string path, string name, bool ifExists, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(name);
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DeltaDropConstraint(path, name, ifExists, keys, values);
+        await PolarsWrapper.DeltaDropConstraintAsync(path, name, ifExists, keys, values, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -494,11 +640,25 @@ public static class Delta
     /// <param name="column">A top-level column, any case; not a generated or an identity column.</param>
     /// <param name="expression">A constant Spark SQL expression, kept as written.</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    public static void SetColumnDefault(string path, string column, string expression, CloudOptions? cloudOptions = null)
+    public static void SetColumnDefault(string path, string column, string expression, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(SetColumnDefaultCore(path, column, expression, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="SetColumnDefault(string, string, string, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">A top-level column, any case; not a generated or an identity column.</param>
+    /// <param name="expression">A constant Spark SQL expression, kept as written.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task SetColumnDefaultAsync(string path, string column, string expression, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        SetColumnDefaultCore(path, column, expression, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask SetColumnDefaultCore(string path, string column, string expression, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(expression);
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DeltaSetColumnDefault(path, column, expression, keys, values);
+        await PolarsWrapper.DeltaSetColumnDefaultAsync(path, column, expression, keys, values, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -508,10 +668,23 @@ public static class Delta
     /// <param name="path">The table location: a local directory or a cloud URL.</param>
     /// <param name="column">A top-level column, any case.</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    public static void DropColumnDefault(string path, string column, CloudOptions? cloudOptions = null)
+    public static void DropColumnDefault(string path, string column, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(DropColumnDefaultCore(path, column, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="DropColumnDefault(string, string, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">A top-level column, any case.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task DropColumnDefaultAsync(string path, string column, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        DropColumnDefaultCore(path, column, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask DropColumnDefaultCore(string path, string column, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DeltaDropColumnDefault(path, column, keys, values);
+        await PolarsWrapper.DeltaDropColumnDefaultAsync(path, column, keys, values, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -522,11 +695,24 @@ public static class Delta
     /// <param name="path">The table location: a local directory or a cloud URL.</param>
     /// <param name="columns">The clustering columns, dotted for nested fields; at most four. Empty for none.</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    public static void ClusterBy(string path, IEnumerable<string> columns, CloudOptions? cloudOptions = null)
+    public static void ClusterBy(string path, IEnumerable<string> columns, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(ClusterByCore(path, columns, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="ClusterBy(string, IEnumerable{string}, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="columns">The clustering columns, dotted for nested fields; at most four. Empty for none.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task ClusterByAsync(string path, IEnumerable<string> columns, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        ClusterByCore(path, columns, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask ClusterByCore(string path, IEnumerable<string> columns, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(columns);
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DeltaClusterBy(path, [.. columns], keys, values);
+        await PolarsWrapper.DeltaClusterByAsync(path, [.. columns], keys, values, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -540,10 +726,26 @@ public static class Delta
     /// <param name="newName">The new name (of the last part, for a nested field). Names compare without regard to
     /// case: a name the struct already has, even differing only in case, is refused.</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    public static void RenameColumn(string path, string column, string newName, CloudOptions? cloudOptions = null)
+    public static void RenameColumn(string path, string column, string newName, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(RenameColumnCore(path, column, newName, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="RenameColumn(string, string, string, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">The column, any case; dotted for a nested field, with <c>element</c> for an array's
+    /// element and <c>key</c> / <c>value</c> for a map's (<c>items.element.price</c>); a part holding a dot in backticks.</param>
+    /// <param name="newName">The new name (of the last part, for a nested field). Names compare without regard to
+    /// case: a name the struct already has, even differing only in case, is refused.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task RenameColumnAsync(string path, string column, string newName, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        RenameColumnCore(path, column, newName, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask RenameColumnCore(string path, string column, string newName, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DeltaRenameColumn(path, column, newName, keys, values);
+        await PolarsWrapper.DeltaRenameColumnAsync(path, column, newName, keys, values, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -556,11 +758,25 @@ public static class Delta
     /// <param name="columns">The columns, named as in <see cref="RenameColumn"/>.</param>
     /// <param name="ifExists">Skip columns the table does not have instead of failing (no commit when none exists).</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    public static void DropColumns(string path, IEnumerable<string> columns, bool ifExists = false, CloudOptions? cloudOptions = null)
+    public static void DropColumns(string path, IEnumerable<string> columns, bool ifExists = false, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(DropColumnsCore(path, columns, ifExists, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="DropColumns(string, IEnumerable{string}, bool, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="columns">The columns, named as in <see cref="RenameColumn"/>.</param>
+    /// <param name="ifExists">Skip columns the table does not have instead of failing (no commit when none exists).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task DropColumnsAsync(string path, IEnumerable<string> columns, bool ifExists = false, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        DropColumnsCore(path, columns, ifExists, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask DropColumnsCore(string path, IEnumerable<string> columns, bool ifExists, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(columns);
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DeltaDropColumns(path, [.. columns], ifExists, keys, values);
+        await PolarsWrapper.DeltaDropColumnsAsync(path, [.. columns], ifExists, keys, values, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -574,11 +790,25 @@ public static class Delta
     /// <param name="column">The column, named as in <see cref="RenameColumn"/>; an array element or map key or value too.</param>
     /// <param name="type">The new type, as data of this type would be written (Int64 is Delta's long, and so on).</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    public static void ChangeColumnType(string path, string column, DataType type, CloudOptions? cloudOptions = null)
+    public static void ChangeColumnType(string path, string column, DataType type, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(ChangeColumnTypeCore(path, column, type, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="ChangeColumnType(string, string, DataType, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">The column, named as in <see cref="RenameColumn"/>; an array element or map key or value too.</param>
+    /// <param name="type">The new type, as data of this type would be written (Int64 is Delta's long, and so on).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task ChangeColumnTypeAsync(string path, string column, DataType type, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        ChangeColumnTypeCore(path, column, type, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask ChangeColumnTypeCore(string path, string column, DataType type, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(type);
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DeltaChangeColumnType(path, column, type.Handle, keys, values);
+        await PolarsWrapper.DeltaChangeColumnTypeAsync(path, column, type.Handle, keys, values, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -590,10 +820,24 @@ public static class Delta
     /// <param name="column">The column, named as in <see cref="RenameColumn"/>; <c>element</c> / <c>value</c> for the
     /// elements of an array or the values of a map.</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    public static void DropColumnNotNull(string path, string column, CloudOptions? cloudOptions = null)
+    public static void DropColumnNotNull(string path, string column, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(DropColumnNotNullCore(path, column, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="DropColumnNotNull(string, string, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">The column, named as in <see cref="RenameColumn"/>; <c>element</c> / <c>value</c> for the
+    /// elements of an array or the values of a map.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task DropColumnNotNullAsync(string path, string column, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        DropColumnNotNullCore(path, column, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask DropColumnNotNullCore(string path, string column, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DeltaDropColumnNotNull(path, column, keys, values);
+        await PolarsWrapper.DeltaDropColumnNotNullAsync(path, column, keys, values, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -605,11 +849,25 @@ public static class Delta
     /// <param name="column">The column, named as in <see cref="RenameColumn"/>.</param>
     /// <param name="comment">The comment (empty is kept as an empty comment).</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    public static void SetColumnComment(string path, string column, string comment, CloudOptions? cloudOptions = null)
+    public static void SetColumnComment(string path, string column, string comment, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(SetColumnCommentCore(path, column, comment, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="SetColumnComment(string, string, string, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">The column, named as in <see cref="RenameColumn"/>.</param>
+    /// <param name="comment">The comment (empty is kept as an empty comment).</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task SetColumnCommentAsync(string path, string column, string comment, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        SetColumnCommentCore(path, column, comment, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask SetColumnCommentCore(string path, string column, string comment, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(comment);
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DeltaSetColumnComment(path, column, comment, keys, values);
+        await PolarsWrapper.DeltaSetColumnCommentAsync(path, column, comment, keys, values, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -622,10 +880,25 @@ public static class Delta
     /// <param name="after">The column of the same struct to place it after, by its name only (for <c>address.zip</c>
     /// after <c>address.city</c>: <c>"city"</c>); null to place it first.</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    public static void MoveColumn(string path, string column, string? after = null, CloudOptions? cloudOptions = null)
+    public static void MoveColumn(string path, string column, string? after = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(MoveColumnCore(path, column, after, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="MoveColumn(string, string, string?, CloudOptions?)"/>
+    /// <param name="path">The table location: a local directory or a cloud URL.</param>
+    /// <param name="column">The column, named as in <see cref="RenameColumn"/>.</param>
+    /// <param name="after">The column of the same struct to place it after, by its name only (for <c>address.zip</c>
+    /// after <c>address.city</c>: <c>"city"</c>); null to place it first.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task MoveColumnAsync(string path, string column, string? after = null, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        MoveColumnCore(path, column, after, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask MoveColumnCore(string path, string column, string? after, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DeltaMoveColumn(path, column, after, keys, values);
+        await PolarsWrapper.DeltaMoveColumnAsync(path, column, after, keys, values, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -641,16 +914,26 @@ public static class Delta
     /// <param name="path">Path to the Delta table.</param>
     /// <param name="predicate">Filter expression to identify rows to delete.</param>
     /// <param name="cloudOptions">Cloud storage configuration.</param>
-    public static void Delete(
-        string path,
-        Expr predicate,
-        CloudOptions? cloudOptions = null)
+    public static void Delete(string path, Expr predicate, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(DeleteCore(path, predicate, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="Delete(string, Expr, CloudOptions?)"/>
+    /// <param name="path">Path to the Delta table.</param>
+    /// <param name="predicate">Filter expression to identify rows to delete.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task DeleteAsync(string path, Expr predicate, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        DeleteCore(path, predicate, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask DeleteCore(string path, Expr predicate, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
-        var (provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
+        var (provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys,
+            values) = CloudOptions.ParseCloudOptions(cloudOptions);
 
         using var clonedPredicate = predicate.CloneHandle();
 
-        PolarsWrapper.DeltaDelete(
+        await PolarsWrapper.DeltaDeleteAsync(
             path,
             clonedPredicate,
             provider.ToNative(),
@@ -660,8 +943,8 @@ public static class Delta
             retryMaxBackoffMs,
             cacheTtl,
             keys,
-            values
-        );
+            values, async, cancellationToken
+        ).ConfigureAwait(false);
     }
     /// <summary>
     /// Updates the columns of the rows that match a predicate, as SQL <c>UPDATE table SET col = expr WHERE predicate</c>.
@@ -683,11 +966,21 @@ public static class Delta
     /// Delta.Update(path, Polars.Col("Id") == 3, new Dictionary&lt;string, Expr&gt; { ["Price"] = Polars.Col("Price") * 2 });
     /// </code>
     /// </example>
-    public static void Update(
-        string path,
-        Expr? predicate,
-        IReadOnlyDictionary<string, Expr> set,
-        CloudOptions? cloudOptions = null)
+    public static void Update(string path, Expr? predicate, IReadOnlyDictionary<string, Expr> set, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(UpdateCore(path, predicate, set, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="Update(string, Expr?, IReadOnlyDictionary{string, Expr}, CloudOptions?)"/>
+    /// <param name="path">Path to the Delta table.</param>
+    /// <param name="predicate">Filter expression to identify rows to update; null updates every row.</param>
+    /// <param name="set">Column names mapped to the expressions of their new values.</param>
+    /// <param name="cloudOptions">Cloud storage configuration.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task UpdateAsync(string path, Expr? predicate, IReadOnlyDictionary<string, Expr> set, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        UpdateCore(path, predicate, set, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask UpdateCore(string path, Expr? predicate, IReadOnlyDictionary<string, Expr> set, CloudOptions? cloudOptions,
+        bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(set);
@@ -707,7 +1000,7 @@ public static class Delta
             i++;
         }
 
-        PolarsWrapper.DeltaUpdate(
+        await PolarsWrapper.DeltaUpdateAsync(
             path,
             predicate?.CloneHandle(),
             columns,
@@ -719,8 +1012,8 @@ public static class Delta
             retryMaxBackoffMs,
             cacheTtl,
             keys,
-            values
-        );
+            values, async, cancellationToken
+        ).ConfigureAwait(false);
     }
     /// <summary>
     /// Recursively delete files and directories in the table that are no longer needed by the table for maintaining the transaction history.
@@ -744,27 +1037,50 @@ public static class Delta
     /// </param>
     /// <param name="cloudOptions">Cloud storage credentials and configuration (e.g. AWS Keys, Azure Secrets).</param>
     /// <returns>The number of files deleted (or selected for deletion in dry-run mode).</returns>
-    public static long Vacuum(
-        string path,
-        int? retentionHours = null,
-        bool enforceRetention = true,
-        bool dryRun = false,
-        bool vacuumModeFull = false,
-        CloudOptions? cloudOptions = null)
+    public static long Vacuum(string path, int? retentionHours = null, bool enforceRetention = true, bool dryRun = false,
+        bool vacuumModeFull = false, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(VacuumCore(path, retentionHours, enforceRetention, dryRun, vacuumModeFull, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="Vacuum(string, int?, bool, bool, bool, CloudOptions?)"/>
+    /// <param name="path">The root URI of the Delta table (e.g., "s3://bucket/table").</param>
+    /// <param name="retentionHours">
+    /// The retention threshold in hours. Files removed before this threshold will be deleted.
+    /// Set to -1 to use the default retention period configured in the table (usually 168 hours / 7 days).
+    /// </param>
+    /// <param name="enforceRetention">
+    /// If true, prevents the vacuum command from deleting files that have not yet reached the retention threshold.
+    /// Setting this to false allows forcing deletion of recent files (use with caution).
+    /// </param>
+    /// <param name="dryRun">
+    /// If true, simply returns the number of files that would be deleted, without actually deleting them.
+    /// </param>
+    /// <param name="vacuumModeFull">
+    /// Specifies the vacuum mode:
+    /// <para>false (Lite): Only removes files that are explicitly referenced as removed in the transaction log. Faster.</para>
+    /// <para>true (Full): Scans the entire storage directory to find and remove any files not referenced in the transaction log (including orphan files from failed writes). Slower but more thorough.</para>
+    /// </param>
+    /// <param name="cloudOptions">Cloud storage credentials and configuration (e.g. AWS Keys, Azure Secrets).</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task<long> VacuumAsync(string path, int? retentionHours = null, bool enforceRetention = true, bool dryRun = false,
+        bool vacuumModeFull = false, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        VacuumCore(path, retentionHours, enforceRetention, dryRun, vacuumModeFull, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask<long> VacuumCore(string path, int? retentionHours, bool enforceRetention, bool dryRun, bool vacuumModeFull,
+        CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken)
     {
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
         int retentionArg = retentionHours ?? -1;
         if (retentionHours.HasValue && retentionHours.Value < 0)
             throw new ArgumentException("Retention hours cannot be negative.", nameof(retentionHours));
-        return PolarsWrapper.Vacuum(
+        return await PolarsWrapper.VacuumAsync(
             path,
             retentionArg,
             enforceRetention,
             dryRun,
             vacuumModeFull,
             keys,
-            values
-        );
+            values, async, cancellationToken
+        ).ConfigureAwait(false);
     }
     /// <summary>
     /// Restores the Delta table to a previous state: a version, or the version current at a time.
@@ -782,18 +1098,33 @@ public static class Delta
     /// <returns>The new version number of the table after the restore operation (the current one when the table is
     /// already as the target).</returns>
     /// <exception cref="ArgumentException">Thrown if neither or both of version and asOf are provided.</exception>
-    public static long Restore(
-        string path,
-        long? version = null,
-        DateTimeOffset? asOf = null,
-        bool ignoreMissingFiles = false,
-        bool protocolDowngradeAllowed = false,
-        CloudOptions? cloudOptions = null)
+    public static long Restore(string path, long? version = null, DateTimeOffset? asOf = null, bool ignoreMissingFiles = false,
+        bool protocolDowngradeAllowed = false, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(RestoreCore(path, version, asOf, ignoreMissingFiles, protocolDowngradeAllowed, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="Restore(string, long?, DateTimeOffset?, bool, bool, CloudOptions?)"/>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="version">The version to restore to; null when restoring by time.</param>
+    /// <param name="asOf">Restore to the latest version committed at or before this time; null when restoring by version.</param>
+    /// <param name="ignoreMissingFiles">
+    /// If true, the restore operation will ignore missing files (e.g., those deleted by Vacuum).
+    /// If false, it will fail if any required files are missing.
+    /// </param>
+    /// <param name="protocolDowngradeAllowed">Whether to allow downgrading the Delta Protocol version during restore (rarely needed).</param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task<long> RestoreAsync(string path, long? version = null, DateTimeOffset? asOf = null, bool ignoreMissingFiles = false,
+        bool protocolDowngradeAllowed = false, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        RestoreCore(path, version, asOf, ignoreMissingFiles, protocolDowngradeAllowed, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask<long> RestoreCore(string path, long? version, DateTimeOffset? asOf, bool ignoreMissingFiles,
+        bool protocolDowngradeAllowed, CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken)
     {
         if (version.HasValue == asOf.HasValue)
             throw new ArgumentException("Give a version or a time to restore to (one of them).");
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        return PolarsWrapper.Restore(path, version, asOf, ignoreMissingFiles, protocolDowngradeAllowed, keys, values);
+        return await PolarsWrapper.RestoreAsync(path, version, asOf, ignoreMissingFiles, protocolDowngradeAllowed, keys, values, async,
+            cancellationToken).ConfigureAwait(false);
     }
     /// <summary>
     /// Returns provenance information, including the operation, user, timestamp, etc., for each write to a table.
@@ -802,13 +1133,23 @@ public static class Delta
     /// <param name="limit">The number of latest commits to retrieve. Set to 0 (default) to retrieve all history.</param>
     /// <param name="cloudOptions">Cloud storage credentials.</param>
     /// <returns>A DataFrame containing the commit history.</returns>
-    public static DataFrame History(
-        string path,
-        int limit = 0,
-        CloudOptions? cloudOptions = null)
+    public static DataFrame History(string path, int limit = 0, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(HistoryCore(path, limit, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="History(string, int, CloudOptions?)"/>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="limit">The number of latest commits to retrieve. Set to 0 (default) to retrieve all history.</param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task<DataFrame> HistoryAsync(string path, int limit = 0, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        HistoryCore(path, limit, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask<DataFrame> HistoryCore(string path, int limit, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        string json = PolarsWrapper.History(path, limit, keys, values);
+        string json = await PolarsWrapper.HistoryAsync(path, limit, keys, values, async, cancellationToken).ConfigureAwait(false);
         byte[] buffer = Encoding.UTF8.GetBytes(json);
 
         var df = DataFrame.ReadJson(buffer, jsonFormat: JsonFormat.Json, inferSchemaLen: 2000);
@@ -888,13 +1229,34 @@ public static class Delta
     /// on any of them skip files. <paramref name="zOrderColumns"/> cannot be given then.
     /// </remarks>
     /// <exception cref="ArgumentException">Thrown if the path is empty or target size is invalid.</exception>
-    public static long Optimize(
-        string path,
-        long targetSizeMb = 128,
-        Dictionary<string, string>? partitionFilters = null,
-        IEnumerable<string>? zOrderColumns = null,
-        CloudOptions? cloudOptions = null,
-        bool full = false)
+    public static long Optimize(string path, long targetSizeMb = 128, Dictionary<string, string>? partitionFilters = null,
+        IEnumerable<string>? zOrderColumns = null, CloudOptions? cloudOptions = null, bool full = false) =>
+        DualMode.Sync(OptimizeCore(path, targetSizeMb, partitionFilters, zOrderColumns, cloudOptions, full, async: false, default));
+
+    /// <inheritdoc cref="Optimize(string, long, Dictionary{string, string}, IEnumerable{string}, CloudOptions?, bool)"/>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="targetSizeMb">The target file size in Megabytes for the compacted files (default: 128 MB).</param>
+    /// <param name="partitionFilters">
+    /// Optional dictionary of partition key-value pairs to restrict optimization to specific partitions.
+    /// <para>Example: <c>new Dictionary&lt;string, string&gt; { { "date", "2024-01-01" } }</c></para>
+    /// </param>
+    /// <param name="zOrderColumns">
+    /// Optional list of column names to apply Z-Order clustering.
+    /// <para>Z-Ordering co-locates data based on these columns, significantly speeding up queries that filter on them.</para>
+    /// </param>
+    /// <param name="cloudOptions">Cloud storage credentials and configuration.</param>
+    /// <param name="full">
+    /// On a table with liquid clustering, also recluster the data clustered by earlier clustering columns (Spark's
+    /// <c>OPTIMIZE FULL</c>). Without it, an optimize of such a table clusters new data only.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task<long> OptimizeAsync(string path, long targetSizeMb = 128, Dictionary<string, string>? partitionFilters = null,
+        IEnumerable<string>? zOrderColumns = null, CloudOptions? cloudOptions = null, bool full = false,
+        CancellationToken cancellationToken = default) =>
+        OptimizeCore(path, targetSizeMb, partitionFilters, zOrderColumns, cloudOptions, full, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask<long> OptimizeCore(string path, long targetSizeMb, Dictionary<string, string>? partitionFilters,
+        IEnumerable<string>? zOrderColumns, CloudOptions? cloudOptions, bool full, bool async, CancellationToken cancellationToken)
     {
         // 1. Validation
         if (string.IsNullOrWhiteSpace(path))
@@ -925,7 +1287,7 @@ public static class Delta
 
         // 4. Call Wrapper
         // The wrapper returns ulong (nuint), we cast to long for API consistency
-        ulong result = PolarsWrapper.Optimize(
+        ulong result = await PolarsWrapper.OptimizeAsync(
             path,
             targetSizeMb,
             filterJson,
@@ -938,8 +1300,8 @@ public static class Delta
             cacheTtl,
             keys,
             values,
-            full
-        );
+            full, async, cancellationToken
+        ).ConfigureAwait(false);
 
         return (long)result;
     }
@@ -957,21 +1319,34 @@ public static class Delta
     /// If false, and the current protocol is too low, the operation will fail.
     /// </param>
     /// <param name="cloudOptions">Cloud storage credentials.</param>
-    public static void AddFeature(
-        string path,
-        string featureName,
-        bool allowProtocolIncrease = true,
-        CloudOptions? cloudOptions = null)
+    public static void AddFeature(string path, string featureName, bool allowProtocolIncrease = true, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(AddFeatureCore(path, featureName, allowProtocolIncrease, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="AddFeature(string, string, bool, CloudOptions?)"/>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="featureName">The name of the feature to enable (use <see cref="DeltaTableFeatures"/> constants).</param>
+    /// <param name="allowProtocolIncrease">
+    /// If true, allows the operation to upgrade the table's Protocol Version if the feature requires it.
+    /// If false, and the current protocol is too low, the operation will fail.
+    /// </param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task AddFeatureAsync(string path, string featureName, bool allowProtocolIncrease = true, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        AddFeatureCore(path, featureName, allowProtocolIncrease, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask AddFeatureCore(string path, string featureName, bool allowProtocolIncrease, CloudOptions? cloudOptions,
+        bool async, CancellationToken cancellationToken)
     {
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
 
-        PolarsWrapper.AddFeature(
+        await PolarsWrapper.AddFeatureAsync(
             path,
             featureName,
             allowProtocolIncrease,
             keys,
-            values
-        );
+            values, async, cancellationToken
+        ).ConfigureAwait(false);
     }
     /// <summary>
     /// Drops a table feature, as Spark's <c>ALTER TABLE … DROP FEATURE</c>: the feature's traces are removed first
@@ -998,10 +1373,24 @@ public static class Delta
     /// <param name="featureName">The feature, any case (see <see cref="DeltaTableFeatures"/>).</param>
     /// <param name="cloudOptions">Cloud storage credentials.</param>
     /// <param name="truncateHistory">Delete the history instead of protecting it (Spark's <c>TRUNCATE HISTORY</c>).</param>
-    public static void DropFeature(string path, string featureName, CloudOptions? cloudOptions = null, bool truncateHistory = false)
+    public static void DropFeature(string path, string featureName, CloudOptions? cloudOptions = null, bool truncateHistory = false) =>
+        DualMode.Sync(DropFeatureCore(path, featureName, cloudOptions, truncateHistory, async: false, default));
+
+    /// <inheritdoc cref="DropFeature(string, string, CloudOptions?, bool)"/>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="featureName">The feature, any case (see <see cref="DeltaTableFeatures"/>).</param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <param name="truncateHistory">Delete the history instead of protecting it (Spark's <c>TRUNCATE HISTORY</c>).</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task DropFeatureAsync(string path, string featureName, CloudOptions? cloudOptions = null, bool truncateHistory = false,
+        CancellationToken cancellationToken = default) =>
+        DropFeatureCore(path, featureName, cloudOptions, truncateHistory, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask DropFeatureCore(string path, string featureName, CloudOptions? cloudOptions, bool truncateHistory, bool async,
+        CancellationToken cancellationToken)
     {
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        PolarsWrapper.DropFeature(path, featureName, keys, values, truncateHistory);
+        await PolarsWrapper.DropFeatureAsync(path, featureName, keys, values, truncateHistory, async, cancellationToken).ConfigureAwait(false);
     }
     /// <summary>
     /// Purges deleted rows and dropped columns from the table's current files, as Spark's <c>REORG TABLE … APPLY
@@ -1015,10 +1404,25 @@ public static class Delta
     /// <param name="partitionFilters">Only the partitions whose partition columns have these values (a null value: the
     /// column is null), as Spark's <c>REORG TABLE … WHERE</c>; other columns are refused. Null: the whole table.</param>
     /// <returns>The number of files rewritten; 0 when no file needed it (nothing is committed then).</returns>
-    public static long Purge(string path, CloudOptions? cloudOptions = null, IReadOnlyDictionary<string, string?>? partitionFilters = null)
+    public static long Purge(string path, CloudOptions? cloudOptions = null, IReadOnlyDictionary<string, string?>? partitionFilters = null) =>
+        DualMode.Sync(PurgeCore(path, cloudOptions, partitionFilters, async: false, default));
+
+    /// <inheritdoc cref="Purge(string, CloudOptions?, IReadOnlyDictionary{string, string?})"/>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <param name="partitionFilters">Only the partitions whose partition columns have these values (a null value: the
+    /// column is null), as Spark's <c>REORG TABLE … WHERE</c>; other columns are refused. Null: the whole table.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task<long> PurgeAsync(string path, CloudOptions? cloudOptions = null, IReadOnlyDictionary<string,
+        string?>? partitionFilters = null, CancellationToken cancellationToken = default) =>
+        PurgeCore(path, cloudOptions, partitionFilters, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask<long> PurgeCore(string path, CloudOptions? cloudOptions, IReadOnlyDictionary<string, string?>? partitionFilters,
+        bool async, CancellationToken cancellationToken)
     {
         var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
-        return (long)PolarsWrapper.DeltaPurge(path, keys, values, partitionFilters?.Keys.ToArray(), partitionFilters?.Values.ToArray());
+        return (long)await PolarsWrapper.DeltaPurgeAsync(path, keys, values, partitionFilters?.Keys.ToArray(), partitionFilters?.Values.ToArray(),
+            async, cancellationToken).ConfigureAwait(false);
     }
     /// <summary>
     /// Sets or updates properties on the Delta Table.
@@ -1029,11 +1433,24 @@ public static class Delta
     /// If true, the operation fails if you try to update a property that doesn't strictly exist (rarely used, default false).
     /// </param>
     /// <param name="cloudOptions">Cloud storage credentials.</param>
-    public static void SetTableProperties(
-        string path,
-        Dictionary<string, string> properties,
-        bool raiseIfNotExists = false,
-        CloudOptions? cloudOptions = null)
+    public static void SetTableProperties(string path, Dictionary<string, string> properties, bool raiseIfNotExists = false,
+        CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(SetTablePropertiesCore(path, properties, raiseIfNotExists, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="SetTableProperties(string, Dictionary{string, string}, bool, CloudOptions?)"/>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="properties">A dictionary of key-value pairs to set.</param>
+    /// <param name="raiseIfNotExists">
+    /// If true, the operation fails if you try to update a property that doesn't strictly exist (rarely used, default false).
+    /// </param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task SetTablePropertiesAsync(string path, Dictionary<string, string> properties, bool raiseIfNotExists = false,
+        CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        SetTablePropertiesCore(path, properties, raiseIfNotExists, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask SetTablePropertiesCore(string path, Dictionary<string, string> properties, bool raiseIfNotExists,
+        CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken)
     {
         if (properties == null || properties.Count == 0)
             throw new ArgumentException("Properties dictionary cannot be empty.", nameof(properties));
@@ -1046,14 +1463,14 @@ public static class Delta
         var (_, _, _, _, _, _, cloudKeys, cloudValues) = CloudOptions.ParseCloudOptions(cloudOptions);
 
         // 3. Call Wrapper
-        PolarsWrapper.SetTableProperties(
+        await PolarsWrapper.SetTablePropertiesAsync(
             path,
             propKeys,
             propValues,
             raiseIfNotExists,
             cloudKeys,
-            cloudValues
-        );
+            cloudValues, async, cancellationToken
+        ).ConfigureAwait(false);
     }
     /// <summary>
     /// Reads the Change Data Feed (CDC) stream for a Delta table between the specified versions.
@@ -1065,12 +1482,23 @@ public static class Delta
     /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
     /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
     /// <returns>A LazyFrame containing the change data stream.</returns>
-    public static LazyFrame ReadChangeDataFeed(
-        string path,
-        long startVersion,
-        long endVersion,
-        CloudOptions? cloudOptions = null,
-        bool allowSchemaChanges = false)
+    public static LazyFrame ReadChangeDataFeed(string path, long startVersion, long endVersion, CloudOptions? cloudOptions = null,
+        bool allowSchemaChanges = false) =>
+        DualMode.Sync(ReadChangeDataFeedCore(path, startVersion, endVersion, cloudOptions, allowSchemaChanges, async: false, default));
+
+    /// <inheritdoc cref="ReadChangeDataFeed(string, long, long, CloudOptions?, bool)"/>
+    /// <param name="path">The URI or local path of the Delta table.</param>
+    /// <param name="startVersion">The starting version (inclusive).</param>
+    /// <param name="endVersion">The ending version (inclusive).</param>
+    /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
+    /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task<LazyFrame> ReadChangeDataFeedAsync(string path, long startVersion, long endVersion, CloudOptions? cloudOptions = null,
+        bool allowSchemaChanges = false, CancellationToken cancellationToken = default) =>
+        ReadChangeDataFeedCore(path, startVersion, endVersion, cloudOptions, allowSchemaChanges, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask<LazyFrame> ReadChangeDataFeedCore(string path, long startVersion, long endVersion, CloudOptions? cloudOptions,
+        bool allowSchemaChanges, bool async, CancellationToken cancellationToken)
     {
         if (startVersion > endVersion)
         {
@@ -1080,7 +1508,7 @@ public static class Delta
         var (provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values) =
             CloudOptions.ParseCloudOptions(cloudOptions);
 
-        var handle = PolarsWrapper.DeltaReadCdc(
+        var handle = await PolarsWrapper.DeltaReadCdcAsync(
             path,
             startVersion,
             endVersion,
@@ -1092,8 +1520,8 @@ public static class Delta
             cacheTtl,
             keys,
             values,
-            allowSchemaChanges
-        );
+            allowSchemaChanges, async, cancellationToken
+        ).ConfigureAwait(false);
 
         return new LazyFrame(handle);
     }
@@ -1107,12 +1535,23 @@ public static class Delta
     /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
     /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
     /// <returns>A LazyFrame containing the change data stream filtered by the exact milliseconds.</returns>
-    public static LazyFrame ReadChangeDataFeed(
-        string path,
-        DateTimeOffset startTimestamp,
-        DateTimeOffset? endTimestamp = null,
-        CloudOptions? cloudOptions = null,
-        bool allowSchemaChanges = false)
+    public static LazyFrame ReadChangeDataFeed(string path, DateTimeOffset startTimestamp, DateTimeOffset? endTimestamp = null,
+        CloudOptions? cloudOptions = null, bool allowSchemaChanges = false) =>
+        DualMode.Sync(ReadChangeDataFeedCore(path, startTimestamp, endTimestamp, cloudOptions, allowSchemaChanges, async: false, default));
+
+    /// <inheritdoc cref="ReadChangeDataFeed(string, DateTimeOffset, DateTimeOffset?, CloudOptions?, bool)"/>
+    /// <param name="path">The URI or local path of the Delta table.</param>
+    /// <param name="startTimestamp">The starting time (inclusive), in any offset.</param>
+    /// <param name="endTimestamp">Optional. The ending time (inclusive). Defaults to now if null.</param>
+    /// <param name="cloudOptions">Optional cloud storage credentials and retry policies.</param>
+    /// <param name="allowSchemaChanges">Read a range across a change Spark refuses to read across (a column renamed, dropped or changed in type), with the schema the changes are read with; by default such a range is refused, as in Spark, since the feed does not record the change (read the parts before and after it separately).</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task<LazyFrame> ReadChangeDataFeedAsync(string path, DateTimeOffset startTimestamp, DateTimeOffset? endTimestamp = null,
+        CloudOptions? cloudOptions = null, bool allowSchemaChanges = false, CancellationToken cancellationToken = default) =>
+        ReadChangeDataFeedCore(path, startTimestamp, endTimestamp, cloudOptions, allowSchemaChanges, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask<LazyFrame> ReadChangeDataFeedCore(string path, DateTimeOffset startTimestamp, DateTimeOffset? endTimestamp,
+        CloudOptions? cloudOptions, bool allowSchemaChanges, bool async, CancellationToken cancellationToken)
     {
         DateTimeOffset actualEnd = endTimestamp ?? DateTimeOffset.UtcNow;
 
@@ -1127,7 +1566,7 @@ public static class Delta
         var (provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values) =
             CloudOptions.ParseCloudOptions(cloudOptions);
 
-        var handle = PolarsWrapper.DeltaReadCdcByTime(
+        var handle = await PolarsWrapper.DeltaReadCdcByTimeAsync(
             path,
             startMs,
             endMs,
@@ -1139,8 +1578,8 @@ public static class Delta
             cacheTtl,
             keys,
             values,
-            allowSchemaChanges
-        );
+            allowSchemaChanges, async, cancellationToken
+        ).ConfigureAwait(false);
 
         return new LazyFrame(handle);
     }
@@ -1274,7 +1713,14 @@ public class DeltaMergeBuilder
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Delta.DeltaException">The merge is not valid for the table (a key or a
     /// column set is not its own, a clause of rows no source row matches reads the source), a target row is matched by
     /// more than one source row, a generated column set does not hold, or the commit failed.</exception>
-    public void Execute()
+    public void Execute() =>
+        DualMode.Sync(ExecuteCore(async: false, default));
+
+    /// <inheritdoc cref="Execute()"/>
+    public Task ExecuteAsync(CancellationToken cancellationToken = default) =>
+        ExecuteCore(async: true, cancellationToken).AsTask();
+
+    internal async ValueTask ExecuteCore(bool async, CancellationToken cancellationToken)
     {
         List<MergeClause> clauses = [.. _clauses.Select(c => new MergeClause(c.Kind, c.Condition.CloneHandle(),
             c.Set is null ? null : [.. c.Set.Select(static s => new MergeAssignment(s.Key, s.Value.Consume().CloneHandle()))]))];
@@ -1284,7 +1730,7 @@ public class DeltaMergeBuilder
 
         if (_catalog != null)
         {
-            PolarsWrapper.CatalogMergeOrdered(
+            await PolarsWrapper.CatalogMergeOrderedAsync(
                 _catalog.Handle,
                 _catalogName!,
                 _schemaName!,
@@ -1294,20 +1740,20 @@ public class DeltaMergeBuilder
                 clauses,
                 _canEvolve,
                 provider.ToNative(),
-                retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values
-            );
+                retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values, async, cancellationToken
+            ).ConfigureAwait(false);
         }
         else
         {
-            PolarsWrapper.DeltaMergeOrdered(
+            await PolarsWrapper.DeltaMergeOrderedAsync(
                 _sourceLf.CloneHandle(),
                 _path!,
                 _mergeKeys,
                 clauses,
                 _canEvolve,
                 provider.ToNative(),
-                retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values
-            );
+                retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values, async, cancellationToken
+            ).ConfigureAwait(false);
         }
     }
 

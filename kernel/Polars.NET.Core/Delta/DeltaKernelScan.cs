@@ -17,6 +17,8 @@ using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Helpers;
 using Polars.NET.Core.Wrappers;
 
+using Kaminari.Sazanami.Concurrency;
+
 namespace Polars.NET.Core.Delta;
 
 /// <summary>How a Delta table is read, beyond which version.</summary>
@@ -106,7 +108,20 @@ public static class DeltaKernelScan
         string tablePath, long? version, DateTimeOffset? asOf, Predicate? filter, CloudArgs? cloud, Action<int>? scannedFiles,
         KernelScanOptions? options, ScalarExpr? rowFilter, out long readVersion, out bool castsTypes)
     {
-        castsTypes = false;
+        (LazyFrameHandle frame, readVersion, castsTypes) =
+            DualMode.Sync(ScanPathAsync(tablePath, version, asOf, filter, cloud, scannedFiles, options, rowFilter, async: false, default));
+        return frame;
+    }
+
+    /// <summary>
+    /// As <see cref="ScanPath(string, long?, DateTimeOffset?, Predicate?, CloudArgs?, Action{int}?, KernelScanOptions?, ScalarExpr?, out long, out bool)"/>:
+    /// the table's log read asynchronously when <paramref name="async"/>; the frame's runs are not concerned.
+    /// </summary>
+    /// <returns>The frame, the version read, and whether the given schema changes a column's type.</returns>
+    internal static async ValueTask<(LazyFrameHandle Frame, long ReadVersion, bool CastsTypes)> ScanPathAsync(
+        string tablePath, long? version, DateTimeOffset? asOf, Predicate? filter, CloudArgs? cloud, Action<int>? scannedFiles,
+        KernelScanOptions? options, ScalarExpr? rowFilter, bool async, CancellationToken cancellationToken)
+    {
         if (version.HasValue && asOf.HasValue)
             throw new ArgumentException("Give a version or a time, not both.");
 
@@ -116,14 +131,13 @@ public static class DeltaKernelScan
         try
         {
             Snapshot snapshot = asOf is DateTimeOffset time
-                ? Snapshot.LoadAsOf(fileSystem, time)
-                : Snapshot.Load(fileSystem, version);
-            readVersion = snapshot.Version;
+                ? await Snapshot.LoadAsOfAsync(fileSystem, time, async, cancellationToken).ConfigureAwait(false)
+                : await Snapshot.LoadAsync(fileSystem, version, async, cancellationToken).ConfigureAwait(false);
             LazyFrameHandle scanned = ScanSnapshot(fileSystem, root, snapshot, filter, cloud, scannedFiles, options, rowFilter);
-            if (options is null) return scanned;
+            if (options is null) return (scanned, snapshot.Version, false);
             if (options.VariantAsJson) scanned = VariantColumns.AsJson(scanned, snapshot.Schema);
-            castsTypes = options.Schema is SchemaHandle wanted && CastsTypes(wanted, scanned);
-            return ApplyOptions(scanned, snapshot.Schema, options);
+            bool castsTypes = options.Schema is SchemaHandle wanted && CastsTypes(wanted, scanned);
+            return (ApplyOptions(scanned, snapshot.Schema, options), snapshot.Version, castsTypes);
         }
         finally
         {
@@ -148,11 +162,26 @@ public static class DeltaKernelScan
     public static LazyFrameHandle ReadChangeFeed(
         string tablePath, long startVersion, long? endVersion = null, bool requireEnabled = true, CloudArgs? cloud = null,
         bool allowSchemaChanges = false) =>
-        WithTable(tablePath, cloud, (fileSystem, root) =>
+        DualMode.Sync(ReadChangeFeedAsync(tablePath, startVersion, endVersion, requireEnabled, cloud, allowSchemaChanges, async: false, default));
+
+    /// <inheritdoc cref="ReadChangeFeed(string, long, long?, bool, CloudArgs?, bool)"/>
+    /// <param name="async">Whether the table's log is read asynchronously (the frame's runs are not concerned).</param>
+    public static async ValueTask<LazyFrameHandle> ReadChangeFeedAsync(
+        string tablePath, long startVersion, long? endVersion, bool requireEnabled, CloudArgs? cloud, bool allowSchemaChanges, bool async,
+        CancellationToken cancellationToken)
+    {
+        var (fileSystem, root) = TableStorage.Open(tablePath, cloud);
+        try
         {
-            ChangeRange range = ChangeFeed.ReadRange(fileSystem, startVersion, endVersion, requireEnabled, allowSchemaChanges);
+            ChangeRange range = await ChangeFeed.ReadRangeAsync(fileSystem, startVersion, endVersion, requireEnabled, allowSchemaChanges, async,
+                cancellationToken).ConfigureAwait(false);
             return ChangeFrame(fileSystem, root, range.ReadSnapshot, range.Files, cloud ?? CloudArgs.Local);
-        });
+        }
+        finally
+        {
+            (fileSystem as IDisposable)?.Dispose();
+        }
+    }
 
     /// <summary>
     /// Reads the row-level changes of the commits made from <paramref name="start"/> to <paramref name="end"/>,
@@ -161,22 +190,23 @@ public static class DeltaKernelScan
     public static LazyFrameHandle ReadChangeFeed(
         string tablePath, DateTimeOffset start, DateTimeOffset? end = null, bool requireEnabled = true, CloudArgs? cloud = null,
         bool allowSchemaChanges = false) =>
-        WithTable(tablePath, cloud, (fileSystem, root) =>
-        {
-            ChangeRange? range = ChangeFeed.ReadRangeBetween(fileSystem, start, end, requireEnabled, allowSchemaChanges);
-            return range is null
-                ? ChangeFrame(fileSystem, root, Snapshot.Load(fileSystem), [], cloud ?? CloudArgs.Local)
-                : ChangeFrame(fileSystem, root, range.ReadSnapshot, range.Files, cloud ?? CloudArgs.Local);
-        });
+        DualMode.Sync(ReadChangeFeedAsync(tablePath, start, end, requireEnabled, cloud, allowSchemaChanges, async: false, default));
 
-    private static LazyFrameHandle WithTable(
-        string tablePath, CloudArgs? cloud, Func<IFileSystem, string, LazyFrameHandle> body)
+    /// <inheritdoc cref="ReadChangeFeed(string, DateTimeOffset, DateTimeOffset?, bool, CloudArgs?, bool)"/>
+    /// <param name="async">Whether the table's log is read asynchronously (the frame's runs are not concerned).</param>
+    public static async ValueTask<LazyFrameHandle> ReadChangeFeedAsync(
+        string tablePath, DateTimeOffset start, DateTimeOffset? end, bool requireEnabled, CloudArgs? cloud, bool allowSchemaChanges, bool async,
+        CancellationToken cancellationToken)
     {
         var (fileSystem, root) = TableStorage.Open(tablePath, cloud);
-
         try
         {
-            return body(fileSystem, root);
+            ChangeRange? range = await ChangeFeed.ReadRangeBetweenAsync(fileSystem, start, end, requireEnabled, allowSchemaChanges, async,
+                cancellationToken).ConfigureAwait(false);
+            return range is null
+                ? ChangeFrame(fileSystem, root, await Snapshot.LoadAsync(fileSystem, null, async, cancellationToken).ConfigureAwait(false), [],
+                    cloud ?? CloudArgs.Local)
+                : ChangeFrame(fileSystem, root, range.ReadSnapshot, range.Files, cloud ?? CloudArgs.Local);
         }
         finally
         {

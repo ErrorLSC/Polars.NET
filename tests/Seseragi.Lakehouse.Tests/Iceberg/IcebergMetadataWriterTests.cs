@@ -93,6 +93,10 @@ public sealed class IcebergMetadataWriterTests
 
         Assert.Equal(added.SnapshotId, after.Refs["main"].SnapshotId);
         Assert.Equal([new(added.TimestampMs, added.SnapshotId)], after.SnapshotLog);
+        Assert.Equal([new(5, "/wh/t/metadata/v1.metadata.json")], after.MetadataLog);
+        // The first metadata file of a table its first commit makes: no file before it in the log.
+        using (NativeBufferWriter first = MetadataJson.Commit(original, new SnapshotCommit(added, null, 0), 100))
+            Assert.Empty(MetadataParser.Parse(first.WrittenSpan).MetadataLog);
         using JsonDocument now = JsonDocument.Parse(written.WrittenMemory);
         Assert.Equal("""{"x": [1, 2]}""", now.RootElement.GetProperty("future-member").GetRawText());
 

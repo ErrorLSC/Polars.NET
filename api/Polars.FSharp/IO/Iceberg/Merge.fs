@@ -1,5 +1,7 @@
 namespace Polars.FSharp
 
+open System.Threading
+open System.Threading.Tasks
 open System.Collections.Generic
 open Polars.NET.Core.Iceberg
 open Polars.NET.Core.Merging
@@ -17,7 +19,7 @@ open Polars.NET.Core.Merging
 /// </para>
 /// </summary>
 type IcebergMergeBuilder internal (source: LazyFrame, keys: string array, table: unit -> LazyFrame,
-                                   merge: LazyFrame -> string array -> IReadOnlyList<MergeClause> -> unit) =
+                                   merge: LazyFrame -> string array -> IReadOnlyList<MergeClause> -> bool -> CancellationToken -> ValueTask) =
     let clauses = ResizeArray<MergeClauseKind * (MergeContext -> Expr) * SetterSpec option>()
     let always: MergeContext -> Expr = fun _ -> pl.lit true
 
@@ -51,7 +53,15 @@ type IcebergMergeBuilder internal (source: LazyFrame, keys: string array, table:
     member this.WhenNotMatchedBySourceDelete(?condition: MergeContext -> Expr) = add MergeClauseKind.NotMatchedBySourceDelete condition None this
 
     /// <summary>Runs the merge, as one snapshot of the table.</summary>
-    member _.Execute() : unit =
+    member this.Execute() : unit = this.ExecuteCore(false, CancellationToken.None).GetAwaiter().GetResult()
+
+    /// <summary>Runs the merge, as one snapshot of the table, asynchronously.</summary>
+    /// <param name="cancellationToken">Cancels the merge until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    member this.ExecuteAsync(?cancellationToken: CancellationToken) : Task<unit> =
+        this.ExecuteCore(true, defaultArg cancellationToken CancellationToken.None)
+
+    member internal _.ExecuteCore(async: bool, cancellationToken: CancellationToken) : Task<unit> =
+      task {
         let ctx =
             { SourceCol = fun name -> pl.col (name + IcebergMerge.SourceSuffix)
               TargetCol = pl.col
@@ -72,7 +82,8 @@ type IcebergMergeBuilder internal (source: LazyFrame, keys: string array, table:
             |> Seq.map (fun (kind, condition, set) -> new MergeClause(kind, (condition ctx).CloneHandle(), assignments set))
             |> ResizeArray
 
-        merge source keys made
+        do! merge source keys made async cancellationToken
+      }
 
 [<AutoOpen>]
 module IcebergMergeExtensions =
@@ -88,7 +99,8 @@ module IcebergMergeExtensions =
             let keys = Seq.toArray mergeKeys
             if keys.Length = 0 then invalidArg (nameof mergeKeys) "A merge needs at least one key."
             IcebergMergeBuilder(this, keys, (fun () -> LazyFrame.ScanIceberg(location, ?cloudOptions = cloudOptions)),
-                fun rows keys clauses -> IcebergKernelWrite.Merge(location, rows.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs cloudOptions))
+                fun rows keys clauses async ct ->
+                    IcebergKernelWrite.MergeAsync(location, rows.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs cloudOptions, async, ct))
 
     type DataFrame with
         /// <summary>Starts a merge of these rows into the Apache Iceberg table at a path (see LazyFrame.MergeIceberg).</summary>

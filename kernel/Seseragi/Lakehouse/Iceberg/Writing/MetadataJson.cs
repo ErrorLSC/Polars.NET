@@ -21,9 +21,10 @@ internal sealed record NewTableMetadata(
 
 /// <summary>What a commit adds to a table's metadata: a snapshot that becomes the current one of <c>main</c>.</summary>
 /// <param name="Snapshot">The snapshot (its sequence number the table's new last one).</param>
-/// <param name="PreviousMetadataFile">The metadata file committed on (its full location), for the metadata log.</param>
+/// <param name="PreviousMetadataFile">The metadata file committed on (its full location), for the metadata log; null for
+/// the first metadata file of a table made by its first commit (it has none before it).</param>
 /// <param name="PreviousLastUpdatedMs">That file's <c>last-updated-ms</c>.</param>
-internal sealed record SnapshotCommit(Snapshot Snapshot, string PreviousMetadataFile, long PreviousLastUpdatedMs);
+internal sealed record SnapshotCommit(Snapshot Snapshot, string? PreviousMetadataFile, long PreviousLastUpdatedMs);
 
 /// <summary>
 /// Writes table metadata JSON (format version 2), as Iceberg's Java library lays it out. A commit rewrites only the
@@ -160,13 +161,17 @@ internal static class MetadataJson
                 case "metadata-log":
                     w.WriteStartArray(name);
                     JsonSlot[] kept = value.HasValue ? JsonFields.Items(source, value, "metadata-log") : [];
-                    // The new entry and the newest of the old ones, at most the most the table keeps.
-                    int keep = Math.Max(1, previousVersionsMax);
-                    foreach (JsonSlot item in kept.AsSpan(Math.Max(0, kept.Length + 1 - keep))) w.WriteRawValue(JsonFields.Text(source, item), skipInputValidation: true);
-                    w.WriteStartObject();
-                    w.WriteNumber("timestamp-ms", commit.PreviousLastUpdatedMs);
-                    w.WriteString("metadata-file", commit.PreviousMetadataFile);
-                    w.WriteEndObject();
+                    // The new entry and the newest of the old ones, at most the most the table keeps (no entry for a table's
+                    // first metadata file).
+                    int keep = Math.Max(1, previousVersionsMax), added = commit.PreviousMetadataFile is null ? 0 : 1;
+                    foreach (JsonSlot item in kept.AsSpan(Math.Max(0, kept.Length + added - keep))) w.WriteRawValue(JsonFields.Text(source, item), skipInputValidation: true);
+                    if (commit.PreviousMetadataFile is not null)
+                    {
+                        w.WriteStartObject();
+                        w.WriteNumber("timestamp-ms", commit.PreviousLastUpdatedMs);
+                        w.WriteString("metadata-file", commit.PreviousMetadataFile);
+                        w.WriteEndObject();
+                    }
                     w.WriteEndArray();
                     return true;
                 default:

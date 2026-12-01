@@ -1,4 +1,5 @@
 using Polars.NET.Core.Iceberg;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.CSharp;
 
@@ -136,7 +137,8 @@ public static class Iceberg
     {
         ArgumentNullException.ThrowIfNull(location);
         return new(new TypedTableTarget(() => LazyFrame.ScanIceberg(location, cloudOptions: cloudOptions), IcebergMerge.SourceSuffix,
-            (source, keys, clauses) => IcebergKernelWrite.Merge(location, source.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs(cloudOptions))));
+            (source, keys, clauses, async, cancellationToken) =>
+                IcebergKernelWrite.MergeAsync(location, source.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken)));
     }
 
     /// <summary>What the table's current metadata tells about it (no data file is read).</summary>
@@ -145,7 +147,20 @@ public static class Iceberg
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">Its metadata cannot be read.</exception>
     public static IcebergTableDetail Detail(string location, CloudOptions? cloudOptions = null) =>
-        IcebergTableDetail.Of(IcebergKernelDetail.Detail(location, CloudOptions.ToCloudArgs(cloudOptions)));
+        DualMode.Sync(DetailCore(location, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="Detail(string, CloudOptions?)"/>
+    /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    public static Task<IcebergTableDetail> DetailAsync(string location, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        DetailCore(location, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask<IcebergTableDetail> DetailCore(string location, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken) =>
+        IcebergTableDetail.Of(await IcebergKernelDetail.DetailAsync(location, CloudOptions.ToCloudArgs(cloudOptions), async,
+            cancellationToken).ConfigureAwait(false));
 
     /// <summary>
     /// Creates an empty table of format version 2 at a path, as Iceberg's Hadoop catalog keeps one
@@ -165,16 +180,32 @@ public static class Iceberg
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">A table exists there, a column's type has no
     /// Iceberg type, the partitioning is not valid (a column it lacks, a transform that does not apply to the column's type,
     /// a name repeated or a column's), or a property is reserved (<c>format-version</c> may only be 2).</exception>
-    public static void CreateTable(
-        string location, IntoSchema schema, IEnumerable<IcebergPartitionField>? partitionBy = null,
-        IReadOnlyDictionary<string, string>? properties = null, CloudOptions? cloudOptions = null)
+    public static void CreateTable(string location, IntoSchema schema, IEnumerable<IcebergPartitionField>? partitionBy = null,
+        IReadOnlyDictionary<string, string>? properties = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(CreateTableCore(location, schema, partitionBy, properties, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="CreateTable(string, IntoSchema, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, CloudOptions?)"/>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="schema">The columns of the table.</param>
+    /// <param name="partitionBy">The partition fields, in order (see the factories of <see cref="IcebergPartitionField"/>); none when null.</param>
+    /// <param name="properties">Table properties; <c>write.parquet.compression-codec</c> is <c>zstd</c> unless given, as
+    /// Iceberg's Java library sets it.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    public static Task CreateTableAsync(string location, IntoSchema schema, IEnumerable<IcebergPartitionField>? partitionBy = null,
+        IReadOnlyDictionary<string, string>? properties = null, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        CreateTableCore(location, schema, partitionBy, properties, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask CreateTableCore(string location, IntoSchema schema, IEnumerable<IcebergPartitionField>? partitionBy,
+        IReadOnlyDictionary<string, string>? properties, CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(schema);
         IcebergPartitionField[] fields = [.. partitionBy ?? []];
         try
         {
-            IcebergKernelWrite.CreateTable(location, schema.Consume().Handle, [.. fields.Select(static f => f.Column)],
-                [.. fields.Select(TransformText)], [.. fields.Select(static f => f.Name)], properties, CloudOptions.ToCloudArgs(cloudOptions));
+            await IcebergKernelWrite.CreateTableAsync(location, schema.Consume().Handle, [.. fields.Select(static f => f.Column)],
+                [.. fields.Select(TransformText)], [.. fields.Select(static f => f.Name)], properties, CloudOptions.ToCloudArgs(cloudOptions), async,
+                    cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -197,10 +228,24 @@ public static class Iceberg
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is not one this writer writes
     /// (format version 1 or 3, a catalog's table), or the commit failed.</exception>
-    public static void Delete(string location, Expr predicate, CloudOptions? cloudOptions = null)
+    public static void Delete(string location, Expr predicate, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(DeleteCore(location, predicate, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="Delete(string, Expr, CloudOptions?)"/>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="predicate">The rows to delete, over the table's columns.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    public static Task DeleteAsync(string location, Expr predicate, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        DeleteCore(location, predicate, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask DeleteCore(string location, Expr predicate, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(predicate);
-        IcebergKernelWrite.Delete(location, predicate.CloneHandle(), CloudOptions.ToCloudArgs(cloudOptions));
+        await IcebergKernelWrite.DeleteAsync(location, predicate.CloneHandle(), CloudOptions.ToCloudArgs(cloudOptions), async,
+            cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -226,12 +271,26 @@ public static class Iceberg
     /// Iceberg.Update(location, Polars.Col("Id") == 3, new Dictionary&lt;string, Expr&gt; { ["Price"] = Polars.Col("Price") * 2 });
     /// </code>
     /// </example>
-    public static void Update(string location, Expr? predicate, IReadOnlyDictionary<string, Expr> set, CloudOptions? cloudOptions = null)
+    public static void Update(string location, Expr? predicate, IReadOnlyDictionary<string, Expr> set, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(UpdateCore(location, predicate, set, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="Update(string, Expr?, IReadOnlyDictionary{string, Expr}, CloudOptions?)"/>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="predicate">The rows to update, over the table's columns; null for every row.</param>
+    /// <param name="set">Column names mapped to the expressions of their new values.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    public static Task UpdateAsync(string location, Expr? predicate, IReadOnlyDictionary<string, Expr> set, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        UpdateCore(location, predicate, set, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask UpdateCore(string location, Expr? predicate, IReadOnlyDictionary<string, Expr> set, CloudOptions? cloudOptions,
+        bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(set);
         if (set.Count == 0) throw new ArgumentException("An update sets at least one column.", nameof(set));
-        IcebergKernelWrite.Update(location, predicate?.CloneHandle(), [.. set.Keys], [.. set.Values.Select(static v => v.CloneHandle())],
-            CloudOptions.ToCloudArgs(cloudOptions));
+        await IcebergKernelWrite.UpdateAsync(location, predicate?.CloneHandle(), [.. set.Keys], [.. set.Values.Select(static v => v.CloneHandle())],
+            CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -244,7 +303,19 @@ public static class Iceberg
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
     public static DataFrame Snapshots(string location, CloudOptions? cloudOptions = null) =>
-        new(IcebergKernelDetail.Snapshots(location, CloudOptions.ToCloudArgs(cloudOptions)));
+        DualMode.Sync(SnapshotsCore(location, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="Snapshots(string, CloudOptions?)"/>
+    /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    public static Task<DataFrame> SnapshotsAsync(string location, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        SnapshotsCore(location, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask<DataFrame> SnapshotsCore(string location, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken) =>
+        new(await IcebergKernelDetail.SnapshotsAsync(location, CloudOptions.ToCloudArgs(cloudOptions), async,
+            cancellationToken).ConfigureAwait(false));
 
     /// <summary>A partition field's transform as the spec writes it (<c>bucket[16]</c>).</summary>
     internal static string TransformText(IcebergPartitionField field) => field.Transform switch

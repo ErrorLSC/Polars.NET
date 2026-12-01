@@ -74,6 +74,7 @@
     <Compile Include="SqlQueryTests.fs" />
     <Compile Include="SparkExpressionTests.fs" />
     <Compile Include="ParquetEngineOptionsTests.fs" />
+    <Compile Include="LakeAsyncTests.fs" />
   </ItemGroup>
 
   <ItemGroup>

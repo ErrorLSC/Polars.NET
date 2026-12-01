@@ -143,7 +143,11 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     /// <summary>Removes a table from the catalog.</summary>
     public void DeleteTable(string catalogName, string schemaName, string tableName) =>
-        SendOnly(HttpMethod.Delete, $"/tables/{FullName(catalogName, schemaName, tableName)}", null, false, default).GetAwaiter().GetResult();
+        DeleteTableCore(catalogName, schemaName, tableName, false, default).GetAwaiter().GetResult();
+
+    /// <inheritdoc cref="DeleteTable(string, string, string)"/>
+    internal ValueTask DeleteTableCore(string catalogName, string schemaName, string tableName, bool async, CancellationToken ct) =>
+        SendOnly(HttpMethod.Delete, $"/tables/{FullName(catalogName, schemaName, tableName)}", null, async, ct);
 
     /// <inheritdoc cref="DeleteTable(string, string, string)"/>
     public Task DeleteTableAsync(string catalogName, string schemaName, string tableName, CancellationToken cancellationToken = default) =>
@@ -172,18 +176,23 @@ public sealed partial class UnityCatalogClient : IDisposable
     /// <see cref="ResolveTableAccess"/>, or null when the catalog has no such table (its lookup answers 404; a failure
     /// of the credentials call still throws).
     /// </summary>
-    public TableAccess? TryResolveTableAccess(string catalogName, string schemaName, string tableName, bool write)
+    public TableAccess? TryResolveTableAccess(string catalogName, string schemaName, string tableName, bool write) =>
+        TryResolveTableAccessCore(catalogName, schemaName, tableName, write, false, default).GetAwaiter().GetResult();
+
+    /// <inheritdoc cref="TryResolveTableAccess"/>
+    internal async ValueTask<TableAccess?> TryResolveTableAccessCore(string catalogName, string schemaName, string tableName, bool write, bool async,
+        CancellationToken ct)
     {
         TableInfo table;
         try
         {
-            table = GetTable(catalogName, schemaName, tableName);
+            table = await GetTableCore(catalogName, schemaName, tableName, async, ct).ConfigureAwait(false);
         }
         catch (CatalogException e) when (e.StatusCode == System.Net.HttpStatusCode.NotFound)
         {
             return null;
         }
-        return Access(table, GetTableCredentials(table.TableId, write), catalogName, schemaName, tableName);
+        return Access(table, await GetTableCredentialsCore(table.TableId, write, async, ct).ConfigureAwait(false), catalogName, schemaName, tableName);
     }
 
     /// <inheritdoc cref="ResolveTableAccess(string, string, string, bool)"/>
@@ -272,7 +281,7 @@ public sealed partial class UnityCatalogClient : IDisposable
         return Read(answer, ReadTable);
     }
 
-    private async ValueTask<TableInfo> CreateTableCore(
+    internal async ValueTask<TableInfo> CreateTableCore(
         string catalogName, string schemaName, string tableName,
         string tableType, string? dataSourceFormat, IReadOnlyList<ColumnInfo>? columns,
         string? storageLocation, string? comment, IEnumerable<KeyValuePair<string, string>>? properties,
@@ -322,7 +331,7 @@ public sealed partial class UnityCatalogClient : IDisposable
         return Read(answer, ReadTable);
     }
 
-    private async ValueTask<TemporaryCredentials> GetTableCredentialsCore(string tableId, bool write, bool async, CancellationToken ct)
+    internal async ValueTask<TemporaryCredentials> GetTableCredentialsCore(string tableId, bool write, bool async, CancellationToken ct)
     {
         using NativeBufferWriter body = WriteJson(w =>
         {
@@ -333,7 +342,7 @@ public sealed partial class UnityCatalogClient : IDisposable
         return Read(answer, ReadCredentials);
     }
 
-    private async ValueTask<TableAccess> ResolveTableAccessCore(string catalogName, string schemaName, string tableName, bool write, bool async, CancellationToken ct)
+    internal async ValueTask<TableAccess> ResolveTableAccessCore(string catalogName, string schemaName, string tableName, bool write, bool async, CancellationToken ct)
     {
         TableInfo table = await GetTableCore(catalogName, schemaName, tableName, async, ct).ConfigureAwait(false);
         TemporaryCredentials credentials = await GetTableCredentialsCore(table.TableId, write, async, ct).ConfigureAwait(false);

@@ -5,6 +5,7 @@ using Polars.NET.Core.Linq.Backend;
 using Polars.NET.Core;
 using Polars.NET.Core.Merging;
 using Pl = Polars.CSharp.Polars;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.CSharp;
 
@@ -65,10 +66,16 @@ public sealed class IcebergTable<TRow>
 }
 
 /// <summary>
+/// A table's merge of <paramref name="source"/> by <paramref name="keys"/> with <paramref name="clauses"/> (consumed), blocking
+/// or asynchronous (<paramref name="async"/>; cancelled until its commit is sent).
+/// </summary>
+internal delegate ValueTask TableMerge(LazyFrame source, string[] keys, IReadOnlyList<MergeClause> clauses, bool async, CancellationToken cancellationToken);
+
+/// <summary>
 /// Where a typed table's operations go: its rows (for the column types expressions are compiled against), the suffix its
 /// merge gives source columns, and its merge.
 /// </summary>
-internal sealed class TypedTableTarget(Func<LazyFrame> scan, string sourceSuffix, Action<LazyFrame, string[], IReadOnlyList<MergeClause>> merge)
+internal sealed class TypedTableTarget(Func<LazyFrame> scan, string sourceSuffix, TableMerge merge)
 {
     [RequiresDynamicCode(AotMessages.LinqProvider)]
     [RequiresUnreferencedCode(AotMessages.LinqProvider)]
@@ -118,10 +125,10 @@ public sealed class TypedTableMergeBuilder<TTarget, TSource>
     private readonly string[] _keys;
     private readonly LogicalSchema _schema;
     private readonly string _suffix;
-    private readonly Action<LazyFrame, string[], IReadOnlyList<MergeClause>> _merge;
+    private readonly TableMerge _merge;
     private readonly List<(MergeClauseKind Kind, Expr Condition, Dictionary<string, IntoExprColumn>? Set)> _clauses = [];
 
-    internal TypedTableMergeBuilder(LazyFrame source, string[] keys, LogicalSchema schema, string suffix, Action<LazyFrame, string[], IReadOnlyList<MergeClause>> merge)
+    internal TypedTableMergeBuilder(LazyFrame source, string[] keys, LogicalSchema schema, string suffix, TableMerge merge)
     {
         _source = source;
         _keys = keys;
@@ -157,11 +164,17 @@ public sealed class TypedTableMergeBuilder<TTarget, TSource>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Delta.DeltaException">For a Delta table: the merge is not valid for it, a
     /// target row is matched by more than one source row, or the commit failed.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">For an Iceberg table: likewise.</exception>
-    public void Execute()
+    public void Execute() => DualMode.Sync(ExecuteCore(async: false, default));
+
+    /// <inheritdoc cref="Execute"/>
+    /// <param name="cancellationToken">Cancels the merge until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+    public Task ExecuteAsync(CancellationToken cancellationToken = default) => ExecuteCore(async: true, cancellationToken).AsTask();
+
+    private async ValueTask ExecuteCore(bool async, CancellationToken cancellationToken)
     {
         List<MergeClause> clauses = [.. _clauses.Select(c => new MergeClause(c.Kind, c.Condition.CloneHandle(),
             c.Set is null ? null : [.. c.Set.Select(static s => new MergeAssignment(s.Key, s.Value.Consume().CloneHandle()))]))];
-        _merge(_source, _keys, clauses);
+        await _merge(_source, _keys, clauses, async, cancellationToken).ConfigureAwait(false);
     }
 
     private TypedTableMergeBuilder<TTarget, TSource> Matched(Expr condition, Action<MergeMatchedAction<TTarget, TSource>> then)

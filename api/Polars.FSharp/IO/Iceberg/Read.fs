@@ -1,5 +1,7 @@
 namespace Polars.FSharp
 
+open System.Threading
+open System.Threading.Tasks
 open System
 open Polars.NET.Core.Iceberg
 
@@ -26,24 +28,52 @@ module IcebergRead =
         /// manifests name it (Spark's <c>_file</c>).</param>
         /// <param name="cloudOptions">Options for cloud storage authentication (AWS S3, Azure, GCP, etc).</param>
         /// <returns>A new LazyFrame.</returns>
-        static member ScanIceberg(
-            location: string,
-            ?snapshotId: int64,
-            ?reference: string,
-            ?asOf: DateTimeOffset,
-            ?includePathColumn: string,
-            ?cloudOptions: CloudOptions
-        ) : LazyFrame =
-            let cloud = CloudOptions.ToCloudArgs cloudOptions
-            let h =
-                IcebergKernelScan.Scan(
-                    location,
-                    Option.toNullable snapshotId,
-                    Option.toObj reference,
-                    Option.toNullable asOf,
-                    Option.toObj includePathColumn,
-                    cloud)
-            new LazyFrame(h)
+        static member ScanIceberg(location: string, ?snapshotId: int64, ?reference: string, ?asOf: DateTimeOffset, ?includePathColumn: string,
+            ?cloudOptions: CloudOptions) : LazyFrame =
+            LazyFrame.ScanIcebergCore(false, CancellationToken.None, location, ?snapshotId = snapshotId, ?reference = reference, ?asOf = asOf,
+                ?includePathColumn = includePathColumn, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+        /// <summary>
+        /// Create a LazyFrame by scanning an Apache Iceberg table (format versions 1 to 3), read by Polars.NET's own
+        /// Iceberg, Parquet and Avro readers (a table may have data files of both formats): columns matched by field id (through the table's name mapping for files written
+        /// without ids), position deletes, deletion vectors and equality deletes applied, a column a file lacks read as its
+        /// initial default. The snapshot is chosen when the frame is made; each query reads only the manifests and data files
+        /// its filter may match (by partition values, partition summaries and column metrics; a LINQ query's or SQL's filter
+        /// alike), and of those the columns, row groups, pages and leading rows it uses (Avro files, which have no column
+        /// metrics, are skipped by their partitions alone and filtered row by row). Tables whose data files are ORC are not read.
+        /// </summary>
+        /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files
+        /// (<c>…/metadata/v3.metadata.json</c>, as a catalog names it). For a directory the current metadata is found as
+        /// Iceberg's Hadoop tables find it: <c>metadata/version-hint.text</c>, else the highest <c>vN.metadata.json</c>.</param>
+        /// <param name="snapshotId">The snapshot to read; the current one when omitted.</param>
+        /// <param name="reference">The branch or tag whose snapshot to read. A branch is read in the table's current
+        /// schema, a tag (like a snapshot or a time) in its snapshot's.</param>
+        /// <param name="asOf">Read the snapshot that was current at this time.</param>
+        /// <param name="includePathColumn">Adds a last column of this name holding each row's data file, as the table's
+        /// manifests name it (Spark's <c>_file</c>).</param>
+        /// <param name="cloudOptions">Options for cloud storage authentication (AWS S3, Azure, GCP, etc).</param>
+        /// <returns>A new LazyFrame.</returns>
+        /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
+        static member ScanIcebergAsync(location: string, ?snapshotId: int64, ?reference: string, ?asOf: DateTimeOffset, ?includePathColumn: string,
+            ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+            LazyFrame.ScanIcebergCore(true, defaultArg cancellationToken CancellationToken.None, location, ?snapshotId = snapshotId,
+                ?reference = reference, ?asOf = asOf, ?includePathColumn = includePathColumn, ?cloudOptions = cloudOptions)
+
+        static member internal ScanIcebergCore(async: bool, cancellationToken: CancellationToken, location: string, ?snapshotId: int64,
+            ?reference: string, ?asOf: DateTimeOffset, ?includePathColumn: string, ?cloudOptions: CloudOptions) : Task<LazyFrame> =
+            task {
+                let cloud = CloudOptions.ToCloudArgs cloudOptions
+                let! __r1 = IcebergKernelScan.ScanAsync(
+                                location,
+                                Option.toNullable snapshotId,
+                                Option.toObj reference,
+                                Option.toNullable asOf,
+                                Option.toObj includePathColumn,
+                                cloud, async = async, cancellationToken = cancellationToken)
+                let h =
+                    __r1
+                return new LazyFrame(h)
+            }
 
     type DataFrame with
         /// <summary>

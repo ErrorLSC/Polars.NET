@@ -417,6 +417,22 @@ Every scan Polars.NET runs itself (CSV, NDJSON, Excel, Avro, Delta tables with v
 
 ---
 
+## Delta Lake and Iceberg: asynchronous operations
+
+### New
+
+* Every operation that changes a Delta or Iceberg table has an asynchronous form returning a `Task` with a `CancellationToken` (C#: `…Async(…, CancellationToken cancellationToken = default)`; F#: `…Async(…, ?cancellationToken)`): Delta's writes and sinks, deletes, updates, merges (`ExecuteAsync` on `DeltaMergeBuilder`, `IcebergMergeBuilder` and the typed merges' builder), the table operations (create, replace, columns, constraints, defaults, clustering, properties, features, optimize, purge, vacuum, restore, clone, convert) and Unity Catalog's; Iceberg's writes, deletes, updates, merges and `CreateTable`, and every operation of `IcebergRestCatalog` (namespaces and tables included). The reads of a table's log or metadata have one too: `Delta.DetailAsync`, `Delta.HistoryAsync`, `Delta.ReadChangeDataFeedAsync`, `LazyFrame.ScanDeltaAsync`, `UnityCatalog.ScanCatalogTableAsync`, `Iceberg.DetailAsync`, `Iceberg.SnapshotsAsync`, `LazyFrame.ScanIcebergAsync`, `IcebergRestCatalog.ScanTableAsync` (they make the frame; running it is the engine's). The blocking forms stay.
+* An asynchronous operation awaits the log or metadata reads, the catalog's answers, the uploads and the commit (truly asynchronous I/O, the object store clients and catalog clients included), and runs the engine's part (the queries that compute the rows and stream them into files, the deletion vectors and position delete files written in between) on a thread of its own: the caller's thread is free while it runs. A blocking operation does everything on the calling thread, as before, and never touches the thread pool.
+* A cancellation is honoured until the commit is sent: the engine stops at its next batch, the files written are deleted, and the table is left as it was. A commit sent is not cancelled, nor what follows it (a checkpoint, a catalog registration, the cleanup of a failed attempt).
+* Not covered: the engine's reads of data files when a frame runs, the eager reads (`ReadDelta`, `ReadIceberg`, `ReadTable`), and stores reached through the engine's object store rather than the managed clients, which stay blocking. A scan made asynchronously reads the schema of an Iceberg table's first data file blocking.
+
+### Behaviour changes
+
+* A Delta or Iceberg write that fails, or is cancelled, while its files are written now deletes the files it had finished; only the files still open were given up before (an Iceberg write could leave finished data files behind).
+* An Iceberg table at a path that a write creates is made by the commit of its rows, as Spark's `CREATE TABLE AS SELECT` makes one: its first metadata file (`v1.metadata.json`) holds their snapshot, and a write that fails makes no table. The table's first metadata file was written empty before the rows, so a failed write left an empty table, and a write that created a table made two metadata files (`v1` empty, `v2` with the rows); a write of no rows still makes the table without a snapshot.
+
+---
+
 ## Packaging
 
 * `native_shim.dll` (`Polars.NET.Native.win-x64`) links the C runtime statically and no longer needs the Visual C++ Redistributable (`VCRUNTIME140.dll`), which a clean Windows install lacks. It used to fail on first use with "Dll was not found" (#37). The release build now checks the DLL's imports.
