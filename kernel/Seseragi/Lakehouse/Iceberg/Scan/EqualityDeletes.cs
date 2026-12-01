@@ -13,7 +13,9 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 
 /// <summary>
 /// The rows equality deletes remove (the spec's "Equality Delete Files"): a data row is deleted when its values equal
-/// all delete columns of a row of a delete file that applies to its data file, a null equal to a null. The delete files
+/// all delete columns of a row of a delete file that applies to its data file, a null equal to a null; a key below a
+/// struct is null where a struct above it is (the spec: "if a parent struct column is null it implies the leaf column is
+/// null"; Java's library is not consistent there). The delete files
 /// are read in the scan's schema (columns by id, the types the data rows are read in); their keys are kept per set of
 /// equality ids in a <see cref="KeyGroups"/>, which the data rows probe. A data file's exclusion is shared by the files
 /// with the same delete files. Holds native memory: dispose it after the read.
@@ -31,34 +33,51 @@ internal sealed class EqualityDeletes(TableScan scan, IFileStore? store, Func<st
         string key = string.Join('\n', task.EqualityDeletes.Select(d => d.FilePath).Order(StringComparer.Ordinal));
         if (_byFiles.TryGetValue(key, out EqualityExclusion? known)) return known;
 
-        // One key set per set of equality ids, over the union of their key columns.
+        // One key set per set of equality ids, over the union of their key columns (and the top-level structs of the
+        // nested ones: their nulls are read from them).
         List<string[]> paths = [];
-        List<(int[] Columns, KeyGroups Keys)> sets = [];
+        List<(int[] Columns, int[] Roots, string[][] Paths, KeyGroups Keys)> sets = [];
         foreach (var group in task.EqualityDeletes.GroupBy(d => string.Join(',', d.EqualityIds ?? [])))
         {
             int[] ids = group.First().EqualityIds is { Length: > 0 } given
                 ? given
                 : throw new IcebergException($"The equality delete file '{group.First().FilePath}' names no equality columns.");
             string[][] keyPaths = [.. ids.Select(id => PathOf(id, group.First()))];
-            int[] columns = new int[keyPaths.Length];
-            for (int k = 0; k < keyPaths.Length; k++)
-            {
-                int at = paths.FindIndex(p => p.AsSpan().SequenceEqual(keyPaths[k]));
-                if (at < 0)
-                {
-                    at = paths.Count;
-                    paths.Add(keyPaths[k]);
-                }
-                columns[k] = at;
-            }
+            int[] columns = [.. keyPaths.Select(Index)];
+            int[] roots = [.. keyPaths.Select(p => p.Length > 1 ? Index([p[0]]) : -1)];
             var keys = new KeyGroups(ids.Length);
             _owned.Add(keys);
             foreach (ContentFile file in group) Collect(file, keyPaths, keys);
-            sets.Add((columns, keys));
+            sets.Add((columns, roots, keyPaths, keys));
         }
         var exclusion = new EqualityExclusion([.. paths], [.. sets]);
         _byFiles[key] = exclusion;
         return exclusion;
+
+        int Index(string[] path)
+        {
+            int at = paths.FindIndex(p => p.AsSpan().SequenceEqual(path));
+            if (at >= 0) return at;
+            paths.Add(path);
+            return paths.Count - 1;
+        }
+    }
+
+    /// <summary>
+    /// The values of the key <paramref name="path"/> names below its top-level column <paramref name="root"/>, null where
+    /// a struct above it is; <paramref name="owned"/> when a new array was made (the caller disposes it).
+    /// </summary>
+    internal static IArrowArray Key(IArrowArray root, string[] path, out bool owned)
+    {
+        List<IArrowArray> ancestors = [];
+        IArrowArray current = root;
+        for (int i = 1; i < path.Length; i++)
+        {
+            ancestors.Add(current);
+            var parent = (StructArray)current;
+            current = parent.Fields[((StructType)parent.Data.DataType).GetFieldIndex(path[i])];
+        }
+        return Kaminari.Sazanami.Arrow.Compute.ArrowNulls.NullWhereAncestorsNull(current, ancestors, out owned);
     }
 
     /// <summary>The names from the top down to field <paramref name="id"/> in the scan's schema (through structs).</summary>
@@ -94,13 +113,21 @@ internal sealed class EqualityDeletes(TableScan scan, IFileStore? store, Func<st
             {
                 using (batch)
                 {
-                    IArrowArray[] values = [.. keyPaths.Select(p => Descend(batch.Column(p[0]), p))];
-                    ids.Reserve(batch.Length);
-                    using var groups = new NativeArray<int>(batch.Length);
-                    using var first = new NativeArray<int>(batch.Length);
-                    groups.Reserve(batch.Length);
-                    first.Reserve(batch.Length);
-                    keys.Assign(values, ids.AsSpan(0, batch.Length), groups.AsSpan(0, batch.Length), first.AsSpan(0, batch.Length));
+                    List<IArrowArray> made = [];
+                    try
+                    {
+                        IArrowArray[] values = [.. keyPaths.Select(p => Made(Key(batch.Column(p[0]), p, out bool owned), owned, made))];
+                        ids.Reserve(batch.Length);
+                        using var groups = new NativeArray<int>(batch.Length);
+                        using var first = new NativeArray<int>(batch.Length);
+                        groups.Reserve(batch.Length);
+                        first.Reserve(batch.Length);
+                        keys.Assign(values, ids.AsSpan(0, batch.Length), groups.AsSpan(0, batch.Length), first.AsSpan(0, batch.Length));
+                    }
+                    finally
+                    {
+                        foreach (IArrowArray array in made) array.Dispose();
+                    }
                 }
             }
         }
@@ -125,18 +152,6 @@ internal sealed class EqualityDeletes(TableScan scan, IFileStore? store, Func<st
         }
     }
 
-    /// <summary>The struct field a key path names below its column.</summary>
-    internal static IArrowArray Descend(IArrowArray column, string[] path)
-    {
-        IArrowArray current = column;
-        for (int i = 1; i < path.Length; i++)
-        {
-            var parent = (StructArray)current;
-            current = parent.Fields[((StructType)parent.Data.DataType).GetFieldIndex(path[i])];
-        }
-        return current;
-    }
-
     public void Dispose()
     {
         foreach (KeyGroups keys in _owned) keys.Dispose();
@@ -145,7 +160,14 @@ internal sealed class EqualityDeletes(TableScan scan, IFileStore? store, Func<st
     }
 
     /// <summary>A data file's rows left out by key: those whose keys any of its delete key sets holds.</summary>
-    private sealed class EqualityExclusion(string[][] keys, (int[] Columns, KeyGroups Keys)[] sets) : RowExclusion(keys)
+    /// <summary>An array, kept in <paramref name="made"/> when <paramref name="owned"/> (to be disposed).</summary>
+    private static IArrowArray Made(IArrowArray array, bool owned, List<IArrowArray> made)
+    {
+        if (owned) made.Add(array);
+        return array;
+    }
+
+    private sealed class EqualityExclusion(string[][] keys, (int[] Columns, int[] Roots, string[][] Paths, KeyGroups Keys)[] sets) : RowExclusion(keys)
     {
         private readonly object _lock = new(); // KeyGroups probes are not thread-safe; files are read side by side
 
@@ -155,12 +177,20 @@ internal sealed class EqualityDeletes(TableScan scan, IFileStore? store, Func<st
             using var found = new NativeArray<int>(length);
             found.Reserve(length);
             Span<int> groups = found.AsSpan(0, length);
-            foreach (var (columns, set) in sets)
+            foreach (var (columns, roots, paths, set) in sets)
             {
-                IArrowArray[] arrays = [.. columns.Select(c => keys[c])];
-                lock (_lock)
+                List<IArrowArray> made = [];
+                IArrowArray[] arrays = [.. columns.Select((c, k) => roots[k] < 0 ? keys[c] : Made(Key(keys[roots[k]], paths[k], out bool owned), owned, made))];
+                try
                 {
-                    if (set.Find(arrays, nullsEqual: true, groups) == 0) continue;
+                    lock (_lock)
+                    {
+                        if (set.Find(arrays, nullsEqual: true, groups) == 0) continue;
+                    }
+                }
+                finally
+                {
+                    foreach (IArrowArray array in made) array.Dispose();
                 }
                 for (int row = 0; row < length; row++)
                 {

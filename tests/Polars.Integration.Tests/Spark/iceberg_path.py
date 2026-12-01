@@ -3,7 +3,11 @@
 Usage: python -I iceberg_path.py <warehouse>, with a JSON list of statements on stdin. The catalog is `local`: the table
 `local.db.t` is the directory <warehouse>/db/t. A statement starting with "Q:" is a query whose rows (each one string
 column) are printed as one JSON line: {"rows": [...]}; with "T:" (DESCRIBE, SHOW ...) each row's columns are joined by
-tabs; the others are run. Times are in UTC (spark.sql.session.timeZone).
+tabs; the others are run. Times are in UTC (spark.sql.session.timeZone). Two statements go through Iceberg's Java API
+(for what Spark SQL cannot make): "JCREATE:" + JSON {"name", "schema" (Iceberg schema JSON), "spec" ([kind, column,
+argument] for identity/bucket/truncate), "properties"} creates a table of format version 2; "JEQDELETE:" + JSON {"name",
+"columns" (dotted paths), "rows" (objects by column; a nested key's struct given as null by "<struct>": null)} commits
+one Parquet equality delete file of those rows.
 """
 import json
 import os
@@ -27,7 +31,75 @@ spark = (SparkSession.builder.master("local[2]")
          .config("spark.ui.enabled", "false")
          .getOrCreate())
 spark.sparkContext.setLogLevel("ERROR")
+jvm = spark._jvm
+gateway = spark.sparkContext._gateway
+
+
+def catalog():
+    return jvm.org.apache.iceberg.hadoop.HadoopCatalog(spark._jsc.hadoopConfiguration(), warehouse)
+
+
+def ident(name):
+    return jvm.org.apache.iceberg.catalog.TableIdentifier.parse(f"db.{name}")
+
+
+def java_create(c):
+    schema = jvm.org.apache.iceberg.SchemaParser.fromJson(json.dumps(c["schema"]))
+    b = jvm.org.apache.iceberg.PartitionSpec.builderFor(schema)
+    for kind, column, arg in c.get("spec", []):
+        b = b.identity(column) if kind == "identity" else b.bucket(column, arg) if kind == "bucket" else b.truncate(column, arg)
+    props = jvm.java.util.HashMap()
+    props.put("format-version", "2")
+    for k, v in c.get("properties", {}).items():
+        props.put(k, v)
+    spark.sql("CREATE NAMESPACE IF NOT EXISTS local.db")
+    catalog().createTable(ident(c["name"]), schema, b.build(), props)
+
+
+def java_eq_delete(c):
+    tbl = catalog().loadTable(ident(c["name"]))
+    schema = tbl.schema()
+    cols = jvm.java.util.ArrayList()
+    for column in c["columns"]:
+        cols.add(column)
+    ids = gateway.new_array(jvm.int, len(c["columns"]))
+    for j, column in enumerate(c["columns"]):
+        ids[j] = schema.findField(column).fieldId()
+    del_schema = schema.select(cols)
+    factory = (getattr(jvm.org.apache.iceberg.data, "GenericFileWriterFactory$Builder")(tbl)
+               .deleteFileFormat(jvm.org.apache.iceberg.FileFormat.PARQUET).equalityFieldIds(ids).equalityDeleteRowSchema(del_schema).build())
+    files = jvm.org.apache.iceberg.io.OutputFileFactory.builderFor(tbl, 1, 7).format(jvm.org.apache.iceberg.FileFormat.PARQUET).build()
+    w = factory.newEqualityDeleteWriter(files.newOutputFile(), tbl.spec(), None)
+
+    def record(struct_type, values, prefix):
+        r = jvm.org.apache.iceberg.data.GenericRecord.create(struct_type)
+        for field in struct_type.fields():
+            name = field.name()
+            path = prefix + name
+            if field.type().isStructType():
+                if values.get(path, "absent") is None:
+                    r.setField(name, None)
+                else:
+                    r.setField(name, record(field.type().asStructType(), values, path + "."))
+            elif path in values:
+                v = values[path]
+                r.setField(name, None if v is None else jvm.java.lang.Integer(v) if isinstance(v, int) and field.type().typeId().toString() == "INTEGER"
+                           else jvm.java.lang.Long(v) if isinstance(v, int) else v)
+        return r
+
+    for row in c["rows"]:
+        w.write(record(del_schema.asStruct(), row, ""))
+    w.close()
+    tbl.newRowDelta().addDeletes(w.toDeleteFile()).commit()
+
+
 for statement in statements:
+    if statement.startswith("JCREATE:"):
+        java_create(json.loads(statement[len("JCREATE:"):]))
+        continue
+    if statement.startswith("JEQDELETE:"):
+        java_eq_delete(json.loads(statement[len("JEQDELETE:"):]))
+        continue
     if statement.startswith("Q:"):
         rows = [row[0] for row in spark.sql(statement[2:]).collect()]
         print(json.dumps({"rows": rows}), flush=True)

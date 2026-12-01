@@ -442,6 +442,17 @@ Every scan Polars.NET runs itself (CSV, NDJSON, Excel, Avro, Delta tables with v
 * `IcebergRestCatalog` has the same three (`ExpireSnapshots(ns, table, ...)`, ...), committing through the catalog and reaching the files with the credentials it vends; F# alike; every one has an `...Async` form (an expiry is cancelled until its commit is sent).
 * Commits to a table with `write.metadata.delete-after-commit.enabled` delete the metadata files its log no longer names (`write.metadata.previous-versions-max`), as Iceberg's Java library does.
 
+## Iceberg: columns of every type written
+
+### New
+
+* `fixed` and `uuid` columns are written: a `fixed[L]` column takes binaries of `L` bytes, a `uuid` column binaries of 16 bytes or the canonical text (either case), written as Spark writes them (Parquet `FIXED_LEN_BYTE_ARRAY`, annotated `UUID`; Avro `fixed`; a uuid partition's directory named by its text and its manifest list bounds in Java's order, by which Spark prunes); partitions by them and copy-on-write and merge-on-read changes of tables holding them included. They were refused.
+* Struct columns are written by field name, at any depth and in any order (lists and map values too): a field the rows lack is written null unless required. Their fields had to come in the table's order.
+
+### Fixed
+
+* An equality delete by a key below a struct now deletes the rows whose key is null where a struct above it is null, as the spec says ("if a parent struct column is null it implies the leaf column is null"); such rows were compared by whatever the reader left below the null struct.
+
 ## Packaging
 
 * `native_shim.dll` (`Polars.NET.Native.win-x64`) links the C runtime statically and no longer needs the Visual C++ Redistributable (`VCRUNTIME140.dll`), which a clean Windows install lacks. It used to fail on first use with "Dll was not found" (#37). The release build now checks the DLL's imports.

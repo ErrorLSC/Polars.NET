@@ -94,12 +94,14 @@ internal static class ManagedSink
     /// Each chunk is shown to <paramref name="inspect"/> first (it may throw to refuse the rows); its last
     /// <paramref name="trailing"/> columns are not written. A cancellation is seen between the engine's batches: the
     /// engine stops, the open files are given up (as on a failure) and <see cref="OperationCanceledException"/> thrown.
+    /// With <paramref name="reshape"/>, each chunk is converted first (before it is inspected and written).
     /// </summary>
     public static SinkResult Sink<TPartition>(
         IWritableFileSystem fileSystem, LazyFrameHandle rows, string[] keys, bool keysPreGrouped,
         Func<Schema, (Schema Schema, IReadOnlySet<string>? Maps)> writerSchema,
         Func<DataFrameHandle?, TPartition> describe, Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile,
-        Action<RecordBatch>? inspect = null, int trailing = 0, DatasetFileFormat? format = null, CancellationToken cancellationToken = default)
+        Action<RecordBatch>? inspect = null, int trailing = 0, DatasetFileFormat? format = null, CancellationToken cancellationToken = default,
+        Func<RecordBatch, ReshapedBatch>? reshape = null)
     {
         int rowGroupRows = options.RowGroupSize > 0 ? options.RowGroupSize : DefaultRowGroupRows;
         long budget = MemoryBudget;
@@ -123,18 +125,25 @@ internal static class ManagedSink
                     {
                         using (chunk)
                         {
-                            inspect?.Invoke(chunk);
-                            sink ??= new DatasetSink<TPartition>(Settings(chunk.ColumnCount), Describe, pathFor);
-                            sink.Write([chunk]);
+                            using ReshapedBatch shaped = Reshape(reshape, chunk);
+                            inspect?.Invoke(shaped.Batch);
+                            sink ??= new DatasetSink<TPartition>(Settings(shaped.Batch.ColumnCount), Describe, pathFor);
+                            sink.Write([shaped.Batch]);
                         }
                     }
                     sink?.HoldMemory();
                     continue;
                 }
                 List<RecordBatch> chunks = [.. Chunks(batch)];
+                List<ReshapedBatch> reshaped = [];
                 try
                 {
                     if (chunks.Count == 0) continue;
+                    if (reshape is not null)
+                    {
+                        foreach (RecordBatch chunk in chunks) reshaped.Add(reshape(chunk));
+                        chunks = [.. reshaped.Select(static r => r.Batch)];
+                    }
                     if (inspect is not null) foreach (RecordBatch chunk in chunks) inspect(chunk);
                     // The columns are known with the first batch: the keys first, every other one written.
                     sink ??= new DatasetSink<TPartition>(Settings(chunks[0].ColumnCount), Describe, pathFor);
@@ -151,7 +160,9 @@ internal static class ManagedSink
                 finally
                 {
                     frame = null;
-                    foreach (RecordBatch chunk in chunks) chunk.Dispose();
+                    // Converted chunks own only their converted arrays: the chunks they came of are disposed after them.
+                    foreach (ReshapedBatch r in reshaped) r.Dispose();
+                    foreach (RecordBatch chunk in reshaped.Count > 0 ? reshaped.Select(static r => r.Source) : chunks) chunk.Dispose();
                 }
                 sink.HoldMemory();
             }
@@ -196,7 +207,8 @@ internal static class ManagedSink
         IWritableFileSystem fileSystem, LazyFrameHandle rows, int keyCount, Func<RecordBatch, IArrowArray[]> keysOf,
         Func<PartitionRow, TPartition> describe, Func<Schema, (Schema Schema, IReadOnlySet<string>? Maps)> writerSchema,
         Func<TPartition, long, string> pathFor, KernelWriteOptions options, ulong approxBytesPerFile,
-        Action<RecordBatch>? inspect = null, int trailing = 0, DatasetFileFormat? format = null, CancellationToken cancellationToken = default)
+        Action<RecordBatch>? inspect = null, int trailing = 0, DatasetFileFormat? format = null, CancellationToken cancellationToken = default,
+        Func<RecordBatch, ReshapedBatch>? reshape = null)
     {
         int rowGroupRows = options.RowGroupSize > 0 ? options.RowGroupSize : DefaultRowGroupRows;
         long budget = MemoryBudget;
@@ -212,20 +224,24 @@ internal static class ManagedSink
                 cancellationToken.ThrowIfCancellationRequested();
                 List<RecordBatch> chunks = [.. Chunks(batch)];
                 List<IArrowArray> keys = [];
+                List<ReshapedBatch> reshaped = [];
                 try
                 {
                     if (chunks.Count == 0) continue;
                     // Each chunk with its keys first; the keyed batches share the chunks' arrays (never disposed apart).
                     List<RecordBatch> keyed = [];
-                    foreach (RecordBatch chunk in chunks)
+                    foreach (RecordBatch source in chunks)
                     {
+                        ReshapedBatch shaped = Reshape(reshape, source);
+                        reshaped.Add(shaped);
+                        RecordBatch chunk = shaped.Batch;
                         inspect?.Invoke(chunk);
                         IArrowArray[] chunkKeys = keysOf(chunk);
                         keys.AddRange(chunkKeys);
                         Field[] keyFields = [.. chunkKeys.Select(static (k, i) => new Field($"__partition_key_{i}", k.Data.DataType, true))];
                         keyed.Add(new RecordBatch(new Schema([.. keyFields, .. chunk.Schema.FieldsList], null), [.. chunkKeys, .. chunk.Arrays], chunk.Length));
                     }
-                    int columns = chunks[0].ColumnCount;
+                    int columns = reshaped[0].Batch.ColumnCount;
                     sink ??= new DatasetSink<TPartition>(new DatasetSinkSettings(
                         new TableFileStore(fileSystem), format ?? new ManagedParquetFormat(writerSchema, options, rowGroupRows),
                         [.. Enumerable.Range(0, keyCount)], new bool[keyCount], [.. Enumerable.Range(keyCount, columns - trailing)],
@@ -236,6 +252,7 @@ internal static class ManagedSink
                 finally
                 {
                     foreach (IArrowArray key in keys) key.Dispose();
+                    foreach (ReshapedBatch r in reshaped) r.Dispose();
                     foreach (RecordBatch chunk in chunks) chunk.Dispose();
                 }
                 sink?.HoldMemory();
@@ -251,6 +268,24 @@ internal static class ManagedSink
         finally
         {
             sink?.Dispose();
+        }
+    }
+
+    private static ReshapedBatch Reshape(Func<RecordBatch, ReshapedBatch>? reshape, RecordBatch chunk) => reshape is null ? new(chunk, chunk, []) : reshape(chunk);
+
+    /// <summary>
+    /// A chunk converted before it is written (<see cref="Batch"/>): the arrays it converted are its own (disposed with it),
+    /// the others are the chunk's (<see cref="Source"/>, disposed by its owner after it).
+    /// </summary>
+    internal sealed class ReshapedBatch(RecordBatch source, RecordBatch batch, IArrowArray[] converted) : IDisposable
+    {
+        public RecordBatch Source { get; } = source;
+
+        public RecordBatch Batch { get; } = batch;
+
+        public void Dispose()
+        {
+            foreach (IArrowArray array in converted) array.Dispose();
         }
     }
 

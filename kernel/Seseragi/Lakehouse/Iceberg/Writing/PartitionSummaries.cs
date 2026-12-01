@@ -31,12 +31,24 @@ internal static class PartitionSummaries
                     continue;
                 }
                 byte[] bytes = SingleValue(value);
-                if (lower is null || DataFileMetrics.Compare(bytes, lower, type.Kind) < 0) lower = bytes;
-                if (upper is null || DataFileMetrics.Compare(bytes, upper, type.Kind) > 0) upper = bytes;
+                if (lower is null || Compare(bytes, lower, type.Kind) < 0) lower = bytes;
+                if (upper is null || Compare(bytes, upper, type.Kind) > 0) upper = bytes;
             }
             summaries[i] = new FieldSummary(nulls, type.Kind is PrimitiveKind.Float or PrimitiveKind.Double ? nan : false, lower, upper);
         }
         return summaries;
+    }
+
+    /// <summary>
+    /// Two partition values in the order Java's library summarizes them by: uuids as <c>java.util.UUID.compareTo</c> orders
+    /// them (each 8-byte half as a signed number, as Spark's manifest lists hold them: their pruning compares so too;
+    /// a data file's own bounds come from Parquet, unsigned), the others as their bounds compare.
+    /// </summary>
+    internal static int Compare(byte[] a, byte[] b, PrimitiveKind kind)
+    {
+        if (kind != PrimitiveKind.Uuid) return DataFileMetrics.Compare(a, b, kind);
+        int high = BinaryPrimitives.ReadInt64BigEndian(a).CompareTo(BinaryPrimitives.ReadInt64BigEndian(b));
+        return high != 0 ? high : BinaryPrimitives.ReadInt64BigEndian(a.AsSpan(8)).CompareTo(BinaryPrimitives.ReadInt64BigEndian(b.AsSpan(8)));
     }
 
     /// <summary>A partition value in Iceberg's single-value serialization.</summary>

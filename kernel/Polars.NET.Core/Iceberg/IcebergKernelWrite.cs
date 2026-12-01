@@ -406,9 +406,10 @@ public static class IcebergKernelWrite
         PartitionSpec spec = m.Spec(m.DefaultSpecId);
         int trailing = mustMatch is null ? 0 : 1;
         LazyFrameHandle shaped;
+        bool[] reshaped;
         try
         {
-            shaped = IcebergWriteColumns.Aligned(rows, schema, location);
+            shaped = IcebergWriteColumns.Aligned(rows, schema, location, out reshaped);
             // The rows' match, as a last column that is checked, not written.
             if (mustMatch is not null)
             {
@@ -430,19 +431,20 @@ public static class IcebergKernelWrite
         string extension = avro ? ".avro" : ".parquet";
         // Each file's partition values, by its path (paths are named one at a time).
         Dictionary<string, object?[]> partitionOf = new(StringComparer.Ordinal);
+        Func<RecordBatch, ManagedSink.ReshapedBatch>? reshape = IcebergWriteColumns.Reshaper(schema, reshaped, location);
         ManagedSink.SinkResult sunk;
         if (spec.Fields.Count == 0)
         {
             sunk = ManagedSink.Sink<object?>(store, shaped, [], false, exported => IcebergWriteColumns.WriterSchema(exported, schema),
                 static _ => null, (_, index) => Named(null, $"{index:D5}-0-{writeId}-00001{extension}"), options, IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing,
-                format, cancellationToken);
+                format, cancellationToken, reshape);
         }
         else
         {
             var keys = new PartitionKeys(spec, schema);
             sunk = ManagedSink.SinkKeyed(store, shaped, keys.Count, keys.Compute, row => keys.Values(row.Keys, row.Row),
                 exported => IcebergWriteColumns.WriterSchema(exported, schema), PathFor, options, IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing, format,
-                cancellationToken);
+                cancellationToken, reshape);
 
             string PathFor(object?[] values, long index)
             {

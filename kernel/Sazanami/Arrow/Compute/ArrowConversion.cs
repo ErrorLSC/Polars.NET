@@ -929,3 +929,61 @@ internal static class NumericKernels
         return i;
     }
 }
+
+/// <summary>A value a conversion cannot convert: where it is (from the root, as <c>s.b</c>), and why.</summary>
+internal sealed class ArrowValueException(string path, string message) : FormatException(message)
+{
+    /// <summary>The field the value is in, from the root (<c>s.b</c>, <c>l[]</c>).</summary>
+    public string Path { get; } = path;
+}
+
+/// <summary>
+/// Binaries into fixed-size binaries of their width; into UUIDs (<paramref name="uuid"/>), binaries as their 16 bytes or
+/// their text, and (<paramref name="text"/>) text as its text: the canonical form, written big-endian (see
+/// <see cref="ArrowConversionRules.UuidPaths"/>). A value that does not fit fails the conversion.
+/// </summary>
+internal sealed unsafe class FixedBytesConversion(FixedSizeBinaryType target, bool uuid, bool text, string path) : ArrowConversion(target)
+{
+    internal override NativeCArray* Build(NativeBatchExport export, ArrayData source)
+    {
+        IArrowArray values = ArrowArrayFactory.BuildArray(source);
+        using var builder = new NativeFixedSizeBinaryBuilder(target);
+        builder.Reserve(source.Length);
+        Span<byte> bytes = stackalloc byte[16];
+        Span<char> chars = stackalloc char[36];
+        for (int i = 0; i < source.Length; i++)
+        {
+            if (values.IsNull(i))
+            {
+                builder.AppendNull();
+                continue;
+            }
+            ReadOnlySpan<byte> value = ArrowBytes.Of(values, i);
+            if (!uuid)
+            {
+                if (value.Length != target.ByteWidth)
+                    throw new ArrowValueException(path, $"has a value of {value.Length} bytes (0x{Shown(value)}); every value must have {target.ByteWidth} bytes");
+                builder.Append(value);
+            }
+            else if (!text && value.Length == 16)
+            {
+                builder.Append(value);
+            }
+            else if (value.Length == 36 && System.Text.Encoding.UTF8.GetChars(value, chars) == 36 && Guid.TryParseExact(chars, "D", out Guid parsed)
+                     && parsed.TryWriteBytes(bytes, bigEndian: true, out _))
+            {
+                builder.Append(bytes);
+            }
+            else
+            {
+                string what = text || !value.ContainsAnyExceptInRange((byte)0x20, (byte)0x7E) ? $"'{System.Text.Encoding.UTF8.GetString(value[..Math.Min(value.Length, 64)])}{(value.Length > 64 ? "..." : "")}'"
+                    : $"of {value.Length} bytes (0x{Shown(value)})";
+                throw new ArrowValueException(path, $"has the value {what}, which is not a UUID: a UUID is given as its 16 bytes or as text of 8-4-4-4-12 "
+                                                    + "hexadecimal digits, such as '8c5e2f1a-0b3c-4d5e-8f60-718293a4b5c6'");
+            }
+        }
+        return builder.Export(export);
+
+        static string Shown(ReadOnlySpan<byte> value) => System.Convert.ToHexString(value[..Math.Min(value.Length, 32)]) + (value.Length > 32 ? "..." : "");
+    }
+}

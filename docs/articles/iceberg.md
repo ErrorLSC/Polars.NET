@@ -4,7 +4,7 @@
 
 **Polars.NET reads and writes Iceberg tables in managed code** (the Seseragi kernel), with no JVM and no Python: it plans each scan from the metadata and manifests, reads the data files with its own Parquet and Avro readers, and writes data files, manifests and metadata itself. Its behaviour is checked against Apache Spark 4.1 with Iceberg 1.12 and against pyiceberg 0.12 in both directions: tables either one writes, the other reads and writes. Tables are read from a path (as Iceberg's Hadoop tables keep them) or through a catalog that serves the [Iceberg REST catalog API](#_9-rest-catalogs).
 
-* **Reading** (format versions 1 to 3): Parquet and Avro data files (a table may have both), columns matched by field id (through the table's name mapping for files written without ids), schema evolution, position deletes, deletion vectors and equality deletes applied, a column a file lacks read as its initial default.
+* **Reading** (format versions 1 to 3): Parquet and Avro data files (a table may have both), columns matched by field id (through the table's name mapping for files written without ids), schema evolution, position deletes, deletion vectors and equality deletes applied (a key below a struct is null where the struct is, as the spec says), a column a file lacks read as its initial default.
 * **Writing** (format version 2): appends, overwrites (whole table, by a predicate, by partition), deletes, updates and merges (copy-on-write, or merge-on-read with position delete files), each one snapshot, with the partition transforms of the spec and the column metrics readers prune by.
 
 ---
@@ -67,7 +67,9 @@ let north =
 
 **Partition fields** are made by the static members of `IcebergPartitionField`: `Identity`, `Bucket(column, buckets)`, `Truncate(column, width)`, `Year`, `Month`, `Day` and `Hour`, each named as Iceberg names it when no name is given (`At_day`, `Id_bucket`); a nested column is named dotted (`address.city`).
 
-**Column types** are taken without loss: integers of 8 to 32 bits as `int`, 64-bit as `long`, categorical and enum columns as `string`, datetimes as `timestamp` (with a time zone: `timestamptz`), times as `time`. Every column a write creates is optional. A write to a table that is there matches the rows to its columns by name: a column the rows lack is written null, and each is cast to its column's type where no value can change (`int` to `long`, `float` to `double`, a decimal to a wider one).
+**Column types** are taken without loss: integers of 8 to 32 bits as `int`, 64-bit as `long`, categorical and enum columns as `string`, datetimes as `timestamp` (with a time zone: `timestamptz`), times as `time`. Every column a write creates is optional. A write to a table that is there matches the rows to its columns by name: a column the rows lack is written null, and each is cast to its column's type where no value can change (`int` to `long`, `float` to `double`, a decimal to a wider one). Struct fields match by name too, at any depth (in lists and map values as well) and in any order: a field the rows lack is written null unless the table requires it, a field the table lacks is refused. Names match as written (case-sensitive).
+
+**Fixed and uuid columns** (which tables made by Spark or Java may have) take binaries: a `fixed[L]` column binaries of `L` bytes; a `uuid` column binaries of 16 bytes or text in the canonical form (`8c5e2f1a-0b3c-4d5e-8f60-718293a4b5c6`, either case). A value that does not fit is refused, naming the column and the value. Reads give both as binaries.
 
 **Data files** are written in the table's format, `write.format.default`:
 

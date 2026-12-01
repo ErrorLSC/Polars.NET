@@ -337,7 +337,8 @@ internal sealed class PartitionKeys
                 PrimitiveKind.Float => JavaFloat((float)value),
                 PrimitiveKind.Double => JavaFloat((double)value),
                 PrimitiveKind.Boolean => (bool)value ? "true" : "false",
-                PrimitiveKind.Binary or PrimitiveKind.Fixed or PrimitiveKind.Uuid => Convert.ToBase64String((byte[])value),
+                PrimitiveKind.Uuid => new Guid((byte[])value, bigEndian: true).ToString("D", CultureInfo.InvariantCulture), // as Java's UUID.toString()
+                PrimitiveKind.Binary or PrimitiveKind.Fixed => Convert.ToBase64String((byte[])value),
                 PrimitiveKind.Decimal => DecimalText((IcebergDecimal)value),
                 _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? "",
             },

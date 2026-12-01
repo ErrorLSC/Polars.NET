@@ -365,3 +365,39 @@ let ``ExpireSnapshots keeps the newest snapshots, and orphan files are found and
     Assert.False(System.IO.File.Exists stray)
     Assert.Empty(Iceberg.FindOrphanFiles(table, olderThan = TimeSpan.FromDays 1.0))
     Assert.Throws<ArgumentOutOfRangeException>(fun () -> Iceberg.RemoveOrphanFiles(table, olderThan = TimeSpan.FromHours 2.0)) |> ignore
+
+type UuidRow = { id: int64; u: string }
+
+type Inner = { b: string; a: int }
+
+type Nested = { id: int64; s: Inner }
+
+[<Fact>]
+let ``A uuid column takes text, and struct fields are taken by name`` () =
+    use dir = new TempDirectory("iceberg-fs-uuid-")
+    let table = dir.Path
+    Directory.CreateDirectory(Path.Combine(table, "metadata")) |> ignore
+    let fields =
+        """{"id": 1, "name": "id", "required": false, "type": "long"}, {"id": 2, "name": "u", "required": false, "type": "uuid"},
+           {"id": 3, "name": "s", "required": false, "type": {"type": "struct", "fields": [{"id": 4, "name": "a", "required": false, "type": "int"},
+             {"id": 5, "name": "b", "required": false, "type": "string"}, {"id": 6, "name": "c", "required": false, "type": "double"}]}}"""
+    File.WriteAllText(Path.Combine(table, "metadata", "v1.metadata.json"),
+        $$"""{"format-version": 2, "table-uuid": "4f1d7a52-7f1e-4d0e-9a51-6b8e3d1f2c10", "location": "{{table}}", "last-sequence-number": 0,
+             "last-updated-ms": 1, "last-column-id": 6, "current-schema-id": 0, "schemas": [{"type": "struct", "schema-id": 0, "fields": [{{fields}}]}],
+             "default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}], "last-partition-id": 999, "default-sort-order-id": 0,
+             "sort-orders": [{"order-id": 0, "fields": []}], "properties": {}, "current-snapshot-id": -1, "refs": {}, "snapshots": [],
+             "snapshot-log": [], "metadata-log": []}""")
+    File.WriteAllText(Path.Combine(table, "metadata", "version-hint.text"), "1")
+
+    use uuids = DataFrame.ofRecords [ { id = 1L; u = "8c5e2f1a-0b3c-4d5e-8f60-718293a4b5c6" } ]
+    uuids.WriteIceberg(table)
+    use nested = DataFrame.ofRecords [ { id = 2L; s = { b = "x"; a = 7 } } ]
+    nested.WriteIceberg(table)
+
+    use read = DataFrame.ReadIceberg table
+    use sorted = read.Sort(pl.col "id")
+    use hex = sorted.Select([ pl.col("u").Bin.Encode(TransferEncoding.Hex).Alias("u"); pl.col("s").Struct.Field("a").Alias("a"); pl.col("s").Struct.Field("b").Alias("b") ])
+    Assert.Equal<string list>([ "8c5e2f1a0b3c4d5e8f60718293a4b5c6"; null ], hex.["u"].ToArray<string>() |> List.ofArray)
+    Assert.Equal<int option list>([ None; Some 7 ], hex.["a"].ToArray<int option>() |> List.ofArray)
+    use bad = DataFrame.ofRecords [ { id = 3L; u = "nope" } ]
+    Assert.StartsWith("The column 'u' has the value 'nope', which is not a UUID", (Assert.Throws<IcebergException>(fun () -> bad.WriteIceberg(table))).Message)

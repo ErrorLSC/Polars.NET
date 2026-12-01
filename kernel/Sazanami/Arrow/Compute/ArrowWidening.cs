@@ -13,7 +13,17 @@ namespace Kaminari.Sazanami.Arrow.Compute;
 /// timestamps and dates) nor decimals that lose digits.
 /// </param>
 /// <param name="InsertMissingFields">Whether struct fields of the target that the source lacks become nulls (else a refusal).</param>
-internal readonly record struct ArrowConversionRules(bool Lossy = false, bool InsertMissingFields = false);
+/// <param name="FixedBytes">
+/// Also binaries into fixed-size binaries (each value must have their width: one of another length fails when converted).
+/// </param>
+/// <param name="UuidPaths">
+/// The paths (from the root, as messages name them: <c>u</c>, <c>s.u</c>, <c>l[]</c>) of the 16-byte fixed-size binaries
+/// that hold UUIDs: into them binaries convert as a UUID's 16 bytes or its text, and text as its text (the canonical form,
+/// 8-4-4-4-12 hexadecimal digits of either case), written big-endian as RFC 9562 lays a UUID out; anything else fails
+/// when converted. With <see cref="FixedBytes"/>.
+/// </param>
+internal readonly record struct ArrowConversionRules(bool Lossy = false, bool InsertMissingFields = false, bool FixedBytes = false,
+    IReadOnlySet<string>? UuidPaths = null);
 
 /// <summary>Why a conversion was refused.</summary>
 internal enum ArrowConversionProblem
@@ -193,6 +203,10 @@ internal static class ArrowWidening
             // the entries convert by field name like any struct.
             case (MapType f, ListType or LargeListType or ListViewType or LargeListViewType) when ListElement(to) is StructType:
                 return Compile(f.KeyValueType, ListElement(to), rules, path + "{}", defaults, ref error) is { } entries ? new ListConversion(to, entries) : null;
+            case (BinaryType or LargeBinaryType or BinaryViewType, FixedSizeBinaryType t) when rules.FixedBytes:
+                return new FixedBytesConversion(t, uuid: t.ByteWidth == 16 && rules.UuidPaths?.Contains(path) == true, text: false, path);
+            case (StringType or LargeStringType or StringViewType, FixedSizeBinaryType { ByteWidth: 16 } t) when rules.FixedBytes && rules.UuidPaths?.Contains(path) == true:
+                return new FixedBytesConversion(t, uuid: true, text: true, path);
             default:
                 return Refuse(ArrowConversionProblem.Incompatible, ref error);
         }
