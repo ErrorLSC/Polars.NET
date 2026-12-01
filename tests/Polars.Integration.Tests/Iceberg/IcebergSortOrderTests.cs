@@ -78,7 +78,7 @@ public class IcebergSortOrderTests
     private static string Insert(int from, int count) =>
         $"INSERT INTO {{t}} SELECT id, CASE WHEN id % 17 = 0 THEN NULL ELSE CAST(((id * 7919) % 10007) AS INT) END, CAST(id AS STRING), timestamp_seconds(id * 3600) FROM range({from}, {from + count})";
 
-    [Fact]
+    [IcebergSparkFact]
     public void Orders_are_set_as_Spark_sets_them()
     {
         using var wh = new Warehouse();
@@ -114,7 +114,7 @@ public class IcebergSortOrderTests
         Assert.Equal(["2"], wh.Spark("Q:SELECT CAST(sort_order_id AS STRING) FROM local.db.o_ours.files")[0]);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Rows_we_write_into_a_table_Spark_sorted_are_sorted_and_Spark_reads_them_so()
     {
         using var wh = new Warehouse();
@@ -136,7 +136,7 @@ public class IcebergSortOrderTests
         Assert.Equal(["5000"], wh.Spark("Q:SELECT CAST(count(*) AS STRING) FROM local.db.w")[0]);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Compaction_sorts_as_Sparks_sort_strategy_does()
     {
         using var wh = new Warehouse();
@@ -159,7 +159,7 @@ public class IcebergSortOrderTests
         Assert.Equal(wh.Spark("Q:SELECT to_json(struct(*)) FROM local.db.c_spark ORDER BY id")[0], wh.Spark("Q:SELECT to_json(struct(*)) FROM local.db.c_ours ORDER BY id")[0]);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_bucket_order_leaves_our_writes_unsorted_and_compaction_by_size()
     {
         using var wh = new Warehouse();

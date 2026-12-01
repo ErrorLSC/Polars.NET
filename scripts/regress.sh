@@ -1,131 +1,237 @@
 #!/usr/bin/env bash
-# Regression runs in tiers, one test command after another, after a single build.
+# Regression runs by group: one build, then the unit-test groups in parallel and the integration groups one after
+# another, at the same time; every test run under memory, CPU and time limits.
 #
-#   scripts/regress.sh quick [filter]   unit tests of the Delta kernel and the Delta tests of the C# and F# APIs (minutes);
-#                                       [filter] adds an integration test run, e.g. "FullyQualifiedName~SparkMapColumnTests"
-#   scripts/regress.sh delta [filter]   quick, plus the Delta integration tests: Spark interop, kernel on object stores,
-#                                       DeltaLakeTests, Unity Catalog, the Iceberg REST catalog, Apache Polaris, file system contract
-#                                       (starts containers)
-#   scripts/regress.sh full             every test project of the library (Seseragi.Files and the net11 LINQ suite
-#                                       included), plus the delta tier's integration tests
-#                                       (not: real-cloud, ML, MSSQL, ADBC, LINQ integration, the SQL frontend's
-#                                       TPC-DS runs: Category=Sql, about a minute)
-#   scripts/regress.sh sql              the SQL frontend: its F# unit tests and the LINQ suite's Category=Sql tests
-#                                       (TPC-DS texts parsed, translated and run against DuckDB; small-table cases)
+#   scripts/regress.sh [--release] <group|preset>... [int:<filter>]
 #
-# Each step's output goes to $REGRESS_LOG_DIR (default: $TMPDIR/polars-regress); a summary table is printed at the
-# end. The exit code is non-zero when a build or a test run failed.
+# Unit-test groups (run in parallel, $REGRESS_JOBS at a time, each capped):
+#   lakehouse  fsharp  csharp  sazanami  files  config  linq
+#   area slices: csharp-delta  fsharp-delta  csharp-iceberg  fsharp-iceberg  (dropped when their whole project runs)
+#   sql slices:  fsharp-sql  linq-sql
+# Integration groups (containers: one after another, never in parallel with each other):
+#   cloud  deltalake  uc  uc-managed  iceberg-rest  iceberg-polaris  iceberg-path  fs-contract
+#   Tests that start Spark are skipped in these (SESERAGI_RUN_SPARK unset). Spark groups (minutes each; AGENTS.md: only
+#   with clear evidence the change needs them): delta-spark (DeltaKernel=Spark, UC managed tables), iceberg-spark
+#   (Iceberg at paths and through REST, with their Spark comparisons)
+#   int:<filter>  a run of the integration tests with that filter, e.g. "int:FullyQualifiedName~SparkMapColumnTests"
+# Presets:
+#   quick    lakehouse fsharp-delta csharp-delta (minutes)
+#   delta    quick + cloud deltalake uc uc-managed fs-contract (Delta's integration tests; no Iceberg, no Spark)
+#   iceberg  lakehouse fsharp-iceberg csharp-iceberg + iceberg-rest iceberg-polaris iceberg-path
+#   unit     every unit-test group
+#   full     unit + every integration group but Spark's
+#   spark    delta-spark iceberg-spark (never part of another preset)
+#   sql      fsharp-sql linq-sql (the SQL frontend; TPC-DS texts against DuckDB)
+# --release builds and tests in Release (the native library with the release-local profile, thin LTO).
+# --dry-run prints the runs (lane, project, filter) and stops.
+#
+# A test that fails is run again alone once the lanes are done: passing then, it is reported FLAKY (load), not failed.
+# Logs go to $REGRESS_LOG_DIR (default: $TMPDIR/polars-regress); a summary table is printed at the end. The exit code
+# is non-zero when a build failed, a test failed (also alone), or a test assembly's native leak check did not run.
+#
+# Limits (environment): REGRESS_JOBS (3), REGRESS_UNIT_MEM (8G), REGRESS_UNIT_CPU (400%), REGRESS_INT_MEM (8G),
+# REGRESS_INT_CPU (400%), REGRESS_TIMEOUT (40m per run). Not for performance runs: the CPU caps distort timings.
 set -u
-tier=${1:-quick}
-extra=${2:-}
-case "$tier" in quick|delta|full|sql) ;; *) echo "usage: $0 quick|delta|full|sql [integration filter]" >&2; exit 2 ;; esac
+
+configuration=Debug
+dry=0
+args=()
+for a in "$@"; do
+    case "$a" in
+        --release) configuration=Release ;;
+        --dry-run) dry=1 ;;
+        *) args+=("$a") ;;
+    esac
+done
+[ ${#args[@]} -gt 0 ] || { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 2
 logs=${REGRESS_LOG_DIR:-${TMPDIR:-/tmp}/polars-regress}
 mkdir -p "$logs"
-rm -f "$logs"/*.log "$logs"/failures.txt "$logs"/native-leaks.txt
-# Native buffers a test run leaves unreleased fail that run (LeakCheckFramework); which tests made them goes here
-# (POLARS_NET_LEAK_STACKS=1 in the environment adds where each was allocated: slower).
-export POLARS_NET_LEAK_REPORT="$logs/native-leaks.txt"
-# Each test assembly notes here that its leak check ran: a step whose assembly did not note it fails (see test_run).
-export POLARS_NET_LEAK_CHECKED="$logs/leak-checked.txt"
+rm -rf "$logs/status"
+rm -f "$logs"/*.log "$logs"/*.txt
+mkdir -p "$logs/status"
 
-summary=()
-failed=0
-
-# step NAME COMMAND...: runs the command, logs it, records "name | result | seconds".
-step() {
-    local name=$1; shift
-    local log="$logs/$(echo "$name" | tr ' /=~|' '_____').log"
-    local start=$SECONDS
-    echo "== $name"
-    "$@" >"$log" 2>&1
-    local rc=$?
-    local result
-    result=$(grep -E "^(Passed|Failed)!|Build succeeded|error" "$log" | grep -E "Passed!|Failed!|Build succeeded|[0-9]+ Error" | tail -1 | sed -E 's/ - [^ ]+\.dll.*//; s/^ +//')
-    [ -z "$result" ] && result="exit $rc (see $log)"
-    if [ $rc -ne 0 ]; then
-        failed=1
-        result="FAILED: $result"
-        grep -E "^\s+Failed [A-Za-z]|Test Assembly Cleanup Failure" "$log" | sed -E 's/^\s+/    /; s/^\[xUnit[^]]*\] +/    /' | head -20 >>"$logs/failures.txt"
-    fi
-    summary+=("$(printf '%-60s %5ss  %s' "$name" $((SECONDS - start)) "$result")")
-}
-
-test_run() { # test_run NAME PROJECT [FILTER]
-    local name=$1 project=$2 filter=${3:-}
-    rm -f "$POLARS_NET_LEAK_CHECKED"
-    if [ -n "$filter" ]; then
-        step "$name" dotnet test "$project" --no-build --filter "$filter"
-    else
-        step "$name" dotnet test "$project" --no-build
-    fi
-    # The native buffer leak check (LeakCheckFramework) must have run: a framework that fails to load is silently replaced.
-    if ! grep -qx "$(basename "$project")" "$POLARS_NET_LEAK_CHECKED" 2>/dev/null; then
-        failed=1
-        summary+=("$(printf '%-60s %5s   %s' "$name" "" "FAILED: the native buffer leak check did not run")")
-    fi
-}
-
+jobs=${REGRESS_JOBS:-3}
+unit_mem=${REGRESS_UNIT_MEM:-8G}
+unit_cpu=${REGRESS_UNIT_CPU:-400%}
+int_mem=${REGRESS_INT_MEM:-8G}
+int_cpu=${REGRESS_INT_CPU:-400%}
+run_timeout=${REGRESS_TIMEOUT:-40m}
 integration=tests/Polars.Integration.Tests
 
-if [ "$tier" = sql ]; then
-    for p in tests/Polars.FSharp.Tests tests/Polars.CSharp.Linq.Tests; do step "build $(basename "$p")" dotnet build "$p"; done
-    if [ $failed -eq 0 ]; then
-        test_run "F# SQL" tests/Polars.FSharp.Tests "FullyQualifiedName~Polars.FSharp.Tests.Sql"
-        test_run "SQL (LINQ suite)" tests/Polars.CSharp.Linq.Tests "Category=Sql"
+# group → "lane|project|filter|title"
+declare -A G=(
+    [lakehouse]="unit|tests/Seseragi.Lakehouse.Tests||Lakehouse"
+    [fsharp]="unit|tests/Polars.FSharp.Tests||F# (all)"
+    [csharp]="unit|tests/Polars.CSharp.Tests||C# (all)"
+    [sazanami]="unit|tests/Sazanami.Tests||Sazanami"
+    [files]="unit|tests/Seseragi.Files.Tests||Seseragi.Files"
+    [config]="unit|tests/Polars.Config.Tests||Config (serial inside)"
+    [linq]="unit|tests/Polars.CSharp.Linq.Tests|Category!=Sql|LINQ (net11)"
+    [fsharp-delta]="unit|tests/Polars.FSharp.Tests|FullyQualifiedName~Seseragi|FullyQualifiedName~DeltaTests|F# Delta"
+    [csharp-delta]="unit|tests/Polars.CSharp.Tests|FullyQualifiedName~Delta|C# Delta"
+    [fsharp-iceberg]="unit|tests/Polars.FSharp.Tests|FullyQualifiedName~Iceberg|F# Iceberg"
+    [csharp-iceberg]="unit|tests/Polars.CSharp.Tests|FullyQualifiedName~Iceberg|FullyQualifiedName~LakeAsync|C# Iceberg"
+    [fsharp-sql]="unit|tests/Polars.FSharp.Tests|FullyQualifiedName~Polars.FSharp.Tests.Sql|F# SQL"
+    [linq-sql]="unit|tests/Polars.CSharp.Linq.Tests|Category=Sql|SQL (LINQ suite)"
+    [delta-spark]="int|$integration|DeltaKernel=Spark|DeltaKernel=UnityManaged|Delta with Spark"
+    [iceberg-spark]="int|$integration|Iceberg=Path|Iceberg=Rest|Iceberg with Spark"
+    [cloud]="int|$integration|DeltaKernel=Cloud|kernel on object stores"
+    [deltalake]="int|$integration|FullyQualifiedName~DeltaLakeTests|DeltaLakeTests"
+    [uc]="int|$integration|FullyQualifiedName~CatalogIntegrationTests|Unity Catalog"
+    [uc-managed]="int|$integration|DeltaKernel=UnityManaged|UC managed tables"
+    [iceberg-rest]="int|$integration|Iceberg=Rest|Iceberg REST catalog"
+    [iceberg-polaris]="int|$integration|Iceberg=Polaris|Iceberg on Polaris"
+    [iceberg-path]="int|$integration|Iceberg=Path|Iceberg tables at paths"
+    [fs-contract]="int|$integration|FileSystemContract=Local|FileSystemContract=Cloud|file system contract"
+)
+declare -A P=(
+    [quick]="lakehouse fsharp-delta csharp-delta"
+    [delta]="lakehouse fsharp-delta csharp-delta cloud deltalake uc uc-managed fs-contract"
+    [iceberg]="lakehouse fsharp-iceberg csharp-iceberg iceberg-rest iceberg-polaris iceberg-path"
+    [unit]="lakehouse fsharp csharp sazanami files config linq"
+    [full]="lakehouse fsharp csharp sazanami files config linq cloud deltalake uc uc-managed iceberg-rest iceberg-polaris iceberg-path fs-contract"
+    [sql]="fsharp-sql linq-sql"
+    [spark]="delta-spark iceberg-spark"
+)
+# Environment of a group's runs: the Spark groups switch the tests that start Spark on.
+declare -A E=([delta-spark]="SESERAGI_RUN_SPARK=1" [iceberg-spark]="SESERAGI_RUN_SPARK=1")
+
+# The groups asked for, presets expanded, in order, once each; int:<filter> becomes a group of its own.
+selected=()
+declare -A seen=()
+add() { [ -n "${seen[$1]:-}" ] || { seen[$1]=1; selected+=("$1"); }; }
+for a in "${args[@]}"; do
+    if [ -n "${P[$a]:-}" ]; then for g in ${P[$a]}; do add "$g"; done
+    elif [ -n "${G[$a]:-}" ]; then add "$a"
+    elif [[ "$a" == int:* ]]; then G[$a]="int|$integration|${a#int:}|integration: ${a#int:}"; add "$a"
+    else echo "unknown group or preset: $a" >&2; exit 2
     fi
-    echo
-    echo "Regression (sql) — logs in $logs"
-    printf '%s\n' "${summary[@]}"
-    [ -s "$logs/failures.txt" ] && cat "$logs/failures.txt"
-    exit $failed
+done
+# A slice adds nothing when its whole project runs.
+for whole in fsharp csharp; do
+    [ -n "${seen[$whole]:-}" ] || continue
+    kept=()
+    for g in "${selected[@]}"; do [[ "$g" == "$whole"-* ]] || kept+=("$g"); done
+    selected=("${kept[@]}")
+done
+
+field() { local IFS='|'; local -a f; read -r -a f <<<"${G[$1]}"; local n=${#f[@]}
+    case $2 in lane) echo "${f[0]}" ;; project) echo "${f[1]}" ;; title) echo "${f[n-1]}" ;;
+        filter) local out=; for ((i = 2; i < n - 1; i++)); do out+="${out:+|}${f[i]}"; done; echo "$out" ;; esac; }
+
+if [ $dry -eq 1 ]; then
+    for g in "${selected[@]}"; do printf '%-5s %-26s %-36s %s\n' "$(field "$g" lane)" "$(field "$g" title)" "$(field "$g" project)" "$(field "$g" filter)"; done
+    exit 0
 fi
 
-# One build of everything the tier runs; every test run after it uses --no-build.
-projects=(tests/Seseragi.Lakehouse.Tests tests/Polars.FSharp.Tests tests/Polars.CSharp.Tests)
-[ "$tier" != quick ] || [ -n "$extra" ] && projects+=("$integration")
-[ "$tier" = full ] && projects+=(tests/Sazanami.Tests tests/Polars.Config.Tests tests/Seseragi.Files.Tests tests/Polars.CSharp.Linq.Tests)
-for p in "${projects[@]}"; do step "build $(basename "$p")" dotnet build "$p"; done
-if [ $failed -ne 0 ]; then
-    printf '%s\n' "${summary[@]}"
-    echo "Build failed; no tests run. Logs: $logs"
-    exit 1
-fi
+# One build of every project the groups run (one after another: they share their dependencies).
+declare -A projects=()
+for g in "${selected[@]}"; do projects[$(field "$g" project)]=1; done
+start_all=$SECONDS
+build_failed=0
+for p in "${!projects[@]}"; do
+    echo "== build $(basename "$p") ($configuration)"
+    if ! dotnet build "$p" -c "$configuration" >"$logs/build_$(basename "$p").log" 2>&1; then
+        build_failed=1
+        echo "   FAILED: see $logs/build_$(basename "$p").log"
+    fi
+done
+[ $build_failed -eq 0 ] || { echo "Build failed; no tests run. Logs: $logs"; exit 1; }
 
-test_run "Lakehouse" tests/Seseragi.Lakehouse.Tests
-if [ "$tier" = full ]; then
-    test_run "F# (all)" tests/Polars.FSharp.Tests
-    test_run "C# (all)" tests/Polars.CSharp.Tests
-    test_run "Sazanami" tests/Sazanami.Tests
-    test_run "Seseragi.Files" tests/Seseragi.Files.Tests
-    test_run "Config (serial)" tests/Polars.Config.Tests
-    test_run "LINQ (net11)" tests/Polars.CSharp.Linq.Tests "Category!=Sql"
-else
-    test_run "F# Delta" tests/Polars.FSharp.Tests "FullyQualifiedName~Seseragi|FullyQualifiedName~DeltaTests"
-    test_run "C# Delta" tests/Polars.CSharp.Tests "FullyQualifiedName~Delta"
-fi
-[ -n "$extra" ] && test_run "integration: $extra" "$integration" "$extra"
+safe() { echo "$1" | tr ' /=~|:#()' '_________'; }
 
-if [ "$tier" != quick ]; then
-    test_run "Spark interop" "$integration" "DeltaKernel=Spark"
-    test_run "kernel on object stores" "$integration" "DeltaKernel=Cloud"
-    test_run "DeltaLakeTests" "$integration" "FullyQualifiedName~DeltaLakeTests"
-    test_run "Unity Catalog" "$integration" "FullyQualifiedName~CatalogIntegrationTests"
-    test_run "UC managed tables" "$integration" "DeltaKernel=UnityManaged"
-    test_run "Iceberg REST catalog" "$integration" "Iceberg=Rest"
-    test_run "Iceberg on Polaris" "$integration" "Iceberg=Polaris"
-    test_run "Iceberg tables at paths" "$integration" "Iceberg=Path"
-    test_run "file system contract" "$integration" "FileSystemContract=Local|FileSystemContract=Cloud"
-fi
+# run GROUP: one test run under the lane's limits; writes the log, the leak files and a status line.
+run() {
+    local g=$1 lane project filter title name start rc result
+    lane=$(field "$g" lane); project=$(field "$g" project); filter=$(field "$g" filter); title=$(field "$g" title)
+    name=$(safe "$g")
+    local mem=$unit_mem cpu=$unit_cpu
+    [ "$lane" = int ] && { mem=$int_mem; cpu=$int_cpu; }
+    start=$SECONDS
+    echo "== start $title"
+    env ${E[$g]:-} POLARS_NET_LEAK_REPORT="$logs/leaks_$name.txt" POLARS_NET_LEAK_CHECKED="$logs/checked_$name.txt" \
+        systemd-run --user --scope -q -p MemoryMax="$mem" -p CPUQuota="$cpu" \
+        timeout "$run_timeout" dotnet test "$project" -c "$configuration" --no-build --blame-hang-timeout 5m \
+        ${filter:+--filter "$filter"} >"$logs/$name.log" 2>&1
+    rc=$?
+    result=$(grep -E "^(Passed|Failed)!" "$logs/$name.log" | tail -1 | sed -E 's/ - [^ ]+\.dll.*//; s/^ +//')
+    [ $rc -eq 124 ] && result="TIMEOUT after $run_timeout"
+    [ -z "$result" ] && result="exit $rc"
+    grep -qx "$(basename "$project")" "$logs/checked_$name.txt" 2>/dev/null || result="$result; NATIVE LEAK CHECK DID NOT RUN"
+    printf '%s|%s|%s|%s|%s\n' "$title" $((SECONDS - start)) "$rc" "$result" "$project" >"$logs/status/$name"
+    echo "== done  $title ($((SECONDS - start)) s): $result"
+}
+
+unit_lane() {
+    for g in "${selected[@]}"; do
+        [ "$(field "$g" lane)" = unit ] || continue
+        while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do wait -n; done
+        run "$g" &
+    done
+    wait
+}
+int_lane() {
+    for g in "${selected[@]}"; do [ "$(field "$g" lane)" = int ] && run "$g"; done
+}
+unit_lane &
+int_lane &
+wait
+
+# Failed tests, each run again alone: passing now, the failure was load (FLAKY).
+declare -A flaky=() failed_alone=()
+status() { # status GROUP: reads the run's status line (a run killed before it wrote one: failed)
+    local f="$logs/status/$(safe "$1")"
+    if [ -f "$f" ]; then IFS='|' read -r title secs rc result project <"$f"
+    else title=$(field "$1" title); secs=0; rc=1; result="no result (killed?)"; project=$(field "$1" project); fi
+}
+for g in "${selected[@]}"; do
+    name=$(safe "$g")
+    status "$g"
+    [ "$rc" -eq 0 ] && continue
+    # The failed tests' full names (F# names may hold spaces), without a theory's arguments.
+    mapfile -t names < <(grep -E "^\s+Failed [A-Za-z_]" "$logs/$name.log" | sed -E 's/^\s+Failed (.*) \[[^]]*\]\s*$/\1/; s/\(.*\)$//; s/ +$//' | sort -u)
+    # Nothing to rerun by name (a timeout, a crash), or too many to be load: failed.
+    [ ${#names[@]} -gt 0 ] && [ ${#names[@]} -le 20 ] && [ "$rc" -ne 124 ] || continue
+    rerun=
+    for n in "${names[@]}"; do rerun+="FullyQualifiedName=$(printf '%s' "$n" | sed -E 's/([\\()&|=!~,])/\\\1/g')|"; done
+    rerun=${rerun%|}
+    echo "== rerun alone: $title (${#names[@]} tests)"
+    env ${E[$g]:-} systemd-run --user --scope -q -p MemoryMax=8G -p CPUQuota=800% timeout 20m \
+        dotnet test "$project" -c "$configuration" --no-build --blame-hang-timeout 5m --filter "$rerun" >"$logs/rerun_$name.log" 2>&1
+    rerun_rc=$?
+    # FLAKY only when every failed test ran again and passed (a filter that matches nothing exits 0 too).
+    line=$(grep -E "^(Passed|Failed)!" "$logs/rerun_$name.log" | tail -1)
+    passed=$(echo "$line" | sed -nE 's/.*Passed: +([0-9]+).*/\1/p'); failed_n=$(echo "$line" | sed -nE 's/.*Failed: +([0-9]+).*/\1/p')
+    if [ $rerun_rc -eq 0 ] && [ "${failed_n:-1}" -eq 0 ] && [ "${passed:-0}" -ge ${#names[@]} ]; then
+        flaky[$g]="${names[*]}"
+    else
+        failed_alone[$g]=1
+    fi
+done
 
 echo
-echo "Regression ($tier) — logs in $logs"
-printf '%s\n' "${summary[@]}"
-if [ -s "$logs/failures.txt" ]; then
+echo "Regression (${args[*]}, $configuration) — $((SECONDS - start_all)) s — logs in $logs"
+failed=0
+for g in "${selected[@]}"; do
+    status "$g"
+    state=ok
+    if [ -n "${flaky[$g]:-}" ]; then state="FLAKY (passed alone: ${flaky[$g]})"
+    elif [ "$rc" -ne 0 ]; then state=FAILED; failed=1
+    fi
+    [[ "$result" == *"LEAK CHECK DID NOT RUN"* ]] && { state=FAILED; failed=1; }
+    printf '%-28s %5ss  %-8s %s\n' "$title" "$secs" "${state%% *}" "$result"
+    [ "${state%% *}" = FLAKY ] && echo "    $state"
+done
+if [ $failed -ne 0 ]; then
     echo "Failed tests:"
-    cat "$logs/failures.txt"
+    for g in "${selected[@]}"; do
+        [ -n "${flaky[$g]:-}" ] && continue
+        grep -E "^\s+Failed [A-Za-z_]" "$logs/$(safe "$g").log" | sed -E 's/^\s+/    /' | head -20
+    done
 fi
+cat "$logs"/leaks_*.txt 2>/dev/null >"$logs/native-leaks.txt"
 [ -s "$logs/native-leaks.txt" ] && echo "Native buffers leaked: see $logs/native-leaks.txt"
 exit $failed

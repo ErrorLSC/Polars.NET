@@ -24,11 +24,15 @@
   </PropertyGroup>
 
   <PropertyGroup>
+    <!-- Local Release builds link the native library with thin LTO (Cargo profile release-local: minutes, not ~10).
+         Released binaries come from CI's own cargo build &#45;&#45;release (fat LTO); -p:RustProfile=release links it the same way
+         here (performance measurements). -->
+    <RustProfile Condition="'$(RustProfile)' == '' And '$(Configuration)' == 'Release'">release-local</RustProfile>
     <RustBuildProfile Condition="'$(Configuration)' == 'Debug'"></RustBuildProfile>
-    <RustBuildProfile Condition="'$(Configuration)' == 'Release'">--release</RustBuildProfile>
+    <RustBuildProfile Condition="'$(Configuration)' == 'Release'">--profile $(RustProfile)</RustBuildProfile>
 
-    <RustTargetDir Condition="'$(Configuration)' == 'Debug'">debug</RustTargetDir>
-    <RustTargetDir Condition="'$(Configuration)' == 'Release'">release</RustTargetDir>
+    <RustTargetDir Condition="'$(RustTargetDir)' == '' And '$(Configuration)' == 'Debug'">debug</RustTargetDir>
+    <RustTargetDir Condition="'$(RustTargetDir)' == '' And '$(Configuration)' == 'Release'">$(RustProfile)</RustTargetDir>
 
     <RustOutputLib Condition="$([MSBuild]::IsOSPlatform('Windows'))">$(RustProjectDir)\target\$(RustTargetDir)\native_shim.dll</RustOutputLib>
     <RustOutputLib Condition="$([MSBuild]::IsOSPlatform('Linux'))">$(RustProjectDir)\target\$(RustTargetDir)\libnative_shim.so</RustOutputLib>

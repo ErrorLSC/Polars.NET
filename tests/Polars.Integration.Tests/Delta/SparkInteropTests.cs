@@ -42,6 +42,7 @@ public static class LocalSpark
     /// </summary>
     public static List<JsonDocument> Run(params string[] args)
     {
+        SparkTests.EnsureEnabled();
         if (Environment.GetEnvironmentVariable("SESERAGI_SPARK_SERVER") == "0") return RunOnce(args);
         s_slots.Wait();
         SparkServer? server = null;
@@ -171,24 +172,59 @@ public static class LocalSpark
     }
 }
 
-/// <summary>A fact that runs only where a local Spark is set up (see <see cref="LocalSpark"/>).</summary>
-public sealed class SparkFactAttribute : FactAttribute
+/// <summary>
+/// Whether tests that start Spark run: they take minutes (the whole Spark set about half an hour), so they are off
+/// unless SESERAGI_RUN_SPARK=1. AGENTS.md: start them only with clear evidence that the change needs them.
+/// </summary>
+public static class SparkTests
 {
-    public SparkFactAttribute()
+    public const string Variable = "SESERAGI_RUN_SPARK";
+
+    public static bool Enabled => Environment.GetEnvironmentVariable(Variable) == "1";
+
+    /// <summary>Why a test that starts Spark is skipped, or null when it runs.</summary>
+    public static string? SkipReason(bool available, string setUp) =>
+        !Enabled ? $"Spark tests are off by default: set {Variable}=1 (only when the change needs them, see AGENTS.md)."
+        : !available ? setUp
+        : null;
+
+    /// <summary>
+    /// Refuses to start Spark while the Spark tests are off: a test that starts it without one of the Spark attributes
+    /// fails here, instead of starting Spark in a run that was not meant to.
+    /// </summary>
+    public static void EnsureEnabled()
     {
-        if (!LocalSpark.Available)
-            Skip = $"No local Spark: set SESERAGI_SPARK_PYTHON / SESERAGI_SPARK_JAVA_HOME (looked for {LocalSpark.Python} and {LocalSpark.JavaHome}).";
+        if (!Enabled)
+            throw new InvalidOperationException("This test starts Spark but is not marked as a Spark test: give it [SparkFact]/[SparkTheory] "
+                + $"(Delta) or [IcebergSparkFact]/[IcebergSparkTheory] (Iceberg), which skip it unless {Variable}=1.");
     }
+
+    internal static string? DeltaSkipReason => SkipReason(LocalSpark.Available,
+        $"No local Spark: set SESERAGI_SPARK_PYTHON / SESERAGI_SPARK_JAVA_HOME (looked for {LocalSpark.Python} and {LocalSpark.JavaHome}).");
 }
 
-/// <summary>A theory that runs only where a local Spark is set up (see <see cref="LocalSpark"/>).</summary>
+/// <summary>A fact that starts the local Spark with Delta (see <see cref="LocalSpark"/>): off unless <see cref="SparkTests.Enabled"/>.</summary>
+public sealed class SparkFactAttribute : FactAttribute
+{
+    public SparkFactAttribute() => Skip = SparkTests.DeltaSkipReason;
+}
+
+/// <summary>A theory that starts the local Spark with Delta (see <see cref="LocalSpark"/>): off unless <see cref="SparkTests.Enabled"/>.</summary>
 public sealed class SparkTheoryAttribute : TheoryAttribute
 {
-    public SparkTheoryAttribute()
-    {
-        if (!LocalSpark.Available)
-            Skip = $"No local Spark: set SESERAGI_SPARK_PYTHON / SESERAGI_SPARK_JAVA_HOME (looked for {LocalSpark.Python} and {LocalSpark.JavaHome}).";
-    }
+    public SparkTheoryAttribute() => Skip = SparkTests.DeltaSkipReason;
+}
+
+/// <summary>A fact that starts Spark with Iceberg (<see cref="Fixtures.IcebergOracles.Spark"/>): off unless <see cref="SparkTests.Enabled"/>.</summary>
+public sealed class IcebergSparkFactAttribute : FactAttribute
+{
+    public IcebergSparkFactAttribute() => Skip = Fixtures.IcebergOracles.SparkSkipReason;
+}
+
+/// <summary>A theory that starts Spark with Iceberg (<see cref="Fixtures.IcebergOracles.Spark"/>): off unless <see cref="SparkTests.Enabled"/>.</summary>
+public sealed class IcebergSparkTheoryAttribute : TheoryAttribute
+{
+    public IcebergSparkTheoryAttribute() => Skip = Fixtures.IcebergOracles.SparkSkipReason;
 }
 
 /// <summary>

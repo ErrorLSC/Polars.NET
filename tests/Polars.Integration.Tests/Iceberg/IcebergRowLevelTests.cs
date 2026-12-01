@@ -67,7 +67,7 @@ public class IcebergRowLevelTests
     private static string Values(params Row[] rows) =>
         string.Join(", ", rows.Select(r => FormattableString.Invariant($"({r.id}L, '{r.s}', '{r.part}')")));
 
-    [Fact]
+    [IcebergSparkFact]
     public void The_same_deletes_and_overwrites_commit_what_Spark_commits()
     {
         using var wh = new Warehouse();
@@ -130,7 +130,7 @@ public class IcebergRowLevelTests
         return ours;
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Each_engine_deletes_and_overwrites_the_others_tables_merge_on_read_deletes_included()
     {
         using var wh = new Warehouse();

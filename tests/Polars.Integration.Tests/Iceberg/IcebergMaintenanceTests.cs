@@ -46,7 +46,7 @@ public class IcebergMaintenanceTests
         [.. wh.Spark($"Q:SELECT CAST(id AS STRING) FROM local.db.{table}{(version is null ? "" : $" VERSION AS OF '{version}'")}")[0]
             .OrderBy(static id => long.Parse(id, System.Globalization.CultureInfo.InvariantCulture))];
 
-    [Fact]
+    [IcebergSparkFact]
     public void Expiring_keeps_and_deletes_what_Spark_keeps_and_deletes()
     {
         using var wh = new IcebergTwins.Warehouse();
@@ -108,7 +108,7 @@ public class IcebergMaintenanceTests
         Assert.Equal(SparkRows(wh, "c_spark", "keeptag"), SparkRows(wh, "c_ours", "keeptag"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Expiring_tables_of_format_versions_1_and_3_keeps_what_Spark_keeps()
     {
         using var wh = new IcebergTwins.Warehouse();
@@ -130,7 +130,7 @@ public class IcebergMaintenanceTests
         }
     }
 
-    [Theory]
+    [IcebergSparkTheory]
     [InlineData(2)]
     [InlineData(3)]
     public void Expiring_deletes_the_delete_files_a_later_delete_replaced_and_keeps_those_still_needed(int version)
@@ -168,7 +168,7 @@ public class IcebergMaintenanceTests
         Assert.Equal(spark, orphans);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Nothing_to_expire_commits_nothing_and_a_table_without_gc_is_refused()
     {
         using var wh = new IcebergTwins.Warehouse();
@@ -189,7 +189,7 @@ public class IcebergMaintenanceTests
         Assert.Throws<ArgumentOutOfRangeException>(() => Polars.CSharp.Iceberg.ExpireSnapshots(wh.Table("t"), retainLast: 0));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Orphan_files_are_those_Spark_finds_and_removing_them_leaves_the_table_whole()
     {
         using var wh = new IcebergTwins.Warehouse();
@@ -228,7 +228,7 @@ public class IcebergMaintenanceTests
         Assert.Contains("24 hours", Assert.Throws<ArgumentOutOfRangeException>(() => Polars.CSharp.Iceberg.FindOrphanFiles(table, TimeSpan.FromHours(23))).Message);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Orphan_files_of_a_table_whose_metadata_is_compressed_are_those_Spark_finds_after_our_commits_too()
     {
         using var wh = new IcebergTwins.Warehouse();
@@ -260,7 +260,7 @@ public class IcebergMaintenanceTests
         Assert.Empty(Ours());
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Commits_delete_the_metadata_files_their_log_leaves_out_when_the_table_says()
     {
         using var wh = new IcebergTwins.Warehouse();
@@ -314,7 +314,7 @@ public class IcebergRestMaintenanceTests(IcebergRestFixture rest) : IClassFixtur
             + $" stats {files.Count(static f => f.EndsWith(".stats", StringComparison.Ordinal))}");
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public async Task Expiring_through_the_catalog_keeps_what_Spark_keeps()
     {
         using var catalog = new Polars.CSharp.IcebergRestCatalog(rest.Url);
@@ -345,7 +345,7 @@ public class IcebergRestMaintenanceTests(IcebergRestFixture rest) : IClassFixtur
         Assert.Equal(["0", "2", "3", "4", "10", "11"], SparkRows(ns, "o"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public async Task Orphan_files_through_the_catalog_are_those_Spark_finds()
     {
         using var catalog = new Polars.CSharp.IcebergRestCatalog(rest.Url);
@@ -373,7 +373,7 @@ public class IcebergRestMaintenanceTests(IcebergRestFixture rest) : IClassFixtur
         Assert.Equal(["1", "2", "3"], SparkRows(ns, "t"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public async Task Compacting_through_the_catalog_rewrites_what_Spark_rewrites()
     {
         using var catalog = new Polars.CSharp.IcebergRestCatalog(rest.Url);

@@ -88,7 +88,7 @@ public class IcebergRestScanTests(IcebergRestFixture rest) : IClassFixture<Icebe
         using (lf) return lf.Sort(by).Collect();
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void The_current_rows_are_those_spark_reads()
     {
         SparkTables spark = Tables();
@@ -102,7 +102,7 @@ public class IcebergRestScanTests(IcebergRestFixture rest) : IClassFixture<Icebe
         Assert.Equal(spark.Orders, OrderRows(eager));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_tag_a_snapshot_and_a_time_read_the_snapshot_spark_reads()
     {
         SparkTables spark = Tables();
@@ -120,7 +120,7 @@ public class IcebergRestScanTests(IcebergRestFixture rest) : IClassFixture<Icebe
         Assert.Equal(spark.Orders, OrderRows(later));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Position_deletes_and_deletion_vectors_are_applied()
     {
         SparkTables spark = Tables();
@@ -136,7 +136,7 @@ public class IcebergRestScanTests(IcebergRestFixture rest) : IClassFixture<Icebe
         Assert.Equal(spark.Dv, Rows(dv, "id", "s"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_table_of_a_nested_namespace_is_read()
     {
         SparkTables spark = Tables();
@@ -148,7 +148,7 @@ public class IcebergRestScanTests(IcebergRestFixture rest) : IClassFixture<Icebe
         Assert.Equal(spark.Items, Rows(items, "k", "v"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Filters_and_the_path_column_work_through_the_catalog()
     {
         SparkTables spark = Tables();
@@ -162,7 +162,7 @@ public class IcebergRestScanTests(IcebergRestFixture rest) : IClassFixture<Icebe
         Assert.All(Rows(paths, "file"), p => Assert.StartsWith(Path.Combine(rest.Warehouse, spark.Top, "orders", "data"), p));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void The_detail_is_what_sparks_metadata_tables_tell_and_the_same_at_the_tables_path()
     {
         SparkTables spark = Tables();
@@ -191,7 +191,7 @@ public class IcebergRestScanTests(IcebergRestFixture rest) : IClassFixture<Icebe
         Assert.Equal(detail.Tags, atPath.Tags);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public async Task A_table_registered_under_another_name_reads_the_same_and_drops_keep_or_purge_its_files()
     {
         SparkTables spark = Tables();
@@ -223,7 +223,7 @@ public class IcebergRestScanTests(IcebergRestFixture rest) : IClassFixture<Icebe
         Assert.Empty(Directory.GetFiles(metadata));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_tables_totals_are_its_data_files_their_size_and_their_rows()
     {
         SparkTables spark = Tables();
@@ -236,7 +236,7 @@ public class IcebergRestScanTests(IcebergRestFixture rest) : IClassFixture<Icebe
         Assert.Equal(spark.MorFiles, totals);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_table_the_catalog_lacks_is_not_found()
     {
         SparkTables spark = Tables();

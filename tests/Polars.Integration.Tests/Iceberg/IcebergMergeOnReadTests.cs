@@ -21,7 +21,7 @@ namespace Polars.Integration.Tests.Iceberg;
 [Trait("Iceberg", "Path")]
 public class IcebergMergeOnReadTests
 {
-    [Theory]
+    [IcebergSparkTheory]
     [InlineData("")]
     [InlineData(", 'write.delete.granularity'='partition'")]
     [InlineData(", 'write.delete.format.default'='avro'")]
@@ -55,7 +55,7 @@ public class IcebergMergeOnReadTests
         }
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Deletes_over_two_partition_specs_commit_what_Spark_commits()
     {
         using var wh = new Warehouse();
@@ -80,7 +80,7 @@ public class IcebergMergeOnReadTests
         Assert.Equal(["2:y:a", "3:z:a", "6:v:a"], AllRead(wh, "ours"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_copy_on_write_delete_by_the_metadata_alone_removes_the_delete_files_of_the_partitions_it_takes_whole()
     {
         using var wh = new Warehouse();
@@ -106,7 +106,7 @@ public class IcebergMergeOnReadTests
         Assert.Equal(["2:y:a"], AllRead(wh, "ours"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Overwrites_remove_the_delete_files_Spark_removes()
     {
         using var wh = new Warehouse();
@@ -159,7 +159,7 @@ public class IcebergMergeOnReadTests
         }
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Each_engine_goes_on_from_the_others_delete_files()
     {
         using var wh = new Warehouse();
@@ -195,7 +195,7 @@ public class IcebergMergeOnReadTests
         }
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Positions_count_from_the_files_start_where_the_reader_skips_row_groups()
     {
         using var wh = new Warehouse();
@@ -228,7 +228,7 @@ public class IcebergMergeOnReadTests
         Assert.Equal(5000 - 1 - 143, ours.Height);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public async Task Concurrent_merge_on_read_deletes_and_appends_all_hold()
     {
         using var wh = new Warehouse();

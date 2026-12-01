@@ -85,7 +85,7 @@ public class IcebergSchemaEvolutionTests
         }
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Columns_are_added_as_Spark_adds_them()
     {
         using var wh = new Warehouse();
@@ -119,7 +119,7 @@ public class IcebergSchemaEvolutionTests
         Assert.Equal(SparkRows(wh, "a_ours"), OurRows(t));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Columns_are_renamed_dropped_widened_and_moved_as_Spark_changes_them()
     {
         using var wh = new Warehouse();
@@ -167,7 +167,7 @@ public class IcebergSchemaEvolutionTests
         Assert.Equal(SparkRows(wh, "c_ours"), OurRows(t));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Partition_specs_evolve_as_Spark_evolves_them()
     {
         using var wh = new Warehouse();
@@ -215,7 +215,7 @@ public class IcebergSchemaEvolutionTests
         Assert.Equal([1L, 2, 3], read.Sort(Polars.CSharp.Polars.Col("id"))["id"].ToArray<long>());
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Many_changes_commit_as_one_and_end_as_Sparks_statements_end()
     {
         using var wh = new Warehouse();
@@ -252,7 +252,7 @@ public class IcebergSchemaEvolutionTests
         Assert.Equal(SparkRows(wh, "b_ours"), OurRows(t));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Properties_are_set_and_removed_and_reserved_ones_refused()
     {
         using var wh = new Warehouse();
@@ -274,7 +274,7 @@ public class IcebergSchemaEvolutionTests
             Polars.CSharp.Iceberg.SetTableProperties(t, new Dictionary<string, string> { ["current-snapshot-id"] = "3" })).Message);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_write_of_another_shape_evolves_the_schema_as_Sparks_merge_schema_does()
     {
         using var wh = new Warehouse();
@@ -298,7 +298,7 @@ public class IcebergSchemaEvolutionTests
         Assert.Equal(SparkRows(wh, "w_spark"), SparkRows(wh, "w_ours"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_merge_of_whole_rows_evolves_the_schema_as_Sparks_merge_with_schema_evolution_does()
     {
         using var wh = new Warehouse();
@@ -314,7 +314,7 @@ public class IcebergSchemaEvolutionTests
         Assert.Equal(["{\"id\":1,\"v\":\"A\",\"extra\":10}", "{\"id\":2,\"v\":\"b\"}", "{\"id\":3,\"v\":\"C\",\"extra\":30}"], SparkRows(wh, "m_ours"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Rows_are_changed_by_the_columns_Sparks_alter_table_left()
     {
         using var wh = new Warehouse();
@@ -354,7 +354,7 @@ public class IcebergRestSchemaEvolutionTests(IcebergRestFixture rest) : IClassFi
     private TableMetadata Metadata(Polars.CSharp.IcebergRestCatalog catalog, string ns, string table) =>
         MetadataParser.Parse(File.ReadAllBytes(catalog.Detail([ns], table).MetadataLocation!.Replace("file:", "")));
 
-    [Fact]
+    [IcebergSparkFact]
     public async Task Changes_and_evolving_writes_commit_through_the_catalog()
     {
         using var catalog = new Polars.CSharp.IcebergRestCatalog(rest.Url);

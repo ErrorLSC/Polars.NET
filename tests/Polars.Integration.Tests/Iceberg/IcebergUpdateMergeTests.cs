@@ -42,7 +42,7 @@ public class IcebergUpdateMergeTests
         Assert.Equal(Rows(spark), Rows(ours));
     }
 
-    [Theory]
+    [IcebergSparkTheory]
     [InlineData("copy-on-write")]
     [InlineData("merge-on-read")]
     public void The_same_updates_commit_what_Spark_commits(string mode)
@@ -65,7 +65,7 @@ public class IcebergUpdateMergeTests
         }
     }
 
-    [Theory]
+    [IcebergSparkTheory]
     [InlineData("copy-on-write")]
     [InlineData("merge-on-read")]
     public void The_same_merges_commit_what_Spark_commits(string mode)
@@ -119,7 +119,7 @@ public class IcebergUpdateMergeTests
         Assert.Equal(Rows(spark), AllRead(wh, "ours"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_merge_with_repeated_source_keys_fails_as_Sparks_does_and_deletes_once()
     {
         using var wh = new Warehouse();

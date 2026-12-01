@@ -33,7 +33,7 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
         return snapshots["operation"].ToArray<string>();
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_write_makes_the_table_with_its_rows_and_every_reader_reads_it()
     {
         using IcebergRestCatalog catalog = Catalog();
@@ -55,7 +55,7 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
         Assert.Equal("zstd", detail.Properties["write.parquet.compression-codec"]);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_table_whose_data_files_are_Avro_is_written_through_the_catalog_and_Spark_reads_it()
     {
         using IcebergRestCatalog catalog = Catalog();
@@ -73,7 +73,7 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
         Assert.Equal(["AVRO"], rest.Spark($"Q:SELECT DISTINCT file_format FROM rest.{ns}.t.files")[0]);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Overwrites_and_deletes_commit_through_the_catalog_and_Spark_goes_on_from_them()
     {
         using IcebergRestCatalog catalog = Catalog();
@@ -96,7 +96,7 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
         Assert.Equal(["8|h|v"], Sparks(ns, "t"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Updates_and_merges_commit_through_the_catalog_and_Spark_reads_them()
     {
         using IcebergRestCatalog catalog = Catalog();
@@ -119,7 +119,7 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
         Assert.Equal(["2|BB|x", "3|C|y", "4|d|z"], Ours(catalog, ns, "t"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_typed_merge_commits_through_the_catalog_and_Spark_reads_it()
     {
         using IcebergRestCatalog catalog = Catalog();
@@ -141,7 +141,7 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
         Assert.Equal(expected, Sparks(ns, "t"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_write_that_fails_leaves_no_table_and_one_of_no_rows_makes_it_empty()
     {
         using IcebergRestCatalog catalog = Catalog();
@@ -167,7 +167,7 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
         Assert.Equal(["1|a|x"], Ours(catalog, ns, "empty"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public async Task Concurrent_appends_through_the_catalog_all_land()
     {
         using IcebergRestCatalog catalog = Catalog();
@@ -191,7 +191,7 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
         Assert.Equal(6, Sparks(ns, "t").Length);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public async Task The_catalogs_operations_run_asynchronously_and_commit_as_the_blocking_ones()
     {
         using IcebergRestCatalog catalog = Catalog();
@@ -238,7 +238,7 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
         Assert.False(await catalog.TableExistsAsync([ns], "r"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Files_go_where_the_tables_properties_place_them()
     {
         using IcebergRestCatalog catalog = Catalog();
@@ -255,7 +255,7 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
         Assert.Equal(["1|a|x"], Sparks(ns, "t"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Sort_orders_are_made_and_changed_through_the_catalog_and_Spark_writes_by_them()
     {
         using IcebergRestCatalog catalog = Catalog();

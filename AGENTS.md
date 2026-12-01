@@ -55,9 +55,35 @@ systemd-run --user --scope -q -p MemoryMax=8G -p CPUQuota=800% \
 systemd-run --user --scope -q -p MemoryMax=8G timeout 30m dotnet <tool.dll> <args>
 ```
 
+Local Release builds link the native library with thin LTO (Cargo profile `release-local`, a few minutes); released
+binaries are fat-LTO builds from CI. A performance measurement builds with `-p:RustProfile=release` (fat LTO, as
+shipped) and checks the library it loads (`md5sum bin/Release/*/libnative_shim.so native_shim/target/release/libnative_shim.so`):
+the copy in `bin` is only replaced when the source is newer, so after switching profiles it may still be the other one.
+
 Pick the limits for the job (a big diff may need more memory, a full suite more time), but never run without them.
 
 Timing harnesses that run Polars (native) and managed code in one process: Polars' rayon workers keep spinning for a
 while after a native op finishes and slow the managed op that runs right after it. Pause between a native op and the
 next managed one (200–300 ms), and compare managed against managed (A/B, filtered vs unfiltered) in processes without
 native ops. Compared runs must do the same work: same data, same query or predicate, same settings.
+
+### Editing and building from a shell
+
+- A command that edits code (sed, a script, a heredoc) never also builds or tests: edit in one command, build in the
+  next. A build that hangs must not take an edit down with it, nor hide whether the edit happened.
+- Every command that edits code runs under a 15-second kill: `timeout -s KILL 15 <command>`.
+- Give `rg` (and `grep -r`) an explicit path: without one, `rg` reads standard input when it is not a terminal, and
+  waits on it forever.
+
+### Choosing what to run
+
+- Use `scripts/regress.sh` with the groups the change touches (`--dry-run` shows what a group or preset runs). Pick
+  the set once, before running, and run it once; a full run (`full`) only when asked or before a release-sized merge.
+  Non-performance runs may go in parallel (the script runs unit-test projects side by side, each with its own memory
+  and CPU limits); integration tests that start containers stay one after another.
+- **Tests that start Spark are off by default** (`[SparkFact]`, `[SparkTheory]`, `[IcebergSparkFact]`,
+  `[IcebergSparkTheory]`, `[PlanningTheory]`: skipped unless `SESERAGI_RUN_SPARK=1`; `regress.sh spark` turns them on).
+  They take half an hour. Start them only with clear evidence that the change needs them: it changes what Spark reads
+  or writes in a table (a Delta or Iceberg data file, log, manifest or metadata layout, a protocol feature), or it
+  changes the Spark comparison itself. Say what that evidence is before starting them; "to be safe" is not evidence.
+  A new test that starts Spark gets one of those attributes.

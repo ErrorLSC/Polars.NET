@@ -48,7 +48,7 @@ public class IcebergCompactionTests
 
     private static string Values(string part, params int[] ids) => string.Join(", ", ids.Select(i => $"({i}, 's{i}', '{part}')"));
 
-    [Fact]
+    [IcebergSparkFact]
     public void Binpacking_rewrites_the_partitions_Spark_rewrites_and_keeps_the_rows()
     {
         using var wh = new Warehouse();
@@ -90,7 +90,7 @@ public class IcebergCompactionTests
         Assert.Equal(current, Metadata(wh.Table("a_ours")).CurrentSnapshotId);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_file_deletes_took_thirty_percent_of_is_rewritten_alone_and_its_deletes_go()
     {
         using var wh = new Warehouse();
@@ -118,7 +118,7 @@ public class IcebergCompactionTests
         Assert.Equal(AllRead(wh, "b_spark"), AllRead(wh, "b_ours"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_predicate_takes_the_files_their_metadata_shows_may_hold_a_matching_row()
     {
         using var wh = new Warehouse();
@@ -142,7 +142,7 @@ public class IcebergCompactionTests
         Assert.Equal(AllRead(wh, "c_spark"), AllRead(wh, "c_ours"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Files_of_an_older_partition_spec_are_rewritten_together_into_the_current_one()
     {
         using var wh = new Warehouse();
@@ -161,7 +161,7 @@ public class IcebergCompactionTests
         Assert.Equal(AllRead(wh, "g_spark"), AllRead(wh, "g_ours"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Position_deletes_of_a_whole_partition_stay_when_a_file_they_delete_from_is_kept()
     {
         using var wh = new Warehouse();
@@ -183,7 +183,7 @@ public class IcebergCompactionTests
         Assert.Equal(AllRead(wh, "p_spark"), AllRead(wh, "p_ours"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Manifests_are_rewritten_as_Spark_rewrites_them()
     {
         using var wh = new Warehouse();
@@ -218,7 +218,7 @@ public class IcebergCompactionTests
         Assert.Equal(AllRead(wh, "e_spark"), AllRead(wh, "e_ours"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Manifests_of_an_older_partition_spec_are_left_as_they_are()
     {
         using var wh = new Warehouse();
@@ -238,7 +238,7 @@ public class IcebergCompactionTests
         Assert.Equal(AllRead(wh, "m_spark"), AllRead(wh, "m_ours"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Tables_of_format_versions_1_and_3_are_refused()
     {
         using var wh = new Warehouse();
@@ -254,7 +254,7 @@ public class IcebergCompactionTests
         }
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Spark_reads_and_compacts_what_ours_compacted_and_ours_what_Spark_compacted()
     {
         using var wh = new Warehouse();

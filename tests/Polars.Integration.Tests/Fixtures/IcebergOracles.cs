@@ -12,14 +12,22 @@ public static class IcebergOracles
 {
     private static string Home => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
+    /// <summary>The Python of the Spark 4.1 + Iceberg environment.</summary>
+    public static string SparkPython => Environment.GetEnvironmentVariable("SESERAGI_ICEBERG_SPARK_PYTHON")
+                                        ?? Path.Combine(Home, ".cache", "seseragi", "iceberg-spark41-venv", "bin", "python");
+
+    /// <summary>Why a test that starts Spark with Iceberg is skipped, or null when it runs.</summary>
+    internal static string? SparkSkipReason => SparkTests.SkipReason(File.Exists(SparkPython),
+        $"No Spark with Iceberg: set SESERAGI_ICEBERG_SPARK_PYTHON (looked for {SparkPython}).");
+
     /// <summary>
     /// Runs Spark SQL with a script of the Spark directory (its catalog given by <paramref name="argument"/>) and returns
     /// the rows of each query (a statement starting with <c>Q:</c>, of one string column), in order.
     /// </summary>
     public static List<string[]> Spark(string script, string argument, params string[] statements)
     {
-        string python = Environment.GetEnvironmentVariable("SESERAGI_ICEBERG_SPARK_PYTHON")
-                        ?? Path.Combine(Home, ".cache", "seseragi", "iceberg-spark41-venv", "bin", "python");
+        SparkTests.EnsureEnabled();
+        string python = SparkPython;
         var start = new ProcessStartInfo(python) { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Path.GetTempPath() };
         foreach (string arg in (string[])["-I", Path.Combine(AppContext.BaseDirectory, "Spark", script), argument]) start.ArgumentList.Add(arg);
         start.Environment["JAVA_HOME"] = Environment.GetEnvironmentVariable("SESERAGI_SPARK_JAVA_HOME") ?? Path.Combine(Home, ".local", "jdk-21");

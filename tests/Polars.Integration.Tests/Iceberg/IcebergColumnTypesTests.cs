@@ -49,7 +49,7 @@ public class IcebergColumnTypesTests
     private static string[] PartitionDirectories(string table) =>
         [.. Directory.EnumerateDirectories(Path.Combine(table, "data"), "*", SearchOption.AllDirectories).Select(d => Path.GetRelativePath(table, d)).Order(StringComparer.Ordinal)];
 
-    [Fact]
+    [IcebergSparkFact]
     public void Fixed_and_uuid_columns_written_by_either_engine_read_alike()
     {
         using var wh = new IcebergTwins.Warehouse();
@@ -106,7 +106,7 @@ public class IcebergColumnTypesTests
 
     private sealed record Given(long id, S? s, List<L>? l);
 
-    [Fact]
+    [IcebergSparkFact]
     public void Struct_fields_written_by_name_read_as_Spark_writes_them()
     {
         using var wh = new IcebergTwins.Warehouse();
@@ -119,7 +119,7 @@ public class IcebergColumnTypesTests
             SparkRows(wh, "st", "to_json(s), to_json(l)"));
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Equality_deletes_by_a_key_below_a_struct_leave_out_the_rows_the_spec_says()
     {
         using var wh = new IcebergTwins.Warehouse();

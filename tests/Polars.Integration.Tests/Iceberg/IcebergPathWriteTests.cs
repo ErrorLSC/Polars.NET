@@ -37,7 +37,7 @@ public class IcebergPathWriteTests
     // No time column: Spark 4.1 refuses Iceberg tables with one ("Spark does not support time fields").
     private sealed record Typed(long id, string site, decimal? amount, DateTimeOffset? at, DateOnly? day, Inner? inner, List<int?>? nums);
 
-    [Fact]
+    [IcebergSparkFact]
     public void Avro_data_files_we_write_are_read_by_Spark_which_writes_Avro_into_the_table_too()
     {
         using var wh = new Warehouse();
@@ -82,7 +82,7 @@ public class IcebergPathWriteTests
         Assert.Equal(["AVRO"], after[1]);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void A_table_we_create_is_one_Spark_writes_into_and_we_and_pyiceberg_read()
     {
         using var wh = new Warehouse();
@@ -129,7 +129,7 @@ public class IcebergPathWriteTests
         ], py);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Spark_sees_the_columns_and_partitioning_we_created()
     {
         using var wh = new Warehouse();
@@ -184,7 +184,7 @@ public class IcebergPathWriteTests
         "sizes " + string.Join(",", f.ColumnSizes.OrderBy(p => p.Id).Select(p => p.Id)),
         $"rows {f.RecordCount} sort {f.SortOrderId} splits {f.SplitOffsets?.Length}");
 
-    [Fact]
+    [IcebergSparkFact]
     public void The_same_rows_get_the_metrics_Spark_gives_them()
     {
         using var wh = new Warehouse();
@@ -209,7 +209,7 @@ public class IcebergPathWriteTests
         Assert.Equal(a.Sort(Col("id")).ToString(), b.Sort(Col("id")).ToString());
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Spark_appends_to_our_table_and_we_append_to_Sparks_and_every_reader_reads_it_all()
     {
         using var wh = new Warehouse();
@@ -248,7 +248,7 @@ public class IcebergPathWriteTests
         Assert.Equal(9, IcebergOracles.PyicebergRows(Polars.CSharp.Iceberg.Detail(spark).MetadataLocation!, "s >= 'abcdefghijklmnopq'").Length);
     }
 
-    [Fact]
+    [IcebergSparkFact]
     public void Writers_at_once_all_commit()
     {
         using var wh = new Warehouse();
@@ -302,7 +302,7 @@ public class IcebergPathWriteTests
         _ => Convert.ToHexString(Kaminari.Seseragi.Lakehouse.Iceberg.Writing.PartitionSummaries.SingleValue(v)),
     }));
 
-    [Theory]
+    [IcebergSparkTheory]
     [MemberData(nameof(Specs))]
     public void Partitioned_rows_go_to_the_partitions_and_get_the_metrics_Spark_gives_them(string sparkSpec, string ourSpec)
     {

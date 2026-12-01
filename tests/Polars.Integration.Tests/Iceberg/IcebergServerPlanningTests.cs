@@ -148,11 +148,12 @@ public class IcebergServerPlanningTests(IcebergPlanningFixture server) : IClassF
     }
 }
 
-/// <summary>A theory that runs only where the planning server can be compiled (see <see cref="IcebergPlanningFixture"/>).</summary>
+/// <summary>
+/// A theory that runs only where the planning server can be compiled (see <see cref="IcebergPlanningFixture"/>); it
+/// starts Spark too, so it is off unless <see cref="SparkTests.Enabled"/>.
+/// </summary>
 public sealed class PlanningTheoryAttribute : TheoryAttribute
 {
-    public PlanningTheoryAttribute()
-    {
-        if (!IcebergPlanningFixture.Available) Skip = "No javac to compile the planning server with.";
-    }
+    public PlanningTheoryAttribute() =>
+        Skip = IcebergOracles.SparkSkipReason ?? (IcebergPlanningFixture.Available ? null : "No javac to compile the planning server with.");
 }

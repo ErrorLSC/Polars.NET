@@ -62,6 +62,14 @@ lto = "fat"          # Link time optimize
 codegen-units = 1   # set 1 for better binary layout
 panic = "unwind"     
 
+# Local Release builds (dotnet -c Release): thin LTO, parallel codegen, incremental — a few minutes instead of ~10. Released
+# binaries come from CI's `cargo build --release` (fat LTO); performance measurements use it too (-p:RustProfile=release).
+[profile.release-local]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = true
+
 # Polars' own workspace patch at py-2.2.0 (also in the fork) (a git dependency does not inherit it): its hashbrown fork adds the
 # prefetch_* methods polars-expr calls.
 [patch.crates-io]
