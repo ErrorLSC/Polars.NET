@@ -74,10 +74,10 @@ public class IcebergMultiBucketTests(MinioFixture minio) : IClassFixture<MinioFi
     {
         string home = NewBucket(), other = NewBucket();
         string location = $"s3://{home}/t", elsewhere = $"s3://{other}/files";
-        IcebergTables.CreateTable(location, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("part")], new Dictionary<string, string>
+        IcebergTables.CreateTable(location, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("part")], properties: new Dictionary<string, string>
         {
             [property] = elsewhere, ["write.delete.mode"] = "merge-on-read", ["write.merge.mode"] = "merge-on-read",
-        }, Options());
+        }, cloudOptions: Options());
 
         using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x"), new(2, "b", "x"), new(3, "c", "y")])) rows.WriteIceberg(location, cloudOptions: Options());
         IcebergTables.Delete(location, Col("id") == 2L, Options());

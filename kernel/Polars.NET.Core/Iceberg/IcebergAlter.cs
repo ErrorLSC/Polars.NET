@@ -9,7 +9,21 @@ using Polars.NET.Core.Wrappers;
 
 namespace Polars.NET.Core.Iceberg;
 
-/// <summary>A change to an Iceberg table's schema, partitioning or properties, made by <see cref="IcebergAlter"/>'s factories.</summary>
+/// <summary>
+/// A field of an Iceberg sort order: a column (dotted for a struct's field), a transform as the spec writes it
+/// (<c>identity</c>, <c>truncate[4]</c>, <c>day</c>), the direction and where nulls go.
+/// </summary>
+public readonly record struct IcebergKernelSortField(string Column, string Transform, bool Descending, bool NullsFirst)
+{
+    internal NewSortField ToNew()
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(Column);
+        ArgumentException.ThrowIfNullOrWhiteSpace(Transform);
+        return new NewSortField(Column, Transform, Descending, NullsFirst);
+    }
+}
+
+/// <summary>A change to an Iceberg table's schema, partitioning, sort order or properties, made by <see cref="IcebergAlter"/>'s factories.</summary>
 internal sealed class IcebergAlteration
 {
     internal IcebergAlteration(TableEdit edit) => Edit = edit;
@@ -104,6 +118,13 @@ internal static class IcebergAlter
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         ArgumentException.ThrowIfNullOrWhiteSpace(column);
         return new(new TableEdit.ReplacePartitionField(name, column, MetadataParser.ParseTransform(transform), newName));
+    }
+
+    /// <summary>Makes the table's sort order one of <paramref name="fields"/> (none: unsorted).</summary>
+    public static IcebergAlteration SetSortOrder(IEnumerable<IcebergKernelSortField> fields)
+    {
+        ArgumentNullException.ThrowIfNull(fields);
+        return new(new TableEdit.SetSortOrder([.. fields.Select(static f => f.ToNew())]));
     }
 
     public static IcebergAlteration SetProperties(IReadOnlyDictionary<string, string> properties)

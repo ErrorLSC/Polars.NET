@@ -97,6 +97,93 @@ public sealed record IcebergPartitionField(string Column, IcebergTransform Trans
     }, info.Parameter, info.Name);
 }
 
+/// <summary>
+/// A field of an Iceberg sort order: a source column, a transform of it, the direction and where nulls go. Made with
+/// <see cref="Asc"/> or <see cref="Desc"/>; nulls come first in ascending order and last in descending order unless
+/// told otherwise (Iceberg's defaults). Rows are sorted by the transform's value (<c>day</c>: the day of a timestamp),
+/// then by the next field.
+/// </summary>
+/// <param name="Column">The source column, dotted for a struct's field (<c>a.b</c>).</param>
+/// <param name="Transform">The transform: <see cref="IcebergTransform.Identity"/> (the value itself),
+/// <see cref="IcebergTransform.Truncate"/>, <see cref="IcebergTransform.Year"/>, <see cref="IcebergTransform.Month"/>,
+/// <see cref="IcebergTransform.Day"/> or <see cref="IcebergTransform.Hour"/> (a table another writer sorted by a
+/// bucket shows <see cref="IcebergTransform.Bucket"/> in its <see cref="IcebergTableDetail.SortOrder"/>).</param>
+/// <param name="Parameter">The width of <see cref="IcebergTransform.Truncate"/> (a bucket's count); null for the others.</param>
+/// <param name="Descending">Whether the values sort in descending order.</param>
+/// <param name="NullsFirst">Whether nulls come before the values.</param>
+public sealed record IcebergSortField(string Column, IcebergTransform Transform, int? Parameter, bool Descending, bool NullsFirst)
+{
+    /// <summary>Sorts by a column (or a transform of it) in ascending order, nulls first unless <paramref name="nullsFirst"/> is false.</summary>
+    /// <param name="column">The source column, dotted for a struct's field.</param>
+    /// <param name="transform">The transform of the column sorted by; the value itself by default.</param>
+    /// <param name="width">The width of <see cref="IcebergTransform.Truncate"/> (numbers to a multiple of it, strings to
+    /// as many characters, binaries to as many bytes); null for the other transforms.</param>
+    /// <param name="nullsFirst">Whether nulls come before the values.</param>
+    public static IcebergSortField Asc(string column, IcebergTransform transform = IcebergTransform.Identity, int? width = null, bool nullsFirst = true) =>
+        Make(column, transform, width, descending: false, nullsFirst);
+
+    /// <summary>Sorts by a column (or a transform of it) in descending order, nulls last unless <paramref name="nullsFirst"/> is true.</summary>
+    /// <param name="column">The source column, dotted for a struct's field.</param>
+    /// <param name="transform">The transform of the column sorted by; the value itself by default.</param>
+    /// <param name="width">The width of <see cref="IcebergTransform.Truncate"/>; null for the other transforms.</param>
+    /// <param name="nullsFirst">Whether nulls come before the values.</param>
+    public static IcebergSortField Desc(string column, IcebergTransform transform = IcebergTransform.Identity, int? width = null, bool nullsFirst = false) =>
+        Make(column, transform, width, descending: true, nullsFirst);
+
+    /// <summary>The field as Spark's <c>WRITE ORDERED BY</c> writes it: <c>days(ts) DESC NULLS LAST</c>, <c>truncate(4, name) ASC NULLS FIRST</c>.</summary>
+    public override string ToString() => (Transform switch
+    {
+        IcebergTransform.Identity => Column,
+        IcebergTransform.Bucket => $"bucket({Parameter}, {Column})",
+        IcebergTransform.Truncate => $"truncate({Parameter}, {Column})",
+        IcebergTransform.Year => $"years({Column})",
+        IcebergTransform.Month => $"months({Column})",
+        IcebergTransform.Day => $"days({Column})",
+        IcebergTransform.Hour => $"hours({Column})",
+        _ => $"{Transform.ToString().ToLowerInvariant()}({Column})",
+    }) + (Descending ? " DESC" : " ASC") + (NullsFirst ? " NULLS FIRST" : " NULLS LAST");
+
+    private static IcebergSortField Make(string column, IcebergTransform transform, int? width, bool descending, bool nullsFirst)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(column);
+        switch (transform)
+        {
+            case IcebergTransform.Truncate:
+                if (width is not int w) throw new ArgumentException($"Sorting by truncate of '{column}' needs its width.", nameof(width));
+                ArgumentOutOfRangeException.ThrowIfNegativeOrZero(w, nameof(width));
+                break;
+            case IcebergTransform.Identity or IcebergTransform.Year or IcebergTransform.Month or IcebergTransform.Day or IcebergTransform.Hour:
+                if (width is not null) throw new ArgumentException($"Only truncate takes a width; {transform} of '{column}' does not.", nameof(width));
+                break;
+            case IcebergTransform.Bucket:
+                throw new ArgumentException($"A table is not sorted by a bucket of '{column}': rows are sorted by the engine, which has no expression for "
+                                            + "Iceberg's bucket hash. Sort by the column itself, or by truncate or a time transform of it.", nameof(transform));
+            default:
+                throw new ArgumentException($"{transform} is not a sort transform: use Identity, Truncate, Year, Month, Day or Hour.", nameof(transform));
+        }
+        return new IcebergSortField(column, transform, width, descending, nullsFirst);
+    }
+
+    internal IcebergKernelSortField ToKernel() => new(Column, Transform switch
+    {
+        IcebergTransform.Identity => "identity",
+        IcebergTransform.Bucket => $"bucket[{Parameter}]",
+        IcebergTransform.Truncate => $"truncate[{Parameter}]",
+        IcebergTransform.Year => "year",
+        IcebergTransform.Month => "month",
+        IcebergTransform.Day => "day",
+        IcebergTransform.Hour => "hour",
+        _ => throw new ArgumentException($"{Transform} is not a sort transform: use Identity, Truncate, Year, Month, Day or Hour."),
+    }, Descending, NullsFirst);
+
+    internal static IcebergKernelSortField[] Kernel(IEnumerable<IcebergSortField>? fields) =>
+        [.. (fields ?? []).Select(static f => f?.ToKernel() ?? throw new ArgumentException("A sort field is null.", nameof(fields)))];
+
+    internal static IcebergSortField Of(IcebergSortInfo info) =>
+        new(info.Column, IcebergPartitionField.Of(new IcebergPartitionInfo(info.Column, info.Transform, info.Parameter, "")).Transform, info.Parameter,
+            info.Descending, info.NullsFirst);
+}
+
 /// <summary>What an Iceberg table's current metadata tells about it.</summary>
 /// <param name="Format">Always <c>iceberg</c>.</param>
 /// <param name="Id">The table's UUID (<c>table-uuid</c>), if its metadata has one.</param>
@@ -107,6 +194,7 @@ public sealed record IcebergPartitionField(string Column, IcebergTransform Trans
 /// <param name="CurrentSnapshotId">Its current snapshot; null for a table without one (no rows yet).</param>
 /// <param name="SnapshotCount">The snapshots its metadata keeps.</param>
 /// <param name="PartitionBy">Its current (default) partition spec; none for an unpartitioned table.</param>
+/// <param name="SortOrder">Its current (default) sort order; none for an unsorted table.</param>
 /// <param name="NumFiles">The data files of the current snapshot, as its summary tells (<c>total-data-files</c>); null when it does not.</param>
 /// <param name="SizeInBytes">The total size of the current snapshot's files, delete files included, as its summary tells
 /// (<c>total-files-size</c>); null when it does not.</param>
@@ -116,12 +204,12 @@ public sealed record IcebergPartitionField(string Column, IcebergTransform Trans
 /// <param name="Tags">Its tags, sorted.</param>
 public sealed record IcebergTableDetail(
     string Format, string? Id, string Location, string? MetadataLocation, int FormatVersion, DateTimeOffset LastModified, long? CurrentSnapshotId,
-    int SnapshotCount, IReadOnlyList<IcebergPartitionField> PartitionBy, long? NumFiles, long? SizeInBytes, long? NumRecords,
+    int SnapshotCount, IReadOnlyList<IcebergPartitionField> PartitionBy, IReadOnlyList<IcebergSortField> SortOrder, long? NumFiles, long? SizeInBytes, long? NumRecords,
     IReadOnlyDictionary<string, string> Properties, IReadOnlyList<string> Branches, IReadOnlyList<string> Tags)
 {
     internal static IcebergTableDetail Of(IcebergDetailInfo d) => new(
         "iceberg", d.Id, d.Location, d.MetadataLocation, d.FormatVersion, d.LastModified, d.CurrentSnapshotId, d.SnapshotCount,
-        [.. d.PartitionBy.Select(IcebergPartitionField.Of)], d.NumFiles, d.SizeInBytes, d.NumRecords, d.Properties, d.Branches, d.Tags);
+        [.. d.PartitionBy.Select(IcebergPartitionField.Of)], [.. d.SortOrder.Select(IcebergSortField.Of)], d.NumFiles, d.SizeInBytes, d.NumRecords, d.Properties, d.Branches, d.Tags);
 }
 
 /// <summary>Operations on Apache Iceberg tables at a path.</summary>
@@ -174,38 +262,45 @@ public static partial class Iceberg
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="schema">The columns of the table.</param>
     /// <param name="partitionBy">The partition fields, in order (see the factories of <see cref="IcebergPartitionField"/>); none when null.</param>
+    /// <param name="sortOrder">The sort order's fields, in order (<see cref="IcebergSortField.Asc"/>, <see cref="IcebergSortField.Desc"/>);
+    /// unsorted when null or empty. The rows written into a sorted table are sorted by it (see <see cref="SetSortOrder"/>).</param>
     /// <param name="properties">Table properties; <c>write.parquet.compression-codec</c> is <c>zstd</c> unless given, as
     /// Iceberg's Java library sets it.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">A table exists there, a column's type has no
     /// Iceberg type, the partitioning is not valid (a column it lacks, a transform that does not apply to the column's type,
-    /// a name repeated or a column's), or a property is reserved (<c>format-version</c> may only be 2).</exception>
+    /// a name repeated or a column's), the sort order is not (a column it lacks or that is not primitive, a transform that
+    /// does not apply to the column's type), or a property is reserved (<c>format-version</c> may only be 2).</exception>
     public static void CreateTable(string location, IntoSchema schema, IEnumerable<IcebergPartitionField>? partitionBy = null,
-        IReadOnlyDictionary<string, string>? properties = null, CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(CreateTableCore(location, schema, partitionBy, properties, cloudOptions, async: false, default));
+        IEnumerable<IcebergSortField>? sortOrder = null, IReadOnlyDictionary<string, string>? properties = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(CreateTableCore(location, schema, partitionBy, sortOrder, properties, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="CreateTable(string, IntoSchema, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, CloudOptions?)"/>
+    /// <inheritdoc cref="CreateTable(string, IntoSchema, IEnumerable{IcebergPartitionField}, IEnumerable{IcebergSortField}, IReadOnlyDictionary{string, string}, CloudOptions?)"/>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="schema">The columns of the table.</param>
     /// <param name="partitionBy">The partition fields, in order (see the factories of <see cref="IcebergPartitionField"/>); none when null.</param>
+    /// <param name="sortOrder">The sort order's fields, in order (<see cref="IcebergSortField.Asc"/>, <see cref="IcebergSortField.Desc"/>);
+    /// unsorted when null or empty. The rows written into a sorted table are sorted by it (see <see cref="SetSortOrder"/>).</param>
     /// <param name="properties">Table properties; <c>write.parquet.compression-codec</c> is <c>zstd</c> unless given, as
     /// Iceberg's Java library sets it.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
     public static Task CreateTableAsync(string location, IntoSchema schema, IEnumerable<IcebergPartitionField>? partitionBy = null,
-        IReadOnlyDictionary<string, string>? properties = null, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
-        CreateTableCore(location, schema, partitionBy, properties, cloudOptions, async: true, cancellationToken).AsTask();
+        IEnumerable<IcebergSortField>? sortOrder = null, IReadOnlyDictionary<string, string>? properties = null, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        CreateTableCore(location, schema, partitionBy, sortOrder, properties, cloudOptions, async: true, cancellationToken).AsTask();
 
     internal static async ValueTask CreateTableCore(string location, IntoSchema schema, IEnumerable<IcebergPartitionField>? partitionBy,
-        IReadOnlyDictionary<string, string>? properties, CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken)
+        IEnumerable<IcebergSortField>? sortOrder, IReadOnlyDictionary<string, string>? properties, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(schema);
         IcebergPartitionField[] fields = [.. partitionBy ?? []];
         try
         {
             await IcebergKernelWrite.CreateTableAsync(location, schema.Consume().Handle, [.. fields.Select(static f => f.Column)],
-                [.. fields.Select(TransformText)], [.. fields.Select(static f => f.Name)], properties, CloudOptions.ToCloudArgs(cloudOptions), async,
-                    cancellationToken).ConfigureAwait(false);
+                [.. fields.Select(TransformText)], [.. fields.Select(static f => f.Name)], IcebergSortField.Kernel(sortOrder), properties,
+                CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {

@@ -226,7 +226,7 @@ public class IcebergRowLevelTests
     {
         using var dir = new TempDirectory("iceberg-dml-");
         string table = Path.Combine(dir.Path, "t");
-        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), ByPart, new Dictionary<string, string>
+        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), ByPart, properties: new Dictionary<string, string>
         {
             ["write.delete.isolation-level"] = isolation, ["commit.retry.min-wait-ms"] = "1", ["commit.retry.max-wait-ms"] = "2",
         });
@@ -250,7 +250,7 @@ public class IcebergRowLevelTests
     {
         using var dir = new TempDirectory("iceberg-dml-");
         string table = Path.Combine(dir.Path, "db", "t"), elsewhere = Path.Combine(dir.Path, "elsewhere");
-        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), ByPart, new Dictionary<string, string>
+        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), ByPart, properties: new Dictionary<string, string>
         {
             ["write.data.path"] = elsewhere, ["write.object-storage.enabled"] = "true", ["write.metadata.path"] = Path.Combine(dir.Path, "meta"),
         });

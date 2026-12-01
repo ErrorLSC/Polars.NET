@@ -53,30 +53,33 @@ public static class IcebergKernelWrite
     /// <param name="partitionColumns">The partition fields' source columns (dotted for a struct's field); null for none.</param>
     /// <param name="partitionTransforms">Their transforms, as the spec writes them (<c>bucket[16]</c>).</param>
     /// <param name="partitionNames">Their names.</param>
+    /// <param name="sortOrder">Its sort order's fields, in order; null or none: unsorted.</param>
     /// <param name="properties">Table properties; <c>format-version</c> may only be 2.</param>
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
     /// <exception cref="IcebergException">A table exists there, a column's type has no Iceberg type this writer writes,
-    /// the partitioning is not valid, or a property is reserved.</exception>
+    /// the partitioning or sort order is not valid, or a property is reserved.</exception>
     public static void CreateTable(
         string location, SchemaHandle schema, string[]? partitionColumns, string[]? partitionTransforms, string[]? partitionNames,
-        IReadOnlyDictionary<string, string>? properties, CloudArgs? cloud) =>
-        DualMode.Sync(CreateTableAsync(location, schema, partitionColumns, partitionTransforms, partitionNames, properties, cloud, async: false, default));
+        IReadOnlyList<IcebergKernelSortField>? sortOrder, IReadOnlyDictionary<string, string>? properties, CloudArgs? cloud) =>
+        DualMode.Sync(CreateTableAsync(location, schema, partitionColumns, partitionTransforms, partitionNames, sortOrder, properties, cloud, async: false, default));
 
     /// <inheritdoc cref="CreateTable"/>
     /// <param name="async">Whether the table's metadata is written asynchronously.</param>
     /// <param name="cancellationToken">Cancels the creation until its metadata is committed.</param>
     public static async ValueTask CreateTableAsync(
         string location, SchemaHandle schema, string[]? partitionColumns, string[]? partitionTransforms, string[]? partitionNames,
-        IReadOnlyDictionary<string, string>? properties, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+        IReadOnlyList<IcebergKernelSortField>? sortOrder, IReadOnlyDictionary<string, string>? properties, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         ArgumentNullException.ThrowIfNull(schema);
         (IcebergSchema table, int lastColumnId) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
         PartitionSpec spec = NewTables.Spec(table, Partitioning(partitionColumns, partitionTransforms, partitionNames));
+        SortOrder order = NewSortOrder(table, sortOrder, $"The table at {location} was not created: ");
         Dictionary<string, string> settings = NewProperties(properties);
 
         using IcebergTableFiles t = Open(location, cloud);
-        await PathTables.CreateAsync(t.Store, new NewTableMetadata(Guid.NewGuid().ToString(), t.Root, table, lastColumnId, spec, new SortOrder(0, []), settings,
+        await PathTables.CreateAsync(t.Store, new NewTableMetadata(Guid.NewGuid().ToString(), t.Root, table, lastColumnId, spec, order, settings,
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), location, async, cancellationToken).ConfigureAwait(false);
     }
 
@@ -414,7 +417,8 @@ public static class IcebergKernelWrite
     }
 
     /// <summary>
-    /// Writes the rows' data files for the table (aligned to its columns, partitioned by its current spec), their
+    /// Writes the rows' data files for the table (aligned to its columns, partitioned by its current spec, sorted by its
+    /// order: see <see cref="IcebergSortKeys"/>), their
     /// metrics read from their footers; the files written are removed when this throws. With
     /// <paramref name="mustMatch"/> (consumed), a row it does not match (false or null) is refused.
     /// </summary>
@@ -448,6 +452,17 @@ public static class IcebergKernelWrite
         finally
         {
             mustMatch?.Dispose();
+        }
+        // Sorted by the table's order (when it has one this writer applies), as Spark's writes sort.
+        int sortOrderId;
+        try
+        {
+            (shaped, sortOrderId) = IcebergSortKeys.Sorted(shaped, m);
+        }
+        catch
+        {
+            shaped.Dispose();
+            throw;
         }
         Action<RecordBatch>? inspect = trailing == 1 ? chunk => CheckMatched(chunk, location) : null;
         KernelWriteOptions options = IcebergWriteSettings.WriteOptions(m.Properties);
@@ -487,9 +502,10 @@ public static class IcebergKernelWrite
             foreach (ManagedSink.Written file in sunk.Files)
             {
                 object?[] partition = partitionOf.GetValueOrDefault(file.Relative) ?? [];
-                files.Add(file.Footer is { } footer
+                ContentFile written = file.Footer is { } footer
                     ? DataFileMetrics.Of(locationOf[file.Relative], file.Size, footer.Metadata.Thrift!, schema, config, partition, spec.SpecId, footer.Exact)
-                    : AvroDataFiles.Of(locationOf[file.Relative], file.Size, file.Rows, partition, spec.SpecId));
+                    : AvroDataFiles.Of(locationOf[file.Relative], file.Size, file.Rows, partition, spec.SpecId);
+                files.Add(written with { SortOrderId = sortOrderId });
             }
             return files;
         }
@@ -559,6 +575,10 @@ public static class IcebergKernelWrite
         (IWritableFileSystem store, string opened) = TableStorage.Open(root, cloud);
         return new IcebergTableFiles(store, opened, cloud, location);
     }
+
+    /// <summary>A new table's sort order (id 1, as Java's library numbers it; unsorted: id 0) of <paramref name="fields"/> over its schema.</summary>
+    internal static SortOrder NewSortOrder(IcebergSchema schema, IReadOnlyList<IcebergKernelSortField>? fields, string table) =>
+        fields is null or { Count: 0 } ? new SortOrder(0, []) : new SortOrder(1, SortOrders.Fields(schema, [.. fields.Select(static f => f.ToNew())], table));
 
     internal static NewPartitionField[] Partitioning(string[]? columns, string[]? transforms, string[]? names)
     {

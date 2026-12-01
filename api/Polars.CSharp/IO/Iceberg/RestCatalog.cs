@@ -293,37 +293,41 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
 
     /// <summary>
     /// Creates an empty table of format version 2 in the catalog, as <see cref="Iceberg.CreateTable"/> creates one at a
-    /// path (the same types, partition fields and properties); the catalog numbers its fields and chooses its location
+    /// path (the same types, partition fields, sort order and properties); the catalog numbers its fields and chooses its location
     /// unless <paramref name="location"/> is given.
     /// </summary>
     /// <param name="ns">The table's namespace.</param>
     /// <param name="table">The table's name.</param>
     /// <param name="schema">The columns of the table.</param>
     /// <param name="partitionBy">The partition fields, in order; none when null.</param>
+    /// <param name="sortOrder">The sort order's fields, in order; unsorted when null or empty.</param>
     /// <param name="properties">Table properties.</param>
     /// <param name="location">Where the table is kept; null for the catalog's choice.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">A column's type has no Iceberg type, or the
-    /// partitioning or a property is not valid.</exception>
+    /// partitioning, the sort order or a property is not valid.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Catalog.CatalogException">A table of that name exists (409), the
     /// namespace does not (404), or the catalog refused it otherwise.</exception>
     public void CreateTable(string[] ns, string table, IntoSchema schema, IEnumerable<IcebergPartitionField>? partitionBy = null,
-        IReadOnlyDictionary<string, string>? properties = null, string? location = null) =>
-        DualMode.Sync(CreateTableCore(ns, table, schema, partitionBy, properties, location, async: false, default));
+        IEnumerable<IcebergSortField>? sortOrder = null, IReadOnlyDictionary<string, string>? properties = null, string? location = null) =>
+        DualMode.Sync(CreateTableCore(ns, table, schema, partitionBy, sortOrder, properties, location, async: false, default));
 
-    /// <inheritdoc cref="CreateTable(string[], string, IntoSchema, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, string?)"/>
+    /// <inheritdoc cref="CreateTable(string[], string, IntoSchema, IEnumerable{IcebergPartitionField}, IEnumerable{IcebergSortField}, IReadOnlyDictionary{string, string}, string?)"/>
     /// <param name="ns">The table's namespace.</param>
     /// <param name="table">The table's name.</param>
     /// <param name="schema">The columns of the table.</param>
     /// <param name="partitionBy">The partition fields, in order; none when null.</param>
+    /// <param name="sortOrder">The sort order's fields, in order; unsorted when null or empty.</param>
     /// <param name="properties">Table properties.</param>
     /// <param name="location">Where the table is kept; null for the catalog's choice.</param>
     /// <param name="cancellationToken">Cancels the operation until its request (or commit) is sent; a commit sent is not cancelled.</param>
     public Task CreateTableAsync(string[] ns, string table, IntoSchema schema, IEnumerable<IcebergPartitionField>? partitionBy = null,
-        IReadOnlyDictionary<string, string>? properties = null, string? location = null, CancellationToken cancellationToken = default) =>
-        CreateTableCore(ns, table, schema, partitionBy, properties, location, async: true, cancellationToken).AsTask();
+        IEnumerable<IcebergSortField>? sortOrder = null, IReadOnlyDictionary<string, string>? properties = null, string? location = null,
+        CancellationToken cancellationToken = default) =>
+        CreateTableCore(ns, table, schema, partitionBy, sortOrder, properties, location, async: true, cancellationToken).AsTask();
 
     internal async ValueTask CreateTableCore(string[] ns, string table, IntoSchema schema, IEnumerable<IcebergPartitionField>? partitionBy,
-        IReadOnlyDictionary<string, string>? properties, string? location, bool async, CancellationToken cancellationToken)
+        IEnumerable<IcebergSortField>? sortOrder, IReadOnlyDictionary<string, string>? properties, string? location, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(schema);
         IcebergPartitionField[] fields = [.. partitionBy ?? []];
@@ -331,7 +335,7 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
         {
             await _handle.CreateTableAsync(ns, table, schema.Consume().Handle, [.. fields.Select(static f => f.Column)],
                 [.. fields.Select(Iceberg.TransformText)],
-                [.. fields.Select(static f => f.Name)], properties, location, async, cancellationToken).ConfigureAwait(false);
+                [.. fields.Select(static f => f.Name)], IcebergSortField.Kernel(sortOrder), properties, location, async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -691,6 +695,34 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
     /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
     public Task ReplacePartitionFieldAsync(string[] ns, string table, string name, IcebergPartitionField field, CancellationToken cancellationToken = default) =>
         AlterTableAsync(ns, table, [IcebergChange.ReplacePartitionField(name, field)], cancellationToken);
+
+    /// <summary>Sorts a table of the catalog by <paramref name="fields"/> (<see cref="IcebergChange.SetSortOrder"/>); see <see cref="AlterTable"/>.</summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="fields">The sort fields, in order; at least one.</param>
+    public void SetSortOrder(string[] ns, string table, IEnumerable<IcebergSortField> fields) =>
+        AlterTable(ns, table, [IcebergChange.SetSortOrder(fields)]);
+
+    /// <inheritdoc cref="SetSortOrder(string[], string, IEnumerable{IcebergSortField})"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="fields">The sort fields, in order; at least one.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task SetSortOrderAsync(string[] ns, string table, IEnumerable<IcebergSortField> fields, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(ns, table, [IcebergChange.SetSortOrder(fields)], cancellationToken);
+
+    /// <summary>Leaves a table of the catalog unsorted (<see cref="IcebergChange.RemoveSortOrder"/>); see <see cref="AlterTable"/>.</summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    public void RemoveSortOrder(string[] ns, string table) =>
+        AlterTable(ns, table, [IcebergChange.RemoveSortOrder()]);
+
+    /// <inheritdoc cref="RemoveSortOrder(string[], string)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task RemoveSortOrderAsync(string[] ns, string table, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(ns, table, [IcebergChange.RemoveSortOrder()], cancellationToken);
 
     /// <summary>Sets table properties (<see cref="IcebergChange.SetTableProperties"/>) to a table of the catalog; see <see cref="AlterTable"/>.</summary>
     /// <param name="ns">The table's namespace.</param>

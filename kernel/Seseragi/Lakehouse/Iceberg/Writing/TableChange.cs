@@ -33,13 +33,19 @@ internal abstract record TableUpdate
     /// <summary>Makes a partition spec the default one: by its id, or <see cref="LastAdded"/> for the spec this change added.</summary>
     public sealed record SetDefaultSpec(int SpecId) : TableUpdate;
 
+    /// <summary>Adds a sort order (its id one no order of the table has; id 0 only for the unsorted order).</summary>
+    public sealed record AddSortOrder(SortOrder Order) : TableUpdate;
+
+    /// <summary>Makes a sort order the default one: by its id, or <see cref="LastAdded"/> for the order this change added.</summary>
+    public sealed record SetDefaultSortOrder(int OrderId) : TableUpdate;
+
     /// <summary>Sets table properties (added, or their values replaced).</summary>
     public sealed record SetProperties(IReadOnlyDictionary<string, string> Updates) : TableUpdate;
 
     /// <summary>Removes table properties.</summary>
     public sealed record RemoveProperties(IReadOnlyList<string> Removals) : TableUpdate;
 
-    /// <summary>The id that names the schema or spec added by the same change (the REST spec's <c>-1</c>).</summary>
+    /// <summary>The id that names the schema, spec or sort order added by the same change (the REST spec's <c>-1</c>).</summary>
     public const int LastAdded = -1;
 }
 
@@ -69,6 +75,9 @@ internal sealed record DefaultSpecRequirement(int SpecId) : TableRequirement;
 
 /// <summary>The last partition field id assigned (<c>assert-last-assigned-partition-id</c>).</summary>
 internal sealed record LastPartitionIdRequirement(int LastPartitionId) : TableRequirement;
+
+/// <summary>The default sort order's id (<c>assert-default-sort-order-id</c>).</summary>
+internal sealed record DefaultSortOrderRequirement(int OrderId) : TableRequirement;
 
 /// <summary>What a commit changes in a table's metadata, and the state it requires of the table.</summary>
 /// <param name="Updates">The changes, in order.</param>

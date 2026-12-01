@@ -89,7 +89,7 @@ public class IcebergPathWriteTests
         string table = wh.Table("t");
 
         Polars.CSharp.Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Bucket("id", 4), IcebergPartitionField.Day("dt")],
-            new Dictionary<string, string> { ["team"] = "ours" });
+            properties: new Dictionary<string, string> { ["team"] = "ours" });
         List<string[]> spark = wh.Spark(
             "INSERT INTO local.db.t VALUES (1, 'a', 1.5, DATE'2026-01-01', TIMESTAMP_NTZ'2026-01-01 05:00:00'), (2, null, null, null, null), "
             + "(3, 'c', -0.5, DATE'2026-01-02', TIMESTAMP_NTZ'2026-01-02 23:59:59.123456')",

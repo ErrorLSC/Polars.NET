@@ -3,7 +3,7 @@
 Usage: python -I iceberg_path.py <warehouse>, with a JSON list of statements on stdin. The catalog is `local`: the table
 `local.db.t` is the directory <warehouse>/db/t. A statement starting with "Q:" is a query whose rows (each one string
 column) are printed as one JSON line: {"rows": [...]}; with "T:" (DESCRIBE, SHOW ...) each row's columns are joined by
-tabs; the others are run. Times are in UTC (spark.sql.session.timeZone). Two statements go through Iceberg's Java API
+tabs; with "E:" a statement expected to fail prints its error's line (or "OK"); the others are run. Times are in UTC (spark.sql.session.timeZone). Two statements go through Iceberg's Java API
 (for what Spark SQL cannot make): "JCREATE:" + JSON {"name", "schema" (Iceberg schema JSON), "spec" ([kind, column,
 argument] for identity/bucket/truncate), "properties"} creates a table of format version 2; "JEQDELETE:" + JSON {"name",
 "columns" (dotted paths), "rows" (objects by column; a nested key's struct given as null by "<struct>": null), and for a
@@ -112,6 +112,14 @@ for statement in statements:
     if statement.startswith("MERGESCHEMA:"):
         c = json.loads(statement[len("MERGESCHEMA:"):])
         spark.sql(c["sql"]).writeTo(f"local.db.{c['name']}").option("merge-schema", "true").append()
+        continue
+    if statement.startswith("E:"):
+        try:
+            spark.sql(statement[2:]).collect()
+            rows = ["OK"]
+        except Exception as e:
+            rows = [next((l for l in str(e).split("\n") if "Exception" in l or "Cannot" in l), str(e).split("\n")[0])[:500]]
+        print(json.dumps({"rows": rows}), flush=True)
         continue
     if statement.startswith("Q:"):
         rows = [row[0] for row in spark.sql(statement[2:]).collect()]

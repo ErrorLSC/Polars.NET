@@ -44,6 +44,8 @@ internal static class TableEditor
         private List<PartitionField> _spec = [.. m.Spec(m.DefaultSpecId).Fields];
         private int _lastPartitionId = Math.Max(m.LastPartitionId, m.Specs.SelectMany(static s => s.Fields).Select(static f => f.FieldId).DefaultIfEmpty(999).Max());
         private readonly Dictionary<string, string?> _properties = new(StringComparer.Ordinal);
+        // The sort order's fields as the edits left them; null while no edit set one.
+        private SortField[]? _sort;
 
         public void Apply(TableEdit edit)
         {
@@ -61,6 +63,9 @@ internal static class TableEditor
                 case TableEdit.ReplacePartitionField replace:
                     DropPartitionField(replace.Name);
                     AddPartitionField(replace.Column, replace.Transform, replace.NewName);
+                    break;
+                case TableEdit.SetSortOrder order:
+                    _sort = SortOrders.Fields(new IcebergSchema(0, _schema, []), order.Fields, $"The table {table} was not changed: ");
                     break;
                 case TableEdit.SetProperties set: SetProperties(set.Properties); break;
                 case TableEdit.UnsetProperties unset: UnsetProperties(unset.Keys, unset.IfExists); break;
@@ -150,8 +155,9 @@ internal static class TableEditor
                             + $"drop the partition field first (DropPartitionField(\"{partition.Name}\")), then the column.");
             if (m.CurrentSchema.IdentifierFieldIds.Any(ids.Contains))
                 throw Error($"The column '{path}' is (or holds) an identifier field of the table; identifier fields are not dropped.");
-            if (m.SortOrders.FirstOrDefault(o => o.OrderId == m.DefaultSortOrderId)?.Fields.FirstOrDefault(f => ids.Contains(f.SourceIds[0])) is not null)
-                throw Error($"The column '{path}' is sorted by in the table's sort order; it is not dropped while the order names it.");
+            if ((_sort ?? SortOrders.Default(m).Fields).FirstOrDefault(f => ids.Contains(f.SourceIds[0])) is { } sorted)
+                throw Error($"The column '{path}' is sorted by in the table's sort order ({sorted.Transform.Text}); it is not dropped while the order "
+                            + "names it: set another sort order first (SetSortOrder, or RemoveSortOrder), then drop the column.");
             SetField(steps, null);
         }
 
@@ -312,6 +318,11 @@ internal static class TableEditor
                     updates.Add(new TableUpdate.AddSpec(new PartitionSpec(m.Specs.Max(static s => s.SpecId) + 1, [.. _spec])));
                     updates.Add(new TableUpdate.SetDefaultSpec(TableUpdate.LastAdded));
                 }
+            }
+            if (_sort is not null && SortOrders.Updates(m, _sort) is { Count: > 0 } sorting)
+            {
+                requirements.Add(new DefaultSortOrderRequirement(m.DefaultSortOrderId));
+                updates.AddRange(sorting);
             }
             Dictionary<string, string> set = new(StringComparer.Ordinal);
             List<string> removed = [];

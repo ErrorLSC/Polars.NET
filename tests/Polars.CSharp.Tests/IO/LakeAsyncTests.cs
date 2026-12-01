@@ -162,7 +162,7 @@ public class LakeAsyncTests
         await IcebergKernelWrite.WriteAsync(Lazy(Source), table, IcebergKernelWriteMode.Append, null, null, null, null, null, false, null, async, default);
         using (LazyFrame lazy = DataFrame.From(First).Lazy())
         using (SchemaHandle schema = PolarsWrapper.GetLazySchema(lazy.CloneHandle()))
-            await IcebergKernelWrite.CreateTableAsync(empty, schema, ["part"], ["identity"], ["part"], null, null, async, default);
+            await IcebergKernelWrite.CreateTableAsync(empty, schema, ["part"], ["identity"], ["part"], null, null, null, async, default);
 
         using var scanned = new LazyFrame(await IcebergKernelScan.ScanAsync(table, null, null, null, null, null, async, default));
         using DataFrame rows = scanned.Collect();

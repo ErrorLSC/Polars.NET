@@ -27,6 +27,11 @@ internal sealed record RewriteGroup(IReadOnlyList<ScanTask> Tasks, long InputByt
 /// Candidates are grouped by partition of the current spec (those of older specs together: they are written into
 /// the current one), at most 100 GiB a group; a group is rewritten when it holds 5 files or more, or more than one
 /// file and more than the target size, or more than 180% of it, or a file deletes made heavy.
+/// <para>
+/// In a table this kernel sorts (<see cref="SortOrders.Applies"/>), the engine writes each group sorted by the table's
+/// order (Spark's <c>sort</c> strategy); a data file not written in that order (its <c>sort_order_id</c> another's, or
+/// none) is a candidate too and its group is rewritten (Spark rewrites such files only with <c>rewrite-all</c>).
+/// </para>
 /// </remarks>
 internal static class RewriteDataFiles
 {
@@ -43,6 +48,8 @@ internal static class RewriteDataFiles
     {
         long minSize = (long)(targetFileSize * MinFileSizeRatio), maxSize = (long)(targetFileSize * MaxFileSizeRatio);
         long writeMaxSize = (long)(targetFileSize + (maxSize - targetFileSize) * 0.5);
+        SortOrder order = SortOrders.Default(m);
+        int? sortedBy = SortOrders.Applies(order, m.CurrentSchema) ? order.OrderId : null;
         // The candidates by partition (older specs' together), in the order they come.
         Dictionary<(bool OtherSpec, string Key), List<ScanTask>> byPartition = [];
         HashSet<string> seen = new(StringComparer.Ordinal);
@@ -50,7 +57,7 @@ internal static class RewriteDataFiles
         {
             ContentFile file = task.File;
             if (!seen.Add(file.FilePath)) continue;
-            if (file.FileSizeInBytes >= minSize && file.FileSizeInBytes <= maxSize && !DeleteHeavy(task)) continue;
+            if (file.FileSizeInBytes >= minSize && file.FileSizeInBytes <= maxSize && !DeleteHeavy(task) && !Unsorted(task)) continue;
             (bool, string) key = file.SpecId == m.DefaultSpecId ? (false, PartitionKeys.TupleKey(file.Partition)) : (true, "");
             (byPartition.TryGetValue(key, out List<ScanTask>? list) ? list : byPartition[key] = []).Add(task);
         }
@@ -78,9 +85,12 @@ internal static class RewriteDataFiles
         void Close(List<ScanTask> group, long bytes)
         {
             bool rewrite = (group.Count > 1 && group.Count >= MinInputFiles) || (group.Count > 1 && bytes > targetFileSize) || bytes > maxSize
-                           || group.Any(DeleteHeavy);
+                           || group.Any(DeleteHeavy) || group.Any(Unsorted);
             if (rewrite) groups.Add(new RewriteGroup(group, bytes, FileSize(bytes)));
         }
+
+        // A file of a sorted table not written in its order.
+        bool Unsorted(ScanTask task) => sortedBy is int id && task.File.SortOrderId != id;
 
         // Java's inputSplitSize: the input over the files expected, never under the target nor over the write maximum.
         long FileSize(long input)

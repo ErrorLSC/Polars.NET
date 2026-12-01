@@ -12,7 +12,7 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 /// <param name="Schema">Its schema (id 0).</param>
 /// <param name="LastColumnId">The highest field id it assigned.</param>
 /// <param name="Spec">Its partition spec (id 0).</param>
-/// <param name="SortOrder">Its sort order (id 0: unsorted, else 1).</param>
+/// <param name="SortOrder">Its sort order (id 0: unsorted, else 1; the table lists this order only, as Java's library makes a table).</param>
 /// <param name="Properties">Its properties.</param>
 /// <param name="CreatedMs">When it is created (milliseconds since the epoch).</param>
 internal sealed record NewTableMetadata(
@@ -72,7 +72,6 @@ internal static class MetadataJson
         w.WriteNumber("last-partition-id", table.Spec.Fields.Count == 0 ? 999 : table.Spec.Fields.Max(static f => f.FieldId));
         w.WriteNumber("default-sort-order-id", table.SortOrder.OrderId);
         w.WriteStartArray("sort-orders");
-        if (table.SortOrder.OrderId != 0) WriteSortOrder(w, new SortOrder(0, []));
         WriteSortOrder(w, table.SortOrder);
         w.WriteEndArray();
         w.WriteStartObject("properties");
@@ -109,6 +108,10 @@ internal static class MetadataJson
         int? defaultSpec = updates.OfType<TableUpdate.SetDefaultSpec>().LastOrDefault() is { } setSpec
             ? setSpec.SpecId == TableUpdate.LastAdded ? addedSpecs[^1].SpecId : setSpec.SpecId
             : null;
+        List<SortOrder> addedOrders = [.. updates.OfType<TableUpdate.AddSortOrder>().Select(static a => a.Order)];
+        int? defaultOrder = updates.OfType<TableUpdate.SetDefaultSortOrder>().LastOrDefault() is { } setOrder
+            ? setOrder.OrderId == TableUpdate.LastAdded ? addedOrders[^1].OrderId : setOrder.OrderId
+            : null;
         // Each property the change sets (its value) or removes (null), in the order the change names them.
         Dictionary<string, string?> properties = new(StringComparer.Ordinal);
         foreach (TableUpdate update in updates)
@@ -142,9 +145,10 @@ internal static class MetadataJson
                 if (!Changed(w, name, value, original)) Raw(w, name, original, value);
             }
             // Members the original lacks (writers of older versions of the spec leave some out): a snapshot added needs them.
-            string[] needed = added is null ? ["last-updated-ms", "metadata-log", .. properties.Count > 0 ? (string[])["properties"] : []]
+            string[] orders = addedOrders.Count > 0 ? ["sort-orders", "default-sort-order-id"] : defaultOrder is not null ? ["default-sort-order-id"] : [];
+            string[] needed = added is null ? ["last-updated-ms", "metadata-log", .. properties.Count > 0 ? (string[])["properties"] : [], .. orders]
                 : ["last-sequence-number", "last-updated-ms", "current-snapshot-id", "refs", "snapshots", "snapshot-log", "metadata-log",
-                    .. properties.Count > 0 ? (string[])["properties"] : []];
+                    .. properties.Count > 0 ? (string[])["properties"] : [], .. orders];
             foreach (string name in needed)
             {
                 if (!written.Contains(name)) Changed(w, name, default, original);
@@ -192,6 +196,16 @@ internal static class MetadataJson
                     return true;
                 case "default-spec-id" when defaultSpec is not null:
                     w.WriteNumber(name, defaultSpec.Value);
+                    return true;
+                case "sort-orders" when addedOrders.Count > 0:
+                    w.WriteStartArray(name);
+                    if (value.HasValue)
+                        foreach (JsonSlot item in JsonFields.Items(source, value, name)) w.WriteRawValue(JsonFields.Text(source, item), skipInputValidation: true);
+                    foreach (SortOrder order in addedOrders) WriteSortOrder(w, order);
+                    w.WriteEndArray();
+                    return true;
+                case "default-sort-order-id" when defaultOrder is not null:
+                    w.WriteNumber(name, defaultOrder.Value);
                     return true;
                 case "properties" when properties.Count > 0:
                     w.WriteStartObject(name);

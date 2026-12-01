@@ -442,6 +442,13 @@ Every scan Polars.NET runs itself (CSV, NDJSON, Excel, Avro, Delta tables with v
 * `IcebergRestCatalog` has the same three (`ExpireSnapshots(ns, table, ...)`, ...), committing through the catalog and reaching the files with the credentials it vends; F# alike; every one has an `...Async` form (an expiry is cancelled until its commit is sent).
 * Commits to a table with `write.metadata.delete-after-commit.enabled` delete the metadata files its log no longer names (`write.metadata.previous-versions-max`), as Iceberg's Java library does.
 
+## Iceberg: sort orders
+
+### New
+
+* Iceberg tables have sort orders: `Iceberg.CreateTable(location, schema, partitionBy, sortOrder: [...])`, `Iceberg.SetSortOrder(location, fields)` (Spark's `WRITE ORDERED BY`) and `Iceberg.RemoveSortOrder(location)` (`WRITE UNORDERED`), also as `IcebergChange.SetSortOrder` / `RemoveSortOrder` in `Iceberg.AlterTable` and on `IcebergRestCatalog` (`CreateTable(..., sortOrder: ...)`, `SetSortOrder(ns, table, fields)`, `RemoveSortOrder(ns, table)`); F# alike; `...Async` forms. A field is `IcebergSortField.Asc` / `Desc` of a column (a struct's field as `s.f`) or of its `Truncate`, `Year`, `Month`, `Day` or `Hour`, nulls first or last. Order ids are assigned as Iceberg's Java library assigns them (an order the table had is made default again; setting the current one commits nothing), and the order's columns are not dropped while it is the order. `IcebergTableDetail.SortOrder` tells a table's order.
+* Every data file written into a sorted table is sorted by its order and records it (`sort_order_id`): writes and sinks, the files deletes, updates and merges write, and compaction, as Spark sorts its writes into such a table. On a sorted table `RewriteDataFiles` sorts each group it rewrites as a whole (Spark's `strategy => 'sort'`: files of disjoint ranges, which filters on the order's columns skip), and also rewrites the files not written in the current order (Spark needs `rewrite-all` for those). Orders by a bucket (which no engine expression computes) are not set; a table another writer sorted by one is written unsorted.
+
 ## Iceberg: schema, partition and property changes
 
 ### New

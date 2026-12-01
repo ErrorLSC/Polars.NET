@@ -168,7 +168,7 @@ public class IcebergRowLevelTests
         Row[] initial = [.. Enumerable.Range(0, 200).Select(i => new Row(i, "s", $"p{i % 4}"))];
         // Writers that lose commit again: give them room.
         Polars.CSharp.Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("part")],
-            new Dictionary<string, string> { ["commit.retry.num-retries"] = "40", ["commit.retry.min-wait-ms"] = "5", ["commit.retry.max-wait-ms"] = "200" });
+            properties: new Dictionary<string, string> { ["commit.retry.num-retries"] = "40", ["commit.retry.min-wait-ms"] = "5", ["commit.retry.max-wait-ms"] = "200" });
         using (DataFrame rows = DataFrame.From<Row>(initial)) rows.WriteIceberg(table);
 
         // Deleters of id % 10 = k each touch every file (their rewrites conflict); appenders add ids no delete matches,

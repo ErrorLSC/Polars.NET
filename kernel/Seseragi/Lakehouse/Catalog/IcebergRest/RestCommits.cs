@@ -207,6 +207,19 @@ internal static class RestUpdates
                     w.WriteNumber("spec-id", spec.SpecId);
                     w.WriteEndObject();
                     break;
+                case TableUpdate.AddSortOrder order:
+                    w.WriteStartObject();
+                    w.WriteString("action", "add-sort-order");
+                    w.WritePropertyName("sort-order");
+                    MetadataJson.WriteSortOrder(w, order.Order);
+                    w.WriteEndObject();
+                    break;
+                case TableUpdate.SetDefaultSortOrder order:
+                    w.WriteStartObject();
+                    w.WriteString("action", "set-default-sort-order");
+                    w.WriteNumber("sort-order-id", order.OrderId);
+                    w.WriteEndObject();
+                    break;
                 case TableUpdate.SetProperties set:
                     w.WriteStartObject();
                     w.WriteString("action", "set-properties");
@@ -256,6 +269,10 @@ internal static class RestUpdates
             case LastPartitionIdRequirement r:
                 w.WriteString("type", "assert-last-assigned-partition-id");
                 w.WriteNumber("last-assigned-partition-id", r.LastPartitionId);
+                break;
+            case DefaultSortOrderRequirement r:
+                w.WriteString("type", "assert-default-sort-order-id");
+                w.WriteNumber("default-sort-order-id", r.OrderId);
                 break;
             default:
                 throw new InvalidOperationException($"The requirement {required.GetType().Name} is not one a REST commit sends.");

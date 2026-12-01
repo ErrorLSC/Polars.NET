@@ -13,7 +13,7 @@ namespace Polars.CSharp;
 public sealed record IcebergNewColumn(string Column, DataType Type, string? Comment = null, string? After = null, bool First = false);
 
 /// <summary>
-/// A change to an Iceberg table's schema, partitioning or properties, for <see cref="Iceberg.AlterTable"/>: made by the
+/// A change to an Iceberg table's schema, partitioning, sort order or properties, for <see cref="Iceberg.AlterTable"/>: made by the
 /// static members, each as Spark's <c>ALTER TABLE</c> statement of its name makes it. A column is named by its dotted
 /// path (<c>address.zip</c>; a list's element as <c>element</c>, a map's key and value as <c>key</c> and <c>value</c>),
 /// exactly: names compare with regard to case.
@@ -121,6 +121,24 @@ public sealed class IcebergChange
             $"REPLACE PARTITION FIELD {name} WITH {field}");
     }
 
+    /// <summary>
+    /// Sorts the table by <paramref name="fields"/> (<c>WRITE ORDERED BY</c>): every data file written from then on is
+    /// sorted by them (writes, row-level changes and <see cref="Iceberg.RewriteDataFiles"/>, which rewrites the files
+    /// written in another order). An order the table had before is made its order again (its id kept), else a new one is
+    /// added. Refused when a column is not the table's (or not primitive) or a transform does not apply to it.
+    /// </summary>
+    /// <param name="fields">The sort fields, in order (<see cref="IcebergSortField.Asc"/>, <see cref="IcebergSortField.Desc"/>); at least one.</param>
+    public static IcebergChange SetSortOrder(IEnumerable<IcebergSortField> fields)
+    {
+        ArgumentNullException.ThrowIfNull(fields);
+        IcebergSortField[] all = [.. fields];
+        if (all.Length == 0) throw new ArgumentException("A sort order needs a field; to leave the table unsorted, use RemoveSortOrder.", nameof(fields));
+        return new(IcebergAlter.SetSortOrder(IcebergSortField.Kernel(all)), $"WRITE ORDERED BY {string.Join(", ", all.Select(static f => f.ToString()))}");
+    }
+
+    /// <summary>Leaves the table unsorted (<c>WRITE UNORDERED</c>): data files written from then on keep the rows' order.</summary>
+    public static IcebergChange RemoveSortOrder() => new(IcebergAlter.SetSortOrder([]), "WRITE UNORDERED");
+
     /// <summary>Sets table properties (<c>SET TBLPROPERTIES</c>); <c>format-version</c> and the properties Iceberg keeps itself are refused.</summary>
     /// <param name="properties">The properties and their values.</param>
     public static IcebergChange SetTableProperties(IReadOnlyDictionary<string, string> properties) =>
@@ -140,7 +158,7 @@ public sealed class IcebergChange
 public static partial class Iceberg
 {
     /// <summary>
-    /// Changes an Apache Iceberg table's schema, partitioning or properties at a path, as Spark's <c>ALTER TABLE</c>
+    /// Changes an Apache Iceberg table's schema, partitioning, sort order or properties at a path, as Spark's <c>ALTER TABLE</c>
     /// statements do, all in one commit: the changes apply one after another (each sees what the ones before it made: to
     /// swap two column names, rename one through a third name), and either all take or none does. Nothing is committed
     /// when they change nothing.
@@ -381,6 +399,41 @@ public static partial class Iceberg
     public static Task ReplacePartitionFieldAsync(string location, string name, IcebergPartitionField field, CloudOptions? cloudOptions = null,
         CancellationToken cancellationToken = default) =>
         AlterTableAsync(location, [IcebergChange.ReplacePartitionField(name, field)], cloudOptions, cancellationToken);
+
+    /// <summary>Sorts the table by <paramref name="fields"/> (<see cref="IcebergChange.SetSortOrder"/>); see <see cref="AlterTable"/>.</summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="fields">The sort fields, in order; at least one.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <example>
+    /// <code>
+    /// Iceberg.SetSortOrder(location, [IcebergSortField.Asc("ordered_at", IcebergTransform.Day), IcebergSortField.Desc("amount")]);
+    /// Iceberg.RewriteDataFiles(location); // the files written before, sorted too
+    /// </code>
+    /// </example>
+    public static void SetSortOrder(string location, IEnumerable<IcebergSortField> fields, CloudOptions? cloudOptions = null) =>
+        AlterTable(location, [IcebergChange.SetSortOrder(fields)], cloudOptions);
+
+    /// <inheritdoc cref="SetSortOrder(string, IEnumerable{IcebergSortField}, CloudOptions?)"/>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="fields">The sort fields, in order; at least one.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task SetSortOrderAsync(string location, IEnumerable<IcebergSortField> fields, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        AlterTableAsync(location, [IcebergChange.SetSortOrder(fields)], cloudOptions, cancellationToken);
+
+    /// <summary>Leaves the table unsorted (<see cref="IcebergChange.RemoveSortOrder"/>); see <see cref="AlterTable"/>.</summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    public static void RemoveSortOrder(string location, CloudOptions? cloudOptions = null) =>
+        AlterTable(location, [IcebergChange.RemoveSortOrder()], cloudOptions);
+
+    /// <inheritdoc cref="RemoveSortOrder(string, CloudOptions?)"/>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task RemoveSortOrderAsync(string location, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(location, [IcebergChange.RemoveSortOrder()], cloudOptions, cancellationToken);
 
     /// <summary>Sets table properties (<see cref="IcebergChange.SetTableProperties"/>); see <see cref="AlterTable"/>.</summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>

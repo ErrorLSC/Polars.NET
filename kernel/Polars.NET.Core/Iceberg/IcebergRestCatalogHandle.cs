@@ -213,17 +213,19 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// <exception cref="CatalogException">A table of that name exists (409), the namespace does not (404), or the catalog
     /// refused it otherwise.</exception>
     public void CreateTable(string[] ns, string table, SchemaHandle schema, string[]? partitionColumns, string[]? partitionTransforms,
-        string[]? partitionNames, IReadOnlyDictionary<string, string>? properties, string? location) =>
-        DualMode.Sync(CreateTableAsync(ns, table, schema, partitionColumns, partitionTransforms, partitionNames, properties, location, async: false, default));
+        string[]? partitionNames, IReadOnlyList<IcebergKernelSortField>? sortOrder, IReadOnlyDictionary<string, string>? properties, string? location) =>
+        DualMode.Sync(CreateTableAsync(ns, table, schema, partitionColumns, partitionTransforms, partitionNames, sortOrder, properties, location, async: false, default));
 
     /// <inheritdoc cref="CreateTable"/>
     public async ValueTask CreateTableAsync(string[] ns, string table, SchemaHandle schema, string[]? partitionColumns, string[]? partitionTransforms,
-        string[]? partitionNames, IReadOnlyDictionary<string, string>? properties, string? location, bool async, CancellationToken cancellationToken)
+        string[]? partitionNames, IReadOnlyList<IcebergKernelSortField>? sortOrder, IReadOnlyDictionary<string, string>? properties, string? location,
+        bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(schema);
         (IcebergSchema draft, _) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
         PartitionSpec spec = NewTables.Spec(draft, IcebergKernelWrite.Partitioning(partitionColumns, partitionTransforms, partitionNames));
-        await _client.CreateTableAsync(ns, table, draft, spec, new SortOrder(0, []), IcebergKernelWrite.NewProperties(properties), location, stage: false,
+        SortOrder order = IcebergKernelWrite.NewSortOrder(draft, sortOrder, $"The table {string.Join('.', ns)}.{table} was not created: ");
+        await _client.CreateTableAsync(ns, table, draft, spec, order, IcebergKernelWrite.NewProperties(properties), location, stage: false,
             async, cancellationToken).ConfigureAwait(false);
     }
 

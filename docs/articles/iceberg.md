@@ -372,8 +372,9 @@ record Correction(long ReadingId, string Site, DateTime At, double Value, bool R
 | `MoveColumn(column, after)` | `ALTER COLUMN … FIRST` / `AFTER` |
 | `AddPartitionField(field)`, `DropPartitionField(name)`, `ReplacePartitionField(name, field)` | `ADD` / `DROP` / `REPLACE PARTITION FIELD` |
 | `SetTableProperties(properties)`, `UnsetTableProperties(keys, ifExists)` | `SET` / `UNSET TBLPROPERTIES` |
+| `SetSortOrder(fields)`, `RemoveSortOrder()` | `WRITE ORDERED BY` / `WRITE UNORDERED` (see [Sorting tables](#sorting-tables)) |
 
-Each has a single-change form too: `Iceberg.AddColumns`, `Iceberg.RenameColumn`, `Iceberg.DropColumns`, `Iceberg.ChangeColumnType`, `Iceberg.DropColumnNotNull`, `Iceberg.SetColumnComment`, `Iceberg.MoveColumn`, `Iceberg.AddPartitionField`, `Iceberg.DropPartitionField`, `Iceberg.ReplacePartitionField`, `Iceberg.SetTableProperties`, `Iceberg.UnsetTableProperties` (and `catalog.AlterTable(ns, table, changes)` with the same forms for a REST catalog's tables).
+Each has a single-change form too: `Iceberg.AddColumns`, `Iceberg.RenameColumn`, `Iceberg.DropColumns`, `Iceberg.ChangeColumnType`, `Iceberg.DropColumnNotNull`, `Iceberg.SetColumnComment`, `Iceberg.MoveColumn`, `Iceberg.AddPartitionField`, `Iceberg.DropPartitionField`, `Iceberg.ReplacePartitionField`, `Iceberg.SetTableProperties`, `Iceberg.UnsetTableProperties`, `Iceberg.SetSortOrder`, `Iceberg.RemoveSortOrder` (and `catalog.AlterTable(ns, table, changes)` with the same forms for a REST catalog's tables).
 
 * A column is named by its dotted path (`address.zip`; a list's element as `element`, a map's key and value as `key` and `value`), as written: names compare with regard to case, and a new name that differs from another column of its struct only by case is refused (readers that ignore case, as Spark, would take one for the other).
 * Readers find columns by field id, so no data is rewritten: a renamed column keeps its data, a dropped one is no longer read, and a column added later under a dropped column's name is a new column (field ids are never reused). The rows written before a column was added read null for it.
@@ -428,11 +429,45 @@ rows.WriteIceberg("./lake/orders", canEvolve = true) // adds the column channel
 
 Changes, writes and merges read and change a table by its current schema: an update or merge after a rename uses the new name. A change another writer's commit beat is made again on the table as it is then (each change checked again). Tables of format version 2.
 
+### Sorting tables
+
+A table's **sort order** says how the rows of its data files are sorted: by columns (a struct's field as `s.f`), or by a transform of one (`Truncate` to a width, `Year`, `Month`, `Day`, `Hour`), each ascending or descending, nulls first or last (by default first when ascending, last when descending, as Iceberg's). A table gets one when it is made (`Iceberg.CreateTable(..., sortOrder: [...])`), or from `Iceberg.SetSortOrder` (Spark's `WRITE ORDERED BY`); `Iceberg.RemoveSortOrder` leaves it unsorted (`WRITE UNORDERED`). An order the table had before is made its order again (its id kept), setting the order it has commits nothing, and a column of the order is not dropped while it is the order.
+
+Every data file written into a sorted table is **sorted** by the order and says so (its `sort_order_id`, which Spark and other readers see): writes and lazy sinks of every save mode, the files that deletes, updates and merges write, and compaction, as Spark sorts its writes into such a table. `Iceberg.RewriteDataFiles` on a sorted table sorts each group of files it rewrites as a whole, as Spark's `rewrite_data_files` with `strategy => 'sort'` does, so the files it writes hold disjoint ranges of the order; besides the files Spark's rules pick, it rewrites the files that were not written in the table's current order (those written before the order was set, or in another order), so one compaction sorts a table whose order just changed. A data file whose rows are sorted has narrow column statistics, so a filter on the leading sort column skips most files and row groups (see [Skipping files](#skipping-files-with-filters-linq-and-sql)).
+
+* Rows are sorted by the engine (a write of a sorted table holds its rows to sort them), values compared as Iceberg orders them: numbers by value (NaN after every number), strings and binaries by their bytes, a transform by its value first, then by the next field.
+* A table is not sorted by a `Bucket` (no engine expression computes Iceberg's bucket hash). A table another writer sorted by one (or by a transform this library does not know) is written unsorted (`sort_order_id` 0), which Iceberg allows, and compacted by size.
+* Spark's `WRITE ORDERED BY` also sets `write.distribution-mode` (how Spark spreads rows over its tasks); these orders do not, as Iceberg's Java API does not.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+
+Iceberg.SetSortOrder("./lake/orders", [IcebergSortField.Asc("ordered_at", IcebergTransform.Day), IcebergSortField.Desc("price")]);
+Iceberg.RewriteDataFiles("./lake/orders"); // sorts the files written before
+
+IcebergTableDetail detail = Iceberg.Detail("./lake/orders");
+Console.WriteLine(string.Join(", ", detail.SortOrder)); // days(ordered_at) ASC NULLS FIRST, price DESC NULLS LAST
+```
+
+```fsharp [F# (Pipeline)]
+open Polars.FSharp
+
+Iceberg.SetSortOrder("./lake/orders", [ IcebergSortField.Asc("ordered_at", IcebergTransform.Day); IcebergSortField.Desc "price" ])
+Iceberg.RewriteDataFiles "./lake/orders" // sorts the files written before
+
+let detail = Iceberg.Detail "./lake/orders"
+printfn "%s" (detail.SortOrder |> List.map string |> String.concat ", ")
+```
+
+:::
+
 ---
 
 ## 6. Snapshots & Table Details
 
-`Iceberg.Snapshots` lists the table's snapshots as Spark's `snapshots` metadata table does: `committed_at` (UTC), `snapshot_id`, `parent_id`, `operation` (`append`, `overwrite`, `delete`, `replace`), `manifest_list` and `summary`, a map of the snapshot's summary (files and records added and removed, totals). `Iceberg.Detail` tells what the current metadata says about the table, without reading a data file: its id, location, format version, current snapshot, partition fields, file and record counts, properties, branches and tags.
+`Iceberg.Snapshots` lists the table's snapshots as Spark's `snapshots` metadata table does: `committed_at` (UTC), `snapshot_id`, `parent_id`, `operation` (`append`, `overwrite`, `delete`, `replace`), `manifest_list` and `summary`, a map of the snapshot's summary (files and records added and removed, totals). `Iceberg.Detail` tells what the current metadata says about the table, without reading a data file: its id, location, format version, current snapshot, partition fields, sort order, file and record counts, properties, branches and tags.
 
 ::: code-group
 
@@ -515,7 +550,7 @@ Many small writes leave many small files (and many manifests), and merge-on-read
 
 `Iceberg.RewriteManifests` rewrites the manifests of the current snapshot as Spark's `rewrite_manifests` does: those of the current partition spec (data and delete manifests apart) become as few manifests of about `commit.manifest.target-size-bytes` (8 MiB) each, the files of a partition together, so that a scan reads fewer manifests and skips more of them by partition. The files keep their snapshots and sequence numbers.
 
-When nothing is to be rewritten, nothing is committed. Both work on tables of format version 2 (`catalog.RewriteDataFiles(ns, table, ...)` and `catalog.RewriteManifests(ns, table)` for a REST catalog's), and can be cancelled until their commit is sent (the files written are then deleted). Sorting and z-ordering the rows of the files are not offered yet.
+On a sorted table the rewritten files are sorted by its order, and files not written in that order are rewritten too (see [Sorting tables](#sorting-tables)). When nothing is to be rewritten, nothing is committed. Both work on tables of format version 2 (`catalog.RewriteDataFiles(ns, table, ...)` and `catalog.RewriteManifests(ns, table)` for a REST catalog's), and can be cancelled until their commit is sent (the files written are then deleted). Z-ordering is not offered.
 
 ::: code-group
 
@@ -551,7 +586,7 @@ A compaction (`RewriteDataFiles`) is made again when another writer removed a fi
 
 ## 9. Asynchronous operations
 
-The writes, deletes, updates and merges have asynchronous forms (`WriteIcebergAsync`, `SinkIcebergAsync`, `Iceberg.DeleteAsync`, `Iceberg.UpdateAsync`, a merge builder's `ExecuteAsync`, `Iceberg.CreateTableAsync`, `Iceberg.ExpireSnapshotsAsync`, `Iceberg.FindOrphanFilesAsync`, `Iceberg.RemoveOrphanFilesAsync`, `Iceberg.RewriteDataFilesAsync`, `Iceberg.RewriteManifestsAsync`, `Iceberg.AlterTableAsync` and the single-change forms), as do the reads of the metadata (`Iceberg.DetailAsync`, `Iceberg.SnapshotsAsync`, `LazyFrame.ScanIcebergAsync`, which make the frame) and every operation of a REST catalog (`ListNamespacesAsync`, `CreateTableAsync`, `ScanTableAsync`, `WriteTableAsync`, `DeleteAsync`, ...). They return a `Task` (F#: `Task`, with an optional `cancellationToken`).
+The writes, deletes, updates and merges have asynchronous forms (`WriteIcebergAsync`, `SinkIcebergAsync`, `Iceberg.DeleteAsync`, `Iceberg.UpdateAsync`, a merge builder's `ExecuteAsync`, `Iceberg.CreateTableAsync`, `Iceberg.ExpireSnapshotsAsync`, `Iceberg.FindOrphanFilesAsync`, `Iceberg.RemoveOrphanFilesAsync`, `Iceberg.RewriteDataFilesAsync`, `Iceberg.RewriteManifestsAsync`, `Iceberg.AlterTableAsync` and the single-change forms, `Iceberg.SetSortOrderAsync` among them), as do the reads of the metadata (`Iceberg.DetailAsync`, `Iceberg.SnapshotsAsync`, `LazyFrame.ScanIcebergAsync`, which make the frame) and every operation of a REST catalog (`ListNamespacesAsync`, `CreateTableAsync`, `ScanTableAsync`, `WriteTableAsync`, `DeleteAsync`, ...). They return a `Task` (F#: `Task`, with an optional `cancellationToken`).
 
 An asynchronous operation awaits the metadata, the catalog, the uploads and the commit, and runs the engine's part (the queries that compute the rows and stream them into data files, and the position delete files it writes) on a thread of its own: the calling thread is free while it runs. A cancellation is honoured until the commit is sent: the engine stops at its next batch and the files written are deleted, so the table is left as it was. A write that would have made a table makes none, as Spark's `CREATE TABLE AS SELECT` that fails: a table at a path is made by the commit of its first rows (its first metadata file holds their snapshot), one in a REST catalog is staged and made by that commit (a catalog that makes it at once drops it again). Once sent, a commit is not cancelled.
 

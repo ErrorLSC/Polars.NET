@@ -235,7 +235,7 @@ public class IcebergMergeOnReadTests
         string table = wh.Table("t");
         Row[] initial = [.. Enumerable.Range(0, 200).Select(i => new Row(i, "s", $"p{i % 4}"))];
         Polars.CSharp.Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("part")],
-            new Dictionary<string, string>
+            properties: new Dictionary<string, string>
             {
                 ["write.delete.mode"] = "merge-on-read", ["commit.retry.num-retries"] = "40", ["commit.retry.min-wait-ms"] = "5",
                 ["commit.retry.max-wait-ms"] = "200",

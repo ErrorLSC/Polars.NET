@@ -246,12 +246,34 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
         catalog.CreateNamespace([ns]);
         string data = Path.Combine(rest.Warehouse, ns, "elsewhere");
         catalog.CreateTable([ns], "t", PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("part")],
-            new Dictionary<string, string> { ["write.data.path"] = data, ["write.object-storage.enabled"] = "true" });
+            properties: new Dictionary<string, string> { ["write.data.path"] = data, ["write.object-storage.enabled"] = "true" });
 
         using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x")])) catalog.WriteTable([ns], "t", rows);
 
         string file = Assert.Single(Directory.GetFiles(data, "*.parquet", SearchOption.AllDirectories));
         Assert.Matches(@"[01]{4}/[01]{4}/[01]{4}/[01]{8}/" + ns + "/t/part=x/[^/]+\\.parquet$", file);
         Assert.Equal(["1|a|x"], Sparks(ns, "t"));
+    }
+
+    [Fact]
+    public void Sort_orders_are_made_and_changed_through_the_catalog_and_Spark_writes_by_them()
+    {
+        using IcebergRestCatalog catalog = Catalog();
+        string ns = IcebergRestFixture.NewNamespace();
+        catalog.CreateNamespace([ns]);
+        catalog.CreateTable([ns], "t", PolarsSchema.From<Row>(), sortOrder: [IcebergSortField.Desc("id"), IcebergSortField.Asc("s", IcebergTransform.Truncate, 1)]);
+        Assert.Equal(["id DESC NULLS LAST", "truncate(1, s) ASC NULLS FIRST"], catalog.Detail([ns], "t").SortOrder.Select(static f => f.ToString()));
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x"), new(3, "c", "x"), new(2, "b", "y")])) catalog.WriteTable([ns], "t", rows);
+        Assert.Equal(["1"], rest.Spark($"Q:SELECT CAST(sort_order_id AS STRING) FROM rest.{ns}.t.files")[0]);
+
+        catalog.SetSortOrder([ns], "t", [IcebergSortField.Asc("part")]);
+        catalog.SetSortOrder([ns], "t", [IcebergSortField.Desc("id"), IcebergSortField.Asc("s", IcebergTransform.Truncate, 1)]);
+        Assert.Equal(["id DESC NULLS LAST", "truncate(1, s) ASC NULLS FIRST"], catalog.Detail([ns], "t").SortOrder.Select(static f => f.ToString()));
+        // Spark's writes through the catalog follow the order we set.
+        rest.Spark($"INSERT INTO rest.{ns}.t VALUES (5, 'e', 'x'), (4, 'd', 'x')");
+        Assert.Equal(["1", "1"], rest.Spark($"Q:SELECT CAST(sort_order_id AS STRING) FROM rest.{ns}.t.files")[0]);
+        catalog.RemoveSortOrder([ns], "t");
+        Assert.Empty(catalog.Detail([ns], "t").SortOrder);
+        Assert.Equal(["1|a|x", "2|b|y", "3|c|x", "4|d|x", "5|e|x"], Sparks(ns, "t"));
     }
 }

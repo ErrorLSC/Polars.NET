@@ -60,7 +60,7 @@ public class IcebergMergeOnReadTests
     private static string Table(TempDirectory dir, Dictionary<string, string> more = null)
     {
         string table = Path.Combine(dir.Path, "t");
-        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), ByPart, new Dictionary<string, string>(more ?? [])
+        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), ByPart, properties: new Dictionary<string, string>(more ?? [])
         {
             ["write.delete.mode"] = "merge-on-read",
         });
@@ -267,7 +267,7 @@ public class IcebergMergeOnReadTests
         // As Spark's overwritePartitions does (its replaced "partition" is the whole table).
         using var dir = new TempDirectory("iceberg-mor-");
         string table = Path.Combine(dir.Path, "u");
-        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [], new Dictionary<string, string> { ["write.delete.mode"] = "merge-on-read" });
+        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [], properties: new Dictionary<string, string> { ["write.delete.mode"] = "merge-on-read" });
         using (DataFrame rows = DataFrame.From<Row>([new(1, "a", 1), new(2, "a", 2), new(3, "a", 3)])) rows.WriteIceberg(table);
         Iceberg.Delete(table, Col("id") == 2L);
         Assert.Single(Live(table, FileContent.PositionDeletes));
@@ -302,7 +302,7 @@ public class IcebergMergeOnReadTests
         Assert.Contains("write.delete.granularity 'row'", e.Message);
         using var other = new TempDirectory("iceberg-mor-");
         string cow = Path.Combine(other.Path, "t");
-        Iceberg.CreateTable(cow, PolarsSchema.From<Row>(), ByPart, new Dictionary<string, string> { ["write.delete.mode"] = "merge" });
+        Iceberg.CreateTable(cow, PolarsSchema.From<Row>(), ByPart, properties: new Dictionary<string, string> { ["write.delete.mode"] = "merge" });
         using (DataFrame rows = DataFrame.From<Row>([new(1, "a", 1)])) rows.WriteIceberg(cow);
         e = Assert.Throws<IcebergException>(() => Iceberg.Delete(cow, Col("id") == 1L));
         Assert.Contains("write.delete.mode 'merge'", e.Message);

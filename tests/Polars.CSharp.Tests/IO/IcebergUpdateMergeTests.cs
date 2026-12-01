@@ -41,7 +41,7 @@ public class IcebergUpdateMergeTests
     private static string Table(TempDirectory dir, Dictionary<string, string> properties = null)
     {
         string table = Path.Combine(dir.Path, "t");
-        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), ByPart, properties ?? []);
+        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), ByPart, properties: properties ?? []);
         using (DataFrame rows = DataFrame.From<Row>([new(1, "a", 1.5), new(2, "a", null), new(3, "a", 7), new(4, "b", -1)])) rows.WriteIceberg(table);
         return table;
     }
@@ -224,7 +224,7 @@ public class IcebergUpdateMergeTests
     {
         using var dir = new TempDirectory("iceberg-merge-");
         string table = Path.Combine(dir.Path, "t");
-        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), ByPart, new Dictionary<string, string>());
+        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), ByPart, properties: new Dictionary<string, string>());
         using (DataFrame rows = DataFrame.FromColumns(new { id = new long?[] { 1, null }, part = new[] { "a", "a" }, x = new double?[] { 1, 2 } })) rows.WriteIceberg(table);
         using DataFrame source = DataFrame.FromColumns(new { id = new long?[] { null }, part = new[] { "a" }, x = new double?[] { 3 } });
 
@@ -245,7 +245,7 @@ public class IcebergUpdateMergeTests
         Assert.Equal(snapshots, Metadata(table).Snapshots.Count);
 
         string empty = Path.Combine(dir.Path, "e");
-        Iceberg.CreateTable(empty, PolarsSchema.From<Row>(), ByPart, new Dictionary<string, string>());
+        Iceberg.CreateTable(empty, PolarsSchema.From<Row>(), ByPart, properties: new Dictionary<string, string>());
         using (DataFrame source = DataFrame.From<Row>([new(1, "a", 1)])) source.MergeIceberg(empty, ["id"]).Execute();
         Assert.Equal(["1:a:1"], Rows(empty));
         Assert.Equal("append", Summary(empty)["operation"]);

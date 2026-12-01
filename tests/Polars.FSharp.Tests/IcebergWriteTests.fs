@@ -448,3 +448,45 @@ let ``A uuid column takes text, and struct fields are taken by name`` () =
     Assert.Equal<int option list>([ None; Some 7 ], hex.["a"].ToArray<int option>() |> List.ofArray)
     use bad = DataFrame.ofRecords [ { id = 3L; u = "nope" } ]
     Assert.StartsWith("The column 'u' has the value 'nope', which is not a UUID", (Assert.Throws<IcebergException>(fun () -> bad.WriteIceberg(table))).Message)
+
+[<Fact>]
+let ``A table made with a sort order writes its rows sorted, and the order changes and leaves through the catalog too`` () =
+    use dir = new TempDirectory("iceberg-fs-sort-")
+    let table = dir.Path
+    use schema = PolarsSchema.FromRecord<Reading>()
+    Iceberg.CreateTable(table, schema, sortOrder = [ IcebergSortField.Desc "Region"; IcebergSortField.Asc("Ts", IcebergTransform.Hour) ])
+    let detail = Iceberg.Detail table
+    Assert.Equal<string list>([ "Region DESC NULLS LAST"; "hours(Ts) ASC NULLS FIRST" ], detail.SortOrder |> List.map string)
+    use rows = frame [ reading 5L "eu"; reading 2L "us"; reading 9L "ap"; reading 1L "us"; reading 3L "eu" ]
+    rows.WriteIceberg table
+    let file = Directory.GetFiles(Path.Combine(table, "data"), "*.parquet") |> Array.exactlyOne
+    use written = DataFrame.ReadParquet file
+    Assert.Equal<(string * int64) list>([ "us", 1L; "us", 2L; "eu", 3L; "eu", 5L; "ap", 9L ],
+        written.ToRecords<Reading>() |> Seq.map (fun r -> r.Region, r.Id) |> List.ofSeq)
+
+    Iceberg.RemoveSortOrder table
+    Assert.Empty((Iceberg.Detail table).SortOrder)
+    Iceberg.SetSortOrder(table, [ IcebergSortField.Desc("Region", IcebergTransform.Truncate 1, nullsFirst = true) ])
+    Assert.Equal<string list>([ "truncate(1, Region) DESC NULLS FIRST" ], (Iceberg.Detail table).SortOrder |> List.map string)
+    Assert.Throws<ArgumentException>(fun () -> IcebergSortField.Asc("Id", IcebergTransform.Bucket 4) |> ignore) |> ignore
+    Assert.Throws<ArgumentException>(fun () -> IcebergChange.SetSortOrder [] |> ignore) |> ignore
+    Assert.Throws<IcebergException>(fun () -> Iceberg.SetSortOrder(table, [ IcebergSortField.Asc("Day", IcebergTransform.Hour) ])) |> ignore
+
+    // Through a catalog: the order sent as Java sends it.
+    use catalog' = new FakeCatalog(Map [ "t", table ], None)
+    use catalog = new IcebergRestCatalog(catalog'.Root)
+    catalog.SetSortOrder([| "ns" |], "t", [ IcebergSortField.Asc "Id" ])
+    let commit = catalog'.Bodies("POST", "/v1/namespaces/ns/tables/t") |> List.exactlyOne
+    let added = (update commit "add-sort-order").GetProperty("sort-order")
+    Assert.Equal(3, added.GetProperty("order-id").GetInt32())
+    Assert.Equal("asc", added.GetProperty("fields").[0].GetProperty("direction").GetString())
+    Assert.Equal(-1, (update commit "set-default-sort-order").GetProperty("sort-order-id").GetInt32())
+    let required = commit.RootElement.GetProperty("requirements").EnumerateArray() |> Seq.map (fun r -> r.GetProperty("type").GetString()) |> List.ofSeq
+    Assert.Contains("assert-default-sort-order-id", required)
+    use seedDir = new TempDirectory("iceberg-fs-rest-seed-")
+    Iceberg.CreateTable(seedDir.Path, schema)
+    use creator' = new FakeCatalog(Map.empty, Some seedDir.Path)
+    use creator = new IcebergRestCatalog(creator'.Root)
+    creator.CreateTable([| "ns" |], "n", schema, sortOrder = [ IcebergSortField.Asc("Day", IcebergTransform.Month) ])
+    let order = (creator'.Bodies("POST", "/v1/namespaces/ns/tables") |> List.exactlyOne).RootElement.GetProperty("write-order")
+    Assert.Equal((1, "month"), (order.GetProperty("order-id").GetInt32(), order.GetProperty("fields").[0].GetProperty("transform").GetString()))

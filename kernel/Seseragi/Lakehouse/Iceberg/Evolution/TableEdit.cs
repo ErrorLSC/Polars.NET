@@ -3,7 +3,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Evolution;
 
 /// <summary>
-/// A change to a table's schema, partition spec or properties, as Spark's <c>ALTER TABLE</c> statements make them. A
+/// A change to a table's schema, partition spec, sort order or properties, as Spark's <c>ALTER TABLE</c> statements make them. A
 /// column is named by its dotted path through structs, a list's element as <c>element</c> and a map's key and value as
 /// <c>key</c> and <c>value</c> (<c>l.element.p</c>, <c>m.value.q</c>), exactly (names compare with regard to case).
 /// </summary>
@@ -47,6 +47,12 @@ internal abstract record TableEdit
 
     /// <summary>Replaces a partition field by another (dropped, then added).</summary>
     public sealed record ReplacePartitionField(string Name, string Column, Transform Transform, string? NewName = null) : TableEdit;
+
+    /// <summary>
+    /// Makes the table's sort order one of <paramref name="Fields"/> (Spark's <c>WRITE ORDERED BY</c>; none: unsorted, its
+    /// <c>WRITE UNORDERED</c>): the table's order that sorts alike made default again, else a new order.
+    /// </summary>
+    public sealed record SetSortOrder(IReadOnlyList<Writing.NewSortField> Fields) : TableEdit;
 
     /// <summary>Sets table properties.</summary>
     public sealed record SetProperties(IReadOnlyDictionary<string, string> Properties) : TableEdit;

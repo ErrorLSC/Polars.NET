@@ -57,7 +57,7 @@ public class IcebergCompactionTests
     private static string Table(TempDirectory dir)
     {
         string table = Path.Combine(dir.Path, "t");
-        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("part")], new Dictionary<string, string>
+        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("part")], properties: new Dictionary<string, string>
         {
             ["write.delete.mode"] = "merge-on-read", ["commit.retry.min-wait-ms"] = "1", ["commit.retry.max-wait-ms"] = "2",
         });

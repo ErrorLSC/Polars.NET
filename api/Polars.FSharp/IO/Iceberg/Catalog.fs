@@ -113,6 +113,77 @@ type IcebergPartitionField =
             | _ -> IcebergTransform.Unknown
         { Column = info.Column; Transform = transform; Name = info.Name }
 
+/// <summary>
+/// A field of an Iceberg sort order: a source column (dotted for a struct's field), a transform of it (Identity, Truncate,
+/// Year, Month, Day or Hour), the direction and where nulls go. Made with Asc or Desc; nulls come first in ascending order
+/// and last in descending order unless told otherwise (Iceberg's defaults). Rows are sorted by the transform's value, then
+/// by the next field.
+/// </summary>
+type IcebergSortField =
+    { /// <summary>The source column, dotted for a nested one.</summary>
+      Column: string
+      /// <summary>The transform (a table another writer sorted by a bucket shows Bucket in its detail).</summary>
+      Transform: IcebergTransform
+      /// <summary>Whether the values sort in descending order.</summary>
+      Descending: bool
+      /// <summary>Whether nulls come before the values.</summary>
+      NullsFirst: bool }
+
+    static member private Make(column: string, transform: IcebergTransform, descending: bool, nullsFirst: bool) =
+        if String.IsNullOrWhiteSpace column then invalidArg (nameof column) "The source column is required."
+        match transform with
+        | IcebergTransform.Truncate w when w <= 0 ->
+            raise (ArgumentOutOfRangeException(nameof transform, w, "A truncate transform needs a positive width."))
+        | IcebergTransform.Bucket _ ->
+            invalidArg (nameof transform) ($"A table is not sorted by a bucket of '{column}': rows are sorted by the engine, which has no expression for "
+                                           + "Iceberg's bucket hash. Sort by the column itself, or by Truncate or a time transform of it.")
+        | IcebergTransform.Void | IcebergTransform.Unknown ->
+            invalidArg (nameof transform) $"{transform} is not a sort transform: use Identity, Truncate, Year, Month, Day or Hour."
+        | _ -> ()
+        { Column = column; Transform = transform; Descending = descending; NullsFirst = nullsFirst }
+
+    /// <summary>Sorts by a column (or a transform of it, the value itself when omitted) in ascending order, nulls first unless nullsFirst is false.</summary>
+    static member Asc(column: string, ?transform: IcebergTransform, ?nullsFirst: bool) =
+        IcebergSortField.Make(column, defaultArg transform IcebergTransform.Identity, false, defaultArg nullsFirst true)
+
+    /// <summary>Sorts by a column (or a transform of it, the value itself when omitted) in descending order, nulls last unless nullsFirst is true.</summary>
+    static member Desc(column: string, ?transform: IcebergTransform, ?nullsFirst: bool) =
+        IcebergSortField.Make(column, defaultArg transform IcebergTransform.Identity, true, defaultArg nullsFirst false)
+
+    /// <summary>The field as Spark's WRITE ORDERED BY writes it: <c>days(ts) DESC NULLS LAST</c>, <c>truncate(4, name) ASC NULLS FIRST</c>.</summary>
+    override this.ToString() =
+        let term =
+            match this.Transform with
+            | IcebergTransform.Identity -> this.Column
+            | IcebergTransform.Bucket n -> $"bucket({n}, {this.Column})"
+            | IcebergTransform.Truncate w -> $"truncate({w}, {this.Column})"
+            | IcebergTransform.Year -> $"years({this.Column})"
+            | IcebergTransform.Month -> $"months({this.Column})"
+            | IcebergTransform.Day -> $"days({this.Column})"
+            | IcebergTransform.Hour -> $"hours({this.Column})"
+            | t -> $"{(string t).ToLowerInvariant()}({this.Column})"
+        term + (if this.Descending then " DESC" else " ASC") + (if this.NullsFirst then " NULLS FIRST" else " NULLS LAST")
+
+    member internal this.Kernel =
+        let transform =
+            match this.Transform with
+            | IcebergTransform.Identity -> "identity"
+            | IcebergTransform.Bucket n -> $"bucket[{n}]"
+            | IcebergTransform.Truncate w -> $"truncate[{w}]"
+            | IcebergTransform.Year -> "year"
+            | IcebergTransform.Month -> "month"
+            | IcebergTransform.Day -> "day"
+            | IcebergTransform.Hour -> "hour"
+            | t -> invalidArg "sortOrder" $"{t} is not a sort transform: use Identity, Truncate, Year, Month, Day or Hour."
+        IcebergKernelSortField(this.Column, transform, this.Descending, this.NullsFirst)
+
+    static member internal Kernels(fields: IcebergSortField seq option) =
+        fields |> Option.map (Seq.map _.Kernel >> Array.ofSeq) |> Option.defaultValue [||]
+
+    static member internal Of(info: IcebergSortInfo) =
+        let partition = IcebergPartitionField.Of(IcebergPartitionInfo(info.Column, info.Transform, info.Parameter, ""))
+        { Column = info.Column; Transform = partition.Transform; Descending = info.Descending; NullsFirst = info.NullsFirst }
+
 /// <summary>A column Iceberg.AddColumns adds (optional: Iceberg adds no required column).</summary>
 /// <param name="column">Its name; dotted to add it to a struct column (address.zip), through a list's element as element and a
 /// map's value as value (items.element.price).</param>
@@ -133,7 +204,7 @@ type IcebergNewColumn(column: string, dataType: DataType, ?comment: string, ?aft
     member _.First = defaultArg first false
 
 /// <summary>
-/// A change to an Iceberg table's schema, partitioning or properties, for Iceberg.AlterTable: made by the static members, each
+/// A change to an Iceberg table's schema, partitioning, sort order or properties, for Iceberg.AlterTable: made by the static members, each
 /// as Spark's ALTER TABLE statement of its name makes it. A column is named by its dotted path (address.zip; a list's element
 /// as element, a map's key and value as key and value), exactly: names compare with regard to case.
 /// </summary>
@@ -202,6 +273,19 @@ type IcebergChange private (alteration: IcebergAlteration, text: string) =
         IcebergChange(IcebergAlter.ReplacePartitionField(name, field.Column, field.SpecTransform, IcebergChange.Named field),
             $"REPLACE PARTITION FIELD {name} WITH {field}")
 
+    /// <summary>
+    /// Sorts the table by the fields (WRITE ORDERED BY): every data file written from then on is sorted by them (writes,
+    /// row-level changes and Iceberg.RewriteDataFiles, which rewrites the files written in another order). An order the table
+    /// had before is made its order again, else a new one is added.
+    /// </summary>
+    static member SetSortOrder(fields: IcebergSortField seq) =
+        let all = Array.ofSeq fields
+        if all.Length = 0 then invalidArg (nameof fields) "A sort order needs a field; to leave the table unsorted, use RemoveSortOrder."
+        IcebergChange(IcebergAlter.SetSortOrder(all |> Array.map _.Kernel), "WRITE ORDERED BY " + String.Join(", ", all |> Array.map string))
+
+    /// <summary>Leaves the table unsorted (WRITE UNORDERED): data files written from then on keep the rows' order.</summary>
+    static member RemoveSortOrder() = IcebergChange(IcebergAlter.SetSortOrder(Array.empty), "WRITE UNORDERED")
+
     /// <summary>Sets table properties (SET TBLPROPERTIES); format-version and the properties Iceberg keeps itself are refused.</summary>
     static member SetTableProperties(properties: Map<string, string>) =
         IcebergChange(IcebergAlter.SetProperties(Collections.Generic.Dictionary<string, string>(properties)), "SET TBLPROPERTIES")
@@ -265,6 +349,8 @@ type IcebergTableDetail =
       SnapshotCount: int
       /// <summary>Its current (default) partition spec; empty for an unpartitioned table.</summary>
       PartitionBy: IcebergPartitionField list
+      /// <summary>Its current (default) sort order; empty for an unsorted table.</summary>
+      SortOrder: IcebergSortField list
       /// <summary>The data files of the current snapshot, as its summary tells (total-data-files).</summary>
       NumFiles: int64 option
       /// <summary>The total size of the current snapshot's files, delete files included (total-files-size).</summary>
@@ -282,6 +368,7 @@ type IcebergTableDetail =
         { Format = "iceberg"; Id = Option.ofObj d.Id; Location = d.Location; MetadataLocation = Option.ofObj d.MetadataLocation
           FormatVersion = d.FormatVersion; LastModified = d.LastModified; CurrentSnapshotId = Option.ofNullable d.CurrentSnapshotId
           SnapshotCount = d.SnapshotCount; PartitionBy = d.PartitionBy |> Seq.map IcebergPartitionField.Of |> List.ofSeq
+          SortOrder = d.SortOrder |> Seq.map IcebergSortField.Of |> List.ofSeq
           NumFiles = Option.ofNullable d.NumFiles; SizeInBytes = Option.ofNullable d.SizeInBytes; NumRecords = Option.ofNullable d.NumRecords
           Properties = d.Properties |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq
           Branches = List.ofSeq d.Branches; Tags = List.ofSeq d.Tags }
@@ -321,13 +408,15 @@ type Iceberg =
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="schema">The columns of the table.</param>
     /// <param name="partitionBy">The partition fields, in order (see the static members of IcebergPartitionField); none when omitted.</param>
+    /// <param name="sortOrder">The sort order's fields, in order (IcebergSortField.Asc, IcebergSortField.Desc); unsorted when omitted. The rows
+    /// written into a sorted table are sorted by it.</param>
     /// <param name="properties">Table properties; <c>write.parquet.compression-codec</c> is <c>zstd</c> unless given, as
     /// Iceberg's Java library sets it.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
-    static member CreateTable(location: string, schema: PolarsSchema, ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>,
-        ?cloudOptions: CloudOptions) : unit =
-        Iceberg.CreateTableCore(false, CancellationToken.None, location, schema, ?partitionBy = partitionBy, ?properties = properties,
-            ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+    static member CreateTable(location: string, schema: PolarsSchema, ?partitionBy: IcebergPartitionField seq, ?sortOrder: IcebergSortField seq,
+        ?properties: Map<string, string>, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.CreateTableCore(false, CancellationToken.None, location, schema, ?partitionBy = partitionBy, ?sortOrder = sortOrder,
+            ?properties = properties, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
     /// <summary>
     /// Creates an empty Apache Iceberg table (format version 2, without snapshots) at a path, as Iceberg's Hadoop tables
@@ -341,22 +430,25 @@ type Iceberg =
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="schema">The columns of the table.</param>
     /// <param name="partitionBy">The partition fields, in order (see the static members of IcebergPartitionField); none when omitted.</param>
+    /// <param name="sortOrder">The sort order's fields, in order (IcebergSortField.Asc, IcebergSortField.Desc); unsorted when omitted. The rows
+    /// written into a sorted table are sorted by it.</param>
     /// <param name="properties">Table properties; <c>write.parquet.compression-codec</c> is <c>zstd</c> unless given, as
     /// Iceberg's Java library sets it.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <param name="cancellationToken">Cancels the operation until its request (or commit) is sent; a commit sent is not cancelled.</param>
-    static member CreateTableAsync(location: string, schema: PolarsSchema, ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>,
-        ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+    static member CreateTableAsync(location: string, schema: PolarsSchema, ?partitionBy: IcebergPartitionField seq, ?sortOrder: IcebergSortField seq,
+        ?properties: Map<string, string>, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
         Iceberg.CreateTableCore(true, defaultArg cancellationToken CancellationToken.None, location, schema, ?partitionBy = partitionBy,
-            ?properties = properties, ?cloudOptions = cloudOptions)
+            ?sortOrder = sortOrder, ?properties = properties, ?cloudOptions = cloudOptions)
 
     static member internal CreateTableCore(async: bool, cancellationToken: CancellationToken, location: string, schema: PolarsSchema,
-        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?cloudOptions: CloudOptions) : Task<unit> =
+        ?partitionBy: IcebergPartitionField seq, ?sortOrder: IcebergSortField seq, ?properties: Map<string, string>, ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             if isNull (box schema) then nullArg (nameof schema)
             let columns, transforms, names = IcebergWriteArgs.partitioning partitionBy
             let! __r1 = IcebergKernelWrite.CreateTableAsync(
-                            location, schema.Handle, columns, transforms, names, IcebergWriteArgs.dictionary properties, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+                            location, schema.Handle, columns, transforms, names, IcebergSortField.Kernels sortOrder, IcebergWriteArgs.dictionary properties,
+                            CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
             return __r1
         }
 
@@ -544,6 +636,22 @@ type Iceberg =
     /// <summary>Replaces a partition field by another (IcebergChange.ReplacePartitionField); see AlterTable.</summary>
     static member ReplacePartitionFieldAsync(location: string, name: string, field: IcebergPartitionField, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
         Iceberg.AlterTableAsync(location, [ IcebergChange.ReplacePartitionField(name, field) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Sorts the table by the fields (IcebergChange.SetSortOrder); see AlterTable.</summary>
+    static member SetSortOrder(location: string, fields: IcebergSortField seq, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.SetSortOrder fields ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Sorts the table by the fields (IcebergChange.SetSortOrder); see AlterTable.</summary>
+    static member SetSortOrderAsync(location: string, fields: IcebergSortField seq, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.SetSortOrder fields ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Leaves the table unsorted (IcebergChange.RemoveSortOrder); see AlterTable.</summary>
+    static member RemoveSortOrder(location: string, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.RemoveSortOrder() ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Leaves the table unsorted (IcebergChange.RemoveSortOrder); see AlterTable.</summary>
+    static member RemoveSortOrderAsync(location: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.RemoveSortOrder() ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
 
     /// <summary>Sets table properties (IcebergChange.SetTableProperties); see AlterTable.</summary>
     static member SetTableProperties(location: string, properties: Map<string, string>, ?cloudOptions: CloudOptions) : unit =
@@ -1017,12 +1125,13 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// <param name="table">The table's name.</param>
     /// <param name="schema">The columns of the table.</param>
     /// <param name="partitionBy">The partition fields, in order; none when omitted.</param>
+    /// <param name="sortOrder">The sort order's fields, in order; unsorted when omitted.</param>
     /// <param name="properties">Table properties.</param>
     /// <param name="location">Where the table is kept; the catalog's choice when omitted.</param>
-    member this.CreateTable(ns: string array, table: string, schema: PolarsSchema, ?partitionBy: IcebergPartitionField seq, ?properties: Map<string,
-        string>, ?location: string) : unit =
-        this.CreateTableCore(false, CancellationToken.None, ns, table, schema, ?partitionBy = partitionBy, ?properties = properties,
-            ?location = location).GetAwaiter().GetResult()
+    member this.CreateTable(ns: string array, table: string, schema: PolarsSchema, ?partitionBy: IcebergPartitionField seq,
+        ?sortOrder: IcebergSortField seq, ?properties: Map<string, string>, ?location: string) : unit =
+        this.CreateTableCore(false, CancellationToken.None, ns, table, schema, ?partitionBy = partitionBy, ?sortOrder = sortOrder,
+            ?properties = properties, ?location = location).GetAwaiter().GetResult()
 
     /// <summary>
     /// Creates an empty table in the catalog (format version 2), with columns typed as Iceberg.CreateTable types them; the
@@ -1032,20 +1141,22 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// <param name="table">The table's name.</param>
     /// <param name="schema">The columns of the table.</param>
     /// <param name="partitionBy">The partition fields, in order; none when omitted.</param>
+    /// <param name="sortOrder">The sort order's fields, in order; unsorted when omitted.</param>
     /// <param name="properties">Table properties.</param>
     /// <param name="location">Where the table is kept; the catalog's choice when omitted.</param>
     /// <param name="cancellationToken">Cancels the operation until its request (or commit) is sent; a commit sent is not cancelled.</param>
     member this.CreateTableAsync(ns: string array, table: string, schema: PolarsSchema, ?partitionBy: IcebergPartitionField seq,
-        ?properties: Map<string, string>, ?location: string, ?cancellationToken: CancellationToken) =
+        ?sortOrder: IcebergSortField seq, ?properties: Map<string, string>, ?location: string, ?cancellationToken: CancellationToken) =
         this.CreateTableCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, schema, ?partitionBy = partitionBy,
-            ?properties = properties, ?location = location)
+            ?sortOrder = sortOrder, ?properties = properties, ?location = location)
 
     member internal this.CreateTableCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string, schema: PolarsSchema,
-        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?location: string) : Task<unit> =
+        ?partitionBy: IcebergPartitionField seq, ?sortOrder: IcebergSortField seq, ?properties: Map<string, string>, ?location: string) : Task<unit> =
         task {
             if isNull (box schema) then nullArg (nameof schema)
             let columns, transforms, names = IcebergWriteArgs.partitioning partitionBy
-            let! __r1 = handle.CreateTableAsync(ns, table, schema.Handle, columns, transforms, names, dictionary properties, Option.toObj location,
+            let! __r1 = handle.CreateTableAsync(ns, table, schema.Handle, columns, transforms, names, IcebergSortField.Kernels sortOrder,
+                dictionary properties, Option.toObj location,
                 async = async, cancellationToken = cancellationToken)
             return __r1
         }
@@ -1275,6 +1386,22 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// <summary>Replaces a partition field by another (IcebergChange.ReplacePartitionField); of a table of the catalog; see AlterTable.</summary>
     member this.ReplacePartitionFieldAsync(ns: string array, table: string, name: string, field: IcebergPartitionField, ?cancellationToken: CancellationToken) =
         this.AlterTableAsync(ns, table, [ IcebergChange.ReplacePartitionField(name, field) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Sorts a table of the catalog by the fields (IcebergChange.SetSortOrder); see AlterTable.</summary>
+    member this.SetSortOrder(ns: string array, table: string, fields: IcebergSortField seq) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.SetSortOrder fields ])
+
+    /// <summary>Sorts a table of the catalog by the fields (IcebergChange.SetSortOrder); see AlterTable.</summary>
+    member this.SetSortOrderAsync(ns: string array, table: string, fields: IcebergSortField seq, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.SetSortOrder fields ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Leaves a table of the catalog unsorted (IcebergChange.RemoveSortOrder); see AlterTable.</summary>
+    member this.RemoveSortOrder(ns: string array, table: string) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.RemoveSortOrder() ])
+
+    /// <summary>Leaves a table of the catalog unsorted (IcebergChange.RemoveSortOrder); see AlterTable.</summary>
+    member this.RemoveSortOrderAsync(ns: string array, table: string, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.RemoveSortOrder() ], ?cancellationToken = cancellationToken)
 
     /// <summary>Sets table properties (IcebergChange.SetTableProperties); of a table of the catalog; see AlterTable.</summary>
     member this.SetTableProperties(ns: string array, table: string, properties: Map<string, string>) : unit =

@@ -17,10 +17,18 @@ namespace Polars.NET.Core.Iceberg;
 /// <param name="Name">The partition field's name.</param>
 public sealed record IcebergPartitionInfo(string Column, string Transform, int? Parameter, string Name);
 
+/// <summary>A field of a table's sort order.</summary>
+/// <param name="Column">The source column, dotted for a nested one (<c>&lt;field N&gt;</c> for a column the current schema no longer has).</param>
+/// <param name="Transform">The transform's kind: identity, bucket, truncate, year, month, day, hour, void, or unknown.</param>
+/// <param name="Parameter">A bucket's count or a truncation's width; null for the other transforms.</param>
+/// <param name="Descending">Whether the values sort in descending order.</param>
+/// <param name="NullsFirst">Whether nulls come first.</param>
+public sealed record IcebergSortInfo(string Column, string Transform, int? Parameter, bool Descending, bool NullsFirst);
+
 /// <summary>What a table's metadata tells about it (see the APIs' <c>IcebergTableDetail</c>).</summary>
 public sealed record IcebergDetailInfo(
     string? Id, string Location, string? MetadataLocation, int FormatVersion, DateTimeOffset LastModified, long? CurrentSnapshotId,
-    int SnapshotCount, IReadOnlyList<IcebergPartitionInfo> PartitionBy, long? NumFiles, long? SizeInBytes, long? NumRecords,
+    int SnapshotCount, IReadOnlyList<IcebergPartitionInfo> PartitionBy, IReadOnlyList<IcebergSortInfo> SortOrder, long? NumFiles, long? SizeInBytes, long? NumRecords,
     IReadOnlyDictionary<string, string> Properties, IReadOnlyList<string> Branches, IReadOnlyList<string> Tags);
 
 /// <summary>The detail of an Iceberg table: at a path, or as a catalog loads it.</summary>
@@ -132,12 +140,17 @@ public static class IcebergKernelDetail
             f.Transform.Kind.ToString().ToLowerInvariant(),
             f.Transform.Kind is TransformKind.Bucket or TransformKind.Truncate ? f.Transform.Parameter : null,
             f.Name))];
+        IcebergSortInfo[] sortOrder = [.. Kaminari.Seseragi.Lakehouse.Iceberg.Writing.SortOrders.Default(metadata).Fields.Select(f => new IcebergSortInfo(
+            string.Join(',', f.SourceIds.Select(id => schema.PathOf(id) ?? $"<field {id}>")),
+            f.Transform.Kind.ToString().ToLowerInvariant(),
+            f.Transform.Kind is TransformKind.Bucket or TransformKind.Truncate ? f.Transform.Parameter : null,
+            f.Descending, f.NullsFirst))];
         Snapshot? current = metadata.CurrentSnapshotId is long id ? metadata.Snapshots.FirstOrDefault(s => s.SnapshotId == id) : null;
         string[] branches = [.. metadata.Refs.Values.Where(r => !r.IsTag).Select(r => r.Name).Order(StringComparer.Ordinal)];
         string[] tags = [.. metadata.Refs.Values.Where(r => r.IsTag).Select(r => r.Name).Order(StringComparer.Ordinal)];
         return new IcebergDetailInfo(
             metadata.TableUuid, metadata.Location, metadataLocation, metadata.FormatVersion, DateTimeOffset.FromUnixTimeMilliseconds(metadata.LastUpdatedMs),
-            metadata.CurrentSnapshotId, metadata.Snapshots.Count, partitionBy,
+            metadata.CurrentSnapshotId, metadata.Snapshots.Count, partitionBy, sortOrder,
             Total(current, "total-data-files"), Total(current, "total-files-size"), Total(current, "total-records"),
             metadata.Properties, branches, tags);
 

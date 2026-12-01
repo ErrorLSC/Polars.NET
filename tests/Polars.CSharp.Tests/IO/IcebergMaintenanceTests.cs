@@ -31,7 +31,7 @@ public class IcebergMaintenanceTests
     private static string Table(TempDirectory dir, Dictionary<string, string> properties = null)
     {
         string table = Path.Combine(dir.Path, "t");
-        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("part")], properties ?? []);
+        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("part")], properties: properties ?? []);
         using (DataFrame rows = DataFrame.From<Row>([new(1, "a"), new(2, "b")])) rows.WriteIceberg(table);
         using (DataFrame rows = DataFrame.From<Row>([new(3, "a")])) rows.WriteIceberg(table);
         using (DataFrame rows = DataFrame.From<Row>([new(4, "a")])) rows.WriteIceberg(table, IcebergSaveMode.Overwrite, overwriteWhere: Col("part") == "a");
@@ -78,7 +78,7 @@ public class IcebergMaintenanceTests
         using var dir = new TempDirectory("iceberg-maintenance-");
         string table = Path.Combine(dir.Path, "t");
         Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("part")],
-            new Dictionary<string, string> { ["write.delete.mode"] = "merge-on-read" });
+            properties: new Dictionary<string, string> { ["write.delete.mode"] = "merge-on-read" });
         using (DataFrame rows = DataFrame.From<Row>([new(1, "a"), new(2, "a"), new(3, "b"), new(4, "b")])) rows.WriteIceberg(table);
         // One delete manifest of two delete files (one per data file), then a delete that replaces part a's: the manifest
         // is written again with part b's delete file kept.
