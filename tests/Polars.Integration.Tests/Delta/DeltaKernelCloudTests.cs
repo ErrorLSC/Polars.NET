@@ -160,7 +160,7 @@ public class DeltaKernelCloudTests(MinioFixture minio) : IClassFixture<MinioFixt
                 await rows.WriteIcebergAsync(iceberg, cloudOptions: options);
                 await Polars.CSharp.Iceberg.DeleteAsync(iceberg, Polars.CSharp.Polars.Col("id") == 1L, options);
                 await Polars.CSharp.Iceberg.UpdateAsync(iceberg, Polars.CSharp.Polars.Col("part") == "a", set, options);
-                await merged.MergeIceberg(iceberg, ["id"], options).ExecuteAsync();
+                await merged.MergeIceberg(iceberg, ["id"], cloudOptions: options).ExecuteAsync();
             }
             else
             {
@@ -173,7 +173,7 @@ public class DeltaKernelCloudTests(MinioFixture minio) : IClassFixture<MinioFixt
                 rows.WriteIceberg(iceberg, cloudOptions: options);
                 Polars.CSharp.Iceberg.Delete(iceberg, Polars.CSharp.Polars.Col("id") == 1L, options);
                 Polars.CSharp.Iceberg.Update(iceberg, Polars.CSharp.Polars.Col("part") == "a", set, options);
-                merged.MergeIceberg(iceberg, ["id"], options).Execute();
+                merged.MergeIceberg(iceberg, ["id"], cloudOptions: options).Execute();
             }
             using (LazyFrame scan = await LazyFrame.ScanDeltaAsync(delta, cloudOptions: options))
             using (DataFrame read = scan.Collect())

@@ -41,6 +41,9 @@ internal abstract class SnapshotOperation
     /// <summary>What the snapshot changes, as the producer commits it, for the table as <paramref name="m"/> describes it.</summary>
     internal abstract SnapshotChange Change(TableMetadata m);
 
+    /// <summary>A schema change committed with the snapshot (a write that evolves the schema); null: none.</summary>
+    public TableChange? SchemaChange { get; init; }
+
     /// <summary>Commits the operation to <paramref name="target"/>; see <see cref="SnapshotProducer.Commit(ICommitTarget, IWritableFileSystem, TableLocations, SnapshotChange)"/>.</summary>
     /// <param name="target">The table, as the operation was made on.</param>
     /// <param name="files">The storage of the table's files, rooted at <see cref="TableLocations.Root"/>.</param>
@@ -48,12 +51,12 @@ internal abstract class SnapshotOperation
     /// <exception cref="IcebergCommitConflictException">Another writer's commit conflicts with the operation: it is to be
     /// made again on the table as it is now.</exception>
     public Snapshot Commit(ICommitTarget target, IWritableFileSystem files, TableLocations locations) =>
-        SnapshotProducer.Commit(target, files, locations, Change(target.Metadata));
+        SnapshotProducer.Commit(target, files, locations, Change(target.Metadata) with { SchemaChange = SchemaChange });
 
     /// <inheritdoc cref="Commit"/>
     public ValueTask<Snapshot> CommitAsync(ICommitTarget target, IWritableFileSystem files, TableLocations locations, bool async,
         CancellationToken cancellationToken) =>
-        SnapshotProducer.CommitAsync(target, files, locations, Change(target.Metadata), async, cancellationToken);
+        SnapshotProducer.CommitAsync(target, files, locations, Change(target.Metadata) with { SchemaChange = SchemaChange }, async, cancellationToken);
 
     /// <summary>
     /// With serializable isolation, whether a data file another writer added may hold a row the operation is for, by the

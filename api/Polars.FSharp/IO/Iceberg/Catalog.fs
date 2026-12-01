@@ -113,6 +113,103 @@ type IcebergPartitionField =
             | _ -> IcebergTransform.Unknown
         { Column = info.Column; Transform = transform; Name = info.Name }
 
+/// <summary>A column Iceberg.AddColumns adds (optional: Iceberg adds no required column).</summary>
+/// <param name="column">Its name; dotted to add it to a struct column (address.zip), through a list's element as element and a
+/// map's value as value (items.element.price).</param>
+/// <param name="dataType">Its type (nested fields inside it are optional too).</param>
+/// <param name="comment">Its comment.</param>
+/// <param name="after">The column of the same struct it comes after (its name only); omitted for the end (or first, with first).</param>
+/// <param name="first">Whether it comes first in its struct.</param>
+type IcebergNewColumn(column: string, dataType: DataType, ?comment: string, ?after: string, ?first: bool) =
+    /// <summary>The column.</summary>
+    member _.Column = column
+    /// <summary>Its type.</summary>
+    member _.DataType = dataType
+    /// <summary>Its comment, or null.</summary>
+    member _.Comment = Option.toObj comment
+    /// <summary>The column it comes after, or null.</summary>
+    member _.After = Option.toObj after
+    /// <summary>Whether it comes first.</summary>
+    member _.First = defaultArg first false
+
+/// <summary>
+/// A change to an Iceberg table's schema, partitioning or properties, for Iceberg.AlterTable: made by the static members, each
+/// as Spark's ALTER TABLE statement of its name makes it. A column is named by its dotted path (address.zip; a list's element
+/// as element, a map's key and value as key and value), exactly: names compare with regard to case.
+/// </summary>
+[<Sealed>]
+type IcebergChange private (alteration: IcebergAlteration, text: string) =
+    member internal _.Alteration = alteration
+    /// <summary>What the change does, as Spark's statement would say it.</summary>
+    override _.ToString() = text
+
+    static member private Named(field: IcebergPartitionField) =
+        let suffix =
+            match field.Transform with
+            | IcebergTransform.Bucket _ -> "_bucket"
+            | IcebergTransform.Truncate _ -> "_trunc"
+            | IcebergTransform.Year -> "_year"
+            | IcebergTransform.Month -> "_month"
+            | IcebergTransform.Day -> "_day"
+            | IcebergTransform.Hour -> "_hour"
+            | _ -> ""
+        IcebergAlter.FieldName(field.Name, field.Column + suffix)
+
+    /// <summary>Adds an optional column (ADD COLUMN); rows already written read null for it. Refused when its struct has a column of the name, or one differing only by case.</summary>
+    static member AddColumn(column: string, dataType: DataType, ?comment: string, ?after: string, ?first: bool) =
+        use handle = dataType.CreateHandle()
+        IcebergChange(IcebergAlter.AddColumn(column, handle, Option.toObj comment, Option.toObj after, defaultArg first false), $"ADD COLUMN {column}")
+
+    /// <summary>Renames a column (RENAME COLUMN); its data keeps its field id, nothing is rewritten.</summary>
+    static member RenameColumn(column: string, newName: string) =
+        IcebergChange(IcebergAlter.RenameColumn(column, newName), $"RENAME COLUMN {column} TO {newName}")
+
+    /// <summary>Drops a column (DROP COLUMN); refused for a source of the current partition spec and for identifier fields.</summary>
+    static member DropColumn(column: string, ?ifExists: bool) =
+        IcebergChange(IcebergAlter.DropColumn(column, defaultArg ifExists false), $"DROP COLUMN {column}")
+
+    /// <summary>Widens a column's type (ALTER COLUMN … TYPE): int to long, float to double, a decimal's precision (its scale kept).</summary>
+    static member ChangeColumnType(column: string, dataType: DataType) =
+        use handle = dataType.CreateHandle()
+        IcebergChange(IcebergAlter.ChangeColumnType(column, handle), $"ALTER COLUMN {column} TYPE")
+
+    /// <summary>Makes a required column optional (ALTER COLUMN … DROP NOT NULL).</summary>
+    static member DropColumnNotNull(column: string) =
+        IcebergChange(IcebergAlter.DropColumnNotNull column, $"ALTER COLUMN {column} DROP NOT NULL")
+
+    /// <summary>Sets a column's comment (ALTER COLUMN … COMMENT).</summary>
+    static member SetColumnComment(column: string, comment: string) =
+        IcebergChange(IcebergAlter.SetColumnComment(column, comment), $"ALTER COLUMN {column} COMMENT '{comment}'")
+
+    /// <summary>Moves a column within its struct: after a column of it (its name only), or first when after is omitted.</summary>
+    static member MoveColumn(column: string, ?after: string) =
+        IcebergChange(IcebergAlter.MoveColumn(column, Option.toObj after), $"ALTER COLUMN {column} " + (match after with Some a -> $"AFTER {a}" | None -> "FIRST"))
+
+    /// <summary>
+    /// Partitions the table by a transform of a column too (ADD PARTITION FIELD): a new spec for the data written from then on.
+    /// Named as the field is named, or, with the name the field's static members give by default, as Spark names an added
+    /// field (id_bucket_16, name_trunc_4, ts_day).
+    /// </summary>
+    static member AddPartitionField(field: IcebergPartitionField) =
+        IcebergChange(IcebergAlter.AddPartitionField(field.Column, field.SpecTransform, IcebergChange.Named field), $"ADD PARTITION FIELD {field}")
+
+    /// <summary>Stops partitioning by a partition field (DROP PARTITION FIELD).</summary>
+    static member DropPartitionField(name: string) =
+        IcebergChange(IcebergAlter.DropPartitionField name, $"DROP PARTITION FIELD {name}")
+
+    /// <summary>Replaces a partition field by another (REPLACE PARTITION FIELD … WITH), named as AddPartitionField names it.</summary>
+    static member ReplacePartitionField(name: string, field: IcebergPartitionField) =
+        IcebergChange(IcebergAlter.ReplacePartitionField(name, field.Column, field.SpecTransform, IcebergChange.Named field),
+            $"REPLACE PARTITION FIELD {name} WITH {field}")
+
+    /// <summary>Sets table properties (SET TBLPROPERTIES); format-version and the properties Iceberg keeps itself are refused.</summary>
+    static member SetTableProperties(properties: Map<string, string>) =
+        IcebergChange(IcebergAlter.SetProperties(Collections.Generic.Dictionary<string, string>(properties)), "SET TBLPROPERTIES")
+
+    /// <summary>Removes table properties (UNSET TBLPROPERTIES); with ifExists, missing ones are passed over.</summary>
+    static member UnsetTableProperties(keys: string seq, ?ifExists: bool) =
+        IcebergChange(IcebergAlter.UnsetProperties(keys, defaultArg ifExists false), "UNSET TBLPROPERTIES")
+
 /// <summary>What an Iceberg write does with a table that is there already (one that is not is created).</summary>
 [<RequireQualifiedAccess>]
 type IcebergSaveMode =
@@ -338,6 +435,131 @@ type Iceberg =
             do! IcebergMaintenance.ExpireSnapshotsAsync(location, Option.toNullable olderThan, Option.toNullable retainLast, CloudOptions.ToCloudArgs cloudOptions,
                     async = async, cancellationToken = cancellationToken)
         }
+
+    /// <summary>
+    /// Changes an Apache Iceberg table's schema, partitioning or properties at a path, as Spark's ALTER TABLE statements do,
+    /// all in one commit: the changes apply one after another (each sees what the ones before it made: to swap two column
+    /// names, rename one through a third name), and either all take or none does; nothing is committed when they change
+    /// nothing. A changed schema or spec gets the next id (field ids are never reused; one equal to an earlier schema or
+    /// spec is made current again). Readers find columns by field id, so no data is rewritten. Format version 2 tables.
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="changes">The changes (IcebergChange), in order.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    static member AlterTable(location: string, changes: IcebergChange seq, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterCore(false, CancellationToken.None, location, changes, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+
+    /// <summary>Changes an Apache Iceberg table's schema, partitioning or properties at a path in one commit; see AlterTable.</summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="changes">The changes (IcebergChange), in order.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    static member AlterTableAsync(location: string, changes: IcebergChange seq, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterCore(true, defaultArg cancellationToken CancellationToken.None, location, changes, ?cloudOptions = cloudOptions)
+
+    static member internal AlterCore(async: bool, cancellationToken: CancellationToken, location: string, changes: IcebergChange seq,
+        ?cloudOptions: CloudOptions) : Task<unit> =
+        task {
+            if isNull (box changes) then nullArg (nameof changes)
+            let alterations = changes |> Seq.map (fun c -> if isNull (box c) then invalidArg (nameof changes) "A change is null." else c.Alteration) |> Seq.toArray
+            do! IcebergAlter.AlterTableAsync(location, alterations, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+        }
+
+    /// <summary>Adds columns (IcebergChange.AddColumn, each) in one commit; see AlterTable.</summary>
+    static member AddColumns(location: string, columns: IcebergNewColumn seq, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, columns |> Seq.map (fun c -> IcebergChange.AddColumn(c.Column, c.DataType, ?comment = Option.ofObj c.Comment, ?after = Option.ofObj c.After, first = c.First)), ?cloudOptions = cloudOptions)
+
+    /// <summary>Adds columns (IcebergChange.AddColumn, each) in one commit; see AlterTable.</summary>
+    static member AddColumnsAsync(location: string, columns: IcebergNewColumn seq, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, columns |> Seq.map (fun c -> IcebergChange.AddColumn(c.Column, c.DataType, ?comment = Option.ofObj c.Comment, ?after = Option.ofObj c.After, first = c.First)), ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Renames a column (IcebergChange.RenameColumn); see AlterTable.</summary>
+    static member RenameColumn(location: string, column: string, newName: string, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.RenameColumn(column, newName) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Renames a column (IcebergChange.RenameColumn); see AlterTable.</summary>
+    static member RenameColumnAsync(location: string, column: string, newName: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.RenameColumn(column, newName) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Drops columns (IcebergChange.DropColumn, each) in one commit; see AlterTable.</summary>
+    static member DropColumns(location: string, columns: string seq, ?ifExists: bool, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, columns |> Seq.map (fun c -> IcebergChange.DropColumn(c, ?ifExists = ifExists)), ?cloudOptions = cloudOptions)
+
+    /// <summary>Drops columns (IcebergChange.DropColumn, each) in one commit; see AlterTable.</summary>
+    static member DropColumnsAsync(location: string, columns: string seq, ?ifExists: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, columns |> Seq.map (fun c -> IcebergChange.DropColumn(c, ?ifExists = ifExists)), ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Widens a column's type (IcebergChange.ChangeColumnType); see AlterTable.</summary>
+    static member ChangeColumnType(location: string, column: string, dataType: DataType, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.ChangeColumnType(column, dataType) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Widens a column's type (IcebergChange.ChangeColumnType); see AlterTable.</summary>
+    static member ChangeColumnTypeAsync(location: string, column: string, dataType: DataType, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.ChangeColumnType(column, dataType) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Makes a required column optional (IcebergChange.DropColumnNotNull); see AlterTable.</summary>
+    static member DropColumnNotNull(location: string, column: string, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.DropColumnNotNull column ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Makes a required column optional (IcebergChange.DropColumnNotNull); see AlterTable.</summary>
+    static member DropColumnNotNullAsync(location: string, column: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.DropColumnNotNull column ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Sets a column's comment (IcebergChange.SetColumnComment); see AlterTable.</summary>
+    static member SetColumnComment(location: string, column: string, comment: string, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.SetColumnComment(column, comment) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Sets a column's comment (IcebergChange.SetColumnComment); see AlterTable.</summary>
+    static member SetColumnCommentAsync(location: string, column: string, comment: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.SetColumnComment(column, comment) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Moves a column within its struct (IcebergChange.MoveColumn); see AlterTable.</summary>
+    static member MoveColumn(location: string, column: string, ?after: string, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.MoveColumn(column, ?after = after) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Moves a column within its struct (IcebergChange.MoveColumn); see AlterTable.</summary>
+    static member MoveColumnAsync(location: string, column: string, ?after: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.MoveColumn(column, ?after = after) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Partitions by a transform of a column too (IcebergChange.AddPartitionField); see AlterTable.</summary>
+    static member AddPartitionField(location: string, field: IcebergPartitionField, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.AddPartitionField field ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Partitions by a transform of a column too (IcebergChange.AddPartitionField); see AlterTable.</summary>
+    static member AddPartitionFieldAsync(location: string, field: IcebergPartitionField, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.AddPartitionField field ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Stops partitioning by a partition field (IcebergChange.DropPartitionField); see AlterTable.</summary>
+    static member DropPartitionField(location: string, name: string, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.DropPartitionField name ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Stops partitioning by a partition field (IcebergChange.DropPartitionField); see AlterTable.</summary>
+    static member DropPartitionFieldAsync(location: string, name: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.DropPartitionField name ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Replaces a partition field by another (IcebergChange.ReplacePartitionField); see AlterTable.</summary>
+    static member ReplacePartitionField(location: string, name: string, field: IcebergPartitionField, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.ReplacePartitionField(name, field) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Replaces a partition field by another (IcebergChange.ReplacePartitionField); see AlterTable.</summary>
+    static member ReplacePartitionFieldAsync(location: string, name: string, field: IcebergPartitionField, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.ReplacePartitionField(name, field) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Sets table properties (IcebergChange.SetTableProperties); see AlterTable.</summary>
+    static member SetTableProperties(location: string, properties: Map<string, string>, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.SetTableProperties properties ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Sets table properties (IcebergChange.SetTableProperties); see AlterTable.</summary>
+    static member SetTablePropertiesAsync(location: string, properties: Map<string, string>, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.SetTableProperties properties ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Removes table properties (IcebergChange.UnsetTableProperties); see AlterTable.</summary>
+    static member UnsetTableProperties(location: string, keys: string seq, ?ifExists: bool, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.UnsetTableProperties(keys, ?ifExists = ifExists) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Removes table properties (IcebergChange.UnsetTableProperties); see AlterTable.</summary>
+    static member UnsetTablePropertiesAsync(location: string, keys: string seq, ?ifExists: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.UnsetTableProperties(keys, ?ifExists = ifExists) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
 
     /// <summary>
     /// The orphan files of an Apache Iceberg table at a path, as Spark's <c>remove_orphan_files</c> procedure finds them
@@ -845,9 +1067,9 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// <param name="properties">The properties of a table this write creates.</param>
     /// <param name="cloudOptions">Storage settings under the catalog's.</param>
     member this.SinkTable(ns: string array, table: string, rows: LazyFrame, ?mode: IcebergSaveMode, ?overwriteWhere: Expr,
-        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?cloudOptions: CloudOptions) : unit =
+        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool, ?cloudOptions: CloudOptions) : unit =
         this.SinkTableCore(false, CancellationToken.None, ns, table, rows, ?mode = mode, ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy,
-            ?properties = properties, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+            ?properties = properties, ?canEvolve = canEvolve, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
     /// <summary>
     /// Writes the rows to a table of the catalog as LazyFrame.SinkIceberg writes them to one at a path (the same save
@@ -867,44 +1089,44 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// <param name="cloudOptions">Storage settings under the catalog's.</param>
     /// <param name="cancellationToken">Cancels the operation until its request (or commit) is sent; a commit sent is not cancelled.</param>
     member this.SinkTableAsync(ns: string array, table: string, rows: LazyFrame, ?mode: IcebergSaveMode, ?overwriteWhere: Expr,
-        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?cloudOptions: CloudOptions,
+        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool, ?cloudOptions: CloudOptions,
         ?cancellationToken: CancellationToken) =
         this.SinkTableCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, rows, ?mode = mode, ?overwriteWhere = overwriteWhere,
-            ?partitionBy = partitionBy, ?properties = properties, ?cloudOptions = cloudOptions)
+            ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve, ?cloudOptions = cloudOptions)
 
     member internal this.SinkTableCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string, rows: LazyFrame,
-        ?mode: IcebergSaveMode, ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>,
+        ?mode: IcebergSaveMode, ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool,
         ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             if isNull (box rows) then nullArg (nameof rows)
             let columns, transforms, names = IcebergWriteArgs.partitioning partitionBy
             let! __r1 = handle.WriteAsync(
                             ns, table, rows.CloneHandle(), IcebergWriteArgs.mode mode, IcebergWriteArgs.expr overwriteWhere, columns, transforms, names,
-                            dictionary properties, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+                            dictionary properties, defaultArg canEvolve false, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
             return __r1
         }
 
     /// <summary>Writes the frame's rows to a table of the catalog, as SinkTable writes them.</summary>
     member this.WriteTable(ns: string array, table: string, rows: DataFrame, ?mode: IcebergSaveMode, ?overwriteWhere: Expr,
-        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?cloudOptions: CloudOptions) : unit =
+        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool, ?cloudOptions: CloudOptions) : unit =
         this.WriteTableCore(false, CancellationToken.None, ns, table, rows, ?mode = mode, ?overwriteWhere = overwriteWhere,
-            ?partitionBy = partitionBy, ?properties = properties, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+            ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
     /// <summary>Writes the frame's rows to a table of the catalog, as SinkTable writes them.</summary>
     member this.WriteTableAsync(ns: string array, table: string, rows: DataFrame, ?mode: IcebergSaveMode, ?overwriteWhere: Expr,
-        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?cloudOptions: CloudOptions,
+        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool, ?cloudOptions: CloudOptions,
         ?cancellationToken: CancellationToken) =
         this.WriteTableCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, rows, ?mode = mode,
-            ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy, ?properties = properties, ?cloudOptions = cloudOptions)
+            ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve, ?cloudOptions = cloudOptions)
 
     member internal this.WriteTableCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string, rows: DataFrame,
-        ?mode: IcebergSaveMode, ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>,
+        ?mode: IcebergSaveMode, ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool,
         ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             if isNull (box rows) then nullArg (nameof rows)
             use lf = rows.Lazy()
             let! __r1 = this.SinkTableCore(
-                            async, cancellationToken, ns, table, lf, ?mode = mode, ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy, ?properties = properties,
+                            async, cancellationToken, ns, table, lf, ?mode = mode, ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve,
                             ?cloudOptions = cloudOptions)
             return __r1
         }
@@ -955,6 +1177,120 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
             do! handle.ExpireSnapshotsAsync(ns, table, Option.toNullable olderThan, Option.toNullable retainLast, CloudOptions.ToCloudArgs cloudOptions,
                     async = async, cancellationToken = cancellationToken)
         }
+
+    /// <summary>
+    /// Changes a table of the catalog's schema, partitioning or properties in one commit, as Iceberg.AlterTable changes one at a
+    /// path (committed through the catalog, requiring the schema and partition spec the changes were made on).
+    /// </summary>
+    member this.AlterTable(ns: string array, table: string, changes: IcebergChange seq) : unit =
+        this.AlterCore(false, CancellationToken.None, ns, table, changes).GetAwaiter().GetResult()
+
+    /// <summary>Changes a table of the catalog's schema, partitioning or properties in one commit; see AlterTable.</summary>
+    member this.AlterTableAsync(ns: string array, table: string, changes: IcebergChange seq, ?cancellationToken: CancellationToken) =
+        this.AlterCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, changes)
+
+    member internal this.AlterCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string, changes: IcebergChange seq) : Task<unit> =
+        task {
+            if isNull (box changes) then nullArg (nameof changes)
+            let alterations = changes |> Seq.map (fun c -> if isNull (box c) then invalidArg (nameof changes) "A change is null." else c.Alteration) |> Seq.toArray
+            do! handle.AlterTableAsync(ns, table, alterations, async = async, cancellationToken = cancellationToken)
+        }
+
+    /// <summary>Adds columns (IcebergChange.AddColumn, each) in one commit; of a table of the catalog; see AlterTable.</summary>
+    member this.AddColumns(ns: string array, table: string, columns: IcebergNewColumn seq) : unit =
+        this.AlterTable(ns, table, columns |> Seq.map (fun c -> IcebergChange.AddColumn(c.Column, c.DataType, ?comment = Option.ofObj c.Comment, ?after = Option.ofObj c.After, first = c.First)))
+
+    /// <summary>Adds columns (IcebergChange.AddColumn, each) in one commit; of a table of the catalog; see AlterTable.</summary>
+    member this.AddColumnsAsync(ns: string array, table: string, columns: IcebergNewColumn seq, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, columns |> Seq.map (fun c -> IcebergChange.AddColumn(c.Column, c.DataType, ?comment = Option.ofObj c.Comment, ?after = Option.ofObj c.After, first = c.First)), ?cancellationToken = cancellationToken)
+
+    /// <summary>Renames a column (IcebergChange.RenameColumn); of a table of the catalog; see AlterTable.</summary>
+    member this.RenameColumn(ns: string array, table: string, column: string, newName: string) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.RenameColumn(column, newName) ])
+
+    /// <summary>Renames a column (IcebergChange.RenameColumn); of a table of the catalog; see AlterTable.</summary>
+    member this.RenameColumnAsync(ns: string array, table: string, column: string, newName: string, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.RenameColumn(column, newName) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Drops columns (IcebergChange.DropColumn, each) in one commit; of a table of the catalog; see AlterTable.</summary>
+    member this.DropColumns(ns: string array, table: string, columns: string seq, ?ifExists: bool) : unit =
+        this.AlterTable(ns, table, columns |> Seq.map (fun c -> IcebergChange.DropColumn(c, ?ifExists = ifExists)))
+
+    /// <summary>Drops columns (IcebergChange.DropColumn, each) in one commit; of a table of the catalog; see AlterTable.</summary>
+    member this.DropColumnsAsync(ns: string array, table: string, columns: string seq, ?ifExists: bool, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, columns |> Seq.map (fun c -> IcebergChange.DropColumn(c, ?ifExists = ifExists)), ?cancellationToken = cancellationToken)
+
+    /// <summary>Widens a column's type (IcebergChange.ChangeColumnType); of a table of the catalog; see AlterTable.</summary>
+    member this.ChangeColumnType(ns: string array, table: string, column: string, dataType: DataType) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.ChangeColumnType(column, dataType) ])
+
+    /// <summary>Widens a column's type (IcebergChange.ChangeColumnType); of a table of the catalog; see AlterTable.</summary>
+    member this.ChangeColumnTypeAsync(ns: string array, table: string, column: string, dataType: DataType, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.ChangeColumnType(column, dataType) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Makes a required column optional (IcebergChange.DropColumnNotNull); of a table of the catalog; see AlterTable.</summary>
+    member this.DropColumnNotNull(ns: string array, table: string, column: string) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.DropColumnNotNull column ])
+
+    /// <summary>Makes a required column optional (IcebergChange.DropColumnNotNull); of a table of the catalog; see AlterTable.</summary>
+    member this.DropColumnNotNullAsync(ns: string array, table: string, column: string, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.DropColumnNotNull column ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Sets a column's comment (IcebergChange.SetColumnComment); of a table of the catalog; see AlterTable.</summary>
+    member this.SetColumnComment(ns: string array, table: string, column: string, comment: string) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.SetColumnComment(column, comment) ])
+
+    /// <summary>Sets a column's comment (IcebergChange.SetColumnComment); of a table of the catalog; see AlterTable.</summary>
+    member this.SetColumnCommentAsync(ns: string array, table: string, column: string, comment: string, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.SetColumnComment(column, comment) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Moves a column within its struct (IcebergChange.MoveColumn); of a table of the catalog; see AlterTable.</summary>
+    member this.MoveColumn(ns: string array, table: string, column: string, ?after: string) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.MoveColumn(column, ?after = after) ])
+
+    /// <summary>Moves a column within its struct (IcebergChange.MoveColumn); of a table of the catalog; see AlterTable.</summary>
+    member this.MoveColumnAsync(ns: string array, table: string, column: string, ?after: string, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.MoveColumn(column, ?after = after) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Partitions by a transform of a column too (IcebergChange.AddPartitionField); of a table of the catalog; see AlterTable.</summary>
+    member this.AddPartitionField(ns: string array, table: string, field: IcebergPartitionField) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.AddPartitionField field ])
+
+    /// <summary>Partitions by a transform of a column too (IcebergChange.AddPartitionField); of a table of the catalog; see AlterTable.</summary>
+    member this.AddPartitionFieldAsync(ns: string array, table: string, field: IcebergPartitionField, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.AddPartitionField field ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Stops partitioning by a partition field (IcebergChange.DropPartitionField); of a table of the catalog; see AlterTable.</summary>
+    member this.DropPartitionField(ns: string array, table: string, name: string) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.DropPartitionField name ])
+
+    /// <summary>Stops partitioning by a partition field (IcebergChange.DropPartitionField); of a table of the catalog; see AlterTable.</summary>
+    member this.DropPartitionFieldAsync(ns: string array, table: string, name: string, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.DropPartitionField name ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Replaces a partition field by another (IcebergChange.ReplacePartitionField); of a table of the catalog; see AlterTable.</summary>
+    member this.ReplacePartitionField(ns: string array, table: string, name: string, field: IcebergPartitionField) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.ReplacePartitionField(name, field) ])
+
+    /// <summary>Replaces a partition field by another (IcebergChange.ReplacePartitionField); of a table of the catalog; see AlterTable.</summary>
+    member this.ReplacePartitionFieldAsync(ns: string array, table: string, name: string, field: IcebergPartitionField, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.ReplacePartitionField(name, field) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Sets table properties (IcebergChange.SetTableProperties); of a table of the catalog; see AlterTable.</summary>
+    member this.SetTableProperties(ns: string array, table: string, properties: Map<string, string>) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.SetTableProperties properties ])
+
+    /// <summary>Sets table properties (IcebergChange.SetTableProperties); of a table of the catalog; see AlterTable.</summary>
+    member this.SetTablePropertiesAsync(ns: string array, table: string, properties: Map<string, string>, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.SetTableProperties properties ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Removes table properties (IcebergChange.UnsetTableProperties); of a table of the catalog; see AlterTable.</summary>
+    member this.UnsetTableProperties(ns: string array, table: string, keys: string seq, ?ifExists: bool) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.UnsetTableProperties(keys, ?ifExists = ifExists) ])
+
+    /// <summary>Removes table properties (IcebergChange.UnsetTableProperties); of a table of the catalog; see AlterTable.</summary>
+    member this.UnsetTablePropertiesAsync(ns: string array, table: string, keys: string seq, ?ifExists: bool, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.UnsetTableProperties(keys, ?ifExists = ifExists) ], ?cancellationToken = cancellationToken)
 
     /// <summary>
     /// Compacts the data files of a table of the catalog, as Iceberg.RewriteDataFiles does at a path (the files written
@@ -1055,12 +1391,12 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// into one at a path; Execute runs it.
     /// </summary>
     member this.MergeTable(ns: string array, table: string, source: LazyFrame, mergeKeys: seq<string>,
-        ?cloudOptions: CloudOptions) : IcebergMergeBuilder =
+        ?canEvolve: bool, ?cloudOptions: CloudOptions) : IcebergMergeBuilder =
         let keys = Seq.toArray mergeKeys
         if keys.Length = 0 then invalidArg (nameof mergeKeys) "A merge needs at least one key."
         IcebergMergeBuilder(source, keys, (fun () -> this.ScanTable(ns, table, ?cloudOptions = cloudOptions)),
-            fun rows keys clauses async ct -> handle.MergeAsync(ns, table, rows.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs cloudOptions,
-                async, ct))
+            fun rows keys clauses async ct -> handle.MergeAsync(ns, table, rows.CloneHandle(), keys, clauses, defaultArg canEvolve false,
+                CloudOptions.ToCloudArgs cloudOptions, async, ct))
 
     interface IDisposable with
         /// <summary>Closes the catalog: later calls fail; frames made keep their credentials until they expire.</summary>

@@ -35,11 +35,12 @@ module IcebergWrite =
         /// kept; every new row must match it); every row when omitted. Refused with the other modes.</param>
         /// <param name="partitionBy">The partition fields of a table this write creates; for a table that is there, its own (or none).</param>
         /// <param name="properties">The properties of a table this write creates (refused for one that is there).</param>
+        /// <param name="canEvolve">Whether rows of another shape evolve the table's schema: columns the rows have and the table lacks are added (optional, at the end of the table or of their struct), columns the rows hold wider values of are widened (int to long, float to double, a decimal's precision), in the same commit as the rows; otherwise such rows are refused.</param>
         /// <param name="cloudOptions">Options for cloud storage authentication.</param>
         member this.SinkIceberg(location: string, ?mode: IcebergSaveMode, ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq,
-            ?properties: Map<string, string>, ?cloudOptions: CloudOptions) : unit =
+            ?properties: Map<string, string>, ?canEvolve: bool, ?cloudOptions: CloudOptions) : unit =
             this.SinkIcebergCore(false, CancellationToken.None, location, ?mode = mode, ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy,
-                ?properties = properties, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+                ?properties = properties, ?canEvolve = canEvolve, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
         /// <summary>
         /// Writes the rows to an Apache Iceberg table at a path (format version 2, as Iceberg's Hadoop catalog keeps it:
@@ -69,44 +70,45 @@ module IcebergWrite =
         /// kept; every new row must match it); every row when omitted. Refused with the other modes.</param>
         /// <param name="partitionBy">The partition fields of a table this write creates; for a table that is there, its own (or none).</param>
         /// <param name="properties">The properties of a table this write creates (refused for one that is there).</param>
+        /// <param name="canEvolve">Whether rows of another shape evolve the table's schema: columns the rows have and the table lacks are added (optional, at the end of the table or of their struct), columns the rows hold wider values of are widened (int to long, float to double, a decimal's precision), in the same commit as the rows; otherwise such rows are refused.</param>
         /// <param name="cloudOptions">Options for cloud storage authentication.</param>
         /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
         member this.SinkIcebergAsync(location: string, ?mode: IcebergSaveMode, ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq,
-            ?properties: Map<string, string>, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+            ?properties: Map<string, string>, ?canEvolve: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
             this.SinkIcebergCore(true, defaultArg cancellationToken CancellationToken.None, location, ?mode = mode, ?overwriteWhere = overwriteWhere,
-                ?partitionBy = partitionBy, ?properties = properties, ?cloudOptions = cloudOptions)
+                ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve, ?cloudOptions = cloudOptions)
 
         member internal this.SinkIcebergCore(async: bool, cancellationToken: CancellationToken, location: string, ?mode: IcebergSaveMode,
-            ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>,
+            ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool,
             ?cloudOptions: CloudOptions) : Task<unit> =
             task {
                 let columns, transforms, names = IcebergWriteArgs.partitioning partitionBy
                 let! __r1 = IcebergKernelWrite.WriteAsync(
                                 this.CloneHandle(), location, IcebergWriteArgs.mode mode, IcebergWriteArgs.expr overwriteWhere, columns, transforms, names,
-                                IcebergWriteArgs.dictionary properties, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+                                IcebergWriteArgs.dictionary properties, defaultArg canEvolve false, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
                 return __r1
             }
 
     type DataFrame with
         /// <summary>Writes the frame's rows to an Apache Iceberg table at a path, as LazyFrame.SinkIceberg writes them.</summary>
         member this.WriteIceberg(location: string, ?mode: IcebergSaveMode, ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq,
-            ?properties: Map<string, string>, ?cloudOptions: CloudOptions) : unit =
+            ?properties: Map<string, string>, ?canEvolve: bool, ?cloudOptions: CloudOptions) : unit =
             this.WriteIcebergCore(false, CancellationToken.None, location, ?mode = mode, ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy,
-                ?properties = properties, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+                ?properties = properties, ?canEvolve = canEvolve, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
         /// <summary>Writes the frame's rows to an Apache Iceberg table at a path, as LazyFrame.SinkIceberg writes them.</summary>
         member this.WriteIcebergAsync(location: string, ?mode: IcebergSaveMode, ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq,
-            ?properties: Map<string, string>, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+            ?properties: Map<string, string>, ?canEvolve: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
             this.WriteIcebergCore(true, defaultArg cancellationToken CancellationToken.None, location, ?mode = mode, ?overwriteWhere = overwriteWhere,
-                ?partitionBy = partitionBy, ?properties = properties, ?cloudOptions = cloudOptions)
+                ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve, ?cloudOptions = cloudOptions)
 
         member internal this.WriteIcebergCore(async: bool, cancellationToken: CancellationToken, location: string, ?mode: IcebergSaveMode,
-            ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>,
+            ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool,
             ?cloudOptions: CloudOptions) : Task<unit> =
             task {
                 use lf = this.Lazy()
                 let! __r1 = lf.SinkIcebergCore(
-                                async, cancellationToken, location, ?mode = mode, ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy, ?properties = properties,
+                                async, cancellationToken, location, ?mode = mode, ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve,
                                 ?cloudOptions = cloudOptions)
                 return __r1
             }

@@ -34,8 +34,8 @@ internal sealed record MetadataCommit(TableChange Change, string? PreviousMetada
 
 /// <summary>
 /// Writes table metadata JSON (format version 2), as Iceberg's Java library lays it out. A commit rewrites only the
-/// members it changes (the sequence number, the time, the current snapshot, the refs, the snapshots, the logs and the
-/// statistics of removed snapshots) and copies every other member as the file it commits on has it, those this kernel
+/// members it changes (the sequence number, the time, the current snapshot, the refs, the snapshots, the logs, the
+/// statistics of removed snapshots, the schemas, partition specs and properties it changes) and copies every other member as the file it commits on has it, those this kernel
 /// does not model too (encryption keys, members of later versions of the spec): no table state is lost by a writer
 /// that does not know it.
 /// </summary>
@@ -99,6 +99,25 @@ internal static class MetadataJson
     {
         Snapshot? added = commit.Change.Added;
         HashSet<long> removed = [.. commit.Change.RemovedSnapshots];
+        IReadOnlyList<TableUpdate> updates = commit.Change.Updates;
+        // Schemas, specs and properties: those added, the current ones as the change leaves them (-1: the one it added).
+        List<TableUpdate.AddSchema> addedSchemas = [.. updates.OfType<TableUpdate.AddSchema>()];
+        List<PartitionSpec> addedSpecs = [.. updates.OfType<TableUpdate.AddSpec>().Select(static a => a.Spec)];
+        int? currentSchema = updates.OfType<TableUpdate.SetCurrentSchema>().LastOrDefault() is { } setSchema
+            ? setSchema.SchemaId == TableUpdate.LastAdded ? addedSchemas[^1].Schema.SchemaId : setSchema.SchemaId
+            : null;
+        int? defaultSpec = updates.OfType<TableUpdate.SetDefaultSpec>().LastOrDefault() is { } setSpec
+            ? setSpec.SpecId == TableUpdate.LastAdded ? addedSpecs[^1].SpecId : setSpec.SpecId
+            : null;
+        // Each property the change sets (its value) or removes (null), in the order the change names them.
+        Dictionary<string, string?> properties = new(StringComparer.Ordinal);
+        foreach (TableUpdate update in updates)
+        {
+            if (update is TableUpdate.SetProperties set)
+                foreach (var (key, value) in set.Updates) properties[key] = value;
+            else if (update is TableUpdate.RemoveProperties unset)
+                foreach (string key in unset.Removals) properties[key] = null;
+        }
         HashSet<string> removedRefs = new(commit.Change.RemovedRefs, StringComparer.Ordinal);
         if (removedRefs.Contains("main")) throw new ArgumentException("The main branch is never removed.", nameof(commit));
         (string Name, JsonSlot Value)[] members;
@@ -123,8 +142,9 @@ internal static class MetadataJson
                 if (!Changed(w, name, value, original)) Raw(w, name, original, value);
             }
             // Members the original lacks (writers of older versions of the spec leave some out): a snapshot added needs them.
-            string[] needed = added is null ? ["last-updated-ms", "metadata-log"]
-                : ["last-sequence-number", "last-updated-ms", "current-snapshot-id", "refs", "snapshots", "snapshot-log", "metadata-log"];
+            string[] needed = added is null ? ["last-updated-ms", "metadata-log", .. properties.Count > 0 ? (string[])["properties"] : []]
+                : ["last-sequence-number", "last-updated-ms", "current-snapshot-id", "refs", "snapshots", "snapshot-log", "metadata-log",
+                    .. properties.Count > 0 ? (string[])["properties"] : []];
             foreach (string name in needed)
             {
                 if (!written.Contains(name)) Changed(w, name, default, original);
@@ -148,6 +168,48 @@ internal static class MetadataJson
                     return true;
                 case "last-updated-ms":
                     w.WriteNumber(name, commit.UpdatedMs);
+                    return true;
+                case "last-column-id" when addedSchemas.Count > 0:
+                    w.WriteNumber(name, Math.Max(JsonFields.Int32(source, value, name) ?? 0, addedSchemas.Max(static a => a.LastColumnId)));
+                    return true;
+                case "schemas" when addedSchemas.Count > 0:
+                    w.WriteStartArray(name);
+                    foreach (JsonSlot item in JsonFields.Items(source, value, name)) w.WriteRawValue(JsonFields.Text(source, item), skipInputValidation: true);
+                    foreach (TableUpdate.AddSchema a in addedSchemas) WriteSchema(w, a.Schema);
+                    w.WriteEndArray();
+                    return true;
+                case "current-schema-id" when currentSchema is not null:
+                    w.WriteNumber(name, currentSchema.Value);
+                    return true;
+                case "partition-specs" when addedSpecs.Count > 0:
+                    w.WriteStartArray(name);
+                    foreach (JsonSlot item in JsonFields.Items(source, value, name)) w.WriteRawValue(JsonFields.Text(source, item), skipInputValidation: true);
+                    foreach (PartitionSpec spec in addedSpecs) WriteSpec(w, spec);
+                    w.WriteEndArray();
+                    return true;
+                case "last-partition-id" when addedSpecs.Any(static a => a.Fields.Count > 0):
+                    w.WriteNumber(name, Math.Max(JsonFields.Int32(source, value, name) ?? 999, addedSpecs.SelectMany(static a => a.Fields).Max(static f => f.FieldId)));
+                    return true;
+                case "default-spec-id" when defaultSpec is not null:
+                    w.WriteNumber(name, defaultSpec.Value);
+                    return true;
+                case "properties" when properties.Count > 0:
+                    w.WriteStartObject(name);
+                    HashSet<string> had = new(StringComparer.Ordinal);
+                    if (value.HasValue)
+                    {
+                        foreach (var (key, v) in JsonFields.Members(source, value, name))
+                        {
+                            had.Add(key);
+                            if (!properties.TryGetValue(key, out string? changed)) Raw(w, key, source, v);
+                            else if (changed is not null) w.WriteString(key, changed);
+                        }
+                    }
+                    foreach (var (key, changed) in properties)
+                    {
+                        if (!had.Contains(key) && changed is not null) w.WriteString(key, changed);
+                    }
+                    w.WriteEndObject();
                     return true;
                 case "current-snapshot-id" when added is not null:
                     w.WriteNumber(name, added.SnapshotId);

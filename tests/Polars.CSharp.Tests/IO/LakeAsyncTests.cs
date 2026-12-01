@@ -121,20 +121,20 @@ public class LakeAsyncTests
         Dictionary<string, string> properties = mergeOnRead ? new(MergeOnRead) : [];
         if (more > 0) properties["write.target-file-size-bytes"] = SmallFiles;
         IcebergKernelWrite.Write(Lazy([.. First, .. Many(more)]), table, IcebergKernelWriteMode.Append, null, ["part"], ["identity"], ["part"],
-            properties, null);
+            properties, false, null);
         return table;
     }
 
     /// <summary>A write, an overwrite by a predicate, a delete, an update and a merge, in either mode.</summary>
     private static async Task IcebergChanges(string table, bool async)
     {
-        await IcebergKernelWrite.WriteAsync(Lazy([new(5, "a", 5), new(6, "d", 6)]), table, IcebergKernelWriteMode.Append, null, null, null, null, null, null,
+        await IcebergKernelWrite.WriteAsync(Lazy([new(5, "a", 5), new(6, "d", 6)]), table, IcebergKernelWriteMode.Append, null, null, null, null, null, false, null,
             async, default);
         await IcebergKernelWrite.WriteAsync(Lazy([new(4, "c", 40)]), table, IcebergKernelWriteMode.Overwrite, Handle(Col("part") == "c"), null, null, null,
-            null, null, async, default);
+            null, false, null, async, default);
         await IcebergKernelWrite.DeleteAsync(table, Handle(Col("id") == 1L), null, async, default);
         await IcebergKernelWrite.UpdateAsync(table, Handle(Col("part") == "a"), ["x"], [Handle(Col("x") * 2.0)], null, async, default);
-        await IcebergKernelWrite.MergeAsync(table, Lazy(Source), ["id"], [], null, async, default);
+        await IcebergKernelWrite.MergeAsync(table, Lazy(Source), ["id"], [], false, null, async, default);
     }
 
     [Theory]
@@ -158,8 +158,8 @@ public class LakeAsyncTests
     private static async Task<(string[] Rows, IcebergDetailInfo Detail, long Snapshots, IcebergDetailInfo Empty)> MadeAndRead(string dir, bool async)
     {
         string table = Path.Combine(dir, "t"), empty = Path.Combine(dir, "empty");
-        await IcebergKernelWrite.WriteAsync(Lazy(First), table, IcebergKernelWriteMode.Append, null, ["part"], ["identity"], ["part"], null, null, async, default);
-        await IcebergKernelWrite.WriteAsync(Lazy(Source), table, IcebergKernelWriteMode.Append, null, null, null, null, null, null, async, default);
+        await IcebergKernelWrite.WriteAsync(Lazy(First), table, IcebergKernelWriteMode.Append, null, ["part"], ["identity"], ["part"], null, false, null, async, default);
+        await IcebergKernelWrite.WriteAsync(Lazy(Source), table, IcebergKernelWriteMode.Append, null, null, null, null, null, false, null, async, default);
         using (LazyFrame lazy = DataFrame.From(First).Lazy())
         using (SchemaHandle schema = PolarsWrapper.GetLazySchema(lazy.CloneHandle()))
             await IcebergKernelWrite.CreateTableAsync(empty, schema, ["part"], ["identity"], ["part"], null, null, async, default);
@@ -201,7 +201,7 @@ public class LakeAsyncTests
         using var cancel = new CancellationTokenSource();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => IcebergKernelWrite.WriteAsync(Cancelling(Many(CancelRows), cancel, CancelRows * 3 / 4),
             table, IcebergKernelWriteMode.Append, null, ["part"], ["identity"], ["part"], new Dictionary<string, string> { ["write.target-file-size-bytes"] = SmallFiles },
-            null, async: true, cancel.Token).AsTask());
+            false, null, async: true, cancel.Token).AsTask());
 
         // The table is made by the commit of its rows (as Spark's CREATE TABLE AS SELECT): no table, no file.
         Assert.False(Directory.Exists(Path.Combine(table, "metadata")));
@@ -216,7 +216,7 @@ public class LakeAsyncTests
     {
         using var dir = new TempDirectory("iceberg-async-empty-");
         string table = Path.Combine(dir.Path, "t");
-        await IcebergKernelWrite.WriteAsync(Lazy([]), table, IcebergKernelWriteMode.Append, null, ["part"], ["identity"], ["part"], null, null, async, default);
+        await IcebergKernelWrite.WriteAsync(Lazy([]), table, IcebergKernelWriteMode.Append, null, ["part"], ["identity"], ["part"], null, false, null, async, default);
         Assert.Equal(["v1.metadata.json", "version-hint.text"], MetadataNames(table));
         Assert.Equal([], IcebergRows(table));
         Assert.Equal(0, IcebergKernelDetail.Detail(table).SnapshotCount);
@@ -239,13 +239,13 @@ public class LakeAsyncTests
         Task change = operation switch
         {
             "append" => IcebergKernelWrite.WriteAsync(Cancelling(Many(CancelRows), cancel, CancelRows * 3 / 4), table, IcebergKernelWriteMode.Append, null, null, null, null,
-                null, null, async: true, cancel.Token).AsTask(),
+                null, false, null, async: true, cancel.Token).AsTask(),
             "overwrite" => IcebergKernelWrite.WriteAsync(Cancelling(Many(CancelRows), cancel, CancelRows * 3 / 4), table, IcebergKernelWriteMode.Overwrite, null, null, null,
-                null, null, null, async: true, cancel.Token).AsTask(),
+                null, null, false, null, async: true, cancel.Token).AsTask(),
             "update" => IcebergKernelWrite.UpdateAsync(table, Handle(Col("part") == "a"), ["x"],
                 [Handle(CancellingX(cancel, CancelRows / 4))], null, async: true, cancel.Token).AsTask(),
             // The source is collected first: cancelled then, before the merge's engine part begins.
-            _ => IcebergKernelWrite.MergeAsync(table, Cancelling([new(2, "a", 9), new(9, "e", 9)], cancel, 1), ["id"], [], null, async: true,
+            _ => IcebergKernelWrite.MergeAsync(table, Cancelling([new(2, "a", 9), new(9, "e", 9)], cancel, 1), ["id"], [], false, null, async: true,
                 cancel.Token).AsTask(),
         };
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => change);
@@ -332,10 +332,10 @@ public class LakeAsyncTests
             // Each writes data files (or delete files) first: the commit's manifests then cancel it.
             Task change = operation switch
             {
-                "append" => IcebergKernelWrite.CommitAsync(t, target, Lazy(Source), IcebergKernelWriteMode.Append, null, async: true, cancel.Token).AsTask(),
+                "append" => IcebergKernelWrite.CommitAsync(t, target, Lazy(Source), IcebergKernelWriteMode.Append, null, false, async: true, cancel.Token).AsTask(),
                 "delete" => IcebergRowLevel.DeleteAsync(t, target, predicate, async: true, cancel.Token).AsTask(),
                 "update" => IcebergUpdate.UpdateAsync(t, target, part, set, async: true, cancel.Token).AsTask(),
-                _ => IcebergMerge.MergeAsync(t, target, source.Handle, ["id"], upsert, async: true, cancel.Token).AsTask(),
+                _ => IcebergMerge.MergeAsync(t, target, source.Handle, ["id"], upsert, false, async: true, cancel.Token).AsTask(),
             };
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => change);
         }
@@ -360,7 +360,7 @@ public class LakeAsyncTests
         using var cancel = new CancellationTokenSource();
         await cancel.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            IcebergKernelWrite.WriteAsync(Lazy(Source), table, IcebergKernelWriteMode.Append, null, null, null, null, null, null, async: true, cancel.Token)
+            IcebergKernelWrite.WriteAsync(Lazy(Source), table, IcebergKernelWriteMode.Append, null, null, null, null, null, false, null, async: true, cancel.Token)
                 .AsTask());
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             IcebergKernelWrite.DeleteAsync(table, Handle(Col("id") == 1L), null, async: true, cancel.Token).AsTask());

@@ -386,6 +386,33 @@ let ``RewriteDataFiles merges small files and RewriteManifests their manifests, 
     Assert.Equal<string list>([ "append"; "append"; "append"; "append"; "append"; "append"; "replace"; "replace"; "replace" ], operations table)
     Assert.Equal<(int64 * string) list>(before, rowsOf table)
 
+[<Fact>]
+let ``AlterTable changes the schema in one commit and a write may evolve it`` () =
+    use dir = new TempDirectory("iceberg-fs-evolution-")
+    let table = dir.Path
+    use rows = frame [ reading 1L "eu"; reading 2L "us" ]
+    rows.WriteIceberg(table, partitionBy = [ IcebergPartitionField.Identity "Region" ])
+    let versions () = Directory.GetFiles(Path.Combine(table, "metadata"), "*.metadata.json").Length
+    let before = versions ()
+
+    Iceberg.AlterTable(table, [ IcebergChange.AddColumn("Note", DataType.String, after = "Id")
+                                IcebergChange.RenameColumn("Day", "Date")
+                                IcebergChange.AddPartitionField(IcebergPartitionField.Bucket("Id", 4)) ])
+    Iceberg.SetTableProperties(table, Map [ "k", "v" ])
+    Assert.Equal(before + 2, versions ())
+    let detail = Iceberg.Detail table
+    Assert.Equal<string list>([ "Region"; "Id_bucket_4" ], detail.PartitionBy |> List.ofSeq |> List.map _.Name)
+    Assert.Equal("v", detail.Properties.["k"])
+    Assert.Throws<IcebergException>(fun () -> Iceberg.DropColumns(table, [ "Region" ])) |> ignore
+
+    // A write with a column the table lacks: refused, or added in the commit of its rows.
+    use wider = DataFrame.create [| Series.create("Id", [ 3L ]); Series.create("Region", [ "ap" ]); Series.create("Score", [ 1.5 ]) |]
+    Assert.Throws<IcebergException>(fun () -> wider.WriteIceberg(table)) |> ignore
+    wider.WriteIceberg(table, canEvolve = true)
+    use read = DataFrame.ReadIceberg table
+    Assert.Equal<string list>([ "Id"; "Note"; "Region"; "Date"; "Ts"; "Score" ], read.Columns |> List.ofSeq)
+    Assert.Equal(3L, read.Height)
+
 type UuidRow = { id: int64; u: string }
 
 type Inner = { b: string; a: int }

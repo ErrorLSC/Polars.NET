@@ -1,0 +1,169 @@
+using Kaminari.Sazanami.Concurrency;
+using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Evolution;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+using Polars.NET.Core.Delta;
+using Polars.NET.Core.Wrappers;
+
+namespace Polars.NET.Core.Iceberg;
+
+/// <summary>A change to an Iceberg table's schema, partitioning or properties, made by <see cref="IcebergAlter"/>'s factories.</summary>
+internal sealed class IcebergAlteration
+{
+    internal IcebergAlteration(TableEdit edit) => Edit = edit;
+
+    internal TableEdit Edit { get; }
+}
+
+/// <summary>
+/// Changes to Iceberg tables' schemas, partition specs and properties, as Spark's <c>ALTER TABLE</c> statements make
+/// them (<see cref="TableEditor"/>): any number in one commit, each seeing what the ones before it made; nothing
+/// committed when they change nothing. Format version 2 tables.
+/// </summary>
+internal static class IcebergAlter
+{
+    /// <summary>Adds an optional column (its parent a struct: <c>s.f</c>, <c>l.element.f</c>, <c>m.value.f</c>).</summary>
+    /// <param name="column">The new column's dotted path.</param>
+    /// <param name="type">Its type (not consumed).</param>
+    /// <param name="comment">Its comment, or null.</param>
+    /// <param name="after">The sibling it comes after, or null (the end of its struct, or first).</param>
+    /// <param name="first">Whether it comes first.</param>
+    public static IcebergAlteration AddColumn(string column, DataTypeHandle type, string? comment, string? after, bool first)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(column);
+        ArgumentNullException.ThrowIfNull(type);
+        return new(new TableEdit.AddColumn(column, IcebergWriteColumns.IcebergTypeOf(type, column), comment, after, first));
+    }
+
+    public static IcebergAlteration RenameColumn(string column, string newName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(column);
+        ArgumentException.ThrowIfNullOrWhiteSpace(newName);
+        return new(new TableEdit.RenameColumn(column, newName));
+    }
+
+    public static IcebergAlteration DropColumn(string column, bool ifExists)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(column);
+        return new(new TableEdit.DropColumn(column, ifExists));
+    }
+
+    /// <summary>Widens a column's type (int to long, float to double, a decimal's precision).</summary>
+    /// <param name="type">The new type, a primitive (not consumed).</param>
+    /// <exception cref="ArgumentException"><paramref name="type"/> is not a primitive type.</exception>
+    public static IcebergAlteration ChangeColumnType(string column, DataTypeHandle type)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(column);
+        ArgumentNullException.ThrowIfNull(type);
+        return IcebergWriteColumns.IcebergTypeOf(type, column) is IcebergPrimitive primitive
+            ? new(new TableEdit.ChangeColumnType(column, primitive))
+            : throw new ArgumentException($"A column's type changes to a primitive type (long, double, a wider decimal), not to {PolarsWrapper.GetDataTypeString(type)}.", nameof(type));
+    }
+
+    public static IcebergAlteration DropColumnNotNull(string column)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(column);
+        return new(new TableEdit.DropNotNull(column));
+    }
+
+    public static IcebergAlteration SetColumnComment(string column, string comment)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(column);
+        ArgumentNullException.ThrowIfNull(comment);
+        return new(new TableEdit.SetComment(column, comment));
+    }
+
+    /// <summary>Moves a column within its struct: after <paramref name="after"/>, or first when null.</summary>
+    public static IcebergAlteration MoveColumn(string column, string? after)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(column);
+        return new(new TableEdit.MoveColumn(column, after));
+    }
+
+    /// <summary>Partitions by a transform of a column too.</summary>
+    /// <param name="column">The source column, dotted for a struct's field.</param>
+    /// <param name="transform">The transform as the spec writes it (<c>bucket[16]</c>, <c>day</c>).</param>
+    /// <param name="name">The partition field's name; null for Spark's (<c>id_bucket_16</c>, <c>ts_day</c>).</param>
+    public static IcebergAlteration AddPartitionField(string column, string transform, string? name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(column);
+        return new(new TableEdit.AddPartitionField(column, MetadataParser.ParseTransform(transform), name));
+    }
+
+    public static IcebergAlteration DropPartitionField(string name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        return new(new TableEdit.DropPartitionField(name));
+    }
+
+    /// <summary>Replaces a partition field by a transform of a column (named <paramref name="newName"/>, else as Spark names it).</summary>
+    public static IcebergAlteration ReplacePartitionField(string name, string column, string transform, string? newName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentException.ThrowIfNullOrWhiteSpace(column);
+        return new(new TableEdit.ReplacePartitionField(name, column, MetadataParser.ParseTransform(transform), newName));
+    }
+
+    public static IcebergAlteration SetProperties(IReadOnlyDictionary<string, string> properties)
+    {
+        ArgumentNullException.ThrowIfNull(properties);
+        return new(new TableEdit.SetProperties(new Dictionary<string, string>(properties, StringComparer.Ordinal)));
+    }
+
+    public static IcebergAlteration UnsetProperties(IEnumerable<string> keys, bool ifExists)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        return new(new TableEdit.UnsetProperties([.. keys], ifExists));
+    }
+
+    /// <summary>
+    /// The name a partition field made by the public factories gets: the name given, but <c>null</c> (Spark's
+    /// <c>ADD PARTITION FIELD</c> name) for the one the factory gave by default (<paramref name="defaultName"/>).
+    /// </summary>
+    public static string? FieldName(string name, string defaultName) => name == defaultName ? null : name;
+
+    /// <summary>Applies <paramref name="changes"/> to the table at a path in one commit.</summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="changes">The changes, in order.</param>
+    /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
+    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="IcebergException">A change is not one the table takes (the message names it), the table is not of
+    /// format version 2, or the commit failed.</exception>
+    public static void AlterTable(string location, IReadOnlyList<IcebergAlteration> changes, CloudArgs? cloud) =>
+        DualMode.Sync(AlterTableAsync(location, changes, cloud, async: false, default));
+
+    /// <inheritdoc cref="AlterTable(string, IReadOnlyList{IcebergAlteration}, CloudArgs?)"/>
+    /// <param name="async">Whether to run asynchronously.</param>
+    /// <param name="cancellationToken">Cancels until the commit is sent.</param>
+    public static async ValueTask AlterTableAsync(string location, IReadOnlyList<IcebergAlteration> changes, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken) =>
+        await AlteredAsync(location, changes, cloud, async, cancellationToken).ConfigureAwait(false);
+
+    /// <inheritdoc cref="AlterTableAsync(string, IReadOnlyList{IcebergAlteration}, CloudArgs?, bool, CancellationToken)"/>
+    /// <returns>The change committed, or null (for tests).</returns>
+    internal static async ValueTask<TableChange?> AlteredAsync(string location, IReadOnlyList<IcebergAlteration> changes, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(location);
+        ArgumentNullException.ThrowIfNull(changes);
+        using IcebergTableFiles t = IcebergKernelWrite.Open(location, cloud);
+        using PathTable table = await PathTables.LoadAsync(t.Store, t.Root, anyFormatVersion: true, async, cancellationToken).ConfigureAwait(false)
+                                ?? throw new IcebergTableNotFoundException($"No Iceberg table is at {location}.");
+        using var target = new PathTarget(t.Store, table, t.Root) { AnyFormatVersion = true };
+        return await AlterAsync(target, changes, async, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Applies <paramref name="changes"/> to the table <paramref name="target"/> holds in one commit.</summary>
+    internal static ValueTask<TableChange?> AlterAsync(ICommitTarget target, IReadOnlyList<IcebergAlteration> changes, bool async, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(changes);
+        if (changes.Count == 0) throw new ArgumentException("No change is given.", nameof(changes));
+        return AlterTableEdits(target, [.. changes.Select(static c => c ?? throw new ArgumentException("A change is null.", nameof(changes))).Select(static c => c.Edit)],
+            async, cancellationToken);
+
+        static ValueTask<TableChange?> AlterTableEdits(ICommitTarget target, TableEdit[] edits, bool async, CancellationToken cancellationToken) =>
+            Kaminari.Seseragi.Lakehouse.Iceberg.Evolution.AlterTable.RunAsync(target, edits, async, cancellationToken);
+    }
+}

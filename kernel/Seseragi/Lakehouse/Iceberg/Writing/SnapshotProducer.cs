@@ -97,7 +97,8 @@ internal static class SnapshotProducer
         bool async, CancellationToken cancellationToken)
     {
         TableMetadata m = target.Metadata;
-        IcebergSchema schema = m.CurrentSchema;
+        // The schema the files were written by: the table's, or the one the change's schema change makes current with it.
+        IcebergSchema schema = (change.SchemaChange?.WithSchema(m) ?? m).CurrentSchema;
         PartitionSpec spec = m.Spec(m.DefaultSpecId);
         IReadOnlyList<ContentFile> added = change.Added;
         long snapshotId = NewSnapshotId(m);
@@ -192,7 +193,10 @@ internal static class SnapshotProducer
                     SnapshotSummary.Of(parent, change, removed, removedDeletes, (addedManifest is null ? 0 : 1) + addedDeleteManifests.Count + rewritten, kept, rewritten),
                     schema.SchemaId, null, null);
                 cancellationToken.ThrowIfCancellationRequested();
-                if (await target.TryCommitAsync(snapshot, async).ConfigureAwait(false)) return snapshot;
+                TableChange commit = change.SchemaChange is { } evolve
+                    ? new TableChange([.. evolve.Updates, new TableUpdate.AddSnapshot(snapshot)], [.. evolve.Requirements, new RefRequirement("main", parent?.SnapshotId)])
+                    : TableChange.Snapshot(snapshot, parent?.SnapshotId);
+                if (await target.TryCommitAsync(commit, async).ConfigureAwait(false)) return snapshot;
                 // Another writer committed first: this attempt's list and rewritten manifests are not the table's.
                 foreach (string file in attemptFiles) await files.DeleteAsync(file, async, CancellationToken.None).ConfigureAwait(false);
                 attemptFiles.Clear();
@@ -311,6 +315,12 @@ internal sealed record SnapshotChange
     /// delete rows of a removed file conflict (<see cref="ConflictsWithDeletes"/>), not every delete file added.
     /// </summary>
     public long? AddedDataSequenceNumber { get; init; }
+
+    /// <summary>
+    /// The schema change committed with the snapshot (one commit: a write that evolves the table's schema); its files
+    /// were written by the schema it makes current. Null: none.
+    /// </summary>
+    public TableChange? SchemaChange { get; init; }
 
     /// <summary>Whether the summary says the partitions of the files added were replaced (<c>replace-partitions</c>).</summary>
     public bool ReplacePartitions { get; init; }

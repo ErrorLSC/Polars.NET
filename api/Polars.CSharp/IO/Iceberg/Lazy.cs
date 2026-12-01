@@ -59,8 +59,9 @@ public partial class LazyFrame : IDisposable
     /// <c>metadata/vN.metadata.json</c> and <c>version-hint.text</c>) with Polars.NET's own Iceberg kernel, as one
     /// snapshot; a table that is not there is created from the rows' columns (see <see cref="Iceberg.CreateTable"/>).
     /// The rows are matched to the table's columns by name: a column the rows lack is written null (refused for a
-    /// required one), one the table lacks is refused, and each is cast to its column's type only where no value can
-    /// change (int to long, float to double, a decimal to a wider one). Data files are written in the table's format
+    /// required one), one the table lacks is refused (with <c>canEvolve</c>, added to the table), and each is cast to its
+    /// column's type only where no value can change (int to long, float to double, a decimal to a wider one; with
+    /// <c>canEvolve</c>, a column the rows hold wider values of is widened instead). Data files are written in the table's format
     /// (<c>write.format.default</c>): Parquet (the default) with field ids and the metrics readers prune by, compressed as
     /// the table says (<c>write.parquet.compression-codec</c>); or Avro, as Iceberg's Java library writes it (its writer
     /// schema, no column metrics, <c>write.avro.compression-codec</c>); cut at <c>write.target-file-size-bytes</c>. A commit
@@ -83,6 +84,7 @@ public partial class LazyFrame : IDisposable
     /// <param name="partitionBy">The partition fields of a table this write creates; for a table that is there, its own
     /// (or null).</param>
     /// <param name="properties">The properties of a table this write creates (refused for one that is there).</param>
+    /// <param name="canEvolve">Whether rows of another shape evolve the table's schema: it adds the columns the rows have and the table lacks (optional, at the end of the table or of their struct) and widens the columns the rows hold wider values of (int to long, float to double, a decimal's precision) in the same commit as the rows; false refuses such rows. Columns the rows lack are written null either way.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is there (with
     /// <see cref="IcebergSaveMode.ErrorIfExists"/>), is not one this writer writes (format version 1 or 3, a catalog's
@@ -90,10 +92,10 @@ public partial class LazyFrame : IDisposable
     /// <exception cref="ArgumentException"><paramref name="overwriteWhere"/> is given with another mode than Overwrite.</exception>
     public void SinkIceberg(string location, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
         IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
-        CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(SinkIcebergCore(location, mode, overwriteWhere, partitionBy, properties, cloudOptions, async: false, default));
+        bool canEvolve = false, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(SinkIcebergCore(location, mode, overwriteWhere, partitionBy, properties, canEvolve, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="SinkIceberg(string, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, CloudOptions?)"/>
+    /// <inheritdoc cref="SinkIceberg(string, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, bool, CloudOptions?)"/>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="mode">What to do with a table that is there: append to it (the default), replace its rows or partitions, refuse, or write nothing.</param>
     /// <param name="overwriteWhere">With <see cref="IcebergSaveMode.Overwrite"/>, the rows replaced (a row for which it is
@@ -101,22 +103,23 @@ public partial class LazyFrame : IDisposable
     /// <param name="partitionBy">The partition fields of a table this write creates; for a table that is there, its own
     /// (or null).</param>
     /// <param name="properties">The properties of a table this write creates (refused for one that is there).</param>
+    /// <param name="canEvolve">Whether rows of another shape evolve the table's schema: it adds the columns the rows have and the table lacks (optional, at the end of the table or of their struct) and widens the columns the rows hold wider values of (int to long, float to double, a decimal's precision) in the same commit as the rows; false refuses such rows. Columns the rows lack are written null either way.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
     public Task SinkIcebergAsync(string location, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
         IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
-        CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
-        SinkIcebergCore(location, mode, overwriteWhere, partitionBy, properties, cloudOptions, async: true, cancellationToken).AsTask();
+        bool canEvolve = false, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        SinkIcebergCore(location, mode, overwriteWhere, partitionBy, properties, canEvolve, cloudOptions, async: true, cancellationToken).AsTask();
 
     internal async ValueTask SinkIcebergCore(string location, IcebergSaveMode mode, Expr? overwriteWhere,
-        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, CloudOptions? cloudOptions, bool async,
+        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, bool canEvolve, CloudOptions? cloudOptions, bool async,
         CancellationToken cancellationToken)
     {
         IcebergPartitionField[] fields = [.. partitionBy ?? []];
         await IcebergKernelWrite.WriteAsync(CloneHandle(), location, KernelMode(mode),
             overwriteWhere?.CloneHandle(),
             [.. fields.Select(static f => f.Column)], [.. fields.Select(Iceberg.TransformText)], [.. fields.Select(static f => f.Name)],
-            properties, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken).ConfigureAwait(false);
+            properties, canEvolve, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken).ConfigureAwait(false);
     }
 
     internal static IcebergKernelWriteMode KernelMode(IcebergSaveMode mode) => mode switch

@@ -8,7 +8,8 @@ tabs; the others are run. Times are in UTC (spark.sql.session.timeZone). Two sta
 argument] for identity/bucket/truncate), "properties"} creates a table of format version 2; "JEQDELETE:" + JSON {"name",
 "columns" (dotted paths), "rows" (objects by column; a nested key's struct given as null by "<struct>": null), and for a
 partitioned table "partition" (the partition's values, of the table's spec)} commits one Parquet equality delete file of
-those rows.
+those rows. "MERGESCHEMA:" + JSON {"name", "sql"} appends the query's rows with Spark's schema evolution
+(DataFrameWriterV2, merge-schema; the table needs write.spark.accept-any-schema).
 """
 import json
 import os
@@ -107,6 +108,10 @@ for statement in statements:
         continue
     if statement.startswith("JEQDELETE:"):
         java_eq_delete(json.loads(statement[len("JEQDELETE:"):]))
+        continue
+    if statement.startswith("MERGESCHEMA:"):
+        c = json.loads(statement[len("MERGESCHEMA:"):])
+        spark.sql(c["sql"]).writeTo(f"local.db.{c['name']}").option("merge-schema", "true").append()
         continue
     if statement.startswith("Q:"):
         rows = [row[0] for row in spark.sql(statement[2:]).collect()]

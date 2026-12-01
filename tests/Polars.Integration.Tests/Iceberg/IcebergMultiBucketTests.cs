@@ -81,7 +81,7 @@ public class IcebergMultiBucketTests(MinioFixture minio) : IClassFixture<MinioFi
 
         using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x"), new(2, "b", "x"), new(3, "c", "y")])) rows.WriteIceberg(location, cloudOptions: Options());
         IcebergTables.Delete(location, Col("id") == 2L, Options());
-        using (DataFrame rows = DataFrame.From<Row>([new(3, "C", "y"), new(4, "d", "z")])) rows.MergeIceberg(location, ["id"], Options()).Execute();
+        using (DataFrame rows = DataFrame.From<Row>([new(3, "C", "y"), new(4, "d", "z")])) rows.MergeIceberg(location, ["id"], cloudOptions: Options()).Execute();
         // Deleted again by position: the delete file of the earlier delete is read from the other bucket and merged.
         IcebergTables.Delete(location, Col("id") == 1L, Options());
 

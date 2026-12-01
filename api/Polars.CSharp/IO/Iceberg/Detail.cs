@@ -125,7 +125,7 @@ public sealed record IcebergTableDetail(
 }
 
 /// <summary>Operations on Apache Iceberg tables at a path.</summary>
-public static class Iceberg
+public static partial class Iceberg
 {
     /// <summary>
     /// The Apache Iceberg table at <paramref name="location"/>, its rows as <typeparamref name="TRow"/>s, for typed
@@ -138,7 +138,7 @@ public static class Iceberg
         ArgumentNullException.ThrowIfNull(location);
         return new(new TypedTableTarget(() => LazyFrame.ScanIceberg(location, cloudOptions: cloudOptions), IcebergMerge.SourceSuffix,
             (source, keys, clauses, async, cancellationToken) =>
-                IcebergKernelWrite.MergeAsync(location, source.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken)));
+                IcebergKernelWrite.MergeAsync(location, source.CloneHandle(), keys, clauses, false, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken)));
     }
 
     /// <summary>What the table's current metadata tells about it (no data file is read).</summary>

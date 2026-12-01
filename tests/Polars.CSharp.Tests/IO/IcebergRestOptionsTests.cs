@@ -245,7 +245,7 @@ public class IcebergRestOptionsTests
 
         // The rows do not match overwriteWhere: the write fails after the catalog made the table, which is dropped.
         Assert.Throws<Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException>(() =>
-            handle.Write(["db"], "t", rows.Lazy().CloneHandle(), IcebergKernelWriteMode.Overwrite, where.CloneHandle(), null, null, null, null, null));
+            handle.Write(["db"], "t", rows.Lazy().CloneHandle(), IcebergKernelWriteMode.Overwrite, where.CloneHandle(), null, null, null, null, false, null));
 
         Assert.Contains("DELETE /v1/namespaces/db/tables/t", server.Requests);
     }

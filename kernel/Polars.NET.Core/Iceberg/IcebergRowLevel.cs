@@ -128,7 +128,9 @@ internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapsho
     public LazyFrameHandle Rows(IReadOnlySet<string> files, bool paths = false, bool positions = false) =>
         Scan(new IcebergKernelScan.ScanHooks(OnlyFiles: files, RowIndexColumn: positions ? PositionColumn : null), paths ? FileColumn : null);
 
+    // The current snapshot is read by the current schema (a snapshot asked for by id would be read by its own: the columns
+    // as they were before a schema change made after it), as a change to the table reads it.
     private LazyFrameHandle Scan(IcebergKernelScan.ScanHooks hooks, string? pathColumn) =>
-        IcebergKernelScan.Scan(t.Store, null, snapshot?.SnapshotId, null, null, pathColumn, path => DeltaKernelScan.Combine(t.Root, path), t.Cloud,
-            t.Location, loaded: m, hooks: hooks, planner: t.Planner);
+        IcebergKernelScan.Scan(t.Store, null, snapshot is null || snapshot.SnapshotId == m.CurrentSnapshotId ? null : snapshot.SnapshotId, null, null, pathColumn,
+            path => DeltaKernelScan.Combine(t.Root, path), t.Cloud, t.Location, loaded: m, hooks: hooks, planner: t.Planner);
 }

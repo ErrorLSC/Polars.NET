@@ -2,10 +2,10 @@
 
 [Apache Iceberg](https://iceberg.apache.org/) is an open table format: a table is a tree of metadata files (`metadata/vN.metadata.json`, manifest lists, Avro manifests) over Parquet data files, with snapshots, partitioning that readers prune by, row-level deletes and catalogs that keep track of the tables.
 
-**Polars.NET reads and writes Iceberg tables in managed code** (the Seseragi kernel), with no JVM and no Python: it plans each scan from the metadata and manifests, reads the data files with its own Parquet and Avro readers, and writes data files, manifests and metadata itself. Its behaviour is checked against Apache Spark 4.1 with Iceberg 1.12 and against pyiceberg 0.12 in both directions: tables either one writes, the other reads and writes. Tables are read from a path (as Iceberg's Hadoop tables keep them) or through a catalog that serves the [Iceberg REST catalog API](#_9-rest-catalogs).
+**Polars.NET reads and writes Iceberg tables in managed code** (the Seseragi kernel), with no JVM and no Python: it plans each scan from the metadata and manifests, reads the data files with its own Parquet and Avro readers, and writes data files, manifests and metadata itself. Its behaviour is checked against Apache Spark 4.1 with Iceberg 1.12 and against pyiceberg 0.12 in both directions: tables either one writes, the other reads and writes. Tables are read from a path (as Iceberg's Hadoop tables keep them) or through a catalog that serves the [Iceberg REST catalog API](#_10-rest-catalogs).
 
 * **Reading** (format versions 1 to 3): Parquet and Avro data files (a table may have both), columns matched by field id (through the table's name mapping for files written without ids), schema evolution, position deletes, deletion vectors and equality deletes applied (a key below a struct is null where the struct is, as the spec says), a column a file lacks read as its initial default.
-* **Writing** (format version 2): appends, overwrites (whole table, by a predicate, by partition), deletes, updates and merges (copy-on-write, or merge-on-read with position delete files), each one snapshot, with the partition transforms of the spec and the column metrics readers prune by.
+* **Writing** (format version 2): appends, overwrites (whole table, by a predicate, by partition), deletes, updates and merges (copy-on-write, or merge-on-read with position delete files), each one snapshot, with the partition transforms of the spec and the column metrics readers prune by; schema, partition spec and property changes (`ALTER TABLE`), and writes and merges that evolve the schema.
 
 ---
 
@@ -67,7 +67,7 @@ let north =
 
 **Partition fields** are made by the static members of `IcebergPartitionField`: `Identity`, `Bucket(column, buckets)`, `Truncate(column, width)`, `Year`, `Month`, `Day` and `Hour`, each named as Iceberg names it when no name is given (`At_day`, `Id_bucket`); a nested column is named dotted (`address.city`).
 
-**Column types** are taken without loss: integers of 8 to 32 bits as `int`, 64-bit as `long`, categorical and enum columns as `string`, datetimes as `timestamp` (with a time zone: `timestamptz`), times as `time`. Every column a write creates is optional. A write to a table that is there matches the rows to its columns by name: a column the rows lack is written null, and each is cast to its column's type where no value can change (`int` to `long`, `float` to `double`, a decimal to a wider one). Struct fields match by name too, at any depth (in lists and map values as well) and in any order: a field the rows lack is written null unless the table requires it, a field the table lacks is refused. Names match as written (case-sensitive).
+**Column types** are taken without loss: integers of 8 to 32 bits as `int`, 64-bit as `long`, categorical and enum columns as `string`, datetimes as `timestamp` (with a time zone: `timestamptz`), times as `time`. Every column a write creates is optional. A write to a table that is there matches the rows to its columns by name: a column the rows lack is written null, and each is cast to its column's type where no value can change (`int` to `long`, `float` to `double`, a decimal to a wider one). Struct fields match by name too, at any depth (in lists and map values as well) and in any order: a field the rows lack is written null unless the table requires it, a field the table lacks is refused (with `canEvolve: true`, added: see [Schema & Partition Evolution](#_5-schema-partition-evolution)). Names match as written (case-sensitive).
 
 **Fixed and uuid columns** (which tables made by Spark or Java may have) take binaries: a `fixed[L]` column binaries of `L` bytes; a `uuid` column binaries of 16 bytes or text in the canonical form (`8c5e2f1a-0b3c-4d5e-8f60-718293a4b5c6`, either case). A value that does not fit is refused, naming the column and the value. Reads give both as binaries.
 
@@ -357,7 +357,80 @@ record Correction(long ReadingId, string Site, DateTime At, double Value, bool R
 
 ---
 
-## 5. Snapshots & Table Details
+## 5. Schema & Partition Evolution
+
+`Iceberg.AlterTable` changes a table's schema, partitioning and properties as Spark's `ALTER TABLE` statements do, any number of changes in **one commit**: they apply one after another (each sees what the ones before it made) and either all take or none does. The changes are made by `IcebergChange`:
+
+| Change | Spark statement |
+| --- | --- |
+| `AddColumn(column, type, comment, after, first)` | `ADD COLUMN` (optional; also `s.f`, `l.element.f`, `m.value.f`) |
+| `RenameColumn(column, newName)` | `RENAME COLUMN` |
+| `DropColumn(column, ifExists)` | `DROP COLUMN` |
+| `ChangeColumnType(column, type)` | `ALTER COLUMN … TYPE`: `int` to `long`, `float` to `double`, a decimal's precision (its scale kept) |
+| `DropColumnNotNull(column)` | `ALTER COLUMN … DROP NOT NULL` |
+| `SetColumnComment(column, comment)` | `ALTER COLUMN … COMMENT` |
+| `MoveColumn(column, after)` | `ALTER COLUMN … FIRST` / `AFTER` |
+| `AddPartitionField(field)`, `DropPartitionField(name)`, `ReplacePartitionField(name, field)` | `ADD` / `DROP` / `REPLACE PARTITION FIELD` |
+| `SetTableProperties(properties)`, `UnsetTableProperties(keys, ifExists)` | `SET` / `UNSET TBLPROPERTIES` |
+
+Each has a single-change form too: `Iceberg.AddColumns`, `Iceberg.RenameColumn`, `Iceberg.DropColumns`, `Iceberg.ChangeColumnType`, `Iceberg.DropColumnNotNull`, `Iceberg.SetColumnComment`, `Iceberg.MoveColumn`, `Iceberg.AddPartitionField`, `Iceberg.DropPartitionField`, `Iceberg.ReplacePartitionField`, `Iceberg.SetTableProperties`, `Iceberg.UnsetTableProperties` (and `catalog.AlterTable(ns, table, changes)` with the same forms for a REST catalog's tables).
+
+* A column is named by its dotted path (`address.zip`; a list's element as `element`, a map's key and value as `key` and `value`), as written: names compare with regard to case, and a new name that differs from another column of its struct only by case is refused (readers that ignore case, as Spark, would take one for the other).
+* Readers find columns by field id, so no data is rewritten: a renamed column keeps its data, a dropped one is no longer read, and a column added later under a dropped column's name is a new column (field ids are never reused). The rows written before a column was added read null for it.
+* A changed schema gets the next schema id; one equal to a schema the table had (a rename undone) is made current again. Likewise a changed partition spec, and a transform of a column some earlier spec had keeps that partition field's id. The data written from then on is partitioned by the new spec; files written before keep theirs (`RewriteDataFiles` rewrites them into the current one).
+* Refused as Spark refuses them, naming the column and why: a column that is a source of the current partition spec (drop the partition field first), an identifier field, a narrowing or other type change, a required column added, a partition field the spec has, `format-version` and the properties Iceberg keeps itself. Nothing is committed then, nor when the changes change nothing.
+* Added partition fields are named as Spark names them (`id_bucket_16`, `name_trunc_4`, `ts_day`) unless the field is named.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+
+Iceberg.AlterTable("./lake/orders", [
+    IcebergChange.RenameColumn("qty", "quantity"),
+    IcebergChange.ChangeColumnType("quantity", DataType.Int64),
+    IcebergChange.AddColumn("discount", DataType.Float64, after: "price"),
+    IcebergChange.AddPartitionField(IcebergPartitionField.Day("ordered_at")),
+]);
+Iceberg.SetTableProperties("./lake/orders", new Dictionary<string, string> { ["write.target-file-size-bytes"] = "268435456" });
+```
+
+```fsharp [F# (Pipeline)]
+open Polars.FSharp
+
+Iceberg.AlterTable("./lake/orders",
+    [ IcebergChange.RenameColumn("qty", "quantity")
+      IcebergChange.ChangeColumnType("quantity", DataType.Int64)
+      IcebergChange.AddColumn("discount", DataType.Float64, after = "price")
+      IcebergChange.AddPartitionField(IcebergPartitionField.Day "ordered_at") ])
+Iceberg.SetTableProperties("./lake/orders", Map [ "write.target-file-size-bytes", "268435456" ])
+```
+
+:::
+
+**Writes and merges that evolve the schema.** With `canEvolve: true`, a write (`WriteIceberg`, `SinkIceberg`, `catalog.WriteTable`, `catalog.SinkTable`, any save mode) takes rows of another shape as Spark's `merge-schema` writes do: a column the rows have and the table lacks is added (optional, at the end of the table or of its struct, in lists and map values too), and a column the rows hold wider values of (`long` in an `int` column, `double` in a `float` one, a decimal of more precision) is widened. Columns the rows lack are written null, as always; a column that differs from the table's only by case is refused. The schema change is committed **with the rows**, in one commit (Spark commits it first, by itself); a write of no rows commits the schema change alone. A merge started with `canEvolve: true` (`MergeIceberg(location, keys, canEvolve: true)`) does the same for the source's columns when a clause takes whole rows (`WhenMatchedUpdate()` or `WhenNotMatchedInsert()` without assignments), as Spark's `MERGE WITH SCHEMA EVOLUTION`.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using DataFrame rows = DataFrame.From<Order>([new(7, 19.9, "web")]);
+rows.WriteIceberg("./lake/orders", canEvolve: true); // adds the column channel
+
+record Order(long id, double price, string channel);
+```
+
+```fsharp [F# (Pipeline)]
+let rows = DataFrame.create [| Series.create("id", [ 7L ]); Series.create("price", [ 19.9 ]); Series.create("channel", [ "web" ]) |]
+rows.WriteIceberg("./lake/orders", canEvolve = true) // adds the column channel
+```
+
+:::
+
+Changes, writes and merges read and change a table by its current schema: an update or merge after a rename uses the new name. A change another writer's commit beat is made again on the table as it is then (each change checked again). Tables of format version 2.
+
+---
+
+## 6. Snapshots & Table Details
 
 `Iceberg.Snapshots` lists the table's snapshots as Spark's `snapshots` metadata table does: `committed_at` (UTC), `snapshot_id`, `parent_id`, `operation` (`append`, `overwrite`, `delete`, `replace`), `manifest_list` and `summary`, a map of the snapshot's summary (files and records added and removed, totals). `Iceberg.Detail` tells what the current metadata says about the table, without reading a data file: its id, location, format version, current snapshot, partition fields, file and record counts, properties, branches and tags.
 
@@ -387,7 +460,7 @@ printfn "%A rows in %A files, partitioned by %A" detail.NumRecords detail.NumFil
 
 ---
 
-## 6. Table Maintenance
+## 7. Table Maintenance
 
 Every commit adds a snapshot, and the files of old snapshots stay for time travel. `Iceberg.ExpireSnapshots` removes the snapshots no branch or tag keeps any longer, in one commit, then deletes the files only they reached: their manifest lists, the manifests and the data and delete files no kept snapshot reaches, and their statistics files. It keeps what Spark's `expire_snapshots` procedure keeps:
 
@@ -468,17 +541,17 @@ Iceberg.RewriteManifests "./lake/readings"
 
 ---
 
-## 7. Concurrency
+## 8. Concurrency
 
 A commit writes the next `metadata/vN.metadata.json` only if no other writer wrote it first (put-if-absent). A commit another writer beat is made again on the table as it is then, within the table's `commit.retry.*` settings. An overwrite or delete whose files the other writer removed, or (with serializable isolation, `write.delete.isolation-level`'s default) to which it added files that may hold rows it matches, is made again from the start on the new snapshot; with `snapshot` isolation only the removed files are checked. Delete files another writer added to the same data files do not conflict with a merge-on-read delete: both commit, and every row either deletes stays deleted. A merge-on-read update or merge is stricter, as Spark's: delete files another writer added in partitions it may change, or a delete file it replaces that another writer removed, make it again too (a row it rewrites might have been deleted meanwhile).
 
-A compaction (`RewriteDataFiles`) is made again when another writer removed a file it rewrites, or deleted rows of one by position; appends and equality deletes meanwhile do not conflict with it (its files keep the sequence number of the snapshot it read, so those deletes apply to them). A manifest rewrite keeps the manifests other writers added meanwhile, and is planned again when one it replaces is gone.
+A compaction (`RewriteDataFiles`) is made again when another writer removed a file it rewrites, or deleted rows of one by position; appends and equality deletes meanwhile do not conflict with it (its files keep the sequence number of the snapshot it read, so those deletes apply to them). A manifest rewrite keeps the manifests other writers added meanwhile, and is planned again when one it replaces is gone. A schema, spec or property change is checked again and made again on the table as another writer left it; a write or merge that evolves the schema fails when another writer changed the schema meanwhile (write it again).
 
 ---
 
-## 8. Asynchronous operations
+## 9. Asynchronous operations
 
-The writes, deletes, updates and merges have asynchronous forms (`WriteIcebergAsync`, `SinkIcebergAsync`, `Iceberg.DeleteAsync`, `Iceberg.UpdateAsync`, a merge builder's `ExecuteAsync`, `Iceberg.CreateTableAsync`, `Iceberg.ExpireSnapshotsAsync`, `Iceberg.FindOrphanFilesAsync`, `Iceberg.RemoveOrphanFilesAsync`, `Iceberg.RewriteDataFilesAsync`, `Iceberg.RewriteManifestsAsync`), as do the reads of the metadata (`Iceberg.DetailAsync`, `Iceberg.SnapshotsAsync`, `LazyFrame.ScanIcebergAsync`, which make the frame) and every operation of a REST catalog (`ListNamespacesAsync`, `CreateTableAsync`, `ScanTableAsync`, `WriteTableAsync`, `DeleteAsync`, ...). They return a `Task` (F#: `Task`, with an optional `cancellationToken`).
+The writes, deletes, updates and merges have asynchronous forms (`WriteIcebergAsync`, `SinkIcebergAsync`, `Iceberg.DeleteAsync`, `Iceberg.UpdateAsync`, a merge builder's `ExecuteAsync`, `Iceberg.CreateTableAsync`, `Iceberg.ExpireSnapshotsAsync`, `Iceberg.FindOrphanFilesAsync`, `Iceberg.RemoveOrphanFilesAsync`, `Iceberg.RewriteDataFilesAsync`, `Iceberg.RewriteManifestsAsync`, `Iceberg.AlterTableAsync` and the single-change forms), as do the reads of the metadata (`Iceberg.DetailAsync`, `Iceberg.SnapshotsAsync`, `LazyFrame.ScanIcebergAsync`, which make the frame) and every operation of a REST catalog (`ListNamespacesAsync`, `CreateTableAsync`, `ScanTableAsync`, `WriteTableAsync`, `DeleteAsync`, ...). They return a `Task` (F#: `Task`, with an optional `cancellationToken`).
 
 An asynchronous operation awaits the metadata, the catalog, the uploads and the commit, and runs the engine's part (the queries that compute the rows and stream them into data files, and the position delete files it writes) on a thread of its own: the calling thread is free while it runs. A cancellation is honoured until the commit is sent: the engine stops at its next batch and the files written are deleted, so the table is left as it was. A write that would have made a table makes none, as Spark's `CREATE TABLE AS SELECT` that fails: a table at a path is made by the commit of its first rows (its first metadata file holds their snapshot), one in a REST catalog is staged and made by that commit (a catalog that makes it at once drops it again). Once sent, a commit is not cancelled.
 
@@ -514,7 +587,7 @@ A scan made asynchronously reads the schema of the table's first data file block
 
 ---
 
-## 9. REST Catalogs
+## 10. REST Catalogs
 
 `IcebergRestCatalog` works with catalogs that serve the Iceberg REST catalog API (it is checked against Apache Polaris and Apache Iceberg's REST fixture). It covers the catalog's namespaces and tables, and it scans and writes tables with the storage settings and credentials the catalog vends. Vended credentials are renewed before they expire. A catalog that plans the scans of a table itself (`scan-planning-mode` `server`) is asked to: scans, and the deletes, updates and merges of the table, send it the snapshot and the filter (the part an Iceberg expression can carry; the rest is applied to the rows read) and read the files it plans with their delete files, waiting while it plans asynchronously and fetching its plan in parts as it hands them out; credentials it vends with a plan read the files. A catalog that restricts reads (`read-restrictions`) is refused. Namespaces are given by their levels (`["sales"]`, `["sales", "eu"]`).
 

@@ -442,6 +442,18 @@ Every scan Polars.NET runs itself (CSV, NDJSON, Excel, Avro, Delta tables with v
 * `IcebergRestCatalog` has the same three (`ExpireSnapshots(ns, table, ...)`, ...), committing through the catalog and reaching the files with the credentials it vends; F# alike; every one has an `...Async` form (an expiry is cancelled until its commit is sent).
 * Commits to a table with `write.metadata.delete-after-commit.enabled` delete the metadata files its log no longer names (`write.metadata.previous-versions-max`), as Iceberg's Java library does.
 
+## Iceberg: schema, partition and property changes
+
+### New
+
+* `Iceberg.AlterTable(location, changes)` changes a table's schema, partition spec and properties as Spark's `ALTER TABLE` statements do, any number of `IcebergChange`s in one commit (applied one after another; all or none): `AddColumn` (top-level or nested, also in list elements and map values; `after` / `first`), `RenameColumn`, `DropColumn`, `ChangeColumnType` (int to long, float to double, decimal precision), `DropColumnNotNull`, `SetColumnComment`, `MoveColumn`, `AddPartitionField` / `DropPartitionField` / `ReplacePartitionField`, `SetTableProperties` / `UnsetTableProperties`. Single-change forms (`Iceberg.AddColumns`, `Iceberg.RenameColumn`, …) and `IcebergRestCatalog` members (committed through the catalog with Java's requirements) alike; F# alike; every one has an `...Async` form.
+* Field ids, schema and spec ids, partition field names and ids are assigned as Iceberg's Java library assigns them (a schema or spec equal to an earlier one is made current again; a transform of a column an earlier spec had keeps its field id), and the changes Spark refuses are refused with the reason (a partition source dropped, a narrowing, a name differing from another only by case, …). Nothing is committed when nothing changes.
+* `canEvolve` on `WriteIceberg` / `SinkIceberg` / `catalog.WriteTable` / `catalog.SinkTable` and on `MergeIceberg` / `catalog.MergeTable`: rows of another shape add the columns the table lacks and widen the columns they hold wider values of (as Spark's `merge-schema` writes and `MERGE WITH SCHEMA EVOLUTION`), in the same commit as the rows (Spark commits the schema first, by itself).
+
+### Fixed
+
+* Updates, deletes, merges and compaction read the table by its current schema; they read the current snapshot by the schema it was written with, so after a schema change made by another engine (a column renamed by Spark) they failed or read the old names.
+
 ## Iceberg: compaction and manifest rewrites
 
 ### New

@@ -8,10 +8,10 @@ namespace Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
 
 /// <summary>
 /// A table of an Iceberg REST catalog as a commit target: a change is committed as Java's REST client commits one,
-/// requiring the table's UUID and each ref the change was made for at its snapshot (<c>assert-table-uuid</c>,
-/// <c>assert-ref-snapshot-id</c>: for a snapshot, <c>main</c> at its parent), then its updates (a snapshot added and
-/// <c>main</c> moved to it; refs removed, snapshots removed with their statistics); a failed requirement (409) is
-/// another writer's commit first, and the table is loaded again.
+/// requiring the table's UUID and the state the change was made for (<c>assert-table-uuid</c>, then its requirements:
+/// for a snapshot <c>main</c> at its parent, for a schema or spec change the current ones and the last ids assigned),
+/// then its updates (a snapshot added and <c>main</c> moved to it; refs removed, snapshots removed with their statistics;
+/// schemas, specs and properties); a failed requirement (409) is another writer's commit first, and the table is loaded again.
 /// </summary>
 internal sealed class RestTarget(IcebergRestClient client, string[] ns, string table, IcebergRestTable loaded) : ICommitTarget
 {
@@ -34,15 +34,7 @@ internal sealed class RestTarget(IcebergRestClient client, string[] ns, string t
                 w.WriteString("uuid", uuid);
                 w.WriteEndObject();
             }
-            foreach (RefRequirement required in change.Requirements)
-            {
-                w.WriteStartObject();
-                w.WriteString("type", "assert-ref-snapshot-id");
-                w.WriteString("ref", required.Ref);
-                if (required.SnapshotId is long id) w.WriteNumber("snapshot-id", id);
-                else w.WriteNull("snapshot-id");
-                w.WriteEndObject();
-            }
+            foreach (TableRequirement required in change.Requirements) RestUpdates.Requirement(w, required);
         }, w => RestUpdates.Write(w, change, m), async, CancellationToken.None).ConfigureAwait(false);
         if (committed is null) return false;
         Current = committed;
@@ -188,10 +180,87 @@ internal static class RestUpdates
                         w.WriteEndObject();
                     }
                     break;
+                case TableUpdate.AddSchema schema:
+                    w.WriteStartObject();
+                    w.WriteString("action", "add-schema");
+                    w.WritePropertyName("schema");
+                    MetadataJson.WriteSchema(w, schema.Schema);
+                    w.WriteNumber("last-column-id", schema.LastColumnId);
+                    w.WriteEndObject();
+                    break;
+                case TableUpdate.SetCurrentSchema current:
+                    w.WriteStartObject();
+                    w.WriteString("action", "set-current-schema");
+                    w.WriteNumber("schema-id", current.SchemaId);
+                    w.WriteEndObject();
+                    break;
+                case TableUpdate.AddSpec spec:
+                    w.WriteStartObject();
+                    w.WriteString("action", "add-spec");
+                    w.WritePropertyName("spec");
+                    MetadataJson.WriteSpec(w, spec.Spec);
+                    w.WriteEndObject();
+                    break;
+                case TableUpdate.SetDefaultSpec spec:
+                    w.WriteStartObject();
+                    w.WriteString("action", "set-default-spec");
+                    w.WriteNumber("spec-id", spec.SpecId);
+                    w.WriteEndObject();
+                    break;
+                case TableUpdate.SetProperties set:
+                    w.WriteStartObject();
+                    w.WriteString("action", "set-properties");
+                    w.WriteStartObject("updates");
+                    foreach (var (key, value) in set.Updates) w.WriteString(key, value);
+                    w.WriteEndObject();
+                    w.WriteEndObject();
+                    break;
+                case TableUpdate.RemoveProperties unset:
+                    w.WriteStartObject();
+                    w.WriteString("action", "remove-properties");
+                    w.WriteStartArray("removals");
+                    foreach (string key in unset.Removals) w.WriteStringValue(key);
+                    w.WriteEndArray();
+                    w.WriteEndObject();
+                    break;
                 default:
                     throw new InvalidOperationException($"The update {update.GetType().Name} is not one a REST commit sends.");
             }
         }
+    }
+
+    /// <summary>A requirement, as Java's REST client asserts it.</summary>
+    public static void Requirement(Utf8JsonWriter w, TableRequirement required)
+    {
+        w.WriteStartObject();
+        switch (required)
+        {
+            case RefRequirement r:
+                w.WriteString("type", "assert-ref-snapshot-id");
+                w.WriteString("ref", r.Ref);
+                if (r.SnapshotId is long id) w.WriteNumber("snapshot-id", id);
+                else w.WriteNull("snapshot-id");
+                break;
+            case CurrentSchemaRequirement r:
+                w.WriteString("type", "assert-current-schema-id");
+                w.WriteNumber("current-schema-id", r.SchemaId);
+                break;
+            case LastColumnIdRequirement r:
+                w.WriteString("type", "assert-last-assigned-field-id");
+                w.WriteNumber("last-assigned-field-id", r.LastColumnId);
+                break;
+            case DefaultSpecRequirement r:
+                w.WriteString("type", "assert-default-spec-id");
+                w.WriteNumber("default-spec-id", r.SpecId);
+                break;
+            case LastPartitionIdRequirement r:
+                w.WriteString("type", "assert-last-assigned-partition-id");
+                w.WriteNumber("last-assigned-partition-id", r.LastPartitionId);
+                break;
+            default:
+                throw new InvalidOperationException($"The requirement {required.GetType().Name} is not one a REST commit sends.");
+        }
+        w.WriteEndObject();
     }
 
     public static void Snapshot(Utf8JsonWriter w, Snapshot snapshot)

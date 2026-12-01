@@ -20,19 +20,60 @@ internal abstract record TableUpdate
 
     /// <summary>Removes a branch or a tag (never <c>main</c>).</summary>
     public sealed record RemoveRef(string Name) : TableUpdate;
+
+    /// <summary>Adds a schema (its id one no schema of the table has), and raises the table's last column id to <paramref name="LastColumnId"/>.</summary>
+    public sealed record AddSchema(IcebergSchema Schema, int LastColumnId) : TableUpdate;
+
+    /// <summary>Makes a schema the current one: by its id, or <see cref="LastAdded"/> for the schema this change added.</summary>
+    public sealed record SetCurrentSchema(int SchemaId) : TableUpdate;
+
+    /// <summary>Adds a partition spec (its id one no spec of the table has); the last partition id rises to its fields'.</summary>
+    public sealed record AddSpec(PartitionSpec Spec) : TableUpdate;
+
+    /// <summary>Makes a partition spec the default one: by its id, or <see cref="LastAdded"/> for the spec this change added.</summary>
+    public sealed record SetDefaultSpec(int SpecId) : TableUpdate;
+
+    /// <summary>Sets table properties (added, or their values replaced).</summary>
+    public sealed record SetProperties(IReadOnlyDictionary<string, string> Updates) : TableUpdate;
+
+    /// <summary>Removes table properties.</summary>
+    public sealed record RemoveProperties(IReadOnlyList<string> Removals) : TableUpdate;
+
+    /// <summary>The id that names the schema or spec added by the same change (the REST spec's <c>-1</c>).</summary>
+    public const int LastAdded = -1;
 }
 
 /// <summary>
-/// The state a commit's changes were made for: each named ref at its snapshot (null: no such ref). A catalog refuses
-/// the commit when the table no longer is in it (another writer committed first); a commit to a path is made on the
-/// metadata file read, so it holds by itself.
+/// What a commit requires of the table: the state its changes were made for. A catalog refuses the commit when the table
+/// is no longer in it (another writer committed first); a commit to a path is made on the metadata file read, so it holds
+/// by itself.
 /// </summary>
-internal readonly record struct RefRequirement(string Ref, long? SnapshotId);
+internal abstract record TableRequirement
+{
+    private protected TableRequirement()
+    {
+    }
+}
+
+/// <summary>A named ref at its snapshot (null: no such ref) (<c>assert-ref-snapshot-id</c>).</summary>
+internal sealed record RefRequirement(string Ref, long? SnapshotId) : TableRequirement;
+
+/// <summary>The current schema's id (<c>assert-current-schema-id</c>).</summary>
+internal sealed record CurrentSchemaRequirement(int SchemaId) : TableRequirement;
+
+/// <summary>The last column id assigned (<c>assert-last-assigned-field-id</c>): no column added meanwhile.</summary>
+internal sealed record LastColumnIdRequirement(int LastColumnId) : TableRequirement;
+
+/// <summary>The default partition spec's id (<c>assert-default-spec-id</c>).</summary>
+internal sealed record DefaultSpecRequirement(int SpecId) : TableRequirement;
+
+/// <summary>The last partition field id assigned (<c>assert-last-assigned-partition-id</c>).</summary>
+internal sealed record LastPartitionIdRequirement(int LastPartitionId) : TableRequirement;
 
 /// <summary>What a commit changes in a table's metadata, and the state it requires of the table.</summary>
 /// <param name="Updates">The changes, in order.</param>
-/// <param name="Requirements">The refs as the changes were made for them.</param>
-internal sealed record TableChange(IReadOnlyList<TableUpdate> Updates, IReadOnlyList<RefRequirement> Requirements)
+/// <param name="Requirements">The state the changes were made for.</param>
+internal sealed record TableChange(IReadOnlyList<TableUpdate> Updates, IReadOnlyList<TableRequirement> Requirements)
 {
     /// <summary>A new snapshot made <c>main</c>'s, required to be made on <paramref name="parent"/> (main's snapshot now).</summary>
     public static TableChange Snapshot(Snapshot snapshot, long? parent) => new([new TableUpdate.AddSnapshot(snapshot)], [new RefRequirement("main", parent)]);
@@ -45,4 +86,15 @@ internal sealed record TableChange(IReadOnlyList<TableUpdate> Updates, IReadOnly
 
     /// <summary>The refs this change removes.</summary>
     public IEnumerable<string> RemovedRefs => Updates.OfType<TableUpdate.RemoveRef>().Select(static r => r.Name);
+
+    /// <summary>
+    /// <paramref name="m"/> with the schemas as this change leaves them (a schema it adds there and current, or the one
+    /// it makes current); every other member as it is. For writing data by the schema the commit will make current.
+    /// </summary>
+    public TableMetadata WithSchema(TableMetadata m)
+    {
+        if (Updates.OfType<TableUpdate.AddSchema>().LastOrDefault() is { } added)
+            return m with { Schemas = [.. m.Schemas, added.Schema], CurrentSchemaId = added.Schema.SchemaId, LastColumnId = Math.Max(m.LastColumnId, added.LastColumnId) };
+        return Updates.OfType<TableUpdate.SetCurrentSchema>().LastOrDefault() is { SchemaId: >= 0 } current ? m with { CurrentSchemaId = current.SchemaId } : m;
+    }
 }

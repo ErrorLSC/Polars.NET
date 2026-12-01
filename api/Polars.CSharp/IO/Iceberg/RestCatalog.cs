@@ -355,16 +355,17 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
     /// <param name="overwriteWhere">With <see cref="IcebergSaveMode.Overwrite"/>, the rows replaced; null replaces every row.</param>
     /// <param name="partitionBy">The partition fields of a table this write creates; for one that is there, its own (or null).</param>
     /// <param name="properties">The properties of a table this write creates.</param>
+    /// <param name="canEvolve">Whether rows of another shape evolve the table's schema: it adds the columns the rows have and the table lacks (optional, at the end of the table or of their struct) and widens the columns the rows hold wider values of (int to long, float to double, a decimal's precision) in the same commit as the rows; false refuses such rows. Columns the rows lack are written null either way.</param>
     /// <param name="cloudOptions">Storage settings under the catalog's.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is there (ErrorIfExists), the rows do
     /// not fit it, or the commit failed.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Catalog.CatalogException">The catalog refused it otherwise or could not be reached.</exception>
     public void SinkTable(string[] ns, string table, LazyFrame rows, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
         IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
-        CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(SinkTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, cloudOptions, async: false, default));
+        bool canEvolve = false, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(SinkTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, canEvolve, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="SinkTable(string[], string, LazyFrame, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, CloudOptions?)"/>
+    /// <inheritdoc cref="SinkTable(string[], string, LazyFrame, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, bool, CloudOptions?)"/>
     /// <param name="ns">The table's namespace.</param>
     /// <param name="table">The table's name.</param>
     /// <param name="rows">The rows.</param>
@@ -372,22 +373,23 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
     /// <param name="overwriteWhere">With <see cref="IcebergSaveMode.Overwrite"/>, the rows replaced; null replaces every row.</param>
     /// <param name="partitionBy">The partition fields of a table this write creates; for one that is there, its own (or null).</param>
     /// <param name="properties">The properties of a table this write creates.</param>
+    /// <param name="canEvolve">Whether rows of another shape evolve the table's schema: it adds the columns the rows have and the table lacks (optional, at the end of the table or of their struct) and widens the columns the rows hold wider values of (int to long, float to double, a decimal's precision) in the same commit as the rows; false refuses such rows. Columns the rows lack are written null either way.</param>
     /// <param name="cloudOptions">Storage settings under the catalog's.</param>
     /// <param name="cancellationToken">Cancels the operation until its request (or commit) is sent; a commit sent is not cancelled.</param>
     public Task SinkTableAsync(string[] ns, string table, LazyFrame rows, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
         IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
-        CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
-        SinkTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, cloudOptions, async: true, cancellationToken).AsTask();
+        bool canEvolve = false, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        SinkTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, canEvolve, cloudOptions, async: true, cancellationToken).AsTask();
 
     internal async ValueTask SinkTableCore(string[] ns, string table, LazyFrame rows, IcebergSaveMode mode, Expr? overwriteWhere,
-        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, CloudOptions? cloudOptions, bool async,
+        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, bool canEvolve, CloudOptions? cloudOptions, bool async,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(rows);
         IcebergPartitionField[] fields = [.. partitionBy ?? []];
         await _handle.WriteAsync(ns, table, rows.CloneHandle(), LazyFrame.KernelMode(mode), overwriteWhere?.CloneHandle(),
             [.. fields.Select(static f => f.Column)],
-            [.. fields.Select(Iceberg.TransformText)], [.. fields.Select(static f => f.Name)], properties, CloudOptions.ToCloudArgs(cloudOptions),
+            [.. fields.Select(Iceberg.TransformText)], [.. fields.Select(static f => f.Name)], properties, canEvolve, CloudOptions.ToCloudArgs(cloudOptions),
                 async, cancellationToken).ConfigureAwait(false);
     }
 
@@ -395,22 +397,22 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
     /// <inheritdoc cref="SinkTable"/>
     public void WriteTable(string[] ns, string table, DataFrame rows, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
         IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
-        CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(WriteTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, cloudOptions, async: false, default));
+        bool canEvolve = false, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(WriteTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, canEvolve, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="WriteTable(string[], string, DataFrame, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, CloudOptions?)"/>
+    /// <inheritdoc cref="WriteTable(string[], string, DataFrame, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, bool, CloudOptions?)"/>
     public Task WriteTableAsync(string[] ns, string table, DataFrame rows, IcebergSaveMode mode = IcebergSaveMode.Append,
         Expr? overwriteWhere = null, IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
-        CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
-        WriteTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, cloudOptions, async: true, cancellationToken).AsTask();
+        bool canEvolve = false, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        WriteTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, canEvolve, cloudOptions, async: true, cancellationToken).AsTask();
 
     internal async ValueTask WriteTableCore(string[] ns, string table, DataFrame rows, IcebergSaveMode mode, Expr? overwriteWhere,
-        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, CloudOptions? cloudOptions, bool async,
+        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, bool canEvolve, CloudOptions? cloudOptions, bool async,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(rows);
         using LazyFrame lf = rows.Lazy();
-        await SinkTableCore(ns, table, lf, mode, overwriteWhere, partitionBy, properties, cloudOptions, async,
+        await SinkTableCore(ns, table, lf, mode, overwriteWhere, partitionBy, properties, canEvolve, cloudOptions, async,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -441,19 +443,19 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
     /// Starts a merge of <paramref name="source"/>'s rows into a table of the catalog by <paramref name="mergeKeys"/>, as
     /// <see cref="LazyFrame.MergeIceberg"/> merges into one at a path; <see cref="IcebergMergeBuilder.Execute"/> runs it.
     /// </summary>
-    public IcebergMergeBuilder MergeTable(string[] ns, string table, LazyFrame source, string[] mergeKeys, CloudOptions? cloudOptions = null)
+    public IcebergMergeBuilder MergeTable(string[] ns, string table, LazyFrame source, string[] mergeKeys, bool canEvolve = false, CloudOptions? cloudOptions = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         return new IcebergMergeBuilder(source, mergeKeys, () => ScanTable(ns, table, cloudOptions: cloudOptions),
             (rows, keys, clauses, async, cancellationToken) =>
-                _handle.MergeAsync(ns, table, rows.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken));
+                _handle.MergeAsync(ns, table, rows.CloneHandle(), keys, clauses, canEvolve, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken));
     }
 
-    /// <inheritdoc cref="MergeTable(string[], string, LazyFrame, string[], CloudOptions?)"/>
-    public IcebergMergeBuilder MergeTable(string[] ns, string table, DataFrame source, string[] mergeKeys, CloudOptions? cloudOptions = null)
+    /// <inheritdoc cref="MergeTable(string[], string, LazyFrame, string[], bool, CloudOptions?)"/>
+    public IcebergMergeBuilder MergeTable(string[] ns, string table, DataFrame source, string[] mergeKeys, bool canEvolve = false, CloudOptions? cloudOptions = null)
     {
         ArgumentNullException.ThrowIfNull(source);
-        return MergeTable(ns, table, source.Lazy(), mergeKeys, cloudOptions);
+        return MergeTable(ns, table, source.Lazy(), mergeKeys, canEvolve, cloudOptions);
     }
 
     /// <summary>Updates the rows of a table of the catalog that a predicate matches, as <see cref="Iceberg.Update"/> updates one at a path.</summary>
@@ -503,6 +505,224 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
     internal async ValueTask ExpireSnapshotsCore(string[] ns, string table, TimeSpan? olderThan, int? retainLast, CloudOptions? cloudOptions, bool async,
         CancellationToken cancellationToken) =>
         await _handle.ExpireSnapshotsAsync(ns, table, olderThan, retainLast, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// Changes a table of the catalog's schema, partitioning or properties in one commit, as <see cref="Iceberg.AlterTable"/>
+    /// changes one at a path (committed through the catalog, requiring the schema and partition spec the changes were made on).
+    /// </summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="changes">The changes (<see cref="IcebergChange"/>), in order.</param>
+    public void AlterTable(string[] ns, string table, IEnumerable<IcebergChange> changes) =>
+        DualMode.Sync(AlterCore(ns, table, changes, async: false, default));
+
+    /// <inheritdoc cref="AlterTable(string[], string, IEnumerable{IcebergChange})"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="changes">The changes (<see cref="IcebergChange"/>), in order.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task AlterTableAsync(string[] ns, string table, IEnumerable<IcebergChange> changes, CancellationToken cancellationToken = default) =>
+        AlterCore(ns, table, changes, async: true, cancellationToken).AsTask();
+
+    internal async ValueTask AlterCore(string[] ns, string table, IEnumerable<IcebergChange> changes, bool async, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(changes);
+        await _handle.AlterTableAsync(ns, table, Iceberg.Alterations(changes), async, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Adds columns (<see cref="IcebergChange.AddColumn"/>) to a table of the catalog; see <see cref="AlterTable"/>.</summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="columns">The columns, added in order.</param>
+    public void AddColumns(string[] ns, string table, IEnumerable<IcebergNewColumn> columns) =>
+        AlterTable(ns, table, Iceberg.NewColumns(columns));
+
+    /// <inheritdoc cref="AddColumns(string[], string, IEnumerable{IcebergNewColumn})"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="columns">The columns, added in order.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task AddColumnsAsync(string[] ns, string table, IEnumerable<IcebergNewColumn> columns, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(ns, table, Iceberg.NewColumns(columns), cancellationToken);
+
+    /// <summary>Renames a column (<see cref="IcebergChange.RenameColumn"/>) to a table of the catalog; see <see cref="AlterTable"/>.</summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="column">The column's dotted path.</param>
+    /// <param name="newName">Its new name.</param>
+    public void RenameColumn(string[] ns, string table, string column, string newName) =>
+        AlterTable(ns, table, [IcebergChange.RenameColumn(column, newName)]);
+
+    /// <inheritdoc cref="RenameColumn(string[], string, string, string)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="column">The column's dotted path.</param>
+    /// <param name="newName">Its new name.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task RenameColumnAsync(string[] ns, string table, string column, string newName, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(ns, table, [IcebergChange.RenameColumn(column, newName)], cancellationToken);
+
+    /// <summary>Drops columns (<see cref="IcebergChange.DropColumn"/>) to a table of the catalog; see <see cref="AlterTable"/>.</summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="columns">The columns' dotted paths.</param>
+    /// <param name="ifExists">Pass over columns the table does not have instead of failing.</param>
+    public void DropColumns(string[] ns, string table, IEnumerable<string> columns, bool ifExists = false) =>
+        AlterTable(ns, table, Iceberg.Drops(columns, ifExists));
+
+    /// <inheritdoc cref="DropColumns(string[], string, IEnumerable{string}, bool)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="columns">The columns' dotted paths.</param>
+    /// <param name="ifExists">Pass over columns the table does not have instead of failing.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task DropColumnsAsync(string[] ns, string table, IEnumerable<string> columns, bool ifExists = false, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(ns, table, Iceberg.Drops(columns, ifExists), cancellationToken);
+
+    /// <summary>Widens a column's type (<see cref="IcebergChange.ChangeColumnType"/>) to a table of the catalog; see <see cref="AlterTable"/>.</summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="column">The column's dotted path.</param>
+    /// <param name="type">The wider type.</param>
+    public void ChangeColumnType(string[] ns, string table, string column, DataType type) =>
+        AlterTable(ns, table, [IcebergChange.ChangeColumnType(column, type)]);
+
+    /// <inheritdoc cref="ChangeColumnType(string[], string, string, DataType)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="column">The column's dotted path.</param>
+    /// <param name="type">The wider type.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task ChangeColumnTypeAsync(string[] ns, string table, string column, DataType type, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(ns, table, [IcebergChange.ChangeColumnType(column, type)], cancellationToken);
+
+    /// <summary>Makes a required column optional (<see cref="IcebergChange.DropColumnNotNull"/>) to a table of the catalog; see <see cref="AlterTable"/>.</summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="column">The column's dotted path.</param>
+    public void DropColumnNotNull(string[] ns, string table, string column) =>
+        AlterTable(ns, table, [IcebergChange.DropColumnNotNull(column)]);
+
+    /// <inheritdoc cref="DropColumnNotNull(string[], string, string)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="column">The column's dotted path.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task DropColumnNotNullAsync(string[] ns, string table, string column, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(ns, table, [IcebergChange.DropColumnNotNull(column)], cancellationToken);
+
+    /// <summary>Sets a column's comment (<see cref="IcebergChange.SetColumnComment"/>) to a table of the catalog; see <see cref="AlterTable"/>.</summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="column">The column's dotted path.</param>
+    /// <param name="comment">The comment.</param>
+    public void SetColumnComment(string[] ns, string table, string column, string comment) =>
+        AlterTable(ns, table, [IcebergChange.SetColumnComment(column, comment)]);
+
+    /// <inheritdoc cref="SetColumnComment(string[], string, string, string)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="column">The column's dotted path.</param>
+    /// <param name="comment">The comment.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task SetColumnCommentAsync(string[] ns, string table, string column, string comment, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(ns, table, [IcebergChange.SetColumnComment(column, comment)], cancellationToken);
+
+    /// <summary>Moves a column within its struct (<see cref="IcebergChange.MoveColumn"/>) to a table of the catalog; see <see cref="AlterTable"/>.</summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="column">The column's dotted path.</param>
+    /// <param name="after">The column of the same struct it comes after (its name only); null to place it first.</param>
+    public void MoveColumn(string[] ns, string table, string column, string? after = null) =>
+        AlterTable(ns, table, [IcebergChange.MoveColumn(column, after)]);
+
+    /// <inheritdoc cref="MoveColumn(string[], string, string, string?)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="column">The column's dotted path.</param>
+    /// <param name="after">The column of the same struct it comes after (its name only); null to place it first.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task MoveColumnAsync(string[] ns, string table, string column, string? after = null, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(ns, table, [IcebergChange.MoveColumn(column, after)], cancellationToken);
+
+    /// <summary>Partitions by a transform of a column too (<see cref="IcebergChange.AddPartitionField"/>) to a table of the catalog; see <see cref="AlterTable"/>.</summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="field">The partition field.</param>
+    public void AddPartitionField(string[] ns, string table, IcebergPartitionField field) =>
+        AlterTable(ns, table, [IcebergChange.AddPartitionField(field)]);
+
+    /// <inheritdoc cref="AddPartitionField(string[], string, IcebergPartitionField)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="field">The partition field.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task AddPartitionFieldAsync(string[] ns, string table, IcebergPartitionField field, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(ns, table, [IcebergChange.AddPartitionField(field)], cancellationToken);
+
+    /// <summary>Stops partitioning by a partition field (<see cref="IcebergChange.DropPartitionField"/>) to a table of the catalog; see <see cref="AlterTable"/>.</summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="name">The partition field's name.</param>
+    public void DropPartitionField(string[] ns, string table, string name) =>
+        AlterTable(ns, table, [IcebergChange.DropPartitionField(name)]);
+
+    /// <inheritdoc cref="DropPartitionField(string[], string, string)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="name">The partition field's name.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task DropPartitionFieldAsync(string[] ns, string table, string name, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(ns, table, [IcebergChange.DropPartitionField(name)], cancellationToken);
+
+    /// <summary>Replaces a partition field by another (<see cref="IcebergChange.ReplacePartitionField"/>) to a table of the catalog; see <see cref="AlterTable"/>.</summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="name">The partition field replaced.</param>
+    /// <param name="field">The one in its place.</param>
+    public void ReplacePartitionField(string[] ns, string table, string name, IcebergPartitionField field) =>
+        AlterTable(ns, table, [IcebergChange.ReplacePartitionField(name, field)]);
+
+    /// <inheritdoc cref="ReplacePartitionField(string[], string, string, IcebergPartitionField)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="name">The partition field replaced.</param>
+    /// <param name="field">The one in its place.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task ReplacePartitionFieldAsync(string[] ns, string table, string name, IcebergPartitionField field, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(ns, table, [IcebergChange.ReplacePartitionField(name, field)], cancellationToken);
+
+    /// <summary>Sets table properties (<see cref="IcebergChange.SetTableProperties"/>) to a table of the catalog; see <see cref="AlterTable"/>.</summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="properties">The properties and their values.</param>
+    public void SetTableProperties(string[] ns, string table, IReadOnlyDictionary<string, string> properties) =>
+        AlterTable(ns, table, [IcebergChange.SetTableProperties(properties)]);
+
+    /// <inheritdoc cref="SetTableProperties(string[], string, IReadOnlyDictionary{string, string})"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="properties">The properties and their values.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task SetTablePropertiesAsync(string[] ns, string table, IReadOnlyDictionary<string, string> properties, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(ns, table, [IcebergChange.SetTableProperties(properties)], cancellationToken);
+
+    /// <summary>Removes table properties (<see cref="IcebergChange.UnsetTableProperties"/>) to a table of the catalog; see <see cref="AlterTable"/>.</summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="keys">The properties.</param>
+    /// <param name="ifExists">Pass over properties the table does not have instead of failing.</param>
+    public void UnsetTableProperties(string[] ns, string table, IEnumerable<string> keys, bool ifExists = false) =>
+        AlterTable(ns, table, [IcebergChange.UnsetTableProperties(keys, ifExists)]);
+
+    /// <inheritdoc cref="UnsetTableProperties(string[], string, IEnumerable{string}, bool)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="keys">The properties.</param>
+    /// <param name="ifExists">Pass over properties the table does not have instead of failing.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task UnsetTablePropertiesAsync(string[] ns, string table, IEnumerable<string> keys, bool ifExists = false, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(ns, table, [IcebergChange.UnsetTableProperties(keys, ifExists)], cancellationToken);
 
     /// <summary>
     /// Compacts the data files of a table of the catalog, as <see cref="Iceberg.RewriteDataFiles"/> does at a path (the
@@ -618,7 +838,7 @@ public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? crede
         ArgumentNullException.ThrowIfNull(table);
         return new(new TypedTableTarget(() => ScanTable(ns, table, cloudOptions: cloudOptions), IcebergMerge.SourceSuffix,
             (source, keys, clauses, async, cancellationToken) =>
-                _handle.MergeAsync(ns, table, source.CloneHandle(), keys, clauses, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken)));
+                _handle.MergeAsync(ns, table, source.CloneHandle(), keys, clauses, false, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken)));
     }
 
     /// <summary>Closes the catalog: later calls throw <see cref="ObjectDisposedException"/>.</summary>
