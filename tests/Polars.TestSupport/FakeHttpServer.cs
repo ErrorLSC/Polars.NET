@@ -5,7 +5,7 @@ using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
-namespace Seseragi.Lakehouse.Tests;
+namespace Polars.TestSupport;
 
 /// <summary>A request as the fake server saw it.</summary>
 public sealed record SeenRequest(string Method, string PathAndQuery, IReadOnlyDictionary<string, string> Headers, string Body = "")

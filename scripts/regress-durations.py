@@ -9,18 +9,22 @@ takes 10 is a regression to look into, and one 10 times faster may have stopped 
   regress-durations.py report <store> <configuration> <status-dir> <trx-dir>
       compares the run's groups and tests with the last recorded durations, prints what moved, then records the run
 
-The store holds one JSON file per configuration: {"groups": {group: seconds}, "tests": {test: seconds}}. A test's
-duration is recorded when it passed; a group's when its run passed.
+The store holds one JSON file per configuration: {"groups": {group: [seconds...]}, "tests": {test: [seconds...]}}, the
+last HISTORY durations of each, newest last. A test's duration is recorded when it passed; a group's when its run
+passed. A run is compared with the range of the recorded ones: tests run side by side (projects in parallel, and xunit
+runs a project's classes in parallel), so a single test's wall time jitters by seconds; a move counts only when it
+leaves the range by a factor AND by enough seconds.
 """
 import json
 import os
 import sys
 import xml.etree.ElementTree as ET
 
-LIMIT_FACTOR = 3.0
-TEST_RATIO = 3.0        # a test moved when it is this many times slower or faster ...
-TEST_MIN_SECONDS = 0.5  # ... and took at least this long in one of the two runs
-GROUP_RATIO = 1.5       # a group moved when it is this many times slower or faster ...
+HISTORY = 5
+LIMIT_FACTOR = 3.0      # a group's limit: this many times its longest recorded duration
+TEST_RATIO = 3.0        # a test moved when it is this many times slower (faster) than its slowest (fastest) record ...
+TEST_MIN_SECONDS = 5.0  # ... and that many seconds away from it (1 s -> 10 s is a move; scheduling jitter is not)
+GROUP_RATIO = 1.5       # a group moved likewise ...
 GROUP_MIN_SECONDS = 30  # ... by at least this many seconds
 SHOWN = 20
 
@@ -29,9 +33,26 @@ def load(store, configuration):
     path = os.path.join(store, f"durations-{configuration}.json")
     try:
         with open(path) as f:
-            return path, json.load(f)
+            data = json.load(f)
     except (OSError, ValueError):
         return path, {"groups": {}, "tests": {}}
+    for kind in ("groups", "tests"):  # single values (the first format) as histories of one
+        data[kind] = {k: v if isinstance(v, list) else [v] for k, v in data.get(kind, {}).items()}
+    return path, data
+
+
+def moved(history, new, ratio, min_seconds):
+    """How a duration left its recorded range ("N.Nx slower/faster"), or None when it stayed in it."""
+    low, high = min(history), max(history)
+    if new >= ratio * high and new - high >= min_seconds:
+        return f"{new / max(high, 0.001):.1f}x slower than its slowest"
+    if new * ratio <= low and low - new >= min_seconds:
+        return f"{low / max(new, 0.001):.1f}x faster than its fastest"
+    return None
+
+
+def remember(store, key, value):
+    store[key] = (store.get(key, []) + [value])[-HISTORY:]
 
 
 def seconds(duration):
@@ -61,13 +82,9 @@ def trx_tests(trx_dir):
 
 def limit(store, configuration, group, floor):
     _, data = load(store, configuration)
-    last = data["groups"].get(group)
-    if last is not None:
-        print(int(max(floor, LIMIT_FACTOR * last)))
-
-
-def ratio_text(old, new):
-    return f"{new / old:.1f}x slower" if new > old else f"{old / new:.1f}x faster"
+    history = data["groups"].get(group)
+    if history:
+        print(int(max(floor, LIMIT_FACTOR * max(history))))
 
 
 def report(store, configuration, status_dir, trx_dir):
@@ -83,17 +100,14 @@ def report(store, configuration, status_dir, trx_dir):
 
     moved_groups = []
     for group, new in groups.items():
-        old = data["groups"].get(group)
-        if old and max(old, new) / max(min(old, new), 1) >= GROUP_RATIO and abs(new - old) >= GROUP_MIN_SECONDS:
-            moved_groups.append(f"    {group}: {old} s -> {new} s ({ratio_text(old, new)})")
+        history = data["groups"].get(group)
+        if history and (how := moved(history, new, GROUP_RATIO, GROUP_MIN_SECONDS)):
+            moved_groups.append(f"    {group}: {new} s, recorded {min(history)}–{max(history)} s ({how})")
     moved_tests = []
     for test, new in tests.items():
-        old = data["tests"].get(test)
-        if old is None or max(old, new) < TEST_MIN_SECONDS:
-            continue
-        low = max(min(old, new), 0.001)
-        if max(old, new) / low >= TEST_RATIO:
-            moved_tests.append((max(old, new) / low, f"    {test}: {old:.2f} s -> {new:.2f} s ({ratio_text(old, new)})"))
+        history = data["tests"].get(test)
+        if history and (how := moved(history, new, TEST_RATIO, TEST_MIN_SECONDS)):
+            moved_tests.append((abs(new - max(history)), f"    {test}: {new:.2f} s, recorded {min(history):.2f}–{max(history):.2f} s ({how})"))
     moved_tests.sort(reverse=True)
 
     known = sum(1 for t in tests if t in data["tests"])
@@ -102,13 +116,15 @@ def report(store, configuration, status_dir, trx_dir):
         print("Groups whose time moved (look into it):")
         print("\n".join(moved_groups))
     if moved_tests:
-        print(f"Tests whose time moved {TEST_RATIO:g}x or more (look into it; {len(moved_tests)} in all):")
+        print(f"Tests that left their recorded range {TEST_RATIO:g}x and by {TEST_MIN_SECONDS:g} s or more (look into it; {len(moved_tests)} in all):")
         print("\n".join(text for _, text in moved_tests[:SHOWN]))
     if not moved_groups and not moved_tests and known:
         print("No duration moved beyond the thresholds.")
 
-    data["groups"].update(groups)
-    data["tests"].update(tests)
+    for group, value in groups.items():
+        remember(data["groups"], group, value)
+    for test, value in tests.items():
+        remember(data["tests"], test, value)
     os.makedirs(store, exist_ok=True)
     with open(path + ".tmp", "w") as f:
         json.dump(data, f, sort_keys=True)

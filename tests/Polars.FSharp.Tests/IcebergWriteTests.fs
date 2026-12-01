@@ -151,14 +151,6 @@ let ``Query expressions and SQL over ScanIceberg read only the partitions their 
 /// A loopback Iceberg REST catalog: tables are served from the path tables it is given (their current metadata), table
 /// creations answered with a seed table's metadata, commits accepted. Every request (method, path, body) is kept.
 type private FakeCatalog(tables: Map<string, string>, seed: string option) =
-    let listener = new System.Net.HttpListener()
-    let port =
-        let probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
-        probe.Start()
-        let free = (probe.LocalEndpoint :?> System.Net.IPEndPoint).Port
-        probe.Stop()
-        free
-    let root = $"http://127.0.0.1:{port}/"
     let seen = System.Collections.Concurrent.ConcurrentQueue<string * string * string>()
 
     /// The current metadata file of a path table.
@@ -183,29 +175,19 @@ type private FakeCatalog(tables: Map<string, string>, seed: string option) =
             200, loaded (Some metadata) metadata
         | _ -> 400, """{"error": {"message": "unexpected", "type": "BadRequestException", "code": 400}}"""
 
-    do
-        listener.Prefixes.Add root
-        listener.Start()
-        task {
-            while listener.IsListening do
-                let! context = listener.GetContextAsync()
-                use reader = new StreamReader(context.Request.InputStream)
-                let! body = reader.ReadToEndAsync()
-                let path = context.Request.Url.AbsolutePath
-                seen.Enqueue(context.Request.HttpMethod, path, body)
-                let status, text =
-                    try
-                        answer context.Request.HttpMethod path
-                    with e ->
-                        eprintfn "The fake catalog failed: %O" e
-                        500, """{"error": {"message": "the fake catalog failed", "type": "ServerError", "code": 500}}"""
-                let bytes = Text.Encoding.UTF8.GetBytes text
-                context.Response.StatusCode <- status
-                context.Response.ContentType <- "application/json"
-                do! context.Response.OutputStream.WriteAsync(bytes, 0, bytes.Length)
-                context.Response.Close()
-        }
-        |> ignore
+    // A loopback server whose port is the system's (no other process can take it first).
+    let server =
+        new Polars.TestSupport.FakeHttpServer(fun (request: Polars.TestSupport.SeenRequest) ->
+            let path = request.PathAndQuery.Split('?').[0]
+            seen.Enqueue(request.Method, path, request.Body)
+            let status, text =
+                try
+                    answer request.Method path
+                with e ->
+                    eprintfn "The fake catalog failed: %O" e
+                    500, """{"error": {"message": "the fake catalog failed", "type": "ServerError", "code": 500}}"""
+            Polars.TestSupport.FakeAnswer(status, text, [| "Content-Type: application/json" |]))
+    let root = server.Url + "/"
 
     member _.Root = root
 
@@ -214,7 +196,7 @@ type private FakeCatalog(tables: Map<string, string>, seed: string option) =
         seen |> Seq.filter (fun (v, p, _) -> v = verb && p.EndsWith pathEnd) |> Seq.map (fun (_, _, b) -> JsonDocument.Parse b) |> List.ofSeq
 
     interface IDisposable with
-        member _.Dispose() = listener.Stop()
+        member _.Dispose() = (server :> IDisposable).Dispose()
 
 /// The update of an action in a commit request.
 let private update (commit: JsonDocument) (action: string) =

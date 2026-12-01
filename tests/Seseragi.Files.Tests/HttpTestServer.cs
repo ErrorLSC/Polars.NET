@@ -134,7 +134,7 @@ internal sealed class HttpTestServer : HttpMessageHandler
 
     public sealed class Listening : IDisposable
     {
-        private readonly HttpListener _listener = new();
+        private HttpListener _listener = new();
         private readonly HttpMessageInvoker _invoker;
         private readonly Task _loop;
 
@@ -153,7 +153,9 @@ internal sealed class HttpTestServer : HttpMessageHandler
                 }
                 catch (HttpListenerException) when (attempt < 20)
                 {
-                    _listener.Prefixes.Clear();
+                    // The port was taken (by another process, too: test projects run side by side). A listener that
+                    // failed to start is closed: try the next port with a new one.
+                    _listener = new HttpListener();
                 }
             }
             _loop = Task.Run(Serve);

@@ -107,42 +107,23 @@ let ``Iceberg.Detail tells nested sources dotted, and void and unknown transform
 
 [<Fact>]
 let ``The F# catalog hands its credentials to the token endpoint in their places`` () =
-    // A loopback server: the token endpoint records the form, the configuration and the list answer.
-    let listener = new System.Net.HttpListener()
-    let port =
-        let probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
-        probe.Start()
-        let free = (probe.LocalEndpoint :?> System.Net.IPEndPoint).Port
-        probe.Stop()
-        free
-    let root = $"http://127.0.0.1:{port}/"
-    listener.Prefixes.Add root
-    listener.Start()
-    let seen = System.Collections.Concurrent.ConcurrentQueue<string * string * string>()
-    let serve =
-        task {
-            for _ in 1..3 do
-                let! context = listener.GetContextAsync()
-                use reader = new StreamReader(context.Request.InputStream)
-                let! body = reader.ReadToEndAsync()
-                seen.Enqueue(context.Request.Url.AbsolutePath, body, string context.Request.Headers.["Authorization"])
-                let answer =
-                    match context.Request.Url.AbsolutePath with
-                    | "/auth/token" -> """{"access_token": "tok", "token_type": "Bearer"}"""
-                    | "/v1/config" -> """{"defaults": {}, "overrides": {}}"""
-                    | _ -> """{"namespaces": [["a", "b"]]}"""
-                let bytes = Text.Encoding.UTF8.GetBytes answer
-                context.Response.ContentType <- "application/json"
-                do! context.Response.OutputStream.WriteAsync(bytes, 0, bytes.Length)
-                context.Response.Close()
-        }
+    // A loopback server (its port the system's: no other process can take it first): the token endpoint, the
+    // configuration and the list answer; every request is kept.
+    use server =
+        new Polars.TestSupport.FakeHttpServer(fun (request: Polars.TestSupport.SeenRequest) ->
+            match request.PathAndQuery.Split('?').[0] with
+            | "/auth/token" -> Polars.TestSupport.FakeAnswer(200, """{"access_token": "tok", "token_type": "Bearer"}""", [| "Content-Type: application/json" |])
+            | "/v1/config" -> Polars.TestSupport.FakeAnswer(200, """{"defaults": {}, "overrides": {}}""", [| "Content-Type: application/json" |])
+            | _ -> Polars.TestSupport.FakeAnswer(200, """{"namespaces": [["a", "b"]]}""", [| "Content-Type: application/json" |]))
+    let root = server.Url + "/"
     use catalog =
         new IcebergRestCatalog(root, IcebergRestCredentials.OAuth2("my-id", "my-secret", Some "my-scope", Some $"{root}auth/token"), "wh")
     let namespaces = catalog.ListNamespaces()
-    serve.Wait(TimeSpan.FromSeconds 10.) |> ignore
-    listener.Stop()
     Assert.Equal<string array list>([ [| "a"; "b" |] ], namespaces)
-    let requests = List.ofSeq seen
+    let requests =
+        server.Requests
+        |> Seq.map (fun r -> r.PathAndQuery.Split('?').[0], r.Body, (match r.Headers.TryGetValue "Authorization" with | true, v -> v | _ -> ""))
+        |> List.ofSeq
     Assert.Equal(("/auth/token", "grant_type=client_credentials&client_id=my-id&client_secret=my-secret&scope=my-scope", ""), requests.[0])
     let path, _, authorization = requests.[1]
     Assert.Equal(("/v1/config", "Bearer tok"), (path, authorization))
