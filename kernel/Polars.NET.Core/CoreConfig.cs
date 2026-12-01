@@ -964,13 +964,14 @@ internal static class CoreConfig
         int.TryParse(Environment.GetEnvironmentVariable(key), out int value) && value > 0 ? value : null;
 
     // Sazanami owns the prefetch setting. Its POLARS_* environment name predates that project.
-#pragma warning disable CA2255 // Prefetch must see the variable before the first batch is read; the engine its memory budget before it runs.
+#pragma warning disable CA2255 // Prefetch must see the variable before the first batch is read; the engine its memory budget, and our memory mirrored into it, before it runs.
     [ModuleInitializer]
     internal static void ImportLegacyEnvironment()
 #pragma warning restore CA2255
     {
         if (PositiveIntFromEnv(PrefetchBufferSizeKey) is { } prefetch) PrefetchOptions.DefaultBufferSize = prefetch;
         ApplyDefaultOOCMemoryBudget();
+        Native.EngineMemoryMirror.Install();
     }
 
     // A saved state carries the prefetch size only as an environment variable.

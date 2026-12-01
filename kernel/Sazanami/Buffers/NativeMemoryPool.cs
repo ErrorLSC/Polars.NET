@@ -112,7 +112,9 @@ internal static unsafe class NativeMemoryPool
     public static byte* Alloc(long bytes)
     {
         byte* p = AllocBlock(bytes);
-        if (Poison) NativeMemory.Fill(p, (nuint)UsableSize(p), 0xCC);
+        long usable = UsableSize(p);
+        if (Poison) NativeMemory.Fill(p, (nuint)usable, 0xCC);
+        NativeMemoryLedger.Allocated(usable);
         return p;
     }
 
@@ -174,6 +176,13 @@ internal static unsafe class NativeMemoryPool
     public static void Free(void* pointer)
     {
         if (pointer == null) return;
+        long usable = UsableSize(pointer);
+        FreeBlock(pointer);
+        NativeMemoryLedger.Freed(usable); // outside the lock: the ledger's listener may call out
+    }
+
+    private static void FreeBlock(void* pointer)
+    {
         byte* block = (byte*)pointer - Header;
         int c = *(int*)block;
         if (c == Guarded)

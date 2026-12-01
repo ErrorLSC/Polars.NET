@@ -142,8 +142,9 @@ public class StreamScanPushdownTests
 
         Assert.Equal(["V", "Id"], df.Columns);
         Assert.Equal([0, 1, 2, 3, 4], Ids(df));
-        // The engine reads a batch or two ahead before it stops the source (never the whole source).
-        Assert.InRange(source.BatchesRead, 1, 3);
+        // The engine reads ahead before it stops the source (never the whole source): its fetch thread may hold one batch
+        // while two wait in its channel (FETCH_CHANNEL_CAPACITY) and the morsel task has one.
+        Assert.InRange(source.BatchesRead, 1, 4);
         Assert.Equal(1, source.Disposed);
     }
 

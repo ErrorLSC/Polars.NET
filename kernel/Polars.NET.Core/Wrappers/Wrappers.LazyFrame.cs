@@ -715,6 +715,9 @@ public readonly partial struct PolarsWrapper
         out bool isCompleted)
     {
         ArgumentNullException.ThrowIfNull(batches);
+        // The caller holds what it made of the batches before (a managed writer's buffers): the engine makes room for it
+        // before it produces more.
+        Kaminari.Sazanami.Buffers.NativeMemoryLedger.SafePoint();
         var df = NativeBindings.pl_collect_batches_next(batches, out isCompleted);
         // A null handle without completion is an engine error, not the end of the stream.
         return isCompleted ? df : ErrorHelper.Check(df);

@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.C;
+using Kaminari.Sazanami.Buffers;
 
 namespace Kaminari.Sazanami.Arrow.Interop;
 
@@ -107,6 +108,7 @@ public unsafe class ArrowStreamExporter(IEnumerator<RecordBatch> enumerator, Sch
             {
                 // The stream consumes its batches: the export retains the buffers it hands on.
                 using var batch = exporter._enumerator.Current;
+                NativeMemoryLedger.SafePoint(); // the consumer pulls from a thread that may wait while room is made
                 ArrowCExport.ExportRecordBatch(batch, exporter.Selection(batch), outArray);
             }
             else

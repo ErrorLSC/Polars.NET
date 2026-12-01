@@ -27,6 +27,41 @@ public sealed unsafe class NativeMemoryPoolTests : IDisposable
     }
 
     [Fact]
+    public void TheLedger_CountsEveryBlockHandedOut_OfAnySize_UntilItIsFreed()
+    {
+        long start = NativeMemoryLedger.Bytes;
+        NativeMemoryLedger.ResetPeak();
+        // Small (the C library's), pooled classes, and beyond the largest class (pages of its own, never touched here).
+        long[] sizes = [8, 1_000, 65_536, 100_000, 3 << 20, (1L << 30) + 1];
+        var blocks = new nint[sizes.Length];
+        long held = 0;
+        for (int i = 0; i < sizes.Length; i++)
+        {
+            blocks[i] = (nint)NativeMemoryPool.Alloc(sizes[i]);
+            held += NativeMemoryPool.UsableSize((void*)blocks[i]);
+            Assert.Equal(start + held, NativeMemoryLedger.Bytes);
+        }
+        Assert.True(held >= sizes.Sum());
+        Assert.Equal(start + held, NativeMemoryLedger.Peak);
+        foreach (nint block in blocks) NativeMemoryPool.Free((void*)block);
+        Assert.Equal(start, NativeMemoryLedger.Bytes);
+        Assert.Equal(start + held, NativeMemoryLedger.Peak);
+
+        // A kept block handed out again counts again; kept unused, it does not.
+        byte* a = NativeMemoryPool.Alloc(100_000);
+        NativeMemoryPool.Free(a);
+        Assert.True(NativeMemoryPool.RetainedBytes > 0);
+        Assert.Equal(start, NativeMemoryLedger.Bytes);
+        byte* b = NativeMemoryPool.Alloc(100_000);
+        Assert.True(a == b);
+        Assert.Equal(start + NativeMemoryPool.UsableSize(b), NativeMemoryLedger.Bytes);
+        NativeMemoryPool.Free(b);
+        Assert.Equal(start, NativeMemoryLedger.Bytes);
+        NativeMemoryLedger.ResetPeak();
+        Assert.Equal(start, NativeMemoryLedger.Peak);
+    }
+
+    [Fact]
     public void FreedBlocks_AreAlignedAndReused_SmallOnesAreNotKept()
     {
         byte* a = NativeMemoryPool.Alloc(100_000);

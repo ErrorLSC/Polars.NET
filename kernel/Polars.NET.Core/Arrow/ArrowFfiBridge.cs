@@ -7,6 +7,7 @@ using Polars.NET.Core.Native;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Arrow.Interop;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Data.Mapping;
 
@@ -45,6 +46,7 @@ public static class ArrowFfiBridge
     /// <returns>A new Series</returns>
     public static SeriesHandle ImportSeries(string name, IArrowArray arrowArray)
     {
+        NativeMemoryLedger.SafePoint(); // the engine takes the memory over: room for it first
         unsafe
         {
             var cArray = CArrowArray.Create();
@@ -70,6 +72,7 @@ public static class ArrowFfiBridge
     // ==========================================
     public static unsafe DataFrameHandle ImportDataFrame(RecordBatch batch)
     {
+        NativeMemoryLedger.SafePoint(); // the engine takes the memory over: room for it first
         var cArray = CArrowArray.Create();
         var cSchema = CArrowSchema.Create();
 
@@ -124,6 +127,7 @@ public static class ArrowFfiBridge
     /// </summary>
     public static unsafe SeriesHandle ImportRecordBatchAsSeries(RecordBatch batch)
     {
+        NativeMemoryLedger.SafePoint(); // the engine takes the memory over: room for it first
         var cArray = CArrowArray.Create();
         var cSchema = CArrowSchema.Create();
 

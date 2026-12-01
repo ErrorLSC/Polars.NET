@@ -14,6 +14,7 @@ mod datatypes;
 mod schema;
 mod categories;
 mod config;
+mod ooc;
 
 /// Polars' out-of-core memory accounting: every allocation of the native library counted (on the system allocator, glibc
 /// malloc on Linux, as before), so that the streaming engine's sorts, joins and group-bys spill to disk when the memory in
