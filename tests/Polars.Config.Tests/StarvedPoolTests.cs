@@ -39,15 +39,10 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "ipc reader", "csv reader", "json reader", "parquet reader",
         "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
         "avro dataset reader", "parquet dataset united", "csv dataset united", "json dataset united", "ipc dataset united", "avro dataset united",
-        "dataset readers, one request at a time", "iceberg read",
-    ];
-
-    // The calls that still wait for a worker of the pool (their work moves to WorkGroup next).
-    private static readonly string[] StillWaiting =
-    [
-        "iceberg delete merge-on-read", "iceberg delete copy-on-write", "iceberg merge",
-        "parquet writer, writer's batches", "csv writer", "json writer", "ipc writer",
-        "parquet dataset writer", "csv dataset writer", "json dataset writer",
+        "dataset readers, one request at a time", "iceberg read", "iceberg delete merge-on-read", "iceberg delete copy-on-write", "iceberg merge",
+        "csv writer", "json writer", "csv dataset writer", "json dataset writer", "ipc writer",
+        "parquet writer, writer's batches", "parquet dataset writer", "delta checkpoint read side by side",
+        "request gate, a place freed by another thread",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -55,13 +50,6 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     private static readonly string[] Places = ["on a pool thread", "on a thread of its own"];
 
     public static IEnumerable<object[]> Calls() => Finishing.SelectMany(call => Places.Select(place => (object[])[call, place]));
-
-    public static IEnumerable<object[]> Waiting() => StillWaiting.SelectMany(call => Places.Select(place => (object[])[call, place]));
-
-    [Theory(Skip = "These calls still wait for a worker of the pool: their work moves to WorkGroup next.")]
-    [MemberData(nameof(Waiting))]
-    public void A_blocking_call_still_waiting_for_the_pool_finishes_with_no_worker_to_spare(string call, string place) =>
-        A_blocking_call_finishes_with_no_worker_to_spare(call, place);
 
     [Theory]
     [MemberData(nameof(Calls))]
@@ -219,6 +207,22 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "delta append":
                 using (DataFrame rows = Frame(Rows)) rows.WriteDelta(table);
                 return () => { using DataFrame rows = Frame(Rows, Rows); rows.WriteDelta(table, mode: DeltaSaveMode.Append); };
+            case "delta checkpoint read side by side":
+            {
+                // A checkpoint of more actions than one batch's few: their actions made side by side.
+                var fs = new Kaminari.Seseragi.Lakehouse.Engine.LocalFileSystem(table);
+                var create = Kaminari.Seseragi.Lakehouse.Delta.Transaction.Create(fs,
+                    new Kaminari.Seseragi.Lakehouse.Delta.Actions.ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 2 },
+                    new Kaminari.Seseragi.Lakehouse.Delta.Actions.MetadataAction
+                    {
+                        Id = "t", SchemaString = """{"type":"struct","fields":[{"name":"id","type":"long","nullable":true,"metadata":{}}]}""",
+                    });
+                for (int n = 0; n < 40_000; n++)
+                    create.Add(new Kaminari.Seseragi.Lakehouse.Delta.Actions.AddAction { Path = $"f{n}.parquet", Size = 100 + n, ModificationTime = n });
+                create.Commit();
+                Kaminari.Seseragi.Lakehouse.Delta.Checkpoints.Write(fs, Kaminari.Seseragi.Lakehouse.Delta.Snapshot.Load(fs));
+                return () => Assert.Equal(40_000, Kaminari.Seseragi.Lakehouse.Delta.Snapshot.Load(new Kaminari.Seseragi.Lakehouse.Engine.LocalFileSystem(table)).Files.Count);
+            }
             case "delta read from a checkpoint":
                 for (int i = 0; i < 12; i++)
                     using (DataFrame rows = Frame(100, i * 100)) rows.WriteDelta(table, mode: DeltaSaveMode.Append);
@@ -303,6 +307,22 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "avro dataset united":
                 using (var writer = AvroDatasetWriter<Row>.Create(At("d"), new AvroDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = AvroDataset.Open(At("d") + "/**/*.avro", new AvroDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "request gate, a place freed by another thread":
+                // The gate's one place held by a thread of its own, freed while the call waits for it: woken by that
+                // thread (no continuation on the pool). The starved readers never contend: no helper ever holds a place.
+                return () =>
+                {
+                    var gate = new Kaminari.Sazanami.Network.RequestGate(1);
+                    Kaminari.Sazanami.Network.RequestGate.Lease held = gate.Enter(0);
+                    var freeing = new Thread(() =>
+                    {
+                        Thread.Sleep(100);
+                        held.Dispose();
+                    });
+                    freeing.Start();
+                    using (gate.Enter(1)) Assert.Equal(1, gate.Inside);
+                    freeing.Join();
+                };
             case "dataset readers, one request at a time": // a gate of one place, entered by work items once they run
                 using (var writer = ParquetDatasetWriter<Row>.Create(At("p"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 using (var writer = CsvDatasetWriter<Row>.Create(At("c"), new CsvDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }

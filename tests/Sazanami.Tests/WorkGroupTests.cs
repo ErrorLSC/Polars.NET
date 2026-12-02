@@ -191,6 +191,24 @@ public class WorkGroupTests
     });
 
     [Fact]
+    public Task Waiting_within_the_budget_runs_the_item_only_on_a_thread_free() => OnOwnThread(() =>
+    {
+        // Every thread of the budget at work (held here): the waiter does not run the item; once one frees up, the item
+        // is run (by the waiter, or by the helper asked for when it was queued, if that one starts only now).
+        var budget = new WorkBudget(1);
+        Assert.True(budget.TryEnter());
+        var group = new WorkGroup(budget);
+        Work item = group.Fork(() => { });
+        var waiter = new Thread(() => group.WaitWithin(item));
+        waiter.Start();
+        Thread.Sleep(200);
+        Assert.False(item.IsDone);
+        budget.Exit();
+        Assert.True(waiter.Join(Patience));
+        Assert.True(item is { IsDone: true, Ran: true });
+    });
+
+    [Fact]
     public void A_dropped_item_no_one_started_never_runs()
     {
         var group = new WorkGroup(Full());

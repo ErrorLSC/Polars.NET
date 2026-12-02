@@ -89,13 +89,16 @@ internal static class CheckpointReader
     /// <summary>
     /// Decodes the batches here and makes their actions on the thread pool, at most one batch per core in flight. The
     /// first failure in row order is thrown (as reading the batches one by one would throw it), once every batch in
-    /// flight is done. A blocking read waits for a free slot (and at the end for the batches in flight) on its thread.
+    /// flight is done. A blocking read makes them as work items instead (a helper of the pool, else this thread, which
+    /// runs the oldest when no slot is free, and at the end those no helper has started): never waits for the pool.
     /// </summary>
     private static async ValueTask<List<DeltaAction>> ReadSideBySideAsync(IAsyncEnumerable<RecordBatch> batches, IReadOnlySet<string>? instantLeaves,
         bool async)
     {
         int width = Environment.ProcessorCount;
         using var slots = new SemaphoreSlim(width);
+        WorkGroup? items = async ? null : new WorkGroup(new WorkBudget(width));
+        Queue<Work> inFlight = [];
         var idle = new ConcurrentBag<Converter>();
         List<Converter> made = [];
         List<Part> parts = [];
@@ -107,51 +110,37 @@ internal static class CheckpointReader
             while (true)
             {
                 if (async) await slots.WaitAsync().ConfigureAwait(false);
-                else slots.Wait();
+                else
+                    while (inFlight.Count >= width) items!.Wait(inFlight.Dequeue()); // its failure is its part's
                 RecordBatch batch;
                 try
                 {
                     if (Volatile.Read(ref failed) != 0 || !await source.MoveNextAsync().ConfigureAwait(false))
                     {
-                        slots.Release();
+                        if (async) slots.Release();
                         break;
                     }
                     batch = source.Current;
                 }
                 catch (Exception e)
                 {
-                    slots.Release();
+                    if (async) slots.Release();
                     decodeFailure = ExceptionDispatchInfo.Capture(e);
                     break;
                 }
                 if (!idle.TryTake(out Converter? converter)) made.Add(converter = new Converter(instantLeaves));
                 var part = new Part(batch.Length);
                 parts.Add(part);
-                part.Done = Task.Run(() =>
-                {
-                    try
-                    {
-                        using (batch) converter.Read(batch, part.Actions);
-                    }
-                    catch (Exception e)
-                    {
-                        part.Failure = ExceptionDispatchInfo.Capture(e);
-                        Volatile.Write(ref failed, 1);
-                    }
-                    finally
-                    {
-                        idle.Add(converter);
-                        slots.Release();
-                    }
-                });
+                if (async) part.Done = Task.Run(() => Read(batch, converter, part, slots));
+                else inFlight.Enqueue(items!.Fork(() => Read(batch, converter, part, null)));
             }
         }
         finally
         {
             // Nothing the batches use is freed while one is read; the parts never throw.
-            Task all = Task.WhenAll(parts.Select(static p => p.Done));
-            if (async) await all.ConfigureAwait(false);
-            else all.Wait();
+            if (async) await Task.WhenAll(parts.Select(static p => p.Done)).ConfigureAwait(false);
+            else
+                while (inFlight.TryDequeue(out Work? work)) items!.Wait(work);
             await source.DisposeAsync().ConfigureAwait(false);
             foreach (Converter converter in made) converter.Dispose();
         }
@@ -161,6 +150,24 @@ internal static class CheckpointReader
         List<DeltaAction> actions = new(parts.Sum(static p => p.Actions.Count));
         foreach (Part part in parts) actions.AddRange(part.Actions);
         return actions;
+
+        void Read(RecordBatch batch, Converter converter, Part part, SemaphoreSlim? slot)
+        {
+            try
+            {
+                using (batch) converter.Read(batch, part.Actions);
+            }
+            catch (Exception e)
+            {
+                part.Failure = ExceptionDispatchInfo.Capture(e);
+                Volatile.Write(ref failed, 1);
+            }
+            finally
+            {
+                idle.Add(converter);
+                slot?.Release();
+            }
+        }
     }
 
     /// <summary>The actions of one batch, or its failure.</summary>

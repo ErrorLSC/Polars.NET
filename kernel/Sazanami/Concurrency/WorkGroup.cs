@@ -124,6 +124,50 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
     }
 
     /// <summary>
+    /// Runs the item here, counted, when no one has started it (true); false when someone has (it may still be running).
+    /// Its failure is kept, not thrown.
+    /// </summary>
+    public bool TryRun(Work work)
+    {
+        if (!work.TryClaim()) return false;
+        RunCounted(work);
+        return true;
+    }
+
+    /// <summary>
+    /// The item done, its failure kept, the budget's threads never exceeded: run here when no one has started it and a
+    /// thread of the budget is free, else waited for — a helper at work takes it next (helpers run the group's items until
+    /// none is left), or a thread frees up for this one to run it. Never helps with other items.
+    /// </summary>
+    public void WaitWithin(Work work)
+    {
+        if (budget is null)
+        {
+            Wait(work, help: false);
+            return;
+        }
+        while (!work.IsDone)
+        {
+            if (budget.TryEnter())
+            {
+                bool claimed = false;
+                try
+                {
+                    claimed = work.TryClaim();
+                    if (claimed) work.Run();
+                }
+                finally
+                {
+                    budget.Exit();
+                }
+                if (!claimed) work.WaitDone();
+                return;
+            }
+            work.Done.Wait(1); // every thread of the budget at work: one takes this item or frees up
+        }
+    }
+
+    /// <summary>
     /// The item done, its failure kept: the group's items run here oldest first — those before it, then it (unless a
     /// helper has started it) — then waited for. Where many callers wait for items of one group, each doing the oldest
     /// keeps the work on few things at once (their data in cache), as a single queue of tasks would; claiming one's own

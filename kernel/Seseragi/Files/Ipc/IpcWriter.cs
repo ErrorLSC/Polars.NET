@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.ExceptionServices;
 using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.Ipc;
 using Kaminari.Sazanami.Buffers;
@@ -39,6 +40,21 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
     private long _aheadBytes;
     private Task _chain = Task.CompletedTask; // the last batch's write (it waits for every earlier one)
     private volatile bool _stopping;           // aborted or disposed: batches still on their way are not written
+    // Blocking calls: work items (a helper of the pool runs one when free, else whoever waits for it). Owned batches:
+    // each compressed by an item, queued in order, written by one writer at a time (whoever holds _writeLock: an item
+    // of the writes, or a caller waiting), which compresses a batch itself when no one has started it, else writes its
+    // messages as the thread compressing them hands them over. The caller's compressed batch: its write an item, joined
+    // by the next call. Calls of the other way wait for these first (and the reverse).
+    private readonly WorkGroup _compressions = new();
+    private readonly WorkGroup _writes = new();
+    private readonly object _ownedLock = new();
+    private readonly object _writeLock = new();
+    private readonly Queue<OwnedBatch> _owned = [];
+    private readonly Queue<(OwnedBatch Batch, long Bytes)> _aheadOwned = [];
+    private OwnedBatch? _lastOwned;
+    private Exception? _ownedFailure;
+    private int _pumpWanted, _pumpQueued;
+    private Work? _pendingWork;
     private bool _started, _completed, _aborted, _faulted, _disposed;
 
     private IpcWriter(Stream stream, Schema schema, IpcWriteOptions options)
@@ -309,6 +325,16 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
     private async ValueTask WriteCoreAsync(RecordBatch batch, IReadOnlyDictionary<string, string>? metadata, bool useAsync, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(batch);
+        try
+        {
+            if (useAsync) await AfterBlockingAsync().ConfigureAwait(false);
+            else AfterAsynchronous();
+        }
+        catch
+        {
+            if (_options.BatchOwnership == BatchOwnership.Writer) batch.Dispose();
+            throw;
+        }
         if (_options.BatchOwnership == BatchOwnership.Writer)
         {
             await WriteOwnedAsync(batch, metadata, useAsync, ct).ConfigureAwait(false);
@@ -355,6 +381,11 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
         // Encoding refuses a batch that does not fit before anything is written: the output stays valid.
         List<IpcOutgoingMessage> messages = _encoder.Prepare(batch, metadata?.ToList());
         if (Streams(messages[^1])) messages[^1].StreamBody();
+        if (!useAsync)
+        {
+            WriteBehindBlocking(messages);
+            return;
+        }
         Task? previous = _pending;
         var compressed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var stop = new CancellationTokenSource();
@@ -375,6 +406,61 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
         }
         compressed.SetResult();
         if (previous is not null) await WaitAsync(previous, useAsync, default).ConfigureAwait(false);
+    }
+
+    // WriteBehindAsync for a blocking call: the write a work item (the caller compresses meanwhile; the item waits for
+    // each message, or each buffer, as the caller compresses it), joined by the next call.
+    private void WriteBehindBlocking(List<IpcOutgoingMessage> messages)
+    {
+        Work? previous = _pendingWork;
+        var compressed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stop = new CancellationTokenSource();
+        CancellationToken token = stop.Token;
+        Work written = _writes.Fork(() => WriteMessagesBlocking(previous, null, compressed.Task, stop, messages, null));
+        _pendingWork = written;
+        try
+        {
+            IpcOutgoingMessage.CompressAll(messages, _encoder.CompressionSettings, true, token);
+        }
+        catch
+        {
+            compressed.SetResult();
+            _faulted = true;
+            _writes.Wait(written, help: false);
+            if (written.Failure is { } failure && token.IsCancellationRequested) ExceptionDispatchInfo.Throw(failure); // the write failed first
+            throw;
+        }
+        compressed.SetResult();
+        if (previous is not null) Wait(previous);
+    }
+
+    // The batch before written (run here when no one has started it), then the messages, each once compressed (the
+    // compression run here when no one has started it, else waited for message by message, buffer by buffer, as the
+    // thread compressing hands them over). An earlier failure fails this batch too, unwritten; a failure stops the
+    // compression. The messages and the batch (when the writer took it) freed once the compression has ended.
+    private void WriteMessagesBlocking(Work? previous, Work? compression, Task? compressedByCaller, CancellationTokenSource stop,
+        List<IpcOutgoingMessage> messages, RecordBatch? batch)
+    {
+        try
+        {
+            if (previous is not null) _writes.Join(previous, help: false); // rethrows the earlier failure
+            if (_stopping) return;
+            if (compression is not null) _compressions.TryRun(compression);
+            DualMode.Sync(WriteMessagesCoreAsync(messages, useAsync: false));
+        }
+        catch
+        {
+            stop.Cancel();
+            throw;
+        }
+        finally
+        {
+            if (compression is not null) WorkGroup.Drop(compression); // not started: never; running: ends, stopped
+            else compressedByCaller?.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult(); // the caller compressing
+            foreach (IpcOutgoingMessage message in messages) message.Dispose();
+            batch?.Dispose();
+            stop.Dispose();
+        }
     }
 
     /// <summary>
@@ -400,6 +486,11 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
             throw;
         }
         long bytes = messages.Sum(m => m.RawBytes);
+        if (!useAsync)
+        {
+            WriteOwnedBlocking(batch, messages, bytes);
+            return;
+        }
         try
         {
             while (_ahead.Count >= _options.MaxDegreeOfParallelism || _ahead.Count > 0 && _aheadBytes + bytes > _options.InFlightBytes)
@@ -426,6 +517,208 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
         _aheadBytes += bytes;
     }
 
+    // An owned batch of a blocking call: its messages, compressed by an item, written in order by the writer of the moment.
+    private sealed class OwnedBatch(List<IpcOutgoingMessage> messages, RecordBatch batch, Work compression, CancellationTokenSource stop)
+    {
+        public readonly List<IpcOutgoingMessage> Messages = messages;
+        public readonly RecordBatch Batch = batch;
+        public readonly Work Compression = compression;
+        public readonly CancellationTokenSource Stop = stop;
+        public bool Written; // under _ownedLock
+    }
+
+    // WriteOwnedAsync for a blocking call: room made (the oldest batches written, here when no one writes them), then
+    // the batch's compression forked and the batch queued, written behind.
+    private void WriteOwnedBlocking(RecordBatch batch, List<IpcOutgoingMessage> messages, long bytes)
+    {
+        try
+        {
+            while (_aheadOwned.Count >= _options.MaxDegreeOfParallelism || _aheadOwned.Count > 0 && _aheadBytes + bytes > _options.InFlightBytes)
+            {
+                var (oldest, oldestBytes) = _aheadOwned.Dequeue();
+                _aheadBytes -= oldestBytes;
+                WaitWritten(oldest, quietly: false);
+            }
+        }
+        catch
+        {
+            foreach (IpcOutgoingMessage message in messages) message.Dispose();
+            batch.Dispose();
+            throw;
+        }
+        if (Streams(messages[^1])) messages[^1].StreamBody();
+        var settings = _encoder.CompressionSettings;
+        var stop = new CancellationTokenSource();
+        CancellationToken token = stop.Token;
+        Work compression = _compressions.Fork(() => IpcOutgoingMessage.CompressAll(messages, settings, false, token));
+        var owned = new OwnedBatch(messages, batch, compression, stop);
+        lock (_ownedLock) _owned.Enqueue(owned);
+        _lastOwned = owned;
+        _aheadOwned.Enqueue((owned, bytes));
+        _aheadBytes += bytes;
+        WriteBehind();
+    }
+
+    // The owned batches queued written by an item of the writes (a helper of the pool when one is free, else whoever
+    // waits next): one is queued unless one is queued already (one running looks once more before it ends).
+    private void WriteBehind()
+    {
+        Interlocked.Exchange(ref _pumpWanted, 1);
+        if (Interlocked.CompareExchange(ref _pumpQueued, 1, 0) == 0)
+            _writes.Fork(() =>
+            {
+                Volatile.Write(ref _pumpQueued, 0);
+                Interlocked.Exchange(ref _pumpWanted, 1);
+                while (Volatile.Read(ref _pumpWanted) == 1 && Monitor.TryEnter(_writeLock))
+                {
+                    try
+                    {
+                        Volatile.Write(ref _pumpWanted, 0);
+                        WriteOwned(until: null);
+                    }
+                    finally
+                    {
+                        Monitor.Exit(_writeLock);
+                    }
+                    Interlocked.MemoryBarrier();
+                }
+            });
+    }
+
+    // The owned batches queued, written in order up to `until` (null: all) by the holder of _writeLock: compressed here
+    // when no one has started that, else written as the thread compressing hands their messages over. After a failure
+    // (or once the writer stops) the rest are dropped. Each freed once its compression has ended.
+    private void WriteOwned(OwnedBatch? until)
+    {
+        while (true)
+        {
+            OwnedBatch? next;
+            lock (_ownedLock)
+                if (!_owned.TryPeek(out next) || until is { Written: true }) return;
+            try
+            {
+                if (_stopping || Volatile.Read(ref _ownedFailure) is not null) next.Stop.Cancel();
+                else
+                {
+                    _compressions.TryRun(next.Compression);
+                    DualMode.Sync(WriteMessagesCoreAsync(next.Messages, useAsync: false));
+                }
+            }
+            catch (Exception e)
+            {
+                next.Stop.Cancel();
+                Interlocked.CompareExchange(ref _ownedFailure, e, null);
+            }
+            finally
+            {
+                try
+                {
+                    WorkGroup.Drop(next.Compression); // not started: never; running: ends (stopped after a failure)
+                    foreach (IpcOutgoingMessage message in next.Messages) message.Dispose();
+                    next.Batch.Dispose();
+                    next.Stop.Dispose();
+                }
+                catch (Exception e)
+                {
+                    Interlocked.CompareExchange(ref _ownedFailure, e, null);
+                }
+                finally
+                {
+                    // Written (or given up) whatever failed: its waiters always wake.
+                    lock (_ownedLock)
+                    {
+                        _owned.Dequeue();
+                        next.Written = true;
+                        Monitor.PulseAll(_ownedLock);
+                    }
+                }
+            }
+        }
+    }
+
+    // Until an owned batch is written: written here (with those before it) unless a writer is at it, else waited for
+    // batch by batch (that writer is running; it may go on past this batch, this call does not wait for that). A failure
+    // of it or of one before faults the writer and is thrown (unless quietly).
+    private void WaitWritten(OwnedBatch batch, bool quietly)
+    {
+        while (true)
+        {
+            lock (_ownedLock)
+                if (batch.Written) break;
+            if (Monitor.TryEnter(_writeLock))
+            {
+                try
+                {
+                    WriteOwned(until: batch);
+                }
+                finally
+                {
+                    Monitor.Exit(_writeLock);
+                }
+                continue;
+            }
+            lock (_ownedLock)
+                if (!batch.Written) Monitor.Wait(_ownedLock, 5); // pulsed per batch; the timeout covers a writer that let the lock go
+        }
+        bool more;
+        lock (_ownedLock) more = _owned.Count > 0;
+        if (more) WriteBehind(); // a writer item that found the lock taken may have left them
+        if (!quietly && Volatile.Read(ref _ownedFailure) is { } failure)
+        {
+            _faulted = true;
+            ExceptionDispatchInfo.Throw(failure);
+        }
+    }
+
+    // Every owned batch of blocking calls written (Complete); a failure faults the writer and is thrown.
+    private void WaitOwned()
+    {
+        _aheadOwned.Clear();
+        if (_lastOwned is { } last) WaitWritten(last, quietly: false);
+        _lastOwned = null;
+    }
+
+    /// <summary>A blocking call's wait for the caller's batch written behind (run here when no one has started it); its failure faults the writer and is thrown here.</summary>
+    private void Wait(Work written)
+    {
+        try
+        {
+            _writes.Join(written, help: false);
+        }
+        catch
+        {
+            _faulted = true;
+            throw;
+        }
+    }
+
+    // A blocking call after asynchronous ones: their writes waited for first (the order written kept; a writer called
+    // both ways waits here for tasks of the pool).
+    private void AfterAsynchronous()
+    {
+        if (_pending is not null) DualMode.Sync(WaitBehindAsync(false));
+        if (!_chain.IsCompleted) DualMode.Sync(WaitChainAsync(false));
+    }
+
+    // An asynchronous call after blocking ones: their writes waited for first (owned batches on a task of the pool).
+    private async ValueTask AfterBlockingAsync()
+    {
+        if (_pendingWork is { } pending)
+        {
+            _pendingWork = null;
+            try
+            {
+                await _writes.JoinAsync(pending).ConfigureAwait(false);
+            }
+            catch
+            {
+                _faulted = true;
+                throw;
+            }
+        }
+        if (_lastOwned is not null) await Task.Run(WaitOwned).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// Whether a record batch is written as its buffers are compressed (<see cref="WriteStreamedAsync"/>): compressed,
     /// large enough, and an output that can go back to write its metadata.
@@ -449,19 +742,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
                 if (previous.IsFaulted) await previous.ConfigureAwait(false); // rethrows the earlier failure
             }
             if (_stopping) return;
-            foreach (IpcOutgoingMessage message in messages)
-            {
-                if (message.Streamed is not null)
-                {
-                    await WriteStreamedAsync(message, useAsync).ConfigureAwait(false);
-                    continue;
-                }
-                await message.Compressed.ConfigureAwait(false);
-                message.Frame(_planned);
-                (message.IsDictionary ? _dictionaryBlocks : _batchBlocks).Add(new IpcBlock(_planned, message.Metadata.Length, message.BodyLength));
-                _planned += message.Size;
-                await WriteMessageAsync(message, useAsync, CancellationToken.None).ConfigureAwait(false);
-            }
+            await WriteMessagesCoreAsync(messages, useAsync).ConfigureAwait(false);
         }
         catch
         {
@@ -474,6 +755,25 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
             foreach (IpcOutgoingMessage message in messages) message.Dispose();
             batch?.Dispose();
             stop.Dispose();
+        }
+    }
+
+    // The messages, each once compressed (blocking: waited for, the thread compressing them at work), framed where they land.
+    private async ValueTask WriteMessagesCoreAsync(List<IpcOutgoingMessage> messages, bool useAsync)
+    {
+        foreach (IpcOutgoingMessage message in messages)
+        {
+            if (message.Streamed is not null)
+            {
+                await WriteStreamedAsync(message, useAsync).ConfigureAwait(false);
+                continue;
+            }
+            if (useAsync) await message.Compressed.ConfigureAwait(false);
+            else message.Compressed.GetAwaiter().GetResult();
+            message.Frame(_planned);
+            (message.IsDictionary ? _dictionaryBlocks : _batchBlocks).Add(new IpcBlock(_planned, message.Metadata.Length, message.BodyLength));
+            _planned += message.Size;
+            await WriteMessageAsync(message, useAsync, CancellationToken.None).ConfigureAwait(false);
         }
     }
 
@@ -491,7 +791,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
         long at = 0, next = 0; // where the bytes written end, where the next buffer goes (as IpcBatchEncoder.Layout)
         for (int i = 0; i < body.Count; i++)
         {
-            IpcStreamedBuffer buffer = await body.Ready(i).ConfigureAwait(false);
+            IpcStreamedBuffer buffer = useAsync ? await body.Ready(i).ConfigureAwait(false) : body.Ready(i).GetAwaiter().GetResult();
             IpcPiece piece = buffer.Piece;
             long offset = next;
             next = (offset + piece.Size + IpcBatchEncoder.Alignment - 1) / IpcBatchEncoder.Alignment * IpcBatchEncoder.Alignment;
@@ -514,7 +814,8 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
             at = offset + piece.Size;
         }
         await PadAsync(next - at, useAsync, CancellationToken.None).ConfigureAwait(false);
-        await message.Compressed.ConfigureAwait(false);
+        if (useAsync) await message.Compressed.ConfigureAwait(false);
+        else message.Compressed.GetAwaiter().GetResult();
         message.Frame(start);
         if (message.Metadata.Length != placeholder.Length || message.BodyLength != next)
             throw new InvalidOperationException($"The record batch was laid out otherwise than written: metadata {message.Metadata.Length} bytes for "
@@ -551,6 +852,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
     {
         _ahead.Clear();
         _aheadBytes = 0;
+        if (!useAsync) WaitOwned();
         await WaitAsync(_chain, useAsync, default).ConfigureAwait(false);
     }
 
@@ -559,12 +861,20 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
     {
         _stopping = true;
         _ahead.Clear();
+        _aheadOwned.Clear();
+        if (_lastOwned is { } last) WaitWritten(last, quietly: true);
+        _lastOwned = null;
         ((Task)_chain).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
     }
 
     /// <summary>Waits for the batch being written behind; its failure faults the writer and is thrown here.</summary>
     private async ValueTask WaitBehindAsync(bool useAsync)
     {
+        if (!useAsync && _pendingWork is { } behind)
+        {
+            _pendingWork = null;
+            Wait(behind);
+        }
         if (_pending is not { } pending) return;
         _pending = null;
         try
@@ -582,6 +892,11 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
     /// <summary>Waits for the batch being written behind, whatever it ends with (the writer is closing without completing).</summary>
     private void WaitBehindQuietly()
     {
+        if (_pendingWork is { } behind)
+        {
+            _pendingWork = null;
+            _writes.Wait(behind, help: false); // its failure kept
+        }
         if (_pending is not { } pending) return;
         _pending = null;
         ((Task)pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
@@ -665,6 +980,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
         CheckWritable();
         try
         {
+            if (useAsync) await AfterBlockingAsync().ConfigureAwait(false);
             await StartAsync(useAsync, ct).ConfigureAwait(false);
             await WaitBehindAsync(useAsync).ConfigureAwait(false);
             await WaitChainAsync(useAsync).ConfigureAwait(false);
@@ -726,6 +1042,10 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
             _stopping = true;
             _ahead.Clear();
             await ((Task)_chain).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (_pendingWork is { } behind) await ((Task)_writes.JoinAsync(behind).AsTask()).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            _aheadOwned.Clear();
+            if (_lastOwned is { } last) await Task.Run(() => WaitWritten(last, quietly: true)).ConfigureAwait(false);
+            _lastOwned = null;
             _encoder.Dispose();
             if (!_options.LeaveOpen) await _stream.DisposeAsync().ConfigureAwait(false);
         }

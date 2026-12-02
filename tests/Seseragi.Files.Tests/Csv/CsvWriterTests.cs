@@ -398,12 +398,56 @@ public class CsvWriterTests
     }
 
     /// <summary>
-    /// Writers sharing a budget of threads (a dataset's files side by side): written at once from two threads, their
-    /// callers and helpers never encode on more than the budget's threads, yet a writer alone uses several (helpers on
-    /// the threads free); the bytes are a one-thread writer's.
+    /// A writer called both ways (blocking calls write their pieces as work items in order, asynchronous ones by a chain
+    /// of tasks) writes the bytes a writer called one way writes: each way's pieces are written before the other's.
+    /// </summary>
+    [Theory]
+    [InlineData(BatchOwnership.Writer, 0)]
+    [InlineData(BatchOwnership.Writer, 1)]
+    [InlineData(BatchOwnership.Caller, 0)]
+    [InlineData(BatchOwnership.Caller, 1)]
+    public async Task CallsBothWays_WriteTheBytesOfCallsOneWay(BatchOwnership ownership, int firstAsync)
+    {
+        var random = new Random(11);
+        double?[][] parts = [.. Enumerable.Range(0, 10).Select(i => (double?[])[.. Enumerable.Range(0, i % 3 == 2 ? 30 : 20_000).Select(_ => (double?)(random.NextDouble() * 1000))])];
+        using RecordBatch head = Numbers(out Schema schema, parts[0]);
+        var options = new CsvWriteOptions { MaxDegreeOfParallelism = 4, BatchOwnership = ownership, PieceBytes = 4096, WindowPieces = 8 };
+        using var one = new MemoryStream();
+        using (CsvWriter writer = CsvWriter.Create(one, schema, options with { LeaveOpen = true }))
+        {
+            foreach (double?[] part in parts) await Write(writer, part, async: false); // blocking calls (complete when they return)
+            writer.Complete();
+        }
+        using var both = new MemoryStream();
+        using (CsvWriter writer = CsvWriter.Create(both, schema, options with { LeaveOpen = true }))
+        {
+            for (int i = 0; i < parts.Length; i++) await Write(writer, parts[i], async: (i + firstAsync) % 2 == 1);
+            if (firstAsync == 1) await writer.CompleteAsync();
+            else writer.Complete();
+        }
+        Assert.Equal(one.ToArray(), both.ToArray());
+
+        async Task Write(CsvWriter writer, double?[] part, bool async)
+        {
+            RecordBatch batch = Numbers(out _, part);
+            try
+            {
+                if (async) await writer.WriteAsync(batch);
+                else writer.Write(batch);
+            }
+            finally
+            {
+                if (ownership == BatchOwnership.Caller) batch.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Writers sharing a budget of threads (a dataset's files side by side): alone or written at once from two threads,
+    /// their callers and helpers never encode on more than the budget's threads; the bytes are a one-thread writer's.
     /// </summary>
     [Fact]
-    public void WritersSharingABudget_NeverEncodeOnMoreThreads_AndUseThoseFree()
+    public void WritersSharingABudget_NeverEncodeOnMoreThreads()
     {
         var random = new Random(5);
         double?[][] parts = [.. Enumerable.Range(0, 12).Select(_ => (double?[])[.. Enumerable.Range(0, 20_000).Select(_ => (double?)(random.NextDouble() * 1000))])];
@@ -420,30 +464,35 @@ public class CsvWriterTests
             expected = one.ToArray();
         }
 
-        // Alone: helpers take the threads free.
-        var budget = new Kaminari.Seseragi.Files.IO.Writing.EncodeBudget(4);
-        using (var output = new MemoryStream())
-        using (CsvWriter writer = CsvWriter.Create(output, schema, options with { Budget = budget }))
+        // Alone: never more than the threads. (That helpers take the threads free shows only on a quiet pool: on a busy
+        // one none may start, helpers being help: Polars.Config.Tests' WriterBudgetTests, among serial tests.)
+        for (int attempt = 0; attempt < 3; attempt++)
         {
+            var budget = new Kaminari.Seseragi.Files.IO.Writing.EncodeBudget(4);
+            using var output = new MemoryStream();
+            using CsvWriter writer = CsvWriter.Create(output, schema, options with { Budget = budget });
             foreach (double?[] part in parts) using (RecordBatch batch = Numbers(out _, part)) writer.Write(batch);
             writer.Complete();
-            Assert.InRange(writer.PeakEncoding, 2, 4);
+            Assert.InRange(writer.PeakEncoding, 1, 4);
             Assert.Equal(expected, output.ToArray());
         }
 
         // Two at once: never more than the budget's threads in all.
-        var shared = new Kaminari.Seseragi.Files.IO.Writing.EncodeBudget(4);
-        var outputs = new MemoryStream[2];
-        Parallel.For(0, 2, i =>
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            outputs[i] = new MemoryStream();
-            using CsvWriter writer = CsvWriter.Create(outputs[i], schema, options with { Budget = shared, LeaveOpen = true });
-            foreach (double?[] part in parts) using (RecordBatch batch = Numbers(out _, part)) writer.Write(batch);
-            writer.Complete();
-        });
-        Assert.InRange(shared.Peak, 2, 4);
-        Assert.InRange(shared.PeakEncoding, 2, 4); // counted where rows are encoded, whoever holds a thread
-        Assert.All(outputs, o => Assert.Equal(expected, o.ToArray()));
+            var shared = new Kaminari.Seseragi.Files.IO.Writing.EncodeBudget(4);
+            var outputs = new MemoryStream[2];
+            Parallel.For(0, 2, i =>
+            {
+                outputs[i] = new MemoryStream();
+                using CsvWriter writer = CsvWriter.Create(outputs[i], schema, options with { Budget = shared, LeaveOpen = true });
+                foreach (double?[] part in parts) using (RecordBatch batch = Numbers(out _, part)) writer.Write(batch);
+                writer.Complete();
+            });
+            Assert.InRange(shared.Peak, 1, 4);
+            Assert.InRange(shared.PeakEncoding, 1, 4); // counted where rows are encoded, whoever holds a thread
+            Assert.All(outputs, o => Assert.Equal(expected, o.ToArray()));
+        }
     }
 
     /// <summary>
@@ -463,11 +512,20 @@ public class CsvWriterTests
         string expected = CsvWriter.WriteString(schema, [batch], options);
         using var output = new HeldStream();
         var writer = CsvWriter.Create(output, schema, options);
-        Task write = Task.Run(() => writer.Write(batch));
-        await Task.Delay(300);
-        Assert.False(write.IsCompleted);
-        Assert.Equal(8, writer.PiecesEncoded); // the window's pieces, and no more
-        output.Release();
+        // A thread of its own: a loaded pool may start a task late (the caller encodes its pieces itself regardless).
+        Task write = Task.Factory.StartNew(() => writer.Write(batch), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (writer.PiecesEncoded < 8 && waited.Elapsed < TimeSpan.FromSeconds(20)) await Task.Delay(10);
+            await Task.Delay(300); // none comes past the window
+            Assert.False(write.IsCompleted);
+            Assert.Equal(8, writer.PiecesEncoded); // the window's pieces, and no more
+        }
+        finally
+        {
+            output.Release(); // a failure above still lets the writer end, its pieces freed
+        }
         await write;
         writer.Dispose();
         Assert.Equal(expected, Encoding.UTF8.GetString(output.ToArray()));

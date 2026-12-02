@@ -2,6 +2,7 @@ using System.Runtime.ExceptionServices;
 using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 using static Kaminari.Sazanami.Concurrency.DualMode;
 
 namespace Kaminari.Seseragi.Files.IO.Writing;
@@ -49,6 +50,12 @@ internal readonly record struct RowWriterSettings(
 /// or closed. Memory stays bounded: every piece has a number (in the order written), and piece n starts only once fewer
 /// than the window's pieces before it are still unwritten. The format gives the cells of a batch's columns and encodes
 /// rows of them (<see cref="IRowEncoder{TCell}"/>).
+/// <para>
+/// Blocking calls never wait for work only the pool would do: their pieces are work items (a helper of the pool encodes
+/// one when free, else whoever waits for it), queued in the order written; whoever finds the oldest ones encoded writes
+/// them (the encoder of a piece once it is done, a caller waiting for room or for the end). Asynchronous calls write by
+/// a chain of tasks. A writer called both ways lets the other way's pieces be written before going on.
+/// </para>
 /// </summary>
 internal sealed class RowWriter<TCell>
 {
@@ -76,6 +83,20 @@ internal sealed class RowWriter<TCell>
     private volatile bool _stopping;         // aborted or disposed: pieces still on their way are dropped
     private double _rowBytes;
     private bool _completed, _aborted, _faulted, _disposed;
+    // Blocking calls: the pieces not settled yet, in the order written; the owned batches' pieces past the window, forked
+    // as it moves; the writes ahead (the last piece of each, its bytes); the items encoding (helpers of the pool or the
+    // caller). Whoever holds _writeLock writes the oldest pieces encoded (_pumpWanted: one more look asked for).
+    private readonly object _orderLock = new();
+    private readonly Queue<Ordered> _order = [];
+    private readonly Queue<Ordered> _unforked = [];
+    private readonly Queue<(long Last, long Bytes)> _aheadOrdered = [];
+    private readonly object _writeLock = new();
+    private readonly List<Ordered> _writing = [];
+    private readonly List<ReadOnlyMemory<byte>> _ready = [];
+    private readonly WorkGroup _work;
+    private readonly WorkGroup _writes = new(); // the writes behind: outside the encoders' threads, as the chain of tasks is
+    private long _aheadOrderedBytes;
+    private int _pumpWanted, _pumpQueued;
 
     public RowWriter(ByteSink sink, Schema schema, IRowEncoder<TCell> encoder, Func<ArrayData, Field, Pins, TCell> cell, RowWriterSettings settings)
     {
@@ -87,6 +108,7 @@ internal sealed class RowWriter<TCell>
         _rowBytes = settings.RowBytes;
         _giveBack = Spare;
         _window = new PieceWindow(Math.Max(1, settings.Window));
+        _work = new WorkGroup(new WorkBudget(Math.Max(1, settings.MaxDegreeOfParallelism)));
         // Buffers kept for the pieces to come: a writer sharing its threads keeps a single thread's (many files at once).
         _spare = new NativeBufferWriter?[Math.Min(4 * (settings.Budget is null ? settings.MaxDegreeOfParallelism : 1), Math.Max(1, settings.Window) + 1)];
     }
@@ -215,8 +237,14 @@ internal sealed class RowWriter<TCell>
             throw;
         }
         cells.Expect(pieces);
+        if (!useAsync)
+        {
+            WriteOrdered(cells, owned, pieceRows, length, pieces, bytes);
+            return;
+        }
         try
         {
+            await AfterBlockingAsync().ConfigureAwait(false);
             // Room for the batch: the writes ahead within the budget (one batch goes beyond alone).
             while (_ahead.Count > 0 && (_ahead.Count >= 4 || _aheadBytes + bytes > _settings.InFlightBytes))
             {
@@ -240,7 +268,7 @@ internal sealed class RowWriter<TCell>
         _chain = WriteInOrderAsync(_chain, slots, useAsync);
         _ahead.Enqueue((_chain, bytes));
         _aheadBytes += bytes;
-        var run = new PieceRun(cells, slots, pieceRows, length, first, number);
+        var run = new PieceRun(cells, slots, null, pieceRows, length, first, number);
         if (owned)
         {
             // Owned batches: their pieces queued behind those of the batches before, taken in order by at most
@@ -301,7 +329,7 @@ internal sealed class RowWriter<TCell>
     // A caller's batch's pieces taken in turn by the caller and its workers.
     private async Task EncodeRunAsync(PieceRun run, bool asynchronous)
     {
-        for (int k; (k = Interlocked.Increment(ref run.Next) - 1) < run.Slots.Length;) await EncodePieceAsync(run, k, asynchronous).ConfigureAwait(false);
+        for (int k; (k = Interlocked.Increment(ref run.Next) - 1) < run.Count;) await EncodePieceAsync(run, k, asynchronous).ConfigureAwait(false);
     }
 
     // A helper on a thread of the budget: a caller's batch's pieces taken in turn, then the thread given back.
@@ -326,7 +354,7 @@ internal sealed class RowWriter<TCell>
             int k;
             lock (_runsLock)
             {
-                while (_runs.TryPeek(out run) && run.Next >= run.Slots.Length) _runs.Dequeue();
+                while (_runs.TryPeek(out run) && run.Next >= run.Count) _runs.Dequeue();
                 if (run is null)
                 {
                     _workers--;
@@ -351,24 +379,349 @@ internal sealed class RowWriter<TCell>
         if (_stopping || Volatile.Read(ref _failure) is not null)
         {
             run.Cells.Release();
-            run.Slots[k].SetResult(null);
+            run.Slots![k].SetResult(null);
             return;
         }
         int from = k * run.PieceRows;
-        run.Slots[k].SetResult(Encode(run.Cells, from, Math.Min(run.Length, from + run.PieceRows), run.First + from));
+        run.Slots![k].SetResult(Encode(run.Cells, from, Math.Min(run.Length, from + run.PieceRows), run.First + from));
     }
 
     /// <summary>
     /// A batch's pieces: rows [k × PieceRows, +PieceRows) each, the first row <see cref="First"/> of all written, piece k
-    /// numbered <see cref="Number"/> + k; <see cref="Next"/> the next not taken.
+    /// numbered <see cref="Number"/> + k; <see cref="Next"/> the next not taken. Asynchronous calls settle piece k by its
+    /// <see cref="Slots"/>, blocking ones by its place in the order written (<see cref="Ordered"/>).
     /// </summary>
-    private sealed class PieceRun(BatchCells<TCell> cells, TaskCompletionSource<EncodedPiece?>[] slots, int pieceRows, int length, long first, long number)
+    private sealed class PieceRun(BatchCells<TCell> cells, TaskCompletionSource<EncodedPiece?>[]? slots, Ordered[]? ordered, int pieceRows, int length,
+        long first, long number)
     {
         public readonly BatchCells<TCell> Cells = cells;
-        public readonly TaskCompletionSource<EncodedPiece?>[] Slots = slots;
+        public readonly TaskCompletionSource<EncodedPiece?>[]? Slots = slots;
+        public readonly Ordered[]? Ordered = ordered;
         public readonly int PieceRows = pieceRows, Length = length;
         public readonly long First = first, Number = number;
         public int Next;
+
+        public int Count => Slots?.Length ?? Ordered!.Length;
+    }
+
+    /// <summary>
+    /// A piece of a blocking call in the order written, numbered <see cref="Number"/>: rows of a batch (<see cref="Run"/>,
+    /// piece <see cref="K"/>; owned ones encoded by <see cref="Work"/> once the window lets them start) or rows appended,
+    /// encoded already. <see cref="Done"/> once encoded or dropped (<see cref="Piece"/> null). Fields under _orderLock.
+    /// </summary>
+    private sealed class Ordered(long number, PieceRun? run, int k)
+    {
+        public readonly long Number = number;
+        public readonly PieceRun? Run = run;
+        public readonly int K = k;
+        public Work? Work;
+        public EncodedPiece? Piece;
+        public bool Done;
+    }
+
+    // A blocking call's batch of several pieces: queued in the order written (the writes ahead within the budget first),
+    // owned ones encoded by items forked as the window lets them start (written behind), the caller's by the caller and
+    // helpers on threads free, the caller waiting for those running (its batch is free once they are encoded).
+    private void WriteOrdered(BatchCells<TCell> cells, bool owned, int pieceRows, int length, int pieces, long bytes)
+    {
+        try
+        {
+            AfterAsynchronous();
+            WaitForAhead(bytes);
+        }
+        catch
+        {
+            for (int k = 0; k < pieces; k++) cells.Release();
+            throw;
+        }
+        long first = _rows, number = _numbered;
+        _rows += length;
+        _numbered += pieces;
+        var ordered = new Ordered[pieces];
+        var run = new PieceRun(cells, null, ordered, pieceRows, length, first, number);
+        lock (_orderLock)
+        {
+            for (int k = 0; k < pieces; k++)
+            {
+                ordered[k] = new Ordered(number + k, run, k);
+                _order.Enqueue(ordered[k]);
+                if (owned) _unforked.Enqueue(ordered[k]);
+            }
+            if (owned) ForkAdmitted();
+        }
+        _aheadOrdered.Enqueue((number + pieces - 1, bytes));
+        _aheadOrderedBytes += bytes;
+        if (owned) return;
+        EncodeBudget? budget = _settings.Budget;
+        budget?.Enter();
+        Work[] helpers;
+        try
+        {
+            helpers = new Work[Math.Min(_settings.MaxDegreeOfParallelism, pieces) - 1];
+            for (int w = 0; w < helpers.Length; w++) helpers[w] = _work.Fork(() => Help(run, budget));
+            EncodeTaken(run);
+        }
+        finally
+        {
+            budget?.Exit();
+        }
+        foreach (Work helper in helpers) WorkGroup.Drop(helper); // those not started skipped, those running waited for
+        foreach (Ordered piece in ordered)
+            if (piece.Piece?.Error is { } error)
+            {
+                Interlocked.CompareExchange(ref _failure, error, null);
+                break;
+            }
+        ThrowIfFailed();
+    }
+
+    // A helper of a caller's batch: its pieces taken in turn, on a thread of the shared budget when one is free now.
+    private void Help(PieceRun run, EncodeBudget? budget)
+    {
+        if (budget is not null && !budget.TryEnter()) return;
+        try
+        {
+            EncodeTaken(run);
+        }
+        finally
+        {
+            budget?.Exit();
+        }
+    }
+
+    // A caller's batch's pieces taken in turn, each once the window lets it start (the pieces before it are taken by
+    // threads running already, and written by whoever finds them encoded).
+    private void EncodeTaken(PieceRun run)
+    {
+        for (int k; (k = Interlocked.Increment(ref run.Next) - 1) < run.Count;)
+        {
+            long number = run.Number + k;
+            if (!_window.Admits(number)) WaitOrdered(() => _window.Admits(number));
+            EncodeOrdered(run.Ordered![k]);
+        }
+    }
+
+    // A piece of a blocking call encoded (dropped after a failure or once the writer stops), then, when it is the oldest
+    // not settled, the pieces encoded written behind (never by an encoder: a slow output would hold the encoding). A
+    // piece done after the oldest waits for it: the oldest one's encoder, or the writes going on, take it along.
+    private void EncodeOrdered(Ordered piece)
+    {
+        PieceRun run = piece.Run!;
+        EncodedPiece? encoded = null;
+        if (_stopping || Volatile.Read(ref _failure) is not null) run.Cells.Release();
+        else
+        {
+            int from = piece.K * run.PieceRows;
+            encoded = Encode(run.Cells, from, Math.Min(run.Length, from + run.PieceRows), run.First + from);
+        }
+        bool oldest;
+        lock (_orderLock)
+        {
+            piece.Piece = encoded;
+            piece.Done = true;
+            oldest = _order.Peek() == piece;
+            Monitor.PulseAll(_orderLock);
+        }
+        if (oldest) WriteBehind();
+    }
+
+    // The oldest pieces encoded written by an item of the writes (a helper of the pool when one is free, else whoever
+    // waits next): one is queued unless one is queued already (one running looks once more before it ends).
+    private void WriteBehind()
+    {
+        Interlocked.Exchange(ref _pumpWanted, 1);
+        if (Interlocked.CompareExchange(ref _pumpQueued, 1, 0) == 0)
+            _writes.Fork(() =>
+            {
+                Volatile.Write(ref _pumpQueued, 0);
+                Pump(wait: false);
+            });
+    }
+
+    // The owned pieces the window lets start now, forked (under _orderLock).
+    private void ForkAdmitted()
+    {
+        while (_unforked.TryPeek(out Ordered? piece) && _window.Admits(piece.Number))
+        {
+            _unforked.Dequeue();
+            piece.Work = _work.Fork(() => EncodeOrdered(piece));
+        }
+    }
+
+    // Room for a blocking call's bytes: the writes ahead within the budget (one batch goes beyond alone).
+    private void WaitForAhead(long bytes)
+    {
+        while (_aheadOrdered.Count > 0 && (_aheadOrdered.Count >= 4 || _aheadOrderedBytes + bytes > _settings.InFlightBytes))
+        {
+            var (last, done) = _aheadOrdered.Dequeue();
+            _aheadOrderedBytes -= done;
+            if (_window.Settled <= last) WaitOrdered(() => _window.Settled > last);
+            ThrowIfFailed();
+        }
+    }
+
+    // Waits until `done` holds (checked under _orderLock), writing the oldest pieces encoded meanwhile, encoding the
+    // oldest owned one when no one has started it and a thread of the writer's is free, else waiting for the threads
+    // encoding or writing: never for a piece no running thread works on or will take next.
+    private void WaitOrdered(Func<bool> done)
+    {
+        while (true)
+        {
+            Pump(wait: true);
+            Work? oldest;
+            lock (_orderLock)
+            {
+                if (done()) return;
+                if (!_order.TryPeek(out Ordered? first)) throw new InvalidOperationException("A piece waited for is not on its way.");
+                if (first.Done) continue; // written by the next look
+                if (first.Work is null)
+                {
+                    Monitor.Wait(_orderLock); // a caller's piece, being encoded by a thread that took it
+                    continue;
+                }
+                oldest = first.Work;
+            }
+            _work.WaitWithin(oldest); // within the writer's threads: run here only on one free
+        }
+    }
+
+    // Writes the oldest pieces encoded: waiting for the thread writing them now (wait), else leaving them to it (it looks
+    // once more before letting go).
+    private void Pump(bool wait)
+    {
+        Interlocked.Exchange(ref _pumpWanted, 1);
+        bool taken = false;
+        if (wait) Monitor.Enter(_writeLock, ref taken);
+        else taken = Monitor.TryEnter(_writeLock);
+        while (taken)
+        {
+            try
+            {
+                Volatile.Write(ref _pumpWanted, 0);
+                WriteEncoded();
+            }
+            finally
+            {
+                Monitor.Exit(_writeLock);
+            }
+            Interlocked.MemoryBarrier();
+            taken = Volatile.Read(ref _pumpWanted) == 1 && Monitor.TryEnter(_writeLock);
+        }
+    }
+
+    // The oldest pieces encoded, written together as one write (up to a failure: those after it dropped), then settled:
+    // freed, counted out of the window, the owned pieces it now lets start forked. Under _writeLock.
+    private void WriteEncoded()
+    {
+        while (true)
+        {
+            _writing.Clear();
+            lock (_orderLock)
+                foreach (Ordered piece in _order)
+                {
+                    if (!piece.Done || _writing.Count == 64) break;
+                    _writing.Add(piece);
+                }
+            if (_writing.Count == 0) return;
+            _ready.Clear();
+            long bytes = 0;
+            foreach (Ordered piece in _writing)
+            {
+                if (piece.Piece is not { } encoded || _stopping || Volatile.Read(ref _failure) is not null) break;
+                if (encoded.Error is { } error)
+                {
+                    Interlocked.CompareExchange(ref _failure, error, null);
+                    break;
+                }
+                _ready.Add(encoded.Bytes);
+                bytes += encoded.Bytes.Length;
+            }
+            if (_ready.Count > 0)
+            {
+                try
+                {
+                    if (_sink is FileSink file) file.WriteAll(_ready, bytes);
+                    else
+                        foreach (ReadOnlyMemory<byte> piece in _ready) Sync(_sink.WriteAsync(piece, false, CancellationToken.None));
+                    Interlocked.Add(ref _written, bytes);
+                }
+                catch (Exception e)
+                {
+                    Interlocked.CompareExchange(ref _failure, e, null);
+                }
+            }
+            try
+            {
+                foreach (Ordered piece in _writing) piece.Piece?.Dispose(); // freed (or kept) before the pieces after them start
+            }
+            catch (Exception e)
+            {
+                Interlocked.CompareExchange(ref _failure, e, null);
+            }
+            finally
+            {
+                // Settled whatever failed: their waiters always wake.
+                lock (_orderLock)
+                {
+                    foreach (Ordered _ in _writing)
+                    {
+                        _order.Dequeue();
+                        _window.Settle();
+                    }
+                    ForkAdmitted();
+                    Monitor.PulseAll(_orderLock);
+                }
+            }
+        }
+    }
+
+    // Blocking: every piece of the blocking calls settled (asynchronous calls' writes waited for first).
+    private void DrainOrdered()
+    {
+        AfterAsynchronous();
+        _aheadOrdered.Clear();
+        _aheadOrderedBytes = 0;
+        bool pending;
+        lock (_orderLock) pending = _order.Count > 0;
+        if (pending) WaitOrdered(() => _order.Count == 0);
+    }
+
+    // Asynchronously: every piece of the blocking calls settled (their oldest owned piece encoded here when no one has
+    // started it); those written by a caller's batch are encoded before its call returns.
+    private async ValueTask DrainOrderedAsync()
+    {
+        _aheadOrdered.Clear();
+        _aheadOrderedBytes = 0;
+        while (true)
+        {
+            Pump(wait: true);
+            Work? oldest;
+            lock (_orderLock)
+            {
+                if (!_order.TryPeek(out Ordered? first)) return;
+                if (first.Done) continue;
+                oldest = first.Work ?? throw new InvalidOperationException("A caller's piece outlived its call.");
+            }
+            await _work.JoinAsync(oldest).ConfigureAwait(false);
+        }
+    }
+
+    // A blocking call after asynchronous ones: their writes waited for first (the order written kept). Calls of one way
+    // never wait: a writer called both ways waits here for tasks of the pool.
+    private void AfterAsynchronous()
+    {
+        if (_chain.IsCompleted) return;
+        _ahead.Clear();
+        _aheadBytes = 0;
+        _chain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+    }
+
+    // An asynchronous call after blocking ones: their pieces written first (the order written kept).
+    private ValueTask AfterBlockingAsync()
+    {
+        lock (_orderLock)
+            if (_order.Count == 0) return default;
+        return DrainOrderedAsync();
     }
 
     // A failure met behind (a piece's, a write's) fails the writer at the next call.
@@ -443,22 +796,24 @@ internal sealed class RowWriter<TCell>
         _window.Settle();
     }
 
-    // Rows [start, end) of a batch, compressed as asked. A failure is the piece's, reported in order.
+    // Rows [start, end) of a batch, compressed as asked. A failure is the piece's, reported in order: never thrown (the
+    // piece's waiters always wake), the batch always released.
     private EncodedPiece Encode(BatchCells<TCell> cells, int start, int end, long first)
     {
         Interlocked.Increment(ref _encoded);
         int encoding = Interlocked.Increment(ref _encoding);
         for (int peak; encoding > (peak = Volatile.Read(ref _peakEncoding)) && Interlocked.CompareExchange(ref _peakEncoding, encoding, peak) != peak;) { }
         _settings.Budget?.Encoding(+1);
-        NativeBufferWriter buffer = Rent(end - start);
+        NativeBufferWriter? buffer = null;
         try
         {
+            buffer = Rent(end - start);
             EncodeRows(cells.Cells, buffer, start, end, first);
             return Piece(buffer);
         }
         catch (Exception e)
         {
-            Spare(buffer);
+            if (buffer is not null) Spare(buffer);
             return new EncodedPiece(null, e);
         }
         finally
@@ -560,8 +915,12 @@ internal sealed class RowWriter<TCell>
     // the first failure in order is the one reported — waited for, then thrown (else this one).
     private async ValueTask ThrowFirstAsync(Exception failure, bool useAsync)
     {
-        if (useAsync) await _chain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        else _chain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+        if (useAsync)
+        {
+            await _chain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await AfterBlockingAsync().ConfigureAwait(false);
+        }
+        else DrainOrdered();
         if (Volatile.Read(ref _failure) is { } earlier && earlier != failure) ExceptionDispatchInfo.Throw(earlier);
         ExceptionDispatchInfo.Throw(failure);
     }
@@ -609,9 +968,16 @@ internal sealed class RowWriter<TCell>
     private async ValueTask HandOffAsync(bool useAsync)
     {
         if (_open is not { WrittenCount: > 0 } open) return;
+        if (useAsync) await AfterBlockingAsync().ConfigureAwait(false);
+        else AfterAsynchronous();
         _open = null;
         EncodedPiece piece = Piece(open);
         long bytes = piece.Bytes.Length;
+        if (!useAsync)
+        {
+            HandOffOrdered(piece, bytes);
+            return;
+        }
         try
         {
             while (_ahead.Count > 0 && (_ahead.Count >= 4 || _aheadBytes + bytes > _settings.InFlightBytes))
@@ -642,6 +1008,34 @@ internal sealed class RowWriter<TCell>
         }
     }
 
+    // A blocking call's rows appended, handed to the writes: written here when nothing is before them, else along with
+    // the pieces before them (by whoever writes those); the rows appended next wait while the window is full.
+    private void HandOffOrdered(EncodedPiece piece, long bytes)
+    {
+        try
+        {
+            WaitForAhead(bytes);
+        }
+        catch
+        {
+            piece.Dispose();
+            throw;
+        }
+        var ordered = new Ordered(_numbered++, null, 0) { Piece = piece, Done = true };
+        bool oldest;
+        lock (_orderLock)
+        {
+            _order.Enqueue(ordered);
+            oldest = _order.Peek() == ordered;
+        }
+        _aheadOrdered.Enqueue((ordered.Number, bytes));
+        _aheadOrderedBytes += bytes;
+        // The oldest: written here unless the writes are going on (as a chain of tasks idle would, on this thread: the
+        // bytes still in its cache); else written along with the pieces before it.
+        if (oldest) Pump(wait: false);
+        if (!_window.Admits(ordered.Number)) WaitOrdered(() => _window.Admits(ordered.Number));
+    }
+
     // A buffer written, kept for the next pieces (as many as may be on their way at once; the others go).
     private void Spare(NativeBufferWriter buffer)
     {
@@ -657,8 +1051,12 @@ internal sealed class RowWriter<TCell>
     {
         _ahead.Clear();
         _aheadBytes = 0;
-        if (useAsync) await _chain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        else _chain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+        if (useAsync)
+        {
+            await _chain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await DrainOrderedAsync().ConfigureAwait(false);
+        }
+        else DrainOrdered();
     }
 
     private async ValueTask CompleteCoreAsync(bool useAsync, CancellationToken ct)
@@ -764,6 +1162,21 @@ internal sealed class PieceWindow(int size)
 
     /// <summary>The next piece in order is written or dropped.</summary>
     public void Settle() => Admit(settled: 1, size: 0);
+
+    /// <summary>Whether piece <paramref name="number"/> may start now.</summary>
+    public bool Admits(long number)
+    {
+        lock (_lock) return number < _settled + _size;
+    }
+
+    /// <summary>The pieces settled so far (pieces 0 .. Settled − 1).</summary>
+    public long Settled
+    {
+        get
+        {
+            lock (_lock) return _settled;
+        }
+    }
 
     /// <summary>
     /// The window made <paramref name="size"/> pieces (pieces started before stay started; at least one: the first

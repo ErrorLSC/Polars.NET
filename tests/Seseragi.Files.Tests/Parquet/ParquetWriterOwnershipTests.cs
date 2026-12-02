@@ -177,6 +177,36 @@ public sealed class ParquetWriterOwnershipTests
     }
 
     /// <summary>
+    /// Owned batches written both ways (row groups opened by blocking calls encoded by work items, by asynchronous ones
+    /// by tasks; a group takes the rows of calls of either way) write the caller's file, each batch disposed once.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task CallsBothWays_WriteTheCallersFile(int firstAsync)
+    {
+        var (nested, _) = ParquetNestedData.Batch(84, 12_000);
+        var options = new ParquetWriteOptions { RowGroupRows = 2500, MaxDegreeOfParallelism = 4, LeaveOpen = true };
+        RecordBatch[] slices = Uneven(nested);
+        byte[] expected = Written(slices, nested.Schema, options with { MaxDegreeOfParallelism = 1 });
+        var tracker = new Tracker();
+        using var stream = new MemoryStream();
+        await using (var writer = ParquetWriter.Create(stream, nested.Schema, options with { BatchOwnership = BatchOwnership.Writer }))
+        {
+            for (int b = 0; b < slices.Length; b++)
+            {
+                RecordBatch copy = tracker.Copy(slices[b]);
+                if ((b + firstAsync) % 2 == 1) await writer.WriteAsync(copy);
+                else writer.Write(copy);
+            }
+            if (firstAsync == 1) await writer.CompleteAsync();
+            else writer.Complete();
+        }
+        Assert.True(expected.AsSpan().SequenceEqual(stream.ToArray()), "both ways write another file");
+        tracker.AssertEachDisposedOnce();
+    }
+
+    /// <summary>
     /// Rows wait for the encoders within their bytes (one segment at least goes): with a budget of one byte, no more
     /// than one batch's rows are ever handed over and not encoded; the file is the caller's all the same.
     /// </summary>
@@ -278,12 +308,15 @@ public sealed class ParquetWriterOwnershipTests
         Assert.True(file.Metadata.RowGroups.Count > 3, $"{file.Metadata.RowGroups.Count} row groups");
         Assert.Equal(24_000, file.Metadata.RowGroups.Sum(g => g.RowCount));
 
-        // Row groups of several segments each: the bytes counted start again with every row group.
+        // Row groups of several segments each: the bytes counted start again with every row group. (Compact slices: a
+        // watched copy of a slice copies every buffer it holds, the whole batch's for a slice cut from it — gigabytes for
+        // these 67 slices, which pushed parallel tests out of memory.)
         RecordBatch narrow = ParquetWriteData.Wide(3, 200_000);
         var larger = options with { RowGroupBytes = 16_000_000 };
         var copies = new Tracker();
-        byte[] one = Written([.. Uneven(narrow).Select(copies.Copy)], narrow.Schema, larger with { MaxDegreeOfParallelism = 1 });
-        Assert.True(one.AsSpan().SequenceEqual(Written([.. Uneven(narrow).Select(copies.Copy)], narrow.Schema, larger with { MaxDegreeOfParallelism = 8 })));
+        RecordBatch[] compact = [.. Uneven(narrow).Select(Compact)];
+        byte[] one = Written([.. compact.Select(copies.Copy)], narrow.Schema, larger with { MaxDegreeOfParallelism = 1 });
+        Assert.True(one.AsSpan().SequenceEqual(Written([.. compact.Select(copies.Copy)], narrow.Schema, larger with { MaxDegreeOfParallelism = 8 })));
         copies.AssertEachDisposedOnce();
         using var groups = ParquetFile.Open(new MemoryStream(one));
         Assert.InRange(groups.Metadata.RowGroups.Count, 3, 200_000 / 16_384 / 2); // each of several segments
@@ -304,16 +337,16 @@ public sealed class ParquetWriterOwnershipTests
         Assert.True(copied.AsSpan().SequenceEqual(sliced), "slices and their copies write other files");
         using var file = ParquetFile.Open(new MemoryStream(sliced));
         Assert.InRange(file.Metadata.RowGroups.Count, 2, slices.Length / 2);
+    }
 
-        // A compact copy: the rows alone, through Arrow IPC.
-        static RecordBatch Compact(RecordBatch slice)
-        {
-            using var stream = new MemoryStream();
-            using (var writer = new Apache.Arrow.Ipc.ArrowStreamWriter(stream, slice.Schema, leaveOpen: true)) writer.WriteRecordBatch(slice);
-            stream.Position = 0;
-            using var reader = new Apache.Arrow.Ipc.ArrowStreamReader(stream);
-            return reader.ReadNextRecordBatch();
-        }
+    /// <summary>A compact copy of a slice: its rows alone (not the buffers of the batch it was cut from), through Arrow IPC.</summary>
+    private static RecordBatch Compact(RecordBatch slice)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new Apache.Arrow.Ipc.ArrowStreamWriter(stream, slice.Schema, leaveOpen: true)) writer.WriteRecordBatch(slice);
+        stream.Position = 0;
+        using var reader = new Apache.Arrow.Ipc.ArrowStreamReader(stream);
+        return reader.ReadNextRecordBatch();
     }
 
     [Theory]
@@ -332,6 +365,50 @@ public sealed class ParquetWriterOwnershipTests
             ParquetWriter.Write(new MemoryStream(), batch.Schema, Enumerable.Range(0, 10).Select(k => tracker.Copy(batch.Slice(k * 500, 500))), options)); // made as taken
         Assert.Contains("'day'", e.Message, StringComparison.Ordinal);
         tracker.AssertEachDisposedOnce();
+    }
+
+    /// <summary>
+    /// Two columns failing in one segment of a row group (its columns encoded side by side, by blocking calls column by
+    /// column): the error is the first column's, whichever fails first, every time; the batch disposed once.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TwoColumnsFailingInOneSegment_ReportTheFirstColumn_WhicheverFailsFirst(bool async)
+    {
+        // Rows 32000 (dec) and 16400 (day) lie in the second segment (16384 rows each) of one row group; the decimals
+        // encode slower and fail later in it: the later column (day) mostly fails first.
+        RecordBatch batch = Batch(
+            ("ok", Fixed(Int64Type.Default, [.. Enumerable.Range(0, 40_000).Select(i => (long?)i)]), true),
+            ("dec", Fixed(new Decimal128Type(9, 0), [.. Enumerable.Range(0, 40_000).Select(i => (Int128?)(i == 32_000 ? 10_000_000_000 : i))]), true),
+            ("day", Fixed(Date64Type.Default, [.. Enumerable.Range(0, 40_000).Select(i => (long?)(i == 16_400 ? 1 : 0))]), true));
+        for (int attempt = 0; attempt < 40; attempt++)
+        {
+            var tracker = new Tracker();
+            var options = new ParquetWriteOptions { MaxDegreeOfParallelism = attempt % 2 == 0 ? 4 : 8, BatchOwnership = BatchOwnership.Writer };
+            var writer = ParquetWriter.Create(new MemoryStream(), batch.Schema, options);
+            var e = await Assert.ThrowsAsync<NotSupportedException>(async () =>
+            {
+                // A pause before completing: helpers of the pool take the lanes side by side; else the completing
+                // caller runs them, in column order.
+                if (async)
+                {
+                    await writer.WriteAsync(tracker.Copy(batch));
+                    await Task.Delay(30);
+                    await writer.CompleteAsync();
+                }
+                else
+                {
+                    writer.Write(tracker.Copy(batch));
+                    await Task.Delay(30);
+                    writer.Complete();
+                }
+            });
+            Assert.Contains("'dec'", e.Message, StringComparison.Ordinal);
+            writer.Abort();
+            writer.Dispose();
+            tracker.AssertEachDisposedOnce();
+        }
     }
 
     [Theory]

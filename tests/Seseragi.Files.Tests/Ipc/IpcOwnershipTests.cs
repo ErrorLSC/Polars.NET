@@ -166,6 +166,35 @@ public class IpcOwnershipTests
         Assert.ThrowsAny<IpcFormatException>(() => IpcFile.Open(memoryOfAborted.ToArray()));
     }
 
+    /// <summary>
+    /// A stream failing once (then taking bytes again) under batches taken: the failure is thrown, by a later call at
+    /// the latest, and the writer cannot complete (a batch written in part would leave a file that reads wrong).
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStreamFailingOnce_FaultsTheWriter(bool compressed)
+    {
+        var options = new IpcWriteOptions { BatchOwnership = BatchOwnership.Writer, MaxDegreeOfParallelism = 4,
+            Compression = compressed ? Lz4FrameCompression.Instance : NoCompression.Instance };
+        var (schema, batches) = Batches(8);
+        var writer = IpcWriter.Create(new FailingStream(2048, once: true), schema, options);
+        int handed = 0;
+        Exception? error = Record.Exception(() =>
+        {
+            foreach (RecordBatch batch in batches)
+            {
+                handed++;
+                writer.Write(batch);
+            }
+            writer.Complete();
+        });
+        Assert.IsType<IOException>(error);
+        Assert.Throws<InvalidOperationException>(() => writer.Complete());
+        writer.Dispose();
+        foreach (RecordBatch batch in batches.Skip(handed)) batch.Dispose();
+    }
+
     /// <summary>Typed rows through the writer that owns their batches: the bytes of one thread, with any memory ahead.</summary>
     [Fact]
     public void TypedRows_GiveTheSameBytes_WhateverTheMemoryAhead()
@@ -183,10 +212,11 @@ public class IpcOwnershipTests
         Assert.Equal(expected, Write(lz4 with { MaxDegreeOfParallelism = 16, InFlightBytes = 1 }));
     }
 
-    /// <summary>A stream that fails once more than <c>limit</c> bytes are written.</summary>
-    private sealed class FailingStream(int limit) : Stream
+    /// <summary>A stream that fails once more than <c>limit</c> bytes are written (with <c>once</c>, only the first time).</summary>
+    private sealed class FailingStream(int limit, bool once = false) : Stream
     {
         private long _written;
+        private bool _failed;
 
         public override bool CanRead => false;
         public override bool CanSeek => false;
@@ -202,7 +232,9 @@ public class IpcOwnershipTests
         public override void Write(ReadOnlySpan<byte> buffer)
         {
             _written += buffer.Length;
-            if (_written > limit) throw new IOException("The disk is full.");
+            if (_written <= limit || once && _failed) return;
+            _failed = true;
+            throw new IOException("The disk is full.");
         }
     }
 }

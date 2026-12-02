@@ -59,7 +59,10 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     // dictionary page, indexes) by a task while the next row group fills another set; laid out in order the same way.
     private readonly ConcurrentExclusiveSchedulerPair? _columnWork; // the column work of every row group, MaxDegreeOfParallelism at once
     private readonly ConcurrentStack<(ColumnWriter[] Columns, Shredder?[] Shredders)> _spares = new();
-    private readonly Queue<(Task<FinishedChunk[]> Encoding, long Rows, long Bytes)> _encoding = new();
+    private readonly Queue<(OpenGroup Group, long Rows, long Bytes)> _encoding = new();
+    // A row group opened by a blocking call is encoded by work items instead (a helper of the pool within the budget,
+    // else whoever waits for it): a lane per column, each encoding its column's segments in order (EncodeLane).
+    private readonly WorkGroup? _lanes;
     private long _encodingBytes; // the logical Arrow bytes of the row groups being encoded
     private long _laidOutLogicalBytes, _laidOutChunkBytes; // of the row groups encoded from batches and laid out: their compression ratio
     private OpenGroup? _openGroup;             // the open row group, being encoded as its rows come (the writer owning the batches)
@@ -100,6 +103,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         if (options.BatchOwnership == BatchOwnership.Writer && options.MaxDegreeOfParallelism > 1)
         {
             _columnWork = new ConcurrentExclusiveSchedulerPair(TaskScheduler.Default, options.MaxDegreeOfParallelism);
+            _lanes = new WorkGroup(_budget);
             _spares.Push((_columns, _shredders));
         }
     }
@@ -238,8 +242,9 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             }
             double ratio = _laidOutLogicalBytes > 0 ? (double)_laidOutChunkBytes / _laidOutLogicalBytes : 1;
             double pending = _openBytes * ratio;
-            foreach (var (encoding, _, bytes) in _encoding)
+            foreach (var (group, _, bytes) in _encoding)
             {
+                Task<FinishedChunk[]> encoding = group.Encoding;
                 pending += encoding.IsCompletedSuccessfully ? encoding.Result.Sum(c => c.CompressedSize) : bytes * ratio;
             }
             return (long)pending;
@@ -817,6 +822,74 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
 
         /// <summary>Set when the file is given up: the segments still to come are let go, not encoded.</summary>
         public volatile bool Abandoned;
+
+        // Opened by a blocking call: encoded by work items, a lane per column (EncodeLane), not by a task; Encoding is
+        // Finished's task.
+        public bool Blocking;
+        public readonly List<QueuedSegment> Queued = []; // under lock (this): the segments handed over, in order
+        public bool Closed;                               // under lock (this)
+        public Lane[] Lanes = [];
+        public int LanesLeft;                             // the lanes not finished yet
+        public FinishedChunk[] Chunks = [];
+        public (long Segment, int Column, Exception Error)? Failure; // under lock (this): the first in segment, then column order
+        public readonly TaskCompletionSource<FinishedChunk[]> Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Made a row group of a blocking call: encoded by its lanes.</summary>
+        public void StartLanes()
+        {
+            int columns = Set.Columns.Length;
+            Blocking = true;
+            Lanes = [.. Enumerable.Range(0, columns).Select(_ => new Lane())];
+            LanesLeft = columns;
+            Chunks = new FinishedChunk[columns];
+            Encoding = Finished.Task;
+        }
+
+        /// <summary>Hands a segment to the group's encoder.</summary>
+        public void Add(Segment segment, ParquetWriter writer)
+        {
+            if (!Blocking)
+            {
+                Segments.Writer.TryWrite(segment);
+                return;
+            }
+            lock (this) Queued.Add(new QueuedSegment(segment, Lanes.Length));
+            writer.LanesBehind(this);
+        }
+
+        /// <summary>No more segments come: the encoder finishes the group once they are encoded.</summary>
+        public void Close(ParquetWriter writer)
+        {
+            if (!Blocking)
+            {
+                Segments.Writer.TryComplete();
+                return;
+            }
+            lock (this) Closed = true;
+            writer.LanesBehind(this);
+        }
+
+        /// <summary>Whether a lane has a segment to encode or its column to finish.</summary>
+        public bool HasWork(Lane lane)
+        {
+            lock (this) return !lane.Done && (lane.Next < Queued.Count || Closed);
+        }
+    }
+
+    /// <summary>A segment handed to a row group's lanes: its batch let go once every column has encoded it.</summary>
+    private sealed class QueuedSegment(Segment segment, int columns)
+    {
+        public readonly Segment Segment = segment;
+        public int Remaining = columns;
+    }
+
+    /// <summary>A column's lane of a row group: encoded by whoever holds <see cref="Lock"/>.</summary>
+    private sealed class Lane
+    {
+        public readonly object Lock = new();
+        public int Next;            // under the group's lock: the next segment to encode
+        public bool Done;           // under the group's lock: its column finished (or given up)
+        public int Wanted, Queued;  // an item asked for, an item queued
     }
 
     /// <summary>The row groups encoded at once at most, the open one included (each holding its column writers' pages).</summary>
@@ -861,11 +934,11 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                     while (Volatile.Read(ref _backlog) > 0 && Volatile.Read(ref _backlog) + share > _options.InFlightBytes)
                     {
                         if (useAsync) await _progress.WaitAsync(ct).ConfigureAwait(false);
-                        else _progress.Wait(ct);
+                        else if (!HelpEncode()) _progress.Wait(5, ct); // the encoders at work release it
                     }
                     taken.Read();
                     PeakBacklogBytes = Math.Max(PeakBacklogBytes, Interlocked.Add(ref _backlog, share));
-                    group.Segments.Writer.TryWrite(new Segment(taken, offset, take, share));
+                    group.Add(new Segment(taken, offset, take, share), this);
                     _rowGroupRows += take;
                     _openBytes += share;
                     offset += take;
@@ -955,7 +1028,8 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             await WriteEncodedAsync(useAsync, ct).ConfigureAwait(false);
         var group = new OpenGroup(_spares.TryPop(out var spare) ? spare : NewColumns(), _groupsStarted++);
         Fills(group.Set.Columns, group.Ordinal);
-        group.Encoding = Task.Run(() => EncodeAsync(group));
+        if (useAsync) group.Encoding = Task.Run(() => EncodeAsync(group));
+        else group.StartLanes();
         _openGroup = group;
         PeakRowGroupsInFlight = Math.Max(PeakRowGroupsInFlight, _encoding.Count + 1);
         return group;
@@ -965,8 +1039,8 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     private void CloseRowGroup()
     {
         if (_openGroup is not { } group) return;
-        group.Segments.Writer.TryComplete();
-        _encoding.Enqueue((group.Encoding, _rowGroupRows, _openBytes));
+        group.Close(this);
+        _encoding.Enqueue((group, _rowGroupRows, _openBytes));
         _encodingBytes += _openBytes;
         _lastGroupBytes = _openBytes;
         _openGroup = null;
@@ -1034,6 +1108,198 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         }
     }
 
+    // A row group of a blocking call: an item of _lanes queued for each lane, unless one is queued already (one running
+    // looks once more before it ends). A helper of the pool runs it when the budget has a thread, else whoever waits.
+    private void LanesBehind(OpenGroup group)
+    {
+        for (int c = 0; c < group.Lanes.Length; c++)
+        {
+            Lane lane = group.Lanes[c];
+            Interlocked.Exchange(ref lane.Wanted, 1);
+            if (Interlocked.CompareExchange(ref lane.Queued, 1, 0) != 0) continue;
+            int column = c;
+            _lanes!.Fork(() =>
+            {
+                Volatile.Write(ref lane.Queued, 0);
+                Interlocked.Exchange(ref lane.Wanted, 1);
+                while (Volatile.Read(ref lane.Wanted) == 1 && Monitor.TryEnter(lane.Lock))
+                {
+                    try
+                    {
+                        Volatile.Write(ref lane.Wanted, 0);
+                        EncodeLane(group, column);
+                    }
+                    finally
+                    {
+                        Monitor.Exit(lane.Lock);
+                    }
+                    Interlocked.MemoryBarrier();
+                }
+            });
+        }
+    }
+
+    // By the holder of the lane's lock: the column's segments queued, encoded in order (a column depends only on its own
+    // segments before: no lane waits for another), then, once the group is closed, the column finished. A segment's
+    // batch is let go once every column has encoded it. After a failure the segments after it are let go unencoded (as
+    // EncodeAsync, which encodes a segment's columns side by side, then the next segment); the first failure in
+    // segment, then column order fails the group.
+    private void EncodeLane(OpenGroup group, int c)
+    {
+        Lane lane = group.Lanes[c];
+        while (true)
+        {
+            QueuedSegment segment;
+            long index;
+            lock (group)
+            {
+                if (lane.Done) return;
+                if (lane.Next < group.Queued.Count)
+                {
+                    index = lane.Next++;
+                    segment = group.Queued[(int)index];
+                }
+                else if (group.Closed)
+                {
+                    lane.Done = true;
+                    break;
+                }
+                else return;
+            }
+            try
+            {
+                bool skip;
+                lock (group) skip = group.Abandoned || group.Failure is { } failed && failed.Segment < index;
+                if (!skip)
+                {
+                    Segment rows = segment.Segment;
+                    WriteColumn(group.Set.Columns[c], group.Set.Shredders[c], rows.Batch.Batch.Column(_plans[c].Field), rows.Offset, rows.Rows);
+                }
+            }
+            catch (Exception e)
+            {
+                Fail(group, index, c, e);
+            }
+            if (Interlocked.Decrement(ref segment.Remaining) == 0)
+            {
+                try
+                {
+                    segment.Segment.Batch.Done();
+                }
+                catch (Exception e)
+                {
+                    Fail(group, index, c, e); // nothing thrown here: the lane goes on, its waiters are woken
+                }
+                Interlocked.Add(ref _backlog, -segment.Segment.Bytes);
+                if (_progress.CurrentCount == 0) _progress.Release(); // a waiter rechecks the backlog (a spare release is harmless)
+            }
+        }
+        bool finish;
+        lock (group) finish = group.Failure is null && !group.Abandoned;
+        if (finish)
+        {
+            try
+            {
+                group.Chunks[c] = group.Set.Columns[c].Finish();
+            }
+            catch (Exception e)
+            {
+                Fail(group, long.MaxValue, c, e);
+            }
+        }
+        if (Interlocked.Decrement(ref group.LanesLeft) == 0) HandOver(group);
+
+        static void Fail(OpenGroup group, long segment, int column, Exception e)
+        {
+            lock (group)
+                if (group.Failure is not { } first || segment < first.Segment || segment == first.Segment && column < first.Column)
+                    group.Failure = (segment, column, e);
+        }
+    }
+
+    // The last lane's end: the group's chunks handed over (its column writers kept for another), or its failure. Never
+    // throws: whatever fails here fails the group, so that its waiters always wake.
+    private void HandOver(OpenGroup group)
+    {
+        (long, int, Exception Error)? failure;
+        lock (group) failure = group.Failure;
+        try
+        {
+            if (failure is null && !group.Abandoned)
+            {
+                foreach (ColumnWriter column in group.Set.Columns) column.Reset();
+                _spares.Push(group.Set);
+                group.Finished.SetResult(group.Chunks);
+                return;
+            }
+        }
+        catch (Exception e)
+        {
+            failure ??= (long.MaxValue, 0, e);
+        }
+        try
+        {
+            foreach (FinishedChunk chunk in group.Chunks)
+            {
+                if (chunk.Pages is not null) chunk.Release(); // chunks finished before the failure
+            }
+        }
+        finally
+        {
+            if (failure is { } f)
+            {
+                group.Finished.TrySetException(f.Error);
+                _ = group.Finished.Task.Exception; // observed: a writer given up may never look
+            }
+            else group.Finished.TrySetResult([]);
+        }
+    }
+
+    // The group's lanes with work and no one at them, run here, counted within the budget (false: none).
+    private bool HelpLanes(OpenGroup group)
+    {
+        if (!group.Blocking) return false;
+        bool ran = false;
+        for (int c = 0; c < group.Lanes.Length; c++)
+        {
+            Lane lane = group.Lanes[c];
+            if (!group.HasWork(lane) || !Monitor.TryEnter(lane.Lock)) continue;
+            _budget.Enter();
+            try
+            {
+                EncodeLane(group, c);
+                ran = true;
+            }
+            finally
+            {
+                _budget.Exit();
+                Monitor.Exit(lane.Lock);
+            }
+        }
+        return ran;
+    }
+
+    // A blocking call's wait for a row group's chunks: its lanes run here unless someone is at them, else waited for
+    // (those are running). A group opened asynchronously is waited for on its task.
+    private FinishedChunk[] WaitEncoded(OpenGroup group)
+    {
+        Task<FinishedChunk[]> encoding = group.Encoding;
+        while (group.Blocking && !encoding.IsCompleted)
+        {
+            if (!HelpLanes(group)) ((IAsyncResult)encoding).AsyncWaitHandle.WaitOne(5); // set by the last lane
+        }
+        return encoding.GetAwaiter().GetResult();
+    }
+
+    // A blocking call waiting for the backlog to go down: the lanes of the oldest row groups with work and no one at
+    // them, run here (false: every one is at work, or none has work).
+    private bool HelpEncode()
+    {
+        foreach (var (group, _, _) in _encoding)
+            if (HelpLanes(group)) return true;
+        return _openGroup is { } open && HelpLanes(open);
+    }
+
     /// <summary>
     /// Runs <paramref name="work"/> for every column on the writer's column scheduler (at most MaxDegreeOfParallelism
     /// at once, whatever the row groups); the first column's exception, in column order, is rethrown.
@@ -1089,9 +1355,9 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         }
         else
         {
-            (Task<FinishedChunk[]> encoding, rows, long bytes) = _encoding.Dequeue();
+            (OpenGroup group, rows, long bytes) = _encoding.Dequeue();
             _encodingBytes -= bytes;
-            finished = await encoding.ConfigureAwait(false);
+            finished = useAsync ? await group.Encoding.ConfigureAwait(false) : WaitEncoded(group);
             _laidOutLogicalBytes += bytes;
             _laidOutChunkBytes += finished.Sum(c => c.CompressedSize);
         }
@@ -1130,15 +1396,15 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         {
             // Its encoder lets the rows still to come go unencoded, and ends.
             open.Abandoned = true;
-            open.Segments.Writer.TryComplete();
-            _encoding.Enqueue((open.Encoding, 0, 0));
+            open.Close(this);
+            _encoding.Enqueue((open, 0, 0));
             _openGroup = null;
         }
         while (_encoding.TryDequeue(out var pending))
         {
             try
             {
-                foreach (FinishedChunk chunk in pending.Encoding.GetAwaiter().GetResult()) chunk.Release();
+                foreach (FinishedChunk chunk in WaitEncoded(pending.Group)) chunk.Release();
             }
             catch (Exception)
             {

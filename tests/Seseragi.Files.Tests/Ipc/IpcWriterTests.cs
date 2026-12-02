@@ -57,6 +57,62 @@ public class IpcWriterTests
         }
     }
 
+    /// <summary>
+    /// A writer called both ways (blocking calls compress and write by work items, asynchronous ones by tasks) writes the
+    /// bytes of a writer called one way, compressed batches written as their buffers are compressed (streamed) included.
+    /// </summary>
+    [Theory]
+    [InlineData(BatchOwnership.Writer, 0)]
+    [InlineData(BatchOwnership.Writer, 1)]
+    [InlineData(BatchOwnership.Caller, 0)]
+    [InlineData(BatchOwnership.Caller, 1)]
+    public async Task CallsBothWays_WriteTheBytesOfCallsOneWay(BatchOwnership ownership, int firstAsync)
+    {
+        var schema = new Schema([new Field("i", Int64Type.Default, true), new Field("d", DoubleType.Default, true)], null);
+        var options = new IpcWriteOptions
+        {
+            Format = IpcFormat.File, Compression = new ZstandardCompression(), MaxDegreeOfParallelism = 4, BatchOwnership = ownership,
+            StreamBodyFrom = 64 << 10, LeaveOpen = true,
+        };
+        using var one = new MemoryStream();
+        using (IpcWriter writer = IpcWriter.Create(one, schema, options))
+        {
+            for (int b = 0; b < 10; b++) await Write(writer, b, async: false);
+            writer.Complete();
+        }
+        using var both = new MemoryStream();
+        using (IpcWriter writer = IpcWriter.Create(both, schema, options))
+        {
+            for (int b = 0; b < 10; b++) await Write(writer, b, async: (b + firstAsync) % 2 == 1);
+            if (firstAsync == 1) await writer.CompleteAsync();
+            else writer.Complete();
+        }
+        Assert.Equal(one.ToArray(), both.ToArray());
+
+        async Task Write(IpcWriter writer, int b, bool async)
+        {
+            int rows = b % 3 == 2 ? 10 : 40_000;
+            var longs = new Int64Array.Builder();
+            var doubles = new DoubleArray.Builder();
+            for (int r = 0; r < rows; r++)
+            {
+                longs.Append(b * 100_000L + r);
+                doubles.Append((b * 31 + r) % 997 / 7.0);
+            }
+            var batch = new RecordBatch(schema, [longs.Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance),
+                doubles.Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance)], rows);
+            try
+            {
+                if (async) await writer.WriteAsync(batch);
+                else writer.Write(batch); // blocking (complete when it returns)
+            }
+            finally
+            {
+                if (ownership == BatchOwnership.Caller) batch.Dispose();
+            }
+        }
+    }
+
     /// <summary>Reads a corpus file with our reader and writes its batches with our writer.</summary>
     internal static byte[] Rewrite(string name, IpcWriteOptions options, Func<RecordBatch, RecordBatch>? change = null)
     {
