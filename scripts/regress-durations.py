@@ -9,8 +9,10 @@ takes 10 is a regression to look into, and one 10 times faster may have stopped 
   regress-durations.py report <store> <configuration> <status-dir> <trx-dir>
       compares the run's groups and tests with the last recorded durations, prints what moved, then records the run
 
-The store holds one JSON file per configuration: {"groups": {group: [seconds...]}, "tests": {test: [seconds...]}}, the
-last HISTORY durations of each, newest last. A test's duration is recorded when it passed; a group's when its run
+The store holds one JSON file per configuration: {"groups": {group@cpu: [seconds...]}, "tests": {group@cpu|test:
+[seconds...]}}, the last HISTORY durations of each, newest last: a group, and a test, keyed by the group it ran in and
+the CPU quota it ran under (a test runs slower among Spark sessions than alone, every test slower under half the CPU),
+so a run is compared only with runs under the same conditions. A test's duration is recorded when it passed; a group's when its run
 passed. A run is compared with the range of the recorded ones: tests run side by side (projects in parallel, and xunit
 runs a project's classes in parallel), so a single test's wall time jitters by seconds; a move counts only when it
 leaves the range by a factor AND by enough seconds.
@@ -89,14 +91,19 @@ def limit(store, configuration, group, floor):
 
 def report(store, configuration, status_dir, trx_dir):
     path, data = load(store, configuration)
-    groups = {}
-    for group in sorted(os.listdir(status_dir)):
-        with open(os.path.join(status_dir, group)) as f:
+    groups, tests = {}, {}
+    for name in sorted(os.listdir(status_dir)):
+        with open(os.path.join(status_dir, name)) as f:
             fields = f.readline().rstrip("\n").split("|")
-        # title|seconds|rc|result|project|group|limit; a run stopped before its summary (killed: no "Passed!") is no duration.
-        if len(fields) >= 6 and fields[2] == "0" and fields[3].startswith("Passed!"):
-            groups[fields[5]] = int(fields[1])
-    tests = trx_tests(trx_dir)
+        # title|seconds|rc|result|project|group|limit|cpu
+        if len(fields) < 8:
+            continue
+        key = f"{fields[5]}@{fields[7]}"
+        # A run stopped before its summary (killed: no "Passed!") is no duration; its passed tests' are.
+        if fields[2] == "0" and fields[3].startswith("Passed!"):
+            groups[key] = int(fields[1])
+        for test, value in trx_tests(os.path.join(trx_dir, name)).items():
+            tests[f"{key}|{test}"] = value
 
     moved_groups = []
     for group, new in groups.items():

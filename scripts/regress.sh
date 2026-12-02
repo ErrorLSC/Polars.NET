@@ -30,7 +30,8 @@
 # is non-zero when a build failed, a test failed (also alone), or a test assembly's native leak check did not run.
 #
 # Durations are results (AGENTS.md): each run's test durations are recorded (~/.cache/polars-regress, per
-# configuration) and compared with the last run's; tests 3x slower or faster, and groups that moved, are listed. A
+# configuration, by group and CPU quota: a test or group is compared only with its runs under the same conditions) and
+# compared with the last run's; tests 3x slower or faster, and groups that moved, are listed. A
 # group's time limit is 1.15 times its longest recorded duration (at least 2 minutes, 3 with containers); without one,
 # 20 minutes.
 #
@@ -167,7 +168,7 @@ run() {
     if [ -z "$limit" ]; then
         local floor=120
         [ "$lane" = int ] && floor=180
-        limit=$(python3 -I "$durations" limit "$store" "$configuration" "$g" "$floor")
+        limit=$(python3 -I "$durations" limit "$store" "$configuration" "$g@$cpu" "$floor")
         if [ -n "$limit" ]; then limit="${limit}s"; else limit=20m; note=" (no recorded duration)"; fi
     fi
     start=$SECONDS
@@ -182,7 +183,7 @@ run() {
     [ $rc -eq 124 ] && result="TIMEOUT after $limit (look into it: far beyond its usual time)"
     [ -z "$result" ] && result="exit $rc"
     grep -qx "$(basename "$project")" "$logs/checked_$name.txt" 2>/dev/null || result="$result; NATIVE LEAK CHECK DID NOT RUN"
-    printf '%s|%s|%s|%s|%s|%s|%s\n' "$title" $((SECONDS - start)) "$rc" "$result" "$project" "$g" "$limit" >"$logs/status/$name"
+    printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$title" $((SECONDS - start)) "$rc" "$result" "$project" "$g" "$limit" "$cpu" >"$logs/status/$name"
     echo "== done  $title ($((SECONDS - start)) s): $result"
 }
 

@@ -88,7 +88,8 @@ into, and one that got 10 times faster may have stopped doing its work. Either w
 - After a run, compare its durations (the whole run and the slowest tests) with the last ones and report what moved
   beyond normal variation, with the numbers; then record the new durations.
 - `scripts/regress.sh` does this: it records every passed test's duration and every group's (in
-  `~/.cache/polars-regress`, per configuration), lists the tests 3 times slower or faster and the groups that moved,
+  `~/.cache/polars-regress`, per configuration, by group and CPU quota: durations are compared only under the same
+  conditions), lists the tests 3 times slower or faster and the groups that moved,
   and sets each group's limit to 1.15 times its longest recorded duration. Report what it lists; do not wave it off as load.
 
 ### Choosing what to run
