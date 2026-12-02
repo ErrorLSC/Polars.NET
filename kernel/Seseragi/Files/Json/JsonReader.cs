@@ -373,10 +373,10 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
         IEnumerable<RecordBatch> Batches()
         {
             long max = _options.MaxRows ?? long.MaxValue, rows = 0, records = 0, lines = 0;
-            using OrderedWindow<JsonUnit> window = Window(default);
+            using OrderedWindow<JsonUnit> window = Window(false, default);
             for (int i = 0; rows < max && Has(window, i); i++)
             {
-                JsonUnit unit = window.Take(i).GetAwaiter().GetResult();
+                JsonUnit unit = window.Take(i); // decoded here when no helper has started it
                 try
                 {
                     // A failure past the rows asked is not the reader's (the unit decoded up to MaxRows of its own, not
@@ -425,10 +425,10 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
         async IAsyncEnumerable<RecordBatch> Batches([EnumeratorCancellation] CancellationToken ct)
         {
             long max = _options.MaxRows ?? long.MaxValue, rows = 0, records = 0, lines = 0;
-            using OrderedWindow<JsonUnit> window = Window(ct);
+            using OrderedWindow<JsonUnit> window = Window(true, ct);
             for (int i = 0; rows < max && Has(window, i); i++)
             {
-                JsonUnit unit = await window.Take(i).ConfigureAwait(false);
+                JsonUnit unit = await window.TakeAsync(i).ConfigureAwait(false);
                 try
                 {
                     // A failure past the rows asked is not the reader's (the unit decoded up to MaxRows of its own, not
@@ -476,15 +476,15 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
     }
 
     // Units decoded ahead of the reader, as many as the threads, within a budget of input bytes.
-    private OrderedWindow<JsonUnit> Window(CancellationToken ct)
+    private OrderedWindow<JsonUnit> Window(bool async, CancellationToken ct)
     {
         int threads = _options.MaxDegreeOfParallelism;
         long max = _options.MaxRows ?? long.MaxValue;
         int unit = _options.UnitBytes;
         // A filter decides the rows delivered after decoding: every record of a unit is decoded.
         if (_filter is not null) max = long.MaxValue;
-        return new OrderedWindow<JsonUnit>(Math.Max(0, _input.Count), (i, token) => DecodeAsync(i, max, useAsync: false, token), threads,
-            _ => unit, 2L * threads * unit, ct, opened: _options.MaxRows is null);
+        return new OrderedWindow<JsonUnit>(Math.Max(0, _input.Count), (i, token) => new ValueTask<JsonUnit>(DecodeAsync(i, max, useAsync: false, token)), threads,
+            _ => unit, 2L * threads * unit, async, ct, opened: _options.MaxRows is null);
     }
 
     // Whether unit i may exist: below the count, or (a stream) found as it is read, the window grown to it.

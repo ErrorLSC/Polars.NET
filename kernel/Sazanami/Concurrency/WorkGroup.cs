@@ -16,8 +16,9 @@ namespace Kaminari.Sazanami.Concurrency;
 /// worker of the pool to go on. Only threads waiting in this group run its items (never another group's: they may
 /// hold its locks or state).
 /// </remarks>
-/// <param name="budget">The helpers at work at once (a slot taken while a helper runs items, never while it is
-/// queued); the threads that join are not counted. Null: no bound.</param>
+/// <param name="budget">The threads at work at once: a helper takes a slot while it runs items (never while it is
+/// queued; none free, it leaves them to the others), and a thread that joins counts itself while it runs an item (not
+/// while it waits). Null: no bound.</param>
 internal sealed class WorkGroup(WorkBudget? budget = null)
 {
     private readonly ConcurrentQueue<Work> _queued = new();
@@ -62,32 +63,75 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
         return false;
     }
 
+    // A joiner's run of an item it claimed: counted among the threads at work while it runs.
+    private void RunCounted(Work work)
+    {
+        budget?.Enter();
+        try
+        {
+            work.Run();
+        }
+        finally
+        {
+            budget?.Exit();
+        }
+    }
+
+    // A joiner's run of the oldest item no one has started, counted while it runs (false: none left).
+    private bool RunNextCounted()
+    {
+        while (_queued.TryDequeue(out Work? work))
+        {
+            if (!work.TryClaim()) continue;
+            RunCounted(work);
+            return true;
+        }
+        return false;
+    }
+
     /// <summary>
     /// The item's result: run on this thread when no one has started it, else the group's other items run here
-    /// meanwhile, then waited for; its failure rethrown.
+    /// meanwhile, oldest first (unless <paramref name="help"/> is false), then waited for; its failure rethrown.
     /// </summary>
-    public T Join<T>(Work<T> work)
+    /// <param name="help">
+    /// Whether to run the group's other items while a helper runs this one. A consumer taking items in order passes
+    /// false: an item after its own, run meanwhile, would hold it past the moment its own is done (the item it waits for
+    /// has a thread at work either way).
+    /// </param>
+    public T Join<T>(Work<T> work, bool help = true)
     {
-        Wait(work);
+        Wait(work, help);
         return work.Result;
     }
 
     /// <summary>The item done (see <see cref="Join{T}"/>); its failure rethrown.</summary>
-    public void Join(Work work)
+    public void Join(Work work, bool help = true)
     {
-        Wait(work);
+        Wait(work, help);
         work.ThrowIfFailed();
     }
 
     /// <summary>The item done (see <see cref="Join{T}"/>), its failure kept (not thrown).</summary>
-    public void Wait(Work work)
+    public void Wait(Work work, bool help = true)
     {
         if (work.TryClaim())
         {
-            work.Run();
+            RunCounted(work);
             return;
         }
-        while (!work.IsDone && RunNext()) { }
+        while (help && !work.IsDone && RunNextCounted()) { }
+        work.WaitDone();
+    }
+
+    /// <summary>
+    /// The item done, its failure kept: the group's items run here oldest first — those before it, then it (unless a
+    /// helper has started it) — then waited for. Where many callers wait for items of one group, each doing the oldest
+    /// keeps the work on few things at once (their data in cache), as a single queue of tasks would; claiming one's own
+    /// item first would spread it over every caller's.
+    /// </summary>
+    public void Drain(Work work)
+    {
+        while (!work.IsDone && RunNextCounted()) { }
         work.WaitDone();
     }
 
@@ -97,7 +141,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
     /// </summary>
     public async ValueTask<T> JoinAsync<T>(Work<T> work)
     {
-        if (work.TryClaim()) work.Run();
+        if (work.TryClaim()) RunCounted(work);
         else await work.Done.ConfigureAwait(false);
         return work.Result;
     }
@@ -105,7 +149,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
     /// <summary>For asynchronous callers: see <see cref="JoinAsync{T}"/>.</summary>
     public async ValueTask JoinAsync(Work work)
     {
-        if (work.TryClaim()) work.Run();
+        if (work.TryClaim()) RunCounted(work);
         else await work.Done.ConfigureAwait(false);
         work.ThrowIfFailed();
     }

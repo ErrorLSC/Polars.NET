@@ -171,7 +171,7 @@ public sealed class IpcReader : IDisposable
         {
             for (int i = 0; left > 0 && DualMode.Sync(Ahead(window, i, false, default)); i++)
             {
-                RecordBatch batch = _decoding.Deliver(window.Take(i).GetAwaiter().GetResult(), ref next);
+                RecordBatch batch = _decoding.Deliver(window.Take(i), ref next); // decoded here when no helper has started it
                 TrimDictionaries(i);
                 if (Skip(batch)) continue;
                 yield return Limit(batch, ref left);
@@ -193,7 +193,7 @@ public sealed class IpcReader : IDisposable
         {
             for (int i = 0; left > 0 && await Ahead(window, i, true, cancellationToken).ConfigureAwait(false); i++)
             {
-                RecordBatch batch = _decoding.Deliver(await window.Take(i).ConfigureAwait(false), ref next);
+                RecordBatch batch = _decoding.Deliver(await window.TakeAsync(i).ConfigureAwait(false), ref next);
                 TrimDictionaries(i);
                 if (Skip(batch)) continue;
                 yield return Limit(batch, ref left);
@@ -208,8 +208,8 @@ public sealed class IpcReader : IDisposable
     private OrderedWindow<IpcDecoded> Window(bool useAsync, CancellationToken ct)
     {
         int count = _file.Stream is { } stream ? stream.Known : _file.BatchCount;
-        var window = new OrderedWindow<IpcDecoded>(count, (i, token) => ReadBatchCoreAsync(i, long.MaxValue, useAsync, token).AsTask(),
-            _options.MaxDegreeOfParallelism, BodyBytes, _options.InFlightBytes, ct);
+        var window = new OrderedWindow<IpcDecoded>(count, (i, token) => ReadBatchCoreAsync(i, long.MaxValue, useAsync, token),
+            _options.MaxDegreeOfParallelism, BodyBytes, _options.InFlightBytes, useAsync, ct);
         lock (_lock)
         {
             if (_disposed)

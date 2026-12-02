@@ -772,10 +772,10 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
         IEnumerable<RecordBatch> Batches()
         {
             var state = new Delivery(this, _options.MaxRows ?? long.MaxValue, _options.RowIndexOffset);
-            using OrderedWindow<CsvUnit> window = Window(default);
+            using OrderedWindow<CsvUnit> window = Window(false, default);
             for (int i = 0; state.Rows < state.Max && Has(window, i); i++)
             {
-                CsvUnit unit = window.Take(i).GetAwaiter().GetResult();
+                CsvUnit unit = window.Take(i); // decoded here when no helper has started it
                 try
                 {
                     unit = state.Check(i, unit, useAsync: false, default).GetAwaiter().GetResult();
@@ -801,10 +801,10 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
         async IAsyncEnumerable<RecordBatch> Batches([EnumeratorCancellation] CancellationToken ct)
         {
             var state = new Delivery(this, _options.MaxRows ?? long.MaxValue, _options.RowIndexOffset);
-            using OrderedWindow<CsvUnit> window = Window(ct);
+            using OrderedWindow<CsvUnit> window = Window(true, ct);
             for (int i = 0; state.Rows < state.Max && Has(window, i); i++)
             {
-                CsvUnit unit = await window.Take(i).ConfigureAwait(false);
+                CsvUnit unit = await window.TakeAsync(i).ConfigureAwait(false);
                 try
                 {
                     unit = await state.Check(i, unit, useAsync: true, ct).ConfigureAwait(false);
@@ -935,13 +935,13 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
     }
 
     // Units decoded ahead of the reader, as many as the threads, within a budget of input bytes.
-    private OrderedWindow<CsvUnit> Window(CancellationToken ct)
+    private OrderedWindow<CsvUnit> Window(bool async, CancellationToken ct)
     {
         int threads = _options.MaxDegreeOfParallelism;
         long max = _options.MaxRows ?? long.MaxValue;
         int unit = _options.UnitBytes;
-        return new OrderedWindow<CsvUnit>(Math.Max(0, _input.Count), (i, token) => DecodeAsync(i, max, _known, useAsync: false, token), threads,
-            _ => unit, 2L * threads * unit, ct, opened: _options.MaxRows is null);
+        return new OrderedWindow<CsvUnit>(Math.Max(0, _input.Count), (i, token) => new ValueTask<CsvUnit>(DecodeAsync(i, max, _known, useAsync: false, token)), threads,
+            _ => unit, 2L * threads * unit, async, ct, opened: _options.MaxRows is null);
     }
 
     // Whether unit i may exist: below the count, or (a stream) found as it is read, the window grown to it.

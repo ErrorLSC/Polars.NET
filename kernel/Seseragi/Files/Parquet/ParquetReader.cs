@@ -56,6 +56,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     private readonly bool _fetch;                             // whether chunks are fetched before decoding (not a local source)
     private readonly ConcurrentExclusiveSchedulerPair _schedulers;
     private readonly WorkBudget _work; // the threads busy: column decodes running, helpers reading pages ahead
+    private readonly WorkGroup _decodes; // blocking: the column decodes of the row groups in flight, oldest first, within _work
     private readonly ReadBudget? _shared;                     // the dataset's threads and buffers, when this reader is one of its files'
 
     /// <summary>
@@ -96,6 +97,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         _shared = shared;
         _schedulers = shared?.Schedulers ?? new ConcurrentExclusiveSchedulerPair(TaskScheduler.Default, Math.Max(1, options.MaxDegreeOfParallelism));
         _work = shared?.Work ?? new WorkBudget(Math.Max(1, options.MaxDegreeOfParallelism));
+        _decodes = new WorkGroup(_work);
         int[] rowGroups = options.RowGroups is { } groups ? [.. groups] : [.. Enumerable.Range(0, file.Thrift.RowGroups.Length)];
         foreach (int g in rowGroups)
         {
@@ -594,10 +596,37 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// </summary>
     private IEnumerable<RecordBatch> ReadParallel(ReadUnit[] units)
     {
-        using var window = new RowGroupWindow(this, units, CancellationToken.None);
+        // Blocking: each row group decoded (blocking) by a helper of the pool, or by this thread when it needs the row
+        // group and no helper has started it; the decodes count themselves among the reader's threads.
+        using var window = new OrderedWindow<DecodedGroup>(units.Length,
+            (i, token) => ValueTask.FromResult(new DecodedGroup(DecodeRowGroupAsync(units[i], useAsync: false, parallel: true, token).GetAwaiter().GetResult())),
+            _options.MaxDegreeOfParallelism, i => Math.Max(0, _file.Thrift.RowGroups[units[i].Group].TotalByteSize), _options.InFlightBytes,
+            async: false, opened: true);
         for (int i = 0; i < units.Length; i++)
         {
-            foreach (RecordBatch batch in window.Take(i).GetAwaiter().GetResult()) yield return batch;
+            using DecodedGroup group = window.Take(i);
+            foreach (RecordBatch batch in group.Hand()) yield return batch;
+        }
+    }
+
+    /// <summary>A row group's batches, decoded ahead; those not handed out are freed with it.</summary>
+    private sealed class DecodedGroup(RecordBatch[] batches) : IDisposable
+    {
+        private int _taken;
+
+        public IEnumerable<RecordBatch> Hand()
+        {
+            for (; _taken < batches.Length; _taken++)
+            {
+                RecordBatch batch = batches[_taken];
+                batches[_taken] = null!;
+                yield return batch;
+            }
+        }
+
+        public void Dispose()
+        {
+            foreach (RecordBatch? batch in batches) batch?.Dispose();
         }
     }
 
@@ -723,7 +752,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             return await Task.Factory.StartNew(() => DecodeColumnsAsync(set, g, chunks, ranges, parallel, cancellationToken, keeping, dictionaries), cancellationToken,
                 TaskCreationOptions.DenyChildAttach, _schedulers.ConcurrentScheduler).Unwrap().ConfigureAwait(false);
         }
-        return await DecodeColumnsAsync(set, g, chunks, ranges, parallel, cancellationToken, keeping, dictionaries).ConfigureAwait(false);
+        return await DecodeColumnsAsync(set, g, chunks, ranges, parallel, cancellationToken, keeping, dictionaries, blocking: !useAsync).ConfigureAwait(false);
     }
 
     /// <summary>The rows a filter kept, batch by batch: a mask over each batch's rows, and how many it keeps.</summary>
@@ -1111,7 +1140,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// whatever the order they ran in.
     /// </summary>
     private async Task<Decoded> DecodeColumnsAsync(ColumnSet set, int g, RowGroupChunks? chunks, IReadOnlyList<(long Start, long Count)>? ranges,
-        bool parallel, CancellationToken cancellationToken, Keeping? keeping = null, bool[]? dictionaries = null)
+        bool parallel, CancellationToken cancellationToken, Keeping? keeping = null, bool[]? dictionaries = null, bool blocking = false)
     {
         RowGroup group = _file.Thrift.RowGroups[g];
         long rows = group.NumRows;
@@ -1188,7 +1217,41 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             for (int c = 0; c < filtered.Length; c++)
                 filtered[c] = keeping is not null && set.Columns[c].IsFlat && CanKeep(readers.AsSpan(set.ColumnLeaves[c].First, set.ColumnLeaves[c].Count));
 
-            if (parallel && set.Columns.Length > 1)
+            if (parallel && set.Columns.Length > 1 && blocking)
+            {
+                // Blocking: the columns as work of the reader's group, oldest row group first (as the scheduler ran its
+                // tasks), run by helpers of the pool while the reader's threads allow and by this thread, which does the
+                // oldest columns until its own are done (its own among them, so nothing waits for a worker of the pool
+                // to be free); each counted among the reader's threads while it decodes.
+                var work = new Work<IArrowArray[]>[set.Columns.Length];
+                for (int c = 0; c < work.Length; c++)
+                {
+                    int column = c;
+                    work[c] = _decodes.Fork(() =>
+                    {
+                        _shared?.DecodeStarts();
+                        try
+                        {
+                            return DecodeColumn(set, column, readers, builders[column], byNode, plan, rows, ranges is null, filtered[column] ? keeping : null, cancellationToken);
+                        }
+                        finally
+                        {
+                            _shared?.DecodeEnds();
+                        }
+                    });
+                }
+                foreach (Work<IArrowArray[]> column in work) _decodes.Drain(column); // oldest row groups' columns first
+                if (System.Array.Find(work, w => w.Failure is not null) is { } failed)
+                {
+                    foreach (Work<IArrowArray[]> column in work)
+                    {
+                        if (column.Failure is null) Dispose(column.Result);
+                    }
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failed.Failure!);
+                }
+                for (int c = 0; c < work.Length; c++) arrays[c] = work[c].Result;
+            }
+            else if (parallel && set.Columns.Length > 1)
             {
                 var tasks = new Task<IArrowArray[]>[set.Columns.Length];
                 for (int c = 0; c < tasks.Length; c++)

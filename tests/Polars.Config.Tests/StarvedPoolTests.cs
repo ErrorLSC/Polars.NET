@@ -36,6 +36,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     [
         "nothing queued (control)", "iceberg append", "iceberg append partitioned", "delta append", "delta read from a checkpoint",
         "parquet writer, caller's batches", "parquet dataset writer partitioned", "ipc dataset writer", "avro dataset writer",
+        "ipc reader", "csv reader", "json reader", "parquet reader",
     ];
 
     // The calls that still wait for a worker of the pool (their work moves to WorkGroup next).
@@ -44,7 +45,6 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "iceberg delete merge-on-read", "iceberg delete copy-on-write", "iceberg merge", "iceberg read",
         "parquet writer, writer's batches", "csv writer", "json writer", "ipc writer",
         "parquet dataset writer", "csv dataset writer", "json dataset writer",
-        "parquet reader", "ipc reader", "csv reader", "json reader",
         "parquet dataset reader", "csv dataset reader", "json dataset reader", "ipc dataset reader", "avro dataset reader",
     ];
 

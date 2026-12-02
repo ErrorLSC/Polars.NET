@@ -49,7 +49,7 @@ public class WorkGroupTests
         var group = new WorkGroup(Full());
         int caller = Environment.CurrentManagedThreadId;
         Work<int>[] items = [.. Enumerable.Range(0, 8).Select(i => group.Fork(() => Environment.CurrentManagedThreadId == caller ? i : -1))];
-        Assert.Equal([0, 1, 2, 3, 4, 5, 6, 7], items.Select(group.Join));
+        Assert.Equal([0, 1, 2, 3, 4, 5, 6, 7], items.Select(item => group.Join(item)));
     }
 
     [Fact]
@@ -98,6 +98,69 @@ public class WorkGroupTests
         Assert.Equal(helper, ranOn);
         Assert.NotEqual(joiner, ranOn);
         Assert.All(others, other => Assert.Equal(joiner, group.Join(other)));
+    });
+
+    [Fact]
+    public void Drain_runs_the_items_before_its_own_first_oldest_first()
+    {
+        var group = new WorkGroup(Full());
+        List<int> order = [];
+        Work[] items = [.. Enumerable.Range(0, 4).Select(i => group.Fork(() => order.Add(i)))];
+        group.Drain(items[2]);
+        Assert.Equal([0, 1, 2], order); // the item after it left for later
+        Assert.False(items[3].IsDone);
+        group.Drain(items[3]);
+        Assert.Equal([0, 1, 2, 3], order);
+    }
+
+    [Fact]
+    public Task A_joiner_told_not_to_help_waits_and_leaves_the_other_items_alone() => OnOwnThread(() =>
+    {
+        var group = new WorkGroup(Full());
+        using var started = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        Work<int> first = group.Fork(() =>
+        {
+            started.Set();
+            Assert.True(gate.Wait(Patience));
+            return 1;
+        });
+        var running = new Thread(() => group.Join(first)); // runs it, as a helper would
+        running.Start();
+        Assert.True(started.Wait(Patience));
+        Work<int> other = group.Fork(() => 2);
+        var opener = new Thread(() =>
+        {
+            Thread.Sleep(100);
+            gate.Set();
+        });
+        opener.Start();
+        Assert.Equal(1, group.Join(first, help: false));
+        Assert.False(other.IsDone); // not run meanwhile
+        opener.Join();
+        running.Join();
+        Assert.Equal(2, group.Join(other));
+    });
+
+    [Fact]
+    public Task A_joiner_running_an_item_counts_among_the_threads_at_work() => OnOwnThread(() =>
+    {
+        // A budget of one thread: while this thread runs an item it joined, no helper may start another.
+        var budget = new WorkBudget(1);
+        Assert.True(budget.TryEnter()); // held until the item runs, so that this thread is the one to run it
+        var group = new WorkGroup(budget);
+        Work<int>? second = null;
+        bool secondRanMeanwhile = true;
+        Work first = group.Fork(() =>
+        {
+            budget.Exit();
+            second = group.Fork(() => 2);
+            Thread.Sleep(200); // a helper asked for the second has time to start, were a slot free
+            secondRanMeanwhile = second.IsDone;
+        });
+        group.Join(first);
+        Assert.False(secondRanMeanwhile);
+        Assert.Equal(2, group.Join(second!));
     });
 
     [Theory]
