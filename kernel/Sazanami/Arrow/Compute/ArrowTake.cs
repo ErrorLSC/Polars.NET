@@ -9,6 +9,7 @@ using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Kernels;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Interop;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Sazanami.Arrow.Compute;
 
@@ -82,16 +83,14 @@ internal static unsafe class ArrowTake
             nint rowsAt = (nint)r, safeAt = (nint)s;
             try
             {
-                Parallel.For(0, columns, new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism }, c =>
+                WorkGroup.For(0, columns, maxDegreeOfParallelism, c =>
                     taken[c] = TakeArray(batch.Column(c).Data, new ReadOnlySpan<int>((int*)rowsAt, count), new ReadOnlySpan<int>((int*)safeAt, count),
                         nullRows, shareViewData));
             }
-            catch (Exception e)
+            catch
             {
                 foreach (IArrowArray? array in taken) array?.Dispose();
-                // As the serial path throws: the first column's failure, not Parallel's wrapper.
-                if (e is AggregateException { InnerExceptions: [Exception first, ..] }) ExceptionDispatchInfo.Throw(first);
-                throw;
+                throw; // as the serial path throws: the first column's failure
             }
         }
         return new RecordBatch(batch.Schema, taken!, count);

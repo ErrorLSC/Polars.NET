@@ -14,6 +14,7 @@
 *.log
 *.txt
 !BannedSymbols.txt
+!BannedSymbols.Library.txt
 !tests/Seseragi.Files.Tests/TestData/**/LICENSE.txt
 # --- OS Files ---
 .DS_Store

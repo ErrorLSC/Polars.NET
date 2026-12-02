@@ -214,12 +214,12 @@ public sealed class IpcDataset : IDisposable, IAsyncDisposable
         else if (options.SchemaMode == DatasetSchemaMode.UnionByName)
         {
             var schemas = new Schema[files.Length];
-            await Parallel.ForEachAsync(Enumerable.Range(0, files.Length), new ParallelOptions { MaxDegreeOfParallelism = FootersAtOnce, CancellationToken = ct },
+            await WorkGroup.ForAsync(files.Length, FootersAtOnce,
                 async (i, token) =>
                 {
-                    await using IpcFile file = await OpenFileAsync(store, files[i], kept, i, map: true, useAsync: true, token, options.FooterCache).ConfigureAwait(false);
+                    await using IpcFile file = await OpenFileAsync(store, files[i], kept, i, map: true, useAsync, token, options.FooterCache).ConfigureAwait(false);
                     schemas[i] = file.Schema;
-                }).ConfigureAwait(false);
+                }, async: useAsync, ct).ConfigureAwait(false);
             schema = DatasetFiles.Union([.. files.Select((f, i) => (f.Path, schemas[i]))], options, message => new IpcFormatException(message), IpcDatasetTypes.Common);
         }
         else

@@ -7,6 +7,7 @@ using Apache.Arrow.Types;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Compression;
 using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Sazanami.Arrow.Ipc;
 
@@ -547,7 +548,7 @@ internal static unsafe class IpcBatchEncoder
             bool failed = false;
             int workers = Math.Min(Math.Max(1, parallelism), units.Count);
             if (workers == 0) return;
-            Parallel.For(0, workers, new ParallelOptions { MaxDegreeOfParallelism = workers }, _ =>
+            WorkGroup.For(0, workers, workers, _ =>
             {
                 var worker = new Worker();
                 try

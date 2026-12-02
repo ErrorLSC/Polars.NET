@@ -7,6 +7,7 @@ using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Sazanami.Arrow.Compute;
 
@@ -291,14 +292,7 @@ internal static unsafe class ArrowConcat
             foreach (Piece piece in pieces) Run(piece);
             return;
         }
-        try
-        {
-            Parallel.For(0, pieces.Count, new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism }, i => Run(pieces[i]));
-        }
-        catch (AggregateException e) when (e.InnerExceptions is [Exception first, ..])
-        {
-            ExceptionDispatchInfo.Throw(first);
-        }
+        WorkGroup.For(0, pieces.Count, maxDegreeOfParallelism, i => Run(pieces[i])); // the first piece's failure, as thrown
     }
 
     private static void Run(Piece piece)

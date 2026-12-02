@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Sazanami.Text;
 
@@ -246,7 +247,7 @@ internal sealed class ParallelTextDecodingStream : Stream
         var lengths = new int[blocks];
         try
         {
-            Parallel.For(0, blocks, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, threads) }, b =>
+            WorkGroup.For(0, blocks, Math.Max(1, threads), b =>
             {
                 int size = (int)(bounds[b + 1] - bounds[b]);
                 var text = new NativeByteBuffer(3 * size + 64, pooled: true);
@@ -263,7 +264,7 @@ internal sealed class ParallelTextDecodingStream : Stream
             var all = new NativeByteBuffer((int)Math.Max(1, total), pooled: true);
             try
             {
-                Parallel.For(0, blocks, new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, threads) },
+                WorkGroup.For(0, blocks, Math.Max(1, threads),
                     b => texts[b]!.Span[..lengths[b]].CopyTo(all.Span.Slice((int)starts[b], lengths[b])));
             }
             catch
@@ -287,8 +288,8 @@ internal sealed class ParallelTextDecodingStream : Stream
         written = 0;
         int blocks = bounds.Count - 1;
         var sizes = new long[blocks];
-        var parallel = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, threads) };
-        Parallel.For(0, blocks, parallel, b =>
+        int parallel = Math.Max(1, threads);
+        WorkGroup.For(0, blocks, parallel, b =>
         {
             long from = bounds[b], to = bounds[b + 1];
             var units = new ReadOnlySpan<char>(data + from, (int)((to - from) / 2));
@@ -301,7 +302,7 @@ internal sealed class ParallelTextDecodingStream : Stream
         int mismatched = 0;
         try
         {
-            Parallel.For(0, blocks, parallel, b =>
+            WorkGroup.For(0, blocks, parallel, b =>
             {
                 long from = bounds[b];
                 int size = (int)(bounds[b + 1] - from);

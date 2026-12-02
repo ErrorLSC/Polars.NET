@@ -258,18 +258,18 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
             else
             {
                 var failures = new Exception?[count];
-                await Parallel.ForEachAsync(Enumerable.Range(0, count), new ParallelOptions { MaxDegreeOfParallelism = HeadsAtOnce, CancellationToken = ct },
+                await WorkGroup.ForAsync(count, HeadsAtOnce,
                     async (i, token) =>
                     {
                         try
                         {
-                            heads[i] = await HeadAsync(store, options, files, versions, i, useAsync: true, token).ConfigureAwait(false);
+                            heads[i] = await HeadAsync(store, options, files, versions, i, useAsync, token).ConfigureAwait(false);
                         }
                         catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested)
                         {
                             failures[i] = e;
                         }
-                    }).ConfigureAwait(false);
+                    }, async: useAsync, ct).ConfigureAwait(false);
                 if (failures.FirstOrDefault(f => f is not null) is { } first) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(first);
             }
             return heads!;

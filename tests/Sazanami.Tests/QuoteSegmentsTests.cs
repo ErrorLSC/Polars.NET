@@ -87,7 +87,7 @@ public class QuoteSegmentsTests
     public unsafe void ParallelCut_EverySegmentSize_StartsAreRecordStarts()
     {
         var r = new Random(1);
-        var parallel = new ParallelOptions { MaxDegreeOfParallelism = 4 };
+        int parallel = 4;
         for (int i = 0; i < Cases; i++)
         {
             RecordRules rules = RandomRules(r, false);
@@ -114,7 +114,7 @@ public class QuoteSegmentsTests
     public unsafe void LazyCut_EverySegmentSize_EqualsTheCut()
     {
         var r = new Random(7);
-        var parallel = new ParallelOptions { MaxDegreeOfParallelism = 4 };
+        int parallel = 4;
         for (int i = 0; i < Cases; i++)
         {
             RecordRules rules = RandomRules(r, false);
@@ -128,7 +128,7 @@ public class QuoteSegmentsTests
                     // Asked for in a random order, from several threads at once (each start found once, whoever asks).
                     int[] order = [.. Enumerable.Range(0, expected.Length).OrderBy(_ => r.Next())];
                     var actual = new long[expected.Length];
-                    Parallel.ForEach(order, parallel, u => actual[u] = cut.Start(u));
+                    Parallel.ForEach(order, new ParallelOptions { MaxDegreeOfParallelism = parallel }, u => actual[u] = cut.Start(u));
                     Assert.True(expected.AsSpan().SequenceEqual(actual), $"segment {segment}: {string.Join(",", actual)} vs {string.Join(",", expected)} in {Show(d)} ({rules})");
                 }
         }
@@ -141,7 +141,7 @@ public class QuoteSegmentsTests
         var rules = RecordRules.Default;
         fixed (byte* p = d)
         {
-            var parallel = new ParallelOptions { MaxDegreeOfParallelism = 2 };
+            int parallel = 2;
             foreach (int segment in (int[])[1, 4, 100])
             {
                 long[] expected = QuoteSegments.Cut(p, d.Length, 2, false, segment, rules, parallel);
@@ -224,7 +224,7 @@ public class QuoteSegmentsTests
     public unsafe void CommentCut_EverySegmentSize_StartsAreRecordStarts()
     {
         var r = new Random(4);
-        var parallel = new ParallelOptions { MaxDegreeOfParallelism = 4 };
+        int parallel = 4;
         for (int i = 0; i < Cases; i++)
         {
             RecordRules rules = RandomRules(r, comments: true);
@@ -267,7 +267,7 @@ public class QuoteSegmentsTests
     public unsafe void Cut_RefusesCommentPrefix()
     {
         byte[] d = "a\n"u8.ToArray();
-        Assert.Throws<ArgumentException>(() => { fixed (byte* p = d) QuoteSegments.Cut(p, d.Length, 0, false, 1, RecordRules.Default with { CommentPrefix = "#"u8.ToArray() }, new ParallelOptions()); });
+        Assert.Throws<ArgumentException>(() => { fixed (byte* p = d) QuoteSegments.Cut(p, d.Length, 0, false, 1, RecordRules.Default with { CommentPrefix = "#"u8.ToArray() }, Environment.ProcessorCount); });
     }
 
     /// <summary>A quoted field longer than the segments: the segments inside it are empty units.</summary>
@@ -277,7 +277,7 @@ public class QuoteSegmentsTests
         byte[] d = Encoding.ASCII.GetBytes("a,\"" + string.Join("\n", Enumerable.Repeat("xxxxxxxx", 50)) + "\"\nb\n");
         fixed (byte* p = d)
         {
-            long[] starts = QuoteSegments.Cut(p, d.Length, 0, false, 16, RecordRules.Default, new ParallelOptions());
+            long[] starts = QuoteSegments.Cut(p, d.Length, 0, false, 16, RecordRules.Default, Environment.ProcessorCount);
             Assert.Equal([0L, d.Length - 2, d.Length], starts.Distinct());
         }
     }

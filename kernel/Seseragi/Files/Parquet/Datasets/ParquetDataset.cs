@@ -7,6 +7,7 @@ using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 using static Kaminari.Sazanami.Concurrency.DualMode;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Parquet;
 
@@ -336,7 +337,7 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
     internal static async ValueTask ReadFootersAsync(IFileStore store, ParquetDatasetFile[] files, ParquetMetadata?[] footers, KeptFooters kept, FooterInterner interner,
         ParquetDecryptionOptions? decryption, CancellationToken ct, IReadOnlyList<bool>? needed = null, FooterCache? cache = null)
     {
-        await Parallel.ForEachAsync(Enumerable.Range(0, files.Length), new ParallelOptions { MaxDegreeOfParallelism = FootersAtOnce, CancellationToken = ct },
+        await WorkGroup.ForAsync(files.Length, FootersAtOnce,
             async (i, token) =>
             {
                 if (footers[i] is not null || needed?[i] == false) return;
@@ -347,7 +348,7 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
                 }
                 await using ParquetFile file = await OpenFileAsync(store, files[i], null, decryption, useAsync: true, token, kept, i, interner, cache).ConfigureAwait(false);
                 footers[i] = file.Metadata;
-            }).ConfigureAwait(false);
+            }, async: true, ct).ConfigureAwait(false);
     }
 
     /// <summary>

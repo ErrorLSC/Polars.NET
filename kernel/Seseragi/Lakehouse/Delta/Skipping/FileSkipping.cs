@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Buffers.Text;
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Numerics;
 using System.Text;
@@ -18,6 +17,7 @@ using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using DecimalType = Kaminari.Seseragi.Lakehouse.Delta.Schema.DecimalType;
 using StructType = Kaminari.Seseragi.Lakehouse.Delta.Schema.StructType;
 using ParquetLogicalType = Kaminari.Seseragi.Files.Parquet.Metadata.LogicalType;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta.Skipping;
 
@@ -103,10 +103,9 @@ internal sealed class FileSkipping
         }
         else
         {
-            Parallel.ForEach(Partitioner.Create(0, files.Count, Chunk), () => new FileStatistics(this), (range, _, statistics) =>
+            WorkGroup.For(0, (files.Count + Chunk - 1) / Chunk, Environment.ProcessorCount, () => new FileStatistics(this), (chunk, statistics) =>
             {
-                for (int i = range.Item1; i < range.Item2; i++) keep[i] = statistics.MightMatch(files[i]);
-                return statistics;
+                for (int i = chunk * Chunk, end = Math.Min(files.Count, i + Chunk); i < end; i++) keep[i] = statistics.MightMatch(files[i]);
             }, static statistics => statistics.Dispose());
         }
         List<AddAction> matching = [];

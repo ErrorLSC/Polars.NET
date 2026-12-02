@@ -274,7 +274,7 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
         try
         {
             var failures = new Exception?[files.Length];
-            await Parallel.ForEachAsync(Enumerable.Range(0, files.Length), new ParallelOptions { MaxDegreeOfParallelism = HeadsAtOnce, CancellationToken = ct },
+            await WorkGroup.ForAsync(files.Length, HeadsAtOnce,
                 async (i, token) =>
                 {
                     var head = new JsonShape("", options.CaseInsensitiveNames);
@@ -287,7 +287,7 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
                     {
                         failures[i] = e;
                     }
-                }).ConfigureAwait(false);
+                }, async: true, ct).ConfigureAwait(false);
             if (failures.FirstOrDefault(f => f is not null) is { } first) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(first);
             var root = new JsonShape("", options.CaseInsensitiveNames);
             foreach (JsonShape? head in heads) root.Merge(head!);

@@ -1,3 +1,5 @@
+using Kaminari.Sazanami.Concurrency;
+
 namespace Kaminari.Sazanami.Text;
 
 /// <summary>How CSV records are delimited.</summary>
@@ -65,20 +67,20 @@ internal static class QuoteSegments
     /// mid-field on purpose), then each segment's first record start, the last = <paramref name="length"/>. Starts never
     /// decrease; equal neighbours make an empty unit (a quoted field longer than a segment). No comment prefix.
     /// </summary>
-    public static unsafe long[] Cut(byte* data, long length, long first, bool inQuotes, int segment, RecordRules rules, ParallelOptions parallel)
+    public static unsafe long[] Cut(byte* data, long length, long first, bool inQuotes, int segment, RecordRules rules, int maxDegreeOfParallelism)
     {
         if (rules.CommentPrefix is not null) throw new ArgumentException("A comment prefix needs the in-order cut.", nameof(rules));
-        return Cut(data, length, first, inQuotes, segment, rules, parallel, null);
+        return Cut(data, length, first, inQuotes, segment, rules, maxDegreeOfParallelism, null);
     }
 
     /// <summary>
-    /// <see cref="Cut(byte*, long, long, bool, int, RecordRules, ParallelOptions)"/> with comment lines: one parallel
+    /// <see cref="Cut(byte*, long, long, bool, int, RecordRules, int)"/> with comment lines: one parallel
     /// pass counts each segment's quotes and finds the last place the prefix starts a line (right after a line end byte,
     /// or at <paramref name="first"/>). None: the parity cut over those counts. Else the cut is in order (comment lines
     /// as <see cref="Scan"/> reads them) up to the first record start after that line, parallel from there (no comment
     /// line can start later). <paramref name="first"/> is a record start outside quotes.
     /// </summary>
-    public static unsafe long[] CommentCut(byte* data, long length, long first, int segment, int unitBytes, RecordRules rules, ParallelOptions parallel)
+    public static unsafe long[] CommentCut(byte* data, long length, long first, int segment, int unitBytes, RecordRules rules, int maxDegreeOfParallelism)
     {
         byte[] prefix = rules.CommentPrefix ?? throw new ArgumentException("No comment prefix.", nameof(rules));
         RecordRules plain = rules with { CommentPrefix = null };
@@ -87,14 +89,14 @@ internal static class QuoteSegments
         var candidates = new long[segments];
         // The prefix after each line end byte (made once: the prefix may be long).
         byte[][] patterns = [.. (rules.LineEnd is { } e ? [e] : "\n\r"u8.ToArray()).Select(end => (byte[])[end, .. prefix])];
-        Parallel.For(0, segments, parallel, s =>
+        WorkGroup.For(0, segments, maxDegreeOfParallelism, s =>
         {
             long from = first + (long)s * segment, to = Math.Min(length, from + segment);
             if (rules.Quote is { } q) odd[s] = (new ReadOnlySpan<byte>(data + from, (int)(to - from)).Count(q) & 1) == 1;
             candidates[s] = LastLineStart(data, length, first, from, to, prefix, patterns);
         });
         long last = candidates.Max();
-        if (last < 0) return Cut(data, length, first, false, segment, plain, parallel, odd);
+        if (last < 0) return Cut(data, length, first, false, segment, plain, maxDegreeOfParallelism, odd);
         // In order to the first record start after the last candidate's line (quotes in a comment line do not count).
         List<long> starts = [first];
         long resume = InOrderUntil(data, length, first, LineAfter(data, length, last, rules.LineEnd), unitBytes, rules, starts);
@@ -111,7 +113,7 @@ internal static class QuoteSegments
             long to = Math.Min(length, first + (long)(s0 + 1) * segment);
             after[0] = (new ReadOnlySpan<byte>(data + resume, (int)(to - resume)).Count(quote) & 1) == 1;
         }
-        long[] rest = Cut(data, length, resume, false, segment, plain, parallel, after, first + (long)s0 * segment);
+        long[] rest = Cut(data, length, resume, false, segment, plain, maxDegreeOfParallelism, after, first + (long)s0 * segment);
         if (starts[^1] == resume) starts.RemoveAt(starts.Count - 1);
         return [.. starts, .. rest];
     }
@@ -182,7 +184,7 @@ internal static class QuoteSegments
 
     // The parallel cut over a grid of segments from `origin` (≤ first, within one segment of it): segment 0 is
     // [first, origin + segment), segment s [origin + s·segment, +segment). Parities counted already may be given.
-    private static unsafe long[] Cut(byte* data, long length, long first, bool inQuotes, int segment, RecordRules rules, ParallelOptions parallel,
+    private static unsafe long[] Cut(byte* data, long length, long first, bool inQuotes, int segment, RecordRules rules, int maxDegreeOfParallelism,
         bool[]? parities, long origin = -1)
     {
         if (origin < 0) origin = first;
@@ -193,7 +195,7 @@ internal static class QuoteSegments
         starts[segments] = length;
         // One pass over the input: each segment's quote parity (counted already when given).
         if (rules.Quote is { } q && parities is null)
-            Parallel.For(0, segments, parallel, s => odd[s] = (Segment(data, length, first, origin, segment, s, out int size)[..size].Count(q) & 1) == 1);
+            WorkGroup.For(0, segments, maxDegreeOfParallelism, s => odd[s] = (Segment(data, length, first, origin, segment, s, out int size)[..size].Count(q) & 1) == 1);
         // The state at each segment by prefix XOR, then from it a short scan to the first record start.
         var inside = new bool[segments];
         bool state = inQuotes;
@@ -202,7 +204,7 @@ internal static class QuoteSegments
             inside[s] = state;
             state ^= odd[s];
         }
-        Parallel.For(1, segments, parallel, s =>
+        WorkGroup.For(1, segments, maxDegreeOfParallelism, s =>
         {
             ReadOnlySpan<byte> span = Segment(data, length, first, origin, segment, s, out int size);
             int relative = FirstRecordStart(span, 0, size, inside[s], rules);
@@ -340,7 +342,7 @@ internal static class QuoteSegments
 }
 
 /// <summary>
-/// <see cref="QuoteSegments.Cut(byte*, long, long, bool, int, RecordRules, ParallelOptions)"/> found on demand: the
+/// <see cref="QuoteSegments.Cut(byte*, long, long, bool, int, RecordRules, int)"/> found on demand: the
 /// same unit starts (units of the same segments, a segment without a record start taking the next one's), each found
 /// when it is asked for, so that the pass over the input runs while units are decoded instead of before. The unit
 /// count is known at once (one unit per segment). A segment's quote parity is counted once, by the first caller that

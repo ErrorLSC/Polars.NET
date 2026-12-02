@@ -68,7 +68,7 @@ public static class ActionParser
         }
         var results = new List<DeltaAction>[parts.Count];
         var failures = new Exception?[parts.Count];
-        Parallel.For(0, parts.Count, i =>
+        WorkGroup.For(0, parts.Count, Environment.ProcessorCount, i =>
         {
             try
             {

@@ -45,7 +45,13 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     private int _groupsStarted;                // row groups flushed or opened: the next one's ordinal (an encrypted column's pages are sealed for it)
     private readonly WorkBudget _budget;
     private readonly PageSettings[] _columnSettings;
-    private Task _writing = Task.CompletedTask; // the last row group's bytes, written while the next one is encoded
+    // The last row group's bytes, written while the next one is encoded: asynchronously (an asynchronous caller), or by
+    // a helper of the pool or else whoever waits for them (a blocking caller); with the row groups being sealed, as work
+    // of _behind, so a blocking caller never waits for a worker of the pool to be free.
+    private Task _writing = Task.CompletedTask;
+    private Work? _written;
+    private readonly WorkGroup _behind = new();
+    private readonly Queue<(Work<FinishedChunk[]> Sealing, long Rows, long Bound)> _sealed = new(); // finished on _behind, laid out in order
 
     // With the writer owning the batches and more than one thread, row groups are encoded side by side, each by a set
     // of column writers of its own, from the batches themselves; laid out and written in order. With the caller owning
@@ -227,7 +233,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             if (_columnWork is null)
             {
                 long sealedBytes = 0;
-                foreach (var (sealing, _, _) in _encoding) sealedBytes += sealing.GetAwaiter().GetResult().Sum(c => c.CompressedSize);
+                foreach (var (sealing, _, _) in _sealed) sealedBytes += _behind.Join(sealing).Sum(c => c.CompressedSize);
                 return sealedBytes + _columns.Sum(c => c.BufferedBytes);
             }
             double ratio = _laidOutLogicalBytes > 0 ? (double)_laidOutChunkBytes / _laidOutLogicalBytes : 1;
@@ -251,9 +257,9 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         {
             long bytes = 0;
             foreach (ColumnWriter column in _columns) bytes += column.BufferedBytesBound;
-            foreach (var (sealing, _, bound) in _encoding)
+            foreach (var (sealing, _, bound) in _sealed)
             {
-                if (!sealing.IsCompletedSuccessfully)
+                if (!sealing.IsDone || sealing.Failure is not null)
                 {
                     bytes += bound;
                     continue;
@@ -335,7 +341,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     private void ForEachColumnSideBySide(Action<int> work)
     {
         var errors = new Exception?[_columns.Length];
-        Parallel.For(0, _columns.Length, new ParallelOptions { MaxDegreeOfParallelism = _budget.Max }, c =>
+        WorkGroup.For(0, _columns.Length, _budget.Max, c =>
         {
             _budget.Enter();
             try
@@ -1073,11 +1079,17 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     /// <summary>Lays out and writes the oldest row group being encoded, once it is (its failure surfaces here).</summary>
     private async ValueTask WriteEncodedAsync(bool useAsync, CancellationToken ct)
     {
-        var (encoding, rows, bytes) = _encoding.Dequeue();
         FinishedChunk[] finished;
-        if (_columnWork is null) finished = await encoding.ConfigureAwait(false); // a sealed row group (its bytes a bound)
+        long rows;
+        if (_columnWork is null)
+        {
+            // A sealed row group: finished by a helper, or here when none has started it.
+            (Work<FinishedChunk[]> sealing, rows, _) = _sealed.Dequeue();
+            finished = useAsync ? await _behind.JoinAsync(sealing).ConfigureAwait(false) : _behind.Join(sealing);
+        }
         else
         {
+            (Task<FinishedChunk[]> encoding, rows, long bytes) = _encoding.Dequeue();
             _encodingBytes -= bytes;
             finished = await encoding.ConfigureAwait(false);
             _laidOutLogicalBytes += bytes;
@@ -1086,12 +1098,29 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         await LayOutAsync(finished, rows, useAsync, ct).ConfigureAwait(false);
     }
 
+    /// <summary>The row groups closed and not laid out yet: being encoded, or sealed.</summary>
+    private int RowGroupsInFlight => _columnWork is null ? _sealed.Count : _encoding.Count;
+
     /// <summary>Closes the open row group and lays out every row group encoded or being encoded.</summary>
     private async ValueTask EndOpenRowGroupAsync(bool useAsync, CancellationToken ct)
     {
         if (_columnWork is null) await FlushRowGroupAsync(useAsync, ct).ConfigureAwait(false);
         else CloseRowGroup();
-        while (_encoding.Count > 0) await WriteEncodedAsync(useAsync, ct).ConfigureAwait(false);
+        while (RowGroupsInFlight > 0) await WriteEncodedAsync(useAsync, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The last row group's bytes written: by a helper, by this thread when none has started (a blocking caller's write),
+    /// or asynchronously; its failure thrown.
+    /// </summary>
+    private async ValueTask WrittenAsync(bool useAsync)
+    {
+        if (_written is { } written)
+        {
+            if (useAsync) await _behind.JoinAsync(written).ConfigureAwait(false);
+            else _behind.Join(written);
+        }
+        await _writing.ConfigureAwait(false);
     }
 
     /// <summary>Lets go of the rows not written (a writer given up): the open row group's batches, the row groups being encoded.</summary>
@@ -1110,6 +1139,18 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             try
             {
                 foreach (FinishedChunk chunk in pending.Encoding.GetAwaiter().GetResult()) chunk.Release();
+            }
+            catch (Exception)
+            {
+                // Its failure no longer matters: the file is given up.
+            }
+        }
+        while (_sealed.TryDequeue(out var sealing))
+        {
+            // Finished all the same (here when no helper has started it): its column writers go back to the spares.
+            try
+            {
+                foreach (FinishedChunk chunk in _behind.Join(sealing.Sealing)) chunk.Release();
             }
             catch (Exception)
             {
@@ -1269,7 +1310,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         try
         {
             await EndOpenRowGroupAsync(useAsync, ct).ConfigureAwait(false);
-            await _writing.ConfigureAwait(false); // written behind only when Write closes the group
+            await WrittenAsync(useAsync).ConfigureAwait(false); // written behind only when Write closes the group
         }
         catch
         {
@@ -1290,14 +1331,14 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         {
             // Sealed: its column writers finish it on a task (the oldest sealed laid out first when too many are),
             // the next row group fills a spare set.
-            while (_encoding.Count >= MaxSealedRowGroups) await WriteEncodedAsync(useAsync, ct).ConfigureAwait(false);
+            while (_sealed.Count >= MaxSealedRowGroups) await WriteEncodedAsync(useAsync, ct).ConfigureAwait(false);
             var set = (_columns, _shredders);
             (_columns, _shredders) = _spares.TryPop(out var spare) ? spare : NewColumns();
             Fills(_columns, _groupsStarted);
             _rowGroupRows = 0;
             // Its bytes as far as known without waiting (the pages in flight at their largest), for PendingBytesBound.
-            _encoding.Enqueue((Task.Run(() => Finish(set, spare: true)), rows, set.Item1.Sum(c => c.BufferedBytesBound)));
-            PeakRowGroupsInFlight = Math.Max(PeakRowGroupsInFlight, _encoding.Count);
+            _sealed.Enqueue((_behind.Fork(() => Finish(set, spare: true)), rows, set.Item1.Sum(c => c.BufferedBytesBound)));
+            PeakRowGroupsInFlight = Math.Max(PeakRowGroupsInFlight, _sealed.Count);
             return;
         }
         FinishedChunk[] finished = Finish((_columns, _shredders), spare: false);
@@ -1390,7 +1431,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                 uncompressed += chunk.UncompressedSize;
                 compressed += size;
             }
-            await _writing.ConfigureAwait(false); // one row group on its way at most
+            await WrittenAsync(useAsync).ConfigureAwait(false); // one row group on its way at most
         }
         catch
         {
@@ -1412,19 +1453,36 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                 foreach (FinishedChunk chunk in finished) chunk.ReleasePages(); // the Bloom filters are the writer's now
             }
         }
-        else
+        else if (useAsync)
         {
+            _written = null;
             _writing = Task.Run(async () =>
             {
                 try
                 {
-                    await WritePiecesAsync(pieces, useAsync, ct).ConfigureAwait(false);
+                    await WritePiecesAsync(pieces, useAsync: true, ct).ConfigureAwait(false);
                 }
                 finally
                 {
                     foreach (FinishedChunk chunk in finished) chunk.ReleasePages();
                 }
             }, CancellationToken.None);
+        }
+        else
+        {
+            // Written blocking, by a helper or by whoever waits for it first (WrittenAsync).
+            _writing = Task.CompletedTask;
+            _written = _behind.Fork(() =>
+            {
+                try
+                {
+                    WritePiecesAsync(pieces, useAsync: false, ct).GetAwaiter().GetResult(); // done when it returns: no await waits
+                }
+                finally
+                {
+                    foreach (FinishedChunk chunk in finished) chunk.ReleasePages();
+                }
+            });
         }
         _footer.AddGroup(uncompressed, rows, groupStart, compressed);
         _totalRows += rows;
@@ -1557,7 +1615,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         {
             await EndOpenRowGroupAsync(useAsync, ct).ConfigureAwait(false);
             await StartAsync(useAsync, ct).ConfigureAwait(false);
-            await _writing.ConfigureAwait(false);
+            await WrittenAsync(useAsync).ConfigureAwait(false);
             await WriteBloomFiltersAsync(useAsync, ct).ConfigureAwait(false);
             await WritePageIndexesAsync(useAsync, ct).ConfigureAwait(false);
             // The footer's bytes go to native memory (the scratch is copied out before any await).
@@ -1634,6 +1692,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     /// <summary>Lets a row group still on its way to the stream finish (its failure was or will be reported elsewhere).</summary>
     private void WaitForWrites()
     {
+        if (_written is { } written) _behind.Wait(written); // its failure kept: reported where it was awaited
         try
         {
             _writing.Wait();

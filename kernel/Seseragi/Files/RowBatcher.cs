@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Building;
 
 namespace Kaminari.Seseragi.Files;
@@ -131,12 +132,14 @@ internal sealed class RowBatcher<[DynamicallyAccessedMembers(DynamicallyAccessed
     /// <summary>
     /// Makes the batches of rows <paramref name="start"/> .. <paramref name="end"/> (whole batches) on up to
     /// <c>parallelism</c> threads at once and hands them to the sink in order. A refused value aborts the sink (the
-    /// first in row order surfaces, as on one thread); the batches made beyond a failure are freed.
+    /// first in row order surfaces, as on one thread); the batches made beyond a failure are freed. A batch is made by a
+    /// helper of the pool, or by this thread when it needs the batch and no helper has started it.
     /// </summary>
     private async ValueTask WriteInParallelAsync(RowSlice slice, int start, int end, bool useAsync, CancellationToken ct)
     {
         int batches = (end - start) / batchRows, next = 0;
-        Queue<Task<RecordBatch>> making = new(parallelism);
+        var group = new WorkGroup();
+        Queue<Work<RecordBatch>> making = new(parallelism);
         try
         {
             while (next < batches || making.Count > 0)
@@ -144,13 +147,13 @@ internal sealed class RowBatcher<[DynamicallyAccessedMembers(DynamicallyAccessed
                 while (next < batches && making.Count < parallelism)
                 {
                     int at = start + next++ * batchRows;
-                    making.Enqueue(Task.Run(() => MakeBatch(slice, at)));
+                    making.Enqueue(group.Fork(() => MakeBatch(slice, at)));
                 }
-                Task<RecordBatch> oldest = making.Dequeue();
+                Work<RecordBatch> oldest = making.Dequeue();
                 RecordBatch batch;
                 try
                 {
-                    batch = useAsync ? await oldest.ConfigureAwait(false) : oldest.GetAwaiter().GetResult();
+                    batch = useAsync ? await group.JoinAsync(oldest).ConfigureAwait(false) : group.Join(oldest);
                 }
                 catch
                 {
@@ -163,16 +166,12 @@ internal sealed class RowBatcher<[DynamicallyAccessedMembers(DynamicallyAccessed
         }
         catch
         {
-            foreach (Task<RecordBatch> task in making)
+            foreach (Work<RecordBatch> work in making)
             {
-                try
-                {
-                    (useAsync ? await task.ConfigureAwait(false) : task.GetAwaiter().GetResult()).Dispose();
-                }
-                catch
-                {
-                    // Already failing: a later batch's own failure is not the one to report.
-                }
+                // Never made when no one has started it; else waited for, and freed when made (a later batch's own
+                // failure is not the one to report).
+                WorkGroup.Drop(work);
+                if (work is { Ran: true, Failure: null }) work.Result.Dispose();
             }
             throw;
         }

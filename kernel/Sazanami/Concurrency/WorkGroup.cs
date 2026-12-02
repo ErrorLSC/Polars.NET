@@ -1,0 +1,386 @@
+using System.Collections.Concurrent;
+using System.Runtime.ExceptionServices;
+
+namespace Kaminari.Sazanami.Concurrency;
+
+/// <summary>
+/// Work any thread may run, once — the thread pool's helpers and every thread that waits for it (the rayon way, scoped
+/// to the group). <see cref="Fork{T}"/> queues an item and a helper on the thread pool, which runs the group's oldest
+/// items not started yet while its budget has a thread for it; a thread that needs an item (<see cref="Join{T}"/>) runs
+/// it itself when no one has started it, else runs the group's other items not started yet meanwhile, and only then
+/// waits — for the thread running it. Work on the pool is help, never a dependency: a caller on a pool with no worker
+/// to spare still finishes, on its own thread.
+/// </summary>
+/// <remarks>
+/// An item's body is synchronous and runs to its end on the thread that started it: an await inside one would need a
+/// worker of the pool to go on. Only threads waiting in this group run its items (never another group's: they may
+/// hold its locks or state).
+/// </remarks>
+/// <param name="budget">The helpers at work at once (a slot taken while a helper runs items, never while it is
+/// queued); the threads that join are not counted. Null: no bound.</param>
+internal sealed class WorkGroup(WorkBudget? budget = null)
+{
+    private readonly ConcurrentQueue<Work> _queued = new();
+
+    /// <summary>Queues <paramref name="body"/> for a helper; whoever joins it first when no helper has started it runs it.</summary>
+    public Work<T> Fork<T>(Func<T> body) => Queue(new Work<T>(body));
+
+    /// <summary>Queues <paramref name="body"/> for a helper; whoever joins it first when no helper has started it runs it.</summary>
+    public Work Fork(Action body) => Queue(new ActionWork(body));
+
+    private TWork Queue<TWork>(TWork work) where TWork : Work
+    {
+        _queued.Enqueue(work);
+        ThreadPool.UnsafeQueueUserWorkItem(static group => group.Help(), this, preferLocal: false);
+        return work;
+    }
+
+    // A helper: the group's items not started yet, oldest first, while its slot is held (none free: left to the joiners
+    // and the helpers already running).
+    private void Help()
+    {
+        if (budget is not null && !budget.TryEnter()) return;
+        try
+        {
+            while (RunNext()) { }
+        }
+        finally
+        {
+            budget?.Exit();
+        }
+    }
+
+    // Runs the oldest item no one has started (false: none left).
+    private bool RunNext()
+    {
+        while (_queued.TryDequeue(out Work? work))
+        {
+            if (!work.TryClaim()) continue;
+            work.Run();
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// The item's result: run on this thread when no one has started it, else the group's other items run here
+    /// meanwhile, then waited for; its failure rethrown.
+    /// </summary>
+    public T Join<T>(Work<T> work)
+    {
+        Wait(work);
+        return work.Result;
+    }
+
+    /// <summary>The item done (see <see cref="Join{T}"/>); its failure rethrown.</summary>
+    public void Join(Work work)
+    {
+        Wait(work);
+        work.ThrowIfFailed();
+    }
+
+    /// <summary>The item done (see <see cref="Join{T}"/>), its failure kept (not thrown).</summary>
+    public void Wait(Work work)
+    {
+        if (work.TryClaim())
+        {
+            work.Run();
+            return;
+        }
+        while (!work.IsDone && RunNext()) { }
+        work.WaitDone();
+    }
+
+    /// <summary>
+    /// For asynchronous callers: the item run on this thread when no one has started it, else awaited (never waited
+    /// for blocking, never helped with); its failure rethrown.
+    /// </summary>
+    public async ValueTask<T> JoinAsync<T>(Work<T> work)
+    {
+        if (work.TryClaim()) work.Run();
+        else await work.Done.ConfigureAwait(false);
+        return work.Result;
+    }
+
+    /// <summary>For asynchronous callers: see <see cref="JoinAsync{T}"/>.</summary>
+    public async ValueTask JoinAsync(Work work)
+    {
+        if (work.TryClaim()) work.Run();
+        else await work.Done.ConfigureAwait(false);
+        work.ThrowIfFailed();
+    }
+
+    /// <summary>
+    /// Lets an item go: never run when no one has started it (its result is never made), else waited for, its failure
+    /// kept. Whether it ran is <see cref="Work.Ran"/>.
+    /// </summary>
+    public static void Drop(Work work)
+    {
+        if (work.TryClaim()) work.Skip();
+        else work.WaitDone();
+    }
+
+    /// <summary>
+    /// Runs <paramref name="body"/> for every index from <paramref name="fromInclusive"/> to <paramref name="toExclusive"/>:
+    /// this thread takes the indices in turn, and helpers of the pool (<paramref name="maxDegreeOfParallelism"/> threads
+    /// in all) take them too while they last; returns once every index is done — waiting only for the indices running
+    /// helpers took (a helper that starts late finds none and is not waited for). After a failure no index starts; the
+    /// failure of the lowest index that failed is rethrown as thrown. The replacement of <c>Parallel.For</c>, whose
+    /// caller waits for a queued task of its own at the end (a worker of the pool, unless the caller is one).
+    /// </summary>
+    public static void For(int fromInclusive, int toExclusive, int maxDegreeOfParallelism, Action<int> body) =>
+        For<object?>(fromInclusive, toExclusive, maxDegreeOfParallelism, static () => null, (i, _) => body(i), static _ => { });
+
+    /// <summary>
+    /// <see cref="For(int, int, int, Action{int})"/> with a state of each thread at work: made by <paramref name="init"/>
+    /// before its first index, handed to every index it runs, and to <paramref name="finish"/> after its last (also after
+    /// a failure).
+    /// </summary>
+    public static void For<TLocal>(int fromInclusive, int toExclusive, int maxDegreeOfParallelism, Func<TLocal> init, Action<int, TLocal> body,
+        Action<TLocal> finish)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxDegreeOfParallelism);
+        int count = toExclusive - fromInclusive;
+        if (count <= 0) return;
+        var loop = new Loop<TLocal>(fromInclusive, toExclusive, init, body, finish);
+        int helpers = Math.Min(maxDegreeOfParallelism, count) - 1;
+        for (int h = 0; h < helpers; h++) ThreadPool.UnsafeQueueUserWorkItem(static loop => loop.Help(), loop, preferLocal: false);
+        loop.Run();
+        loop.Close();
+        loop.ThrowIfFailed();
+    }
+
+    /// <summary>
+    /// Dual-mode <see cref="For(int, int, int, Action{int})"/> over <c>0 .. count-1</c>: with <paramref name="async"/>,
+    /// <paramref name="body"/> awaited for up to <paramref name="maxDegreeOfParallelism"/> indices at once (no thread
+    /// held while they wait); without, run blocking as <see cref="For(int, int, int, Action{int})"/> runs it (the body,
+    /// told its mode by the caller, completes on the thread that calls it). After a failure no index starts, and
+    /// (asynchronously) the bodies running are cancelled through their token; the failure of the lowest index that failed
+    /// is rethrown.
+    /// </summary>
+    public static async ValueTask ForAsync(int count, int maxDegreeOfParallelism, Func<int, CancellationToken, ValueTask> body, bool async,
+        CancellationToken cancellationToken)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxDegreeOfParallelism);
+        if (count <= 0) return;
+        if (!async)
+        {
+            For(0, count, maxDegreeOfParallelism, i =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                DualMode.Sync(body(i, cancellationToken));
+            });
+            return;
+        }
+        using var failed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        int next = -1, failedAt = int.MaxValue;
+        Exception? failure = null;
+        var lockObject = new object();
+        await Task.WhenAll(Enumerable.Range(0, Math.Min(maxDegreeOfParallelism, count)).Select(_ => Worker())).ConfigureAwait(false);
+        if (failure is not null) ExceptionDispatchInfo.Throw(failure);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        async Task Worker()
+        {
+            for (int i; !failed.IsCancellationRequested && (i = Interlocked.Increment(ref next)) < count;)
+            {
+                try
+                {
+                    await body(i, failed.Token).ConfigureAwait(false);
+                }
+                catch (Exception e)
+                {
+                    bool first;
+                    lock (lockObject)
+                    {
+                        // A body cancelled because another failed is not the failure.
+                        first = (failure is null || e is not OperationCanceledException) && i < failedAt;
+                        if (first) (failedAt, failure) = (i, e);
+                    }
+                    if (first && !failed.IsCancellationRequested) failed.Cancel();
+                }
+            }
+        }
+    }
+
+    // One For: an index counter taken by the caller and its helpers; the helpers at work counted, so the caller waits
+    // for those alone (a helper starting after the caller closed the loop does nothing).
+    private sealed class Loop<TLocal>(int from, int to, Func<TLocal> init, Action<int, TLocal> body, Action<TLocal> finish)
+    {
+        private readonly object _gate = new();
+        private int _next = from;
+        private int _helping;
+        private bool _closed, _failed;
+        private int _failedAt = int.MaxValue;
+        private Exception? _failure;
+
+        public void Help()
+        {
+            lock (_gate)
+            {
+                if (_closed) return;
+                _helping++;
+            }
+            try
+            {
+                Run();
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    if (--_helping == 0 && _closed) Monitor.PulseAll(_gate);
+                }
+            }
+        }
+
+        public void Run()
+        {
+            if (Volatile.Read(ref _failed) || Volatile.Read(ref _next) >= to) return;
+            TLocal local = default!;
+            bool made = false;
+            try
+            {
+                local = init();
+                made = true;
+                for (int i; !Volatile.Read(ref _failed) && (i = Interlocked.Increment(ref _next) - 1) < to;)
+                {
+                    try
+                    {
+                        body(i, local);
+                    }
+                    catch (Exception e)
+                    {
+                        Failed(i, e);
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                Failed(-1, e); // init or finish failed: before any index
+            }
+            finally
+            {
+                if (made)
+                {
+                    try
+                    {
+                        finish(local);
+                    }
+                    catch (Exception e)
+                    {
+                        Failed(int.MaxValue - 1, e);
+                    }
+                }
+            }
+        }
+
+        private void Failed(int index, Exception e)
+        {
+            lock (_gate)
+            {
+                if (index < _failedAt) (_failedAt, _failure) = (index, e);
+                Volatile.Write(ref _failed, true);
+            }
+        }
+
+        // No helper starts from now on; waits for those at work (running threads).
+        public void Close()
+        {
+            lock (_gate)
+            {
+                _closed = true;
+                while (_helping > 0) Monitor.Wait(_gate);
+            }
+        }
+
+        public void ThrowIfFailed()
+        {
+            if (_failure is { } failure) ExceptionDispatchInfo.Throw(failure);
+        }
+    }
+}
+
+/// <summary>An item of a <see cref="WorkGroup"/>: claimed once, by a helper or a joiner, and run there.</summary>
+internal abstract class Work
+{
+    private int _state; // 0 waiting, 1 claimed, 2 done
+    private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private Exception? _failure;
+    private bool _ran;
+
+    protected abstract void Execute();
+
+    internal bool TryClaim() => Interlocked.CompareExchange(ref _state, 1, 0) == 0;
+
+    /// <summary>Whether the item is done (run, failed or dropped).</summary>
+    public bool IsDone => Volatile.Read(ref _state) == 2;
+
+    /// <summary>Whether it ran (it was not dropped before it started).</summary>
+    public bool Ran => _ran;
+
+    /// <summary>Its failure, once done (null: none).</summary>
+    public Exception? Failure => _failure;
+
+    /// <summary>Completes (successfully) when the item is done, whatever its outcome.</summary>
+    internal Task Done => _done.Task;
+
+    internal void Run()
+    {
+        try
+        {
+            _ran = true;
+            Execute();
+        }
+        catch (Exception e)
+        {
+            _failure = e;
+        }
+        finally
+        {
+            Volatile.Write(ref _state, 2);
+            _done.TrySetResult();
+        }
+    }
+
+    internal void Skip()
+    {
+        Volatile.Write(ref _state, 2);
+        _done.TrySetResult();
+    }
+
+    // Waits for the thread running it (it was claimed: someone is).
+    internal void WaitDone()
+    {
+        if (!IsDone) _done.Task.GetAwaiter().GetResult();
+    }
+
+    internal void ThrowIfFailed()
+    {
+        if (_failure is { } failure) ExceptionDispatchInfo.Throw(failure);
+    }
+}
+
+/// <summary>An item that makes a result.</summary>
+internal sealed class Work<T>(Func<T> body) : Work
+{
+    private T _result = default!;
+
+    protected override void Execute() => _result = body();
+
+    /// <summary>The result once done; its failure rethrown.</summary>
+    internal T Result
+    {
+        get
+        {
+            ThrowIfFailed();
+            if (!Ran) throw new InvalidOperationException("The work was dropped before it ran: it has no result.");
+            return _result;
+        }
+    }
+}
+
+internal sealed class ActionWork(Action body) : Work
+{
+    protected override void Execute() => body();
+}

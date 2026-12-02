@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Compression;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Sazanami.Arrow.Ipc;
 
@@ -42,7 +43,7 @@ internal sealed unsafe class IpcBody(IpcBodyMemory memory, long length, IpcBodyS
         var ready = new IpcSlice[needed.Length];
         var blocks = new nint[needed.Length];
         IpcCompression compression = header.Compression;
-        Parallel.For(0, needed.Length, new ParallelOptions { MaxDegreeOfParallelism = parallelism }, i =>
+        WorkGroup.For(0, needed.Length, parallelism, i =>
         {
             if (!needed[i] || header.Buffers[i].Length <= 8) return;
             try

@@ -214,8 +214,8 @@ public sealed class AvroDataset : IDisposable, IAsyncDisposable
         else if (options.SchemaMode == DatasetSchemaMode.UnionByName)
         {
             var schemas = new Schema[files.Length];
-            await Parallel.ForEachAsync(Enumerable.Range(0, files.Length), new ParallelOptions { MaxDegreeOfParallelism = HeadsAtOnce, CancellationToken = ct },
-                async (i, token) => schemas[i] = await FileSchemaAsync(store, files[i], versions, i, options.Cache, token).ConfigureAwait(false)).ConfigureAwait(false);
+            await WorkGroup.ForAsync(files.Length, HeadsAtOnce,
+                async (i, token) => schemas[i] = await FileSchemaAsync(store, files[i], versions, i, options.Cache, token).ConfigureAwait(false), async: true, ct).ConfigureAwait(false);
             schema = DatasetFiles.Union([.. files.Select((f, i) => (f.Path, schemas[i]))], options, message => new AvroFormatException(message));
         }
         else schema = Nullable(await FileSchemaAsync(store, files[0], versions, 0, options.Cache, ct).ConfigureAwait(false));

@@ -24,6 +24,13 @@ This is the project's highest rule. It applies to new code, to code you touch, a
 - P/Invoke always uses `[LibraryImport]` on a `partial` method; never `[DllImport]`.
 - Regular expressions always use the `[GeneratedRegex]` source generator; never `new Regex(...)` at run time.
 - Hand-written SIMD uses .NET's portable, cross-platform vector APIs (`Vector128<T>`, `Vector256<T>`, `Vector<T>`, `Vector128.Shuffle`, `ExtractMostSignificantBits`, span helpers such as `IndexOfAnyInRange`), never platform-specific intrinsics (`Avx2`, `Bmi2`, `AdvSimd`, …): one code path for x64 and arm64, with a scalar fallback where no portable operation exists.
+- Work on the thread pool is help, never a dependency: a blocking wait only ever waits for work a running thread is
+  doing. Work a blocking caller may wait for goes through `Sazanami/Concurrency/WorkGroup` (`Fork` / `Join`): a
+  helper of the pool runs it when one is free, else the thread that joins it runs it itself. An item's body is
+  synchronous and runs to its end where it started (an await inside would need a pool worker again); a budget slot is
+  taken when a helper starts, never while it is queued. Never block on `Task.Run`/`StartNew` work, an async
+  continuation or a raw wait handle the pool must set. `Polars.Config.Tests/StarvedPoolTests` checks blocking entry
+  points on a pool with no worker to spare; a new one gets a case there.
 - Lock with `System.Threading.Lock` (.NET 9+); never `lock (new object())`-style lock objects. Exception: the libraries target net8.0, where `Lock` does not exist, so they lock on a `private readonly object _lock = new();` field; projects targeting .NET 9+ (tests, benchmarks) use `Lock`.
 
 ### Where code lives

@@ -33,29 +33,16 @@ public static class ParquetFooters
 
         if (fileSystem is ITailReadable { CanReadTails: true } tails)
         {
-            var options = new ParallelOptions { MaxDegreeOfParallelism = Parallelism, CancellationToken = cancellationToken };
-            if (async)
+            await WorkGroup.ForAsync(paths.Count, Parallelism, async (i, ct) =>
             {
-                await Parallel.ForEachAsync(Enumerable.Range(0, paths.Count), options, async (i, ct) =>
-                {
-                    FileTail end = await tails.ReadTailAsync(paths[i], ParquetMetadata.TailGuess, async: true, ct).ConfigureAwait(false)
-                                   ?? throw Missing(paths[i]);
-                    result[i] = (end.Size, await FooterFromTailAsync(fileSystem, paths[i], end, async: true, ct).ConfigureAwait(false));
-                }).ConfigureAwait(false);
-                return result;
-            }
-            try
-            {
-                Parallel.For(0, paths.Count, options, i =>
-                {
-                    FileTail end = tails.ReadTail(paths[i], ParquetMetadata.TailGuess) ?? throw Missing(paths[i]);
-                    result[i] = (end.Size, FooterFromTail(fileSystem, paths[i], end));
-                });
-            }
-            catch (AggregateException e) when (e.InnerExceptions.Count > 0)
-            {
-                ExceptionDispatchInfo.Capture(e.InnerExceptions[0]).Throw();
-            }
+                FileTail end = (async
+                                   ? await tails.ReadTailAsync(paths[i], ParquetMetadata.TailGuess, async: true, ct).ConfigureAwait(false)
+                                   : tails.ReadTail(paths[i], ParquetMetadata.TailGuess))
+                               ?? throw Missing(paths[i]);
+                result[i] = (end.Size, async
+                    ? await FooterFromTailAsync(fileSystem, paths[i], end, async: true, ct).ConfigureAwait(false)
+                    : FooterFromTail(fileSystem, paths[i], end));
+            }, async, cancellationToken).ConfigureAwait(false);
             return result;
         }
 

@@ -108,7 +108,7 @@ internal abstract class TextUnits : IDisposable
 
         UnitStarts Plan(byte* data, long length) => cut.Rules.CommentPrefix is null
             ? new LazyStarts(new LazyCut(data, length, 0, unitBytes, cut.Rules))
-            : new PlannedStarts(QuoteSegments.CommentCut(data, length, 0, unitBytes, unitBytes, cut.Rules, new ParallelOptions { MaxDegreeOfParallelism = threads }));
+            : new PlannedStarts(QuoteSegments.CommentCut(data, length, 0, unitBytes, unitBytes, cut.Rules, threads));
     }
 
     private sealed class Unpin(System.Buffers.MemoryHandle pin) : IDisposable

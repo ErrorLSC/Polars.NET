@@ -2,6 +2,7 @@ using System.Runtime.ExceptionServices;
 using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Grouping;
 using Kaminari.Sazanami.Ordering;
 using Kaminari.Sazanami.Platform;
@@ -48,8 +49,8 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
     : IDisposable
 {
     /// <summary>
-    /// The files a sink publishes at once (their streams committing: a cloud upload's last part and completion, or a
-    /// small file's one request), while the next rows are written.
+    /// The files a sink's helpers publish at once (their streams committing: a cloud upload's last part and completion,
+    /// or a small file's one request), while the next rows are written.
     /// </summary>
     private const int MaxPublishing = 64;
 
@@ -110,10 +111,11 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
     private readonly object _naming = new();
     private int _closedForMemory;
     private bool _footersHandedOut; // by Finish: the files' footers are then the caller's to dispose
-    // The files closed whose streams are still committing, oldest first (closes come from several threads).
-    private readonly List<(File File, Task Commit)> _publishing = [];
+    // The files closed whose streams are still committing, oldest first (closes come from several threads): each
+    // committed by a helper of the pool, or by the thread that needs it published when no helper has started it.
+    private readonly List<(File File, Work Commit)> _publishing = [];
     private readonly object _publishingLock = new();
-    private readonly SemaphoreSlim _publishers = new(MaxPublishing);
+    private readonly WorkGroup _publishers = new(new WorkBudget(MaxPublishing));
 
     /// <summary>How many files were closed before their size to keep the bytes held under the memory budget.</summary>
     public int ClosedForMemory => _closedForMemory;
@@ -262,7 +264,7 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
             }
         }
         if (partitions.Count == 1) Run(0);
-        else if (partitions.Count > 1) Parallel.For(0, partitions.Count, new ParallelOptions { MaxDegreeOfParallelism = settings.MaxDegreeOfParallelism }, Run);
+        else if (partitions.Count > 1) WorkGroup.For(0, partitions.Count, settings.MaxDegreeOfParallelism, Run);
         foreach (Partition partition in partitions)
         {
             if (partition.Error is { } error) ExceptionDispatchInfo.Throw(error);
@@ -314,8 +316,8 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
 
     /// <summary>
     /// Closes a partition's open file: its last pages and footer written here; its publication (the stream's commit)
-    /// goes on without a thread while the next rows are written, waited for by <see cref="HoldMemory"/> (for memory)
-    /// and <see cref="Finish"/>.
+    /// goes on on a helper of the pool while the next rows are written, waited for (and made there when no helper has
+    /// started it) by <see cref="HoldMemory"/> (for memory) and <see cref="Finish"/>.
     /// </summary>
     private void Close(Partition partition)
     {
@@ -339,7 +341,7 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
             throw;
         }
         partition.Closed.Add(file);
-        Task commit = file.CommitAsync(_publishers);
+        Work commit = _publishers.Fork(file.Commit);
         lock (_publishingLock) _publishing.Add((file, commit));
     }
 
@@ -351,25 +353,28 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
     {
         lock (_publishingLock)
         {
-            Task? failed = _publishing.Find(static p => p.Commit.IsFaulted || p.Commit.IsCanceled).Commit;
-            failed?.GetAwaiter().GetResult();
-            _publishing.RemoveAll(static p => p.Commit.IsCompletedSuccessfully);
+            Work? failed = _publishing.Find(static p => p.Commit is { IsDone: true, Failure: not null }).Commit;
+            if (failed is not null) ExceptionDispatchInfo.Throw(failed.Failure!);
+            _publishing.RemoveAll(static p => p.Commit is { IsDone: true, Failure: null });
             long held = 0;
             foreach (var (file, _) in _publishing) held += file.BufferedBytes;
             return held;
         }
     }
 
-    /// <summary>Waits for the oldest file still publishing (none: returns false).</summary>
+    /// <summary>
+    /// Waits for the oldest file still publishing, published here when no helper has started it (the others not started
+    /// yet published here meanwhile); none: returns false. Its failure is thrown by <see cref="ForgetPublished"/>.
+    /// </summary>
     private bool WaitForOldest()
     {
-        Task oldest;
+        Work oldest;
         lock (_publishingLock)
         {
             if (_publishing.Count == 0) return false;
             oldest = _publishing[0].Commit;
         }
-        ((IAsyncResult)oldest).AsyncWaitHandle.WaitOne();
+        _publishers.Wait(oldest);
         return true;
     }
 
@@ -432,9 +437,9 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
     /// <summary>Gives up every open file (nothing of them stays), once the files being published have landed or not.</summary>
     public void GiveUp()
     {
-        Task[] publishing;
+        Work[] publishing;
         lock (_publishingLock) publishing = [.. _publishing.Select(static p => p.Commit)];
-        foreach (Task commit in publishing) ((IAsyncResult)commit).AsyncWaitHandle.WaitOne();
+        foreach (Work commit in publishing) _publishers.Wait(commit);
         foreach (Partition partition in _partitions)
         {
             try
@@ -461,7 +466,6 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
             foreach (File file in _partitions.SelectMany(p => p.Closed)) (file.Sunk?.Footer as IDisposable)?.Dispose();
         }
         _groups?.Dispose();
-        _publishers.Dispose();
         foreach (NativeArray<int> scratch in (NativeArray<int>[])[_ids, _globals, _firstRows, _starts, _order]) scratch.Dispose();
     }
 
@@ -484,7 +488,7 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
         /// <summary>What its stream buffers.</summary>
         public long BufferedBytes => stream.BufferedBytes;
 
-        /// <summary>Completes the file (its last pages and footer go to the stream); <see cref="CommitAsync"/> publishes it.</summary>
+        /// <summary>Completes the file (its last pages and footer go to the stream); <see cref="Commit"/> publishes it.</summary>
         public void Complete()
         {
             object? footer = writer.Complete();
@@ -492,21 +496,19 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
         }
 
         /// <summary>
-        /// Publishes the completed file without holding a thread, one of <paramref name="publishers"/>' slots taken
-        /// meanwhile; the stream is disposed after (a failed commit leaves nothing).
+        /// Publishes the completed file, blocking (on a helper of the pool, or on the thread that needs it published);
+        /// the stream is disposed after (a failed commit leaves nothing).
         /// </summary>
-        public async Task CommitAsync(SemaphoreSlim publishers)
+        public void Commit()
         {
-            await publishers.WaitAsync().ConfigureAwait(false);
             try
             {
-                if (!await stream.CommitAsync().ConfigureAwait(false)) throw new IOException($"The file {path} exists already.");
+                if (!stream.Commit()) throw new IOException($"The file {path} exists already.");
                 Volatile.Write(ref _landed, 1);
             }
             finally
             {
-                publishers.Release();
-                await stream.DisposeAsync().ConfigureAwait(false);
+                stream.Dispose();
             }
         }
 

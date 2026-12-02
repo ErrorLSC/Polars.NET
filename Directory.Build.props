@@ -19,6 +19,11 @@
     <AdditionalFiles Include="$(RepoRoot)BannedSymbols.txt" />
   </ItemGroup>
 
+  <!-- APIs banned in the libraries alone (kernel/ and api/; tests may use them to make contention on purpose). -->
+  <ItemGroup Condition="'$(MSBuildProjectExtension)' == '.csproj' And ($([System.String]::Copy('$(MSBuildProjectDirectory)/').StartsWith('$(RepoRoot)kernel/')) Or $([System.String]::Copy('$(MSBuildProjectDirectory)/').StartsWith('$(RepoRoot)api/')))">
+    <AdditionalFiles Include="$(RepoRoot)BannedSymbols.Library.txt" />
+  </ItemGroup>
+
   <!-- Every warning is an error, in every project (C# and F#, the banned APIs' RS0030 included): the build stays clean. -->
   <PropertyGroup>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
