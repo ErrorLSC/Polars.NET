@@ -283,10 +283,16 @@ public class JsonDocumentTests
         Assert.InRange(units, 20, 30);
     }
 
-    /// <summary>Bytes read at offsets slowly, as a store's object is: the reads at once and the bytes read are counted.</summary>
+    /// <summary>
+    /// Bytes read at offsets slowly, as a store's object is: the reads at once and the bytes read are counted. The
+    /// first read of a unit (after the 4 bytes and the start read before the units) waits for another read to come
+    /// meanwhile: the pool's helpers are help, so on a busy pool the reader may read alone until one is free (patience).
+    /// </summary>
     private sealed class SlowAccess(byte[] bytes) : Kaminari.Seseragi.Files.IO.IRandomAccess
     {
-        private int _now;
+        private static readonly TimeSpan Patience = TimeSpan.FromSeconds(30);
+        private readonly ManualResetEventSlim _met = new();
+        private int _now, _reads;
 
         public int MostAtOnce;
         public long BytesRead;
@@ -297,6 +303,8 @@ public class JsonDocumentTests
         {
             int now = Interlocked.Increment(ref _now);
             InterlockedMax(ref MostAtOnce, now);
+            if (now > 1) _met.Set();
+            if (Interlocked.Increment(ref _reads) == 3) _met.Wait(Patience);
             Thread.Sleep(2);
             int n = (int)Math.Max(0, Math.Min(destination.Length, bytes.Length - offset));
             bytes.AsSpan((int)offset, n).CopyTo(destination);

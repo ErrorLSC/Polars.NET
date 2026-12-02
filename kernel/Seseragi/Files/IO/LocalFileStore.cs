@@ -10,7 +10,7 @@ namespace Kaminari.Seseragi.Files.IO;
 /// created), renamed into place at commit.
 /// </summary>
 /// <param name="root">The directory relative paths start from; null for the current directory.</param>
-public sealed class LocalFileStore(string? root = null) : IWritableFileStore, IDirectoryAware
+public sealed class LocalFileStore(string? root = null) : IWritableFileStore, IDirectoryAware, ILocalFileStore
 {
     private static readonly EnumerationOptions TopLevel = Options(recursive: false);
     private static readonly EnumerationOptions Everything = Options(recursive: true);

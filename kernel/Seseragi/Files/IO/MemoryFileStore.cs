@@ -8,7 +8,7 @@ namespace Kaminari.Seseragi.Files.IO;
 /// '/'-separated paths, files read in place. Files can be added and removed while the store is used. Files written are held as managed arrays of their
 /// own (readers keep reading a file replaced or removed meanwhile).
 /// </summary>
-internal sealed class MemoryFileStore : IWritableFileStore, IDirectoryAware
+internal sealed class MemoryFileStore : IWritableFileStore, IDirectoryAware, ILocalFileStore
 {
     private readonly ConcurrentDictionary<string, (ReadOnlyMemory<byte> Bytes, DateTimeOffset? LastModified)> _files = new(StringComparer.Ordinal);
 

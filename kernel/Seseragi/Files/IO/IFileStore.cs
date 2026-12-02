@@ -47,3 +47,11 @@ internal interface IDirectoryAware
     /// <summary>Whether <paramref name="path"/> is a directory of the store.</summary>
     bool IsDirectory(string path);
 }
+
+/// <summary>
+/// A store close at hand whose reads complete on the thread that makes them (local files, memory): datasets read it
+/// with local limits, and a blocking read runs its work as items any waiting thread may run. Any other store is
+/// remote: its requests complete asynchronously, so blocking reads over it keep asynchronous windows (an item blocked
+/// on a request would hold a worker of the pool while the request's continuation waits for one).
+/// </summary>
+internal interface ILocalFileStore;

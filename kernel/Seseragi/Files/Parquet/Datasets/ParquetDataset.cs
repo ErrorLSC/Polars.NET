@@ -136,7 +136,7 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
                 return FileSchema;
             var footers = new ParquetMetadata?[Files.Count];
             for (int i = 0; i < footers.Length; i++) footers[i] = Footer(i);
-            ReadFootersAsync(Store, [.. Files], footers, Footers, Interner, Options.Decryption, default, cache: Options.FooterCache).AsTask().GetAwaiter().GetResult(); // those not kept
+            DualMode.Sync(ReadFootersAsync(Store, [.. Files], footers, Footers, Interner, Options.Decryption, useAsync: false, default, cache: Options.FooterCache)); // those not kept
             return Union(Files, footers!, options, Options);
         }
         return SchemaOf(Files[0].Path, Footer(0)!, options);
@@ -315,7 +315,7 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
         else if (options.SchemaMode == DatasetSchemaMode.UnionByName)
         {
             var footers = new ParquetMetadata?[files.Length];
-            await ReadFootersAsync(store, files, footers, kept, interner, options.Decryption, ct, cache: options.FooterCache).ConfigureAwait(false);
+            await ReadFootersAsync(store, files, footers, kept, interner, options.Decryption, useAsync, ct, cache: options.FooterCache).ConfigureAwait(false);
             schema = Union(files, footers!, new ParquetReadOptions(), options);
         }
         else
@@ -335,8 +335,9 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
     /// given), <see cref="FootersAtOnce"/> at a time.
     /// </summary>
     internal static async ValueTask ReadFootersAsync(IFileStore store, ParquetDatasetFile[] files, ParquetMetadata?[] footers, KeptFooters kept, FooterInterner interner,
-        ParquetDecryptionOptions? decryption, CancellationToken ct, IReadOnlyList<bool>? needed = null, FooterCache? cache = null)
+        ParquetDecryptionOptions? decryption, bool useAsync, CancellationToken ct, IReadOnlyList<bool>? needed = null, FooterCache? cache = null)
     {
+        useAsync |= DatasetLimits.Remote(store); // blocking work items only over reads that complete where they are made
         await WorkGroup.ForAsync(files.Length, FootersAtOnce,
             async (i, token) =>
             {
@@ -346,9 +347,9 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
                     footers[i] = known;
                     return;
                 }
-                await using ParquetFile file = await OpenFileAsync(store, files[i], null, decryption, useAsync: true, token, kept, i, interner, cache).ConfigureAwait(false);
+                await using ParquetFile file = await OpenFileAsync(store, files[i], null, decryption, useAsync, token, kept, i, interner, cache).ConfigureAwait(false);
                 footers[i] = file.Metadata;
-            }, async: true, ct).ConfigureAwait(false);
+            }, useAsync, ct).ConfigureAwait(false);
     }
 
     /// <summary>

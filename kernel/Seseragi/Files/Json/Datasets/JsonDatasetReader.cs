@@ -134,8 +134,10 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable
         RequestGate? gate = DatasetLimits.RequestsInFlight(_dataset.Options, Remote) is int requests ? new RequestGate(requests) : null;
         int ahead = DatasetLimits.UnitsAhead(_options.MaxDegreeOfParallelism, Remote);
         long bytes = 2L * ahead * _options.UnitBytes;
+        // Blocking work items only over a store whose reads complete on the thread that makes them (local files, memory):
+        // over a remote one a blocked item would hold a worker of the pool while its request's continuation waits for one.
         var window = new OrderedUnits<FileSlot, Output>(new Units(this, gate),
-            new OrderedUnitsLimits(ahead, bytes, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead)), ct);
+            new OrderedUnitsLimits(ahead, bytes, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead)), async: useAsync || Remote, ct);
         try
         {
             long? left = _options.MaxRows;
@@ -387,12 +389,17 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable
         /// Finds units up to <paramref name="units"/>: their bytes read (several asked at once, so that a document is cut
         /// in parallel), kept for decoding; the end of the file ends the group.
         /// </summary>
-        public override Task FindAsync(int units, CancellationToken cancellationToken)
+        public override ValueTask FindAsync(int units, bool async, CancellationToken cancellationToken)
         {
             int from;
             lock (_lock) from = _foundCount;
-            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(Index, cancellationToken);
-            return Task.Run(async () =>
+            if (!async)
+            {
+                Find(from, units, gate?.Enter(Index, cancellationToken) ?? default, cancellationToken);
+                return ValueTask.CompletedTask;
+            }
+            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(Index, cancellationToken); // in order, under the window's lock
+            return new ValueTask(Task.Run(async () =>
             {
                 try
                 {
@@ -411,31 +418,76 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable
                             for (int rest = r + 1; rest < reads.Length; rest++) Drop(reads[rest]);
                             throw;
                         }
-                        lock (_lock)
-                        {
-                            if (bytes is null || _over)
-                            {
-                                bytes?.Dispose();
-                                _over = true;
-                                continue;
-                            }
-                            _found[from + r] = bytes;
-                            _foundCount = from + r + 1;
-                        }
+                        Found(from + r, bytes);
                     }
                 }
                 catch (Exception e)
                 {
-                    lock (_lock)
-                    {
-                        _failure = owner.InFile(Index, e);
-                        _over = true;
-                    }
+                    Failed(e);
                 }
-            }, CancellationToken.None);
+            }, CancellationToken.None));
 
             static void Drop(Task<TextUnitBytes?> read) =>
                 read.ContinueWith(static t => { if (t.IsCompletedSuccessfully) t.Result?.Dispose(); }, TaskScheduler.Default);
+        }
+
+        /// <summary>
+        /// Blocking <see cref="FindAsync"/>: the reads are work of a group of their own, run by helpers of the pool and by
+        /// this thread, which takes them in order (running one itself when no helper has started it).
+        /// </summary>
+        private void Find(int from, int units, RequestGate.Lease lease, CancellationToken cancellationToken)
+        {
+            using (lease)
+            {
+                var group = new WorkGroup();
+                Work<TextUnitBytes?>[] reads = [.. Enumerable.Range(from, Math.Max(1, units - from))
+                    .Select(k => group.Fork(() => DualMode.Sync(input.GetAsync(k, useAsync: false, cancellationToken))))];
+                for (int r = 0; r < reads.Length; r++)
+                {
+                    TextUnitBytes? bytes;
+                    try
+                    {
+                        bytes = group.Join(reads[r], help: false);
+                    }
+                    catch (Exception e)
+                    {
+                        for (int rest = r + 1; rest < reads.Length; rest++)
+                        {
+                            WorkGroup.Drop(reads[rest]);
+                            if (reads[rest] is { Ran: true, Failure: null } read) read.Result?.Dispose();
+                        }
+                        Failed(e);
+                        return;
+                    }
+                    Found(from + r, bytes);
+                }
+            }
+        }
+
+        /// <summary>Unit <paramref name="unit"/>'s bytes found (null: the file ended).</summary>
+        private void Found(int unit, TextUnitBytes? bytes)
+        {
+            lock (_lock)
+            {
+                if (bytes is null || _over)
+                {
+                    bytes?.Dispose();
+                    _over = true;
+                    return;
+                }
+                _found[unit] = bytes;
+                _foundCount = unit + 1;
+            }
+        }
+
+        /// <summary>The finding of units failed: the group ends with the error, which names the file.</summary>
+        private void Failed(Exception e)
+        {
+            lock (_lock)
+            {
+                _failure = owner.InFile(Index, e);
+                _over = true;
+            }
         }
 
         /// <summary>The bytes of a unit found (handed over: taken once).</summary>
@@ -484,37 +536,42 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable
             return null;
         }
 
-        public Task<FileSlot> Plan(int index, CancellationToken token)
+        public ValueTask<FileSlot> Plan(int index, bool async, CancellationToken token)
         {
-            // The open's place is asked for here, in file order (the gate lets waiting requests in by order).
+            // Blocking, the open's place is asked for as it runs; asynchronously here, in file order (the gate lets
+            // waiting requests in by order).
+            if (!async) return OpenAsync(index, gate?.EnterAsync(index, async: false, token) ?? default, async: false, token);
             ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(index, token);
-            return Task.Run(async () =>
-            {
-                IRandomAccess? source = null;
-                TextUnits? input = null;
-                try
-                {
-                    JsonDatasetFile file = owner._dataset.Files[index];
-                    FilePlan plan = owner.Plan(index);
-                    using (RequestGate.Lease lease = await entering.ConfigureAwait(false))
-                    {
-                        source = await JsonDataset.OpenSourceAsync(owner._dataset.Store, file, owner._dataset.Versions, index, token).ConfigureAwait(false);
-                        input = await JsonReader.InputAsync(source, owner._dataset.Options.Format, owner._options.MemoryMap == JsonMemoryMap.Auto,
-                            owner._options.UnitBytes, owner._options.MaxDegreeOfParallelism, useAsync: true, token).ConfigureAwait(false);
-                    }
-                    return new FileSlot(owner, index, source, input, plan, gate);
-                }
-                catch (Exception e)
-                {
-                    input?.Dispose();
-                    if (source is not null) await JsonDataset.Close(source).ConfigureAwait(false);
-                    if (owner.InFile(index, e) is var named && !ReferenceEquals(named, e)) throw named;
-                    throw;
-                }
-            }, CancellationToken.None);
+            return new ValueTask<FileSlot>(Task.Run(() => OpenAsync(index, entering, async: true, token).AsTask(), CancellationToken.None));
         }
 
-        public Task<Output> Start(FileSlot slot, int unit, bool last, CancellationToken token) => Task.Run(() => ReadAsync(slot, unit, token), token);
+        private async ValueTask<FileSlot> OpenAsync(int index, ValueTask<RequestGate.Lease> entering, bool async, CancellationToken token)
+        {
+            IRandomAccess? source = null;
+            TextUnits? input = null;
+            try
+            {
+                JsonDatasetFile file = owner._dataset.Files[index];
+                FilePlan plan = owner.Plan(index);
+                using (RequestGate.Lease lease = await entering.ConfigureAwait(false))
+                {
+                    source = await JsonDataset.OpenSourceAsync(owner._dataset.Store, file, owner._dataset.Versions, index, token).ConfigureAwait(false);
+                    input = await JsonReader.InputAsync(source, owner._dataset.Options.Format, owner._options.MemoryMap == JsonMemoryMap.Auto,
+                        owner._options.UnitBytes, owner._options.MaxDegreeOfParallelism, async, token).ConfigureAwait(false);
+                }
+                return new FileSlot(owner, index, source, input, plan, gate);
+            }
+            catch (Exception e)
+            {
+                input?.Dispose();
+                if (source is not null) await JsonDataset.Close(source).ConfigureAwait(false);
+                if (owner.InFile(index, e) is var named && !ReferenceEquals(named, e)) throw named;
+                throw;
+            }
+        }
+
+        public ValueTask<Output> Start(FileSlot slot, int unit, bool last, bool async, CancellationToken token) =>
+            async ? new ValueTask<Output>(Task.Run(() => ReadAsync(slot, unit, async: true, token).AsTask(), token)) : ReadAsync(slot, unit, async: false, token);
 
         public Output Empty(FileSlot slot) => new(null, slot.Index, slot.Plan, null, null, -1, raw: false);
 
@@ -522,15 +579,15 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable
         public bool Keeps(Output output) => output.Bytes is not null;
 
         /// <summary>Reads (unless found already) and decodes a unit, its batches made the dataset's; errors name the file.</summary>
-        private async Task<Output> ReadAsync(FileSlot slot, int unit, CancellationToken token)
+        private async ValueTask<Output> ReadAsync(FileSlot slot, int unit, bool async, CancellationToken token)
         {
             TextUnitBytes? bytes = slot.Take(unit);
             if (bytes is null)
             {
-                using RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(slot.Index, token).ConfigureAwait(false);
+                using RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(slot.Index, async, token).ConfigureAwait(false);
                 try
                 {
-                    bytes = await slot.Input.GetAsync(unit, useAsync: true, token).ConfigureAwait(false);
+                    bytes = await slot.Input.GetAsync(unit, async, token).ConfigureAwait(false);
                 }
                 catch (Exception e) when (owner.InFile(slot.Index, e) is var named && !ReferenceEquals(named, e))
                 {

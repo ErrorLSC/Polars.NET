@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Network;
 
 namespace Sazanami.Tests;
 
@@ -7,7 +8,8 @@ namespace Sazanami.Tests;
 /// <see cref="OrderedUnits{TGroup, TResult}"/> over a made-up source (no file): results in order, groups after groups
 /// (those that find their units as they go included, and those with none); the window's limits; failures in order (a
 /// plan's, a unit's, a group's finding, a group's own); early stops and disposal freeing what was not taken; results
-/// that keep their group; planning bounded by rows; the last units told so.
+/// that keep their group; planning bounded by rows; the last units told so. Every case in each mode: asynchronous,
+/// blocking with helpers of the pool, and blocking with none (the consumer runs every item itself).
 /// </summary>
 public class OrderedUnitsTests
 {
@@ -30,14 +32,28 @@ public class OrderedUnitsTests
 
         public override Exception? Failure => failAt >= 0 && Progress.Over ? new InvalidDataException($"group {Index} damaged") : null;
 
-        public override Task FindAsync(int wanted, CancellationToken cancellationToken) => Task.Run(async () =>
+        public override ValueTask FindAsync(int wanted, bool async, CancellationToken cancellationToken)
         {
-            Assert.Equal(0, Volatile.Read(ref Freed)); // never freed while it finds units
-            await Task.Delay(1, cancellationToken);
-            int found = Volatile.Read(ref _found);
-            if (failFindingAt >= 0 && found >= failFindingAt) throw new IOException($"group {Index} unreadable");
-            Volatile.Write(ref _found, Math.Min(units, found + step)); // a step at a time, whatever is wanted
-        }, CancellationToken.None);
+            ValueTask<RequestGate.Lease> entering = async && probe.Gate is { } gate ? gate.EnterAsync(Index, cancellationToken) : default;
+            if (!async)
+            {
+                Find(probe.Gate?.Enter(Index, cancellationToken) ?? default, async: false);
+                return ValueTask.CompletedTask;
+            }
+            return new ValueTask(Task.Run(async () => Find(await entering, async: true), CancellationToken.None));
+
+            void Find(RequestGate.Lease lease, bool async)
+            {
+                using (lease)
+                {
+                    Assert.Equal(0, Volatile.Read(ref Freed)); // never freed while it finds units
+                    Pause(1, async);
+                    int found = Volatile.Read(ref _found);
+                    if (failFindingAt >= 0 && found >= failFindingAt) throw new IOException($"group {Index} unreadable");
+                    Volatile.Write(ref _found, Math.Min(units, found + step)); // a step at a time, whatever is wanted
+                }
+            }
+        }
 
         public override long UnitBytes(int unit) => probe.Bytes;
 
@@ -74,49 +90,64 @@ public class OrderedUnitsTests
         public long Bytes = 1, Rows = -1;
         public int FailPlanAt = -1, FailUnitOf = -1, KeepUnitOf = -1;
         public bool PlannedAtOnce; // plans complete before the window sees them
+        public RequestGate? Gate;  // plans, findings and units entered by their group's order
 
         public bool GroupsLeft => _next < groups.Length;
 
         public int? NextGroup() => _next < groups.Length ? _next++ : null;
 
-        public Task<Group> Plan(int group, CancellationToken cancellationToken)
+        public ValueTask<Group> Plan(int group, bool async, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref Plans);
             if (PlannedAtOnce)
             {
                 var (count, every, failFinding, fail) = groups[group];
-                return Task.FromResult(Planned[group] = new Group(group, count, this, every, failFinding, fail));
+                return ValueTask.FromResult(Planned[group] = new Group(group, count, this, every, failFinding, fail));
             }
-            return Task.Run(async () =>
+            if (!async) return ValueTask.FromResult(Make(Gate?.Enter(group, cancellationToken) ?? default, async: false));
+            ValueTask<RequestGate.Lease> entering = Gate?.EnterAsync(group, cancellationToken) ?? default; // in order, under the window's lock
+            return new ValueTask<Group>(Task.Run(async () => Make(await entering, async: true), CancellationToken.None));
+
+            Group Make(RequestGate.Lease lease, bool async)
             {
-                await Task.Delay(1, CancellationToken.None);
-                if (group == FailPlanAt) throw new InvalidOperationException($"plan {group}");
-                var (units, step, failFindingAt, failAt) = groups[group];
-                return Planned[group] = new Group(group, units, this, step, failFindingAt, failAt);
-            }, CancellationToken.None);
+                using (lease)
+                {
+                    Pause(1, async);
+                    if (group == FailPlanAt) throw new InvalidOperationException($"plan {group}");
+                    var (units, step, failFindingAt, failAt) = groups[group];
+                    return Planned[group] = new Group(group, units, this, step, failFindingAt, failAt);
+                }
+            }
         }
 
-        public Task<Result> Start(Group group, int unit, bool last, CancellationToken cancellationToken)
+        public ValueTask<Result> Start(Group group, int unit, bool last, bool async, CancellationToken cancellationToken)
         {
             if (last) Interlocked.Increment(ref Lasts);
             Assert.Equal(0, Volatile.Read(ref group.Freed)); // never freed while its units are read
-            return Task.Run(async () =>
+            if (!async) return ValueTask.FromResult(Read(Gate?.Enter(group.Index, cancellationToken) ?? default, async: false));
+            return new ValueTask<Result>(Task.Run(async () =>
+                Read(Gate is { } gate ? await gate.EnterAsync(group.Index, cancellationToken) : default, async: true), cancellationToken));
+
+            Result Read(RequestGate.Lease lease, bool async)
             {
-                int now = Interlocked.Increment(ref _running);
-                InterlockedMax(ref MostRunning, now);
-                try
+                using (lease)
                 {
-                    await Task.Delay(unit % 3 == 0 ? 3 : 0, CancellationToken.None); // later units may finish first
-                    if (group.Index == FailUnitOf && unit == 1) throw new InvalidOperationException($"unit {group.Index}.1");
-                    var result = new Result(group.Index, unit, this);
-                    Made.Add(result);
-                    return result;
+                    int now = Interlocked.Increment(ref _running);
+                    InterlockedMax(ref MostRunning, now);
+                    try
+                    {
+                        Pause(unit % 3 == 0 ? 3 : 0, async); // later units may finish first
+                        if (group.Index == FailUnitOf && unit == 1) throw new InvalidOperationException($"unit {group.Index}.1");
+                        var result = new Result(group.Index, unit, this);
+                        Made.Add(result);
+                        return result;
+                    }
+                    finally
+                    {
+                        Interlocked.Decrement(ref _running);
+                    }
                 }
-                finally
-                {
-                    Interlocked.Decrement(ref _running);
-                }
-            }, cancellationToken);
+            }
         }
 
         public Result Empty(Group group)
@@ -135,15 +166,33 @@ public class OrderedUnitsTests
         }
     }
 
+    /// <summary>Work that takes a while: a thread held (blocking: an item runs to its end where it started), else a sleep.</summary>
+    private static void Pause(int milliseconds, bool async)
+    {
+        if (milliseconds > 0) Thread.Sleep(milliseconds);
+        else if (async) Thread.Yield();
+    }
+
     private static readonly OrderedUnitsLimits Limits = new(Ahead: 4, Bytes: long.MaxValue, Groups: 3);
 
+    private static readonly string[] AllModes = ["async", "blocking", "blocking alone"];
+
+    public static TheoryData<string> Modes => [.. AllModes];
+
+    /// <summary>A window in <paramref name="mode"/>: asynchronous; blocking; blocking with no helper of the pool.</summary>
+    private static OrderedUnits<Group, Result> Window(Probe probe, OrderedUnitsLimits limits, string mode) =>
+        new(probe, limits, async: mode == "async", helpers: mode == "blocking alone" ? new WorkBudget(0) : null);
+
+    /// <summary>The next result: awaited, or (blocking) taken on this thread.</summary>
+    private static async Task<Result?> Next(OrderedUnits<Group, Result> window, string mode) => mode == "async" ? await window.NextAsync() : window.Next();
+
     /// <summary>Every result in order (failures caught), each disposed after it is taken; the groups' indices as taken.</summary>
-    private static async Task<(List<string> Taken, Exception? Error)> Drain(OrderedUnits<Group, Result> window, int stopAfter = int.MaxValue)
+    private static async Task<(List<string> Taken, Exception? Error)> Drain(OrderedUnits<Group, Result> window, string mode, int stopAfter = int.MaxValue)
     {
         List<string> taken = [];
         try
         {
-            while (taken.Count < stopAfter && await window.NextAsync() is { } result)
+            while (taken.Count < stopAfter && await Next(window, mode) is { } result)
             {
                 taken.Add(result.ToString());
                 result.Dispose();
@@ -158,13 +207,14 @@ public class OrderedUnitsTests
 
     private static IEnumerable<string> Units(int group, int count) => Enumerable.Range(0, count).Select(u => $"{group}.{u}");
 
-    [Fact]
-    public async Task Results_ComeInOrder_GroupsAfterGroups_AsTheirUnitsAreFound()
+    [Theory]
+    [MemberData(nameof(Modes))]
+    public async Task Results_ComeInOrder_GroupsAfterGroups_AsTheirUnitsAreFound(string mode)
     {
         // Fixed groups, a group of none, groups that find their units 2 or 1 at a time (one ending exactly on a step).
         var probe = new Probe((3, 0, -1, -1), (0, 0, -1, -1), (7, 2, -1, -1), (4, 2, -1, -1), (2, 1, -1, -1), (0, 3, -1, -1), (5, 0, -1, -1));
-        var window = new OrderedUnits<Group, Result>(probe, Limits);
-        var (taken, error) = await Drain(window);
+        var window = Window(probe, Limits, mode);
+        var (taken, error) = await Drain(window, mode);
         await window.DisposeAsync();
         Assert.Null(error);
         Assert.Equal([.. Units(0, 3), "1.-1", .. Units(2, 7), .. Units(3, 4), .. Units(4, 2), "5.-1", .. Units(6, 5)], taken);
@@ -179,25 +229,27 @@ public class OrderedUnitsTests
     /// Groups planned before the window sees their plans (joined in the same fill that planned them): a group finding its
     /// units starts finding when it joins, so the consumer always has something to wait for (many windows: a race).
     /// </summary>
-    [Fact]
-    public async Task GroupsJoiningAtOnce_FindTheirUnits()
+    [Theory]
+    [MemberData(nameof(Modes))]
+    public async Task GroupsJoiningAtOnce_FindTheirUnits(string mode)
     {
         for (int round = 0; round < 40; round++)
         {
             var probe = new Probe((3, 1, -1, -1), (0, 2, -1, -1), (4, 2, -1, -1)) { PlannedAtOnce = true };
-            await using var window = new OrderedUnits<Group, Result>(probe, Limits with { Groups = 1 });
-            var (taken, error) = await Drain(window);
+            await using var window = Window(probe, Limits with { Groups = 1 }, mode);
+            var (taken, error) = await Drain(window, mode);
             Assert.Null(error);
             Assert.Equal([.. Units(0, 3), "1.-1", .. Units(2, 4)], taken);
         }
     }
 
-    [Fact]
-    public async Task TheBytes_LimitTheUnitsAhead_ButTheNextAlwaysStarts()
+    [Theory]
+    [MemberData(nameof(Modes))]
+    public async Task TheBytes_LimitTheUnitsAhead_ButTheNextAlwaysStarts(string mode)
     {
         var probe = new Probe((12, 0, -1, -1), (12, 0, -1, -1)) { Bytes = 100 };
-        var window = new OrderedUnits<Group, Result>(probe, Limits with { Ahead = 8, Bytes = 250 });
-        var (taken, error) = await Drain(window);
+        var window = Window(probe, Limits with { Ahead = 8, Bytes = 250 }, mode);
+        var (taken, error) = await Drain(window, mode);
         await window.DisposeAsync();
         Assert.Null(error);
         Assert.Equal(24, taken.Count);
@@ -205,41 +257,42 @@ public class OrderedUnitsTests
         Assert.InRange(probe.MostRunning, 1, 3);
     }
 
-    [Fact]
-    public async Task Failures_ComeInOrder_AfterTheResultsBefore()
+    [Theory]
+    [MemberData(nameof(Modes))]
+    public async Task Failures_ComeInOrder_AfterTheResultsBefore(string mode)
     {
         // A plan's failure: when its group is reached.
         var plan = new Probe((2, 0, -1, -1), (2, 0, -1, -1), (2, 0, -1, -1)) { FailPlanAt = 1 };
-        await using (var window = new OrderedUnits<Group, Result>(plan, Limits))
+        await using (var window = Window(plan, Limits, mode))
         {
-            var (taken, error) = await Drain(window);
+            var (taken, error) = await Drain(window, mode);
             Assert.Equal(Units(0, 2), taken);
             Assert.Equal("plan 1", Assert.IsType<InvalidOperationException>(error).Message);
         }
 
         // A unit's failure: when it is taken.
         var unit = new Probe((2, 0, -1, -1), (3, 0, -1, -1)) { FailUnitOf = 1 };
-        await using (var window = new OrderedUnits<Group, Result>(unit, Limits))
+        await using (var window = Window(unit, Limits, mode))
         {
-            var (taken, error) = await Drain(window);
+            var (taken, error) = await Drain(window, mode);
             Assert.Equal([.. Units(0, 2), "1.0"], taken);
             Assert.Equal("unit 1.1", Assert.IsType<InvalidOperationException>(error).Message);
         }
 
         // A group failing to find its units (the store, say): after the units it found, before the groups after it.
         var finding = new Probe((1, 0, -1, -1), (9, 2, 4, -1), (2, 0, -1, -1));
-        await using (var window = new OrderedUnits<Group, Result>(finding, Limits))
+        await using (var window = Window(finding, Limits, mode))
         {
-            var (taken, error) = await Drain(window);
+            var (taken, error) = await Drain(window, mode);
             Assert.Equal([.. Units(0, 1), .. Units(1, 4)], taken);
             Assert.Equal("group 1 unreadable", Assert.IsType<IOException>(error).Message);
         }
 
         // A group's own failure (a damaged stream): after the units before it.
         var damaged = new Probe((9, 2, -1, 5), (2, 0, -1, -1));
-        await using (var window = new OrderedUnits<Group, Result>(damaged, Limits))
+        await using (var window = Window(damaged, Limits, mode))
         {
-            var (taken, error) = await Drain(window);
+            var (taken, error) = await Drain(window, mode);
             Assert.Equal(Units(0, 5), taken);
             Assert.Equal("group 0 damaged", Assert.IsType<InvalidDataException>(error).Message);
         }
@@ -250,60 +303,89 @@ public class OrderedUnitsTests
         }
     }
 
+    public static TheoryData<string, int> Stops
+    {
+        get
+        {
+            TheoryData<string, int> stops = [];
+            foreach (string mode in AllModes)
+            {
+                foreach (int stopAfter in (int[])[1, 5, 13]) stops.Add(mode, stopAfter);
+            }
+            return stops;
+        }
+    }
+
     /// <summary>A consumer that stops early: the results started and not taken are freed, and every group planned.</summary>
     [Theory]
-    [InlineData(1)]
-    [InlineData(5)]
-    [InlineData(13)]
-    public async Task Disposing_FreesWhatWasNotTaken(int stopAfter)
+    [MemberData(nameof(Stops))]
+    public async Task Disposing_FreesWhatWasNotTaken(string mode, int stopAfter)
     {
         var probe = new Probe((6, 0, -1, -1), (40, 3, -1, -1), (6, 0, -1, -1), (6, 2, -1, -1));
-        var window = new OrderedUnits<Group, Result>(probe, Limits);
-        var (taken, _) = await Drain(window, stopAfter);
+        var window = Window(probe, Limits, mode);
+        var (taken, _) = await Drain(window, mode, stopAfter);
         await window.DisposeAsync();
         Assert.Equal(stopAfter, taken.Count);
         Assert.All(probe.Planned.Values, g => Assert.Equal(1, g.Freed));
         Assert.Equal(probe.Made.Count, probe.ResultsDisposed);
-        await Assert.ThrowsAsync<ObjectDisposedException>(window.NextAsync); // nothing more once disposed
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => Next(window, mode)); // nothing more once disposed
     }
 
-    [Fact]
-    public async Task AResultThatKeepsItsGroup_HoldsIt_UntilReleased()
+    [Theory]
+    [MemberData(nameof(Modes))]
+    public async Task AResultThatKeepsItsGroup_HoldsIt_UntilReleased(string mode)
     {
         var probe = new Probe((2, 0, -1, -1), (1, 0, -1, -1)) { KeepUnitOf = 0 };
-        await using var window = new OrderedUnits<Group, Result>(probe, Limits);
-        Result first = (await window.NextAsync())!;
+        await using var window = Window(probe, Limits, mode);
+        Result first = (await Next(window, mode))!;
         probe.Planned[0].Release();
         Assert.Equal(0, probe.Planned[0].Freed); // released, but a unit of it is still to be taken
-        Result second = (await window.NextAsync())!;
+        Result second = (await Next(window, mode))!;
         Assert.Equal(0, probe.Planned[0].Freed); // its last unit taken, but kept
         probe.Planned[0].Release();
         Assert.Equal(1, probe.Planned[0].Freed);
         first.Dispose();
         second.Dispose();
-        Assert.Equal("1.0", (await window.NextAsync())!.ToString());
+        Assert.Equal("1.0", (await Next(window, mode))!.ToString());
     }
 
-    [Fact]
-    public async Task RowsToPlan_StopPlanning_AndTheLastUnitsAreToldSo()
+    [Theory]
+    [MemberData(nameof(Modes))]
+    public async Task RowsToPlan_StopPlanning_AndTheLastUnitsAreToldSo(string mode)
     {
         // Rows count once a group joins: one group at a time, the second passes 500 rows and no third is planned.
         var bounded = new Probe([.. Enumerable.Repeat((4, 0, -1, -1), 10)]) { Rows = 100 };
-        await using (var window = new OrderedUnits<Group, Result>(bounded, Limits with { Groups = 1, RowsToPlan = 500 }))
+        await using (var window = Window(bounded, Limits with { Groups = 1, RowsToPlan = 500 }, mode))
         {
-            var (taken, error) = await Drain(window);
+            var (taken, error) = await Drain(window, mode);
             Assert.Null(error);
             Assert.Equal([.. Units(0, 4), .. Units(1, 4)], taken);
         }
         Assert.Equal(2, bounded.Plans);
 
         var told = new Probe((3, 0, -1, -1), (4, 0, -1, -1));
-        await using (var window = new OrderedUnits<Group, Result>(told, Limits with { FewUnits = 2 }))
+        await using (var window = Window(told, Limits with { FewUnits = 2 }, mode))
         {
-            var (taken, error) = await Drain(window);
+            var (taken, error) = await Drain(window, mode);
             Assert.Null(error);
             Assert.Equal(7, taken.Count);
         }
         Assert.Equal(2, told.Lasts); // the last two units started once no group was left
+    }
+
+    /// <summary>
+    /// A request gate of one place: blocking, an item enters it only once it runs (never while it waits to start), so
+    /// the consumer running the item it needs is never kept out by one no thread runs.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Modes))]
+    public async Task ARequestGateOfOnePlace_LetsEveryModeFinish(string mode)
+    {
+        var probe = new Probe((3, 0, -1, -1), (5, 2, -1, -1), (0, 0, -1, -1), (4, 0, -1, -1)) { Gate = new RequestGate(1) };
+        await using var window = Window(probe, Limits, mode);
+        var (taken, error) = await Drain(window, mode);
+        Assert.Null(error);
+        Assert.Equal([.. Units(0, 3), .. Units(1, 5), "2.-1", .. Units(3, 4)], taken);
+        Assert.Equal(1, probe.Gate.PeakInside);
     }
 }

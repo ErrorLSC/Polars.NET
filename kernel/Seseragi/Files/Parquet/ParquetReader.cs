@@ -56,7 +56,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     private readonly bool _fetch;                             // whether chunks are fetched before decoding (not a local source)
     private readonly ConcurrentExclusiveSchedulerPair _schedulers;
     private readonly WorkBudget _work; // the threads busy: column decodes running, helpers reading pages ahead
-    private readonly WorkGroup _decodes; // blocking: the column decodes of the row groups in flight, oldest first, within _work
+    private readonly WorkGroup _decodes; // blocking: the column decodes of the row groups in flight (the dataset's files' too), oldest first, within _work
     private readonly ReadBudget? _shared;                     // the dataset's threads and buffers, when this reader is one of its files'
 
     /// <summary>
@@ -97,7 +97,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         _shared = shared;
         _schedulers = shared?.Schedulers ?? new ConcurrentExclusiveSchedulerPair(TaskScheduler.Default, Math.Max(1, options.MaxDegreeOfParallelism));
         _work = shared?.Work ?? new WorkBudget(Math.Max(1, options.MaxDegreeOfParallelism));
-        _decodes = new WorkGroup(_work);
+        _decodes = shared?.Decodes ?? new WorkGroup(_work);
         int[] rowGroups = options.RowGroups is { } groups ? [.. groups] : [.. Enumerable.Range(0, file.Thrift.RowGroups.Length)];
         foreach (int g in rowGroups)
         {
@@ -1593,7 +1593,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         var chunks = new RowGroupChunks(pieces, whole, _options.FetchGap, _buffers);
         try
         {
-            RequestGate? gate = useAsync ? _shared?.Requests : null;
+            RequestGate? gate = _shared?.Requests; // blocking too: entered once this unit runs
             foreach (var (start, length, buffer) in chunks.Reads)
             {
                 if (gate is null)
@@ -1601,7 +1601,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     await ParquetFile.ReadExactlyAsync(_file.Source, start, buffer.Memory[..(int)length], useAsync, ct).ConfigureAwait(false);
                     continue;
                 }
-                using RequestGate.Lease lease = await gate.EnterAsync(RequestOrder, ct).ConfigureAwait(false);
+                using RequestGate.Lease lease = await gate.EnterAsync(RequestOrder, useAsync, ct).ConfigureAwait(false);
                 await ParquetFile.ReadExactlyAsync(_file.Source, start, buffer.Memory[..(int)length], useAsync, ct).ConfigureAwait(false);
             }
             return chunks;
@@ -1773,8 +1773,8 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     internal long UnitRows(int index) => _planned![index].Rows?.RowCount ?? Math.Max(0, _file.Thrift.RowGroups[_planned[index].Group].NumRows);
 
     /// <summary>Decodes unit <paramref name="index"/> (its columns side by side on the scheduler when <paramref name="parallel"/>).</summary>
-    internal Task<RecordBatch[]> DecodeUnitAsync(int index, bool parallel, CancellationToken cancellationToken) =>
-        DecodeRowGroupAsync(_planned![index], useAsync: true, parallel, cancellationToken);
+    internal Task<RecordBatch[]> DecodeUnitAsync(int index, bool parallel, bool useAsync, CancellationToken cancellationToken) =>
+        DecodeRowGroupAsync(_planned![index], useAsync, parallel, cancellationToken);
 
     /// <inheritdoc/>
     public void Dispose()

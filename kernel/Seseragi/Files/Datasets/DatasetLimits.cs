@@ -44,7 +44,7 @@ internal static class DatasetLimits
     internal const int RemoteFilesHeld = 1024;
 
     /// <summary>Whether a store's requests wait on the network (not local files or memory).</summary>
-    public static bool Remote(IFileStore store) => store is not (LocalFileStore or MemoryFileStore);
+    public static bool Remote(IFileStore store) => store is not ILocalFileStore;
 
     /// <summary>How many units are decoded at once ahead of the consumer.</summary>
     public static int UnitsAhead(int parallelism, bool remote) => remote

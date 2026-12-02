@@ -21,6 +21,14 @@ internal sealed class ReadBudget(int parallelism, long bytes, int buffers, bool 
     /// <summary>The threads busy: the column decodes running, and the helpers reading their pages ahead.</summary>
     public WorkBudget Work { get; } = new(Math.Max(1, parallelism));
 
+    /// <summary>
+    /// Blocking: the column decodes of every file's row groups in flight, one queue across the files, so that the
+    /// threads waiting for them do the oldest first (the work on few row groups at once, their data in cache).
+    /// </summary>
+    public WorkGroup Decodes => LazyInitializer.EnsureInitialized(ref _decodes, () => new WorkGroup(Work)); // readers open on several threads
+
+    private WorkGroup? _decodes;
+
     /// <summary>The scratch buffers (chunks fetched, pages decompressed) kept between units.</summary>
     public NativeBufferPool Buffers { get; } = new(buffers);
 

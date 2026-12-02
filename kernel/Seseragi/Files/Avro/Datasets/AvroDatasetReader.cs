@@ -124,7 +124,7 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable
     /// <exception cref="FileNotFoundException">A file named does not exist.</exception>
     public IEnumerable<RecordBatch> ReadBatches()
     {
-        IAsyncEnumerator<RecordBatch> batches = ReadCoreAsync(default).GetAsyncEnumerator();
+        IAsyncEnumerator<RecordBatch> batches = ReadCoreAsync(useAsync: false, default).GetAsyncEnumerator();
         try
         {
             while (DualMode.Sync(batches.MoveNextAsync())) yield return batches.Current;
@@ -142,7 +142,7 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable
     }
 
     /// <inheritdoc cref="ReadBatches"/>
-    public IAsyncEnumerable<RecordBatch> ReadBatchesAsync(CancellationToken cancellationToken = default) => ReadCoreAsync(cancellationToken);
+    public IAsyncEnumerable<RecordBatch> ReadBatchesAsync(CancellationToken cancellationToken = default) => ReadCoreAsync(useAsync: true, cancellationToken);
 
     /// <summary>Reads the batches as an Arrow stream (each batch disposed when the next is read).</summary>
     public Apache.Arrow.Ipc.IArrowArrayStream ReadArrowStream() => new Ipc.IpcReader.OwningBatchStream(Schema, ReadBatches());
@@ -160,13 +160,15 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable
     /// <summary>Whether file <paramref name="index"/> is read: its rows delivered, or (a row index asked) its records counted.</summary>
     private bool Needed(int index) => _read[index] || _indexed;
 
-    private async IAsyncEnumerable<RecordBatch> ReadCoreAsync([EnumeratorCancellation] CancellationToken ct)
+    private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
     {
         RequestGate? gate = DatasetLimits.RequestsInFlight(_dataset.Options, Remote) is int requests ? new RequestGate(requests) : null;
         int ahead = DatasetLimits.UnitsAhead(_parallelism, Remote);
         long bytes = 2L * ahead * _options.UnitBytes;
+        // Blocking work items only over a store whose reads complete on the thread that makes them (local files, memory):
+        // over a remote one a blocked item would hold a worker of the pool while its request's continuation waits for one.
         var window = new OrderedUnits<FileSlot, Output>(new Units(this, gate),
-            new OrderedUnitsLimits(ahead, bytes, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead)), ct);
+            new OrderedUnitsLimits(ahead, bytes, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead)), async: useAsync || Remote, ct);
         try
         {
             long? left = _options.MaxRows;
@@ -439,40 +441,41 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable
         }
 
         /// <summary>Finds units up to <paramref name="units"/> (read front to back: one after the other), kept for decoding.</summary>
-        public override Task FindAsync(int units, CancellationToken cancellationToken)
+        public override ValueTask FindAsync(int units, bool async, CancellationToken cancellationToken)
         {
-            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(Index, cancellationToken);
-            return Task.Run(async () =>
+            if (!async) return FindAsync(units, gate?.EnterAsync(Index, async: false, cancellationToken) ?? default, async: false, cancellationToken);
+            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(Index, cancellationToken); // in order, under the window's lock
+            return new ValueTask(Task.Run(() => FindAsync(units, entering, async: true, cancellationToken).AsTask(), CancellationToken.None));
+        }
+
+        private async ValueTask FindAsync(int wanted, ValueTask<RequestGate.Lease> entering, bool async, CancellationToken cancellationToken)
+        {
+            try
             {
-                try
-                {
-                    using RequestGate.Lease lease = await entering.ConfigureAwait(false);
-                    while (true)
-                    {
-                        lock (_lock)
-                        {
-                            if (_over || _foundCount >= units) return;
-                        }
-                        AvroUnit? unit = await AvroDataset.Named(owner.PathOf(Index), Next(cancellationToken)).ConfigureAwait(false);
-                        lock (_lock)
-                        {
-                            if (unit is null) _over = true;
-                            else _found[_foundCount++] = unit;
-                        }
-                    }
-                }
-                catch (Exception e)
+                using RequestGate.Lease lease = await entering.ConfigureAwait(false);
+                while (true)
                 {
                     lock (_lock)
                     {
-                        _failure = e;
-                        _over = true;
+                        if (_over || _foundCount >= wanted) return;
+                    }
+                    AvroUnit? unit = await AvroDataset.Named(owner.PathOf(Index), units!.NextAsync(async, cancellationToken)).ConfigureAwait(false);
+                    lock (_lock)
+                    {
+                        if (unit is null) _over = true;
+                        else _found[_foundCount++] = unit;
                     }
                 }
-            }, CancellationToken.None);
+            }
+            catch (Exception e)
+            {
+                lock (_lock)
+                {
+                    _failure = e;
+                    _over = true;
+                }
+            }
         }
-
-        private ValueTask<AvroUnit?> Next(CancellationToken ct) => units!.NextAsync(useAsync: true, ct);
 
         /// <summary>The bytes of a unit found (handed over: taken once).</summary>
         public AvroUnit? Take(int unit)
@@ -523,45 +526,50 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable
             return null;
         }
 
-        public Task<FileSlot> Plan(int index, CancellationToken token)
+        public ValueTask<FileSlot> Plan(int index, bool async, CancellationToken token)
         {
-            // The open's place is asked for here, in file order (the gate lets waiting requests in by order).
+            // Blocking, the open's place is asked for as it runs; asynchronously here, in file order (the gate lets
+            // waiting requests in by order).
+            if (!async) return OpenAsync(index, gate?.EnterAsync(index, async: false, token) ?? default, async: false, token);
             ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(index, token);
-            return Task.Run(async () =>
-            {
-                IRandomAccess? source = null;
-                try
-                {
-                    AvroDatasetFile file = owner._dataset.Files[index];
-                    AvroFileHead head;
-                    using (RequestGate.Lease lease = await entering.ConfigureAwait(false))
-                    {
-                        source = await AvroDataset.OpenSourceAsync(owner._dataset.Store, file, owner._dataset.Versions, index, token).ConfigureAwait(false);
-                        head = await AvroDataset.Named(file.Path, AvroFileHead.ReadAsync(source, useAsync: true, token)).ConfigureAwait(false);
-                    }
-                    var units = new AvroBlockUnits(source, head, owner._options.UnitBytes);
-                    if (!owner._read[index])
-                    {
-                        // Only counted, for the row index.
-                        long rows;
-                        using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(index, token).ConfigureAwait(false))
-                            rows = await AvroDataset.Named(file.Path, units.CountAsync(useAsync: true, token)).ConfigureAwait(false);
-                        owner._dataset.Versions.Note(index, source);
-                        await AvroDataset.Close(source).ConfigureAwait(false);
-                        return new FileSlot(owner, index, null, null, null, false, null, rows, gate);
-                    }
-                    var (plan, keep, own) = owner.Plan(head, index);
-                    return new FileSlot(owner, index, source, units, plan, own, keep, 0, gate);
-                }
-                catch
-                {
-                    if (source is not null) await AvroDataset.Close(source).ConfigureAwait(false);
-                    throw;
-                }
-            }, CancellationToken.None);
+            return new ValueTask<FileSlot>(Task.Run(() => OpenAsync(index, entering, async: true, token).AsTask(), CancellationToken.None));
         }
 
-        public Task<Output> Start(FileSlot slot, int unit, bool last, CancellationToken token) => Task.Run(() => Read(slot, unit), token);
+        private async ValueTask<FileSlot> OpenAsync(int index, ValueTask<RequestGate.Lease> entering, bool async, CancellationToken token)
+        {
+            IRandomAccess? source = null;
+            try
+            {
+                AvroDatasetFile file = owner._dataset.Files[index];
+                AvroFileHead head;
+                using (RequestGate.Lease lease = await entering.ConfigureAwait(false))
+                {
+                    source = await AvroDataset.OpenSourceAsync(owner._dataset.Store, file, owner._dataset.Versions, index, token).ConfigureAwait(false);
+                    head = await AvroDataset.Named(file.Path, AvroFileHead.ReadAsync(source, async, token)).ConfigureAwait(false);
+                }
+                var units = new AvroBlockUnits(source, head, owner._options.UnitBytes);
+                if (!owner._read[index])
+                {
+                    // Only counted, for the row index.
+                    long rows;
+                    using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(index, async, token).ConfigureAwait(false))
+                        rows = await AvroDataset.Named(file.Path, units.CountAsync(async, token)).ConfigureAwait(false);
+                    owner._dataset.Versions.Note(index, source);
+                    await AvroDataset.Close(source).ConfigureAwait(false);
+                    return new FileSlot(owner, index, null, null, null, false, null, rows, gate);
+                }
+                var (plan, keep, own) = owner.Plan(head, index);
+                return new FileSlot(owner, index, source, units, plan, own, keep, 0, gate);
+            }
+            catch
+            {
+                if (source is not null) await AvroDataset.Close(source).ConfigureAwait(false);
+                throw;
+            }
+        }
+
+        public ValueTask<Output> Start(FileSlot slot, int unit, bool last, bool async, CancellationToken token) =>
+            async ? new ValueTask<Output>(Task.Run(() => Read(slot, unit), token)) : ValueTask.FromResult(Read(slot, unit));
 
         public Output Empty(FileSlot slot) => new(slot.Index, slot.Plan, [], slot.Counted);
 

@@ -37,15 +37,17 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "nothing queued (control)", "iceberg append", "iceberg append partitioned", "delta append", "delta read from a checkpoint",
         "parquet writer, caller's batches", "parquet dataset writer partitioned", "ipc dataset writer", "avro dataset writer",
         "ipc reader", "csv reader", "json reader", "parquet reader",
+        "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
+        "avro dataset reader", "parquet dataset united", "csv dataset united", "json dataset united", "ipc dataset united", "avro dataset united",
+        "dataset readers, one request at a time", "iceberg read",
     ];
 
     // The calls that still wait for a worker of the pool (their work moves to WorkGroup next).
     private static readonly string[] StillWaiting =
     [
-        "iceberg delete merge-on-read", "iceberg delete copy-on-write", "iceberg merge", "iceberg read",
+        "iceberg delete merge-on-read", "iceberg delete copy-on-write", "iceberg merge",
         "parquet writer, writer's batches", "csv writer", "json writer", "ipc writer",
         "parquet dataset writer", "csv dataset writer", "json dataset writer",
-        "parquet dataset reader", "csv dataset reader", "json dataset reader", "ipc dataset reader", "avro dataset reader",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -265,6 +267,14 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "parquet dataset reader":
                 using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "parquet dataset reader, one thread": // the files opened ahead, read one after another
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () =>
+                {
+                    using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet");
+                    using var reader = dataset.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = 1 });
+                    Assert.Equal(Rows, Count(reader.ReadBatches()));
+                };
             case "csv dataset reader":
                 using (var writer = CsvDatasetWriter<Row>.Create(At("d"), new CsvDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = CsvDataset.Open(At("d") + "/**/*.csv"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
@@ -277,6 +287,41 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "avro dataset reader":
                 using (var writer = AvroDatasetWriter<Row>.Create(At("d"), new AvroDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = AvroDataset.Open(At("d") + "/**/*.avro"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            // Every file's footer or head read to unite their columns.
+            case "parquet dataset united":
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet", new ParquetDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "csv dataset united":
+                using (var writer = CsvDatasetWriter<Row>.Create(At("d"), new CsvDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = CsvDataset.Open(At("d") + "/**/*.csv", new CsvDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "json dataset united":
+                using (var writer = JsonDatasetWriter<Row>.Create(At("d"), new JsonDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = JsonDataset.Open(At("d") + "/**/*.json*", new JsonDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "ipc dataset united":
+                using (var writer = IpcDatasetWriter<Row>.Create(At("d"), new IpcDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = IpcDataset.Open(At("d") + "/**/*.arrow", new IpcDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "avro dataset united":
+                using (var writer = AvroDatasetWriter<Row>.Create(At("d"), new AvroDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = AvroDataset.Open(At("d") + "/**/*.avro", new AvroDatasetOptions { SchemaMode = DatasetSchemaMode.UnionByName }); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "dataset readers, one request at a time": // a gate of one place, entered by work items once they run
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("p"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = CsvDatasetWriter<Row>.Create(At("c"), new CsvDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = JsonDatasetWriter<Row>.Create(At("j"), new JsonDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = IpcDatasetWriter<Row>.Create(At("i"), new IpcDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                using (var writer = AvroDatasetWriter<Row>.Create(At("a"), new AvroDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () =>
+                {
+                    using (var dataset = ParquetDataset.Open(At("p") + "/**/*.parquet", new ParquetDatasetOptions { MaxRequestsInFlight = 1 }))
+                    using (var reader = dataset.OpenReader()) Assert.Equal(Rows, Count(reader.ReadBatches()));
+                    using (var dataset = CsvDataset.Open(At("c") + "/**/*.csv", new CsvDatasetOptions { MaxRequestsInFlight = 1 }))
+                    using (var reader = dataset.OpenReader()) Assert.Equal(Rows, Count(reader.ReadBatches()));
+                    using (var dataset = JsonDataset.Open(At("j") + "/**/*.json*", new JsonDatasetOptions { MaxRequestsInFlight = 1 }))
+                    using (var reader = dataset.OpenReader()) Assert.Equal(Rows, Count(reader.ReadBatches()));
+                    using (var dataset = IpcDataset.Open(At("i") + "/**/*.arrow", new IpcDatasetOptions { MaxRequestsInFlight = 1 }))
+                    using (var reader = dataset.OpenReader()) Assert.Equal(Rows, Count(reader.ReadBatches()));
+                    using (var dataset = AvroDataset.Open(At("a") + "/**/*.avro", new AvroDatasetOptions { MaxRequestsInFlight = 1 }))
+                    using (var reader = dataset.OpenReader()) Assert.Equal(Rows, Count(reader.ReadBatches()));
+                };
             default:
                 throw new ArgumentException($"no call {call}", nameof(call));
         }

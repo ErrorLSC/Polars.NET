@@ -252,6 +252,7 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
         bool useAsync, CancellationToken ct)
     {
         var heads = new CsvHead?[count];
+        useAsync |= DatasetLimits.Remote(store); // blocking work items only over reads that complete where they are made
         try
         {
             if (count == 1) heads[0] = await HeadAsync(store, options, files, versions, 0, useAsync, ct).ConfigureAwait(false);

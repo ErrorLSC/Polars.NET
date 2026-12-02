@@ -4,6 +4,7 @@ using Apache.Arrow.Types;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Ipc;
+using LocalStore = Seseragi.Files.Tests.Parquet.ParquetDatasetRequestTests.LocalStore;
 using RemoteStore = Seseragi.Files.Tests.Parquet.ParquetDatasetRequestTests.RemoteStore;
 
 namespace Seseragi.Files.Tests.Ipc;
@@ -84,6 +85,20 @@ public sealed class IpcDatasetRequestTests
     {
         // Files of several batches (over the tail read): opens, then a fetch per batch.
         var store = new RemoteStore(Files(24, 8000, 1000)) { Delay = 2 };
+        using var dataset = IpcDataset.Open("d/", new IpcDatasetOptions { Store = store, MaxRequestsInFlight = requests });
+        using IpcDatasetReader reader = dataset.OpenReader(new IpcReadOptions { MaxDegreeOfParallelism = threads });
+        Assert.Equal([.. Enumerable.Range(0, 24 * 8000).Select(i => (long)i)], Ids(reader.ReadBatches()));
+        Assert.InRange(store.PeakRequests, 1, requests);
+        Assert.InRange(reader.PeakRequests, 1, requests);
+    }
+
+    /// <summary>A local store bounded by the options: a blocking read's items enter the gate only once they run, within the bound.</summary>
+    [Theory]
+    [InlineData(1, 8)]
+    [InlineData(3, 8)]
+    public void ALocalStore_Bounded_BlockingReads_StayWithinTheBound(int requests, int threads)
+    {
+        var store = new LocalStore(Files(24, 8000, 1000)) { Delay = 1 };
         using var dataset = IpcDataset.Open("d/", new IpcDatasetOptions { Store = store, MaxRequestsInFlight = requests });
         using IpcDatasetReader reader = dataset.OpenReader(new IpcReadOptions { MaxDegreeOfParallelism = threads });
         Assert.Equal([.. Enumerable.Range(0, 24 * 8000).Select(i => (long)i)], Ids(reader.ReadBatches()));

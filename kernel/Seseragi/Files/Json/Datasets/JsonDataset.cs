@@ -229,7 +229,7 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
         else
         {
             using JsonShape root = options.SchemaMode == DatasetSchemaMode.UnionByName
-                ? await UnitedAsync(store, options, files, versions, ct).ConfigureAwait(false)
+                ? await UnitedAsync(store, options, files, versions, useAsync, ct).ConfigureAwait(false)
                 : await FirstAsync(store, options, files, versions, useAsync, ct).ConfigureAwait(false);
             if (root.Records == 0 && options.Format == JsonFormat.Lines)
                 throw new JsonFormatException("The dataset's files hold no records to infer the columns from (give a schema).");
@@ -268,9 +268,11 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
 
     // Every file's first records, taken in side by side, united in file order; a failure is the first file's that fails,
     // as if they were taken in in order.
-    private static async ValueTask<JsonShape> UnitedAsync(IFileStore store, JsonDatasetOptions options, JsonDatasetFile[] files, FileVersions versions, CancellationToken ct)
+    private static async ValueTask<JsonShape> UnitedAsync(IFileStore store, JsonDatasetOptions options, JsonDatasetFile[] files, FileVersions versions, bool useAsync,
+        CancellationToken ct)
     {
         var heads = new JsonShape?[files.Length];
+        useAsync |= DatasetLimits.Remote(store); // blocking work items only over reads that complete where they are made
         try
         {
             var failures = new Exception?[files.Length];
@@ -281,13 +283,13 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
                     heads[i] = head;
                     try
                     {
-                        await HeadAsync(head, store, options, files, versions, i, useAsync: true, token).ConfigureAwait(false);
+                        await HeadAsync(head, store, options, files, versions, i, useAsync, token).ConfigureAwait(false);
                     }
                     catch (Exception e) when (e is not OperationCanceledException || !token.IsCancellationRequested)
                     {
                         failures[i] = e;
                     }
-                }, async: true, ct).ConfigureAwait(false);
+                }, useAsync, ct).ConfigureAwait(false);
             if (failures.FirstOrDefault(f => f is not null) is { } first) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(first);
             var root = new JsonShape("", options.CaseInsensitiveNames);
             foreach (JsonShape? head in heads) root.Merge(head!);

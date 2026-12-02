@@ -141,8 +141,10 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable
         {
             RequestGate? gate = NewRequestGate();
             int ahead = UnitsAhead;
+            // Blocking work items only over a store whose reads complete on the thread that makes them (local files, memory):
+            // over a remote one a blocked item would hold a worker of the pool while its request's continuation waits for one.
             var window = new OrderedUnits<FileSlot, Output>(new Units(this, gate),
-                new OrderedUnitsLimits(ahead, _options.InFlightBytes, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead)), ct);
+                new OrderedUnitsLimits(ahead, _options.InFlightBytes, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead)), async: useAsync || Remote, ct);
             try
             {
                 long? left = _options.MaxRows;
@@ -438,15 +440,18 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable
         public override long UnitBytes(int unit) => plan!.Reader.BodyBytes(unit);
 
         /// <summary>The stream scanned on (through the gate, by its file's place).</summary>
-        public override Task FindAsync(int units, CancellationToken cancellationToken)
+        public override ValueTask FindAsync(int units, bool async, CancellationToken cancellationToken)
         {
             IpcStreamScan stream = file!.Stream!;
-            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(Index, cancellationToken);
-            return Task.Run(async () =>
+            if (!async) return ScanAsync(gate?.EnterAsync(Index, async: false, cancellationToken) ?? default, async: false);
+            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(Index, cancellationToken); // in order, under the window's lock
+            return new ValueTask(Task.Run(() => ScanAsync(entering, async: true).AsTask(), CancellationToken.None));
+
+            async ValueTask ScanAsync(ValueTask<RequestGate.Lease> entering, bool async)
             {
                 using (RequestGate.Lease lease = await entering.ConfigureAwait(false))
-                    await owner.Named(Index, stream.ScanAheadAsync(units, useAsync: true, cancellationToken)).ConfigureAwait(false);
-            }, CancellationToken.None);
+                    await owner.Named(Index, stream.ScanAheadAsync(units, async, cancellationToken)).ConfigureAwait(false);
+            }
         }
 
         protected override void Free()
@@ -477,45 +482,50 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable
             return null;
         }
 
-        public Task<FileSlot> Plan(int index, CancellationToken token)
+        public ValueTask<FileSlot> Plan(int index, bool async, CancellationToken token)
         {
-            // The open's place is asked for here, in file order (the window plans files in order), not on the thread
-            // pool: the gate lets waiting requests in by order, so the file the consumer waits for opens first.
+            // Blocking, the open's place is asked for as it runs. Asynchronously here, in file order (the window plans
+            // files in order), not on the thread pool: the gate lets waiting requests in by order, so the file the
+            // consumer waits for opens first.
+            if (!async) return OpenAsync(index, gate?.EnterAsync(index, async: false, token) ?? default, async: false, token);
             ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(index, token);
             // Started without the token: a planning cancelled before it ran would leave nothing to await.
-            return Task.Run(async () =>
-            {
-                IpcFile? file = null;
-                FilePlan? plan = null;
-                try
-                {
-                    using (RequestGate.Lease lease = await entering.ConfigureAwait(false))
-                        file = await IpcDataset.OpenFileAsync(owner._dataset.Store, owner._dataset.Files[index], owner._dataset.Footers, index, owner.Mapped, useAsync: true, token,
-                                owner._dataset.Options.FooterCache)
-                            .ConfigureAwait(false);
-                    if (!owner._read[index])
-                    {
-                        long rows;
-                        using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(index, token).ConfigureAwait(false))
-                            rows = await owner.Named(index, file.RowCountAsync(useAsync: true, token)).ConfigureAwait(false);
-                        file.Dispose();
-                        return new FileSlot(owner, index, null, null, rows, gate);
-                    }
-                    plan = owner.Plan(file, index);
-                    using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(index, token).ConfigureAwait(false))
-                        await owner.Named(index, plan.Reader.PrepareAsync(useAsync: true, token)).ConfigureAwait(false);
-                    return new FileSlot(owner, index, file, plan, 0, gate);
-                }
-                catch
-                {
-                    plan?.Dispose();
-                    file?.Dispose();
-                    throw;
-                }
-            }, CancellationToken.None);
+            return new ValueTask<FileSlot>(Task.Run(() => OpenAsync(index, entering, async: true, token).AsTask(), CancellationToken.None));
         }
 
-        public Task<Output> Start(FileSlot slot, int unit, bool last, CancellationToken token) => Task.Run(() => ReadAsync(slot, unit, token), token);
+        private async ValueTask<FileSlot> OpenAsync(int index, ValueTask<RequestGate.Lease> entering, bool async, CancellationToken token)
+        {
+            IpcFile? file = null;
+            FilePlan? plan = null;
+            try
+            {
+                using (RequestGate.Lease lease = await entering.ConfigureAwait(false))
+                    file = await IpcDataset.OpenFileAsync(owner._dataset.Store, owner._dataset.Files[index], owner._dataset.Footers, index, owner.Mapped, async, token,
+                            owner._dataset.Options.FooterCache)
+                        .ConfigureAwait(false);
+                if (!owner._read[index])
+                {
+                    long rows;
+                    using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(index, async, token).ConfigureAwait(false))
+                        rows = await owner.Named(index, file.RowCountAsync(async, token)).ConfigureAwait(false);
+                    file.Dispose();
+                    return new FileSlot(owner, index, null, null, rows, gate);
+                }
+                plan = owner.Plan(file, index);
+                using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(index, async, token).ConfigureAwait(false))
+                    await owner.Named(index, plan.Reader.PrepareAsync(async, token)).ConfigureAwait(false);
+                return new FileSlot(owner, index, file, plan, 0, gate);
+            }
+            catch
+            {
+                plan?.Dispose();
+                file?.Dispose();
+                throw;
+            }
+        }
+
+        public ValueTask<Output> Start(FileSlot slot, int unit, bool last, bool async, CancellationToken token) =>
+            async ? new ValueTask<Output>(Task.Run(() => ReadAsync(slot, unit, async: true, token).AsTask(), token)) : ReadAsync(slot, unit, async: false, token);
 
         public Output Empty(FileSlot slot) => new(null, slot.Index, null, null, slot.Rows);
 
@@ -523,12 +533,12 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable
         public bool Keeps(Output output) => output.Failure is not null;
 
         /// <summary>Reads and decodes a unit (its requests through the gate, by its file's place); errors name the file.</summary>
-        private async Task<Output> ReadAsync(FileSlot slot, int unit, CancellationToken token)
+        private async ValueTask<Output> ReadAsync(FileSlot slot, int unit, bool async, CancellationToken token)
         {
             FilePlan plan = slot.Plan!;
             (IpcMessage Message, IpcBody Body) fetched;
-            using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(slot.Index, token).ConfigureAwait(false))
-                fetched = await owner.Named(slot.Index, plan.Reader.FetchAsync(unit, useAsync: true, token)).ConfigureAwait(false);
+            using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(slot.Index, async, token).ConfigureAwait(false))
+                fetched = await owner.Named(slot.Index, plan.Reader.FetchAsync(unit, async, token)).ConfigureAwait(false);
             IpcDecoded decoded = owner.Decode(plan, slot.Index, unit, fetched.Message, fetched.Body, long.MaxValue);
             Output output = owner.Finish(plan, slot.Index, unit, decoded);
             return output.Failure is null ? output : output with { Held = slot };

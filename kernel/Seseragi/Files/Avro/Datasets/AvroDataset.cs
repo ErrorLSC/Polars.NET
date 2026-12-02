@@ -105,29 +105,29 @@ public sealed class AvroDataset : IDisposable, IAsyncDisposable
     /// The first file (every file, united by name) is not an Avro object container file, or (united) no type holds a column's types in two files.
     /// </exception>
     public static AvroDataset Open(string pathOrGlob, AvroDatasetOptions? options = null) =>
-        DualMode.Sync(OpenCoreAsync([pathOrGlob ?? throw new ArgumentNullException(nameof(pathOrGlob))], options, default));
+        DualMode.Sync(OpenCoreAsync([pathOrGlob ?? throw new ArgumentNullException(nameof(pathOrGlob))], options, useAsync: false, default));
 
     /// <summary>Opens the dataset of several paths, directories or globs, read in the order given.</summary>
     /// <inheritdoc cref="Open(string, AvroDatasetOptions?)"/>
     public static AvroDataset Open(IEnumerable<string> pathsOrGlobs, AvroDatasetOptions? options = null) =>
-        DualMode.Sync(OpenCoreAsync([.. pathsOrGlobs ?? throw new ArgumentNullException(nameof(pathsOrGlobs))], options, default));
+        DualMode.Sync(OpenCoreAsync([.. pathsOrGlobs ?? throw new ArgumentNullException(nameof(pathsOrGlobs))], options, useAsync: false, default));
 
     /// <summary>Opens the dataset of files known beforehand (no listing): read in the order given.</summary>
     /// <inheritdoc cref="Open(string, AvroDatasetOptions?)"/>
     public static AvroDataset Open(IEnumerable<AvroDatasetFile> files, AvroDatasetOptions? options = null) =>
-        DualMode.Sync(OpenCoreAsync([.. files ?? throw new ArgumentNullException(nameof(files))], options, default));
+        DualMode.Sync(OpenCoreAsync([.. files ?? throw new ArgumentNullException(nameof(files))], options, useAsync: false, default));
 
     /// <inheritdoc cref="Open(string, AvroDatasetOptions?)"/>
     public static ValueTask<AvroDataset> OpenAsync(string pathOrGlob, AvroDatasetOptions? options = null, CancellationToken cancellationToken = default) =>
-        OpenCoreAsync([pathOrGlob ?? throw new ArgumentNullException(nameof(pathOrGlob))], options, cancellationToken);
+        OpenCoreAsync([pathOrGlob ?? throw new ArgumentNullException(nameof(pathOrGlob))], options, useAsync: true, cancellationToken);
 
     /// <inheritdoc cref="Open(IEnumerable{string}, AvroDatasetOptions?)"/>
     public static ValueTask<AvroDataset> OpenAsync(IEnumerable<string> pathsOrGlobs, AvroDatasetOptions? options = null, CancellationToken cancellationToken = default) =>
-        OpenCoreAsync([.. pathsOrGlobs ?? throw new ArgumentNullException(nameof(pathsOrGlobs))], options, cancellationToken);
+        OpenCoreAsync([.. pathsOrGlobs ?? throw new ArgumentNullException(nameof(pathsOrGlobs))], options, useAsync: true, cancellationToken);
 
     /// <inheritdoc cref="Open(IEnumerable{AvroDatasetFile}, AvroDatasetOptions?)"/>
     public static ValueTask<AvroDataset> OpenAsync(IEnumerable<AvroDatasetFile> files, AvroDatasetOptions? options = null, CancellationToken cancellationToken = default) =>
-        OpenCoreAsync([.. files ?? throw new ArgumentNullException(nameof(files))], options, cancellationToken);
+        OpenCoreAsync([.. files ?? throw new ArgumentNullException(nameof(files))], options, useAsync: true, cancellationToken);
 
     /// <summary>Opens a reader of the dataset's batches (see <see cref="AvroDatasetReader"/> for how the options apply).</summary>
     /// <exception cref="ArgumentException">The options name columns the dataset lacks, are out of range, or give a reader schema.</exception>
@@ -185,20 +185,20 @@ public sealed class AvroDataset : IDisposable, IAsyncDisposable
     /// <inheritdoc/>
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
-    private static async ValueTask<AvroDataset> OpenCoreAsync(string[] inputs, AvroDatasetOptions? options, CancellationToken ct)
+    private static async ValueTask<AvroDataset> OpenCoreAsync(string[] inputs, AvroDatasetOptions? options, bool useAsync, CancellationToken ct)
     {
         options ??= new AvroDatasetOptions();
         options.Validate();
         var (store, files, hiveStart) = await DatasetFiles.ExpandAsync(inputs, options, ct).ConfigureAwait(false);
-        return await FromFilesAsync(store, options, [.. files.Select(f => new AvroDatasetFile(f.Path, f.Size) { Listed = f.Listed })], hiveStart, ct).ConfigureAwait(false);
+        return await FromFilesAsync(store, options, [.. files.Select(f => new AvroDatasetFile(f.Path, f.Size) { Listed = f.Listed })], hiveStart, useAsync, ct).ConfigureAwait(false);
     }
 
-    private static async ValueTask<AvroDataset> OpenCoreAsync(AvroDatasetFile[] files, AvroDatasetOptions? options, CancellationToken ct)
+    private static async ValueTask<AvroDataset> OpenCoreAsync(AvroDatasetFile[] files, AvroDatasetOptions? options, bool useAsync, CancellationToken ct)
     {
         options ??= new AvroDatasetOptions();
         options.Validate();
         var (store, hiveStart) = DatasetFiles.Given(files, options);
-        return await FromFilesAsync(store, options, files, hiveStart, ct).ConfigureAwait(false);
+        return await FromFilesAsync(store, options, files, hiveStart, useAsync, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -206,19 +206,20 @@ public sealed class AvroDataset : IDisposable, IAsyncDisposable
     /// partitions from the values given with the files, else from the paths after <paramref name="hiveStart"/> when set.
     /// </summary>
     private static async ValueTask<AvroDataset> FromFilesAsync(IFileStore store, AvroDatasetOptions options, AvroDatasetFile[] files, int? hiveStart,
-        CancellationToken ct)
+        bool useAsync, CancellationToken ct)
     {
         var versions = new FileVersions(files.Length);
+        useAsync |= DatasetLimits.Remote(store); // blocking work items only over reads that complete where they are made
         Schema schema;
         if (options.Schema is { } declared) schema = Nullable(declared); // no file read
         else if (options.SchemaMode == DatasetSchemaMode.UnionByName)
         {
             var schemas = new Schema[files.Length];
             await WorkGroup.ForAsync(files.Length, HeadsAtOnce,
-                async (i, token) => schemas[i] = await FileSchemaAsync(store, files[i], versions, i, options.Cache, token).ConfigureAwait(false), async: true, ct).ConfigureAwait(false);
+                async (i, token) => schemas[i] = await FileSchemaAsync(store, files[i], versions, i, options.Cache, useAsync, token).ConfigureAwait(false), useAsync, ct).ConfigureAwait(false);
             schema = DatasetFiles.Union([.. files.Select((f, i) => (f.Path, schemas[i]))], options, message => new AvroFormatException(message));
         }
-        else schema = Nullable(await FileSchemaAsync(store, files[0], versions, 0, options.Cache, ct).ConfigureAwait(false));
+        else schema = Nullable(await FileSchemaAsync(store, files[0], versions, 0, options.Cache, useAsync, ct).ConfigureAwait(false));
         if (schema.FieldsList.GroupBy(f => f.Name, StringComparer.Ordinal).FirstOrDefault(g => g.Count() > 1) is { } twice)
             throw new AvroFormatException($"{files[0].Path}: column '{twice.Key}' appears {twice.Count()} times: a dataset's columns have names of their own.");
         Partitions? partitions = DatasetFiles.PartitionsOf(files, options, hiveStart, schema);
@@ -231,12 +232,12 @@ public sealed class AvroDataset : IDisposable, IAsyncDisposable
 
     /// <summary>A file's columns as its writer schema gives them (Arrow fields, ids kept), from its header.</summary>
     private static async ValueTask<Schema> FileSchemaAsync(IFileStore store, AvroDatasetFile file, FileVersions versions, int index, AvroReadCache? cache,
-        CancellationToken ct)
+        bool useAsync, CancellationToken ct)
     {
         IRandomAccess source = await OpenSourceAsync(store, file, versions, index, ct).ConfigureAwait(false);
         try
         {
-            AvroFileHead head = await Named(file.Path, AvroFileHead.ReadAsync(source, useAsync: true, ct)).ConfigureAwait(false);
+            AvroFileHead head = await Named(file.Path, AvroFileHead.ReadAsync(source, useAsync, ct)).ConfigureAwait(false);
             versions.Note(index, source);
             return ArrowOf(WriterSchema(head, cache, file.Path));
         }

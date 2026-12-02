@@ -56,6 +56,39 @@ internal sealed class RequestGate
         return Wait(waiter, cancellationToken);
     }
 
+    /// <summary>
+    /// Blocking: waits for a place (by <paramref name="order"/>) on this thread — for a request another thread is making
+    /// to end, never for a worker of the pool; disposing the lease gives it back.
+    /// </summary>
+    /// <exception cref="OperationCanceledException">Cancelled while waiting.</exception>
+    public Lease Enter(long order, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Waiter waiter;
+        lock (_lock)
+        {
+            if (_free > 0 && _waiting.Count == 0)
+            {
+                _free--;
+                PeakInside = Math.Max(PeakInside, Capacity - _free);
+                return new Lease(this);
+            }
+            waiter = new Waiter();
+            _waiting.Enqueue(waiter, (order, _arrivals++));
+        }
+        using (cancellationToken.CanBeCanceled ? cancellationToken.Register(static w => ((Waiter)w!).TrySetCanceled(), waiter) : default)
+        {
+            // A blocking wait on the waiter's own task: woken by the thread that hands the place over (no continuation runs).
+            ((Task)waiter.Task).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+        }
+        if (!waiter.Task.IsCompletedSuccessfully) throw new OperationCanceledException(cancellationToken);
+        return new Lease(this);
+    }
+
+    /// <summary>Dual-mode: <see cref="EnterAsync(long, CancellationToken)"/>, or (<paramref name="async"/> false) <see cref="Enter"/>, complete when it returns.</summary>
+    public ValueTask<Lease> EnterAsync(long order, bool async, CancellationToken cancellationToken) =>
+        async ? EnterAsync(order, cancellationToken) : ValueTask.FromResult(Enter(order, cancellationToken));
+
     private async ValueTask<Lease> Wait(Waiter waiter, CancellationToken cancellationToken)
     {
         try

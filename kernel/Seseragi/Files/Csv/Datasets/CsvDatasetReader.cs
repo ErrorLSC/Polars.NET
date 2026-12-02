@@ -138,8 +138,10 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
         RequestGate? gate = DatasetLimits.RequestsInFlight(_dataset.Options, Remote) is int requests ? new RequestGate(requests) : null;
         int ahead = DatasetLimits.UnitsAhead(_options.MaxDegreeOfParallelism, Remote);
         long bytes = 2L * ahead * _options.UnitBytes;
+        // Blocking work items only over a store whose reads complete on the thread that makes them (local files, memory):
+        // over a remote one a blocked item would hold a worker of the pool while its request's continuation waits for one.
         var window = new OrderedUnits<FileSlot, Output>(new Units(this, gate),
-            new OrderedUnitsLimits(ahead, bytes, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead)), ct);
+            new OrderedUnitsLimits(ahead, bytes, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead)), async: useAsync || Remote, ct);
         try
         {
             long? left = _options.MaxRows;
@@ -360,41 +362,44 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
         /// Finds units up to <paramref name="units"/>: their bytes read (in order, as a stream gives them), kept for
         /// decoding; the end of the file ends the group.
         /// </summary>
-        public override Task FindAsync(int units, CancellationToken cancellationToken)
+        public override ValueTask FindAsync(int units, bool async, CancellationToken cancellationToken)
         {
             int from;
             lock (_lock) from = _foundCount;
-            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(Index, cancellationToken);
-            return Task.Run(async () =>
+            if (!async) return FindAsync(from, units, gate?.EnterAsync(Index, async: false, cancellationToken) ?? default, async: false, cancellationToken);
+            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(Index, cancellationToken); // in order, under the window's lock
+            return new ValueTask(Task.Run(() => FindAsync(from, units, entering, async: true, cancellationToken).AsTask(), CancellationToken.None));
+        }
+
+        private async ValueTask FindAsync(int from, int units, ValueTask<RequestGate.Lease> entering, bool async, CancellationToken cancellationToken)
+        {
+            try
             {
-                try
+                using RequestGate.Lease lease = await entering.ConfigureAwait(false);
+                for (int k = from; k < Math.Max(from + 1, units); k++)
                 {
-                    using RequestGate.Lease lease = await entering.ConfigureAwait(false);
-                    for (int k = from; k < Math.Max(from + 1, units); k++)
-                    {
-                        TextUnitBytes? bytes = await Input.GetAsync(k, useAsync: true, cancellationToken).ConfigureAwait(false);
-                        lock (_lock)
-                        {
-                            if (bytes is null || _over)
-                            {
-                                bytes?.Dispose();
-                                _over = true;
-                                break;
-                            }
-                            _found[k] = bytes;
-                            _foundCount = k + 1;
-                        }
-                    }
-                }
-                catch (Exception e)
-                {
+                    TextUnitBytes? bytes = await Input.GetAsync(k, async, cancellationToken).ConfigureAwait(false);
                     lock (_lock)
                     {
-                        _failure = owner.InFile(Index, e);
-                        _over = true;
+                        if (bytes is null || _over)
+                        {
+                            bytes?.Dispose();
+                            _over = true;
+                            break;
+                        }
+                        _found[k] = bytes;
+                        _foundCount = k + 1;
                     }
                 }
-            }, CancellationToken.None);
+            }
+            catch (Exception e)
+            {
+                lock (_lock)
+                {
+                    _failure = owner.InFile(Index, e);
+                    _over = true;
+                }
+            }
         }
 
         /// <summary>The bytes of a unit found (handed over: taken once).</summary>
@@ -443,49 +448,54 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
             return null;
         }
 
-        public Task<FileSlot> Plan(int index, CancellationToken token)
+        public ValueTask<FileSlot> Plan(int index, bool async, CancellationToken token)
         {
-            // The open's place is asked for here, in file order (the gate lets waiting requests in by order).
+            // Blocking, the open's place is asked for as it runs; asynchronously here, in file order (the gate lets
+            // waiting requests in by order).
+            if (!async) return OpenAsync(index, gate?.EnterAsync(index, async: false, token) ?? default, async: false, token);
             ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(index, token);
-            return Task.Run(async () =>
-            {
-                IRandomAccess? source = null;
-                CsvReader? reader = null;
-                try
-                {
-                    CsvDatasetFile file = owner._dataset.Files[index];
-                    var state = new FileState { CountOnly = !owner._read[index] };
-                    bool mappable = owner._options.MemoryMap == CsvMemoryMap.Auto;
-                    using (RequestGate.Lease lease = await entering.ConfigureAwait(false))
-                    {
-                        source = await CsvDataset.OpenSourceAsync(owner._dataset.Store, file, owner._dataset.Versions, index, token).ConfigureAwait(false);
-                        reader = await CsvReader.OpenFileAsync(source, owner.FileOptions(index, state, forceAfter: false), mappable, useAsync: true, token).ConfigureAwait(false);
-                        if (!state.CountOnly && owner.FiltersExactly && owner._shape.FiltersAfter && !state.After && !reader.FiltersExactly)
-                        {
-                            // The file's filtering is not exact: decode what the dataset's filter needs, and filter after.
-                            reader.Dispose();
-                            reader = null;
-                            reader = await CsvReader.OpenFileAsync(source, owner.FileOptions(index, state, forceAfter: true), mappable, useAsync: true, token).ConfigureAwait(false);
-                        }
-                    }
-                    if (!state.CountOnly)
-                    {
-                        if (state.After) Interlocked.Increment(ref owner._filteredAfter);
-                        state.Converted = owner._shape.Conversions(reader.Schema, state.After, file.Path, index);
-                    }
-                    return new FileSlot(owner, index, source, reader, state, gate);
-                }
-                catch (Exception e)
-                {
-                    reader?.Dispose();
-                    if (source is not null) await CsvDataset.Close(source).ConfigureAwait(false);
-                    if (owner.InFile(index, e) is var named && !ReferenceEquals(named, e)) throw named;
-                    throw;
-                }
-            }, CancellationToken.None);
+            return new ValueTask<FileSlot>(Task.Run(() => OpenAsync(index, entering, async: true, token).AsTask(), CancellationToken.None));
         }
 
-        public Task<Output> Start(FileSlot slot, int unit, bool last, CancellationToken token) => Task.Run(() => ReadAsync(slot, unit, token), token);
+        private async ValueTask<FileSlot> OpenAsync(int index, ValueTask<RequestGate.Lease> entering, bool async, CancellationToken token)
+        {
+            IRandomAccess? source = null;
+            CsvReader? reader = null;
+            try
+            {
+                CsvDatasetFile file = owner._dataset.Files[index];
+                var state = new FileState { CountOnly = !owner._read[index] };
+                bool mappable = owner._options.MemoryMap == CsvMemoryMap.Auto;
+                using (RequestGate.Lease lease = await entering.ConfigureAwait(false))
+                {
+                    source = await CsvDataset.OpenSourceAsync(owner._dataset.Store, file, owner._dataset.Versions, index, token).ConfigureAwait(false);
+                    reader = await CsvReader.OpenFileAsync(source, owner.FileOptions(index, state, forceAfter: false), mappable, async, token).ConfigureAwait(false);
+                    if (!state.CountOnly && owner.FiltersExactly && owner._shape.FiltersAfter && !state.After && !reader.FiltersExactly)
+                    {
+                        // The file's filtering is not exact: decode what the dataset's filter needs, and filter after.
+                        reader.Dispose();
+                        reader = null;
+                        reader = await CsvReader.OpenFileAsync(source, owner.FileOptions(index, state, forceAfter: true), mappable, async, token).ConfigureAwait(false);
+                    }
+                }
+                if (!state.CountOnly)
+                {
+                    if (state.After) Interlocked.Increment(ref owner._filteredAfter);
+                    state.Converted = owner._shape.Conversions(reader.Schema, state.After, file.Path, index);
+                }
+                return new FileSlot(owner, index, source, reader, state, gate);
+            }
+            catch (Exception e)
+            {
+                reader?.Dispose();
+                if (source is not null) await CsvDataset.Close(source).ConfigureAwait(false);
+                if (owner.InFile(index, e) is var named && !ReferenceEquals(named, e)) throw named;
+                throw;
+            }
+        }
+
+        public ValueTask<Output> Start(FileSlot slot, int unit, bool last, bool async, CancellationToken token) =>
+            async ? new ValueTask<Output>(Task.Run(() => ReadAsync(slot, unit, async: true, token).AsTask(), token)) : ReadAsync(slot, unit, async: false, token);
 
         public Output Empty(FileSlot slot) => new(slot, slot.Index, null, null, -1);
 
@@ -493,15 +503,15 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
         public bool Keeps(Output output) => output.Bytes is not null;
 
         /// <summary>Reads (unless found already) and decodes a unit, its batches made the dataset's when it decoded without error.</summary>
-        private async Task<Output> ReadAsync(FileSlot slot, int unit, CancellationToken token)
+        private async ValueTask<Output> ReadAsync(FileSlot slot, int unit, bool async, CancellationToken token)
         {
             TextUnitBytes? bytes = slot.Take(unit);
             if (bytes is null)
             {
-                using RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(slot.Index, token).ConfigureAwait(false);
+                using RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(slot.Index, async, token).ConfigureAwait(false);
                 try
                 {
-                    bytes = await slot.Reader.Input.GetAsync(unit, useAsync: true, token).ConfigureAwait(false);
+                    bytes = await slot.Reader.Input.GetAsync(unit, async, token).ConfigureAwait(false);
                 }
                 catch (Exception e) when (owner.InFile(slot.Index, e) is var named && !ReferenceEquals(named, e))
                 {

@@ -1,6 +1,7 @@
 using Kaminari.Seseragi.Files;
 using System.Diagnostics;
 using Apache.Arrow;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet;
 
@@ -112,6 +113,47 @@ public sealed class ParquetDatasetRequestTests
         Assert.InRange(reader.PeakDecoding, 1, threads);
     }
 
+    /// <summary>
+    /// A local store bounded by the options: a blocking read runs its work as items (opens, plans, fetches), each
+    /// entering the gate only once it runs, and still sends no more requests at once than asked.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 8)]
+    [InlineData(3, 8)]
+    [InlineData(2, 3)]
+    public void ALocalStore_Bounded_BlockingReads_StayWithinTheBound(int requests, int threads)
+    {
+        var store = new LocalStore(Files(24, 400, 100)) { Delay = 1 };
+        using var dataset = ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = store, MaxRequestsInFlight = requests });
+        using var reader = dataset.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = threads });
+        Assert.Equal([.. Enumerable.Range(0, 24 * 400).Select(i => (long)i)], Ids(reader.ReadBatches()));
+        Assert.InRange(store.PeakRequests, 1, requests);
+        Assert.InRange(reader.PeakRequests, 1, requests);
+    }
+
+    /// <summary>
+    /// A local store, read blocking: units and their columns are work items any waiting thread may run — the reader's
+    /// threads as helpers of the pool, and the consumer's own thread when it needs a unit no helper has started (the
+    /// decodes at once are then one more than the threads: whether the consumer counts among them is to be decided).
+    /// </summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(8)]
+    public void ALocalStore_BlockingReads_DecodeWithinTheThreads(int threads)
+    {
+        var store = new LocalStore(Files(16, 20_000, 2_000));
+        using var dataset = ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = store });
+        int peak = 0;
+        for (int round = 0; round < 30; round++)
+        {
+            using var reader = dataset.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = threads });
+            Assert.Equal(16 * 20_000, Ids(reader.ReadBatches()).Count);
+            peak = Math.Max(peak, reader.PeakDecoding);
+        }
+        Assert.InRange(peak, 1, threads + 1);
+    }
+
     [Fact]
     public void FilesInFlight_BoundTheRequestsToo()
     {
@@ -185,6 +227,74 @@ public sealed class ParquetDatasetRequestTests
     /// requests at once (opens and reads), can delay each, hold one file's open until released, or hang one until
     /// cancelled.
     /// </summary>
+    /// <summary>
+    /// A store close at hand (its reads complete on the calling thread, each <see cref="Delay"/> ms) that counts the
+    /// requests it serves at once: opens and reads.
+    /// </summary>
+    internal sealed class LocalStore(MemoryFileStore inner) : IFileStore, ILocalFileStore
+    {
+        private int _inside, _peak;
+
+        public int Delay { get; init; }
+
+        public int PeakRequests => Volatile.Read(ref _peak);
+
+        public bool CanList => true;
+
+        public IAsyncEnumerable<StoredFile> ListAsync(string prefix, bool recursive, CancellationToken cancellationToken = default) =>
+            inner.ListAsync(prefix, recursive, cancellationToken);
+
+        public ValueTask<StoredFile?> StatAsync(string path, CancellationToken cancellationToken = default) => inner.StatAsync(path, cancellationToken);
+
+        public ValueTask<IRandomAccess> OpenAsync(StoredFile file, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IRandomAccess>(new Source(Request(() => DualMode.Sync(inner.OpenAsync(file, cancellationToken))), this));
+
+        public ValueTask<IRandomAccess?> OpenAsync(string path, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IRandomAccess?>(Request(() => DualMode.Sync(inner.OpenAsync(path, cancellationToken))) is { } source ? new Source(source, this) : null);
+
+        private T Request<T>(Func<T> send)
+        {
+            int inside = Interlocked.Increment(ref _inside);
+            int peak;
+            while (inside > (peak = Volatile.Read(ref _peak)) && Interlocked.CompareExchange(ref _peak, inside, peak) != peak) { }
+            try
+            {
+                if (Delay > 0) Thread.Sleep(Delay);
+                return send();
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _inside);
+            }
+        }
+
+        private sealed class Source(IRandomAccess inner, LocalStore owner) : IRandomAccess, IDisposable
+        {
+            public long Length => inner.Length;
+
+            public int ReadAt(long offset, Span<byte> destination)
+            {
+                int inside = Interlocked.Increment(ref owner._inside);
+                int peak;
+                while (inside > (peak = Volatile.Read(ref owner._peak)) && Interlocked.CompareExchange(ref owner._peak, inside, peak) != peak) { }
+                try
+                {
+                    if (owner.Delay > 0) Thread.Sleep(owner.Delay);
+                    return inner.ReadAt(offset, destination);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref owner._inside);
+                }
+            }
+
+            public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken) =>
+                ValueTask.FromResult(ReadAt(offset, destination.Span));
+
+            public void Dispose() => (inner as IDisposable)?.Dispose();
+        }
+    }
+
     internal sealed class RemoteStore(MemoryFileStore inner) : IFileStore
     {
         private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
