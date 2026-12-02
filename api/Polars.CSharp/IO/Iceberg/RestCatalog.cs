@@ -246,6 +246,7 @@ public sealed partial class IcebergRestCatalog(string uri, IcebergRestCredential
     /// <param name="reference">The branch or tag whose snapshot to read; null for the current one.</param>
     /// <param name="asOf">Read the snapshot that was current at this time; null for the current one.</param>
     /// <param name="includePathColumn">Adds a last column of this name holding each row's data file.</param>
+    /// <param name="includeRowLineage">Adds the row lineage columns <c>_row_id</c> and <c>_last_updated_sequence_number</c> after the table's columns (before the path column), as Spark's metadata columns of those names: each row's id, and the sequence number of the commit that last changed it (tables of format version 3; refused for earlier ones).</param>
     /// <param name="cloudOptions">Storage settings under the catalog's (for example an endpoint or credentials the
     /// catalog does not vend).</param>
     /// <exception cref="ArgumentException">More than one of <paramref name="snapshotId"/>, <paramref name="reference"/> and <paramref name="asOf"/> is given.</exception>
@@ -254,27 +255,28 @@ public sealed partial class IcebergRestCatalog(string uri, IcebergRestCredential
     /// restricts, scans it plans itself, a snapshot it lacks, a file that cannot be read).</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Catalog.CatalogException">The catalog refused it otherwise or could not be reached.</exception>
     public LazyFrame ScanTable(string[] ns, string table, long? snapshotId = null, string? reference = null, DateTimeOffset? asOf = null,
-        string? includePathColumn = null, CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(ScanTableCore(ns, table, snapshotId, reference, asOf, includePathColumn, cloudOptions, async: false, default));
+        string? includePathColumn = null, bool includeRowLineage = false, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(ScanTableCore(ns, table, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="ScanTable(string[], string, long?, string?, DateTimeOffset?, string?, CloudOptions?)"/>
+    /// <inheritdoc cref="ScanTable(string[], string, long?, string?, DateTimeOffset?, string?, bool, CloudOptions?)"/>
     /// <param name="ns">The table's namespace.</param>
     /// <param name="table">The table's name.</param>
     /// <param name="snapshotId">The snapshot to read; null for the current one.</param>
     /// <param name="reference">The branch or tag whose snapshot to read; null for the current one.</param>
     /// <param name="asOf">Read the snapshot that was current at this time; null for the current one.</param>
     /// <param name="includePathColumn">Adds a last column of this name holding each row's data file.</param>
+    /// <param name="includeRowLineage">Adds the row lineage columns <c>_row_id</c> and <c>_last_updated_sequence_number</c> after the table's columns (before the path column), as Spark's metadata columns of those names: each row's id, and the sequence number of the commit that last changed it (tables of format version 3; refused for earlier ones).</param>
     /// <param name="cloudOptions">Storage settings under the catalog's (for example an endpoint or credentials the
     /// catalog does not vend).</param>
     /// <param name="cancellationToken">Cancels the operation until its request (or commit) is sent; a commit sent is not cancelled.</param>
     public Task<LazyFrame> ScanTableAsync(string[] ns, string table, long? snapshotId = null, string? reference = null, DateTimeOffset? asOf = null,
-        string? includePathColumn = null, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
-        ScanTableCore(ns, table, snapshotId, reference, asOf, includePathColumn, cloudOptions, async: true, cancellationToken).AsTask();
+        string? includePathColumn = null, bool includeRowLineage = false, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        ScanTableCore(ns, table, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions, async: true, cancellationToken).AsTask();
 
     internal async ValueTask<LazyFrame> ScanTableCore(string[] ns, string table, long? snapshotId, string? reference, DateTimeOffset? asOf,
-        string? includePathColumn, CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken) =>
-        new(await _handle.ScanAsync(ns, table, snapshotId, reference, asOf, includePathColumn, CloudOptions.ToCloudArgs(cloudOptions), async,
-            cancellationToken).ConfigureAwait(false));
+        string? includePathColumn, bool includeRowLineage, CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken) =>
+        new(await _handle.ScanAsync(ns, table, snapshotId, reference, asOf, includePathColumn, includeRowLineage, CloudOptions.ToCloudArgs(cloudOptions),
+            async, cancellationToken).ConfigureAwait(false));
 
     /// <summary>Reads a table of the catalog into a new DataFrame.</summary>
     /// <inheritdoc cref="ScanTable"/>
@@ -285,14 +287,15 @@ public sealed partial class IcebergRestCatalog(string uri, IcebergRestCredential
         string? reference = null,
         DateTimeOffset? asOf = null,
         string? includePathColumn = null,
+        bool includeRowLineage = false,
         CloudOptions? cloudOptions = null)
     {
-        using LazyFrame lf = ScanTable(ns, table, snapshotId, reference, asOf, includePathColumn, cloudOptions);
+        using LazyFrame lf = ScanTable(ns, table, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions);
         return lf.CollectEagerRead();
     }
 
     /// <summary>
-    /// Creates an empty table of format version 2 in the catalog, as <see cref="Iceberg.CreateTable"/> creates one at a
+    /// Creates an empty table of format version 2 (3 with the property <c>format-version</c> 3) in the catalog, as <see cref="Iceberg.CreateTable"/> creates one at a
     /// path (the same types, partition fields, sort order and properties); the catalog numbers its fields and chooses its location
     /// unless <paramref name="location"/> is given.
     /// </summary>

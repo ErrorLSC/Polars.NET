@@ -254,13 +254,13 @@ public static partial class Iceberg
             cancellationToken).ConfigureAwait(false));
 
     /// <summary>
-    /// Creates an empty table of format version 2 at a path, as Iceberg's Hadoop catalog keeps one
+    /// Creates an empty table of format version 2 (3 with the property <c>format-version</c> 3) at a path, as Iceberg's Hadoop catalog keeps one
     /// (<c>metadata/v1.metadata.json</c> and <c>version-hint.text</c>): Spark, pyiceberg and other Iceberg readers read
     /// it by its directory. Every column is optional. Types are taken without loss: integers of 8 to 32 bits (and
     /// unsigned ones of 8 and 16) as <c>int</c>, 64-bit and unsigned 32-bit as <c>long</c>, categorical and enum columns
     /// as <c>string</c>, datetimes as <c>timestamp</c> (with a time zone: <c>timestamptz</c>), times as <c>time</c>
     /// (written in microseconds: a time with nanoseconds is refused when written); nanosecond datetimes and unsigned
-    /// 64-bit integers are refused (format version 2 has no type for them; cast them first).
+    /// 64-bit integers are refused (this writer has no type for them; cast them first).
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="schema">The columns of the table.</param>
@@ -327,7 +327,7 @@ public static partial class Iceberg
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is not one this writer writes
-    /// (format version 1 or 3, a catalog's table), or the commit failed.</exception>
+    /// (format version 1, a catalog's table), or the commit failed.</exception>
     public static void Delete(string location, Expr predicate, string? branch = null, CloudOptions? cloudOptions = null) =>
         DualMode.Sync(DeleteCore(location, predicate, branch, cloudOptions, async: false, default));
 
@@ -540,7 +540,7 @@ public static partial class Iceberg
     /// values and column statistics show they may hold a row it matches are looked at (each rewritten whole). Delete files
     /// that apply to no row any more go in the same commit. When nothing is to be rewritten, nothing is committed.
     /// Another writer's commit meanwhile that removes a file being rewritten, or deletes rows of one by position, makes
-    /// the rewrite run again on the table as it is then; appends and equality deletes do not. Version 2 tables.
+    /// the rewrite run again on the table as it is then; appends and equality deletes do not. Version 2 and 3 tables.
     /// </para>
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
@@ -549,7 +549,7 @@ public static partial class Iceberg
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is not one this writer writes
-    /// (format version 1 or 3), <paramref name="where"/> cannot choose files by their metadata, or the commit failed.</exception>
+    /// (format version 1), <paramref name="where"/> cannot choose files by their metadata, or the commit failed.</exception>
     /// <example>
     /// <code>
     /// Iceberg.RewriteDataFiles(location, where: Col("day") &lt; new DateOnly(2026, 12, 1));
@@ -577,13 +577,13 @@ public static partial class Iceberg
     /// the current snapshot's manifests of the current partition spec (data and delete manifests apart) are written again
     /// as few manifests of about <c>commit.manifest.target-size-bytes</c> (8 MiB) each, the files of a partition
     /// together, in one commit, so that scans read fewer manifests and skip more by partition. The files and rows do not
-    /// change. When the manifests are one already, nothing is committed. Version 2 tables.
+    /// change. When the manifests are one already, nothing is committed. Version 2 and 3 tables.
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is not one this writer writes
-    /// (format version 1 or 3), or the commit failed.</exception>
+    /// (format version 1), or the commit failed.</exception>
     public static void RewriteManifests(string location, CloudOptions? cloudOptions = null) =>
         DualMode.Sync(RewriteManifestsCore(location, cloudOptions, async: false, default));
 

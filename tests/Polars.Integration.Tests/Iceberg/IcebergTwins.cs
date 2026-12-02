@@ -40,7 +40,7 @@ internal static class IcebergTwins
     {
         Snapshot s = Metadata(table).CurrentSnapshot!;
         string[] keys = ["operation", "added-data-files", "deleted-data-files", "added-records", "deleted-records",
-            "added-position-delete-files", "removed-position-delete-files", "added-delete-files", "removed-delete-files",
+            "added-position-delete-files", "removed-position-delete-files", "added-delete-files", "removed-delete-files", "added-dvs", "removed-dvs",
             "added-position-deletes", "removed-position-deletes", "changed-partition-count", "manifests-created", "manifests-kept",
             "manifests-replaced", "total-records", "total-data-files", "total-delete-files", "total-position-deletes"];
         return $"seq {s.SequenceNumber} " + string.Join(" ", keys.Where(s.Summary.ContainsKey).Select(k => $"{k}={s.Summary[k]}"));
@@ -67,9 +67,17 @@ internal static class IcebergTwins
         }));
     }
 
-    /// <summary>A delete file's positions, by the rows of its data files (the data files' ids, which the twins share).</summary>
+    /// <summary>A delete file's positions, by the rows of its data files (the data files' ids, which the twins share); a deletion vector's.</summary>
     public static string Positions(IFileSystem fs, TableMetadata m, ContentFile delete)
     {
+        if (delete.FileFormat == "PUFFIN")
+        {
+            using Kaminari.Sazanami.Bitmaps.RoaringBitmap64 vector = PositionDeletes.ReadVector(new FileSystemRandomAccess(fs, Relative(m, delete.FilePath), delete.FileSizeInBytes), delete);
+            long[] deleted = new long[vector.Cardinality];
+            vector.CopyTo(deleted);
+            // Its size, not its offset: Java orders a Puffin file's vectors by a hash map.
+            return $"dv+{delete.ContentSizeInBytes}:{string.Join(",", deleted)}";
+        }
         Dictionary<string, List<long>> rows = PositionDeletes.Read(new FileSystemRandomAccess(fs, Relative(m, delete.FilePath), delete.FileSizeInBytes), delete);
         return string.Join("|", rows.Values.Select(p => string.Join(",", p)).Order(StringComparer.Ordinal));
     }

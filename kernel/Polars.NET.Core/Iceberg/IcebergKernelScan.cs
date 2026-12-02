@@ -10,6 +10,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.IO.Plugins;
+using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Iceberg;
@@ -33,23 +34,25 @@ public static class IcebergKernelScan
     /// <param name="includePathColumn">Adds a last column of this name holding each row's data file, as the table's
     /// manifests name it (Spark's <c>_file</c>); null for none.</param>
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
+    /// <param name="includeRowLineage">Adds the row lineage columns <c>_row_id</c> and <c>_last_updated_sequence_number</c>
+    /// after the table's columns (tables of format version 3; Spark's metadata columns of those names).</param>
     /// <exception cref="ArgumentException">More than one of <paramref name="snapshotId"/>, <paramref name="reference"/>
     /// and <paramref name="asOf"/> is given.</exception>
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
-    /// <exception cref="IcebergException">The table cannot be read (a snapshot it lacks, a file it cannot read); a file read
-    /// later, when the frame runs, fails with the same exception.</exception>
+    /// <exception cref="IcebergException">The table cannot be read (a snapshot it lacks, a file it cannot read; row lineage
+    /// of a table of an earlier format version); a file read later, when the frame runs, fails with the same exception.</exception>
     public static LazyFrameHandle Scan(
         string location, long? snapshotId = null, string? reference = null, DateTimeOffset? asOf = null,
-        string? includePathColumn = null, CloudArgs? cloud = null) =>
-        DualMode.Sync(ScanAsync(location, snapshotId, reference, asOf, includePathColumn, cloud, async: false, default));
+        string? includePathColumn = null, CloudArgs? cloud = null, bool includeRowLineage = false) =>
+        DualMode.Sync(ScanAsync(location, snapshotId, reference, asOf, includePathColumn, cloud, async: false, default, includeRowLineage));
 
-    /// <inheritdoc cref="Scan(string, long?, string?, DateTimeOffset?, string?, CloudArgs?)"/>
+    /// <inheritdoc cref="Scan(string, long?, string?, DateTimeOffset?, string?, CloudArgs?, bool)"/>
     /// <param name="async">Whether the table's metadata and manifest list are read, and its scan planned, asynchronously
     /// (the schema of its first data file is read in place).</param>
     /// <param name="cancellationToken">Cancels the reads that make the frame; the frame's runs are not.</param>
     public static ValueTask<LazyFrameHandle> ScanAsync(
         string location, long? snapshotId, string? reference, DateTimeOffset? asOf, string? includePathColumn, CloudArgs? cloud, bool async,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool includeRowLineage = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         CheckOptions(snapshotId, reference, asOf, includePathColumn);
@@ -59,13 +62,13 @@ public static class IcebergKernelScan
         // the scan, released with it.
         IFileSystem fileSystem = Url(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
         return ScanAsync(fileSystem, metadataFile, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, location, async, cancellationToken,
-            owner: fileSystem as IDisposable);
+            owner: fileSystem as IDisposable, hooks: includeRowLineage ? new ScanHooks(RowLineage: true) : null);
 
         string Resolve(string path) => DeltaKernelScan.Combine(root, path);
     }
 
     /// <summary>
-    /// As <see cref="Scan(string, long?, string?, DateTimeOffset?, string?, CloudArgs?)"/>, over a table's storage
+    /// As <see cref="Scan(string, long?, string?, DateTimeOffset?, string?, CloudArgs?, bool)"/>, over a table's storage
     /// (metadata and manifests; read while the frame is made and as each run plans) and the paths its files are read
     /// at: <paramref name="resolve"/> gives the path of a file the metadata names (a local path or a URL of the store
     /// <paramref name="cloud"/> opens for the table's location).
@@ -93,6 +96,8 @@ public static class IcebergKernelScan
         IDisposable? probe = null;
         ScanState state;
         Schema streamSchema;
+        bool lineage;
+        string? rowIndex;
         try
         {
             CheckOptions(snapshotId, reference, asOf, includePathColumn);
@@ -104,8 +109,12 @@ public static class IcebergKernelScan
             // they come (the first data file's, or the table location's, tells local files from buckets).
             ContentFile? first = await scan.FirstDataFileAsync(async, cancellationToken).ConfigureAwait(false);
             storage = DeltaKernelScan.ManagedStorage.Open([resolve(first?.FilePath ?? metadata.Location)], cloud);
-            string? rowIndex = hooks?.RowIndexColumn;
-            ParquetDatasetOptions options = scan.DatasetOptions(storage.Store, includePathColumn, rowIndex);
+            // Row lineage: the files' lineage columns and constants, and each row's position (the frame's own when asked
+            // for), made into the two columns by the engine (Lineage below).
+            lineage = hooks?.RowLineage == true;
+            if (lineage) RowLineage.Check(metadata, scan.Schema, shown);
+            rowIndex = hooks?.RowIndexColumn ?? (lineage ? LineagePosition : null);
+            ParquetDatasetOptions options = scan.DatasetOptions(storage.Store, includePathColumn, rowIndex, lineage);
             // The stream's schema: the reader's (the table's columns, then the path column), told by a data file of the
             // table; a table without one (no rows) declares the table's columns, then the path column. That file stays
             // with the scan, to tell which filters the reader applies exactly (the reader lowers a filter over the
@@ -115,15 +124,15 @@ public static class IcebergKernelScan
                 TableScan.CheckDataFormat(first);
                 if (TableScan.IsAvro(first))
                 {
-                    var avro = AvroDataset.Open([new AvroDatasetFile(resolve(first.FilePath), first.FileSizeInBytes, PathValue(includePathColumn, first))],
-                        scan.AvroDatasetOptions(storage.Store, includePathColumn, rowIndex));
+                    var avro = AvroDataset.Open([new AvroDatasetFile(resolve(first.FilePath), first.FileSizeInBytes, TableScan.FileValues(first, includePathColumn, lineage))],
+                        scan.AvroDatasetOptions(storage.Store, includePathColumn, rowIndex, lineage));
                     probe = avro;
                     using AvroDatasetReader reader = avro.OpenReader();
                     streamSchema = reader.Schema;
                 }
                 else
                 {
-                    var parquet = ParquetDataset.Open([new ParquetDatasetFile(resolve(first.FilePath), first.FileSizeInBytes, PathValue(includePathColumn, first))], options);
+                    var parquet = ParquetDataset.Open([new ParquetDatasetFile(resolve(first.FilePath), first.FileSizeInBytes, TableScan.FileValues(first, includePathColumn, lineage))], options);
                     probe = parquet;
                     using ParquetDatasetReader reader = parquet.OpenReader(TableScan.ReadOptions());
                     streamSchema = reader.Schema;
@@ -131,11 +140,11 @@ public static class IcebergKernelScan
             }
             else
             {
-                List<Field> fields = [.. scan.ArrowSchema.FieldsList, .. options.PartitionSchema?.FieldsList ?? []];
+                List<Field> fields = [.. options.Schema!.FieldsList, .. options.PartitionSchema?.FieldsList ?? []];
                 if (rowIndex is not null) fields.Add(new Field(rowIndex, Apache.Arrow.Types.Int64Type.Default, nullable: false));
                 streamSchema = new Schema(fields, null);
             }
-            state = new ScanState(scan, storage, probe, resolve, includePathColumn, options, reports, owner, hooks);
+            state = new ScanState(scan, storage, probe, resolve, includePathColumn, options, reports, owner, hooks, lineage, rowIndex);
         }
         catch
         {
@@ -145,8 +154,45 @@ public static class IcebergKernelScan
             throw;
         }
         var managed = new IO.ManagedFrames.Scan(streamSchema, null, 0, null);
-        return ManagedScans.Open($"iceberg[{ManagedScans.Shown(shown)}]", ManagedScans.Identity(), managed, null, state.Batches,
+        LazyFrameHandle frame = ManagedScans.Open($"iceberg[{ManagedScans.Shown(shown)}]", ManagedScans.Identity(), managed, null, state.Batches,
             state.Exactly, state);
+        return lineage ? Lineage(frame, streamSchema, rowIndex!, keepPosition: hooks?.RowIndexColumn is not null) : frame;
+    }
+
+    /// <summary>The position column a scan reads row lineage with when the frame asks for none.</summary>
+    private const string LineagePosition = "__iceberg_lineage_pos";
+
+    /// <summary>
+    /// The frame with its row lineage columns made (<see cref="RowLineage"/>): <c>_row_id</c> the file's value, else
+    /// the file's first row id plus the row's position; <c>_last_updated_sequence_number</c> the file's value, else the
+    /// file's data sequence number (null for a file without a first row id); the constants left out, and the position
+    /// unless the frame asked for it. Columns in the order the scan gives them.
+    /// </summary>
+    private static LazyFrameHandle Lineage(LazyFrameHandle frame, Schema schema, string position, bool keepPosition)
+    {
+        List<ExprHandle> columns = [];
+        foreach (Field field in schema.FieldsList)
+        {
+            switch (field.Name)
+            {
+                case RowLineage.RowIdColumn:
+                    columns.Add(PolarsWrapper.Alias(PolarsWrapper.Coalesce([PolarsWrapper.Col(RowLineage.RowIdColumn),
+                        PolarsWrapper.Add(PolarsWrapper.Col(RowLineage.FirstRowIdColumn), PolarsWrapper.Col(position))]), RowLineage.RowIdColumn));
+                    break;
+                case RowLineage.LastUpdatedColumn:
+                    columns.Add(PolarsWrapper.Alias(PolarsWrapper.Coalesce([PolarsWrapper.Col(RowLineage.LastUpdatedColumn),
+                        PolarsWrapper.Col(RowLineage.DataSequenceColumn)]), RowLineage.LastUpdatedColumn));
+                    break;
+                case RowLineage.FirstRowIdColumn or RowLineage.DataSequenceColumn:
+                    break;
+                case var name when name == position && !keepPosition:
+                    break;
+                default:
+                    columns.Add(PolarsWrapper.Col(field.Name));
+                    break;
+            }
+        }
+        return PolarsWrapper.LazySelect(frame, [.. columns]);
     }
 
     private static void CheckOptions(long? snapshotId, string? reference, DateTimeOffset? asOf, string? includePathColumn)
@@ -156,10 +202,6 @@ public static class IcebergKernelScan
         if (reference is not null) ArgumentException.ThrowIfNullOrWhiteSpace(reference);
         if (includePathColumn is not null) ArgumentException.ThrowIfNullOrWhiteSpace(includePathColumn);
     }
-
-    /// <summary>A file's path column value (its path as the manifests name it), or null without a path column.</summary>
-    private static Dictionary<string, object?>? PathValue(string? pathColumn, ContentFile file) =>
-        pathColumn is null ? null : new(StringComparer.Ordinal) { [pathColumn] = file.FilePath };
 
     private static bool Url(string path) => path.Contains("://", StringComparison.Ordinal);
 
@@ -190,10 +232,11 @@ public static class IcebergKernelScan
     /// What a row-level operation asks of a scan: only the data files of <paramref name="OnlyFiles"/> (by their paths in
     /// the manifests; null for all), each run's data files and the engine's filter told to <paramref name="Planned"/>,
     /// and with <paramref name="PlanOnly"/> nothing read (the run delivers no rows); with <paramref name="RowIndexColumn"/>,
-    /// a last Int64 column of each row's position in its data file.
+    /// a last Int64 column of each row's position in its data file; with <paramref name="RowLineage"/>, the row lineage
+    /// columns <c>_row_id</c> and <c>_last_updated_sequence_number</c> after the table's columns (format version 3).
     /// </summary>
     internal sealed record ScanHooks(IReadOnlySet<string>? OnlyFiles = null, Action<IReadOnlyList<ScanTask>, ScalarExpr?>? Planned = null, bool PlanOnly = false,
-        string? RowIndexColumn = null);
+        string? RowIndexColumn = null, bool RowLineage = false);
 
     /// <summary>
     /// What a scan's runs read from: the plan, the store, the dataset that tells exact filters, and the data files with
@@ -201,7 +244,7 @@ public static class IcebergKernelScan
     /// </summary>
     private sealed class ScanState(
         TableScan scan, DeltaKernelScan.ManagedStorage storage, IDisposable? probe, Func<string, string> resolve, string? pathColumn,
-        ParquetDatasetOptions options, Action<ScanReport>? reports, IDisposable? owner, ScanHooks? hooks) : IDisposable
+        ParquetDatasetOptions options, Action<ScanReport>? reports, IDisposable? owner, ScanHooks? hooks, bool lineage, string? rowIndex) : IDisposable
     {
         private readonly object _lock = new();
         private ScanFiles? _files;
@@ -212,7 +255,7 @@ public static class IcebergKernelScan
             lock (_lock)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                return _files ??= scan.DatasetFiles(storage.Store, resolve, pathColumn);
+                return _files ??= scan.DatasetFiles(storage.Store, resolve, pathColumn, lineage);
             }
         }
 
@@ -276,7 +319,7 @@ public static class IcebergKernelScan
             }
             if (files.Avro.Length > 0 && left is not <= 0)
             {
-                using AvroDataset dataset = AvroDataset.Open(files.Avro, scan.AvroDatasetOptions(storage.Store, pathColumn, hooks?.RowIndexColumn));
+                using AvroDataset dataset = AvroDataset.Open(files.Avro, scan.AvroDatasetOptions(storage.Store, pathColumn, rowIndex, lineage));
                 using AvroDatasetReader reader = dataset.OpenReader(new AvroReadOptions
                 {
                     Columns = columns,

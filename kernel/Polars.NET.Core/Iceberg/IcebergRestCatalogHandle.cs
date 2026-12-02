@@ -160,22 +160,24 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// <summary>
     /// Scans a table of the catalog: loaded by the catalog (its metadata as the catalog sends it), its files read with
     /// <paramref name="cloud"/>'s settings under the catalog's (vended credentials win), as
-    /// <see cref="IcebergKernelScan.Scan(string, long?, string?, DateTimeOffset?, string?, CloudArgs?)"/> reads a table at a path.
+    /// <see cref="IcebergKernelScan.Scan(string, long?, string?, DateTimeOffset?, string?, CloudArgs?, bool)"/> reads a table at a path.
     /// </summary>
+    /// <param name="includeRowLineage">Adds the row lineage columns <c>_row_id</c> and <c>_last_updated_sequence_number</c>
+    /// after the table's columns (before the path column); tables of format version 3 only.</param>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="IcebergException">The table cannot be read (restricted reads, remote signing, a snapshot it
     /// lacks, a file it cannot read, a scan the catalog failed to plan).</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
     public LazyFrameHandle Scan(string[] ns, string table, long? snapshotId, string? reference, DateTimeOffset? asOf, string? includePathColumn,
-        CloudArgs? cloud) =>
-        DualMode.Sync(ScanAsync(ns, table, snapshotId, reference, asOf, includePathColumn, cloud, async: false, default));
+        bool includeRowLineage, CloudArgs? cloud) =>
+        DualMode.Sync(ScanAsync(ns, table, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloud, async: false, default));
 
     /// <inheritdoc cref="Scan"/>
     /// <param name="async">Whether the table is loaded, and its scan planned, asynchronously (the schema of its first data
     /// file is read in place).</param>
     /// <param name="cancellationToken">Cancels the calls that make the frame; the frame's runs are not.</param>
     public async ValueTask<LazyFrameHandle> ScanAsync(string[] ns, string table, long? snapshotId, string? reference, DateTimeOffset? asOf,
-        string? includePathColumn, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+        string? includePathColumn, bool includeRowLineage, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
         loaded.CheckReadable();
@@ -199,7 +201,8 @@ public sealed class IcebergRestCatalogHandle : IDisposable
 
         IFileSystem fileSystem = location.Contains("://", StringComparison.Ordinal) ? new ObjectStoreFileSystem(location, cloud) : new LocalFileSystem(location);
         return await IcebergKernelScan.ScanAsync(fileSystem, loaded.MetadataLocation, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, loaded.Name,
-            async, cancellationToken, owner: fileSystem as IDisposable, loaded: loaded.Metadata, planner: planning?.Planner).ConfigureAwait(false);
+            async, cancellationToken, owner: fileSystem as IDisposable, loaded: loaded.Metadata, planner: planning?.Planner,
+            hooks: includeRowLineage ? new IcebergKernelScan.ScanHooks(RowLineage: true) : null).ConfigureAwait(false);
 
         string Resolve(string path) => DeltaKernelScan.Combine(location, path);
     }
@@ -207,7 +210,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     // ------------------------------------------------------------------ writes
 
     /// <summary>
-    /// Creates an empty table of format version 2 in the catalog, as <see cref="IcebergKernelWrite.CreateTable"/> creates
+    /// Creates an empty table of format version 2 (3 with the property <c>format-version</c> 3) in the catalog, as <see cref="IcebergKernelWrite.CreateTable"/> creates
     /// one at a path (the catalog numbers its fields afresh and chooses its location unless one is given).
     /// </summary>
     /// <exception cref="CatalogException">A table of that name exists (409), the namespace does not (404), or the catalog
@@ -225,7 +228,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         (IcebergSchema draft, _) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
         PartitionSpec spec = NewTables.Spec(draft, IcebergKernelWrite.Partitioning(partitionColumns, partitionTransforms, partitionNames));
         SortOrder order = IcebergKernelWrite.NewSortOrder(draft, sortOrder, $"The table {string.Join('.', ns)}.{table} was not created: ");
-        await _client.CreateTableAsync(ns, table, draft, spec, order, IcebergKernelWrite.NewProperties(properties), location, stage: false,
+        await _client.CreateTableAsync(ns, table, draft, spec, order, IcebergKernelWrite.NewProperties(properties, keepFormatVersion: true), location, stage: false,
             async, cancellationToken).ConfigureAwait(false);
     }
 
@@ -308,7 +311,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
             IcebergSchema draft;
             using (SchemaHandle schema = PolarsWrapper.GetLazySchema(rows)) (draft, _) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
             IcebergRestTable staged = await _client.CreateTableAsync(ns, table, draft, NewTables.Spec(draft, partitioning), new SortOrder(0, []),
-                IcebergKernelWrite.NewProperties(properties), null, stage: true, async, cancellationToken).ConfigureAwait(false);
+                IcebergKernelWrite.NewProperties(properties, keepFormatVersion: true), null, stage: true, async, cancellationToken).ConfigureAwait(false);
             using IcebergTableFiles files = Files(ns, table, staged, cloud);
             owned = null;
             if (staged.MetadataLocation is not null)

@@ -80,8 +80,10 @@ internal static class IcebergUpdate
                     HashSet<string> files = [.. found.Whole.Concat(found.Partial).Select(f => f.FilePath)];
                     if (files.Count == 0) return null;
                     token.ThrowIfCancellationRequested();
-                    LazyFrameHandle rows = PolarsWrapper.LazySelect(scans.Rows(files), Updated(m.CurrentSchema, set, Matches(predicate)));
-                    written = IcebergKernelWrite.WriteDataFiles(t, m, rows, null, token);
+                    // Rows updated keep their ids (their sequence numbers the commit's), the others their lineage as it is.
+                    LazyFrameHandle rows = PolarsWrapper.LazySelect(scans.Rows(files, lineage: IcebergRowLineage.Kept(m)),
+                        [.. Updated(m.CurrentSchema, set, Matches(predicate)), .. IcebergRowLineage.Carried(m, Matches(predicate))]);
+                    written = IcebergKernelWrite.WriteDataFiles(t, m, rows, null, token, lineage: IcebergRowLineage.Kept(m));
                     return new OverwriteFiles
                     {
                         Added = written, Removed = files, BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = found.Pushed, Isolation = isolation,
@@ -97,11 +99,13 @@ internal static class IcebergUpdate
                 if (positions.Count == 0) return null;
                 token.ThrowIfCancellationRequested();
                 // A column of the rows goes along: a selection of literals alone (every column set to one) would make one row.
+                // Each updated row keeps its id (its sequence number the commit's).
+                bool lineage = IcebergRowLineage.Kept(m);
                 LazyFrameHandle updatedRows = PolarsWrapper.LazySelect(PolarsWrapper.LazySelect(
-                        PolarsWrapper.LazyFilter(scans.Rows(candidateFiles, paths: true), PolarsWrapper.CloneExpr(predicate)),
-                        [.. Updated(m.CurrentSchema, set, null), PolarsWrapper.Col(PlannedScans.FileColumn)]),
-                    [.. m.CurrentSchema.Fields.Select(f => PolarsWrapper.Col(f.Name))]);
-                List<ContentFile> updated = IcebergKernelWrite.WriteDataFiles(t, m, updatedRows, null, token);
+                        PolarsWrapper.LazyFilter(scans.Rows(candidateFiles, paths: true, lineage: lineage), PolarsWrapper.CloneExpr(predicate)),
+                        [.. Updated(m.CurrentSchema, set, null), .. IcebergRowLineage.Updated(m), PolarsWrapper.Col(PlannedScans.FileColumn)]),
+                    [.. m.CurrentSchema.Fields.Select(f => PolarsWrapper.Col(f.Name)), .. IcebergRowLineage.Names(m)]);
+                List<ContentFile> updated = IcebergKernelWrite.WriteDataFiles(t, m, updatedRows, null, token, lineage: lineage);
                 written = [.. updated];
                 token.ThrowIfCancellationRequested();
                 HashSet<string> merged = new(StringComparer.Ordinal);

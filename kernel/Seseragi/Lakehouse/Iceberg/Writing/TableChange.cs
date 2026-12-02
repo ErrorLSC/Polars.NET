@@ -51,6 +51,12 @@ internal abstract record TableUpdate
     /// <summary>Removes table properties.</summary>
     public sealed record RemoveProperties(IReadOnlyList<string> Removals) : TableUpdate;
 
+    /// <summary>
+    /// Raises the table's format version (never lowers it); to 3 the table's row lineage starts (<c>next-row-id</c> 0;
+    /// the snapshots before it keep none).
+    /// </summary>
+    public sealed record UpgradeFormatVersion(int FormatVersion) : TableUpdate;
+
     /// <summary>The id that names the schema, spec or sort order added by the same change (the REST spec's <c>-1</c>).</summary>
     public const int LastAdded = -1;
 }

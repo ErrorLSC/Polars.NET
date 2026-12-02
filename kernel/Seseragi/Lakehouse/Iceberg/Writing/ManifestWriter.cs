@@ -19,11 +19,11 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 internal sealed record ManifestEntry(EntryStatus Status, long SnapshotId, long? SequenceNumber, long? FileSequenceNumber, ContentFile File);
 
 /// <summary>
-/// Writes manifests and manifest lists of format version 2 as Iceberg's Java library writes them: the same Avro
+/// Writes manifests and manifest lists of format version 2 or 3 as Iceberg's Java library writes them: the same Avro
 /// schemas (record names <c>r2</c>, <c>r102</c>, <c>r508</c>, maps as arrays of <c>k117_v118</c> records, field ids,
 /// docs), the same header (<c>schema</c>, <c>partition-spec</c>, <c>partition-spec-id</c>, <c>format-version</c>,
 /// <c>content</c>, <c>iceberg.schema</c>; a list's <c>snapshot-id</c>, <c>parent-snapshot-id</c>,
-/// <c>sequence-number</c>), deflate. Each file is created only when none is at its path.
+/// <c>sequence-number</c>, and in v3 <c>first-row-id</c>), deflate. Each file is created only when none is at its path.
 /// </summary>
 internal static class ManifestWriter
 {
@@ -31,8 +31,11 @@ internal static class ManifestWriter
 
     private static IcebergMap IdMap(int key, int value, IcebergType values) => new(key, IcebergPrimitive.Int, value, true, values);
 
-    /// <summary>The fields of a v2 manifest entry's <c>data_file</c>, around the partition tuple.</summary>
-    private static IcebergStruct DataFile(IcebergStruct partition) => new([
+    /// <summary>
+    /// The fields of a manifest entry's <c>data_file</c>, around the partition tuple: v2's, and in v3 (after the sort
+    /// order) <c>first_row_id</c>, <c>referenced_data_file</c>, <c>content_offset</c>, <c>content_size_in_bytes</c>.
+    /// </summary>
+    private static IcebergStruct DataFile(IcebergStruct partition, int formatVersion) => new([
         F(134, "content", true, IcebergPrimitive.Int, "Contents of the file: 0=data, 1=position deletes, 2=equality deletes"),
         F(100, "file_path", true, IcebergPrimitive.String, "Location URI with FS scheme"),
         F(101, "file_format", true, IcebergPrimitive.String, "File format name: avro, orc, or parquet"),
@@ -49,20 +52,34 @@ internal static class ManifestWriter
         F(132, "split_offsets", false, new IcebergList(133, true, IcebergPrimitive.Long), "Splittable offsets"),
         F(135, "equality_ids", false, new IcebergList(136, true, IcebergPrimitive.Int), "Equality comparison field IDs"),
         F(140, "sort_order_id", false, IcebergPrimitive.Int, "Sort order ID"),
+        .. formatVersion >= 3 ? (IcebergField[])[F(142, "first_row_id", false, IcebergPrimitive.Long, "The first row ID assigned to the first row in the data file")] : [],
         F(143, "referenced_data_file", false, IcebergPrimitive.String, "Fully qualified location (URI with FS scheme) of a data file that all deletes reference"),
+        .. formatVersion >= 3
+            ? (IcebergField[])
+            [
+                F(144, "content_offset", false, IcebergPrimitive.Long, "The offset in the file where the content starts"),
+                F(145, "content_size_in_bytes", false, IcebergPrimitive.Long, "The length of referenced content stored in the file"),
+            ]
+            : [],
     ]);
 
-    /// <summary>A v2 manifest entry for the partition tuple of a spec.</summary>
-    internal static IcebergStruct Entry(IcebergStruct partition) => new([
+    /// <summary>A manifest entry (format version 2 or 3) for the partition tuple of a spec.</summary>
+    internal static IcebergStruct Entry(IcebergStruct partition, int formatVersion = 2) => new([
         F(0, "status", true, IcebergPrimitive.Int),
         F(1, "snapshot_id", false, IcebergPrimitive.Long),
         F(3, "sequence_number", false, IcebergPrimitive.Long),
         F(4, "file_sequence_number", false, IcebergPrimitive.Long),
-        F(2, "data_file", true, DataFile(partition)),
+        F(2, "data_file", true, DataFile(partition, formatVersion)),
     ]);
 
-    /// <summary>A v2 manifest list's entry (<c>manifest_file</c>).</summary>
-    internal static readonly IcebergStruct ListEntry = new([
+    /// <summary>A manifest list's entry (<c>manifest_file</c>) of format version 2 or 3 (v3: <c>first_row_id</c> last).</summary>
+    internal static IcebergStruct ListEntry(int formatVersion = 2) => formatVersion >= 3 ? ListEntryV3 : ListEntryV2;
+
+    private static readonly IcebergStruct ListEntryV2 = ListFields([]);
+
+    private static readonly IcebergStruct ListEntryV3 = ListFields([F(520, "first_row_id", false, IcebergPrimitive.Long, "Starting row ID to assign to new rows in ADDED data files")]);
+
+    private static IcebergStruct ListFields(IcebergField[] later) => new([
         F(500, "manifest_path", true, IcebergPrimitive.String, "Location URI with FS scheme"),
         F(501, "manifest_length", true, IcebergPrimitive.Long, "Total file size in bytes"),
         F(502, "partition_spec_id", true, IcebergPrimitive.Int, "Spec ID used to write"),
@@ -83,6 +100,7 @@ internal static class ManifestWriter
             F(511, "upper_bound", false, IcebergPrimitive.Binary, "Partition upper bound for all files"),
         ])), "Summary for each partition"),
         F(519, "key_metadata", false, IcebergPrimitive.Binary, "Encryption key metadata blob"),
+        .. later,
     ]);
 
     /// <summary>The partition tuple of a spec over a schema: each field optional, of its transform's result type.</summary>
@@ -105,48 +123,64 @@ internal static class ManifestWriter
 
     // ------------------------------------------------------------------ writing
 
-    /// <summary>Writes a manifest of data files (or of delete files: <paramref name="content"/>); returns its length (for the manifest list).</summary>
+    /// <summary>
+    /// Writes a manifest of data files (or of delete files: <paramref name="content"/>) of format version
+    /// <paramref name="formatVersion"/> (2 or 3); returns its length (for the manifest list).
+    /// </summary>
     /// <exception cref="IcebergException">A file is at the path already.</exception>
     public static long WriteManifest(IWritableFileSystem fileSystem, string path, IcebergSchema schema, PartitionSpec spec, IReadOnlyList<ManifestEntry> entries,
-        ManifestContent content = ManifestContent.Data) =>
-        DualMode.Sync(WriteManifestAsync(fileSystem, path, schema, spec, entries, content, async: false, default));
+        ManifestContent content = ManifestContent.Data, int formatVersion = 2) =>
+        DualMode.Sync(WriteManifestAsync(fileSystem, path, schema, spec, entries, content, formatVersion, async: false, default));
 
     /// <inheritdoc cref="WriteManifest"/>
-    public static async ValueTask<long> WriteManifestAsync(IWritableFileSystem fileSystem, string path, IcebergSchema schema, PartitionSpec spec, IReadOnlyList<ManifestEntry> entries, ManifestContent content, bool async, CancellationToken cancellationToken)
+    public static async ValueTask<long> WriteManifestAsync(IWritableFileSystem fileSystem, string path, IcebergSchema schema, PartitionSpec spec, IReadOnlyList<ManifestEntry> entries,
+        ManifestContent content, int formatVersion, bool async, CancellationToken cancellationToken)
     {
         IcebergStruct partition = PartitionType(spec, schema);
-        IcebergStruct entry = Entry(partition);
+        IcebergStruct entry = Entry(partition, formatVersion);
         Dictionary<string, byte[]> header = new(StringComparer.Ordinal)
         {
             ["schema"] = Json(w => MetadataJson.WriteSchema(w, schema)),
             ["partition-spec"] = Json(w => MetadataJson.WriteSpecFields(w, spec.Fields)),
             ["partition-spec-id"] = Ascii(spec.SpecId),
-            ["format-version"] = "2"u8.ToArray(),
+            ["format-version"] = Ascii(Version(formatVersion)),
             ["content"] = content == ManifestContent.Data ? "data"u8.ToArray() : "deletes"u8.ToArray(),
             ["iceberg.schema"] = Json(w => MetadataJson.WriteSchema(w, new IcebergSchema(0, entry, []))),
         };
-        return await WriteAsync(fileSystem, path, entry, "manifest_entry", header, root => AppendEntries(root, partition, entries), entries.Count, async, cancellationToken).ConfigureAwait(false);
+        return await WriteAsync(fileSystem, path, entry, "manifest_entry", header, root => AppendEntries(root, partition, entries, formatVersion), entries.Count, async, cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>Writes a manifest list of a snapshot; returns its length.</summary>
+    /// <summary>
+    /// Writes a manifest list of a snapshot of format version <paramref name="formatVersion"/> (2 or 3: its
+    /// <paramref name="firstRowId"/> in the header, each manifest's first row id); returns its length.
+    /// </summary>
     /// <exception cref="IcebergException">A file is at the path already.</exception>
     public static long WriteList(IWritableFileSystem fileSystem, string path, long snapshotId, long? parentSnapshotId, long sequenceNumber,
-        IReadOnlyList<ManifestFile> manifests) =>
-        DualMode.Sync(WriteListAsync(fileSystem, path, snapshotId, parentSnapshotId, sequenceNumber, manifests, async: false, default));
+        IReadOnlyList<ManifestFile> manifests, int formatVersion = 2, long? firstRowId = null) =>
+        DualMode.Sync(WriteListAsync(fileSystem, path, snapshotId, parentSnapshotId, sequenceNumber, manifests, formatVersion, firstRowId, async: false, default));
 
     /// <inheritdoc cref="WriteList"/>
-    public static async ValueTask<long> WriteListAsync(IWritableFileSystem fileSystem, string path, long snapshotId, long? parentSnapshotId, long sequenceNumber, IReadOnlyList<ManifestFile> manifests, bool async, CancellationToken cancellationToken)
+    public static async ValueTask<long> WriteListAsync(IWritableFileSystem fileSystem, string path, long snapshotId, long? parentSnapshotId, long sequenceNumber,
+        IReadOnlyList<ManifestFile> manifests, int formatVersion, long? firstRowId, bool async, CancellationToken cancellationToken)
     {
+        IcebergStruct type = ListEntry(Version(formatVersion));
         Dictionary<string, byte[]> header = new(StringComparer.Ordinal)
         {
             ["snapshot-id"] = Ascii(snapshotId),
             ["sequence-number"] = Ascii(sequenceNumber),
-            ["format-version"] = "2"u8.ToArray(),
-            ["iceberg.schema"] = Json(w => MetadataJson.WriteSchema(w, new IcebergSchema(0, ListEntry, []))),
+            ["format-version"] = Ascii(Version(formatVersion)),
+            ["iceberg.schema"] = Json(w => MetadataJson.WriteSchema(w, new IcebergSchema(0, type, []))),
         };
         if (parentSnapshotId is long parent) header["parent-snapshot-id"] = Ascii(parent);
-        return await WriteAsync(fileSystem, path, ListEntry, "manifest_file", header, root => AppendManifests(root, manifests), manifests.Count, async, cancellationToken).ConfigureAwait(false);
+        if (formatVersion >= 3)
+            header["first-row-id"] = Ascii(firstRowId ?? throw new ArgumentException("A manifest list of format version 3 names its snapshot's first row id.", nameof(firstRowId)));
+        return await WriteAsync(fileSystem, path, type, "manifest_file", header, root => AppendManifests(root, manifests, formatVersion), manifests.Count, async, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>A format version this writer writes manifests of.</summary>
+    private static int Version(int formatVersion) => formatVersion is 2 or 3
+        ? formatVersion
+        : throw new ArgumentOutOfRangeException(nameof(formatVersion), formatVersion, "Manifests are written in format version 2 or 3.");
 
     private static async ValueTask<long> WriteAsync(IWritableFileSystem fileSystem, string path, IcebergStruct type, string recordName, Dictionary<string, byte[]> header, Action<NativeStructBuilder> fill, int rows, bool async, CancellationToken cancellationToken)
     {
@@ -171,8 +205,9 @@ internal static class ManifestWriter
         return length;
     }
 
-    private static void AppendEntries(NativeStructBuilder root, IcebergStruct partition, IReadOnlyList<ManifestEntry> entries)
+    private static void AppendEntries(NativeStructBuilder root, IcebergStruct partition, IReadOnlyList<ManifestEntry> entries, int formatVersion)
     {
+        bool v3 = formatVersion >= 3;
         NativeColumnBuilder[] c = root.Children;
         var data = (NativeStructBuilder)c[4];
         NativeColumnBuilder[] d = data.Children;
@@ -207,13 +242,24 @@ internal static class ManifestWriter
             List(d[13], file.SplitOffsets, Long);
             List(d[14], file.EqualityIds, static (b, v) => Int(b, v));
             Int(d[15], file.SortOrderId);
-            Text(d[16], file.ReferencedDataFile);
+            if (v3)
+            {
+                // A data file added inherits its first row id from the manifest (null); one carried on writes its own.
+                Long(d[16], file.Content == FileContent.Data && e.Status != EntryStatus.Added ? file.FirstRowId : null);
+                Text(d[17], file.ReferencedDataFile);
+                Long(d[18], file.ContentOffset);
+                Long(d[19], file.ContentSizeInBytes);
+            }
+            else
+            {
+                Text(d[16], file.ReferencedDataFile);
+            }
             data.EndStruct();
             root.EndStruct();
         }
     }
 
-    private static void AppendManifests(NativeStructBuilder root, IReadOnlyList<ManifestFile> manifests)
+    private static void AppendManifests(NativeStructBuilder root, IReadOnlyList<ManifestFile> manifests, int formatVersion)
     {
         NativeColumnBuilder[] c = root.Children;
         foreach (ManifestFile m in manifests)
@@ -250,6 +296,7 @@ internal static class ManifestWriter
                 partitions.AppendNull();
             }
             Bytes(c[14], m.KeyMetadata);
+            if (formatVersion >= 3) Long(c[15], m.FirstRowId);
             root.EndStruct();
         }
     }

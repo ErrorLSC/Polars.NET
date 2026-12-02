@@ -239,19 +239,24 @@ public class IcebergCompactionTests
     }
 
     [IcebergSparkFact]
-    public void Tables_of_format_versions_1_and_3_are_refused()
+    public void Tables_of_format_version_1_are_refused_and_those_of_3_compacted_with_their_rows_lineage()
     {
         using var wh = new Warehouse();
         wh.Spark([.. ((int[])[1, 3]).SelectMany(v => (string[])[
             $"CREATE TABLE local.db.v{v} (id bigint) USING iceberg TBLPROPERTIES ('format-version'='{v}')",
             .. Enumerable.Range(0, 5).Select(i => $"INSERT INTO local.db.v{v} VALUES ({i})")])]);
-        foreach (int v in (int[])[1, 3])
-        {
-            string[] files = [.. Directory.EnumerateFiles(wh.Table($"v{v}"), "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal)];
-            Assert.Contains($"format version {v}", Assert.Throws<IcebergException>(() => Polars.CSharp.Iceberg.RewriteDataFiles(wh.Table($"v{v}"))).Message);
-            Assert.Contains($"format version {v}", Assert.Throws<IcebergException>(() => Polars.CSharp.Iceberg.RewriteManifests(wh.Table($"v{v}"))).Message);
-            Assert.Equal(files, Directory.EnumerateFiles(wh.Table($"v{v}"), "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal));
-        }
+        string[] files = [.. Directory.EnumerateFiles(wh.Table("v1"), "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal)];
+        Assert.Contains("format version 1", Assert.Throws<IcebergException>(() => Polars.CSharp.Iceberg.RewriteDataFiles(wh.Table("v1"))).Message);
+        Assert.Contains("format version 1", Assert.Throws<IcebergException>(() => Polars.CSharp.Iceberg.RewriteManifests(wh.Table("v1"))).Message);
+        Assert.Equal(files, Directory.EnumerateFiles(wh.Table("v1"), "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal));
+
+        // Version 3: the rows keep their ids and sequence numbers, as Spark reads them before and after.
+        string Lineage() => string.Join(" ", wh.Spark("Q:SELECT concat_ws(':', CAST(id AS STRING), CAST(_row_id AS STRING), CAST(_last_updated_sequence_number AS STRING)) FROM local.db.v3 ORDER BY id")[0]);
+        string before = Lineage();
+        Polars.CSharp.Iceberg.RewriteDataFiles(wh.Table("v3"));
+        Polars.CSharp.Iceberg.RewriteManifests(wh.Table("v3"));
+        Assert.Equal(["replace", "replace"], Metadata(wh.Table("v3")).Snapshots.OrderBy(static s => s.SequenceNumber).TakeLast(2).Select(static s => s.Operation));
+        Assert.Equal(before, Lineage());
     }
 
     [IcebergSparkFact]

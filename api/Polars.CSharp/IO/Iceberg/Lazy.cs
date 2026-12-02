@@ -23,6 +23,7 @@ public partial class LazyFrame : IDisposable
     /// <param name="asOf">Read the snapshot that was current at this time; null for the current one.</param>
     /// <param name="includePathColumn">Adds a last column of this name holding each row's data file, as the table's
     /// manifests name it (Spark's <c>_file</c>).</param>
+    /// <param name="includeRowLineage">Adds the row lineage columns <c>_row_id</c> and <c>_last_updated_sequence_number</c> after the table's columns (before the path column), as Spark's metadata columns of those names: each row's id, and the sequence number of the commit that last changed it (tables of format version 3; refused for earlier ones).</param>
     /// <param name="cloudOptions">Options for cloud storage authentication (AWS S3, Azure, GCP, etc).</param>
     /// <returns>A new LazyFrame.</returns>
     /// <exception cref="ArgumentException">More than one of <paramref name="snapshotId"/>, <paramref name="reference"/> and <paramref name="asOf"/> is given.</exception>
@@ -30,10 +31,10 @@ public partial class LazyFrame : IDisposable
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table cannot be read (a snapshot it lacks, a
     /// file it cannot read), when the frame is made or when it runs.</exception>
     public static LazyFrame ScanIceberg(string location, long? snapshotId = null, string? reference = null, DateTimeOffset? asOf = null,
-        string? includePathColumn = null, CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(ScanIcebergCore(location, snapshotId, reference, asOf, includePathColumn, cloudOptions, async: false, default));
+        string? includePathColumn = null, bool includeRowLineage = false, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(ScanIcebergCore(location, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="ScanIceberg(string, long?, string?, DateTimeOffset?, string?, CloudOptions?)"/>
+    /// <inheritdoc cref="ScanIceberg(string, long?, string?, DateTimeOffset?, string?, bool, CloudOptions?)"/>
     /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files
     /// (<c>…/metadata/v3.metadata.json</c>, as a catalog names it). For a directory the current metadata is found as
     /// Iceberg's Hadoop tables find it: <c>metadata/version-hint.text</c>, else the highest <c>vN.metadata.json</c>.</param>
@@ -43,19 +44,20 @@ public partial class LazyFrame : IDisposable
     /// <param name="asOf">Read the snapshot that was current at this time; null for the current one.</param>
     /// <param name="includePathColumn">Adds a last column of this name holding each row's data file, as the table's
     /// manifests name it (Spark's <c>_file</c>).</param>
+    /// <param name="includeRowLineage">Adds the row lineage columns <c>_row_id</c> and <c>_last_updated_sequence_number</c> after the table's columns (before the path column), as Spark's metadata columns of those names: each row's id, and the sequence number of the commit that last changed it (tables of format version 3; refused for earlier ones).</param>
     /// <param name="cloudOptions">Options for cloud storage authentication (AWS S3, Azure, GCP, etc).</param>
     /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
     public static Task<LazyFrame> ScanIcebergAsync(string location, long? snapshotId = null, string? reference = null, DateTimeOffset? asOf = null,
-        string? includePathColumn = null, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
-        ScanIcebergCore(location, snapshotId, reference, asOf, includePathColumn, cloudOptions, async: true, cancellationToken).AsTask();
+        string? includePathColumn = null, bool includeRowLineage = false, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        ScanIcebergCore(location, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions, async: true, cancellationToken).AsTask();
 
     internal static async ValueTask<LazyFrame> ScanIcebergCore(string location, long? snapshotId, string? reference, DateTimeOffset? asOf,
-        string? includePathColumn, CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken) =>
+        string? includePathColumn, bool includeRowLineage, CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken) =>
         new(await IcebergKernelScan.ScanAsync(location, snapshotId, reference, asOf, includePathColumn, CloudOptions.ToCloudArgs(cloudOptions),
-            async, cancellationToken).ConfigureAwait(false));
+            async, cancellationToken, includeRowLineage: includeRowLineage).ConfigureAwait(false));
 
     /// <summary>
-    /// Writes the rows to an Apache Iceberg table at a path (format version 2, as Iceberg's Hadoop catalog keeps it:
+    /// Writes the rows to an Apache Iceberg table at a path (format version 2, or 3 with the property format-version 3, as Iceberg's Hadoop catalog keeps it:
     /// <c>metadata/vN.metadata.json</c> and <c>version-hint.text</c>) with Polars.NET's own Iceberg kernel, as one
     /// snapshot; a table that is not there is created from the rows' columns (see <see cref="Iceberg.CreateTable"/>).
     /// The rows are matched to the table's columns by name: a column the rows lack is written null (refused for a
@@ -90,7 +92,7 @@ public partial class LazyFrame : IDisposable
     /// a write that would make the table is refused with one (a table is made on <c>main</c>).</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is there (with
-    /// <see cref="IcebergSaveMode.ErrorIfExists"/>), is not one this writer writes (format version 1 or 3, a catalog's
+    /// <see cref="IcebergSaveMode.ErrorIfExists"/>), is not one this writer writes (format version 1, a catalog's
     /// table), the rows do not fit its columns (or do not match <paramref name="overwriteWhere"/>), or the commit failed.</exception>
     /// <exception cref="ArgumentException"><paramref name="overwriteWhere"/> is given with another mode than Overwrite.</exception>
     public void SinkIceberg(string location, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,

@@ -314,30 +314,51 @@ internal sealed class TableScan
     /// <c>initial-default</c> or null; with <paramref name="pathColumn"/>, a last string column of that name holding
     /// each row's data file path as the manifests name it (Spark's <c>_file</c>), which <see cref="DatasetFiles"/> gives;
     /// with <paramref name="rowIndexColumn"/>, a last Int64 column of each row's position in its data file (Iceberg's
-    /// <c>_pos</c>: rows deleted before it counted).
+    /// <c>_pos</c>: rows deleted before it counted). With <paramref name="rowLineage"/>, the row lineage columns as the
+    /// data files hold them (after the table's columns) and each file's lineage constants (after the path column; see
+    /// <see cref="RowLineage"/>), which <see cref="FileValues"/> gives.
     /// </summary>
     /// <exception cref="IcebergException">The table has a column named <paramref name="pathColumn"/> or <paramref name="rowIndexColumn"/>.</exception>
-    public ParquetDatasetOptions DatasetOptions(IFileStore? store, string? pathColumn = null, string? rowIndexColumn = null) => new()
+    public ParquetDatasetOptions DatasetOptions(IFileStore? store, string? pathColumn = null, string? rowIndexColumn = null, bool rowLineage = false)
     {
-        Store = store,
-        Schema = ArrowSchema,
-        FieldMatching = ParquetFieldMatching.ByFieldId,
-        NameMapping = Metadata.Properties.TryGetValue("schema.name-mapping.default", out string? mapping) ? NameMapping.Parse(mapping) : null,
-        AllowMissingColumns = true,
-        Defaults = IcebergDefaults.Initial(Schema),
-        Partitioning = HivePartitioning.Off,
-        PartitionSchema = pathColumn is null ? null : new Apache.Arrow.Schema([new Apache.Arrow.Field(CheckPathColumn(pathColumn), Apache.Arrow.Types.StringType.Default, nullable: false)], null),
-        FileRowIndexColumn = rowIndexColumn is null ? null : CheckPathColumn(rowIndexColumn),
-    };
+        List<Apache.Arrow.Field> constants = [];
+        if (pathColumn is not null) constants.Add(new Apache.Arrow.Field(CheckPathColumn(pathColumn), Apache.Arrow.Types.StringType.Default, nullable: false));
+        if (rowLineage) constants.AddRange(RowLineage.ConstantFields);
+        return new()
+        {
+            Store = store,
+            Schema = rowLineage ? new Apache.Arrow.Schema([.. ArrowSchema.FieldsList, .. RowLineage.FileFields], null) : ArrowSchema,
+            FieldMatching = ParquetFieldMatching.ByFieldId,
+            NameMapping = Metadata.Properties.TryGetValue("schema.name-mapping.default", out string? mapping) ? NameMapping.Parse(mapping) : null,
+            AllowMissingColumns = true,
+            Defaults = IcebergDefaults.Initial(Schema),
+            Partitioning = HivePartitioning.Off,
+            PartitionSchema = constants.Count == 0 ? null : new Apache.Arrow.Schema(constants, null),
+            FileRowIndexColumn = rowIndexColumn is null ? null : CheckPathColumn(rowIndexColumn),
+        };
+    }
+
+    /// <summary>
+    /// A data file's values of the dataset's constant columns (<see cref="DatasetOptions"/>): its path as the manifests
+    /// name it in <paramref name="pathColumn"/>, its lineage constants with <paramref name="rowLineage"/>; null for none.
+    /// </summary>
+    public static Dictionary<string, object?>? FileValues(ContentFile file, string? pathColumn, bool rowLineage)
+    {
+        if (pathColumn is null && !rowLineage) return null;
+        Dictionary<string, object?> values = new(StringComparer.Ordinal);
+        if (pathColumn is not null) values[pathColumn] = file.FilePath;
+        if (rowLineage) RowLineage.Constants(values, file);
+        return values;
+    }
 
     /// <summary>
     /// The dataset options the Avro data files are read with: as <see cref="DatasetOptions"/>'s, for Avro datasets, the
     /// strings and binaries in the layout the Parquet ones are read in (views), so that both give batches of one schema.
     /// </summary>
     /// <exception cref="IcebergException">The table has a column named <paramref name="pathColumn"/>.</exception>
-    public AvroDatasetOptions AvroDatasetOptions(IFileStore? store, string? pathColumn = null, string? rowIndexColumn = null)
+    public AvroDatasetOptions AvroDatasetOptions(IFileStore? store, string? pathColumn = null, string? rowIndexColumn = null, bool rowLineage = false)
     {
-        ParquetDatasetOptions parquet = DatasetOptions(store, pathColumn, rowIndexColumn);
+        ParquetDatasetOptions parquet = DatasetOptions(store, pathColumn, rowIndexColumn, rowLineage);
         return new()
         {
             Store = parquet.Store,
@@ -377,9 +398,10 @@ internal sealed class TableScan
     /// first asked for, see <see cref="ScanFiles"/>): delete files are read from the data files' store
     /// <paramref name="store"/> (null: the local file system), at the paths <paramref name="resolve"/> gives. With
     /// <paramref name="pathColumn"/> (as given to <see cref="DatasetOptions"/>), each file's path as the manifests name
-    /// it. Dispose the result after the reads.
+    /// it; with <paramref name="rowLineage"/>, its lineage constants (<see cref="FileValues"/>). Dispose the result after the reads.
     /// </summary>
-    public ScanFiles DatasetFiles(IFileStore? store, Func<string, string> resolve, string? pathColumn = null) => new(this, store, resolve, pathColumn);
+    public ScanFiles DatasetFiles(IFileStore? store, Func<string, string> resolve, string? pathColumn = null, bool rowLineage = false) =>
+        new(this, store, resolve, pathColumn, rowLineage);
 }
 
 /// <summary>
@@ -394,6 +416,7 @@ internal sealed class ScanFiles : IDisposable
     private readonly TableScan _scan;
     private readonly Func<string, string> _resolve;
     private readonly string? _pathColumn;
+    private readonly bool _rowLineage;
     private readonly PositionDeletes _positions;
     private readonly EqualityDeletes _equality;
     // By data file (the entries a scan reads once, kept): runs that plan again find the files made before. A data file
@@ -401,11 +424,12 @@ internal sealed class ScanFiles : IDisposable
     private readonly Dictionary<ContentFile, DatasetFile> _files = new(ReferenceEqualityComparer.Instance);
     private bool _disposed;
 
-    internal ScanFiles(TableScan scan, IFileStore? store, Func<string, string> resolve, string? pathColumn)
+    internal ScanFiles(TableScan scan, IFileStore? store, Func<string, string> resolve, string? pathColumn, bool rowLineage)
     {
         _scan = scan;
         _resolve = resolve;
         _pathColumn = pathColumn;
+        _rowLineage = rowLineage;
         _positions = new PositionDeletes(store, resolve);
         _equality = new EqualityDeletes(scan, store, resolve);
     }
@@ -438,7 +462,7 @@ internal sealed class ScanFiles : IDisposable
         ContentFile file = task.File;
         TableScan.CheckDataFormat(file);
         List<ColumnDefault> identity = IcebergDefaults.Identity(file, _scan.Metadata.Spec(file.SpecId), _scan.Schema);
-        Dictionary<string, object?>? path = _pathColumn is null ? null : new(StringComparer.Ordinal) { [_pathColumn] = file.FilePath };
+        Dictionary<string, object?>? path = TableScan.FileValues(file, _pathColumn, _rowLineage);
         Sazanami.Rows.RowRanges? kept = _positions.Kept(task);
         IReadOnlyList<ColumnDefault>? defaults = identity.Count > 0 ? identity : null;
         return TableScan.IsAvro(file)

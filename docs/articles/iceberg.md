@@ -5,7 +5,7 @@
 **Polars.NET reads and writes Iceberg tables in managed code** (the Seseragi kernel), with no JVM and no Python: it plans each scan from the metadata and manifests, reads the data files with its own Parquet and Avro readers, and writes data files, manifests and metadata itself. Its behaviour is checked against Apache Spark 4.1 with Iceberg 1.12 and against pyiceberg 0.12 in both directions: tables either one writes, the other reads and writes. Tables are read from a path (as Iceberg's Hadoop tables keep them) or through a catalog that serves the [Iceberg REST catalog API](#_10-rest-catalogs).
 
 * **Reading** (format versions 1 to 3): Parquet and Avro data files (a table may have both), columns matched by field id (through the table's name mapping for files written without ids), schema evolution, position deletes, deletion vectors and equality deletes applied (a key below a struct is null where the struct is, as the spec says), a column a file lacks read as its initial default.
-* **Writing** (format version 2): appends, overwrites (whole table, by a predicate, by partition), deletes, updates and merges (copy-on-write, or merge-on-read with position delete files), each one snapshot, with the partition transforms of the spec and the column metrics readers prune by; schema, partition spec and property changes (`ALTER TABLE`), and writes and merges that evolve the schema; branches and tags (made, moved, dropped, rollbacks), and writes to a branch.
+* **Writing** (format versions 2 and 3): appends, overwrites (whole table, by a predicate, by partition), deletes, updates and merges (copy-on-write, or merge-on-read with position delete files in version 2 and deletion vectors in version 3), each one snapshot, with row lineage in version 3 ([Format version 3](#format-version-3-row-lineage-and-deletion-vectors)), with the partition transforms of the spec and the column metrics readers prune by; schema, partition spec and property changes (`ALTER TABLE`), and writes and merges that evolve the schema; branches and tags (made, moved, dropped, rollbacks), and writes to a branch.
 
 ---
 
@@ -163,6 +163,60 @@ let high = sql.Execute("""SELECT "Id", "Value" FROM readings WHERE "Value" > 13"
 :::
 
 `includePathColumn` adds a last column holding each row's data file, as the table's manifests name it (Spark's `_file`).
+
+### Format version 3: row lineage and deletion vectors
+
+Tables are made in format version 2 unless their properties say `format-version` `3` (as Spark's are); `IcebergChange.UpgradeFormatVersion(3)` upgrades a table in place, rewriting no data (a format version is never lowered). A version 3 table keeps **row lineage**: every snapshot assigns ids to the rows it adds, as Iceberg's Java library does, and `includeRowLineage` reads them as two more columns after the table's, `_row_id` and `_last_updated_sequence_number` (the sequence number of the commit that last changed the row; Spark's metadata columns of those names). A row keeps its id through updates, merges, copy-on-write rewrites and compaction; rows of snapshots made before an upgrade have none (null) until a later commit. Its merge-on-read deletes are **deletion vectors**: one Puffin file per commit, one vector per data file holding every row deleted in it.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+using static Polars.CSharp.Polars;
+
+var df = DataFrame.From<Order>([new(1, "open"), new(2, "open"), new(3, "open")]);
+df.WriteIceberg("./lake/orders", properties: new Dictionary<string, string>
+{
+    ["format-version"] = "3",
+    ["write.delete.mode"] = "merge-on-read",
+    ["write.update.mode"] = "merge-on-read",
+});
+
+Iceberg.Update("./lake/orders", Col("Id") == 2, new Dictionary<string, Expr> { ["Status"] = Lit("shipped") });
+Iceberg.Delete("./lake/orders", Col("Id") == 3); // a deletion vector
+
+// Row 2 keeps its _row_id; its _last_updated_sequence_number is the update's
+using var lineage = DataFrame.ReadIceberg("./lake/orders", includeRowLineage: true);
+
+// An older table: upgraded in place, row ids from its next commit on
+Iceberg.AlterTable("./lake/readings", [IcebergChange.UpgradeFormatVersion(3)]);
+
+record Order(long Id, string Status);
+```
+
+```fsharp [F#]
+open Polars.FSharp
+
+type Order = { Id: int64; Status: string }
+
+let df = DataFrame.ofRecords [ { Id = 1L; Status = "open" }; { Id = 2L; Status = "open" }; { Id = 3L; Status = "open" } ]
+df.WriteIceberg(
+    "./lake/orders",
+    properties = Map [ ("format-version", "3"); ("write.delete.mode", "merge-on-read"); ("write.update.mode", "merge-on-read") ])
+
+Iceberg.Update("./lake/orders", Map [ ("Status", pl.lit "shipped") ], predicate = (pl.col "Id" .== pl.lit 2L))
+Iceberg.Delete("./lake/orders", pl.col "Id" .== pl.lit 3L) // a deletion vector
+
+// Row 2 keeps its _row_id; its _last_updated_sequence_number is the update's
+let lineage = DataFrame.ReadIceberg("./lake/orders", includeRowLineage = true)
+
+// An older table: upgraded in place, row ids from its next commit on
+Iceberg.AlterTable("./lake/readings", [ IcebergChange.UpgradeFormatVersion 3 ])
+```
+
+:::
+
+The other version 3 additions to the spec (nanosecond timestamps, variant and geospatial types, column write defaults, multi-argument transforms, encryption) are not written yet: such columns are refused with a message that names them.
 
 ---
 

@@ -123,7 +123,8 @@ internal static class IcebergCopyOnWrite
                 Found found = scans is null ? Found.None : Find(scans, predicate);
                 if (found.Whole.Count + found.Partial.Count == 0 && added.Count == 0 && schemaChange is null) return null;
                 token.ThrowIfCancellationRequested();
-                if (found.Partial.Count > 0) rewritten = IcebergKernelWrite.WriteDataFiles(t, m, KeptRows(scans!, found.Partial, predicate), null, token);
+                if (found.Partial.Count > 0)
+                    rewritten = IcebergKernelWrite.WriteDataFiles(t, m, KeptRows(scans!, found.Partial, predicate), null, token, lineage: IcebergRowLineage.Kept(m));
                 HashSet<string> removed = [.. found.Whole.Concat(found.Partial).Select(f => f.FilePath)];
                 IsolationLevel isolation = Isolation.Of(m.Properties, "delete");
                 return overwrite || rewritten.Count > 0 || added.Count > 0
@@ -144,7 +145,11 @@ internal static class IcebergCopyOnWrite
         }
     }
 
-    /// <summary>The rows of <paramref name="files"/> (deletes applied) that the predicate does not match; <paramref name="predicate"/> not consumed.</summary>
+    /// <summary>
+    /// The rows of <paramref name="files"/> (deletes applied) that the predicate does not match, with their row lineage
+    /// (carried as they are) when the table keeps it; <paramref name="predicate"/> not consumed.
+    /// </summary>
     private static LazyFrameHandle KeptRows(PlannedScans scans, IEnumerable<ContentFile> files, ExprHandle predicate) =>
-        PolarsWrapper.LazyFilter(scans.Rows(files.Select(f => f.FilePath).ToHashSet(StringComparer.Ordinal)), IcebergRowLevel.Kept(predicate));
+        PolarsWrapper.LazyFilter(scans.Rows(files.Select(f => f.FilePath).ToHashSet(StringComparer.Ordinal), lineage: IcebergRowLineage.Kept(scans.Metadata)),
+            IcebergRowLevel.Kept(predicate));
 }

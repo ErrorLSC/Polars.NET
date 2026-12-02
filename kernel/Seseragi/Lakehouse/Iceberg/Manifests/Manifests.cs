@@ -45,7 +45,8 @@ internal readonly record struct IcebergDecimal(Int128 Unscaled, int Scale);
 
 /// <summary>
 /// A file a manifest lists (data or deletes) with its entry's status and sequence numbers (inherited from the
-/// manifest when the entry leaves them null). Partition values are by the manifest's spec, in field order: bool,
+/// manifest when the entry leaves them null) and first row id (a live data file's inherited from the manifest's).
+/// Partition values are by the manifest's spec, in field order: bool,
 /// int (also dates, years, months, days, hours, buckets), long (times, timestamps), float, double, string, byte[]
 /// (binary, fixed, uuid), <see cref="IcebergDecimal"/>; null for a null value.
 /// </summary>
@@ -80,9 +81,9 @@ internal sealed record ContentFile
 /// <summary>
 /// Reads manifest lists and manifests (Avro) by their writers' schemas, fields found by id, so that every format
 /// version reads alike: fields a version lacks take their defaults (v1: content data, sequence numbers 0). An entry's
-/// null data or file sequence number inherits the manifest's; a data file's null first row id inherits the
-/// manifest's plus the rows of the data files before it in the manifest that inherit too (the spec's "Sequence Number
-/// Inheritance" and "First Row ID Inheritance").
+/// null data or file sequence number inherits the manifest's; a live data file's null first row id inherits the
+/// manifest's plus the rows of the live data files before it in the manifest that inherit too (the spec's "Sequence
+/// Number Inheritance" and "First Row ID Inheritance"; a deleted entry takes none, as Java's reader assigns them).
 /// </summary>
 internal static class ManifestReader
 {
@@ -172,7 +173,8 @@ internal static class ManifestReader
                     var fileContent = (FileContent)(Long(content, r) ?? 0);
                     long recordCount = Long(records, r) ?? 0;
                     long? rowId = Long(firstRow, r);
-                    if (rowId is null && fileContent == FileContent.Data && manifest.FirstRowId is long first)
+                    // A deleted entry takes no ids (Java's reader skips it; the list assigned ids to live rows only).
+                    if (rowId is null && fileContent == FileContent.Data && entryStatus != EntryStatus.Deleted && manifest.FirstRowId is long first)
                     {
                         rowId = first + inheritedRows;
                         inheritedRows += recordCount;

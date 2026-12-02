@@ -90,7 +90,7 @@ internal static class PathTables
     /// <param name="fileSystem">The table's storage.</param>
     /// <param name="location">Where the table was opened (its location in the metadata must be this one).</param>
     /// <param name="anyFormatVersion">Whether a table of any format version this kernel reads is loaded (for commits that
-    /// change only what every version holds alike: snapshots removed, refs); else version 2 only.</param>
+    /// change only what every version holds alike: snapshots removed, refs); else versions 2 and 3 only.</param>
     /// <param name="async">Whether to run asynchronously.</param>
     /// <param name="cancellationToken">Cancels the load.</param>
     public static async ValueTask<PathTable?> LoadAsync(IFileSystem fileSystem, string location, bool anyFormatVersion, bool async, CancellationToken cancellationToken)
@@ -105,12 +105,12 @@ internal static class PathTables
         {
             return null;
         }
-        if (metadata.FormatVersion != MetadataJson.FormatVersion && !anyFormatVersion)
+        if (metadata.FormatVersion is not (2 or 3) && !anyFormatVersion)
             throw new IcebergException(metadata.FormatVersion < MetadataJson.FormatVersion
-                ? $"The table at {location} is of format version {metadata.FormatVersion}; this writer writes version 2 tables only. Upgrade it in "
-                  + "place first (set its property format-version to 2, as Spark's ALTER TABLE ... SET TBLPROPERTIES ('format-version'='2') does: "
+                ? $"The table at {location} is of format version {metadata.FormatVersion}; this writer writes version 2 and 3 tables. Upgrade it in "
+                  + "place first (set its property format-version to 2 or 3, as Spark's ALTER TABLE ... SET TBLPROPERTIES ('format-version'='2') does: "
                   + "it rewrites no data, and cannot be undone)."
-                : $"The table at {location} is of format version {metadata.FormatVersion}; this writer writes version 2 tables only.");
+                : $"The table at {location} is of format version {metadata.FormatVersion}; this writer writes version 2 and 3 tables.");
         int version = MetadataFiles.Version(path[(path.LastIndexOf('/') + 1)..])
             ?? throw new IcebergException($"The current metadata file of the table at {location} is '{path}', which a catalog names: write the table "
                                           + "through its catalog, not at its path.");

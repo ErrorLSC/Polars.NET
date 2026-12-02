@@ -8,16 +8,17 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
     /// <summary>
     /// Read an Apache Iceberg table into a new DataFrame.
     /// </summary>
-    /// <inheritdoc cref="LazyFrame.ScanIceberg(string, long?, string?, DateTimeOffset?, string?, CloudOptions?)"/>
+    /// <inheritdoc cref="LazyFrame.ScanIceberg(string, long?, string?, DateTimeOffset?, string?, bool, CloudOptions?)"/>
     public static DataFrame ReadIceberg(
         string location,
         long? snapshotId = null,
         string? reference = null,
         DateTimeOffset? asOf = null,
         string? includePathColumn = null,
+        bool includeRowLineage = false,
         CloudOptions? cloudOptions = null)
     {
-        using var lf = LazyFrame.ScanIceberg(location, snapshotId, reference, asOf, includePathColumn, cloudOptions);
+        using var lf = LazyFrame.ScanIceberg(location, snapshotId, reference, asOf, includePathColumn, includeRowLineage, cloudOptions);
         return lf.CollectEagerRead();
     }
 

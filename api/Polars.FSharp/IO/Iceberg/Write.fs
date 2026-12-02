@@ -8,7 +8,7 @@ open Polars.NET.Core.Iceberg
 module IcebergWrite =
     type LazyFrame with
         /// <summary>
-        /// Writes the rows to an Apache Iceberg table at a path (format version 2, as Iceberg's Hadoop catalog keeps it:
+        /// Writes the rows to an Apache Iceberg table at a path (format version 2, or 3 with the property format-version 3, as Iceberg's Hadoop catalog keeps it:
         /// <c>metadata/vN.metadata.json</c> and <c>version-hint.text</c>) with Polars.NET's own Iceberg kernel, as one
         /// snapshot; a table that is not there is created from the rows' columns (see Iceberg.CreateTable).
         /// The rows are matched to the table's columns by name: a column the rows lack is written null (refused for a
@@ -45,7 +45,7 @@ module IcebergWrite =
                 ?properties = properties, ?canEvolve = canEvolve, ?branch = branch, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
         /// <summary>
-        /// Writes the rows to an Apache Iceberg table at a path (format version 2, as Iceberg's Hadoop catalog keeps it:
+        /// Writes the rows to an Apache Iceberg table at a path (format version 2, or 3 with the property format-version 3, as Iceberg's Hadoop catalog keeps it:
         /// <c>metadata/vN.metadata.json</c> and <c>version-hint.text</c>) with Polars.NET's own Iceberg kernel, as one
         /// snapshot; a table that is not there is created from the rows' columns (see Iceberg.CreateTable).
         /// The rows are matched to the table's columns by name: a column the rows lack is written null (refused for a

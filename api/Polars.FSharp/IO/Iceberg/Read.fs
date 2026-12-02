@@ -26,12 +26,13 @@ module IcebergRead =
         /// <param name="asOf">Read the snapshot that was current at this time.</param>
         /// <param name="includePathColumn">Adds a last column of this name holding each row's data file, as the table's
         /// manifests name it (Spark's <c>_file</c>).</param>
+        /// <param name="includeRowLineage">Adds the row lineage columns <c>_row_id</c> and <c>_last_updated_sequence_number</c> after the table's columns (before the path column), as Spark's metadata columns of those names: each row's id, and the sequence number of the commit that last changed it (tables of format version 3; refused for earlier ones).</param>
         /// <param name="cloudOptions">Options for cloud storage authentication (AWS S3, Azure, GCP, etc).</param>
         /// <returns>A new LazyFrame.</returns>
         static member ScanIceberg(location: string, ?snapshotId: int64, ?reference: string, ?asOf: DateTimeOffset, ?includePathColumn: string,
-            ?cloudOptions: CloudOptions) : LazyFrame =
+            ?includeRowLineage: bool, ?cloudOptions: CloudOptions) : LazyFrame =
             LazyFrame.ScanIcebergCore(false, CancellationToken.None, location, ?snapshotId = snapshotId, ?reference = reference, ?asOf = asOf,
-                ?includePathColumn = includePathColumn, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+                ?includePathColumn = includePathColumn, ?includeRowLineage = includeRowLineage, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
         /// <summary>
         /// Create a LazyFrame by scanning an Apache Iceberg table (format versions 1 to 3), read by Polars.NET's own
@@ -51,16 +52,18 @@ module IcebergRead =
         /// <param name="asOf">Read the snapshot that was current at this time.</param>
         /// <param name="includePathColumn">Adds a last column of this name holding each row's data file, as the table's
         /// manifests name it (Spark's <c>_file</c>).</param>
+        /// <param name="includeRowLineage">Adds the row lineage columns <c>_row_id</c> and <c>_last_updated_sequence_number</c> after the table's columns (before the path column), as Spark's metadata columns of those names: each row's id, and the sequence number of the commit that last changed it (tables of format version 3; refused for earlier ones).</param>
         /// <param name="cloudOptions">Options for cloud storage authentication (AWS S3, Azure, GCP, etc).</param>
         /// <returns>A new LazyFrame.</returns>
         /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
         static member ScanIcebergAsync(location: string, ?snapshotId: int64, ?reference: string, ?asOf: DateTimeOffset, ?includePathColumn: string,
-            ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+            ?includeRowLineage: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
             LazyFrame.ScanIcebergCore(true, defaultArg cancellationToken CancellationToken.None, location, ?snapshotId = snapshotId,
-                ?reference = reference, ?asOf = asOf, ?includePathColumn = includePathColumn, ?cloudOptions = cloudOptions)
+                ?reference = reference, ?asOf = asOf, ?includePathColumn = includePathColumn, ?includeRowLineage = includeRowLineage,
+                ?cloudOptions = cloudOptions)
 
         static member internal ScanIcebergCore(async: bool, cancellationToken: CancellationToken, location: string, ?snapshotId: int64,
-            ?reference: string, ?asOf: DateTimeOffset, ?includePathColumn: string, ?cloudOptions: CloudOptions) : Task<LazyFrame> =
+            ?reference: string, ?asOf: DateTimeOffset, ?includePathColumn: string, ?includeRowLineage: bool, ?cloudOptions: CloudOptions) : Task<LazyFrame> =
             task {
                 let cloud = CloudOptions.ToCloudArgs cloudOptions
                 let! __r1 = IcebergKernelScan.ScanAsync(
@@ -69,7 +72,8 @@ module IcebergRead =
                                 Option.toObj reference,
                                 Option.toNullable asOf,
                                 Option.toObj includePathColumn,
-                                cloud, async = async, cancellationToken = cancellationToken)
+                                cloud, async = async, cancellationToken = cancellationToken,
+                                includeRowLineage = defaultArg includeRowLineage false)
                 let h =
                     __r1
                 return new LazyFrame(h)
@@ -85,6 +89,7 @@ module IcebergRead =
             ?reference: string,
             ?asOf: DateTimeOffset,
             ?includePathColumn: string,
+            ?includeRowLineage: bool,
             ?cloudOptions: CloudOptions
         ) : DataFrame =
             use lf =
@@ -94,5 +99,6 @@ module IcebergRead =
                     ?reference = reference,
                     ?asOf = asOf,
                     ?includePathColumn = includePathColumn,
+                    ?includeRowLineage = includeRowLineage,
                     ?cloudOptions = cloudOptions)
             lf.CollectEagerRead()

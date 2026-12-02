@@ -140,7 +140,18 @@ public sealed partial class IcebergChange
     /// <summary>Leaves the table unsorted (<c>WRITE UNORDERED</c>): data files written from then on keep the rows' order.</summary>
     public static IcebergChange RemoveSortOrder() => new(IcebergAlter.SetSortOrder([]), "WRITE UNORDERED");
 
-    /// <summary>Sets table properties (<c>SET TBLPROPERTIES</c>); <c>format-version</c> and the properties Iceberg keeps itself are refused.</summary>
+    /// <summary>
+    /// Upgrades the table's format version (Spark's <c>SET TBLPROPERTIES ('format-version'='3')</c>): no data is
+    /// rewritten. From format version 3 on, the table keeps row lineage (each row's <c>_row_id</c> and
+    /// <c>_last_updated_sequence_number</c>, read with <c>includeRowLineage</c>; rows of the snapshots before have none)
+    /// and its merge-on-read deletes are deletion vectors. A format version is never lowered; the table's own changes nothing.
+    /// </summary>
+    /// <param name="formatVersion">The format version: 2 or 3.</param>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="formatVersion"/> is neither 2 nor 3.</exception>
+    public static IcebergChange UpgradeFormatVersion(int formatVersion) =>
+        new(IcebergAlter.UpgradeFormatVersion(formatVersion), $"SET TBLPROPERTIES ('format-version'='{formatVersion}')");
+
+    /// <summary>Sets table properties (<c>SET TBLPROPERTIES</c>); <c>format-version</c> (<see cref="UpgradeFormatVersion"/>) and the properties Iceberg keeps itself are refused.</summary>
     /// <param name="properties">The properties and their values.</param>
     public static IcebergChange SetTableProperties(IReadOnlyDictionary<string, string> properties) =>
         new(IcebergAlter.SetProperties(properties), $"SET TBLPROPERTIES ({string.Join(", ", properties.Select(static p => $"'{p.Key}'='{p.Value}'"))})");
@@ -167,7 +178,7 @@ public static partial class Iceberg
     /// A changed schema gets the next schema id and its new columns new field ids (an id is never reused, so a column
     /// dropped and added again under its name is a new column); a schema equal to one the table had is made current again.
     /// A changed partition spec likewise: the data written from then on is partitioned by it, the files written before
-    /// keep theirs. Readers find the columns by field id, so no data is rewritten. Tables of format version 2.
+    /// keep theirs. Readers find the columns by field id, so no data is rewritten. Tables of format version 2 and 3.
     /// </para>
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
@@ -175,7 +186,7 @@ public static partial class Iceberg
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">A change is not one the table takes (the
-    /// message names it and why; nothing is committed), the table is not of format version 2, or the commit failed.</exception>
+    /// message names it and why; nothing is committed), the table is of format version 1, or the commit failed.</exception>
     /// <example>
     /// <code>
     /// Iceberg.AlterTable(location, [

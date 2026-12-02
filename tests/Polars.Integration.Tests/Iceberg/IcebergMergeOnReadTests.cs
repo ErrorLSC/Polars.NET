@@ -22,16 +22,20 @@ namespace Polars.Integration.Tests.Iceberg;
 public class IcebergMergeOnReadTests
 {
     [IcebergSparkTheory]
-    [InlineData("")]
-    [InlineData(", 'write.delete.granularity'='partition'")]
-    [InlineData(", 'write.delete.format.default'='avro'")]
-    public void The_same_deletes_commit_what_Spark_commits(string properties)
+    [InlineData("", 2)]
+    [InlineData(", 'write.delete.granularity'='partition'", 2)]
+    [InlineData(", 'write.delete.format.default'='avro'", 2)]
+    [InlineData("", 3)]
+    [InlineData(", 'write.delete.granularity'='partition'", 3)]
+    public void The_same_deletes_commit_what_Spark_commits(string properties, int formatVersion)
     {
         using var wh = new Warehouse();
         string spark = wh.Table("spark"), ours = wh.Table("ours");
         Row[] first = [new(1, "x", "a"), new(2, "y", "a"), new(3, "z", "a"), new(4, "w", "b"), new(5, "v", "b")], second = [new(6, "u", "a"), new(7, "t", "c")];
         // The twins: Spark's table and ours, made alike (one data file per partition and write).
-        string create = $"USING iceberg PARTITIONED BY (part) TBLPROPERTIES ({MergeOnRead}{properties})";
+        // Format version 3: deletion vectors (one Puffin file a commit, whatever the granularity), the vector of a file
+        // holding its earlier deletes again.
+        string create = $"USING iceberg PARTITIONED BY (part) TBLPROPERTIES ({MergeOnRead.Replace("'format-version'='2'", $"'format-version'='{formatVersion}'")}{properties})";
         wh.Spark($"CREATE TABLE local.db.spark (id BIGINT, s STRING, part STRING) {create}",
             $"CREATE TABLE local.db.ours (id BIGINT, s STRING, part STRING) {create}",
             $"INSERT INTO local.db.spark SELECT /*+ COALESCE(1) */ * FROM VALUES {Values(first)} AS v(id, s, part)",
@@ -44,6 +48,8 @@ public class IcebergMergeOnReadTests
         Step("files matched in every row by their metrics and some rows of another", "id >= 6 OR id = 4", Col("id") >= 6L | Col("id") == 4L);
         Step("a partition whose every file matches (metadata only)", "part = 'b' OR id = 7", Col("part") == "b" | Col("id") == 7L);
         Step("the last row of a file holding deletes", "id = 1", Col("id") == 1L);
+        // Spark and pyiceberg read our deletion vectors as we do.
+        if (formatVersion == 3) Assert.Equal(Rows(spark), AllRead(wh, "ours"));
 
         void Step(string what, string where, Expr predicate)
         {
@@ -52,6 +58,34 @@ public class IcebergMergeOnReadTests
             Assert.True(Summary(spark) == Summary(ours), $"{what}:\n Spark {Summary(spark)}\n ours  {Summary(ours)}");
             Assert.True(Manifests(spark) == Manifests(ours), $"{what}:\nSpark\n{Manifests(spark)}\nours\n{Manifests(ours)}");
             Assert.Equal(Rows(spark), Rows(ours));
+        }
+    }
+
+    [IcebergSparkTheory]
+    [InlineData("file")]
+    [InlineData("partition")]
+    public void Deletes_after_an_upgrade_hold_the_old_position_deletes_in_deletion_vectors(string granularity)
+    {
+        // Spark's "upgraded_posdel" probe: a v2 table's position deletes, then the upgrade, then deletes of the same files:
+        // each vector holds the file's earlier deletes too; the position delete files of that file alone are removed, those
+        // of several files stay.
+        using var wh = new Warehouse();
+        string spark = wh.Table("spark"), ours = wh.Table("ours");
+        Row[] rows = [new(1, "x", "a"), new(2, "y", "a"), new(3, "z", "a"), new(4, "w", "b"), new(5, "v", "b"), new(6, "u", "b")];
+        foreach (string t in (string[])["spark", "ours"])
+            wh.Spark($"CREATE TABLE local.db.{t} (id BIGINT, s STRING, part STRING) USING iceberg TBLPROPERTIES ({MergeOnRead}, 'write.delete.granularity'='{granularity}')",
+                $"INSERT INTO local.db.{t} SELECT /*+ COALESCE(1) */ * FROM VALUES {Values(rows[..3])} AS v(id, s, part)",
+                $"INSERT INTO local.db.{t} SELECT /*+ COALESCE(1) */ * FROM VALUES {Values(rows[3..])} AS v(id, s, part)",
+                $"DELETE FROM local.db.{t} WHERE id IN (2, 5)");
+        wh.Spark("ALTER TABLE local.db.spark SET TBLPROPERTIES ('format-version'='3')");
+        Polars.CSharp.Iceberg.AlterTable(ours, [IcebergChange.UpgradeFormatVersion(3)]);
+        foreach (var (where, predicate) in ((string, Expr)[])[("id = 3", Col("id") == 3L), ("id IN (1, 6)", Col("id") == 1L | Col("id") == 6L)])
+        {
+            wh.Spark($"DELETE FROM local.db.spark WHERE {where}");
+            Polars.CSharp.Iceberg.Delete(ours, predicate);
+            Assert.True(Summary(spark) == Summary(ours), $"{where}:\n Spark {Summary(spark)}\n ours  {Summary(ours)}");
+            Assert.True(Manifests(spark) == Manifests(ours), $"{where}:\nSpark\n{Manifests(spark)}\nours\n{Manifests(ours)}");
+            Assert.Equal(AllRead(wh, "spark"), AllRead(wh, "ours"));
         }
     }
 

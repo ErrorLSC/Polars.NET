@@ -6,7 +6,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
-/// <summary>A new table, as its first metadata file holds it (format version 2, no snapshot).</summary>
+/// <summary>A new table, as its first metadata file holds it (format version 2 or 3, no snapshot).</summary>
 /// <param name="TableUuid">Its uuid.</param>
 /// <param name="Location">Its location, as readers resolve the files under it.</param>
 /// <param name="Schema">Its schema (id 0).</param>
@@ -15,9 +15,10 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 /// <param name="SortOrder">Its sort order (id 0: unsorted, else 1; the table lists this order only, as Java's library makes a table).</param>
 /// <param name="Properties">Its properties.</param>
 /// <param name="CreatedMs">When it is created (milliseconds since the epoch).</param>
+/// <param name="FormatVersion">Its format version: 2, or 3 (row lineage).</param>
 internal sealed record NewTableMetadata(
     string TableUuid, string Location, IcebergSchema Schema, int LastColumnId, PartitionSpec Spec, SortOrder SortOrder,
-    IReadOnlyDictionary<string, string> Properties, long CreatedMs);
+    IReadOnlyDictionary<string, string> Properties, long CreatedMs, int FormatVersion = MetadataJson.FormatVersion);
 
 /// <summary>A commit to a table's metadata file: the change, and the metadata file it is made on.</summary>
 /// <param name="Change">The change.</param>
@@ -33,7 +34,7 @@ internal sealed record MetadataCommit(TableChange Change, string? PreviousMetada
 }
 
 /// <summary>
-/// Writes table metadata JSON (format version 2), as Iceberg's Java library lays it out. A commit rewrites only the
+/// Writes table metadata JSON (format version 2 or 3), as Iceberg's Java library lays it out. A commit rewrites only the
 /// members it changes (the sequence number, the time, the current snapshot, the refs, the snapshots, the logs, the
 /// statistics of removed snapshots, the schemas, partition specs and properties it changes) and copies every other member as the file it commits on has it, those this kernel
 /// does not model too (encryption keys, members of later versions of the spec): no table state is lost by a writer
@@ -41,8 +42,11 @@ internal sealed record MetadataCommit(TableChange Change, string? PreviousMetada
 /// </summary>
 internal static class MetadataJson
 {
-    /// <summary>The format version this kernel writes.</summary>
+    /// <summary>The format version this kernel creates tables of by default (3 when asked for).</summary>
     public const int FormatVersion = 2;
+
+    /// <summary>The latest format version this kernel writes.</summary>
+    public const int LatestVersion = 3;
 
     /// <summary>The previous metadata files a table's log keeps when its properties do not say (<c>write.metadata.previous-versions-max</c>).</summary>
     public const int DefaultPreviousVersionsMax = 100;
@@ -53,8 +57,9 @@ internal static class MetadataJson
     /// <summary>The first metadata file of a new table.</summary>
     public static NativeBufferWriter Create(NewTableMetadata table) => Document(w =>
     {
+        if (table.FormatVersion is not (2 or 3)) throw new ArgumentException($"Tables are made in format version 2 or 3, not {table.FormatVersion}.", nameof(table));
         w.WriteStartObject();
-        w.WriteNumber("format-version", FormatVersion);
+        w.WriteNumber("format-version", table.FormatVersion);
         w.WriteString("table-uuid", table.TableUuid);
         w.WriteString("location", table.Location);
         w.WriteNumber("last-sequence-number", 0);
@@ -77,7 +82,16 @@ internal static class MetadataJson
         w.WriteStartObject("properties");
         foreach (var (key, value) in table.Properties) w.WriteString(key, value);
         w.WriteEndObject();
-        w.WriteNumber("current-snapshot-id", -1);
+        // As Java writes a new table: -1 in version 2; null in version 3, followed by its next row id.
+        if (table.FormatVersion >= 3)
+        {
+            w.WriteNull("current-snapshot-id");
+            w.WriteNumber("next-row-id", 0);
+        }
+        else
+        {
+            w.WriteNumber("current-snapshot-id", -1);
+        }
         w.WriteStartObject("refs");
         w.WriteEndObject();
         foreach (string empty in (string[])["snapshots", "statistics", "partition-statistics", "snapshot-log", "metadata-log"])
@@ -122,6 +136,9 @@ internal static class MetadataJson
             else if (update is TableUpdate.RemoveProperties unset)
                 foreach (string key in unset.Removals) properties[key] = null;
         }
+        // A format version raised (never lowered), and the row ids the snapshot added assigned (v3).
+        int? upgrade = updates.OfType<TableUpdate.UpgradeFormatVersion>().Select(static u => (int?)u.FormatVersion).Max();
+        bool lineage = upgrade >= 3 || added?.AddedRows is not null;
         IReadOnlyList<(string Name, SnapshotRef? Ref)> refChanges = commit.Change.RefChanges;
         SnapshotRef? main = null;
         foreach (var (refName, r) in refChanges)
@@ -162,6 +179,7 @@ internal static class MetadataJson
             string[] needed =
             [
                 .. added is null ? (string[])[] : ["last-sequence-number"], "last-updated-ms", .. main is null ? (string[])[] : ["current-snapshot-id"],
+                .. lineage ? (string[])["next-row-id"] : [],
                 .. refChanges.Count == 0 ? (string[])[] : ["refs"], .. added is null ? (string[])[] : ["snapshots"],
                 .. main is null ? (string[])[] : ["snapshot-log"], "metadata-log", .. properties.Count > 0 ? (string[])["properties"] : [], .. orders,
             ];
@@ -183,6 +201,15 @@ internal static class MetadataJson
         {
             switch (name)
             {
+                case "format-version" when upgrade is int version:
+                    int was = JsonFields.Int32(source, value, name) ?? 1;
+                    if (version < was) throw new ArgumentException($"A table's format version is never lowered ({was} to {version}).", nameof(commit));
+                    w.WriteNumber(name, version);
+                    return true;
+                case "next-row-id" when lineage:
+                    // Kept when there (an upgrade of a table that has it changes nothing), 0 when the upgrade starts it.
+                    w.WriteNumber(name, (value.HasValue ? JsonFields.Int64(source, value, name) ?? 0 : 0) + (added?.AddedRows ?? 0));
+                    return true;
                 case "last-sequence-number" when added is not null:
                     w.WriteNumber(name, added.SequenceNumber);
                     return true;
@@ -458,6 +485,8 @@ internal static class MetadataJson
         w.WriteEndObject();
         w.WriteString("manifest-list", snapshot.ManifestList ?? throw new ArgumentException("A snapshot of format version 2 has a manifest list.", nameof(snapshot)));
         if (snapshot.SchemaId is int schema) w.WriteNumber("schema-id", schema);
+        if (snapshot.FirstRowId is long firstRowId) w.WriteNumber("first-row-id", firstRowId);
+        if (snapshot.AddedRows is long addedRows) w.WriteNumber("added-rows", addedRows);
         w.WriteEndObject();
     }
 

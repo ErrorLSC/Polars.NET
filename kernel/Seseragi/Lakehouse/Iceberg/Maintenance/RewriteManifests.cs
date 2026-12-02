@@ -41,8 +41,8 @@ internal static class RewriteManifests
             {
                 // The plan, on the table as it is now: the manifests replaced and those written in their place.
                 TableMetadata m = target.Metadata;
-                if (m.FormatVersion != MetadataJson.FormatVersion)
-                    throw new IcebergException($"The table {target.Name} is of format version {m.FormatVersion}; rewriting manifests writes version 2 tables only.");
+                if (m.FormatVersion is not (2 or 3))
+                    throw new IcebergException($"The table {target.Name} is of format version {m.FormatVersion}; rewriting manifests writes version 2 and 3 tables only.");
                 if (m.CurrentSnapshot is not { ManifestList: { } listPath }) return null;
                 TableLocations locations = TableLocations.Of(m);
                 IReadOnlyList<ManifestFile> current = await ManifestReader.ReadListAsync(files, locations.Relative(listPath), async, cancellationToken).ConfigureAwait(false);
@@ -66,7 +66,7 @@ internal static class RewriteManifests
                 {
                     attempt++;
                     TableMetadata now = target.Metadata;
-                    if (now.CurrentSnapshot is not { ManifestList: { } nowList } head || now.DefaultSpecId != m.DefaultSpecId) break;
+                    if (now.CurrentSnapshot is not { ManifestList: { } nowList } head || now.DefaultSpecId != m.DefaultSpecId || now.FormatVersion != m.FormatVersion) break;
                     IReadOnlyList<ManifestFile> listed = ReferenceEquals(now, m) ? current
                         : await ManifestReader.ReadListAsync(files, locations.Relative(nowList), async, cancellationToken).ConfigureAwait(false);
                     if (listed.Count(f => gone.Contains(f.Path)) < gone.Count) break;
@@ -81,11 +81,13 @@ internal static class RewriteManifests
                     ];
                     string listLocation = locations.MetadataFile($"snap-{snapshotId}-{attempt}-{Guid.NewGuid()}.avro"), list = locations.Relative(listLocation);
                     written.Add(list);
-                    await ManifestWriter.WriteListAsync(files, list, snapshotId, head.SnapshotId, sequence, manifests, async, cancellationToken).ConfigureAwait(false);
+                    // Row lineage (v3): the new manifests (their entries' ids written out) take ids of their own, as Java's do.
+                    long? firstRowId = RowIds.First(now), addedRows = RowIds.Assign(manifests, firstRowId);
+                    await ManifestWriter.WriteListAsync(files, list, snapshotId, head.SnapshotId, sequence, manifests, now.FormatVersion, firstRowId, async, cancellationToken).ConfigureAwait(false);
                     Dictionary<string, string> summary = SnapshotSummary.Of(head, new SnapshotChange { Operation = "replace" }, [], [], created.Count, kept.Count, replaced.Count);
                     summary["entries-processed"] = "0";
                     var snapshot = new Snapshot(snapshotId, head.SnapshotId, sequence, Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), now.LastUpdatedMs),
-                        listLocation, null, summary, now.CurrentSchemaId, null, null);
+                        listLocation, null, summary, now.CurrentSchemaId, firstRowId, addedRows);
                     cancellationToken.ThrowIfCancellationRequested();
                     if (await target.TryCommitAsync(snapshot, async).ConfigureAwait(false)) return snapshot;
                     // Another writer committed first: this list is not the table's.
@@ -164,7 +166,7 @@ internal static class RewriteManifests
         {
             string location = locations.MetadataFile($"optimized-m-{Guid.NewGuid()}.avro");
             written.Add(locations.Relative(location));
-            long length = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), schema, spec, chunk, content, async, cancellationToken).ConfigureAwait(false);
+            long length = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), schema, spec, chunk, content, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
             List<ContentFile> held = [.. chunk.Select(static e => e.File)];
             made.Add(new ManifestFile(location, length, spec.SpecId, content, 0, held.Min(static f => f.DataSequenceNumber), snapshotId,
                 0, held.Count, 0, 0, held.Sum(static f => f.RecordCount), 0, PartitionSummaries.Of(spec, schema, held), null));

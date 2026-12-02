@@ -13,7 +13,8 @@ internal static class CommitValidation
     /// since the change's base conflicts with it, nor any delete file another writer added when the change removes
     /// files it read (their rows might have been deleted meanwhile), nor did another writer remove a data file whose
     /// rows the change deletes by position (<see cref="SnapshotChange.MustExist"/>; Java's <c>validateDataFilesExist</c>),
-    /// nor did it add delete files that may apply to rows the change is for (<see cref="SnapshotChange.ConflictsWithDeletes"/>).
+    /// nor did it add delete files that may apply to rows the change is for (<see cref="SnapshotChange.ConflictsWithDeletes"/>),
+    /// nor a deletion vector for a data file the change adds one for (<see cref="SnapshotChange.VectorsFor"/>).
     /// </summary>
     public static void Validate(IFileSystem files, TableLocations locations, TableMetadata now, SnapshotChange change, IReadOnlyList<ManifestFile> manifests,
         string name) =>
@@ -22,7 +23,7 @@ internal static class CommitValidation
     /// <inheritdoc cref="Validate"/>
     public static async ValueTask ValidateAsync(IFileSystem files, TableLocations locations, TableMetadata now, SnapshotChange change, IReadOnlyList<ManifestFile> manifests, string name, bool async, CancellationToken cancellationToken)
     {
-        if (change.ConflictsWith is null && change.Required is null && change.MustExist is null && change.ConflictsWithDeletes is null) return;
+        if (change.ConflictsWith is null && change.Required is null && change.MustExist is null && change.ConflictsWithDeletes is null && change.VectorsFor is null) return;
         // The snapshots committed to the change's branch since the base: the branch's snapshot's ancestors after it.
         HashSet<long> newer = [];
         Snapshot? s = SnapshotProducer.Head(now, change.Branch, name);
@@ -60,6 +61,9 @@ internal static class CommitValidation
                 // A rewrite that keeps its files' sequence number lets delete files through (ConflictsWithDeletes checks them).
                 if (f.Content != FileContent.Data && change.Required is { Count: > 0 } && change.AddedDataSequenceNumber is null)
                     throw new IcebergCommitConflictException($"Another writer added deletes to the table {name} while this change rewrote its files.");
+                if (f.Content != FileContent.Data && DeletionVectorFiles.IsVector(f) && f.ReferencedDataFile is { } referenced && change.VectorsFor?.Contains(referenced) == true)
+                    throw new IcebergCommitConflictException($"Another writer added a deletion vector for the data file {referenced} of the table {name}, "
+                                                             + "for which this change adds one too (a data file has one).");
                 if (f.Content != FileContent.Data && change.ConflictsWithDeletes?.Invoke(f) == true)
                     throw new IcebergCommitConflictException($"Another writer added deletes to the table {name} that may apply to rows this change "
                                                              + $"is for ({f.FilePath}).");

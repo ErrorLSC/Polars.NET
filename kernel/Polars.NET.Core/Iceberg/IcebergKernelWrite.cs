@@ -36,7 +36,7 @@ public enum IcebergKernelWriteMode
 
 /// <summary>
 /// Writes Apache Iceberg tables at a path (as Iceberg's Hadoop catalog keeps them: <c>metadata/vN.metadata.json</c>
-/// and <c>version-hint.text</c>) with Polars.NET's own Iceberg kernel, format version 2.
+/// and <c>version-hint.text</c>) with Polars.NET's own Iceberg kernel, format versions 2 and 3.
 /// </summary>
 public static class IcebergKernelWrite
 {
@@ -47,14 +47,14 @@ public static class IcebergKernelWrite
         "default-partition-spec", "default-sort-order",
     ];
 
-    /// <summary>Creates an empty table of format version 2.</summary>
+    /// <summary>Creates an empty table of format version 2 (3 with the property <c>format-version</c> 3).</summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="schema">Its columns (every one optional, as Iceberg reads Polars' columns).</param>
     /// <param name="partitionColumns">The partition fields' source columns (dotted for a struct's field); null for none.</param>
     /// <param name="partitionTransforms">Their transforms, as the spec writes them (<c>bucket[16]</c>).</param>
     /// <param name="partitionNames">Their names.</param>
     /// <param name="sortOrder">Its sort order's fields, in order; null or none: unsorted.</param>
-    /// <param name="properties">Table properties; <c>format-version</c> may only be 2.</param>
+    /// <param name="properties">Table properties; <c>format-version</c> 2 (the default) or 3.</param>
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
     /// <exception cref="IcebergException">A table exists there, a column's type has no Iceberg type this writer writes,
     /// the partitioning or sort order is not valid, or a property is reserved.</exception>
@@ -80,11 +80,11 @@ public static class IcebergKernelWrite
 
         using IcebergTableFiles t = Open(location, cloud);
         await PathTables.CreateAsync(t.Store, new NewTableMetadata(Guid.NewGuid().ToString(), t.Root, table, lastColumnId, spec, order, settings,
-            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()), location, async, cancellationToken).ConfigureAwait(false);
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), NewFormatVersion(properties)), location, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Writes rows to the table at a path (format version 2), creating it from the rows' columns (and
+    /// Writes rows to the table at a path (format version 2 or 3), creating it from the rows' columns (and
     /// <paramref name="partitionColumns"/>, <paramref name="properties"/>) when there is none: made by the commit of the
     /// rows (its first metadata file holds their snapshot, as Spark's CREATE TABLE AS SELECT makes one), so that a write
     /// that fails or is cancelled leaves no table. The rows are aligned to the
@@ -161,7 +161,7 @@ public static class IcebergKernelWrite
                         {
                             (IcebergSchema columns, int lastColumnId) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
                             made = new NewTableMetadata(Guid.NewGuid().ToString(), t.Root, columns, lastColumnId, NewTables.Spec(columns, partitioning),
-                                new SortOrder(0, []), NewProperties(properties), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                                new SortOrder(0, []), NewProperties(properties), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), NewFormatVersion(properties));
                         }
                         // Staged, made by the commit of the rows (as Spark's CREATE TABLE AS SELECT makes one): a write that
                         // fails leaves no table.
@@ -438,15 +438,17 @@ public static class IcebergKernelWrite
     /// <param name="rows">The rows (consumed).</param>
     /// <param name="cancellationToken">Seen between the engine's batches: the engine stops and the files written are removed.</param>
     /// <param name="fileSize">The size a file closes at; null for the table's target size (<c>write.target-file-size-bytes</c>).</param>
+    /// <param name="lineage">Whether the rows are written again with their row lineage (moved rows of a table that keeps it,
+    /// <see cref="IcebergRowLineage"/>): the two lineage columns after the table's (null where the rows lack them).</param>
     internal static List<ContentFile> WriteDataFiles(IcebergTableFiles t, TableMetadata m, LazyFrameHandle rows, ExprHandle? mustMatch,
-        CancellationToken cancellationToken = default, ulong? fileSize = null)
+        CancellationToken cancellationToken = default, ulong? fileSize = null, bool lineage = false)
     {
         string location = t.Location;
         TableLocations locations = TableLocations.Of(m);
         IWritableFileSystem store = t.Files(locations);
         // Each file's location, by its path in the store (paths are named one at a time).
         Dictionary<string, string> locationOf = new(StringComparer.Ordinal);
-        IcebergSchema schema = m.CurrentSchema;
+        IcebergSchema schema = lineage && IcebergRowLineage.Kept(m) ? Kaminari.Seseragi.Lakehouse.Iceberg.Scan.RowLineage.WithColumns(m.CurrentSchema) : m.CurrentSchema;
         PartitionSpec spec = m.Spec(m.DefaultSpecId);
         int trailing = mustMatch is null ? 0 : 1;
         LazyFrameHandle shaped;
@@ -611,20 +613,34 @@ public static class IcebergKernelWrite
     }
 
     /// <summary>
-    /// A new table's properties: the given ones, Parquet compressed with ZSTD unless they say otherwise (as Iceberg's
-    /// Java library sets it for new tables); <c>format-version</c> taken out (it is the metadata's own field).
+    /// The format version a new table is made in: its <c>format-version</c> property, 2 (the default, as Spark's) or 3
+    /// (row lineage, deletion vectors).
     /// </summary>
-    internal static Dictionary<string, string> NewProperties(IReadOnlyDictionary<string, string>? given)
+    /// <exception cref="IcebergException">The property names another version.</exception>
+    internal static int NewFormatVersion(IReadOnlyDictionary<string, string>? given) =>
+        given is not null && given.TryGetValue("format-version", out string? value)
+            ? value.Trim() switch
+            {
+                "2" => 2,
+                "3" => 3,
+                _ => throw new IcebergException($"Tables are created in format version 2 or 3 (format-version '{value}' was asked for): this writer writes those."),
+            }
+            : MetadataJson.FormatVersion;
+
+    /// <summary>
+    /// A new table's properties: the given ones, Parquet compressed with ZSTD unless they say otherwise (as Iceberg's
+    /// Java library sets it for new tables); <c>format-version</c> checked (<see cref="NewFormatVersion"/>) and taken out
+    /// (it is the metadata's own field), unless <paramref name="keepFormatVersion"/> (a catalog takes it from the
+    /// properties, as Java's client sends it).
+    /// </summary>
+    internal static Dictionary<string, string> NewProperties(IReadOnlyDictionary<string, string>? given, bool keepFormatVersion = false)
     {
+        int formatVersion = NewFormatVersion(given);
         Dictionary<string, string> properties = new(StringComparer.Ordinal);
+        if (keepFormatVersion && formatVersion != MetadataJson.FormatVersion) properties["format-version"] = formatVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
         foreach (var (key, value) in given ?? new Dictionary<string, string>())
         {
-            if (key == "format-version")
-            {
-                if (value.Trim() != "2")
-                    throw new IcebergException($"Tables are created in format version 2 (format-version '{value}' was asked for): this writer writes version 2 only.");
-                continue;
-            }
+            if (key == "format-version") continue;
             if (Reserved.Contains(key)) throw new IcebergException($"The table property '{key}' is reserved: Iceberg sets it from the table's metadata.");
             properties[key] = value;
         }

@@ -63,6 +63,12 @@ internal static class IcebergWriteColumns
                 {
                     throw new IcebergException($"The rows lack the column '{field.Name}', which the table at {location} requires.");
                 }
+                else if (field.WriteDefault is { } writeDefault)
+                {
+                    // Format version 3's write-default: a writer must write it where rows give no value. Not applied yet.
+                    throw new IcebergException($"The rows lack the column '{field.Name}', whose write default ({writeDefault}) the table at {location} asks "
+                                               + "writers to fill in, which this writer does not do yet: give the column's values.");
+                }
                 else
                 {
                     value = PolarsWrapper.LitNull();
@@ -374,7 +380,7 @@ internal static class IcebergWriteColumns
     /// <summary>
     /// The Iceberg type that holds an engine type's values without loss; types it would lose values of are refused
     /// (nothing is converted with loss behind the caller's back): unsigned 64-bit integers, nanosecond timestamps
-    /// (format version 2 has none), durations, 128-bit integers and the null type.
+    /// (this writer writes none yet), durations, 128-bit integers and the null type.
     /// </summary>
     /// <exception cref="IcebergException">No such type.</exception>
     internal static IcebergType IcebergTypeOf(DataTypeHandle type, string column)
@@ -393,7 +399,7 @@ internal static class IcebergWriteColumns
             case PlDataType.Time: return IcebergPrimitive.Time;
             case PlDataType.Datetime:
                 if (PolarsWrapper.GetTimeUnit(type) == PlTimeUnit.Nanoseconds)
-                    throw new IcebergException($"The column '{column}' holds nanosecond timestamps, which format version 2 has no type for: cast it to "
+                    throw new IcebergException($"The column '{column}' holds nanosecond timestamps, which this writer does not write yet: cast it to"
                                                + "microseconds (Datetime(Microseconds)) to write it.");
                 return string.IsNullOrEmpty(PolarsWrapper.GetTimeZone(type)) ? IcebergPrimitive.Timestamp : IcebergPrimitive.TimestampTz;
             case PlDataType.Decimal:
@@ -429,8 +435,8 @@ internal static class IcebergWriteColumns
                 throw new IcebergException($"The column '{column}' holds unsigned 64-bit integers, which no Iceberg type holds without loss: cast it to "
                                            + "Int64 (values above Int64.MaxValue fail the cast) or Decimal(20, 0).");
             default:
-                throw new IcebergException($"The column '{column}' has the type {PolarsWrapper.GetDataTypeString(type)}, which no Iceberg type of "
-                                           + "format version 2 holds.");
+                throw new IcebergException($"The column '{column}' has the type {PolarsWrapper.GetDataTypeString(type)}, which this writer has no "
+                                           + "Iceberg type for.");
         }
     }
 }

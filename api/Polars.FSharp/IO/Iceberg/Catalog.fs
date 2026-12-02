@@ -286,7 +286,16 @@ type IcebergChange private (alteration: IcebergAlteration, text: string) =
     /// <summary>Leaves the table unsorted (WRITE UNORDERED): data files written from then on keep the rows' order.</summary>
     static member RemoveSortOrder() = IcebergChange(IcebergAlter.SetSortOrder(Array.empty), "WRITE UNORDERED")
 
-    /// <summary>Sets table properties (SET TBLPROPERTIES); format-version and the properties Iceberg keeps itself are refused.</summary>
+    /// <summary>
+    /// Upgrades the table's format version (Spark's SET TBLPROPERTIES ('format-version'='3')): no data is rewritten. From
+    /// format version 3 on, the table keeps row lineage (each row's _row_id and _last_updated_sequence_number, read with
+    /// includeRowLineage; rows of the snapshots before have none) and its merge-on-read deletes are deletion vectors. A
+    /// format version is never lowered; the table's own changes nothing.
+    /// </summary>
+    static member UpgradeFormatVersion(formatVersion: int) =
+        IcebergChange(IcebergAlter.UpgradeFormatVersion formatVersion, $"SET TBLPROPERTIES ('format-version'='{formatVersion}')")
+
+    /// <summary>Sets table properties (SET TBLPROPERTIES); format-version (UpgradeFormatVersion) and the properties Iceberg keeps itself are refused.</summary>
     static member SetTableProperties(properties: Map<string, string>) =
         IcebergChange(IcebergAlter.SetProperties(Collections.Generic.Dictionary<string, string>(properties)), "SET TBLPROPERTIES")
 
@@ -454,12 +463,12 @@ type Iceberg =
         }
 
     /// <summary>
-    /// Creates an empty Apache Iceberg table (format version 2, without snapshots) at a path, as Iceberg's Hadoop tables
+    /// Creates an empty Apache Iceberg table (format version 2, or 3 with the property format-version 3; without snapshots) at a path, as Iceberg's Hadoop tables
     /// keep one: <c>metadata/v1.metadata.json</c> and <c>metadata/version-hint.text</c>, so that Spark and pyiceberg find
     /// it by its directory. Every column is optional. Types are taken without loss: integers of 8 to 32 bits (and
     /// unsigned ones of 8 and 16) as <c>int</c>, 64-bit and unsigned 32-bit as <c>long</c>, categorical and enum columns
     /// as <c>string</c>, datetimes as <c>timestamp</c> (with a time zone: <c>timestamptz</c>), times as <c>time</c>
-    /// (written in microseconds); nanosecond datetimes and unsigned 64-bit integers are refused (format version 2 has no
+    /// (written in microseconds); nanosecond datetimes and unsigned 64-bit integers are refused (this writer has no
     /// type for them; cast them first).
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
@@ -476,12 +485,12 @@ type Iceberg =
             ?properties = properties, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
     /// <summary>
-    /// Creates an empty Apache Iceberg table (format version 2, without snapshots) at a path, as Iceberg's Hadoop tables
+    /// Creates an empty Apache Iceberg table (format version 2, or 3 with the property format-version 3; without snapshots) at a path, as Iceberg's Hadoop tables
     /// keep one: <c>metadata/v1.metadata.json</c> and <c>metadata/version-hint.text</c>, so that Spark and pyiceberg find
     /// it by its directory. Every column is optional. Types are taken without loss: integers of 8 to 32 bits (and
     /// unsigned ones of 8 and 16) as <c>int</c>, 64-bit and unsigned 32-bit as <c>long</c>, categorical and enum columns
     /// as <c>string</c>, datetimes as <c>timestamp</c> (with a time zone: <c>timestamptz</c>), times as <c>time</c>
-    /// (written in microseconds); nanosecond datetimes and unsigned 64-bit integers are refused (format version 2 has no
+    /// (written in microseconds); nanosecond datetimes and unsigned 64-bit integers are refused (this writer has no
     /// type for them; cast them first).
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
@@ -592,7 +601,7 @@ type Iceberg =
     /// all in one commit: the changes apply one after another (each sees what the ones before it made: to swap two column
     /// names, rename one through a third name), and either all take or none does; nothing is committed when they change
     /// nothing. A changed schema or spec gets the next id (field ids are never reused; one equal to an earlier schema or
-    /// spec is made current again). Readers find columns by field id, so no data is rewritten. Format version 2 tables.
+    /// spec is made current again). Readers find columns by field id, so no data is rewritten. Format version 2 and 3 tables.
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="changes">The changes (IcebergChange), in order.</param>
@@ -785,7 +794,7 @@ type Iceberg =
     /// their deletes applied and written again as files of about the table's target size (<c>write.target-file-size-bytes</c>),
     /// partition by partition, in one commit; the rows do not change. With <c>where</c>, only the files whose partition
     /// values and statistics show they may hold a matching row are looked at. Delete files that apply to no row any more
-    /// go in the same commit. When nothing is to be rewritten, nothing is committed. Version 2 tables.
+    /// go in the same commit. When nothing is to be rewritten, nothing is committed. Version 2 and 3 tables.
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="where">The rows whose data files may be rewritten, over the table's columns (default: every file).</param>
@@ -816,7 +825,7 @@ type Iceberg =
     /// Rewrites the manifests of an Apache Iceberg table at a path, as Spark's <c>rewrite_manifests</c> procedure does: the
     /// current snapshot's manifests of the current partition spec are written again as few manifests of about
     /// <c>commit.manifest.target-size-bytes</c> (8 MiB), a partition's files together, in one commit. Files and rows do
-    /// not change. Version 2 tables.
+    /// not change. Version 2 and 3 tables.
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
@@ -1225,9 +1234,9 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// over the cloud options (a key the catalog sends replaces the key of exactly the same spelling).
     /// </summary>
     member this.ScanTable(ns: string array, table: string, ?snapshotId: int64, ?reference: string, ?asOf: DateTimeOffset, ?includePathColumn: string,
-        ?cloudOptions: CloudOptions) : LazyFrame =
+        ?includeRowLineage: bool, ?cloudOptions: CloudOptions) : LazyFrame =
         this.ScanTableCore(false, CancellationToken.None, ns, table, ?snapshotId = snapshotId, ?reference = reference, ?asOf = asOf,
-            ?includePathColumn = includePathColumn, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+            ?includePathColumn = includePathColumn, ?includeRowLineage = includeRowLineage, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
     /// <summary>
     /// Scans a table of the catalog into a LazyFrame, as LazyFrame.ScanIceberg scans a table at a path: the catalog sends
@@ -1235,16 +1244,16 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// over the cloud options (a key the catalog sends replaces the key of exactly the same spelling).
     /// </summary>
     member this.ScanTableAsync(ns: string array, table: string, ?snapshotId: int64, ?reference: string, ?asOf: DateTimeOffset,
-        ?includePathColumn: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        ?includePathColumn: string, ?includeRowLineage: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
         this.ScanTableCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, ?snapshotId = snapshotId, ?reference = reference,
-            ?asOf = asOf, ?includePathColumn = includePathColumn, ?cloudOptions = cloudOptions)
+            ?asOf = asOf, ?includePathColumn = includePathColumn, ?includeRowLineage = includeRowLineage, ?cloudOptions = cloudOptions)
 
     member internal this.ScanTableCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string, ?snapshotId: int64,
-        ?reference: string, ?asOf: DateTimeOffset, ?includePathColumn: string, ?cloudOptions: CloudOptions) : Task<LazyFrame> =
+        ?reference: string, ?asOf: DateTimeOffset, ?includePathColumn: string, ?includeRowLineage: bool, ?cloudOptions: CloudOptions) : Task<LazyFrame> =
         task {
             let! __r1 = handle.ScanAsync(
                             ns, table, Option.toNullable snapshotId, Option.toObj reference, Option.toNullable asOf, Option.toObj includePathColumn,
-                            CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+                            defaultArg includeRowLineage false, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
             let h =
                 __r1
             return new LazyFrame(h)
@@ -1258,12 +1267,13 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
         ?reference: string,
         ?asOf: DateTimeOffset,
         ?includePathColumn: string,
+        ?includeRowLineage: bool,
         ?cloudOptions: CloudOptions
     ) : DataFrame =
         use lf =
             this.ScanTable(
                 ns, table, ?snapshotId = snapshotId, ?reference = reference, ?asOf = asOf, ?includePathColumn = includePathColumn,
-                ?cloudOptions = cloudOptions)
+                ?includeRowLineage = includeRowLineage, ?cloudOptions = cloudOptions)
         lf.CollectEagerRead()
 
     /// <summary>What the table's current metadata tells about it, as the catalog sends it (no data file is read).</summary>
@@ -1326,7 +1336,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
         }
 
     /// <summary>
-    /// Creates an empty table in the catalog (format version 2), with columns typed as Iceberg.CreateTable types them; the
+    /// Creates an empty table in the catalog (format version 2, or 3 with the property format-version 3), with columns typed as Iceberg.CreateTable types them; the
     /// catalog chooses where it is kept unless location is given.
     /// </summary>
     /// <param name="ns">The table's namespace.</param>
@@ -1342,7 +1352,7 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
             ?properties = properties, ?location = location).GetAwaiter().GetResult()
 
     /// <summary>
-    /// Creates an empty table in the catalog (format version 2), with columns typed as Iceberg.CreateTable types them; the
+    /// Creates an empty table in the catalog (format version 2, or 3 with the property format-version 3), with columns typed as Iceberg.CreateTable types them; the
     /// catalog chooses where it is kept unless location is given.
     /// </summary>
     /// <param name="ns">The table's namespace.</param>

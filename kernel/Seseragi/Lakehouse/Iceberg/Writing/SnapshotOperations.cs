@@ -213,7 +213,10 @@ internal sealed class RowDelta : SnapshotOperation
     /// <summary>The delete files added (each of its data files' partition spec and partition).</summary>
     public IReadOnlyList<ContentFile> AddedDeletes { get; init; } = [];
 
-    /// <summary>The delete files removed (paths): those whose rows the added ones hold again; one gone meanwhile is not looked for.</summary>
+    /// <summary>
+    /// The delete files removed (<see cref="DeletionVectorFiles.Key"/>: a deletion vector by its Puffin file and offset):
+    /// those whose rows the added ones hold again; one gone meanwhile is not looked for.
+    /// </summary>
     public IReadOnlySet<string> RemovedDeletes { get; init; } = FrozenSet<string>.Empty;
 
     /// <summary>The data files the delete files delete rows of (paths as the manifests name them).</summary>
@@ -237,10 +240,13 @@ internal sealed class RowDelta : SnapshotOperation
         {
             Added = AddedRows,
             AddedDeletes = AddedDeletes,
-            RemovesDeletes = removedDeletes.Count == 0 ? null : d => removedDeletes.Contains(d.FilePath),
+            RemovesDeletes = removedDeletes.Count == 0 ? null : d => removedDeletes.Contains(DeletionVectorFiles.Key(d)),
             RequiredDeletes = strict ? removedDeletes : null,
             ConflictsWithDeletes = strict ? DeletesConflict(m, ConflictDetectionFilter) : null,
             MustExist = ReferencedDataFiles,
+            VectorsFor = AddedDeletes.Any(DeletionVectorFiles.IsVector)
+                ? AddedDeletes.Where(DeletionVectorFiles.IsVector).Select(static d => d.ReferencedDataFile!).ToHashSet(StringComparer.Ordinal)
+                : null,
             BaseSnapshotId = BaseSnapshotId,
             ConflictsWith = Conflicts(m, ConflictDetectionFilter, Isolation),
         };

@@ -268,7 +268,7 @@ public class IcebergSchemaEvolutionTests
         Polars.CSharp.Iceberg.UnsetTableProperties(t, ["nope"], ifExists: true);
         Assert.Equal(files, Directory.GetFiles(Path.Combine(t, "metadata"), "*.metadata.json").Length);
         Assert.Contains("no property 'nope'", Assert.Throws<IcebergException>(() => Polars.CSharp.Iceberg.UnsetTableProperties(t, ["nope"])).Message);
-        Assert.Contains("'format-version' is not set here", Assert.Throws<IcebergException>(() =>
+        Assert.Contains("'format-version' is not set as a property: upgrade the table's format version with IcebergChange.UpgradeFormatVersion", Assert.Throws<IcebergException>(() =>
             Polars.CSharp.Iceberg.SetTableProperties(t, new Dictionary<string, string> { ["format-version"] = "3" })).Message);
         Assert.Contains("reserved", Assert.Throws<IcebergException>(() =>
             Polars.CSharp.Iceberg.SetTableProperties(t, new Dictionary<string, string> { ["current-snapshot-id"] = "3" })).Message);

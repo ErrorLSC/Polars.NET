@@ -127,17 +127,37 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
     /// <summary>The deleted rows of a deletion vector, its blob checked (length, magic, CRC-32).</summary>
     internal RoaringBitmap64 ReadVector(ContentFile vector)
     {
-        string where = $"The deletion vector of '{vector.ReferencedDataFile}' in '{vector.FilePath}'";
+        IRandomAccess? source = null;
+        try
+        {
+            source = Open(vector);
+            return ReadVector(source, vector);
+        }
+        catch (FileNotFoundException)
+        {
+            throw new IcebergException($"{Where(vector)}: the Puffin file does not exist.");
+        }
+        finally
+        {
+            Close(source);
+        }
+    }
+
+    private static string Where(ContentFile vector) => $"The deletion vector of '{vector.ReferencedDataFile}' in '{vector.FilePath}'";
+
+    /// <summary>The deleted rows of a deletion vector read from its Puffin file <paramref name="source"/>, its blob checked (length, magic, CRC-32).</summary>
+    /// <exception cref="IcebergException">The blob cannot be read or is not valid.</exception>
+    internal static RoaringBitmap64 ReadVector(IRandomAccess source, ContentFile vector)
+    {
+        string where = Where(vector);
         long offset = vector.ContentOffset ?? throw new IcebergException($"{where} has no content offset.");
         long size = vector.ContentSizeInBytes ?? throw new IcebergException($"{where} has no content size.");
         if (size is < 12 or > int.MaxValue) throw new IcebergException($"{where} has a content size of {size} bytes, which no vector has.");
         using var buffer = new NativeBufferWriter((int)size);
         Span<byte> blob = buffer.GetSpan((int)size)[..(int)size];
         int read;
-        IRandomAccess? source = null;
         try
         {
-            source = Open(vector);
             read = offset + size > source.Length ? -1 : source.ReadAt(offset, blob);
         }
         catch (FileNotFoundException)
@@ -147,10 +167,6 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
         catch (IOException e)
         {
             throw new IcebergException($"{where} cannot be read: {e.Message}", e);
-        }
-        finally
-        {
-            Close(source);
         }
         if (read < size) throw new IcebergException($"{where}: the Puffin file ends before the vector does.");
         // The length of the magic and the vector (big-endian), the magic, the vector, the CRC-32 of magic and vector (big-endian).

@@ -61,6 +61,13 @@ internal abstract record TableEdit
     /// <summary>Removes table properties; a missing one is passed over when <paramref name="IfExists"/>.</summary>
     public sealed record UnsetProperties(IReadOnlyList<string> Keys, bool IfExists = false) : TableEdit;
 
+    /// <summary>
+    /// Raises the table's format version to <paramref name="FormatVersion"/> (2 or 3; Spark's <c>SET TBLPROPERTIES
+    /// ('format-version'='3')</c>): no data is rewritten; from 3 on every new snapshot assigns row ids, the snapshots
+    /// before keep none. Never lowered; the version the table has already changes nothing.
+    /// </summary>
+    public sealed record UpgradeFormatVersion(int FormatVersion) : TableEdit;
+
     // ------------------------------------------------------------------ branches and tags (refs)
 
     /// <summary>

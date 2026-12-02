@@ -136,21 +136,24 @@ internal static class IcebergMerge
                 // or not), every file with a clause of unmatched table rows.
                 HashSet<string> affected = mergeOnRead || touched.Count == 0 ? [] : bySource ? files : MatchedFiles(Joined());
                 token.ThrowIfCancellationRequested();
-                // A column of the joined rows goes along: a selection of literals alone would make one row of none.
+                // A column of the joined rows goes along: a selection of literals alone would make one row of none. Row
+                // lineage (v3): an updated row keeps its id, an inserted one has none (its table side is null); both
+                // have the commit's sequence number.
+                bool lineage = IcebergRowLineage.Kept(m);
                 LazyFrameHandle newRows = PolarsWrapper.LazySelect(PolarsWrapper.LazySelect(
                         PolarsWrapper.LazyFilter(Joined(), Taking(clauses, MergeClauseKind.MatchedUpdate, MergeClauseKind.NotMatchedBySourceUpdate, MergeClauseKind.NotMatchedInsert)),
-                        [.. NewColumns(schema, sourceColumns, clauses), PolarsWrapper.Col(ClauseColumn)]),
-                    [.. schema.Fields.Select(f => PolarsWrapper.Col(f.Name))]);
+                        [.. NewColumns(schema, sourceColumns, clauses), .. IcebergRowLineage.Updated(m), PolarsWrapper.Col(ClauseColumn)]),
+                    [.. schema.Fields.Select(f => PolarsWrapper.Col(f.Name)), .. IcebergRowLineage.Names(m)]);
                 IsolationLevel isolation = Isolation.Of(m.Properties, "merge");
                 if (touched.Count == 0)
                 {
                     // Nothing replaced: the rows inserted are appended (none: nothing is committed).
-                    written = IcebergKernelWrite.WriteDataFiles(t, m, newRows, null, token);
+                    written = IcebergKernelWrite.WriteDataFiles(t, m, newRows, null, token, lineage: lineage);
                     return written.Count == 0 ? null : new AppendFiles(written) { SchemaChange = evolution, Branch = branch };
                 }
                 if (mergeOnRead)
                 {
-                    List<ContentFile> rows = IcebergKernelWrite.WriteDataFiles(t, m, newRows, null, token);
+                    List<ContentFile> rows = IcebergKernelWrite.WriteDataFiles(t, m, newRows, null, token, lineage: lineage);
                     written = [.. rows];
                     token.ThrowIfCancellationRequested();
                     HashSet<string> merged = new(StringComparer.Ordinal);
@@ -164,9 +167,9 @@ internal static class IcebergMerge
                     };
                 }
                 // Those files written again: their rows not replaced or deleted, then the rows written.
-                LazyFrameHandle kept = PolarsWrapper.LazySelect(Untouched(scans.Rows(affected, paths: true, positions: true), touched),
-                    [.. schema.Fields.Select(f => PolarsWrapper.Col(f.Name))]);
-                written = IcebergKernelWrite.WriteDataFiles(t, m, DmlTable.Concat([kept, newRows])!, null, token);
+                LazyFrameHandle kept = PolarsWrapper.LazySelect(Untouched(scans.Rows(affected, paths: true, positions: true, lineage: lineage), touched),
+                    [.. schema.Fields.Select(f => PolarsWrapper.Col(f.Name)), .. IcebergRowLineage.Carried(m)]);
+                written = IcebergKernelWrite.WriteDataFiles(t, m, DmlTable.Concat([kept, newRows])!, null, token, lineage: lineage);
                 return new OverwriteFiles
                 {
                     Added = written, Removed = affected, BaseSnapshotId = scans.Snapshot!.SnapshotId, ConflictDetectionFilter = bySource ? null : pushed,
@@ -251,7 +254,8 @@ internal static class IcebergMerge
     private static LazyFrameHandle Join(PlannedScans scans, IReadOnlySet<string> files, DataFrameHandle source, IcebergSchema schema, string[] sourceColumns,
         string[] keys, IReadOnlyList<MergeClause> clauses)
     {
-        LazyFrameHandle table = PolarsWrapper.LazyWithColumns(scans.Rows(files, paths: true, positions: true), [PolarsWrapper.Alias(PolarsWrapper.Lit(true), InTarget)]);
+        LazyFrameHandle table = PolarsWrapper.LazyWithColumns(scans.Rows(files, paths: true, positions: true, lineage: IcebergRowLineage.Kept(scans.Metadata)),
+            [PolarsWrapper.Alias(PolarsWrapper.Lit(true), InTarget)]);
         List<ExprHandle> columns = [];
         foreach (string column in sourceColumns)
         {
@@ -320,6 +324,10 @@ internal static class IcebergMerge
                 MergeClause clause = clauses[i];
                 if (clause.Kind is MergeClauseKind.MatchedDelete or MergeClauseKind.NotMatchedBySourceDelete) continue;
                 bool insert = clause.Kind == MergeClauseKind.NotMatchedInsert;
+                if (insert && field.WriteDefault is { } writeDefault
+                    && !(clause.Set is { } given ? given.Any(a => a.Column == field.Name && a.Value is not null) : inSource))
+                    throw new IcebergException($"A merge clause inserts rows without the column '{field.Name}', whose write default ({writeDefault}) the table asks "
+                                               + "writers to fill in, which this writer does not do yet: give the column's values.");
                 ExprHandle own = clause.Set is { } set
                     ? set.FirstOrDefault(a => a.Column == field.Name) is { Value: not null } a ? PolarsWrapper.CloneExpr(a.Value)
                     : insert ? PolarsWrapper.LitNull() : PolarsWrapper.Col(field.Name)

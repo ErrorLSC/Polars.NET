@@ -50,6 +50,8 @@ internal static partial class TableEditor
         private readonly Dictionary<string, string?> _properties = new(StringComparer.Ordinal);
         // The sort order's fields as the edits left them; null while no edit set one.
         private SortField[]? _sort;
+        // The format version an edit raises the table to; null while none does.
+        private int? _upgrade;
 
         public void Apply(TableEdit edit)
         {
@@ -73,6 +75,7 @@ internal static partial class TableEditor
                     break;
                 case TableEdit.SetProperties set: SetProperties(set.Properties); break;
                 case TableEdit.UnsetProperties unset: UnsetProperties(unset.Keys, unset.IfExists); break;
+                case TableEdit.UpgradeFormatVersion upgrade: Upgrade(upgrade.FormatVersion); break;
                 default:
                     if (ApplyRef(edit)) break; throw new ArgumentException($"No edit {edit.GetType().Name} is known.", nameof(edit));
             }
@@ -270,7 +273,7 @@ internal static partial class TableEditor
                 if (string.IsNullOrEmpty(key)) throw new ArgumentException("A table property has no name.", nameof(properties));
                 ArgumentNullException.ThrowIfNull(value, key);
                 if (key == "format-version")
-                    throw Error("The table property 'format-version' is not set here: an upgrade of the table's format version is not offered.");
+                    throw Error("The table property 'format-version' is not set as a property: upgrade the table's format version with IcebergChange.UpgradeFormatVersion.");
                 if (Reserved.Contains(key)) throw Error($"The table property '{key}' is reserved: Iceberg sets it from the table's metadata.");
                 _properties[key] = value;
             }
@@ -291,12 +294,23 @@ internal static partial class TableEditor
             }
         }
 
+        private void Upgrade(int version)
+        {
+            int now = _upgrade ?? m.FormatVersion;
+            if (version is not (2 or 3))
+                throw new ArgumentOutOfRangeException(nameof(version), version, "A table is upgraded to format version 2 or 3.");
+            if (version < now) throw Error($"The table is of format version {now}: a format version is never lowered (to {version}).");
+            if (version > now) _upgrade = version;
+        }
+
         // ------------------------------------------------------------------ the change
 
         public TableChange? Change()
         {
             List<TableUpdate> updates = [];
             List<TableRequirement> requirements = [];
+            // The upgrade first, as Java sends it (it needs no other requirement).
+            if (_upgrade is int version) updates.Add(new TableUpdate.UpgradeFormatVersion(version));
             IcebergSchema current = m.CurrentSchema;
             if (!SameStruct(_schema, current.Struct))
             {

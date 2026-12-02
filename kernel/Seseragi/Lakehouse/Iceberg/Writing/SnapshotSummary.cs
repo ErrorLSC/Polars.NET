@@ -9,7 +9,7 @@ internal static class SnapshotSummary
 {
     /// <summary>
     /// The summary of a snapshot, as Java's library writes it: its operation (<see cref="SnapshotChange.Operation"/>),
-    /// the data and delete files added and removed, the partitions they are in, the manifests made, kept and replaced,
+    /// the data and delete files added and removed (deletion vectors apart, each its blob's size), the partitions they are in, the manifests made, kept and replaced,
     /// and the table's totals (the parent's, changed by the files; a total the parent does not tell is left out).
     /// </summary>
     public static Dictionary<string, string> Of(Snapshot? parent, SnapshotChange change, IReadOnlyList<ContentFile> removed,
@@ -17,8 +17,9 @@ internal static class SnapshotSummary
     {
         IReadOnlyList<ContentFile> files = change.Added, deletes = change.AddedDeletes;
         long records = files.Sum(static f => f.RecordCount), removedRecords = removed.Sum(static f => f.RecordCount);
-        long bytes = files.Sum(static f => f.FileSizeInBytes) + deletes.Sum(static f => f.FileSizeInBytes);
-        long removedBytes = removed.Sum(static f => f.FileSizeInBytes) + removedDeletes.Sum(static f => f.FileSizeInBytes);
+        // A deletion vector counts its blob's size (its Puffin file's is shared).
+        long bytes = files.Sum(static f => f.FileSizeInBytes) + deletes.Sum(Size);
+        long removedBytes = removed.Sum(static f => f.FileSizeInBytes) + removedDeletes.Sum(Size);
         long positions = Deletes(deletes, FileContent.PositionDeletes), removedPositions = Deletes(removedDeletes, FileContent.PositionDeletes);
         long equalities = Deletes(deletes, FileContent.EqualityDeletes), removedEqualities = Deletes(removedDeletes, FileContent.EqualityDeletes);
         // Java's RowDelta: deletes only (data files removed, delete files added) is a delete; data files only added an append.
@@ -38,17 +39,19 @@ internal static class SnapshotSummary
         }
         if (deletes.Count > 0)
         {
-            if (deletes.Any(static f => f.Content == FileContent.PositionDeletes))
-                summary["added-position-delete-files"] = Text(deletes.Count(static f => f.Content == FileContent.PositionDeletes));
+            if (deletes.Any(PositionFile))
+                summary["added-position-delete-files"] = Text(deletes.Count(PositionFile));
             summary["added-delete-files"] = Text(deletes.Count);
+            if (deletes.Any(DeletionVectorFiles.IsVector)) summary["added-dvs"] = Text(deletes.Count(DeletionVectorFiles.IsVector));
         }
         if (removedDeletes.Count > 0)
         {
-            if (removedDeletes.Any(static f => f.Content == FileContent.PositionDeletes))
-                summary["removed-position-delete-files"] = Text(removedDeletes.Count(static f => f.Content == FileContent.PositionDeletes));
+            if (removedDeletes.Any(PositionFile))
+                summary["removed-position-delete-files"] = Text(removedDeletes.Count(PositionFile));
             if (removedDeletes.Any(static f => f.Content == FileContent.EqualityDeletes))
                 summary["removed-equality-delete-files"] = Text(removedDeletes.Count(static f => f.Content == FileContent.EqualityDeletes));
             summary["removed-delete-files"] = Text(removedDeletes.Count);
+            if (removedDeletes.Any(DeletionVectorFiles.IsVector)) summary["removed-dvs"] = Text(removedDeletes.Count(DeletionVectorFiles.IsVector));
         }
         if (files.Count + deletes.Count > 0) summary["added-files-size"] = Text(bytes);
         if (removed.Count + removedDeletes.Count > 0) summary["removed-files-size"] = Text(removedBytes);
@@ -69,6 +72,11 @@ internal static class SnapshotSummary
         return summary;
 
         static long Deletes(IReadOnlyList<ContentFile> files, FileContent content) => files.Where(f => f.Content == content).Sum(static f => f.RecordCount);
+
+        // A position delete file, not a deletion vector (Java counts those apart: added-dvs, removed-dvs).
+        static bool PositionFile(ContentFile f) => f.Content == FileContent.PositionDeletes && !DeletionVectorFiles.IsVector(f);
+
+        static long Size(ContentFile f) => DeletionVectorFiles.IsVector(f) ? f.ContentSizeInBytes ?? f.FileSizeInBytes : f.FileSizeInBytes;
 
         void Total(string key, long change)
         {

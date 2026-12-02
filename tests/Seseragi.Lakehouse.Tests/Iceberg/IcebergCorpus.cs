@@ -66,6 +66,20 @@ internal static class IcebergCorpus
     /// <summary>The table's storage, rooted at its directory, reading the corpus where its metadata points.</summary>
     public static IFileSystem Storage(string name) => new Remapped(TableLocation(name));
 
+    private static readonly Lazy<JsonDocument> LineageIndex = new(() => JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Root, "lineage", "corpus.json"))));
+
+    /// <summary>
+    /// The row lineage corpus (TestData/iceberg/lineage, gen_lineage_corpus.py): its tables, each with every snapshot's
+    /// rows as Spark reads them with <c>_row_id</c> and <c>_last_updated_sequence_number</c> (<c>[id, row id, sequence]</c>).
+    /// </summary>
+    public static JsonElement LineageTables => LineageIndex.Value.RootElement.GetProperty("tables");
+
+    /// <summary>A lineage corpus table's directory, as its metadata names it.</summary>
+    public static string LineageLocation(string name) => $"{GeneratedRoot}/lineage/warehouse/db/{name}";
+
+    /// <summary>A lineage corpus table's storage (as <see cref="Storage"/>).</summary>
+    public static IFileSystem LineageStorage(string name) => new Remapped(LineageLocation(name));
+
     /// <summary>
     /// A local file system rooted at a table directory under the generated root, every path under that root (as a plain
     /// path, <c>file:/...</c> or <c>file:///...</c>) read from the corpus copy instead.

@@ -55,6 +55,54 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
         Assert.Equal("zstd", detail.Properties["write.parquet.compression-codec"]);
     }
 
+    /// <summary>Rows as <c>id|row id|sequence</c> (a null as <c>-</c>), by id.</summary>
+    private static string[] OurLineage(IcebergRestCatalog catalog, string ns, string table)
+    {
+        using DataFrame read = catalog.ReadTable([ns], table, includeRowLineage: true);
+        using DataFrame sorted = read.Sort(Col("id"));
+        long?[] rowIds = sorted["_row_id"].ToArray<long?>(), sequences = sorted["_last_updated_sequence_number"].ToArray<long?>();
+        return [.. sorted["id"].ToArray<long>().Select((id, i) => $"{id}|{rowIds[i]?.ToString() ?? "-"}|{sequences[i]?.ToString() ?? "-"}")];
+    }
+
+    private string[] SparkLineage(string ns, string table) =>
+        rest.Spark($"Q:SELECT concat_ws('|', CAST(id AS STRING), coalesce(CAST(_row_id AS STRING), '-'), coalesce(CAST(_last_updated_sequence_number AS STRING), '-')) FROM rest.{ns}.{table} ORDER BY id")[0];
+
+    [IcebergSparkFact]
+    public void Tables_of_format_version_3_are_made_upgraded_and_written_through_the_catalog_with_their_row_lineage()
+    {
+        using IcebergRestCatalog catalog = Catalog();
+        string ns = IcebergRestFixture.NewNamespace();
+        catalog.CreateNamespace([ns]);
+        // Made by its first write (staged), then changed: an append, a merge-on-read delete (a deletion vector), an update.
+        Dictionary<string, string> v3 = new() { ["format-version"] = "3", ["write.delete.mode"] = "merge-on-read", ["write.update.mode"] = "merge-on-read" };
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x"), new(2, "b", "x"), new(3, "c", "y")]))
+            catalog.WriteTable([ns], "t", rows, partitionBy: [IcebergPartitionField.Identity("part")], properties: v3);
+        using (DataFrame more = DataFrame.From<Row>([new(4, "d", "x")])) catalog.WriteTable([ns], "t", more);
+        catalog.Delete([ns], "t", Col("id") == 2L);
+        catalog.Update([ns], "t", Col("id") == 1L, new Dictionary<string, Expr> { ["s"] = Lit("A") });
+        IcebergTableDetail detail = catalog.Detail([ns], "t");
+        Assert.Equal(3, detail.FormatVersion);
+        string[] read = OurLineage(catalog, ns, "t");
+        Assert.Equal(read, SparkLineage(ns, "t"));
+        Assert.Equal(["1|A|x", "3|c|y", "4|d|x"], Sparks(ns, "t"));
+        Assert.EndsWith("|4", read[0]); // the update's sequence number
+        // The delete's vector, then the update's (holding both rows of the file; the first stays on disk until expired).
+        Assert.Equal(2, Directory.GetFiles(detail.Location.Replace("file:", ""), "*.puffin", SearchOption.AllDirectories).Length);
+
+        // A table made empty in version 2, written, upgraded through the catalog: lineage from the next commit on.
+        catalog.CreateTable([ns], "u", PolarsSchema.From<Row>());
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x")])) catalog.WriteTable([ns], "u", rows);
+        Assert.Equal(2, catalog.Detail([ns], "u").FormatVersion);
+        catalog.AlterTable([ns], "u", [IcebergChange.UpgradeFormatVersion(3)]);
+        Assert.Equal(3, catalog.Detail([ns], "u").FormatVersion);
+        using (DataFrame rows = DataFrame.From<Row>([new(2, "b", "x")])) catalog.WriteTable([ns], "u", rows);
+        Assert.Equal(OurLineage(catalog, ns, "u"), SparkLineage(ns, "u"));
+        Assert.Equal(["1|1|1", "2|0|2"], OurLineage(catalog, ns, "u"));
+        // And a table created empty in version 3.
+        catalog.CreateTable([ns], "w", PolarsSchema.From<Row>(), properties: new Dictionary<string, string> { ["format-version"] = "3" });
+        Assert.Equal(3, catalog.Detail([ns], "w").FormatVersion);
+    }
+
     [IcebergSparkFact]
     public void A_table_whose_data_files_are_Avro_is_written_through_the_catalog_and_Spark_reads_it()
     {

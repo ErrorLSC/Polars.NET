@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text;
 using Apache.Arrow;
+using Kaminari.Sazanami.Bitmaps;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -19,7 +20,7 @@ namespace Polars.NET.Core.Iceberg;
 
 /// <summary>
 /// Deletes merge-on-read (<c>write.delete.mode</c> <c>merge-on-read</c>), as Spark (with Iceberg 1.12) makes them: the
-/// rows deleted are written to position delete files, the data files stay.
+/// rows deleted are written to position delete files (format version 2) or deletion vectors (3), the data files stay.
 /// </summary>
 internal static class IcebergMergeOnRead
 {
@@ -108,8 +109,9 @@ internal static class IcebergMergeOnRead
         // Not cancelled: these files are removed whatever stopped the commit.
         static async ValueTask RemoveAsync(IWritableFileSystem store, TableLocations locations, List<ContentFile> files, bool async)
         {
-            foreach (ContentFile file in files)
-                await store.DeleteAsync(locations.Relative(file.FilePath), async, CancellationToken.None).ConfigureAwait(false);
+            // The deletion vectors of one Puffin file share its path: each file once.
+            foreach (string file in files.Select(static f => f.FilePath).Distinct(StringComparer.Ordinal))
+                await store.DeleteAsync(locations.Relative(file), async, CancellationToken.None).ConfigureAwait(false);
         }
     }
 
@@ -192,6 +194,7 @@ internal static class IcebergMergeOnRead
     internal static List<ContentFile> WriteDeleteFiles(IcebergTableFiles t, TableMetadata m, TableLocations locations, IWritableFileSystem store,
         Dictionary<string, ScanTask> candidates, Dictionary<string, DeletedRows> positions, HashSet<string> merged)
     {
+        if (m.FormatVersion >= 3) return WriteVectors(t, locations, store, candidates, positions, merged);
         PositionDeleteFormat format = IcebergWriteSettings.DeleteFormat(m.Properties, $"The table at {t.Location}");
         string writeId = Guid.NewGuid().ToString(), extension = format.Avro ? ".avro" : ".parquet";
         Dictionary<int, PartitionKeys> keys = [];
@@ -218,7 +221,7 @@ internal static class IcebergMergeOnRead
                     (IFileSystem files, string at) = t.Reading(delete.FilePath, locations);
                     var source = new FileSystemRandomAccess(files, at, delete.FileSizeInBytes);
                     if (PositionDeletes.Read(source, delete).TryGetValue(path, out List<long>? old)) rows.Add(CollectionsMarshal.AsSpan(old));
-                    merged.Add(delete.FilePath);
+                    merged.Add(DeletionVectorFiles.Key(delete));
                 }
                 written.Add(Write(task.File.SpecId, task.File.Partition, [rows]));
             }
@@ -236,6 +239,51 @@ internal static class IcebergMergeOnRead
             string? partitionPath = partition.Length == 0 ? null : partitionKeys.PathOf(partition);
             string at = locations.DataFile(partitionPath, $"00000-0-{writeId}-{written.Count + 1:D5}-deletes{extension}");
             return PositionDeleteFiles.Write(store, locations.Relative(at), at, format, rows, specId, partition);
+        }
+    }
+
+    /// <summary>
+    /// Writes the deletion vectors of <paramref name="positions"/> (format version 3; Spark's, whatever the delete
+    /// granularity): one Puffin file, a vector per data file holding every row deleted in it, those the change deletes and
+    /// those deleted before (its vector's, else every position delete file's of its partition that deletes rows of it,
+    /// as readers then read the vector alone). The vector it had and the position delete files of it alone are removed
+    /// (<paramref name="merged"/>, by <see cref="DeletionVectorFiles.Key"/>); position delete files of several data files
+    /// stay, as Java leaves them. The file is removed when this throws.
+    /// </summary>
+    private static List<ContentFile> WriteVectors(IcebergTableFiles t, TableLocations locations, IWritableFileSystem store,
+        Dictionary<string, ScanTask> candidates, Dictionary<string, DeletedRows> positions, HashSet<string> merged)
+    {
+        List<DeletionVectorFiles.Vector> vectors = [];
+        try
+        {
+            foreach ((string path, DeletedRows rows) in positions)
+            {
+                ScanTask task = candidates[path];
+                foreach (ContentFile delete in task.PositionDeletes)
+                {
+                    (IFileSystem files, string at) = t.Reading(delete.FilePath, locations);
+                    var source = new FileSystemRandomAccess(files, at, delete.FileSizeInBytes);
+                    if (PositionDeletes.Read(source, delete).TryGetValue(path, out List<long>? old)) rows.Add(CollectionsMarshal.AsSpan(old));
+                    if (PositionDeleteFiles.ScopedTo(delete, path)) merged.Add(DeletionVectorFiles.Key(delete));
+                }
+                RoaringBitmap64 bitmap = RoaringBitmap64.FromSorted(rows.Positions);
+                if (task.DeletionVector is { } vector)
+                {
+                    (IFileSystem files, string at) = t.Reading(vector.FilePath, locations);
+                    using RoaringBitmap64 before = PositionDeletes.ReadVector(new FileSystemRandomAccess(files, at, vector.FileSizeInBytes), vector);
+                    RoaringBitmap64 union = bitmap.Union(before);
+                    bitmap.Dispose();
+                    bitmap = union;
+                    merged.Add(DeletionVectorFiles.Key(vector));
+                }
+                vectors.Add(new DeletionVectorFiles.Vector(task.File, bitmap));
+            }
+            string puffin = locations.DataFile(null, $"00000-0-{Guid.NewGuid()}-00001-deletes.puffin");
+            return DualMode.Sync(DeletionVectorFiles.WriteAsync(store, locations.Relative(puffin), puffin, vectors, async: false, default));
+        }
+        finally
+        {
+            foreach (DeletionVectorFiles.Vector v in vectors) v.Rows.Dispose();
         }
     }
 }

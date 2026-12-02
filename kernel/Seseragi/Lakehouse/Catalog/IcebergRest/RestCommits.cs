@@ -239,6 +239,12 @@ internal static class RestUpdates
                     w.WriteEndArray();
                     w.WriteEndObject();
                     break;
+                case TableUpdate.UpgradeFormatVersion upgrade:
+                    w.WriteStartObject();
+                    w.WriteString("action", "upgrade-format-version");
+                    w.WriteNumber("format-version", upgrade.FormatVersion);
+                    w.WriteEndObject();
+                    break;
                 default:
                     throw new InvalidOperationException($"The update {update.GetType().Name} is not one a REST commit sends.");
             }

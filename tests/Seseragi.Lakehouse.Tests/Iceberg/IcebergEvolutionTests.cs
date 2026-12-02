@@ -240,7 +240,7 @@ public sealed class IcebergEvolutionTests
         Assert.Empty(change.Requirements); // the table's uuid only, as Java asserts it
         Assert.Null(Apply(m, new TableEdit.SetProperties(new Dictionary<string, string> { ["a"] = "1" }), new TableEdit.UnsetProperties(["nope"], IfExists: true)));
         Assert.Contains("no property 'nope'", Refused(m, new TableEdit.UnsetProperties(["nope"])));
-        Assert.Contains("'format-version' is not set here", Refused(m, new TableEdit.SetProperties(new Dictionary<string, string> { ["format-version"] = "3" })));
+        Assert.Contains("'format-version' is not set as a property: upgrade the table's format version with IcebergChange.UpgradeFormatVersion", Refused(m, new TableEdit.SetProperties(new Dictionary<string, string> { ["format-version"] = "3" })));
         Assert.Contains("reserved", Refused(m, new TableEdit.SetProperties(new Dictionary<string, string> { ["current-snapshot-id"] = "3" })));
         Assert.Contains("reserved", Refused(m, new TableEdit.UnsetProperties(["uuid"])));
     }

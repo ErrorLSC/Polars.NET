@@ -543,3 +543,31 @@ let ``Writes, deletes, updates and merges go to the branch they name and main st
     Assert.Equal<(int64 * string) list>([ 1L, "eu"; 2L, "us" ], rowsOf table)
     Assert.Equal(before.CurrentSnapshotId, (Iceberg.Detail table).CurrentSnapshotId)
     Assert.Throws<IcebergException>(fun () -> more.WriteIceberg(table, branch = "nope")) |> ignore
+
+type Lineage = { Id: int64; _row_id: Nullable<int64>; _last_updated_sequence_number: Nullable<int64> }
+
+/// The rows' (id, row id, sequence number), by id; null as -1.
+let private lineageOf (table: string) =
+    use df = DataFrame.ReadIceberg(table, includeRowLineage = true)
+    df.ToRecords<Lineage>()
+    |> Seq.map (fun r -> r.Id, (if r._row_id.HasValue then r._row_id.Value else -1L), (if r._last_updated_sequence_number.HasValue then r._last_updated_sequence_number.Value else -1L))
+    |> Seq.sort
+    |> List.ofSeq
+
+[<Fact>]
+let ``Format version 3 tables are made, upgraded and read with their row lineage`` () =
+    use dir = new TempDirectory("iceberg-fs-v3-")
+    let made = Path.Combine(dir.Path, "made")
+    use first = frame [ reading 1L "eu"; reading 2L "us" ]
+    first.WriteIceberg(made, properties = Map [ "format-version", "3" ])
+    Assert.Equal(3, (Iceberg.Detail made).FormatVersion)
+    Assert.Equal<(int64 * int64 * int64) list>([ 1L, 0L, 1L; 2L, 1L, 1L ], lineageOf made)
+
+    let upgraded = Path.Combine(dir.Path, "upgraded")
+    first.WriteIceberg upgraded
+    Assert.Throws<IcebergException>(fun () -> lineageOf upgraded |> ignore) |> ignore
+    Iceberg.AlterTable(upgraded, [ IcebergChange.UpgradeFormatVersion 3 ])
+    Assert.Equal<(int64 * int64 * int64) list>([ 1L, -1L, -1L; 2L, -1L, -1L ], lineageOf upgraded)
+    use more = frame [ reading 3L "eu" ]
+    more.WriteIceberg upgraded
+    Assert.Equal<(int64 * int64 * int64) list>([ 1L, 1L, 1L; 2L, 2L, 1L; 3L, 0L, 2L ], lineageOf upgraded)

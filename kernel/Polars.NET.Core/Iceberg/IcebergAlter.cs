@@ -34,7 +34,7 @@ internal sealed class IcebergAlteration
 /// <summary>
 /// Changes to Iceberg tables' schemas, partition specs and properties, as Spark's <c>ALTER TABLE</c> statements make
 /// them (<see cref="TableEditor"/>): any number in one commit, each seeing what the ones before it made; nothing
-/// committed when they change nothing. Format version 2 tables.
+/// committed when they change nothing. Format version 2 and 3 tables.
 /// </summary>
 internal static class IcebergAlter
 {
@@ -139,6 +139,12 @@ internal static class IcebergAlter
         return new(new TableEdit.UnsetProperties([.. keys], ifExists));
     }
 
+    /// <summary>Raises the table's format version (2 or 3; never lowered).</summary>
+    public static IcebergAlteration UpgradeFormatVersion(int formatVersion) =>
+        formatVersion is 2 or 3
+            ? new(new TableEdit.UpgradeFormatVersion(formatVersion))
+            : throw new ArgumentOutOfRangeException(nameof(formatVersion), formatVersion, "A table is upgraded to format version 2 or 3.");
+
     // ------------------------------------------------------------------ branches and tags
 
     /// <summary>Makes a branch at a snapshot (null: the current one; a table of none gets an empty snapshot for it).</summary>
@@ -215,7 +221,7 @@ internal static class IcebergAlter
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="IcebergException">A change is not one the table takes (the message names it), the table is not of
-    /// format version 2, or the commit failed.</exception>
+    /// format version 2 or 3, or the commit failed.</exception>
     public static void AlterTable(string location, IReadOnlyList<IcebergAlteration> changes, CloudArgs? cloud) =>
         DualMode.Sync(AlterTableAsync(location, changes, cloud, async: false, default));
 

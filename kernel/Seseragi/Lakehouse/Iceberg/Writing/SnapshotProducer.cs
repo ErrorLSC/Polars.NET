@@ -8,7 +8,7 @@ using Kaminari.Sazanami.Concurrency;
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
 /// <summary>
-/// Makes snapshots (format version 2) and commits them to a table: a new snapshot on <c>main</c> whose manifest list
+/// Makes snapshots (format version 2 or 3: row ids assigned, <see cref="RowIds"/>) and commits them to a table: a new snapshot on <c>main</c> whose manifest list
 /// holds the new manifests of the files added and the current snapshot's manifests, then made the table's through its
 /// <see cref="ICommitTarget"/> (a path's next metadata file created only if no other writer created it first, a
 /// catalog's commit); otherwise the table is read again and the snapshot made anew on what it holds now (the new
@@ -113,7 +113,7 @@ internal static class SnapshotProducer
                 string location = locations.MetadataFile($"{commitId}-m0.avro");
                 ours.Add(locations.Relative(location));
                 long manifestLength = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), schema, spec,
-                    [.. added.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, change.AddedDataSequenceNumber, null, f))], ManifestContent.Data, async, cancellationToken).ConfigureAwait(false);
+                    [.. added.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, change.AddedDataSequenceNumber, null, f))], ManifestContent.Data, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
                 // Its sequence numbers are the snapshot's, set at each attempt (its files' data sequence number the change's, when it gives one).
                 addedManifest = new ManifestFile(location, manifestLength, spec.SpecId, ManifestContent.Data, 0, 0, snapshotId,
                     added.Count, 0, 0, added.Sum(static f => f.RecordCount), 0, 0, PartitionSummaries.Of(spec, schema, added), null);
@@ -127,7 +127,7 @@ internal static class SnapshotProducer
                 string location = locations.MetadataFile($"{commitId}-m{ours.Count}.avro");
                 ours.Add(locations.Relative(location));
                 long manifestLength = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), schema, deleteSpec,
-                    [.. deletes.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, null, null, f))], ManifestContent.Deletes, async, cancellationToken).ConfigureAwait(false);
+                    [.. deletes.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, null, null, f))], ManifestContent.Deletes, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
                 addedDeleteManifests.Add(new ManifestFile(location, manifestLength, deleteSpec.SpecId, ManifestContent.Deletes, 0, 0, snapshotId,
                     deletes.Count, 0, 0, deletes.Sum(static f => f.RecordCount), 0, 0, PartitionSummaries.Of(deleteSpec, schema, deletes), null));
             }
@@ -137,6 +137,8 @@ internal static class SnapshotProducer
                 TableMetadata now = target.Metadata;
                 if (now.CurrentSchemaId != m.CurrentSchemaId || now.DefaultSpecId != m.DefaultSpecId)
                     throw new IcebergException($"The table {name} changed its schema or partitioning while this write ran; write again.");
+                if (now.FormatVersion != m.FormatVersion)
+                    throw new IcebergException($"The table {name} was upgraded to format version {now.FormatVersion} while this write ran; write again.");
                 long sequence = now.LastSequenceNumber + 1;
                 Snapshot? parent = Head(now, change.Branch, name);
                 if (parent is not null && parent.ManifestList is null)
@@ -150,13 +152,17 @@ internal static class SnapshotProducer
                 List<ManifestFile> deleteManifests = [.. addedDeleteManifests.Select(d => d with { SequenceNumber = sequence, MinSequenceNumber = sequence })];
                 List<ContentFile> removed = [], removedDeletes = [];
                 int kept = 0, rewritten = 0;
-                foreach (ManifestFile manifest in manifests)
+                HashSet<string>? removedPaths = null;
+                // The data manifests first: the deletion vectors of the data files they remove go too (Java's dangling DVs).
+                foreach (ManifestFile manifest in manifests.OrderBy(static f => f.Content == ManifestContent.Data ? 0 : 1))
                 {
                     // A manifest of deleted entries only (removed by an earlier snapshot) is not carried on.
                     if (manifest is { AddedFiles: 0, ExistingFiles: 0 }) continue;
                     bool data = manifest.Content == ManifestContent.Data;
                     List<ManifestFile> into = data ? listed : deleteManifests;
-                    Func<ContentFile, bool>? removes = data ? change.Removes : change.RemovesDeletes;
+                    // Only version 3 tables hold deletion vectors: a v2 commit reads no delete manifest for them.
+                    if (!data && removedPaths is null && removed.Count > 0 && now.FormatVersion >= 3) removedPaths = [.. removed.Select(static f => f.FilePath)];
+                    Func<ContentFile, bool>? removes = data ? change.Removes : Dangling(change.RemovesDeletes, removedPaths);
                     if (removes is null)
                     {
                         into.Add(manifest);
@@ -179,6 +185,8 @@ internal static class SnapshotProducer
                     rewritten++;
                 }
                 listed.AddRange(deleteManifests);
+                // Row lineage (v3): the snapshot's first row id is the table's next one as this attempt finds it.
+                long? firstRowId = RowIds.First(now), addedRows = RowIds.Assign(listed, firstRowId);
                 if (change.Required is { } required && removed.Count < required.Count)
                     throw new IcebergCommitConflictException($"A file this change removes is no longer in the table {name}: another writer removed it.");
                 if (change.RequiredDeletes is { } requiredDeletes && removedDeletes.Count < requiredDeletes.Count)
@@ -186,12 +194,13 @@ internal static class SnapshotProducer
 
                 string listLocation = locations.MetadataFile($"snap-{snapshotId}-{attempt}-{commitId}.avro");
                 attemptFiles.Add(locations.Relative(listLocation));
-                await ManifestWriter.WriteListAsync(files, locations.Relative(listLocation), snapshotId, parent?.SnapshotId, sequence, listed, async, cancellationToken).ConfigureAwait(false);
+                await ManifestWriter.WriteListAsync(files, locations.Relative(listLocation), snapshotId, parent?.SnapshotId, sequence, listed, now.FormatVersion, firstRowId,
+                    async, cancellationToken).ConfigureAwait(false);
 
                 long timestamp = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), now.LastUpdatedMs);
                 var snapshot = new Snapshot(snapshotId, parent?.SnapshotId, sequence, timestamp, listLocation, null,
                     SnapshotSummary.Of(parent, change, removed, removedDeletes, (addedManifest is null ? 0 : 1) + addedDeleteManifests.Count + rewritten, kept, rewritten),
-                    schema.SchemaId, null, null);
+                    schema.SchemaId, firstRowId, addedRows);
                 cancellationToken.ThrowIfCancellationRequested();
                 TableChange commit = change.SchemaChange is { } evolve
                     ? new TableChange([.. evolve.Updates, new TableUpdate.AddSnapshot(snapshot), TableChange.Moved(now, change.Branch, snapshotId)],
@@ -216,6 +225,14 @@ internal static class SnapshotProducer
     }
 
     /// <summary>
+    /// Whether a live delete file goes: one the change removes, or a deletion vector of a data file it removes (Java's
+    /// <c>ManifestFilterManager</c> drops such "dangling" vectors in the same commit; position delete files stay).
+    /// </summary>
+    private static Func<ContentFile, bool>? Dangling(Func<ContentFile, bool>? removes, HashSet<string>? removedPaths) =>
+        removedPaths is null ? removes
+        : d => removes?.Invoke(d) == true || (DeletionVectorFiles.IsVector(d) && d.ReferencedDataFile is { } referenced && removedPaths.Contains(referenced));
+
+    /// <summary>
     /// A manifest written again without <paramref name="gone"/>: those entries <c>DELETED</c> by this snapshot, the
     /// other live ones <c>EXISTING</c>, each with its sequence numbers and the snapshot that added it.
     /// </summary>
@@ -235,7 +252,7 @@ internal static class SnapshotProducer
             existing.Add(f);
         }
         PartitionSpec spec = m.Spec(manifest.SpecId);
-        long length = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), m.CurrentSchema, spec, entries, manifest.Content, async, cancellationToken).ConfigureAwait(false);
+        long length = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), m.CurrentSchema, spec, entries, manifest.Content, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
         return new ManifestFile(location, length, manifest.SpecId, manifest.Content, sequence,
             existing.Count == 0 ? sequence : existing.Min(static f => f.DataSequenceNumber), snapshotId,
             0, existing.Count, gone.Count, 0, existing.Sum(static f => f.RecordCount), gone.Sum(static f => f.RecordCount),
@@ -320,6 +337,13 @@ internal sealed record SnapshotChange
 
     /// <summary>The snapshot the change was made on (null: the table had none).</summary>
     public long? BaseSnapshotId { get; init; }
+
+    /// <summary>
+    /// The data files <see cref="AddedDeletes"/> add deletion vectors for: another writer having added one for any of
+    /// them since <see cref="BaseSnapshotId"/> is a conflict (a data file has at most one; Java's <c>validateAddedDVs</c>).
+    /// Null: none.
+    /// </summary>
+    public IReadOnlySet<string>? VectorsFor { get; init; }
 
     /// <summary>Whether a data file another writer added since <see cref="BaseSnapshotId"/> conflicts with the change; null: none does.</summary>
     public Func<ContentFile, bool>? ConflictsWith { get; init; }

@@ -17,7 +17,7 @@ namespace Polars.NET.Core.Iceberg;
 /// Table maintenance of Iceberg tables, as Iceberg's Java library does it: expiring old snapshots
 /// (<see cref="ExpireSnapshots"/>) and removing orphan files (<see cref="OrphanFiles"/>), on tables of every format
 /// version (1 to 3: neither writes data); compacting data files (<see cref="RewriteDataFiles(string, ExprHandle?, CloudArgs?)"/>)
-/// and rewriting manifests (<see cref="RewriteManifests(string, CloudArgs?)"/>), on version 2 tables.
+/// and rewriting manifests (<see cref="RewriteManifests(string, CloudArgs?)"/>), on version 2 and 3 tables (row lineage kept).
 /// </summary>
 internal static class IcebergMaintenance
 {
@@ -158,8 +158,8 @@ internal static class IcebergMaintenance
         for (int attempt = 1; ; attempt++)
         {
             TableMetadata m = target.Metadata;
-            if (m.FormatVersion != MetadataJson.FormatVersion)
-                throw new IcebergException($"The table {target.Name} is of format version {m.FormatVersion}; rewriting data files writes version 2 tables only.");
+            if (m.FormatVersion is not (2 or 3))
+                throw new IcebergException($"The table {target.Name} is of format version {m.FormatVersion}; rewriting data files writes version 2 and 3 tables only.");
             List<ContentFile> written = [];
             try
             {
@@ -200,7 +200,9 @@ internal static class IcebergMaintenance
                 foreach (RewriteGroup group in groups)
                 {
                     token.ThrowIfCancellationRequested();
-                    written.AddRange(IcebergKernelWrite.WriteDataFiles(t, m, scans.Rows(group.Paths), null, token, (ulong)group.FileSize));
+                    // Row lineage (v3): every row keeps its id and sequence number, written out (Spark's rewrite_data_files).
+                    bool lineage = IcebergRowLineage.Kept(m);
+                    written.AddRange(IcebergKernelWrite.WriteDataFiles(t, m, scans.Rows(group.Paths, lineage: lineage), null, token, (ulong)group.FileSize, lineage));
                 }
                 return Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteDataFiles.Change(start, all, groups, written);
             }

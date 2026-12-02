@@ -126,10 +126,11 @@ internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapsho
 
     /// <summary>
     /// The rows of the data files of <paramref name="files"/> (paths; their deletes applied): the table's columns, then
-    /// with <paramref name="paths"/> <see cref="FileColumn"/>, then with <paramref name="positions"/> <see cref="PositionColumn"/>.
+    /// with <paramref name="lineage"/> the row lineage columns, then with <paramref name="paths"/> <see cref="FileColumn"/>,
+    /// then with <paramref name="positions"/> <see cref="PositionColumn"/>.
     /// </summary>
-    public LazyFrameHandle Rows(IReadOnlySet<string> files, bool paths = false, bool positions = false) =>
-        Scan(new IcebergKernelScan.ScanHooks(OnlyFiles: files, RowIndexColumn: positions ? PositionColumn : null), paths ? FileColumn : null);
+    public LazyFrameHandle Rows(IReadOnlySet<string> files, bool paths = false, bool positions = false, bool lineage = false) =>
+        Scan(new IcebergKernelScan.ScanHooks(OnlyFiles: files, RowIndexColumn: positions ? PositionColumn : null, RowLineage: lineage), paths ? FileColumn : null);
 
     // The current snapshot and a branch's are read by the current schema (a snapshot asked for by id would be read by its
     // own: the columns as they were before a schema change made after it), as a change to the table reads it.
