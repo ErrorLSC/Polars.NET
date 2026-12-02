@@ -74,6 +74,7 @@ public static class IcebergKernelWrite
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         ArgumentNullException.ThrowIfNull(schema);
         (IcebergSchema table, int lastColumnId) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
+        FormatVersionTypes.Check(table.Struct, NewFormatVersion(properties), $"at {location}");
         PartitionSpec spec = NewTables.Spec(table, Partitioning(partitionColumns, partitionTransforms, partitionNames));
         SortOrder order = NewSortOrder(table, sortOrder, $"The table at {location} was not created: ");
         Dictionary<string, string> settings = NewProperties(properties);
@@ -160,6 +161,7 @@ public static class IcebergKernelWrite
                         using (SchemaHandle schema = PolarsWrapper.GetLazySchema(rows))
                         {
                             (IcebergSchema columns, int lastColumnId) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
+                            FormatVersionTypes.Check(columns.Struct, NewFormatVersion(properties), $"at {location}");
                             made = new NewTableMetadata(Guid.NewGuid().ToString(), t.Root, columns, lastColumnId, NewTables.Spec(columns, partitioning),
                                 new SortOrder(0, []), NewProperties(properties), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), NewFormatVersion(properties));
                         }
@@ -449,6 +451,9 @@ public static class IcebergKernelWrite
         // Each file's location, by its path in the store (paths are named one at a time).
         Dictionary<string, string> locationOf = new(StringComparer.Ordinal);
         IcebergSchema schema = lineage && IcebergRowLineage.Kept(m) ? Kaminari.Seseragi.Lakehouse.Iceberg.Scan.RowLineage.WithColumns(m.CurrentSchema) : m.CurrentSchema;
+        // The columns the files hold (unknown ones are left out of data files); the rows are aligned to them below.
+        IcebergSchema written = IcebergWriteColumns.Written(schema);
+        foreach (IcebergField field in written.Fields) IcebergGeo.CheckWritable(field.Type, field.Name);
         PartitionSpec spec = m.Spec(m.DefaultSpecId);
         int trailing = mustMatch is null ? 0 : 1;
         LazyFrameHandle shaped;
@@ -484,23 +489,23 @@ public static class IcebergKernelWrite
         string writeId = Guid.NewGuid().ToString();
         // The table's data file format (write.format.default): Parquet, or Avro as Iceberg's Java library writes it.
         bool avro = IcebergWriteSettings.DataFormat(m.Properties, $"The table at {location}") == "avro";
-        DatasetFileFormat? format = avro ? IcebergWriteSettings.AvroFormat(schema, m.Properties) : null;
+        DatasetFileFormat? format = avro ? IcebergWriteSettings.AvroFormat(written, m.Properties) : null;
         string extension = avro ? ".avro" : ".parquet";
         // Each file's partition values, by its path (paths are named one at a time).
         Dictionary<string, object?[]> partitionOf = new(StringComparer.Ordinal);
-        Func<RecordBatch, ManagedSink.ReshapedBatch>? reshape = IcebergWriteColumns.Reshaper(schema, reshaped, location);
+        Func<RecordBatch, ManagedSink.ReshapedBatch>? reshape = IcebergWriteColumns.Reshaper(written, reshaped, location);
         ManagedSink.SinkResult sunk;
         if (spec.Fields.Count == 0)
         {
-            sunk = ManagedSink.Sink<object?>(store, shaped, [], false, exported => IcebergWriteColumns.WriterSchema(exported, schema),
+            sunk = ManagedSink.Sink<object?>(store, shaped, [], false, exported => IcebergWriteColumns.WriterSchema(exported, written),
                 static _ => null, (_, index) => Named(null, $"{index:D5}-0-{writeId}-00001{extension}"), options, fileSize ?? IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing,
                 format, cancellationToken, reshape);
         }
         else
         {
-            var keys = new PartitionKeys(spec, schema);
+            var keys = new PartitionKeys(spec, written);
             sunk = ManagedSink.SinkKeyed(store, shaped, keys.Count, keys.Compute, row => keys.Values(row.Keys, row.Row),
-                exported => IcebergWriteColumns.WriterSchema(exported, schema), PathFor, options, fileSize ?? IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing, format,
+                exported => IcebergWriteColumns.WriterSchema(exported, written), PathFor, options, fileSize ?? IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing, format,
                 cancellationToken, reshape);
 
             string PathFor(object?[] values, long index)
@@ -513,14 +518,14 @@ public static class IcebergKernelWrite
         List<ContentFile> files = [];
         try
         {
-            var config = new MetricsConfig(schema, m.Properties);
+            var config = new MetricsConfig(written, m.Properties);
             foreach (ManagedSink.Written file in sunk.Files)
             {
                 object?[] partition = partitionOf.GetValueOrDefault(file.Relative) ?? [];
-                ContentFile written = file.Footer is { } footer
-                    ? DataFileMetrics.Of(locationOf[file.Relative], file.Size, footer.Metadata.Thrift!, schema, config, partition, spec.SpecId, footer.Exact)
+                ContentFile made = file.Footer is { } footer
+                    ? DataFileMetrics.Of(locationOf[file.Relative], file.Size, footer.Metadata.Thrift!, written, config, partition, spec.SpecId, footer.Exact)
                     : AvroDataFiles.Of(locationOf[file.Relative], file.Size, file.Rows, partition, spec.SpecId);
-                files.Add(written with { SortOrderId = sortOrderId });
+                files.Add(made with { SortOrderId = sortOrderId });
             }
             return files;
         }

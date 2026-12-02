@@ -571,3 +571,28 @@ let ``Format version 3 tables are made, upgraded and read with their row lineage
     use more = frame [ reading 3L "eu" ]
     more.WriteIceberg upgraded
     Assert.Equal<(int64 * int64 * int64) list>([ 1L, 1L, 1L; 2L, 2L, 1L; 3L, 0L, 2L ], lineageOf upgraded)
+
+type JsonText = { id: int; v: string }
+
+[<Fact>]
+let ``Format version 3 types: nanosecond timestamps, and JSON texts written as variants`` () =
+    use dir = new TempDirectory("iceberg-fs-v3t-")
+    let nanos = Path.Combine(dir.Path, "nanos")
+    use raw = frame [ reading 1L "eu" ]
+    use ns = raw.WithColumns([ pl.col("Ts").Cast(DataType.Datetime(TimeUnit.Nanoseconds)) |> pl.alias "Ts" ])
+    ns.WriteIceberg(nanos, properties = Map [ "format-version", "3" ])
+    Assert.Equal(3, (Iceberg.Detail nanos).FormatVersion)
+    use back = DataFrame.ReadIceberg nanos
+    Assert.Equal<Reading list>(ns.ToRecords<Reading>() |> List.ofSeq, back.ToRecords<Reading>() |> List.ofSeq)
+    // A version 2 table refuses them, saying how to go on.
+    let refused = Assert.Throws<IcebergException>(fun () -> ns.WriteIceberg(Path.Combine(dir.Path, "v2")))
+    Assert.Contains("format-version 3", refused.Message)
+
+    let variants = Path.Combine(dir.Path, "variants")
+    let variant = DataType.Extension("arrow.parquet.variant", DataType.Struct [ { Name = "metadata"; DataType = DataType.Binary }; { Name = "value"; DataType = DataType.Binary } ])
+    use schema = new PolarsSchema([ "id", DataType.Int32; "v", variant ])
+    Iceberg.CreateTable(variants, schema, properties = Map [ "format-version", "3" ])
+    use texts = DataFrame.ofRecords [ { id = 1; v = """{"b":1,"a":[true]}""" }; { id = 2; v = "2.5" } ]
+    texts.WriteIceberg variants
+    use read = DataFrame.ReadIceberg variants
+    Assert.Equal(2L, read.Height)

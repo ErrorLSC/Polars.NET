@@ -410,9 +410,9 @@ public static class VariantMetadataWriter
 {
     /// <summary>
     /// Writes metadata of <paramref name="names"/> (ids in their order), declared sorted when they are strictly
-    /// increasing by their UTF-8 bytes.
+    /// increasing by their UTF-8 bytes (unless <paramref name="declareSorted"/> is false: Spark's parse_json never declares it).
     /// </summary>
-    public static void Write(IReadOnlyList<string> names, IBufferWriter<byte> output)
+    public static void Write(IReadOnlyList<string> names, IBufferWriter<byte> output, bool declareSorted = true)
     {
         ArgumentNullException.ThrowIfNull(names);
         ArgumentNullException.ThrowIfNull(output);
@@ -423,12 +423,12 @@ public static class VariantMetadataWriter
         Span<byte> bytes = output.GetSpan(length)[..length];
         Write(bytes[1..], names.Count, offsetSize);
         int at = 1 + offsetSize * (names.Count + 2), offset = 0, previous = 0;
-        bool sorted = true;
+        bool sorted = declareSorted;
         for (int i = 0; i < names.Count; i++)
         {
             Write(bytes[(1 + offsetSize * (i + 1))..], offset, offsetSize);
             int written = Encoding.UTF8.GetBytes(names[i], bytes[(at + offset)..]);
-            if (i > 0 && bytes.Slice(at + previous, offset - previous).SequenceCompareTo(bytes.Slice(at + offset, written)) >= 0) sorted = false;
+            if (sorted && i > 0 && bytes.Slice(at + previous, offset - previous).SequenceCompareTo(bytes.Slice(at + offset, written)) >= 0) sorted = false;
             previous = offset;
             offset += written;
         }

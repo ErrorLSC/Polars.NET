@@ -28,6 +28,8 @@
     <None Include="..\Seseragi.Lakehouse.Tests\TestData\with-short-dv\*.bin" Link="TestData\with-short-dv\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <!-- Polars' native CSV reader on temporal / number texts, for the temporal pattern tests -->
     <None Include="TestData\temporal\*.tsv" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Spark 4.1's parse_json bytes, for the JSON to variant tests (gen_parse_json.py) -->
+    <None Include="TestData\variants\*.jsonl" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

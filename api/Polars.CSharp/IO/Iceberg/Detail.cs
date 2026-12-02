@@ -259,8 +259,11 @@ public static partial class Iceberg
     /// it by its directory. Every column is optional. Types are taken without loss: integers of 8 to 32 bits (and
     /// unsigned ones of 8 and 16) as <c>int</c>, 64-bit and unsigned 32-bit as <c>long</c>, categorical and enum columns
     /// as <c>string</c>, datetimes as <c>timestamp</c> (with a time zone: <c>timestamptz</c>), times as <c>time</c>
-    /// (written in microseconds: a time with nanoseconds is refused when written); nanosecond datetimes and unsigned
-    /// 64-bit integers are refused (this writer has no type for them; cast them first).
+    /// (written in microseconds: a time with nanoseconds is refused when written); unsigned 64-bit integers are refused
+    /// (no type holds them; cast them first). Format version 3's types (a version 2 table refuses them): nanosecond
+    /// datetimes as <c>timestamp_ns</c> (<c>timestamptz_ns</c>), <c>arrow.parquet.variant</c> columns as <c>variant</c>,
+    /// <c>geoarrow.wkb</c> columns as <c>geometry</c> (<c>geography</c> when their metadata names edges; their CRS, else
+    /// <c>OGC:CRS84</c>), the null type as <c>unknown</c>.
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="schema">The columns of the table.</param>
@@ -273,7 +276,7 @@ public static partial class Iceberg
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">A table exists there, a column's type has no
     /// Iceberg type, the partitioning is not valid (a column it lacks, a transform that does not apply to the column's type,
     /// a name repeated or a column's), the sort order is not (a column it lacks or that is not primitive, a transform that
-    /// does not apply to the column's type), or a property is reserved (<c>format-version</c> may only be 2).</exception>
+    /// does not apply to the column's type), a property is reserved (<c>format-version</c> may be 2 or 3), or a column is of a type of format version 3 in a version 2 table.</exception>
     public static void CreateTable(string location, IntoSchema schema, IEnumerable<IcebergPartitionField>? partitionBy = null,
         IEnumerable<IcebergSortField>? sortOrder = null, IReadOnlyDictionary<string, string>? properties = null, CloudOptions? cloudOptions = null) =>
         DualMode.Sync(CreateTableCore(location, schema, partitionBy, sortOrder, properties, cloudOptions, async: false, default));

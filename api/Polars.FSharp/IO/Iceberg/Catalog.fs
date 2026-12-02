@@ -468,8 +468,10 @@ type Iceberg =
     /// it by its directory. Every column is optional. Types are taken without loss: integers of 8 to 32 bits (and
     /// unsigned ones of 8 and 16) as <c>int</c>, 64-bit and unsigned 32-bit as <c>long</c>, categorical and enum columns
     /// as <c>string</c>, datetimes as <c>timestamp</c> (with a time zone: <c>timestamptz</c>), times as <c>time</c>
-    /// (written in microseconds); nanosecond datetimes and unsigned 64-bit integers are refused (this writer has no
-    /// type for them; cast them first).
+    /// (written in microseconds); unsigned 64-bit integers are refused (no type holds them; cast them first). Format
+    /// version 3's types (a version 2 table refuses them): nanosecond datetimes as <c>timestamp_ns</c>
+    /// (<c>timestamptz_ns</c>), <c>arrow.parquet.variant</c> columns as <c>variant</c>, <c>geoarrow.wkb</c> columns as
+    /// <c>geometry</c> (<c>geography</c> when their metadata names edges), the null type as <c>unknown</c>.
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="schema">The columns of the table.</param>
@@ -490,8 +492,10 @@ type Iceberg =
     /// it by its directory. Every column is optional. Types are taken without loss: integers of 8 to 32 bits (and
     /// unsigned ones of 8 and 16) as <c>int</c>, 64-bit and unsigned 32-bit as <c>long</c>, categorical and enum columns
     /// as <c>string</c>, datetimes as <c>timestamp</c> (with a time zone: <c>timestamptz</c>), times as <c>time</c>
-    /// (written in microseconds); nanosecond datetimes and unsigned 64-bit integers are refused (this writer has no
-    /// type for them; cast them first).
+    /// (written in microseconds); unsigned 64-bit integers are refused (no type holds them; cast them first). Format
+    /// version 3's types (a version 2 table refuses them): nanosecond datetimes as <c>timestamp_ns</c>
+    /// (<c>timestamptz_ns</c>), <c>arrow.parquet.variant</c> columns as <c>variant</c>, <c>geoarrow.wkb</c> columns as
+    /// <c>geometry</c> (<c>geography</c> when their metadata names edges), the null type as <c>unknown</c>.
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="schema">The columns of the table.</param>

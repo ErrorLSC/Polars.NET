@@ -81,6 +81,7 @@ internal static class IcebergMerge
             }
             IcebergSchema schema = m.CurrentSchema;
             Check(schema, keys, sourceColumns, clauses, t.Location);
+            CheckTagged(schema, source);
             TableLocations locations = TableLocations.Of(m);
             IWritableFileSystem store = t.Files(locations);
             List<ContentFile> written = [];
@@ -191,6 +192,10 @@ internal static class IcebergMerge
         {
             if (!table.Contains(key)) throw new IcebergException($"The merge key '{key}' is not a column of the table at {location}.");
             if (!sourceColumns.Contains(key)) throw new IcebergException($"The merge key '{key}' is not a column of the source.");
+            // Equal variants or geometries may be stored apart (an object's fields in another order, another WKB byte order):
+            // their bytes do not tell rows apart, so they key nothing.
+            if (schema.Fields.First(f => f.Name == key).Type is IcebergPrimitive { Kind: PrimitiveKind.Variant or PrimitiveKind.Geometry or PrimitiveKind.Geography or PrimitiveKind.Unknown } p)
+                throw new IcebergException($"The merge key '{key}' is of type {p}, whose values are not matched by equality: key the merge by other columns.");
         }
         foreach (MergeClause clause in clauses)
         {
@@ -263,8 +268,7 @@ internal static class IcebergMerge
             if (schema.Fields.FirstOrDefault(f => f.Name == column) is { } field)
             {
                 // A source column of the table's takes its type (a value that does not fit fails).
-                using DataTypeHandle type = IcebergWriteColumns.EngineType(field.Type, column);
-                value = PolarsWrapper.ExprCast(value, PolarsWrapper.DataTypeExprFromDataType(type), strict: true, wrapNumerical: false);
+                value = IcebergWriteColumns.CastTo(value, field.Type, column);
             }
             columns.Add(PolarsWrapper.Alias(value, column + SourceSuffix));
         }
@@ -294,6 +298,22 @@ internal static class IcebergMerge
             clause = PolarsWrapper.IfElse(PolarsWrapper.And(state, condition), PolarsWrapper.Lit(i), clause);
         }
         return clause;
+    }
+
+    /// <summary>Refuses source columns a variant or geospatial column of the table cannot take (another CRS or edges; not text for a variant).</summary>
+    private static void CheckTagged(IcebergSchema schema, DataFrameHandle source)
+    {
+        if (!schema.Fields.Any(static f => IcebergWriteColumns.Tagged(f.Type))) return;
+        using SchemaHandle sourceSchema = PolarsWrapper.GetDataFrameSchema(source);
+        for (ulong i = 0; i < PolarsWrapper.GetSchemaLen(sourceSchema); i++)
+        {
+            PolarsWrapper.GetSchemaFieldAt(sourceSchema, i, out string? name, out DataTypeHandle type);
+            using (type)
+            {
+                if (schema.Fields.FirstOrDefault(f => f.Name == name) is { } field && IcebergWriteColumns.Tagged(field.Type))
+                    IcebergWriteColumns.CheckFits(IcebergWriteColumns.IcebergTypeOf(type, name!), field.Type, name!);
+            }
+        }
     }
 
     /// <summary>Whether a joined row takes a clause of one of <paramref name="kinds"/>.</summary>
@@ -335,8 +355,7 @@ internal static class IcebergMerge
                     : insert ? PolarsWrapper.LitNull() : PolarsWrapper.Col(field.Name);
                 value = PolarsWrapper.IfElse(PolarsWrapper.Eq(PolarsWrapper.Col(ClauseColumn), PolarsWrapper.Lit(i)), own, value);
             }
-            using DataTypeHandle type = IcebergWriteColumns.EngineType(field.Type, field.Name);
-            columns[f] = PolarsWrapper.Alias(PolarsWrapper.ExprCast(value, PolarsWrapper.DataTypeExprFromDataType(type), strict: true, wrapNumerical: false), field.Name);
+            columns[f] = PolarsWrapper.Alias(IcebergWriteColumns.CastTo(value, field.Type, field.Name), field.Name);
         }
         return columns;
     }

@@ -23,7 +23,8 @@ internal static class NewTables
     public static (IcebergSchema Schema, int LastColumnId) AssignIds(IcebergStruct draft)
     {
         int next = 0;
-        IcebergStruct numbered = Struct(draft);
+        // Geospatial types with Iceberg's defaults written out (geometry(OGC:CRS84), as Java writes a new table's).
+        IcebergStruct numbered = Struct((IcebergStruct)IcebergGeo.WithDefaults(draft));
         return (new IcebergSchema(0, numbered, []), next);
 
         IcebergStruct Struct(IcebergStruct s)

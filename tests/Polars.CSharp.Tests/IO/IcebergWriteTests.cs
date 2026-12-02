@@ -126,7 +126,8 @@ public class IcebergWriteTests
         using DataFrame unsigned = DataFrame.From<Unsigned>([new(1)]);
         Assert.Contains("unsigned 64-bit", Assert.Throws<IcebergException>(() => unsigned.WriteIceberg(Path.Combine(dir.Path, "u"))).Message);
         using DataFrame nanos = DataFrame.From<Narrow>([new(1, "a")]).Select(Col("id"), Lit(new DateTime(2026, 1, 1)).Cast(DataType.Datetime(TimeUnit.Nanoseconds)).Alias("t"));
-        Assert.Contains("nanosecond timestamps", Assert.Throws<IcebergException>(() => nanos.WriteIceberg(Path.Combine(dir.Path, "n"))).Message);
+        // Nanoseconds are format version 3's (a new table is of version 2 unless asked).
+        Assert.Contains("is of type timestamp_ns, which tables of format version 3 have", Assert.Throws<IcebergException>(() => nanos.WriteIceberg(Path.Combine(dir.Path, "n"))).Message);
         Assert.False(Directory.Exists(Path.Combine(dir.Path, "u")) && Directory.EnumerateFiles(Path.Combine(dir.Path, "u"), "*", SearchOption.AllDirectories).Any());
         // Nothing of the refused writes is in the table.
         Assert.Empty(Ids(table));

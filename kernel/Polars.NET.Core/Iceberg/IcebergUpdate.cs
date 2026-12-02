@@ -142,8 +142,7 @@ internal static class IcebergUpdate
                     columns[i] = PolarsWrapper.Col(field.Name);
                     continue;
                 }
-                using DataTypeHandle type = IcebergWriteColumns.EngineType(field.Type, field.Name);
-                ExprHandle value = PolarsWrapper.ExprCast(PolarsWrapper.CloneExpr(given), PolarsWrapper.DataTypeExprFromDataType(type), strict: true, wrapNumerical: false);
+                ExprHandle value = IcebergWriteColumns.CastTo(PolarsWrapper.CloneExpr(given), field.Type, field.Name);
                 if (matches is not null) value = PolarsWrapper.IfElse(PolarsWrapper.CloneExpr(matches), value, PolarsWrapper.Col(field.Name));
                 columns[i] = PolarsWrapper.Alias(value, field.Name);
             }

@@ -324,4 +324,35 @@ public class IcebergRestWriteTests(IcebergRestFixture rest) : IClassFixture<Iceb
         Assert.Empty(catalog.Detail([ns], "t").SortOrder);
         Assert.Equal(["1|a|x", "2|b|y", "3|c|x", "4|d|x", "5|e|x"], Sparks(ns, "t"));
     }
+
+    private sealed record Typed(int id, string v, byte[]? g, DateTime at);
+
+    private sealed record Id(int id);
+
+    [Fact]
+    public void Tables_of_version_3_types_are_made_and_written_through_the_catalog_and_refused_in_version_2()
+    {
+        using IcebergRestCatalog catalog = Catalog();
+        string ns = IcebergRestFixture.NewNamespace();
+        catalog.CreateNamespace([ns]);
+        DataType variant = DataType.Extension("arrow.parquet.variant", DataType.Struct(new Field("metadata", DataType.Binary), new Field("value", DataType.Binary)));
+        (string, DataType)[] columns =
+        [
+            ("id", DataType.Int32), ("v", variant), ("g", DataType.Extension("geoarrow.wkb", DataType.Binary, """{"edges":"spherical"}""")),
+            ("at", DataType.Datetime(TimeUnit.Nanoseconds)), ("u", DataType.Null),
+        ];
+        // Refused before the catalog is asked (a version 2 table), then made by the catalog (Java's parser) in version 3.
+        Assert.Contains("which tables of format version 3 have", Assert.Throws<IcebergException>(() => catalog.CreateTable([ns], "t", columns)).Message);
+        Assert.False(catalog.TableExists([ns], "t"));
+        catalog.CreateTable([ns], "t", columns, properties: new Dictionary<string, string> { ["format-version"] = "3" });
+        using (DataFrame rows = DataFrame.From<Typed>([new(1, """{"a":[1,2]}""", Convert.FromHexString("0101000000000000000000F03F0000000000000040"), new DateTime(2026, 1, 2))]))
+            catalog.WriteTable([ns], "t", rows);
+        using DataFrame read = catalog.ReadTable([ns], "t");
+        Assert.Equal(1, read.Height);
+        Assert.Equal(new DateTime(2026, 1, 2), read["at"].Cast(DataType.Datetime(TimeUnit.Microseconds)).ToArray<DateTime>()[0]);
+        // A first write that makes the table: refused in version 2 alike.
+        using DataFrame nanos = DataFrame.From<Id>([new(1)]).Lazy().WithColumns(Lit(new DateTime(2026, 1, 2)).Cast(DataType.Datetime(TimeUnit.Nanoseconds)).Alias("at")).Collect();
+        Assert.Contains("which tables of format version 3 have", Assert.Throws<IcebergException>(() => catalog.WriteTable([ns], "w", nanos)).Message);
+        Assert.False(catalog.TableExists([ns], "w"));
+    }
 }

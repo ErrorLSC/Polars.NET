@@ -12,6 +12,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.Enums;
+using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Helpers;
 using Polars.NET.Core.Wrappers;
 
@@ -26,13 +27,42 @@ internal static class IcebergWriteColumns
     // ------------------------------------------------------------------ rows into the table's columns
 
     /// <summary>
-    /// The rows as the table's columns, in its order, cast where no value changes; <paramref name="rows"/> consumed.
-    /// A column the engine cannot shape (struct fields matched by name, fixed and uuid values) comes as given, marked in
-    /// <paramref name="reshaped"/>: <see cref="Reshaper"/> converts it as it is written.
+    /// The columns a table's data files hold: its schema without its top-level columns of the unknown type (always null,
+    /// never stored: Iceberg's format version 3 leaves them out of data files).
+    /// </summary>
+    /// <exception cref="IcebergException">An unknown column inside a struct, list or map (not written yet).</exception>
+    internal static IcebergSchema Written(IcebergSchema schema)
+    {
+        foreach (IcebergField f in schema.Fields)
+        {
+            if (f.Type is not IcebergPrimitive && HoldsUnknown(f.Type))
+                throw new IcebergException($"The table's column '{f.Name}' holds a field of the unknown type inside it, which this writer does not write yet.");
+        }
+        return schema.Fields.Any(static f => f.Type is IcebergPrimitive { Kind: PrimitiveKind.Unknown })
+            ? schema with { Struct = new IcebergStruct([.. schema.Fields.Where(static f => f.Type is not IcebergPrimitive { Kind: PrimitiveKind.Unknown })]) }
+            : schema;
+
+        static bool HoldsUnknown(IcebergType type) => type switch
+        {
+            IcebergPrimitive p => p.Kind == PrimitiveKind.Unknown,
+            IcebergStruct s => s.Fields.Any(f => HoldsUnknown(f.Type)),
+            IcebergList l => HoldsUnknown(l.Element),
+            IcebergMap m => HoldsUnknown(m.Key) || HoldsUnknown(m.Value),
+            _ => false,
+        };
+    }
+
+    /// <summary>
+    /// The rows as the table's columns (<see cref="Written"/>: unknown ones left out), in its order, cast where no value
+    /// changes; <paramref name="rows"/> consumed. A column the engine cannot shape (struct fields matched by name, fixed
+    /// and uuid values, variants and geospatial values, which go as given and are tagged as the table's type when written)
+    /// comes as given, marked in <paramref name="reshaped"/> (by the written columns): <see cref="Reshaper"/> converts it
+    /// as it is written.
     /// </summary>
     internal static LazyFrameHandle Aligned(LazyFrameHandle rows, IcebergSchema schema, string location, out bool[] reshaped)
     {
-        reshaped = new bool[schema.Fields.Count];
+        IcebergSchema written = Written(schema);
+        reshaped = new bool[written.Fields.Count];
         Dictionary<string, IcebergType> given = new(StringComparer.Ordinal);
         try
         {
@@ -43,12 +73,20 @@ internal static class IcebergWriteColumns
             }
             foreach (string extra in given.Keys.Where(k => schema.Fields.All(f => f.Name != k)))
                 throw new IcebergException($"The rows have a column '{extra}' the table at {location} lacks (its columns: {string.Join(", ", schema.Fields.Select(f => f.Name))}).");
-            var columns = new ExprHandle[schema.Fields.Count];
+            foreach (IcebergField unknown in schema.Fields.Where(static f => f.Type is IcebergPrimitive { Kind: PrimitiveKind.Unknown }))
+            {
+                if (given.TryGetValue(unknown.Name, out IcebergType? data) && data is not IcebergPrimitive { Kind: PrimitiveKind.Unknown })
+                    throw new IcebergException($"The table's column '{unknown.Name}' is of the unknown type, whose values are all null (no data file holds "
+                                               + $"them); the rows give it {data} values: leave the column out of the rows.");
+            }
+            var columns = new ExprHandle[written.Fields.Count];
             for (int i = 0; i < columns.Length; i++)
             {
-                IcebergField field = schema.Fields[i];
+                IcebergField field = written.Fields[i];
                 ExprHandle value;
-                if (given.TryGetValue(field.Name, out IcebergType? data))
+                if (given.TryGetValue(field.Name, out IcebergType? data) && data is IcebergPrimitive { Kind: PrimitiveKind.Unknown } && field.Required)
+                    throw new IcebergException($"The rows' column '{field.Name}' holds nulls only (the null type); the table at {location} requires its values.");
+                if (data is not null and not IcebergPrimitive { Kind: PrimitiveKind.Unknown })
                 {
                     CheckFits(data, field.Type, field.Name);
                     if (NeedsReshape(field.Type, data))
@@ -73,7 +111,7 @@ internal static class IcebergWriteColumns
                 {
                     value = PolarsWrapper.LitNull();
                     // Nulls of fixed and uuid values are written as such too (the engine has binaries only).
-                    reshaped[i] = HoldsFixedBytes(field.Type);
+                    reshaped[i] = HoldsFixedBytes(field.Type) || HoldsTagged(field.Type);
                 }
                 using DataTypeHandle engine = EngineType(field.Type, field.Name);
                 columns[i] = PolarsWrapper.Alias(PolarsWrapper.ExprCast(value, PolarsWrapper.DataTypeExprFromDataType(engine), strict: true, wrapNumerical: false), field.Name);
@@ -99,10 +137,25 @@ internal static class IcebergWriteColumns
         {
             case (IcebergPrimitive { Kind: PrimitiveKind.Binary }, IcebergPrimitive { Kind: PrimitiveKind.Fixed or PrimitiveKind.Uuid }):
             case (IcebergPrimitive { Kind: PrimitiveKind.String }, IcebergPrimitive { Kind: PrimitiveKind.Uuid }):
+            // Well-known binaries go into a geometry or geography column (as its CRS and edges); nulls (the engine's null type) into any.
+            case (IcebergPrimitive { Kind: PrimitiveKind.Binary }, IcebergPrimitive { Kind: PrimitiveKind.Geometry or PrimitiveKind.Geography }):
+            case (IcebergPrimitive { Kind: PrimitiveKind.Unknown }, _):
+            // A variant's storage (its metadata and value binaries, as row-level changes carry variants) into a variant column.
+            case (IcebergStruct { Fields: [{ Name: "metadata", Type: IcebergPrimitive { Kind: PrimitiveKind.Binary } }, { Name: "value", Type: IcebergPrimitive { Kind: PrimitiveKind.Binary } }] },
+                IcebergPrimitive { Kind: PrimitiveKind.Variant }):
+            // JSON texts go into a variant column (as Spark's parse_json encodes them), at the top level.
+            case (IcebergPrimitive { Kind: PrimitiveKind.String }, IcebergPrimitive { Kind: PrimitiveKind.Variant }) when !column.Contains('.') && !column.Contains('['):
+                return;
+            case (IcebergPrimitive { Kind: PrimitiveKind.Geometry or PrimitiveKind.Geography } d, IcebergPrimitive { Kind: PrimitiveKind.Geometry or PrimitiveKind.Geography } t):
+                if (!IcebergGeo.Fits(d, t))
+                    throw new IcebergException($"The column '{column}' holds {(d.Crs is null ? d.Kind.ToString().ToLowerInvariant() + (d.Kind == PrimitiveKind.Geography ? $" ({d.Algorithm} edges)" : "") : d.ToString())} "
+                                               + $"values; the table's column is {t}: give its CRS and edges (geoarrow.wkb metadata), or the well-known binaries alone.");
                 return;
             case (IcebergPrimitive d, IcebergPrimitive t):
+                // Microseconds go into a nanosecond column (a value out of its range, before 1677 or after 2262, fails as cast).
                 bool fits = d.Kind == t.Kind && (d.Kind != PrimitiveKind.Decimal || (d.Scale == t.Scale && d.Precision <= t.Precision))
-                            || (d.Kind, t.Kind) is (PrimitiveKind.Int, PrimitiveKind.Long) or (PrimitiveKind.Float, PrimitiveKind.Double);
+                            || (d.Kind, t.Kind) is (PrimitiveKind.Int, PrimitiveKind.Long) or (PrimitiveKind.Float, PrimitiveKind.Double)
+                                or (PrimitiveKind.Timestamp, PrimitiveKind.TimestampNs) or (PrimitiveKind.TimestampTz, PrimitiveKind.TimestampTzNs);
                 if (!fits)
                     throw new IcebergException(t.Kind is PrimitiveKind.Fixed or PrimitiveKind.Uuid
                         ? $"The column '{column}' holds {d} values; the table's column is {t}, which takes {(t.Kind == PrimitiveKind.Uuid ? "binaries of 16 bytes or text (8-4-4-4-12 hexadecimal digits)" : $"binaries of {t.Length} bytes")}."
@@ -136,11 +189,21 @@ internal static class IcebergWriteColumns
     /// </summary>
     internal static bool NeedsReshape(IcebergType table, IcebergType data) => (table, data) switch
     {
-        (IcebergPrimitive { Kind: PrimitiveKind.Fixed or PrimitiveKind.Uuid }, _) => true,
+        (IcebergPrimitive { Kind: PrimitiveKind.Fixed or PrimitiveKind.Uuid or PrimitiveKind.Variant or PrimitiveKind.Geometry or PrimitiveKind.Geography }, _) => true,
         (IcebergStruct t, IcebergStruct d) => !t.Fields.Select(f => f.Name).SequenceEqual(d.Fields.Select(f => f.Name), StringComparer.Ordinal)
                                               || t.Fields.Zip(d.Fields).Any(p => NeedsReshape(p.First.Type, p.Second.Type)),
         (IcebergList t, IcebergList d) => NeedsReshape(t.Element, d.Element),
         (IcebergMap t, IcebergMap d) => NeedsReshape(t.Key, d.Key) || NeedsReshape(t.Value, d.Value),
+        _ => false,
+    };
+
+    /// <summary>Whether a type holds variants or geospatial values at any depth (written as given, tagged as the table's type).</summary>
+    private static bool HoldsTagged(IcebergType type) => type switch
+    {
+        IcebergPrimitive p => p.Kind is PrimitiveKind.Variant or PrimitiveKind.Geometry or PrimitiveKind.Geography,
+        IcebergStruct s => s.Fields.Any(f => HoldsTagged(f.Type)),
+        IcebergList l => HoldsTagged(l.Element),
+        IcebergMap m => HoldsTagged(m.Key) || HoldsTagged(m.Value),
         _ => false,
     };
 
@@ -153,6 +216,70 @@ internal static class IcebergWriteColumns
         IcebergMap m => HoldsFixedBytes(m.Key) || HoldsFixedBytes(m.Value),
         _ => false,
     };
+
+    /// <summary>A variant's storage: the struct of its metadata and value binaries.</summary>
+    private static DataTypeHandle VariantStorage()
+    {
+        using DataTypeHandle metadata = PolarsWrapper.NewPrimitiveType((int)PlDataType.Binary), value = PolarsWrapper.NewPrimitiveType((int)PlDataType.Binary);
+        return PolarsWrapper.NewStructType(["metadata", "value"], [metadata, value]);
+    }
+
+    /// <summary>
+    /// A value cast to a table column's type (<see cref="EngineType"/>); a variant or geospatial value as its storage
+    /// (<see cref="Storage"/>: the writer tags it as the table's type), so that values of either form (a column read, JSON
+    /// text, well-known binaries, nulls) meet in one expression.
+    /// </summary>
+    internal static ExprHandle CastTo(ExprHandle value, IcebergType type, string column)
+    {
+        if (type is IcebergPrimitive { Kind: PrimitiveKind.Variant or PrimitiveKind.Geometry or PrimitiveKind.Geography } tagged) return Storage(value, tagged, column);
+        using DataTypeHandle engine = EngineType(type, column);
+        return PolarsWrapper.ExprCast(value, PolarsWrapper.DataTypeExprFromDataType(engine), strict: true, wrapNumerical: false);
+    }
+
+    /// <summary>
+    /// A variant or geospatial value as its storage, by a function of the engine over each chunk: a variant (its struct
+    /// of metadata and value binaries) as it is, JSON text encoded as Spark's parse_json encodes it; well-known binaries
+    /// as they are; nulls as they are. Extension types are dropped (the writer tags the table's).
+    /// </summary>
+    private static ExprHandle Storage(ExprHandle value, IcebergPrimitive type, string column)
+    {
+        bool variant = type.Kind == PrimitiveKind.Variant;
+        using DataTypeHandle output = variant ? VariantStorage() : PolarsWrapper.NewPrimitiveType((int)PlDataType.Binary);
+        return PolarsWrapper.MapMany(value, [], arrays => variant ? Variants(arrays[0], column) : Binaries(arrays[0], column), output);
+
+        static IArrowArray Variants(IArrowArray array, string column)
+        {
+            switch (array)
+            {
+                case StructArray or NullArray: // nulls only: the engine takes them as nulls of the storage
+                    return array;
+                case StringArray or LargeStringArray or StringViewArray:
+                {
+                    using var parser = new Kaminari.Sazanami.Variants.VariantJsonParser();
+                    try
+                    {
+                        return parser.ParseColumn(array);
+                    }
+                    catch (FormatException e)
+                    {
+                        // Relayed through the engine: the caller sees this exception, not the engine's.
+                        throw ManagedErrorRelay.Capture(new IcebergException($"The value written to the variant column '{column}' is text that is not a variant: {e.Message}", e));
+                    }
+                }
+                default:
+                    throw ManagedErrorRelay.Capture(new IcebergException($"The value written to the variant column '{column}' is of type {array.Data.DataType.Name}: give a variant or JSON text."));
+            }
+        }
+
+        static IArrowArray Binaries(IArrowArray array, string column) => array switch
+        {
+            BinaryArray or LargeBinaryArray or BinaryViewArray or NullArray => array,
+            _ => throw ManagedErrorRelay.Capture(new IcebergException($"The value written to the geospatial column '{column}' is of type {array.Data.DataType.Name}: give well-known binaries.")),
+        };
+    }
+
+    /// <summary>Whether a column's values meet in expressions as their storage (<see cref="CastTo"/>): variants and geospatial values.</summary>
+    internal static bool Tagged(IcebergType type) => type is IcebergPrimitive { Kind: PrimitiveKind.Variant or PrimitiveKind.Geometry or PrimitiveKind.Geography };
 
     /// <summary>The engine type a table column is written from (timestamps in microseconds; with a time zone, in UTC; fixed and uuid values as binaries).</summary>
     /// <exception cref="IcebergException">A type this writer does not write yet.</exception>
@@ -174,7 +301,14 @@ internal static class IcebergWriteColumns
                     PrimitiveKind.Time => PolarsWrapper.NewPrimitiveType((int)PlDataType.Time),
                     PrimitiveKind.Timestamp => PolarsWrapper.NewDateTimeType((byte)PlTimeUnit.Microseconds, null),
                     PrimitiveKind.TimestampTz => PolarsWrapper.NewDateTimeType((byte)PlTimeUnit.Microseconds, "UTC"),
+                    PrimitiveKind.TimestampNs => PolarsWrapper.NewDateTimeType((byte)PlTimeUnit.Nanoseconds, null),
+                    PrimitiveKind.TimestampTzNs => PolarsWrapper.NewDateTimeType((byte)PlTimeUnit.Nanoseconds, "UTC"),
                     PrimitiveKind.Decimal => PolarsWrapper.NewDecimalType(p.Precision, p.Scale),
+                    // Their storage: the writer tags them as the table's type.
+                    PrimitiveKind.Geometry or PrimitiveKind.Geography => PolarsWrapper.NewPrimitiveType((int)PlDataType.Binary),
+                    PrimitiveKind.Variant => VariantStorage(),
+                    // Nulls only (an unknown column is left out of the files written).
+                    PrimitiveKind.Unknown => PolarsWrapper.NewPrimitiveType((int)PlDataType.Null),
                     _ => throw new IcebergException($"The table's column '{column}' is of type {p}, which this writer does not write yet."),
                 };
             case IcebergList l:
@@ -226,12 +360,27 @@ internal static class IcebergWriteColumns
                 (IcebergList l, Apache.Arrow.Types.LargeListType lt) => new Apache.Arrow.Types.LargeListType(With(lt.ValueField, l.Element, l.ElementId, l.ElementRequired)),
                 (IcebergMap m, Apache.Arrow.Types.MapType mt) => new Apache.Arrow.Types.MapType(
                     With(mt.KeyField, m.Key, m.KeyId, true), With(mt.ValueField, m.Value, m.ValueId, m.ValueRequired), mt.KeySorted),
+                // An unshredded variant's metadata and value are required (as Spark writes them; the engine says nullable).
+                (IcebergPrimitive { Kind: PrimitiveKind.Variant }, Apache.Arrow.Types.StructType vt) => new Apache.Arrow.Types.StructType(
+                    [.. vt.Fields.Select(static c => c.Name is "metadata" or "value" ? new Apache.Arrow.Field(c.Name, c.DataType, false, c.HasMetadata ? c.Metadata : null) : c)]),
                 _ => field.DataType,
             };
             Dictionary<string, string>? metadata = field.HasMetadata ? new(field.Metadata) : null;
             // A uuid's 16 bytes are written as Parquet's UUID (as Spark writes them).
             if (type is IcebergPrimitive { Kind: PrimitiveKind.Uuid } && arrow is Apache.Arrow.Types.FixedSizeBinaryType { ByteWidth: 16 })
                 (metadata ??= [])["ARROW:extension:name"] = "arrow.uuid";
+            // Variants and geospatial values as the table's type says (whatever the rows' extension said): VARIANT,
+            // GEOMETRY or GEOGRAPHY with the table's CRS and edges.
+            if (type is IcebergPrimitive { Kind: PrimitiveKind.Variant })
+            {
+                (metadata ??= [])["ARROW:extension:name"] = "arrow.parquet.variant";
+                metadata.Remove("ARROW:extension:metadata");
+            }
+            else if (type is IcebergPrimitive { Kind: PrimitiveKind.Geometry or PrimitiveKind.Geography } geo)
+            {
+                (metadata ??= [])["ARROW:extension:name"] = Kaminari.Sazanami.Geo.GeoArrowWkb.ExtensionName;
+                metadata["ARROW:extension:metadata"] = IcebergGeo.ExtensionMetadata(geo);
+            }
             return Kaminari.Sazanami.Arrow.TypeSystem.ArrowFieldIds.With(new Apache.Arrow.Field(field.Name, arrow, !required, metadata), id);
         }
     }
@@ -260,6 +409,27 @@ internal static class IcebergWriteColumns
                     if (!reshaped[i]) continue;
                     IcebergField field = schema.Fields[i];
                     IArrowType from = fields[i].DataType;
+                    if (field.Type is IcebergPrimitive { Kind: PrimitiveKind.Variant } && from is StringType or LargeStringType or StringViewType)
+                    {
+                        // JSON texts into a variant column: encoded as Spark's parse_json encodes them.
+                        StructArray variants;
+                        using (var parser = new Kaminari.Sazanami.Variants.VariantJsonParser())
+                        {
+                            try
+                            {
+                                variants = parser.ParseColumn(arrays[i]);
+                            }
+                            catch (FormatException e)
+                            {
+                                throw new IcebergException($"The column '{field.Name}' holds text written to the variant column of the table at {location}, "
+                                                           + $"which is not a variant: {e.Message}", e);
+                            }
+                        }
+                        converted.Add(variants);
+                        arrays[i] = variants;
+                        fields[i] = new Apache.Arrow.Field(fields[i].Name, variants.Data.DataType, fields[i].IsNullable, fields[i].HasMetadata ? fields[i].Metadata : null);
+                        continue;
+                    }
                     if (compiled[i] is not { } c || !ReferenceEquals(c.From, from) && !Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.SameType(c.From, from))
                         compiled[i] = c = (from, Compile(field, from, location));
                     IArrowArray array = c.Conversion.Convert(arrays[i]);
@@ -349,11 +519,15 @@ internal static class IcebergWriteColumns
                     PrimitiveKind.Time => from is Time32Type or Time64Type ? from : new Time64Type(Apache.Arrow.Types.TimeUnit.Microsecond),
                     PrimitiveKind.Timestamp => new TimestampType(Apache.Arrow.Types.TimeUnit.Microsecond, (string?)null),
                     PrimitiveKind.TimestampTz => new TimestampType(Apache.Arrow.Types.TimeUnit.Microsecond, "UTC"),
+                    PrimitiveKind.TimestampNs => new TimestampType(Apache.Arrow.Types.TimeUnit.Nanosecond, (string?)null),
+                    PrimitiveKind.TimestampTzNs => new TimestampType(Apache.Arrow.Types.TimeUnit.Nanosecond, "UTC"),
                     PrimitiveKind.Decimal => new Decimal128Type(p.Precision, p.Scale),
                     PrimitiveKind.String => from is StringType or LargeStringType or StringViewType ? from : StringType.Default,
                     PrimitiveKind.Binary => from is BinaryType or LargeBinaryType or BinaryViewType ? from : BinaryType.Default,
                     PrimitiveKind.Fixed => new FixedSizeBinaryType(p.Length),
                     PrimitiveKind.Uuid => new FixedSizeBinaryType(16),
+                    PrimitiveKind.Geometry or PrimitiveKind.Geography => from is BinaryType or LargeBinaryType or BinaryViewType ? from : BinaryType.Default,
+                    PrimitiveKind.Variant => from as StructType ?? new StructType([new Apache.Arrow.Field("metadata", BinaryType.Default, false), new Apache.Arrow.Field("value", BinaryType.Default, true)]),
                     _ => throw new IcebergException($"The table's type {p} is not one this writer writes."),
                 };
             default:
@@ -379,8 +553,10 @@ internal static class IcebergWriteColumns
 
     /// <summary>
     /// The Iceberg type that holds an engine type's values without loss; types it would lose values of are refused
-    /// (nothing is converted with loss behind the caller's back): unsigned 64-bit integers, nanosecond timestamps
-    /// (this writer writes none yet), durations, 128-bit integers and the null type.
+    /// (nothing is converted with loss behind the caller's back): unsigned 64-bit integers, durations, 128-bit integers.
+    /// Format version 3's types: nanosecond timestamps are timestamp_ns (timestamptz_ns with a zone), the null type
+    /// unknown, the extensions <c>arrow.parquet.variant</c> variant and <c>geoarrow.wkb</c> geometry (geography when its
+    /// metadata names edges, <see cref="IcebergGeo.OfExtension"/>).
     /// </summary>
     /// <exception cref="IcebergException">No such type.</exception>
     internal static IcebergType IcebergTypeOf(DataTypeHandle type, string column)
@@ -398,10 +574,13 @@ internal static class IcebergWriteColumns
             case PlDataType.Date: return IcebergPrimitive.Date;
             case PlDataType.Time: return IcebergPrimitive.Time;
             case PlDataType.Datetime:
-                if (PolarsWrapper.GetTimeUnit(type) == PlTimeUnit.Nanoseconds)
-                    throw new IcebergException($"The column '{column}' holds nanosecond timestamps, which this writer does not write yet: cast it to"
-                                               + "microseconds (Datetime(Microseconds)) to write it.");
-                return string.IsNullOrEmpty(PolarsWrapper.GetTimeZone(type)) ? IcebergPrimitive.Timestamp : IcebergPrimitive.TimestampTz;
+            {
+                // Nanoseconds keep theirs (timestamp_ns, format version 3); milliseconds and microseconds are microseconds.
+                bool zoned = !string.IsNullOrEmpty(PolarsWrapper.GetTimeZone(type));
+                return PolarsWrapper.GetTimeUnit(type) == PlTimeUnit.Nanoseconds
+                    ? zoned ? IcebergPrimitive.TimestampTzNs : IcebergPrimitive.TimestampNs
+                    : zoned ? IcebergPrimitive.TimestampTz : IcebergPrimitive.Timestamp;
+            }
             case PlDataType.Decimal:
             {
                 PolarsWrapper.GetDecimalInfo(type, out int precision, out int scale);
@@ -431,6 +610,20 @@ internal static class IcebergWriteColumns
                 }
                 return new IcebergStruct(fields);
             }
+            case PlDataType.Extension:
+            {
+                string name = PolarsWrapper.DataTypeGetExtensionName(type);
+                return name switch
+                {
+                    "arrow.parquet.variant" => IcebergPrimitive.Variant,
+                    Kaminari.Sazanami.Geo.GeoArrowWkb.ExtensionName => IcebergGeo.OfExtension(PolarsWrapper.DataTypeGetExtensionMetadata(type), column),
+                    _ => throw new IcebergException($"The column '{column}' is of the extension type '{name}', which this writer has no Iceberg type for: "
+                                                    + "write its storage (Ext.Storage()), or a variant (arrow.parquet.variant) or well-known binaries (geoarrow.wkb)."),
+                };
+            }
+            // A column of nulls only: format version 3's unknown type (or nulls of any column's type when written to one).
+            case PlDataType.Null:
+                return IcebergPrimitive.UnknownType;
             case PlDataType.UInt64:
                 throw new IcebergException($"The column '{column}' holds unsigned 64-bit integers, which no Iceberg type holds without loss: cast it to "
                                            + "Int64 (values above Int64.MaxValue fail the cast) or Decimal(20, 0).");

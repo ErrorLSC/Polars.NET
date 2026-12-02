@@ -226,6 +226,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     {
         ArgumentNullException.ThrowIfNull(schema);
         (IcebergSchema draft, _) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
+        FormatVersionTypes.Check(draft.Struct, IcebergKernelWrite.NewFormatVersion(properties), $"{string.Join('.', ns)}.{table}");
         PartitionSpec spec = NewTables.Spec(draft, IcebergKernelWrite.Partitioning(partitionColumns, partitionTransforms, partitionNames));
         SortOrder order = IcebergKernelWrite.NewSortOrder(draft, sortOrder, $"The table {string.Join('.', ns)}.{table} was not created: ");
         await _client.CreateTableAsync(ns, table, draft, spec, order, IcebergKernelWrite.NewProperties(properties, keepFormatVersion: true), location, stage: false,
@@ -310,6 +311,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
             // No table: staged, made by the first commit (rows replaced or not, a new table has only these).
             IcebergSchema draft;
             using (SchemaHandle schema = PolarsWrapper.GetLazySchema(rows)) (draft, _) = NewTables.AssignIds(IcebergWriteColumns.Columns(schema));
+            FormatVersionTypes.Check(draft.Struct, IcebergKernelWrite.NewFormatVersion(properties), $"{string.Join('.', ns)}.{table}");
             IcebergRestTable staged = await _client.CreateTableAsync(ns, table, draft, NewTables.Spec(draft, partitioning), new SortOrder(0, []),
                 IcebergKernelWrite.NewProperties(properties, keepFormatVersion: true), null, stage: true, async, cancellationToken).ConfigureAwait(false);
             using IcebergTableFiles files = Files(ns, table, staged, cloud);

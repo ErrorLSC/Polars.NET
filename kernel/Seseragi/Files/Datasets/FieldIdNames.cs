@@ -44,10 +44,12 @@ internal sealed class FieldIdNames
                     throw new ArgumentException($"The schema's field '{path}' has no field id ({ArrowFieldIds.MetadataKey}): matching by field id needs one on every column and struct field.", "options");
                 if (!ids.Add(id)) throw new ArgumentException($"The schema's field '{path}' has the field id {id}, which another field has too.", "options");
                 level[id] = new Target(field.Name, field.DataType);
-                Nested(field.DataType, path);
+                if (!Variant(field)) Nested(field.DataType, path); // a variant matches as a whole: its own fields carry no ids
             }
             return level;
         }
+
+        static bool Variant(Field field) => field.Metadata?.GetValueOrDefault("ARROW:extension:name") == Parquet.Reading.VariantReads.ExtensionName;
 
         void Nested(IArrowType type, string path)
         {

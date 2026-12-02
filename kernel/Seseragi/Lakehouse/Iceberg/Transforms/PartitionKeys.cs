@@ -19,7 +19,7 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 /// </summary>
 internal sealed class PartitionKeys
 {
-    private const long MicrosPerDay = 86_400_000_000L, MicrosPerHour = 3_600_000_000L;
+    private const long MicrosPerHour = 3_600_000_000L, NanosPerHour = 3_600_000_000_000L;
 
     // Java's canonical NaNs (Float.NaN, Double.NaN): positive quiet NaNs. .NET's float.NaN and double.NaN have the sign bit set.
     private const int FloatNaN = 0x7FC00000;
@@ -61,7 +61,8 @@ internal sealed class PartitionKeys
             Held held = f.Transform.Kind == TransformKind.Void ? Held.Null : result.Kind switch
             {
                 PrimitiveKind.Int or PrimitiveKind.Date => Held.Int,
-                PrimitiveKind.Long or PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz or PrimitiveKind.Time => Held.Long,
+                PrimitiveKind.Long or PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz or PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs
+                    or PrimitiveKind.Time => Held.Long,
                 PrimitiveKind.Float => Held.FloatBits,
                 PrimitiveKind.Double => Held.DoubleBits,
                 PrimitiveKind.Boolean => Held.Bool,
@@ -254,15 +255,18 @@ internal sealed class PartitionKeys
         }
     }
 
-    /// <summary>The year, month, day or hour of a date or timestamp (microseconds) since the epoch, floored.</summary>
+    /// <summary>The year, month, day or hour of a date or timestamp (microseconds or nanoseconds) since the epoch, floored.</summary>
     private static int Temporal(TransformKind kind, IcebergPrimitive type, IArrowArray source, int i)
     {
         long value = Integer(source, i);
-        long days = type.Kind == PrimitiveKind.Date ? value : Math.DivRem(value, MicrosPerDay, out long r) - (r < 0 ? 1 : 0);
-        if (kind == TransformKind.Hour) return checked((int)(Math.DivRem(value, MicrosPerHour, out long h) - (h < 0 ? 1 : 0)));
+        long perHour = type.Kind is PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs ? NanosPerHour : MicrosPerHour;
+        long days = type.Kind == PrimitiveKind.Date ? value : Floor(value, perHour * 24);
+        if (kind == TransformKind.Hour) return checked((int)Floor(value, perHour));
         if (kind == TransformKind.Day) return checked((int)days);
         DateOnly date = Epoch.AddDays(checked((int)days));
         return kind == TransformKind.Year ? date.Year - 1970 : (date.Year - 1970) * 12 + date.Month - 1;
+
+        static long Floor(long value, long unit) => Math.DivRem(value, unit, out long r) - (r < 0 ? 1 : 0);
     }
 
     /// <summary>A value's bucket hash (the spec's Appendix B): integers, dates, times and timestamps as longs, strings by their UTF-8 bytes.</summary>
@@ -270,12 +274,14 @@ internal sealed class PartitionKeys
     {
         PrimitiveKind.Int or PrimitiveKind.Long or PrimitiveKind.Date or PrimitiveKind.Time or PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz =>
             IcebergBuckets.Hash(Integer(source, i)),
+        // Nanoseconds hash as the microseconds they fall in (floored), so that both units bucket a value alike.
+        PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs => IcebergBuckets.HashNanos(Integer(source, i)),
         PrimitiveKind.String or PrimitiveKind.Binary or PrimitiveKind.Fixed or PrimitiveKind.Uuid => IcebergBuckets.Hash(ArrowBytes.Of(source, i)),
         PrimitiveKind.Decimal => IcebergBuckets.HashDecimal(Unscaled((Decimal128Array)source, i)),
         _ => throw new IcebergException($"No bucket is computed for values of type {type}."),
     };
 
-    /// <summary>An integer, date (days), time or timestamp (microseconds) value of the rows.</summary>
+    /// <summary>An integer, date (days), time (microseconds) or timestamp (in its column's unit: the table's) value of the rows.</summary>
     private static long Integer(IArrowArray a, int i) => a switch
     {
         Int32Array x => x.GetValue(i)!.Value,
@@ -333,6 +339,8 @@ internal sealed class PartitionKeys
                 PrimitiveKind.Date => Epoch.AddDays((int)value).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                 PrimitiveKind.Timestamp => Timestamp((long)value, zoned: false),
                 PrimitiveKind.TimestampTz => Timestamp((long)value, zoned: true),
+                PrimitiveKind.TimestampNs => TimestampNanos((long)value, zoned: false),
+                PrimitiveKind.TimestampTzNs => TimestampNanos((long)value, zoned: true),
                 PrimitiveKind.Time => TimeText((long)value),
                 PrimitiveKind.Float => JavaFloat((float)value),
                 PrimitiveKind.Double => JavaFloat((double)value),
@@ -355,6 +363,20 @@ internal sealed class PartitionKeys
             DateTime at = DateTime.UnixEpoch.AddTicks(micros * 10);
             string fraction = (micros % 1_000_000 + 1_000_000) % 1_000_000 is long f and > 0 ? "." + f.ToString("000000", CultureInfo.InvariantCulture).TrimEnd('0') : "";
             return at.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) + fraction + (zoned ? "+00:00" : "");
+        }
+
+        // Nanoseconds as Iceberg's Java library writes them: the fraction's trailing zeros cut (none when whole seconds).
+        static string TimestampNanos(long nanos, bool zoned)
+        {
+            long seconds = Math.DivRem(nanos, 1_000_000_000L, out long fraction);
+            if (fraction < 0)
+            {
+                seconds--;
+                fraction += 1_000_000_000L;
+            }
+            DateTime at = DateTime.UnixEpoch.AddSeconds(seconds);
+            string text = fraction > 0 ? "." + fraction.ToString("000000000", CultureInfo.InvariantCulture).TrimEnd('0') : "";
+            return at.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) + text + (zoned ? "+00:00" : "");
         }
 
         // As Java's LocalTime.toString: HH:mm, then :ss unless zero, then the fraction in groups of three digits.

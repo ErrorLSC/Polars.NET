@@ -115,6 +115,7 @@ internal static class DataFileMetrics
         Dictionary<int, long> sizes = [], values = [], nulls = [], nans = [];
         Dictionary<int, byte[]> lower = [], upper = [];
         HashSet<int> noLower = [], noUpper = [];
+        Dictionary<int, (double XMin, double XMax, double YMin, double YMax)?> boxes = [];
         Leaf[] leaves = Leaves(footer.Schema);
         foreach (RowGroup group in footer.RowGroups)
         {
@@ -123,7 +124,8 @@ internal static class DataFileMetrics
                 Leaf leaf = leaves[c];
                 ColumnMetaData? meta = group.Columns[c].MetaData;
                 if (leaf.FieldId is not int id || meta is null) continue;
-                sizes[id] = sizes.GetValueOrDefault(id) + meta.TotalCompressedSize;
+                // A variant's leaves carry no field ids (Java counts no size for them); its metadata leaf counts its values.
+                if (!leaf.Variant) sizes[id] = sizes.GetValueOrDefault(id) + meta.TotalCompressedSize;
                 if (leaf.Repeated || schema.FindField(id)?.Type is not IcebergPrimitive type) continue;
                 MetricsMode mode = config[id];
                 if (!mode.Counts) continue;
@@ -133,7 +135,12 @@ internal static class DataFileMetrics
                 else nulls[id] = long.MinValue; // unknown in this group: the file's count is unknown
                 if (type.Kind is PrimitiveKind.Float or PrimitiveKind.Double)
                     nans[id] = stats?.NanCount is long nan && nans.GetValueOrDefault(id) >= 0 ? nans.GetValueOrDefault(id) + nan : long.MinValue;
-                if (!mode.Bounds) continue;
+                if (!mode.Bounds || leaf.Variant) continue;
+                if (type.Kind == PrimitiveKind.Geometry)
+                {
+                    MergeBox(id, meta.GeospatialStatistics?.BoundingBox, stats?.NullCount is long known ? meta.NumValues - known : 1);
+                    continue;
+                }
                 if (exact is not null && type.Kind is PrimitiveKind.Float or PrimitiveKind.Double) continue; // the exact bounds, below
                 // A group of nulls only (and NaN) has no bounds and changes none.
                 long nonNull = meta.NumValues - (stats?.NullCount ?? 0) - (stats?.NanCount ?? 0);
@@ -151,6 +158,12 @@ internal static class DataFileMetrics
                 continue;
             bool single = type.Kind == PrimitiveKind.Float;
             (lower[id], upper[id]) = (Bound(e.Min, single), Bound(e.Max, single));
+        }
+
+        foreach (var (id, box) in boxes)
+        {
+            if (box is not var (xMin, xMax, yMin, yMax)) continue;
+            (lower[id], upper[id]) = (Point(xMin, yMin), Point(xMax, yMax));
         }
 
         (int, byte[])[] lowerBounds = [.. lower.Where(p => !noLower.Contains(p.Key)).Select(p => (p.Key, Cut(p.Value, Kind(schema, p.Key), config[p.Key].Truncate, upper: false)))
@@ -178,6 +191,30 @@ internal static class DataFileMetrics
             SplitOffsets = [.. footer.RowGroups.Select(Start).Order()],
             SortOrderId = 0,
         };
+
+        // A geometry's bound as Java writes it: the point x:y (8-byte little-endian doubles each; z and m left out).
+        static byte[] Point(double x, double y)
+        {
+            byte[] bytes = new byte[16];
+            BinaryPrimitives.WriteDoubleLittleEndian(bytes, x);
+            BinaryPrimitives.WriteDoubleLittleEndian(bytes.AsSpan(8), y);
+            return bytes;
+        }
+
+        // A geometry column's x and y box over the row groups: a group of values without a box leaves the file without
+        // bounds (its values are not known to be inside any); a group of nulls (or of empty geometries) widens none.
+        void MergeBox(int id, BoundingBox? box, long nonNull)
+        {
+            if (boxes.TryGetValue(id, out var now) && now is null) return;
+            if (box is null)
+            {
+                if (nonNull != 0) boxes[id] = null;
+                return;
+            }
+            boxes[id] = now is var (x0, x1, y0, y1)
+                ? (Math.Min(x0, box.XMin), Math.Max(x1, box.XMax), Math.Min(y0, box.YMin), Math.Max(y1, box.YMax))
+                : (box.XMin, box.XMax, box.YMin, box.YMax);
+        }
 
         // Iceberg's single-value serialization of a float or double: little-endian IEEE 754.
         static byte[] Bound(double value, bool single)
@@ -210,27 +247,43 @@ internal static class DataFileMetrics
         return first is null ? 0 : first.DictionaryPageOffset is long d and > 0 ? Math.Min(d, first.DataPageOffset) : first.DataPageOffset;
     }
 
-    /// <summary>A leaf column of the file: its field id, whether it is inside a list or map, and its physical type.</summary>
-    private readonly record struct Leaf(int? FieldId, bool Repeated, ParquetType Physical, SchemaElement Element);
+    /// <summary>
+    /// A leaf column of the file: its field id, whether it is inside a list or map, and its physical type. A variant's
+    /// <c>metadata</c> leaf stands for the variant (its group's field id, <see cref="Variant"/>); its other leaves have none.
+    /// </summary>
+    private readonly record struct Leaf(int? FieldId, bool Repeated, ParquetType Physical, SchemaElement Element, bool Variant = false);
 
     /// <summary>The leaves of a flattened Parquet schema (the root first), in column order.</summary>
     private static Leaf[] Leaves(SchemaElement[] schema)
     {
         List<Leaf> leaves = [];
         int at = 1;
-        for (int child = 0; child < (schema[0].NumChildren ?? 0); child++) Walk(false);
+        for (int child = 0; child < (schema[0].NumChildren ?? 0); child++) Walk(false, null);
         return [.. leaves];
 
-        void Walk(bool repeated)
+        // A variant's leaves are walked with its field id (the metadata leaf takes it, the others none).
+        void Walk(bool repeated, int? variant)
         {
             SchemaElement e = schema[at++];
             bool inside = repeated || e.Repetition == FieldRepetition.Repeated;
             if (e.NumChildren is int children and > 0)
             {
-                for (int i = 0; i < children; i++) Walk(inside);
+                int? id = variant ?? (e.LogicalType?.Kind == LogicalTypeKind.Variant ? e.FieldId : null);
+                bool top = variant is null && id is not null;
+                for (int i = 0; i < children; i++)
+                {
+                    // Only the variant's own metadata leaf (not one inside its shredded typed_value) stands for it.
+                    bool metadata = top && schema[at].Name == "metadata" && schema[at].NumChildren is null or 0;
+                    if (metadata)
+                    {
+                        SchemaElement m = schema[at++];
+                        leaves.Add(new Leaf(id, inside, m.Type ?? ParquetType.ByteArray, m, Variant: true));
+                    }
+                    else Walk(inside, id);
+                }
                 return;
             }
-            leaves.Add(new Leaf(e.FieldId, inside, e.Type ?? ParquetType.ByteArray, e));
+            leaves.Add(new Leaf(variant is null ? e.FieldId : null, inside, e.Type ?? ParquetType.ByteArray, e));
         }
     }
 
@@ -249,6 +302,9 @@ internal static class DataFileMetrics
             case PrimitiveKind.Long or PrimitiveKind.Time or PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz:
                 // Microseconds: the writer stores these columns as 64-bit integers of microseconds (the table's unit).
                 return leaf.Physical == ParquetType.Int64 && plain.Length == 8 && Micros(leaf.Element) ? plain : null;
+            case PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs:
+                return leaf.Physical == ParquetType.Int64 && plain.Length == 8 && leaf.Element.LogicalType is { Kind: LogicalTypeKind.Timestamp, Unit: ParquetTimeUnit.Nanos }
+                    ? plain : null;
             case PrimitiveKind.Float:
                 return leaf.Physical == ParquetType.Float && plain.Length == 4 ? plain : null;
             case PrimitiveKind.Double:
@@ -299,7 +355,7 @@ internal static class DataFileMetrics
     {
         PrimitiveKind.Boolean => a[0].CompareTo(b[0]),
         PrimitiveKind.Int or PrimitiveKind.Date => BinaryPrimitives.ReadInt32LittleEndian(a).CompareTo(BinaryPrimitives.ReadInt32LittleEndian(b)),
-        PrimitiveKind.Long or PrimitiveKind.Time or PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz =>
+        PrimitiveKind.Long or PrimitiveKind.Time or PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz or PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs =>
             BinaryPrimitives.ReadInt64LittleEndian(a).CompareTo(BinaryPrimitives.ReadInt64LittleEndian(b)),
         PrimitiveKind.Float => BinaryPrimitives.ReadSingleLittleEndian(a).CompareTo(BinaryPrimitives.ReadSingleLittleEndian(b)) is int c and not 0 ? c
             : BitSign(BinaryPrimitives.ReadInt32LittleEndian(a)).CompareTo(BitSign(BinaryPrimitives.ReadInt32LittleEndian(b))),

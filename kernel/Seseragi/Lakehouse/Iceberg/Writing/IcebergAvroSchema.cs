@@ -10,13 +10,14 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 /// named <c>r</c> and its field's id; a list as an array with its <c>element-id</c>; a map with string keys as an Avro
 /// map with its <c>key-id</c> and <c>value-id</c>, any other map as an array (<c>logicalType: map</c>) of records named
 /// <c>k</c>id<c>_v</c>id with the fields <c>key</c> and <c>value</c>; dates as <c>date</c>, times as <c>time-micros</c>,
-/// timestamps as <c>timestamp-micros</c> with <c>adjust-to-utc</c>, decimals as the smallest <c>fixed</c> named
-/// <c>decimal_P_S</c>, uuids as <c>fixed(16)</c> named <c>uuid_fixed</c>, fixed as <c>fixed_L</c>.
+/// timestamps as <c>timestamp-micros</c> (nanosecond ones <c>timestamp-nanos</c>) with <c>adjust-to-utc</c>, decimals as the smallest <c>fixed</c> named
+/// <c>decimal_P_S</c>, uuids as <c>fixed(16)</c> named <c>uuid_fixed</c>, fixed as <c>fixed_L</c>; variants as records of
+/// <c>metadata</c> and <c>value</c> bytes (<c>logicalType: variant</c>), geometries and geographies as well-known binary bytes.
 /// </summary>
 internal static class IcebergAvroSchema
 {
     /// <summary>The Avro schema of data files of <paramref name="schema"/>.</summary>
-    /// <exception cref="IcebergException">A type Avro data files of format version 2 have no form for (variants, geometries, nanosecond timestamps).</exception>
+    /// <exception cref="IcebergException">A type this writer does not write to Avro data files.</exception>
     public static AvroRecordSchema Of(IcebergSchema schema)
     {
         Dictionary<string, AvroSchema> named = new(StringComparer.Ordinal); // one instance per name: the JSON writes it once
@@ -36,6 +37,9 @@ internal static class IcebergAvroSchema
         IcebergMap { Key: IcebergPrimitive { Kind: PrimitiveKind.String } } m =>
             AvroSchema.Map(Value(m.Value, m.ValueRequired, m.ValueId, where + ".value", named), keyId: m.KeyId, valueId: m.ValueId),
         IcebergMap m => ArrayMap(m, where, named),
+        // A variant: a record r<id> of its metadata and value bytes (no field ids), logicalType variant, as Spark writes it.
+        IcebergPrimitive { Kind: PrimitiveKind.Variant } => AvroSchema.Record($"r{id}", [AvroField.Required("metadata", AvroSchema.Bytes), AvroField.Required("value", AvroSchema.Bytes)],
+            properties: [("logicalType", "\"variant\"")]),
         IcebergPrimitive p => Primitive(p, where, named),
         _ => throw new IcebergException($"The column '{where}' is of type {type}, which this writer does not write to Avro data files."),
     };
@@ -68,10 +72,13 @@ internal static class IcebergAvroSchema
         PrimitiveKind.Double => AvroSchema.Double,
         PrimitiveKind.String => AvroSchema.String,
         PrimitiveKind.Binary => AvroSchema.Bytes,
+        PrimitiveKind.Geometry or PrimitiveKind.Geography => AvroSchema.Bytes, // well-known binary (the spec's Avro form)
         PrimitiveKind.Date => AvroSchema.Date,
         PrimitiveKind.Time => AvroSchema.TimeMicros,
         PrimitiveKind.Timestamp => AvroSchema.TimestampMicros(adjustToUtc: false),
         PrimitiveKind.TimestampTz => AvroSchema.TimestampMicros(adjustToUtc: true),
+        PrimitiveKind.TimestampNs => AvroSchema.TimestampNanos(adjustToUtc: false),
+        PrimitiveKind.TimestampTzNs => AvroSchema.TimestampNanos(adjustToUtc: true),
         PrimitiveKind.Decimal => Named($"decimal_{p.Precision}_{p.Scale}", name => AvroSchema.DecimalFixed(name, p.Precision, p.Scale), named),
         PrimitiveKind.Uuid => Named("uuid_fixed", static name => AvroSchema.UuidFixed(name), named),
         PrimitiveKind.Fixed => Named($"fixed_{p.Length}", name => AvroSchema.Fixed(name, p.Length), named),

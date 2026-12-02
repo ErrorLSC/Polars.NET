@@ -11,7 +11,8 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 /// its Iceberg id (<see cref="ArrowFieldIds.MetadataKey"/>), so that data files are matched by id. Types: boolean,
 /// int32, int64, float32, float64, decimal128, date32, time64(us), timestamp(us or ns; UTC with a zone), utf8, binary,
 /// fixed-size binary (fixed, and uuid: 16 bytes), struct, list, map; variants as <c>struct&lt;metadata, value&gt;</c>
-/// tagged <c>arrow.parquet.variant</c>, geometry and geography as binary tagged <c>geoarrow.wkb</c>; unknown as null.
+/// tagged <c>arrow.parquet.variant</c>, geometry and geography as binary tagged <c>geoarrow.wkb</c> (with their CRS and, a
+/// geography, its edges); unknown as null.
 /// </summary>
 internal static class IcebergArrow
 {
@@ -43,7 +44,9 @@ internal static class IcebergArrow
                 metadata[GeoArrowWkb.NameKey] = "arrow.parquet.variant";
                 return new StructType([new Field("metadata", BinaryType.Default, false), new Field("value", BinaryType.Default, true)]);
             case PrimitiveKind.Geometry or PrimitiveKind.Geography:
+                // The CRS and (a geography's) edges as GeoArrow names them, so that the column says what it holds.
                 metadata[GeoArrowWkb.NameKey] = GeoArrowWkb.ExtensionName;
+                metadata[GeoArrowWkb.MetadataKey] = IcebergGeo.ExtensionMetadata(p);
                 return BinaryType.Default;
         }
         return p.Kind switch

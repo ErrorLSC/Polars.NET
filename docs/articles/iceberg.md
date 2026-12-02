@@ -5,7 +5,7 @@
 **Polars.NET reads and writes Iceberg tables in managed code** (the Seseragi kernel), with no JVM and no Python: it plans each scan from the metadata and manifests, reads the data files with its own Parquet and Avro readers, and writes data files, manifests and metadata itself. Its behaviour is checked against Apache Spark 4.1 with Iceberg 1.12 and against pyiceberg 0.12 in both directions: tables either one writes, the other reads and writes. Tables are read from a path (as Iceberg's Hadoop tables keep them) or through a catalog that serves the [Iceberg REST catalog API](#_10-rest-catalogs).
 
 * **Reading** (format versions 1 to 3): Parquet and Avro data files (a table may have both), columns matched by field id (through the table's name mapping for files written without ids), schema evolution, position deletes, deletion vectors and equality deletes applied (a key below a struct is null where the struct is, as the spec says), a column a file lacks read as its initial default.
-* **Writing** (format versions 2 and 3): appends, overwrites (whole table, by a predicate, by partition), deletes, updates and merges (copy-on-write, or merge-on-read with position delete files in version 2 and deletion vectors in version 3), each one snapshot, with row lineage in version 3 ([Format version 3](#format-version-3-row-lineage-and-deletion-vectors)), with the partition transforms of the spec and the column metrics readers prune by; schema, partition spec and property changes (`ALTER TABLE`), and writes and merges that evolve the schema; branches and tags (made, moved, dropped, rollbacks), and writes to a branch.
+* **Writing** (format versions 2 and 3): appends, overwrites (whole table, by a predicate, by partition), deletes, updates and merges (copy-on-write, or merge-on-read with position delete files in version 2 and deletion vectors in version 3), each one snapshot, with row lineage in version 3 ([Format version 3](#format-version-3-row-lineage-and-deletion-vectors)) and its nanosecond timestamps, variants (from JSON text too) and geospatial types ([Format version 3 types](#format-version-3-types-nanosecond-timestamps-variants-geometries)), with the partition transforms of the spec and the column metrics readers prune by; schema, partition spec and property changes (`ALTER TABLE`), and writes and merges that evolve the schema; branches and tags (made, moved, dropped, rollbacks), and writes to a branch.
 
 ---
 
@@ -216,7 +216,78 @@ Iceberg.AlterTable("./lake/readings", [ IcebergChange.UpgradeFormatVersion 3 ])
 
 :::
 
-The other version 3 additions to the spec (nanosecond timestamps, variant and geospatial types, column write defaults, multi-argument transforms, encryption) are not written yet: such columns are refused with a message that names them.
+### Format version 3 types: nanosecond timestamps, variants, geometries
+
+Version 3 tables also hold the spec's new types (a version 2 table refuses them, naming the way on: make the table with `format-version` `3`, or upgrade it):
+
+* **Nanosecond timestamps** (`timestamp_ns`, `timestamptz_ns`): `Datetime(Nanoseconds)` columns, with or without a time zone. Microsecond columns go into them too (a value past 2262 fails the write); nanoseconds never go into a microsecond column. Every partition transform takes them, as Iceberg's Java library computes them.
+* **Variants** (`variant`): the `arrow.parquet.variant` extension columns reads give, written as they are (in structs, lists and maps too); and **JSON text**: text written to a top-level variant column (by a write, an update's value or a merge source's column) is encoded as Spark's `parse_json` encodes it (text that is not JSON, or an object with a key twice, fails the write and names the row). Variants are written unshredded (the table property `write.parquet.shred-variants` is not followed): compacting a table whose files Spark shredded rewrites them unshredded, the values the same.
+* **Geometries and geographies** (`geometry(C)`, `geography(C, A)`): `geoarrow.wkb` extension columns, a geography when their metadata names edges; or plain binary columns of well-known binaries (in writes, updates and merges alike), written as the table's column says. Values whose metadata names another CRS or other edges are refused. A geometry's file bounds are the x/y box of its values, as Java's writer writes them.
+* **Unknown** (`unknown`): a column of the engine's null type; its values are all null, and no data file holds it.
+
+Reads give them back as these types: geometry columns with their CRS and edges in the extension metadata. Variants and geospatial values partition nothing and key no merge. Column write defaults, multi-argument transforms and encryption are not written yet: such tables are refused with a message that names them.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+using static Polars.CSharp.Polars;
+
+var variant = DataType.Extension("arrow.parquet.variant",
+    DataType.Struct(new Field("metadata", DataType.Binary), new Field("value", DataType.Binary)));
+var point = DataType.Extension("geoarrow.wkb", DataType.Binary, """{"crs":"OGC:CRS84"}""");
+(string, DataType)[] columns =
+[
+    ("Id", DataType.Int64),
+    ("At", DataType.Datetime(TimeUnit.Nanoseconds, "UTC")),
+    ("Payload", variant),
+    ("Place", point),
+];
+Iceberg.CreateTable("./lake/events", columns, partitionBy: [IcebergPartitionField.Day("At")],
+    properties: new Dictionary<string, string> { ["format-version"] = "3" });
+
+// JSON text into the variant column, well-known binaries into the geometry column,
+// microseconds into the nanosecond column
+var events = DataFrame.From<Event>(
+[
+    new(1, new DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.Zero), """{"kind":"click","tags":["a","b"]}""",
+        Convert.FromHexString("0101000000000000000000F03F0000000000000040")), // POINT (1 2)
+]);
+events.WriteIceberg("./lake/events");
+
+using var read = DataFrame.ReadIceberg("./lake/events"); // Payload: arrow.parquet.variant, Place: geoarrow.wkb
+
+record Event(long Id, DateTimeOffset At, string Payload, byte[] Place);
+```
+
+```fsharp [F#]
+open System
+open Polars.FSharp
+
+type Event = { Id: int64; At: DateTimeOffset; Payload: string; Place: byte[] }
+
+let variant =
+    DataType.Extension("arrow.parquet.variant",
+        DataType.Struct [ { Name = "metadata"; DataType = DataType.Binary }; { Name = "value"; DataType = DataType.Binary } ])
+let point = DataType.Extension("geoarrow.wkb", DataType.Binary, """{"crs":"OGC:CRS84"}""")
+let schema =
+    new PolarsSchema([ "Id", DataType.Int64; "At", DataType.Datetime(TimeUnit.Nanoseconds, "UTC"); "Payload", variant; "Place", point ])
+Iceberg.CreateTable("./lake/events", schema, partitionBy = [ IcebergPartitionField.Day "At" ], properties = Map [ ("format-version", "3") ])
+
+// JSON text into the variant column, well-known binaries into the geometry column,
+// microseconds into the nanosecond column
+let events =
+    DataFrame.ofRecords
+        [ { Id = 1L
+            At = DateTimeOffset(2026, 1, 2, 3, 4, 5, TimeSpan.Zero)
+            Payload = """{"kind":"click","tags":["a","b"]}"""
+            Place = Convert.FromHexString "0101000000000000000000F03F0000000000000040" } ] // POINT (1 2)
+events.WriteIceberg "./lake/events"
+
+let read = DataFrame.ReadIceberg "./lake/events" // Payload: arrow.parquet.variant, Place: geoarrow.wkb
+```
+
+:::
 
 ---
 

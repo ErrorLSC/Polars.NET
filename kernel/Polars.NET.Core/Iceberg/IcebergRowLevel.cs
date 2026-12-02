@@ -129,8 +129,15 @@ internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapsho
     /// with <paramref name="lineage"/> the row lineage columns, then with <paramref name="paths"/> <see cref="FileColumn"/>,
     /// then with <paramref name="positions"/> <see cref="PositionColumn"/>.
     /// </summary>
-    public LazyFrameHandle Rows(IReadOnlySet<string> files, bool paths = false, bool positions = false, bool lineage = false) =>
-        Scan(new IcebergKernelScan.ScanHooks(OnlyFiles: files, RowIndexColumn: positions ? PositionColumn : null, RowLineage: lineage), paths ? FileColumn : null);
+    public LazyFrameHandle Rows(IReadOnlySet<string> files, bool paths = false, bool positions = false, bool lineage = false)
+    {
+        LazyFrameHandle rows = Scan(new IcebergKernelScan.ScanHooks(OnlyFiles: files, RowIndexColumn: positions ? PositionColumn : null, RowLineage: lineage), paths ? FileColumn : null);
+        // Variants and geospatial values as their storage, as the values a change sets are (rows kept and rows changed
+        // meet in one frame; the writer tags them as the table's types again).
+        IcebergField[] tagged = [.. m.CurrentSchema.Fields.Where(static f => IcebergWriteColumns.Tagged(f.Type))];
+        return tagged.Length == 0 ? rows
+            : PolarsWrapper.LazyWithColumns(rows, [.. tagged.Select(f => PolarsWrapper.Alias(IcebergWriteColumns.CastTo(PolarsWrapper.Col(f.Name), f.Type, f.Name), f.Name))]);
+    }
 
     // The current snapshot and a branch's are read by the current schema (a snapshot asked for by id would be read by its
     // own: the columns as they were before a schema change made after it), as a change to the table reads it.

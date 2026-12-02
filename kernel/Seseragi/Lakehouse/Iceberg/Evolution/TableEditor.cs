@@ -105,7 +105,7 @@ internal static partial class TableEditor
             }
             // Java's ids: the column's, then those inside its type (a struct's fields before their types).
             int id = ++_lastColumnId;
-            var field = new IcebergField(id, name, false, Fresh(add.Type), add.Doc);
+            var field = new IcebergField(id, name, false, Fresh(IcebergGeo.WithDefaults(add.Type)), add.Doc);
             List<IcebergField> fields = [.. container.Fields];
             fields.Insert(at, field);
             SetContainer(parent, new IcebergStruct(fields));
@@ -314,6 +314,7 @@ internal static partial class TableEditor
             IcebergSchema current = m.CurrentSchema;
             if (!SameStruct(_schema, current.Struct))
             {
+                FormatVersionTypes.Check(_schema, _upgrade ?? m.FormatVersion, table);
                 requirements.Add(new CurrentSchemaRequirement(m.CurrentSchemaId));
                 if (m.Schemas.FirstOrDefault(s => SameStruct(s.Struct, _schema) && s.IdentifierFieldIds.SequenceEqual(current.IdentifierFieldIds)) is { } earlier)
                     updates.Add(new TableUpdate.SetCurrentSchema(earlier.SchemaId));

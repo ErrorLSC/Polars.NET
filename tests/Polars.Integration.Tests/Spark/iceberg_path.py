@@ -9,7 +9,12 @@ argument] for identity/bucket/truncate), "properties"} creates a table of format
 "columns" (dotted paths), "rows" (objects by column; a nested key's struct given as null by "<struct>": null), and for a
 partitioned table "partition" (the partition's values, of the table's spec)} commits one Parquet equality delete file of
 those rows. "MERGESCHEMA:" + JSON {"name", "sql"} appends the query's rows with Spark's schema evolution
-(DataFrameWriterV2, merge-schema; the table needs write.spark.accept-any-schema).
+(DataFrameWriterV2, merge-schema; the table needs write.spark.accept-any-schema). Two read a table through the Java API
+(for the types Spark cannot read: nanosecond timestamps, CRS other than OGC:CRS84, edges other than spherical):
+"JREAD:" + name prints the rows of Iceberg's generic reader, each as its fields joined by tabs (binaries in hex, nanosecond
+timestamps as their nanoseconds, variants as Java renders them), sorted; "JKEYS:" + JSON {"name", "rows" (objects by
+column: nanoseconds for nanosecond timestamps)} prints the partition path Java's PartitionKey gives each row. Geospatial
+types are enabled (spark.sql.geospatial.enabled).
 """
 import json
 import os
@@ -31,6 +36,7 @@ spark = (SparkSession.builder.master("local[2]")
          .config("spark.sql.session.timeZone", "UTC")
          .config("spark.sql.shuffle.partitions", "2")
          .config("spark.ui.enabled", "false")
+         .config("spark.sql.geospatial.enabled", "true")
          .getOrCreate())
 spark.sparkContext.setLogLevel("ERROR")
 jvm = spark._jvm
@@ -102,7 +108,57 @@ def java_eq_delete(c):
     tbl.newRowDelta().addDeletes(w.toDeleteFile()).commit()
 
 
+def java_value(v):
+    if v is None:
+        return ""
+    if isinstance(v, (bool, int, float, str)):
+        return str(v)
+    cls = v.getClass().getName()
+    if "ByteBuffer" in cls:
+        return bytes(jvm.org.apache.iceberg.util.ByteBuffers.toByteArray(v)).hex()
+    if cls == "java.time.LocalDateTime":
+        return str(jvm.org.apache.iceberg.util.DateTimeUtil.nanosFromTimestamp(v))
+    if cls == "java.time.OffsetDateTime":
+        return str(jvm.org.apache.iceberg.util.DateTimeUtil.nanosFromTimestamptz(v))
+    return v.toString()
+
+
+def java_read(name):
+    it = jvm.org.apache.iceberg.data.IcebergGenerics.read(catalog().loadTable(ident(name))).build().iterator()
+    rows = []
+    while it.hasNext():
+        r = it.next()
+        rows.append("\t".join(java_value(r.get(i)) for i in range(r.size())))
+    return sorted(rows)
+
+
+def java_keys(c):
+    tbl = catalog().loadTable(ident(c["name"]))
+    schema = tbl.schema()
+    wrapper = jvm.org.apache.iceberg.data.InternalRecordWrapper(schema.asStruct())
+    dt = jvm.org.apache.iceberg.util.DateTimeUtil
+    paths = []
+    for row in c["rows"]:
+        rec = jvm.org.apache.iceberg.data.GenericRecord.create(schema)
+        for column, v in row.items():
+            t = schema.findField(column).type().toString()
+            rec.setField(column, None if v is None
+                         else dt.timestampFromNanos(jvm.java.lang.Long.valueOf(str(v))) if t == "timestamp_ns"
+                         else dt.timestamptzFromNanos(jvm.java.lang.Long.valueOf(str(v))) if t == "timestamptz_ns"
+                         else jvm.java.lang.Integer(v) if t == "int" else v)
+        key = jvm.org.apache.iceberg.PartitionKey(tbl.spec(), schema)
+        key.partition(wrapper.wrap(rec))
+        paths.append(tbl.spec().partitionToPath(key))
+    return paths
+
+
 for statement in statements:
+    if statement.startswith("JREAD:"):
+        print(json.dumps({"rows": java_read(statement[len("JREAD:"):])}), flush=True)
+        continue
+    if statement.startswith("JKEYS:"):
+        print(json.dumps({"rows": java_keys(json.loads(statement[len("JKEYS:"):]))}), flush=True)
+        continue
     if statement.startswith("JCREATE:"):
         java_create(json.loads(statement[len("JCREATE:"):]))
         continue
