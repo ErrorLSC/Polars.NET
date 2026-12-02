@@ -70,7 +70,39 @@ public static class IcebergKernelDetail
 
     /// <inheritdoc cref="Snapshots(string, CloudArgs?)"/>
     /// <param name="async">Whether the metadata is read asynchronously.</param>
-    public static async ValueTask<DataFrameHandle> SnapshotsAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+    public static async ValueTask<DataFrameHandle> SnapshotsAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
+        Snapshots(await MetadataAsync(location, cloud, async, cancellationToken).ConfigureAwait(false));
+
+    /// <summary>
+    /// The branches and tags of the table at <paramref name="location"/>, as Spark's <c>refs</c> metadata table lists them
+    /// (sorted by name): <c>name</c>, <c>type</c> (<c>BRANCH</c> or <c>TAG</c>), <c>snapshot_id</c>,
+    /// <c>max_reference_age_in_ms</c>, <c>min_snapshots_to_keep</c> and <c>max_snapshot_age_in_ms</c> (null: not set).
+    /// </summary>
+    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="IcebergException">Its metadata cannot be read.</exception>
+    public static DataFrameHandle Refs(string location, CloudArgs? cloud = null) => DualMode.Sync(RefsAsync(location, cloud, async: false, default));
+
+    /// <inheritdoc cref="Refs(string, CloudArgs?)"/>
+    /// <param name="async">Whether the metadata is read asynchronously.</param>
+    public static async ValueTask<DataFrameHandle> RefsAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
+        Refs(await MetadataAsync(location, cloud, async, cancellationToken).ConfigureAwait(false));
+
+    /// <summary>
+    /// When each snapshot became the table's current one, as Spark's <c>history</c> metadata table lists the snapshot log:
+    /// <c>made_current_at</c> (UTC, microseconds), <c>snapshot_id</c>, <c>parent_id</c> and <c>is_current_ancestor</c>
+    /// (whether it is the current snapshot or an ancestor of it: false for one a rollback left).
+    /// </summary>
+    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="IcebergException">Its metadata cannot be read.</exception>
+    public static DataFrameHandle History(string location, CloudArgs? cloud = null) => DualMode.Sync(HistoryAsync(location, cloud, async: false, default));
+
+    /// <inheritdoc cref="History(string, CloudArgs?)"/>
+    /// <param name="async">Whether the metadata is read asynchronously.</param>
+    public static async ValueTask<DataFrameHandle> HistoryAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
+        History(await MetadataAsync(location, cloud, async, cancellationToken).ConfigureAwait(false));
+
+    /// <summary>The metadata of the table at a location (its directory, or one of its metadata files).</summary>
+    private static async ValueTask<TableMetadata> MetadataAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(location);
@@ -78,12 +110,71 @@ public static class IcebergKernelDetail
         IFileSystem fileSystem = root.Contains("://", StringComparison.Ordinal) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
         try
         {
-            return Snapshots((await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false)).Metadata);
+            return (await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false)).Metadata;
         }
         finally
         {
             (fileSystem as IDisposable)?.Dispose();
         }
+    }
+
+    /// <summary>The refs of a table from its metadata (see <see cref="Refs(string, CloudArgs?)"/>).</summary>
+    internal static DataFrameHandle Refs(TableMetadata metadata)
+    {
+        var schema = new Apache.Arrow.Schema([
+            new Apache.Arrow.Field("name", Apache.Arrow.Types.StringType.Default, true),
+            new Apache.Arrow.Field("type", Apache.Arrow.Types.StringType.Default, true),
+            new Apache.Arrow.Field("snapshot_id", Apache.Arrow.Types.Int64Type.Default, true),
+            new Apache.Arrow.Field("max_reference_age_in_ms", Apache.Arrow.Types.Int64Type.Default, true),
+            new Apache.Arrow.Field("min_snapshots_to_keep", Apache.Arrow.Types.Int32Type.Default, true),
+            new Apache.Arrow.Field("max_snapshot_age_in_ms", Apache.Arrow.Types.Int64Type.Default, true)], null);
+        using var root = (NativeStructBuilder)NativeColumnBuilder.Create(new Apache.Arrow.Types.StructType(schema.FieldsList));
+        NativeColumnBuilder[] c = root.Children;
+        foreach (SnapshotRef r in metadata.Refs.Values.OrderBy(static r => r.Name, StringComparer.Ordinal))
+        {
+            Text(c[0], r.Name);
+            Text(c[1], r.IsTag ? "TAG" : "BRANCH");
+            Number(c[2], r.SnapshotId);
+            Number(c[3], r.MaxRefAgeMs);
+            if (r.MinSnapshotsToKeep is int min) ((NativeFixedWidthBuilder<int>)c[4]).Append(min);
+            else c[4].AppendNull();
+            Number(c[5], r.MaxSnapshotAgeMs);
+            root.EndStruct();
+        }
+        using Apache.Arrow.RecordBatch batch = root.ExportBatch(schema);
+        return ArrowStreamInterop.ImportEagerStrict([batch], schema);
+    }
+
+    /// <summary>The history of a table from its metadata (see <see cref="History(string, CloudArgs?)"/>).</summary>
+    internal static DataFrameHandle History(TableMetadata metadata)
+    {
+        var schema = new Apache.Arrow.Schema([
+            new Apache.Arrow.Field("made_current_at", new Apache.Arrow.Types.TimestampType(Apache.Arrow.Types.TimeUnit.Microsecond, "UTC"), true),
+            new Apache.Arrow.Field("snapshot_id", Apache.Arrow.Types.Int64Type.Default, true),
+            new Apache.Arrow.Field("parent_id", Apache.Arrow.Types.Int64Type.Default, true),
+            new Apache.Arrow.Field("is_current_ancestor", Apache.Arrow.Types.BooleanType.Default, true)], null);
+        HashSet<long> ancestors = [];
+        for (Snapshot? s = metadata.CurrentSnapshot; s is not null && ancestors.Add(s.SnapshotId); s = s.ParentSnapshotId is long p ? metadata.FindSnapshot(p) : null)
+        {
+        }
+        using var root = (NativeStructBuilder)NativeColumnBuilder.Create(new Apache.Arrow.Types.StructType(schema.FieldsList));
+        NativeColumnBuilder[] c = root.Children;
+        foreach (SnapshotLogEntry e in metadata.SnapshotLog)
+        {
+            Number(c[0], e.TimestampMs * 1000);
+            Number(c[1], e.SnapshotId);
+            Number(c[2], metadata.FindSnapshot(e.SnapshotId)?.ParentSnapshotId);
+            ((NativeBooleanBuilder)c[3]).Append(ancestors.Contains(e.SnapshotId));
+            root.EndStruct();
+        }
+        using Apache.Arrow.RecordBatch batch = root.ExportBatch(schema);
+        return ArrowStreamInterop.ImportEagerStrict([batch], schema);
+    }
+
+    private static void Number(NativeColumnBuilder b, long? v)
+    {
+        if (v is long value) ((NativeFixedWidthBuilder<long>)b).Append(value);
+        else b.AppendNull();
     }
 
     /// <summary>The snapshots of a table from its metadata (see <see cref="Snapshots(string, CloudArgs?)"/>).</summary>
@@ -122,12 +213,12 @@ public static class IcebergKernelDetail
         }
         using Apache.Arrow.RecordBatch batch = root.ExportBatch(schema);
         return ArrowStreamInterop.ImportEagerStrict([batch], schema);
+    }
 
-        static void Text(NativeColumnBuilder b, string? v)
-        {
-            if (v is null) b.AppendNull();
-            else ((NativeBinaryBuilder)b).Append(System.Text.Encoding.UTF8.GetBytes(v));
-        }
+    private static void Text(NativeColumnBuilder b, string? v)
+    {
+        if (v is null) b.AppendNull();
+        else ((NativeBinaryBuilder)b).Append(System.Text.Encoding.UTF8.GetBytes(v));
     }
 
     /// <summary>The detail of a table from its metadata.</summary>

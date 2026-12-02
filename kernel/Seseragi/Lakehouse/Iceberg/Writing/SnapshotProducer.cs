@@ -194,8 +194,9 @@ internal static class SnapshotProducer
                     schema.SchemaId, null, null);
                 cancellationToken.ThrowIfCancellationRequested();
                 TableChange commit = change.SchemaChange is { } evolve
-                    ? new TableChange([.. evolve.Updates, new TableUpdate.AddSnapshot(snapshot)], [.. evolve.Requirements, new RefRequirement("main", parent?.SnapshotId)])
-                    : TableChange.Snapshot(snapshot, parent?.SnapshotId);
+                    ? new TableChange([.. evolve.Updates, new TableUpdate.AddSnapshot(snapshot), TableChange.Moved(now, "main", snapshotId)],
+                        [.. evolve.Requirements, new RefRequirement("main", parent?.SnapshotId)])
+                    : TableChange.Snapshot(snapshot, now);
                 if (await target.TryCommitAsync(commit, async).ConfigureAwait(false)) return snapshot;
                 // Another writer committed first: this attempt's list and rewritten manifests are not the table's.
                 foreach (string file in attemptFiles) await files.DeleteAsync(file, async, CancellationToken.None).ConfigureAwait(false);

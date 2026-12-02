@@ -361,7 +361,7 @@ public static class IcebergKernelWrite
             {
                 if (files.Count > 0)
                     await new AppendFiles(files) { SchemaChange = evolution }.CommitAsync(target, store, locations, async, cancellationToken).ConfigureAwait(false);
-                else if (edits.Count > 0) await Kaminari.Seseragi.Lakehouse.Iceberg.Evolution.AlterTable.RunAsync(target, edits, async, cancellationToken).ConfigureAwait(false); // no rows: the schema alone
+                else if (edits.Count > 0) await Kaminari.Seseragi.Lakehouse.Iceberg.Evolution.AlterTable.RunAsync(target, edits, null, async, cancellationToken).ConfigureAwait(false); // no rows: the schema alone
             }
             else if (overwriteWhere is not null)
             {
@@ -379,7 +379,7 @@ public static class IcebergKernelWrite
             }
             else if (edits.Count > 0)
             {
-                await Kaminari.Seseragi.Lakehouse.Iceberg.Evolution.AlterTable.RunAsync(target, edits, async, cancellationToken).ConfigureAwait(false);
+                await Kaminari.Seseragi.Lakehouse.Iceberg.Evolution.AlterTable.RunAsync(target, edits, null, async, cancellationToken).ConfigureAwait(false);
             }
         }
         catch (Exception e) when (e is not IcebergCommitStateUnknownException)

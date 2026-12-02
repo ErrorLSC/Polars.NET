@@ -81,14 +81,15 @@ How long a test takes is part of what it tests: a test that took 1 second and no
 into, and one that got 10 times faster may have stopped doing its work. Either way it is a finding, not noise.
 
 - Know how long a run should take before starting it: from the last run's recorded durations, not a guess.
-- Set its time limit from that duration: a few times the expected time (with a floor of a couple of minutes for
-  container start-up), never a blanket `60m` or `150m`. A limit far above the expected time hides a hang for an
-  hour; a run that hits a limit set this way is itself the finding.
+- Set its time limit from that duration: at most 15% above the expected time (a run of 17 minutes gets 20 at most),
+  with a floor of 2 minutes (3 with containers to start), never a blanket `60m` or `150m`, and never an outer
+  `timeout` around a script that sets its own limits. A limit far above the expected time hides a slowdown or a
+  hang; a run that hits a limit set this way is itself the finding.
 - After a run, compare its durations (the whole run and the slowest tests) with the last ones and report what moved
   beyond normal variation, with the numbers; then record the new durations.
 - `scripts/regress.sh` does this: it records every passed test's duration and every group's (in
   `~/.cache/polars-regress`, per configuration), lists the tests 3 times slower or faster and the groups that moved,
-  and sets each group's limit to 3 times its last duration. Report what it lists; do not wave it off as load.
+  and sets each group's limit to 1.15 times its longest recorded duration. Report what it lists; do not wave it off as load.
 
 ### Choosing what to run
 

@@ -4,7 +4,7 @@ How long a test takes is part of what it tests (AGENTS.md, "Durations are result
 takes 10 is a regression to look into, and one 10 times faster may have stopped doing its work.
 
   regress-durations.py limit  <store> <configuration> <group> <floor-seconds>
-      prints the group's time limit in seconds (3 times its last duration, at least the floor), or nothing when no
+      prints the group's time limit in seconds (1.15 times its longest recorded duration, at least the floor), or nothing when no
       duration is recorded
   regress-durations.py report <store> <configuration> <status-dir> <trx-dir>
       compares the run's groups and tests with the last recorded durations, prints what moved, then records the run
@@ -21,10 +21,10 @@ import sys
 import xml.etree.ElementTree as ET
 
 HISTORY = 5
-LIMIT_FACTOR = 3.0      # a group's limit: this many times its longest recorded duration
+LIMIT_FACTOR = 1.15     # a group's limit: this many times its longest recorded duration (AGENTS.md: at most 15% over)
 TEST_RATIO = 3.0        # a test moved when it is this many times slower (faster) than its slowest (fastest) record ...
 TEST_MIN_SECONDS = 5.0  # ... and that many seconds away from it (1 s -> 10 s is a move; scheduling jitter is not)
-GROUP_RATIO = 1.5       # a group moved likewise ...
+GROUP_RATIO = 1.15      # a group moved likewise (as much as its limit allows) ...
 GROUP_MIN_SECONDS = 30  # ... by at least this many seconds
 SHOWN = 20
 
@@ -93,8 +93,8 @@ def report(store, configuration, status_dir, trx_dir):
     for group in sorted(os.listdir(status_dir)):
         with open(os.path.join(status_dir, group)) as f:
             fields = f.readline().rstrip("\n").split("|")
-        # title|seconds|rc|result|project|group|limit
-        if len(fields) >= 6 and fields[2] == "0":
+        # title|seconds|rc|result|project|group|limit; a run stopped before its summary (killed: no "Passed!") is no duration.
+        if len(fields) >= 6 and fields[2] == "0" and fields[3].startswith("Passed!"):
             groups[fields[5]] = int(fields[1])
     tests = trx_tests(trx_dir)
 

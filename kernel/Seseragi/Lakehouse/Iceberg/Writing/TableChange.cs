@@ -9,8 +9,14 @@ internal abstract record TableUpdate
     {
     }
 
-    /// <summary>Adds a snapshot and makes it <c>main</c>'s (its sequence number the table's new last one).</summary>
+    /// <summary>Adds a snapshot (its sequence number the table's new last one); a <see cref="SetRef"/> names it.</summary>
     public sealed record AddSnapshot(Snapshot Snapshot) : TableUpdate;
+
+    /// <summary>
+    /// Points a branch or a tag at a snapshot (made, or replaced), with its retention as given (null members: not set).
+    /// <c>main</c> set makes its snapshot the table's current one, with an entry in the snapshot log.
+    /// </summary>
+    public sealed record SetRef(SnapshotRef Ref) : TableUpdate;
 
     /// <summary>
     /// Removes snapshots, with their entries in the snapshot log (the log keeps only the entries after the last entry of
@@ -84,8 +90,19 @@ internal sealed record DefaultSortOrderRequirement(int OrderId) : TableRequireme
 /// <param name="Requirements">The state the changes were made for.</param>
 internal sealed record TableChange(IReadOnlyList<TableUpdate> Updates, IReadOnlyList<TableRequirement> Requirements)
 {
-    /// <summary>A new snapshot made <c>main</c>'s, required to be made on <paramref name="parent"/> (main's snapshot now).</summary>
-    public static TableChange Snapshot(Snapshot snapshot, long? parent) => new([new TableUpdate.AddSnapshot(snapshot)], [new RefRequirement("main", parent)]);
+    /// <summary>
+    /// A new snapshot made <paramref name="branch"/>'s (its retention as <paramref name="m"/> has it; a branch it lacks made),
+    /// required to be made on the snapshot of the branch the snapshot names as its parent.
+    /// </summary>
+    /// <param name="snapshot">The snapshot.</param>
+    /// <param name="m">The metadata the snapshot was made on.</param>
+    /// <param name="branch">The branch.</param>
+    public static TableChange Snapshot(Snapshot snapshot, TableMetadata m, string branch = "main") =>
+        new([new TableUpdate.AddSnapshot(snapshot), Moved(m, branch, snapshot.SnapshotId)], [new RefRequirement(branch, snapshot.ParentSnapshotId)]);
+
+    /// <summary><paramref name="branch"/> of <paramref name="m"/> moved to <paramref name="snapshotId"/> (its retention kept), or made there.</summary>
+    public static TableUpdate.SetRef Moved(TableMetadata m, string branch, long snapshotId) =>
+        new(m.Refs.TryGetValue(branch, out SnapshotRef? r) ? r with { SnapshotId = snapshotId } : new SnapshotRef(branch, snapshotId, false, null, null, null));
 
     /// <summary>The snapshot this change adds, or null.</summary>
     public Snapshot? Added => Updates.OfType<TableUpdate.AddSnapshot>().LastOrDefault()?.Snapshot;
@@ -95,6 +112,32 @@ internal sealed record TableChange(IReadOnlyList<TableUpdate> Updates, IReadOnly
 
     /// <summary>The refs this change removes.</summary>
     public IEnumerable<string> RemovedRefs => Updates.OfType<TableUpdate.RemoveRef>().Select(static r => r.Name);
+
+    /// <summary>
+    /// The refs as this change leaves those it sets or removes, in the order it first names them: each one's last
+    /// <see cref="TableUpdate.SetRef"/>, or null when its last update removes it.
+    /// </summary>
+    public IReadOnlyList<(string Name, SnapshotRef? Ref)> RefChanges
+    {
+        get
+        {
+            List<string> order = [];
+            Dictionary<string, SnapshotRef?> last = new(StringComparer.Ordinal);
+            foreach (TableUpdate update in Updates)
+            {
+                (string name, SnapshotRef? r) = update switch
+                {
+                    TableUpdate.SetRef set => (set.Ref.Name, set.Ref),
+                    TableUpdate.RemoveRef removed => (removed.Name, (SnapshotRef?)null),
+                    _ => (null!, null),
+                };
+                if (name is null) continue;
+                if (!last.ContainsKey(name)) order.Add(name);
+                last[name] = r;
+            }
+            return [.. order.Select(n => (n, last[n]))];
+        }
+    }
 
     /// <summary>
     /// <paramref name="m"/> with the schemas as this change leaves them (a schema it adds there and current, or the one

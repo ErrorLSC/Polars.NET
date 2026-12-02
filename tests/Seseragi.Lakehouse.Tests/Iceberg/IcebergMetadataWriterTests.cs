@@ -40,7 +40,7 @@ public sealed class IcebergMetadataWriterTests
         byte[] original = Text(table, file);
         Snapshot added = NewSnapshot(before);
 
-        using NativeBufferWriter written = MetadataJson.Commit(original, MetadataCommit.Of(added, "/wh/t/metadata/v9.metadata.json", 123), 100);
+        using NativeBufferWriter written = MetadataJson.Commit(original, MetadataCommit.Of(added, before, "/wh/t/metadata/v9.metadata.json", 123), 100);
         TableMetadata after = MetadataParser.Parse(written.WrittenSpan);
 
         using JsonDocument was = JsonDocument.Parse(original), now = JsonDocument.Parse(written.WrittenMemory);
@@ -70,8 +70,8 @@ public sealed class IcebergMetadataWriterTests
         Assert.True(before.MetadataLog.Count >= 3);
         byte[] original = Text("travel_v2", file);
 
-        using NativeBufferWriter two = MetadataJson.Commit(original, MetadataCommit.Of(NewSnapshot(before), "/p", 1), 2);
-        using NativeBufferWriter none = MetadataJson.Commit(original, MetadataCommit.Of(NewSnapshot(before), "/p", 1), 0);
+        using NativeBufferWriter two = MetadataJson.Commit(original, MetadataCommit.Of(NewSnapshot(before), before, "/p", 1), 2);
+        using NativeBufferWriter none = MetadataJson.Commit(original, MetadataCommit.Of(NewSnapshot(before), before, "/p", 1), 0);
 
         Assert.Equal([before.MetadataLog[^1], new(1, "/p")], MetadataParser.Parse(two.WrittenSpan).MetadataLog);
         Assert.Equal([new(1, "/p")], MetadataParser.Parse(none.WrittenSpan).MetadataLog); // at least one, as Java keeps
@@ -88,14 +88,14 @@ public sealed class IcebergMetadataWriterTests
         TableMetadata before = MetadataParser.Parse(original);
         Snapshot added = NewSnapshot(before);
 
-        using NativeBufferWriter written = MetadataJson.Commit(original, MetadataCommit.Of(added, "/wh/t/metadata/v1.metadata.json", 5), 100);
+        using NativeBufferWriter written = MetadataJson.Commit(original, MetadataCommit.Of(added, before, "/wh/t/metadata/v1.metadata.json", 5), 100);
         TableMetadata after = MetadataParser.Parse(written.WrittenSpan);
 
         Assert.Equal(added.SnapshotId, after.Refs["main"].SnapshotId);
         Assert.Equal([new(added.TimestampMs, added.SnapshotId)], after.SnapshotLog);
         Assert.Equal([new(5, "/wh/t/metadata/v1.metadata.json")], after.MetadataLog);
         // The first metadata file of a table its first commit makes: no file before it in the log.
-        using (NativeBufferWriter first = MetadataJson.Commit(original, MetadataCommit.Of(added, null, 0), 100))
+        using (NativeBufferWriter first = MetadataJson.Commit(original, MetadataCommit.Of(added, before, null, 0), 100))
             Assert.Empty(MetadataParser.Parse(first.WrittenSpan).MetadataLog);
         using JsonDocument now = JsonDocument.Parse(written.WrittenMemory);
         Assert.Equal("""{"x": [1, 2]}""", now.RootElement.GetProperty("future-member").GetRawText());
@@ -106,7 +106,7 @@ public sealed class IcebergMetadataWriterTests
              "refs": {"main": {"snapshot-id": 7, "type": "branch", "min-snapshots-to-keep": 3}, "t": {"snapshot-id": 7, "type": "tag"}},
              "current-snapshot-id": 7, "snapshots": [{"snapshot-id": 7, "sequence-number": 1, "timestamp-ms": 5, "summary": {"operation": "append"}, "manifest-list": "m"}]}
             """u8.ToArray();
-        using NativeBufferWriter kept = MetadataJson.Commit(retained, MetadataCommit.Of(added with { ParentSnapshotId = 7, SequenceNumber = 2 }, "/p", 5), 100);
+        using NativeBufferWriter kept = MetadataJson.Commit(retained, MetadataCommit.Of(added with { ParentSnapshotId = 7, SequenceNumber = 2 }, MetadataParser.Parse(retained), "/p", 5), 100);
         TableMetadata refs = MetadataParser.Parse(kept.WrittenSpan);
         Assert.Equal(new SnapshotRef("main", added.SnapshotId, false, 3, null, null), refs.Refs["main"]);
         Assert.Equal(new SnapshotRef("t", 7, true, null, null, null), refs.Refs["t"]);

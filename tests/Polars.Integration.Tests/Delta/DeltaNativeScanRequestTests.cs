@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Polars.CSharp;
 using Polars.Integration.Tests.Fixtures;
+using Polars.TestSupport;
 using Seseragi.Lakehouse.Tests;
 using Xunit.Abstractions;
 

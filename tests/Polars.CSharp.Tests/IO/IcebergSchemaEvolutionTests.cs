@@ -202,7 +202,7 @@ public class IcebergSchemaEvolutionTests
         using IcebergTableFiles t = IcebergKernelWrite.Open(table, null);
         using PathTable loaded = PathTables.Load(t.Store, t.Root)!;
         using var target = new Racing(t, loaded, meanwhile);
-        await IcebergAlter.AlterAsync(target, [.. changes.Select(static c => c.Alteration)], async: true, default);
+        await IcebergAlter.AlterAsync(target, [.. changes.Select(static c => c.Alteration)], null, async: true, default);
     }
 
     [Fact]

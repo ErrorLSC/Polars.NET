@@ -472,3 +472,51 @@ let ``A table made with a sort order writes its rows sorted, and the order chang
     creator.CreateTable([| "ns" |], "n", schema, sortOrder = [ IcebergSortField.Asc("Day", IcebergTransform.Month) ])
     let order = (creator'.Bodies("POST", "/v1/namespaces/ns/tables") |> List.exactlyOne).RootElement.GetProperty("write-order")
     Assert.Equal((1, "month"), (order.GetProperty("order-id").GetInt32(), order.GetProperty("fields").[0].GetProperty("transform").GetString()))
+
+[<Fact>]
+let ``Branches and tags name snapshots, reads follow them, and a rollback moves the current one`` () =
+    use dir = new TempDirectory("iceberg-fs-refs-")
+    let table = dir.Path
+    use rows = frame [ reading 1L "eu"; reading 2L "us" ]
+    rows.WriteIceberg(table)
+    let first = (Iceberg.Detail table).CurrentSnapshotId.Value
+    use more = frame [ reading 3L "eu" ]
+    more.WriteIceberg(table)
+
+    Iceberg.CreateTag(table, "v1", snapshotId = first, maxRefAge = TimeSpan.FromDays 30.0)
+    Iceberg.AlterTable(table, [ IcebergChange.CreateBranch("dev", minSnapshotsToKeep = 2); IcebergChange.RenameBranch("dev", "feature") ])
+    Iceberg.CreateBranchAsync(table, "old", snapshotId = first).GetAwaiter().GetResult()
+    let detail = Iceberg.Detail table
+    Assert.Equal<string list>([ "feature"; "main"; "old" ], detail.Branches |> List.ofSeq)
+    Assert.Equal<string list>([ "v1" ], detail.Tags |> List.ofSeq)
+    use refs = Iceberg.Refs table
+    Assert.Equal(4L, refs.Height)
+    use tagged = DataFrame.ReadIceberg(table, reference = "v1")
+    Assert.Equal(2L, tagged.Height)
+
+    Iceberg.RollbackTo(table, first)
+    Assert.Equal<(int64 * string) list>([ 1L, "eu"; 2L, "us" ], rowsOf table)
+    use history = Iceberg.History table
+    Assert.Equal(3L, history.Height)
+    Iceberg.FastForward(table, "main", "feature")
+    Assert.Equal(3, (rowsOf table).Length)
+    Assert.Throws<IcebergException>(fun () -> Iceberg.DropBranch(table, "main")) |> ignore
+    Iceberg.DropTagAsync(table, "nope", ifExists = true).GetAwaiter().GetResult()
+    Assert.Equal("CREATE BRANCH b AS OF VERSION 7", string (IcebergChange.CreateBranch("b", snapshotId = 7L)))
+    // Every retention passed on by the single forms.
+    Iceberg.ReplaceBranch(table, "x", snapshotId = first, maxRefAge = TimeSpan.FromDays 7.0, minSnapshotsToKeep = 4, maxSnapshotAge = TimeSpan.FromHours 6.0, orCreate = true)
+    Iceberg.SetRetentionAsync(table, "v1", maxRefAge = TimeSpan.FromHours 6.0).GetAwaiter().GetResult()
+    use retained = Iceberg.Refs table
+    let column (name: string) = retained.Column(name).ToArrayOption<int64>() |> List.ofArray
+    Assert.Equal<string list>([ "feature"; "main"; "old"; "v1"; "x" ], retained.Column("name").ToArray<string>() |> List.ofArray)
+    Assert.Equal<int64 option list>([ None; None; None; Some 21600000L; Some 604800000L ], column "max_reference_age_in_ms")
+    Assert.Equal<int64 option list>([ None; None; None; None; Some 21600000L ], column "max_snapshot_age_in_ms")
+
+    // Through a catalog: the ref sent as Java sends it.
+    use catalog' = new FakeCatalog(Map [ "t", table ], None)
+    use catalog = new IcebergRestCatalog(catalog'.Root)
+    catalog.CreateBranch([| "ns" |], "t", "b", maxRefAge = TimeSpan.FromDays 7.0)
+    let commit = catalog'.Bodies("POST", "/v1/namespaces/ns/tables/t") |> List.exactlyOne
+    Assert.Equal(604800000L, (update commit "set-snapshot-ref").GetProperty("max-ref-age-ms").GetInt64())
+    use catalogRefs = catalog.Refs([| "ns" |], "t")
+    Assert.Equal(5L, catalogRefs.Height)

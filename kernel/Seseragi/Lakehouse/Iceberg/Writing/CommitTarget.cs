@@ -36,7 +36,7 @@ internal static class CommitTargets
     /// </summary>
     /// <exception cref="IcebergCommitStateUnknownException">Whether the commit took is not known.</exception>
     public static ValueTask<bool> TryCommitAsync(this ICommitTarget target, Snapshot snapshot, bool async) =>
-        target.TryCommitAsync(TableChange.Snapshot(snapshot, target.Metadata.CurrentSnapshotId), async);
+        target.TryCommitAsync(TableChange.Snapshot(snapshot, target.Metadata), async);
 
     /// <inheritdoc cref="TryCommitAsync(ICommitTarget, Snapshot, bool)"/>
     public static bool TryCommit(this ICommitTarget target, Snapshot snapshot) => DualMode.Sync(target.TryCommitAsync(snapshot, async: false));

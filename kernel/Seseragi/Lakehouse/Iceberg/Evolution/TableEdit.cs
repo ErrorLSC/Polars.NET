@@ -3,7 +3,8 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Evolution;
 
 /// <summary>
-/// A change to a table's schema, partition spec, sort order or properties, as Spark's <c>ALTER TABLE</c> statements make them. A
+/// A change to a table's schema, partition spec, sort order, properties or refs (branches and tags), as Spark's <c>ALTER
+/// TABLE</c> statements and snapshot procedures make them. A
 /// column is named by its dotted path through structs, a list's element as <c>element</c> and a map's key and value as
 /// <c>key</c> and <c>value</c> (<c>l.element.p</c>, <c>m.value.q</c>), exactly (names compare with regard to case).
 /// </summary>
@@ -59,4 +60,61 @@ internal abstract record TableEdit
 
     /// <summary>Removes table properties; a missing one is passed over when <paramref name="IfExists"/>.</summary>
     public sealed record UnsetProperties(IReadOnlyList<string> Keys, bool IfExists = false) : TableEdit;
+
+    // ------------------------------------------------------------------ branches and tags (refs)
+
+    /// <summary>
+    /// Makes a branch at <paramref name="SnapshotId"/> (null: <c>main</c>'s snapshot; a table of none gets an empty
+    /// snapshot for it, as Java's library makes one); a ref of the name there already is refused, or passed over when
+    /// <paramref name="IfNotExists"/> (Spark's <c>CREATE BRANCH</c>).
+    /// </summary>
+    public sealed record CreateBranch(string Name, long? SnapshotId, RefRetention Retention, bool IfNotExists = false) : TableEdit;
+
+    /// <summary>Makes a tag at <paramref name="SnapshotId"/> (null: <c>main</c>'s), kept to <paramref name="MaxRefAgeMs"/> (Spark's <c>CREATE TAG</c>).</summary>
+    public sealed record CreateTag(string Name, long? SnapshotId, long? MaxRefAgeMs, bool IfNotExists = false) : TableEdit;
+
+    /// <summary>
+    /// Points a branch at <paramref name="SnapshotId"/> (null: <c>main</c>'s), its retention as given where given, else
+    /// as it was; a missing branch is made when <paramref name="OrCreate"/> (Spark's <c>[CREATE OR] REPLACE BRANCH</c>).
+    /// </summary>
+    public sealed record ReplaceBranch(string Name, long? SnapshotId, RefRetention Retention, bool OrCreate = false) : TableEdit;
+
+    /// <summary>Points a tag at <paramref name="SnapshotId"/> (null: <c>main</c>'s) (Spark's <c>[CREATE OR] REPLACE TAG</c>).</summary>
+    public sealed record ReplaceTag(string Name, long? SnapshotId, long? MaxRefAgeMs, bool OrCreate = false) : TableEdit;
+
+    /// <summary>Removes a branch (never <c>main</c>); a missing one is passed over when <paramref name="IfExists"/>.</summary>
+    public sealed record DropBranch(string Name, bool IfExists = false) : TableEdit;
+
+    /// <summary>Removes a tag; a missing one is passed over when <paramref name="IfExists"/>.</summary>
+    public sealed record DropTag(string Name, bool IfExists = false) : TableEdit;
+
+    /// <summary>Renames a branch (never <c>main</c>), its snapshot and retention kept (Java's <c>renameBranch</c>).</summary>
+    public sealed record RenameBranch(string Name, string NewName) : TableEdit;
+
+    /// <summary>Sets the retention of a branch or a tag (a tag's only its age), members not given kept.</summary>
+    public sealed record SetRetention(string Name, RefRetention Retention) : TableEdit;
+
+    /// <summary>
+    /// Moves <paramref name="Branch"/> to the snapshot of <paramref name="To"/> (a branch or a tag), which must descend
+    /// from it; a missing branch is made there (Spark's <c>fast_forward</c>).
+    /// </summary>
+    public sealed record FastForward(string Branch, string To) : TableEdit;
+
+    /// <summary>Makes an ancestor of the current snapshot the current one (Spark's <c>rollback_to_snapshot</c>).</summary>
+    public sealed record RollbackTo(long SnapshotId) : TableEdit;
+
+    /// <summary>
+    /// Makes the newest ancestor of the current snapshot (itself too) made before <paramref name="TimestampMs"/> the current
+    /// one (Spark's <c>rollback_to_timestamp</c>).
+    /// </summary>
+    public sealed record RollbackToTime(long TimestampMs) : TableEdit;
+
+    /// <summary>Makes any snapshot of the table, or a ref's, the current one (Spark's <c>set_current_snapshot</c>).</summary>
+    public sealed record SetCurrentSnapshot(long? SnapshotId, string? Ref) : TableEdit;
 }
+
+/// <summary>
+/// A ref's retention: the fewest snapshots a branch keeps, the age its snapshots are kept to, the age the ref is kept to
+/// (milliseconds); null members are not set (a replace keeps the ref's own).
+/// </summary>
+internal sealed record RefRetention(int? MinSnapshotsToKeep = null, long? MaxSnapshotAgeMs = null, long? MaxRefAgeMs = null);

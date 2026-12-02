@@ -27,9 +27,9 @@ internal sealed record NewTableMetadata(
 /// <param name="UpdatedMs">When the change is made (a change that adds a snapshot is made when the snapshot is).</param>
 internal sealed record MetadataCommit(TableChange Change, string? PreviousMetadataFile, long PreviousLastUpdatedMs, long UpdatedMs)
 {
-    /// <summary>A commit that adds <paramref name="snapshot"/> and makes it <c>main</c>'s.</summary>
-    public static MetadataCommit Of(Snapshot snapshot, string? previousMetadataFile, long previousLastUpdatedMs) =>
-        new(TableChange.Snapshot(snapshot, snapshot.ParentSnapshotId), previousMetadataFile, previousLastUpdatedMs, snapshot.TimestampMs);
+    /// <summary>A commit that adds <paramref name="snapshot"/> (made on <paramref name="on"/>) and makes it <c>main</c>'s.</summary>
+    public static MetadataCommit Of(Snapshot snapshot, TableMetadata on, string? previousMetadataFile, long previousLastUpdatedMs) =>
+        new(TableChange.Snapshot(snapshot, on), previousMetadataFile, previousLastUpdatedMs, snapshot.TimestampMs);
 }
 
 /// <summary>
@@ -90,7 +90,8 @@ internal static class MetadataJson
 
     /// <summary>
     /// The metadata after <paramref name="commit"/>: <paramref name="original"/> (the file committed on) with the
-    /// snapshots and refs changed, the logs changed with them (the metadata log extended and cut to
+    /// snapshots and refs changed (<c>main</c> set: the current snapshot, and an entry of the snapshot log at the commit's
+    /// time, as Java's library logs every change of <c>main</c>), the logs changed with them (the metadata log extended and cut to
     /// <paramref name="previousVersionsMax"/> entries, the oldest left out), every other member as it was.
     /// </summary>
     /// <exception cref="IcebergException">The original is not a JSON object.</exception>
@@ -121,8 +122,14 @@ internal static class MetadataJson
             else if (update is TableUpdate.RemoveProperties unset)
                 foreach (string key in unset.Removals) properties[key] = null;
         }
-        HashSet<string> removedRefs = new(commit.Change.RemovedRefs, StringComparer.Ordinal);
-        if (removedRefs.Contains("main")) throw new ArgumentException("The main branch is never removed.", nameof(commit));
+        IReadOnlyList<(string Name, SnapshotRef? Ref)> refChanges = commit.Change.RefChanges;
+        SnapshotRef? main = null;
+        foreach (var (refName, r) in refChanges)
+        {
+            if (refName != "main") continue;
+            main = r ?? throw new ArgumentException("The main branch is never removed.", nameof(commit));
+            if (main.IsTag) throw new ArgumentException("The main branch is never a tag.", nameof(commit));
+        }
         (string Name, JsonSlot Value)[] members;
         try
         {
@@ -133,6 +140,12 @@ internal static class MetadataJson
             throw new IcebergException($"The table metadata is not valid: {e.Message}", e);
         }
 
+        // main as a writer that left refs out (or main out of them) implies it: its current snapshot, kept when other refs change.
+        long? currentMain = null;
+        foreach (var (name, value) in members)
+        {
+            if (name == "current-snapshot-id" && JsonFields.Int64(original, value, name) is long id and not -1) currentMain = id;
+        }
         var buffer = new NativeBufferWriter(original.Length + 4096);
         try
         {
@@ -146,9 +159,12 @@ internal static class MetadataJson
             }
             // Members the original lacks (writers of older versions of the spec leave some out): a snapshot added needs them.
             string[] orders = addedOrders.Count > 0 ? ["sort-orders", "default-sort-order-id"] : defaultOrder is not null ? ["default-sort-order-id"] : [];
-            string[] needed = added is null ? ["last-updated-ms", "metadata-log", .. properties.Count > 0 ? (string[])["properties"] : [], .. orders]
-                : ["last-sequence-number", "last-updated-ms", "current-snapshot-id", "refs", "snapshots", "snapshot-log", "metadata-log",
-                    .. properties.Count > 0 ? (string[])["properties"] : [], .. orders];
+            string[] needed =
+            [
+                .. added is null ? (string[])[] : ["last-sequence-number"], "last-updated-ms", .. main is null ? (string[])[] : ["current-snapshot-id"],
+                .. refChanges.Count == 0 ? (string[])[] : ["refs"], .. added is null ? (string[])[] : ["snapshots"],
+                .. main is null ? (string[])[] : ["snapshot-log"], "metadata-log", .. properties.Count > 0 ? (string[])["properties"] : [], .. orders,
+            ];
             foreach (string name in needed)
             {
                 if (!written.Contains(name)) Changed(w, name, default, original);
@@ -225,11 +241,11 @@ internal static class MetadataJson
                     }
                     w.WriteEndObject();
                     return true;
-                case "current-snapshot-id" when added is not null:
-                    w.WriteNumber(name, added.SnapshotId);
+                case "current-snapshot-id" when main is not null:
+                    w.WriteNumber(name, main.SnapshotId);
                     return true;
-                case "refs" when added is not null || removedRefs.Count > 0:
-                    WriteRefs(w, source, value, added?.SnapshotId, removedRefs);
+                case "refs" when refChanges.Count > 0:
+                    WriteRefs(w, source, value, refChanges, currentMain);
                     return true;
                 case "snapshots" when added is not null || removed.Count > 0:
                     w.WriteStartArray(name);
@@ -237,7 +253,7 @@ internal static class MetadataJson
                     if (added is not null) WriteSnapshot(w, added);
                     w.WriteEndArray();
                     return true;
-                case "snapshot-log" when added is not null || removed.Count > 0:
+                case "snapshot-log" when main is not null || removed.Count > 0:
                     w.WriteStartArray(name);
                     // Java's rule: an entry of a removed snapshot drops it and every entry before it.
                     JsonSlot[] log = value.HasValue ? JsonFields.Items(source, value, name) : [];
@@ -247,11 +263,11 @@ internal static class MetadataJson
                         if (SnapshotIdOf(source, log[i], name) is long id && removed.Contains(id)) from = i + 1;
                     }
                     foreach (JsonSlot item in log.AsSpan(from)) w.WriteRawValue(JsonFields.Text(source, item), skipInputValidation: true);
-                    if (added is not null)
+                    if (main is not null)
                     {
                         w.WriteStartObject();
-                        w.WriteNumber("timestamp-ms", added.TimestampMs);
-                        w.WriteNumber("snapshot-id", added.SnapshotId);
+                        w.WriteNumber("timestamp-ms", commit.UpdatedMs);
+                        w.WriteNumber("snapshot-id", main.SnapshotId);
                         w.WriteEndObject();
                     }
                     w.WriteEndArray();
@@ -446,42 +462,50 @@ internal static class MetadataJson
     }
 
     /// <summary>
-    /// The refs without <paramref name="removed"/>, <c>main</c> at <paramref name="snapshotId"/> when one is given (its
-    /// other members, retention, as they were), the other refs as they were.
+    /// The refs as <paramref name="changes"/> leave them: each set one where it was (a new one after the others, in the
+    /// order the change names them), each removed one left out, the others as they were; <c>main</c> at
+    /// <paramref name="currentMain"/> (the current snapshot) when the refs leave it out and the change does not set it.
     /// </summary>
-    private static void WriteRefs(Utf8JsonWriter w, ReadOnlySpan<byte> source, JsonSlot refs, long? snapshotId, HashSet<string> removed)
+    private static void WriteRefs(Utf8JsonWriter w, ReadOnlySpan<byte> source, JsonSlot refs, IReadOnlyList<(string Name, SnapshotRef? Ref)> changes, long? currentMain)
     {
         w.WriteStartObject("refs");
-        bool main = false;
+        Dictionary<string, SnapshotRef?> changed = new(StringComparer.Ordinal);
+        foreach (var (name, r) in changes) changed[name] = r;
+        HashSet<string> written = new(StringComparer.Ordinal);
         if (refs.HasValue)
         {
             foreach (var (name, value) in JsonFields.Members(source, refs, "refs"))
             {
-                if (removed.Contains(name)) continue;
-                if (name != "main" || snapshotId is null)
-                {
-                    Raw(w, name, source, value);
-                    main |= name == "main";
-                    continue;
-                }
-                main = true;
-                w.WriteStartObject(name);
-                w.WriteNumber("snapshot-id", snapshotId.Value);
-                foreach (var (member, v) in JsonFields.Members(source, value, "the main branch"))
-                {
-                    if (member != "snapshot-id") Raw(w, member, source, v);
-                }
-                w.WriteEndObject();
+                written.Add(name);
+                if (!changed.TryGetValue(name, out SnapshotRef? r)) Raw(w, name, source, value);
+                else if (r is not null) WriteRef(w, r);
             }
         }
-        if (!main && snapshotId is long id)
+        if (currentMain is long main && !written.Contains("main") && !changed.ContainsKey("main"))
+            WriteRef(w, new SnapshotRef("main", main, false, null, null, null));
+        foreach (var (name, r) in changes)
         {
-            w.WriteStartObject("main");
-            w.WriteNumber("snapshot-id", id);
-            w.WriteString("type", "branch");
-            w.WriteEndObject();
+            if (r is not null && !written.Contains(name)) WriteRef(w, r);
         }
         w.WriteEndObject();
+    }
+
+    /// <summary>A ref (<c>{"snapshot-id", "type", retention}</c>), its members in Java's order, those not set left out.</summary>
+    public static void WriteRef(Utf8JsonWriter w, SnapshotRef r)
+    {
+        w.WriteStartObject(r.Name);
+        WriteRefMembers(w, r);
+        w.WriteEndObject();
+    }
+
+    /// <summary>The members of a ref (the REST spec's <c>set-snapshot-ref</c> takes them too).</summary>
+    public static void WriteRefMembers(Utf8JsonWriter w, SnapshotRef r)
+    {
+        w.WriteNumber("snapshot-id", r.SnapshotId);
+        w.WriteString("type", r.IsTag ? "tag" : "branch");
+        if (r.MinSnapshotsToKeep is int min) w.WriteNumber("min-snapshots-to-keep", min);
+        if (r.MaxSnapshotAgeMs is long snapshotAge) w.WriteNumber("max-snapshot-age-ms", snapshotAge);
+        if (r.MaxRefAgeMs is long refAge) w.WriteNumber("max-ref-age-ms", refAge);
     }
 
     /// <summary>The items of an array, but those whose <c>snapshot-id</c> is one of <paramref name="leftOut"/>.</summary>

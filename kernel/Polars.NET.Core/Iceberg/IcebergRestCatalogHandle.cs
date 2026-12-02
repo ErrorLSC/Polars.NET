@@ -485,7 +485,17 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     {
         IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
         using var target = new RestTarget(_client, ns, table, loaded);
-        return await IcebergAlter.AlterAsync(target, changes, async, cancellationToken).ConfigureAwait(false);
+        // The table's storage is opened only for the empty snapshot of a branch made on a table without one.
+        IcebergTableFiles? files = null;
+        try
+        {
+            return await IcebergAlter.AlterAsync(target, changes, locations => (files ??= Files(ns, table, target.Current, null)).Files(locations), async, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        finally
+        {
+            files?.Dispose();
+        }
     }
 
     /// <summary>
@@ -586,6 +596,16 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// <inheritdoc cref="Snapshots"/>
     public async ValueTask<DataFrameHandle> SnapshotsAsync(string[] ns, string table, bool async, CancellationToken cancellationToken) =>
         IcebergKernelDetail.Snapshots((await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false)).Metadata);
+
+    /// <summary>The branches and tags of a table of the catalog, as <see cref="IcebergKernelDetail.Refs(string, CloudArgs?)"/> lists them.</summary>
+    /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
+    public async ValueTask<DataFrameHandle> RefsAsync(string[] ns, string table, bool async, CancellationToken cancellationToken) =>
+        IcebergKernelDetail.Refs((await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false)).Metadata);
+
+    /// <summary>The snapshot log of a table of the catalog, as <see cref="IcebergKernelDetail.History(string, CloudArgs?)"/> lists it.</summary>
+    /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
+    public async ValueTask<DataFrameHandle> HistoryAsync(string[] ns, string table, bool async, CancellationToken cancellationToken) =>
+        IcebergKernelDetail.History((await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false)).Metadata);
 
     /// <summary>Whether storage refused a write (HTTP 403): the credentials the catalog vended do not allow it.</summary>
     private static bool Denied(Exception e)

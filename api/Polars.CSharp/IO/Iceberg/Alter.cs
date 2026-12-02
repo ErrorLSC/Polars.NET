@@ -13,12 +13,13 @@ namespace Polars.CSharp;
 public sealed record IcebergNewColumn(string Column, DataType Type, string? Comment = null, string? After = null, bool First = false);
 
 /// <summary>
-/// A change to an Iceberg table's schema, partitioning, sort order or properties, for <see cref="Iceberg.AlterTable"/>: made by the
-/// static members, each as Spark's <c>ALTER TABLE</c> statement of its name makes it. A column is named by its dotted
+/// A change to an Iceberg table's schema, partitioning, sort order, properties or branches and tags, for
+/// <see cref="Iceberg.AlterTable"/>: made by the static members, each as Spark's <c>ALTER TABLE</c> statement (or snapshot
+/// procedure) of its name makes it. A column is named by its dotted
 /// path (<c>address.zip</c>; a list's element as <c>element</c>, a map's key and value as <c>key</c> and <c>value</c>),
 /// exactly: names compare with regard to case.
 /// </summary>
-public sealed class IcebergChange
+public sealed partial class IcebergChange
 {
     private readonly string _text;
 

@@ -9,8 +9,8 @@ namespace Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
 /// <summary>
 /// A table of an Iceberg REST catalog as a commit target: a change is committed as Java's REST client commits one,
 /// requiring the table's UUID and the state the change was made for (<c>assert-table-uuid</c>, then its requirements:
-/// for a snapshot <c>main</c> at its parent, for a schema or spec change the current ones and the last ids assigned),
-/// then its updates (a snapshot added and <c>main</c> moved to it; refs removed, snapshots removed with their statistics;
+/// for a snapshot its branch at its parent, for a change of refs every ref as it was seen, for a schema or spec change the current ones and the last ids assigned),
+/// then its updates (a snapshot added; refs set (with their retention) or removed, snapshots removed with their statistics;
 /// schemas, specs and properties); a failed requirement (409) is another writer's commit first, and the table is loaded again.
 /// </summary>
 internal sealed class RestTarget(IcebergRestClient client, string[] ns, string table, IcebergRestTable loaded) : ICommitTarget
@@ -74,8 +74,8 @@ internal sealed class StagedTarget(IcebergRestClient client, string[] ns, string
     /// <exception cref="InvalidOperationException">The change is not one snapshot (a staged table is made by its first).</exception>
     public async ValueTask<bool> TryCommitAsync(TableChange change, bool async)
     {
-        if (change.Updates is not [TableUpdate.AddSnapshot { Snapshot: var snapshot }])
-            throw new InvalidOperationException("A staged table is made by a snapshot alone.");
+        if (change.Updates is not [TableUpdate.AddSnapshot { Snapshot: var snapshot }, TableUpdate.SetRef { Ref.Name: "main" }])
+            throw new InvalidOperationException("A staged table is made by a snapshot of main alone.");
         await CommitAsync(snapshot, async).ConfigureAwait(false);
         return true;
     }
@@ -154,7 +154,10 @@ internal static class RestUpdates
             switch (update)
             {
                 case TableUpdate.AddSnapshot added:
-                    Snapshot(w, added.Snapshot);
+                    AddSnapshot(w, added.Snapshot);
+                    break;
+                case TableUpdate.SetRef set:
+                    SetRef(w, set.Ref);
                     break;
                 case TableUpdate.RemoveRef removed:
                     w.WriteStartObject();
@@ -280,18 +283,29 @@ internal static class RestUpdates
         w.WriteEndObject();
     }
 
+    /// <summary>A snapshot added and made <c>main</c>'s (of a new table: no retention).</summary>
     public static void Snapshot(Utf8JsonWriter w, Snapshot snapshot)
+    {
+        AddSnapshot(w, snapshot);
+        SetRef(w, new SnapshotRef("main", snapshot.SnapshotId, false, null, null, null));
+    }
+
+    private static void AddSnapshot(Utf8JsonWriter w, Snapshot snapshot)
     {
         w.WriteStartObject();
         w.WriteString("action", "add-snapshot");
         w.WritePropertyName("snapshot");
         MetadataJson.WriteSnapshot(w, snapshot);
         w.WriteEndObject();
+    }
+
+    /// <summary>A ref set, as Java sends it: its name, snapshot, type and the retention it has.</summary>
+    private static void SetRef(Utf8JsonWriter w, SnapshotRef r)
+    {
         w.WriteStartObject();
         w.WriteString("action", "set-snapshot-ref");
-        w.WriteString("ref-name", "main");
-        w.WriteString("type", "branch");
-        w.WriteNumber("snapshot-id", snapshot.SnapshotId);
+        w.WriteString("ref-name", r.Name);
+        MetadataJson.WriteRefMembers(w, r);
         w.WriteEndObject();
     }
 }

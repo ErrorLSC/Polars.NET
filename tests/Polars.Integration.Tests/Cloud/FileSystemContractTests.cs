@@ -601,7 +601,7 @@ public sealed class ManagedS3FileSystemContractTests(MinioFixture minio) : FileS
         var (keyId, secret, token) = AssumeRole(minio);
         string expiration = DateTime.UtcNow.AddMinutes(14).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
         string json = $$"""{"Code":"Success","AccessKeyId":"{{keyId}}","SecretAccessKey":"{{secret}}","Token":"{{token}}","Expiration":"{{expiration}}"}""";
-        using var imds = new Seseragi.Lakehouse.Tests.FakeHttpServer(r => (r.Method, r.PathAndQuery) switch
+        using var imds = new Polars.TestSupport.FakeHttpServer(r => (r.Method, r.PathAndQuery) switch
         {
             ("PUT", "/latest/api/token") => (200, "session"),
             ("GET", "/latest/meta-data/iam/security-credentials/") => (200, "test-role"),
@@ -633,7 +633,7 @@ public sealed class ManagedS3FileSystemContractTests(MinioFixture minio) : FileS
         var (keyId, secret, token) = AssumeRole(minio);
         string expiration = DateTime.UtcNow.AddMinutes(14).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
         string json = $$"""{"AccessKeyId":"{{keyId}}","SecretAccessKey":"{{secret}}","Token":"{{token}}","Expiration":"{{expiration}}"}""";
-        using var agent = new Seseragi.Lakehouse.Tests.FakeHttpServer(r =>
+        using var agent = new Polars.TestSupport.FakeHttpServer(r =>
             r.PathAndQuery == "/v1/credentials" && r.Headers.GetValueOrDefault("Authorization") == "pod-token" ? (200, json) : (401, ""));
         string tokenFile = Path.GetTempFileName();
         try
@@ -1012,7 +1012,7 @@ public sealed class AzureTokenCredentialTests
     private const string EmptyListing =
         """<?xml version="1.0" encoding="utf-8"?><EnumerationResults ContainerName="data"><Blobs /><NextMarker /></EnumerationResults>""";
 
-    private static (int, string) Blobs(Seseragi.Lakehouse.Tests.SeenRequest r, string token) =>
+    private static (int, string) Blobs(Polars.TestSupport.SeenRequest r, string token) =>
         r.PathAndQuery.StartsWith("/acct/data?", StringComparison.Ordinal) && r.PathAndQuery.Contains("comp=list")
             ? r.Headers.GetValueOrDefault("Authorization") == "Bearer " + token ? (200, EmptyListing) : (403, "")
             : (404, "");
@@ -1034,7 +1034,7 @@ public sealed class AzureTokenCredentialTests
     [Fact]
     public void AClientSecret_ServesBothStores()
     {
-        using var server = new Seseragi.Lakehouse.Tests.FakeHttpServer(r =>
+        using var server = new Polars.TestSupport.FakeHttpServer(r =>
             r is { Method: "POST", PathAndQuery: "/tenant-1/oauth2/v2.0/token" } && r.Body.Contains("client_secret=s3cret")
                 ? (200, """{"token_type":"Bearer","expires_in":3599,"access_token":"from-secret"}""")
                 : Blobs(r, "from-secret"));
@@ -1053,7 +1053,7 @@ public sealed class AzureTokenCredentialTests
         try
         {
             File.WriteAllText(tokenFile, "federated-jwt");
-            using var server = new Seseragi.Lakehouse.Tests.FakeHttpServer(r =>
+            using var server = new Polars.TestSupport.FakeHttpServer(r =>
                 r is { Method: "POST", PathAndQuery: "/tenant-2/oauth2/v2.0/token" } && r.Body.Contains("client_assertion=federated-jwt")
                     ? (200, """{"token_type":"Bearer","expires_in":3599,"access_token":"from-federation"}""")
                     : Blobs(r, "from-federation"));
@@ -1074,7 +1074,7 @@ public sealed class AzureTokenCredentialTests
     public void AManagedIdentity_ServesBothStores()
     {
         string expiresOn = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture);
-        using var server = new Seseragi.Lakehouse.Tests.FakeHttpServer(r =>
+        using var server = new Polars.TestSupport.FakeHttpServer(r =>
             r.PathAndQuery.StartsWith("/msi?", StringComparison.Ordinal) && r.Headers.GetValueOrDefault("metadata") == "true"
                 ? (200, $$"""{"access_token":"from-msi","expires_on":"{{expiresOn}}","token_type":"Bearer"}""")
                 : Blobs(r, "from-msi"));
@@ -1093,7 +1093,7 @@ public sealed class S3RequestHeaderTests
     [Fact]
     public void EncryptionAndRequesterPays_AreSentAsTheEngineSendsThem()
     {
-        using var s3 = new Seseragi.Lakehouse.Tests.FakeHttpServer(r => r.Method switch
+        using var s3 = new Polars.TestSupport.FakeHttpServer(r => r.Method switch
         {
             "PUT" => (200, ""),
             "GET" => (200, "x"),
@@ -1171,7 +1171,7 @@ public sealed class S3ConnectionOptionTests : IDisposable
 
     public void Dispose() => _certificates.Dispose();
 
-    private static (int, string) AnyS3(Seseragi.Lakehouse.Tests.SeenRequest r) => r.Method switch
+    private static (int, string) AnyS3(Polars.TestSupport.SeenRequest r) => r.Method switch
     {
         "PUT" => (200, ""),
         "GET" => (200, "x"),
@@ -1180,7 +1180,7 @@ public sealed class S3ConnectionOptionTests : IDisposable
 
     private static readonly string[] S3Headers = ["ETag: \"e\"", "Last-Modified: Wed, 11 Nov 2026 09:00:00 GMT"];
 
-    private static Seseragi.Lakehouse.Tests.FakeHttpServer S3(System.Security.Cryptography.X509Certificates.X509Certificate2? certificate = null) =>
+    private static Polars.TestSupport.FakeHttpServer S3(System.Security.Cryptography.X509Certificates.X509Certificate2? certificate = null) =>
         new(AnyS3, certificate) { ResponseHeaders = S3Headers };
 
     /// <summary>Writes and reads one file through each store; the failures, by store (none: it worked).</summary>
@@ -1247,7 +1247,7 @@ public sealed class S3ConnectionOptionTests : IDisposable
     public void AProxy_CarriesTheRequests_UnlessTheHostIsExcluded()
     {
         // The store's host does not resolve: only the proxy can reach it.
-        using var proxy = new Seseragi.Lakehouse.Tests.FakeHttpServer(AnyS3) { ResponseHeaders = S3Headers };
+        using var proxy = new Polars.TestSupport.FakeHttpServer(AnyS3) { ResponseHeaders = S3Headers };
         BothWork(RoundTrip("http://s3.invalid:9000", new() { ["aws_proxy_url"] = proxy.Url }));
         Assert.Contains(proxy.Requests, r => r is { Method: "PUT", PathAndQuery: "http://s3.invalid:9000/bucket/t/a.json" });
 
@@ -1259,7 +1259,7 @@ public sealed class S3ConnectionOptionTests : IDisposable
     [Fact]
     public void Https_GoesThroughTheProxysTunnel()
     {
-        using var proxy = new Seseragi.Lakehouse.Tests.FakeHttpServer(AnyS3)
+        using var proxy = new Polars.TestSupport.FakeHttpServer(AnyS3)
         {
             ResponseHeaders = S3Headers,
             TunnelCertificate = _certificates.Server("s3.invalid"),

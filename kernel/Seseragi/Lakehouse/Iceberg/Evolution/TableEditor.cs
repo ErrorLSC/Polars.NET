@@ -15,7 +15,7 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Evolution;
 /// new fields the next partition field ids, but a transform of a column some spec of the table had keeps that field's id,
 /// and a spec equal to an earlier one is made default again. Nothing changed: no change.
 /// </remarks>
-internal static class TableEditor
+internal static partial class TableEditor
 {
     /// <summary>The properties a table's metadata keeps for itself: never set or removed as properties.</summary>
     private static readonly HashSet<string> Reserved = new(StringComparer.Ordinal)
@@ -28,16 +28,20 @@ internal static class TableEditor
     /// <param name="m">The table's metadata.</param>
     /// <param name="edits">The edits, in order.</param>
     /// <param name="table">The table, as messages name it.</param>
+    /// <param name="empty">
+    /// The empty snapshot a branch made on a table without a current snapshot points at (<see cref="NeedsEmptySnapshot"/>);
+    /// null when none is needed. Added by the change only when an edit used it.
+    /// </param>
     /// <exception cref="IcebergException">An edit is not one the table can take (the message names it and why).</exception>
-    public static TableChange? Apply(TableMetadata m, IReadOnlyList<TableEdit> edits, string table)
+    public static TableChange? Apply(TableMetadata m, IReadOnlyList<TableEdit> edits, string table, Snapshot? empty = null)
     {
-        var state = new State(m, table);
+        var state = new State(m, table, empty);
         foreach (TableEdit edit in edits) state.Apply(edit);
         return state.Change();
     }
 
     /// <summary>The schema, spec and properties as the edits so far left them.</summary>
-    private sealed class State(TableMetadata m, string table)
+    private sealed partial class State(TableMetadata m, string table, Snapshot? empty)
     {
         private IcebergStruct _schema = m.CurrentSchema.Struct;
         private int _lastColumnId = m.LastColumnId;
@@ -69,7 +73,8 @@ internal static class TableEditor
                     break;
                 case TableEdit.SetProperties set: SetProperties(set.Properties); break;
                 case TableEdit.UnsetProperties unset: UnsetProperties(unset.Keys, unset.IfExists); break;
-                default: throw new ArgumentException($"No edit {edit.GetType().Name} is known.", nameof(edit));
+                default:
+                    if (ApplyRef(edit)) break; throw new ArgumentException($"No edit {edit.GetType().Name} is known.", nameof(edit));
             }
         }
 
@@ -333,6 +338,7 @@ internal static class TableEditor
             }
             if (set.Count > 0) updates.Add(new TableUpdate.SetProperties(set));
             if (removed.Count > 0) updates.Add(new TableUpdate.RemoveProperties(removed));
+            RefUpdates(updates, requirements);
             return updates.Count == 0 ? null : new TableChange(updates, requirements);
         }
 

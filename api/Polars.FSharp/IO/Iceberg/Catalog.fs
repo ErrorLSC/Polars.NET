@@ -204,8 +204,8 @@ type IcebergNewColumn(column: string, dataType: DataType, ?comment: string, ?aft
     member _.First = defaultArg first false
 
 /// <summary>
-/// A change to an Iceberg table's schema, partitioning, sort order or properties, for Iceberg.AlterTable: made by the static members, each
-/// as Spark's ALTER TABLE statement of its name makes it. A column is named by its dotted path (address.zip; a list's element
+/// A change to an Iceberg table's schema, partitioning, sort order, properties or branches and tags, for Iceberg.AlterTable: made by the
+/// static members, each as Spark's ALTER TABLE statement (or snapshot procedure) of its name makes it. A column is named by its dotted path (address.zip; a list's element
 /// as element, a map's key and value as key and value), exactly: names compare with regard to case.
 /// </summary>
 [<Sealed>]
@@ -293,6 +293,63 @@ type IcebergChange private (alteration: IcebergAlteration, text: string) =
     /// <summary>Removes table properties (UNSET TBLPROPERTIES); with ifExists, missing ones are passed over.</summary>
     static member UnsetTableProperties(keys: string seq, ?ifExists: bool) =
         IcebergChange(IcebergAlter.UnsetProperties(keys, defaultArg ifExists false), "UNSET TBLPROPERTIES")
+
+    static member private AsOf(snapshotId: int64 option) =
+        match snapshotId with
+        | Some id -> $" AS OF VERSION {id}"
+        | None -> ""
+
+    /// <summary>Makes a branch (CREATE BRANCH) at a snapshot (the current one when omitted; a table without one gets an empty snapshot for it, as Spark makes it); refused when a branch or tag of the name exists, unless ifNotExists.</summary>
+    static member CreateBranch(name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?minSnapshotsToKeep: int, ?maxSnapshotAge: TimeSpan, ?ifNotExists: bool) =
+        IcebergChange(IcebergAlter.CreateBranch(name, Option.toNullable snapshotId, Option.toNullable maxRefAge, Option.toNullable minSnapshotsToKeep, Option.toNullable maxSnapshotAge, defaultArg ifNotExists false), $"CREATE BRANCH {name}{IcebergChange.AsOf snapshotId}")
+
+    /// <summary>Makes a tag (CREATE TAG) at a snapshot (the current one when omitted; refused on a table without one), kept for maxRefAge (the table's history.expire.max-ref-age-ms when omitted); refused when a branch or tag of the name exists, unless ifNotExists.</summary>
+    static member CreateTag(name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?ifNotExists: bool) =
+        IcebergChange(IcebergAlter.CreateTag(name, Option.toNullable snapshotId, Option.toNullable maxRefAge, defaultArg ifNotExists false), $"CREATE TAG {name}{IcebergChange.AsOf snapshotId}")
+
+    /// <summary>Points a branch at another snapshot (REPLACE BRANCH; the current one when omitted), any snapshot (FastForward moves only forward); the retention given replaces the branch's, the rest is kept; main too. Refused for a tag, and for a missing branch unless orCreate.</summary>
+    static member ReplaceBranch(name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?minSnapshotsToKeep: int, ?maxSnapshotAge: TimeSpan, ?orCreate: bool) =
+        IcebergChange(IcebergAlter.ReplaceBranch(name, Option.toNullable snapshotId, Option.toNullable maxRefAge, Option.toNullable minSnapshotsToKeep, Option.toNullable maxSnapshotAge, defaultArg orCreate false), $"REPLACE BRANCH {name}{IcebergChange.AsOf snapshotId}")
+
+    /// <summary>Points a tag at another snapshot (REPLACE TAG; the current one when omitted). Refused for a branch, and for a missing tag unless orCreate.</summary>
+    static member ReplaceTag(name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?orCreate: bool) =
+        IcebergChange(IcebergAlter.ReplaceTag(name, Option.toNullable snapshotId, Option.toNullable maxRefAge, defaultArg orCreate false), $"REPLACE TAG {name}{IcebergChange.AsOf snapshotId}")
+
+    /// <summary>Drops a branch (DROP BRANCH); refused for main and for a tag, and for a missing branch unless ifExists.</summary>
+    static member DropBranch(name: string, ?ifExists: bool) =
+        IcebergChange(IcebergAlter.DropBranch(name, defaultArg ifExists false), $"DROP BRANCH {name}")
+
+    /// <summary>Drops a tag (DROP TAG); refused for a branch, and for a missing tag unless ifExists.</summary>
+    static member DropTag(name: string, ?ifExists: bool) =
+        IcebergChange(IcebergAlter.DropTag(name, defaultArg ifExists false), $"DROP TAG {name}")
+
+    /// <summary>Renames a branch, its snapshot and retention kept (Iceberg's renameBranch); refused for main, a tag, and a new name the table has a ref of.</summary>
+    static member RenameBranch(name: string, newName: string) =
+        IcebergChange(IcebergAlter.RenameBranch(name, newName), $"RENAME BRANCH {name} TO {newName}")
+
+    /// <summary>Sets a branch's or tag's retention (a tag's only maxRefAge); what is not given stays as it was; at least one is given.</summary>
+    static member SetRetention(name: string, ?maxRefAge: TimeSpan, ?minSnapshotsToKeep: int, ?maxSnapshotAge: TimeSpan) =
+        IcebergChange(IcebergAlter.SetRetention(name, Option.toNullable maxRefAge, Option.toNullable minSnapshotsToKeep, Option.toNullable maxSnapshotAge), $"SET RETENTION OF {name}")
+
+    /// <summary>Moves a branch forward to the snapshot of another branch or tag (Spark's fast_forward): its snapshot must be that one or an ancestor of it; a missing branch is made there.</summary>
+    static member FastForward(branch: string, ``to``: string) =
+        IcebergChange(IcebergAlter.FastForward(branch, ``to``), $"CALL fast_forward('{branch}', '{``to``}')")
+
+    /// <summary>Makes the current snapshot or an ancestor of it the current one (Spark's rollback_to_snapshot); SetCurrentSnapshot takes any.</summary>
+    static member RollbackTo(snapshotId: int64) =
+        IcebergChange(IcebergAlter.RollbackTo(snapshotId), $"CALL rollback_to_snapshot({snapshotId})")
+
+    /// <summary>Makes the newest of the current snapshot and its ancestors made before asOf the current one (Spark's rollback_to_timestamp).</summary>
+    static member RollbackTo(asOf: DateTimeOffset) =
+        IcebergChange(IcebergAlter.RollbackTo(asOf), $"CALL rollback_to_timestamp({asOf:O})")
+
+    /// <summary>Makes any snapshot of the table the current one (Spark's set_current_snapshot).</summary>
+    static member SetCurrentSnapshot(snapshotId: int64) =
+        IcebergChange(IcebergAlter.SetCurrentSnapshot(snapshotId), $"CALL set_current_snapshot({snapshotId})")
+
+    /// <summary>Makes a branch's or tag's snapshot the table's current one (Spark's set_current_snapshot(ref => ...)).</summary>
+    static member SetCurrentSnapshot(reference: string) =
+        IcebergChange(IcebergAlter.SetCurrentSnapshot(reference), $"CALL set_current_snapshot(ref => '{reference}')")
 
 /// <summary>What an Iceberg write does with a table that is there already (one that is not is created).</summary>
 [<RequireQualifiedAccess>]
@@ -806,6 +863,152 @@ type Iceberg =
                 cancellationToken = cancellationToken)
             return new DataFrame(__r1)
         }
+
+    /// <summary>
+    /// The branches and tags of an Apache Iceberg table, as Spark's <c>refs</c> metadata table lists them (sorted by name):
+    /// <c>name</c>, <c>type</c> (<c>BRANCH</c> or <c>TAG</c>), <c>snapshot_id</c>, <c>max_reference_age_in_ms</c>,
+    /// <c>min_snapshots_to_keep</c> and <c>max_snapshot_age_in_ms</c> (null where not set).
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    static member Refs(location: string, ?cloudOptions: CloudOptions) : DataFrame =
+        new DataFrame(IcebergKernelDetail.Refs(location, CloudOptions.ToCloudArgs cloudOptions))
+
+    /// <summary>The branches and tags of an Apache Iceberg table (see Refs).</summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels reading the metadata.</param>
+    static member RefsAsync(location: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) : Task<DataFrame> =
+        task {
+            let! frame = IcebergKernelDetail.RefsAsync(location, CloudOptions.ToCloudArgs cloudOptions, async = true,
+                cancellationToken = defaultArg cancellationToken CancellationToken.None)
+            return new DataFrame(frame)
+        }
+
+    /// <summary>
+    /// When each snapshot became an Apache Iceberg table's current one, as Spark's <c>history</c> metadata table lists the
+    /// snapshot log: <c>made_current_at</c> (UTC), <c>snapshot_id</c>, <c>parent_id</c> and <c>is_current_ancestor</c>
+    /// (false for a snapshot a rollback left out of the current history).
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    static member History(location: string, ?cloudOptions: CloudOptions) : DataFrame =
+        new DataFrame(IcebergKernelDetail.History(location, CloudOptions.ToCloudArgs cloudOptions))
+
+    /// <summary>The snapshot log of an Apache Iceberg table (see History).</summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL), or one of its metadata files.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels reading the metadata.</param>
+    static member HistoryAsync(location: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) : Task<DataFrame> =
+        task {
+            let! frame = IcebergKernelDetail.HistoryAsync(location, CloudOptions.ToCloudArgs cloudOptions, async = true,
+                cancellationToken = defaultArg cancellationToken CancellationToken.None)
+            return new DataFrame(frame)
+        }
+
+    /// <summary>Makes a branch (CREATE BRANCH) at a snapshot (the current one when omitted; a table without one gets an empty snapshot for it, as Spark makes it); refused when a branch or tag of the name exists, unless ifNotExists. See IcebergChange.CreateBranch and AlterTable.</summary>
+    static member CreateBranch(location: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?minSnapshotsToKeep: int, ?maxSnapshotAge: TimeSpan, ?ifNotExists: bool, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.CreateBranch(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?minSnapshotsToKeep = minSnapshotsToKeep, ?maxSnapshotAge = maxSnapshotAge, ?ifNotExists = ifNotExists) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Makes a branch (CREATE BRANCH) at a snapshot (the current one when omitted; a table without one gets an empty snapshot for it, as Spark makes it); refused when a branch or tag of the name exists, unless ifNotExists. See IcebergChange.CreateBranch and AlterTable.</summary>
+    static member CreateBranchAsync(location: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?minSnapshotsToKeep: int, ?maxSnapshotAge: TimeSpan, ?ifNotExists: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.CreateBranch(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?minSnapshotsToKeep = minSnapshotsToKeep, ?maxSnapshotAge = maxSnapshotAge, ?ifNotExists = ifNotExists) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Makes a tag (CREATE TAG) at a snapshot (the current one when omitted; refused on a table without one), kept for maxRefAge (the table's history.expire.max-ref-age-ms when omitted); refused when a branch or tag of the name exists, unless ifNotExists. See IcebergChange.CreateTag and AlterTable.</summary>
+    static member CreateTag(location: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?ifNotExists: bool, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.CreateTag(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?ifNotExists = ifNotExists) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Makes a tag (CREATE TAG) at a snapshot (the current one when omitted; refused on a table without one), kept for maxRefAge (the table's history.expire.max-ref-age-ms when omitted); refused when a branch or tag of the name exists, unless ifNotExists. See IcebergChange.CreateTag and AlterTable.</summary>
+    static member CreateTagAsync(location: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?ifNotExists: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.CreateTag(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?ifNotExists = ifNotExists) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Points a branch at another snapshot (REPLACE BRANCH; the current one when omitted), any snapshot (FastForward moves only forward); the retention given replaces the branch's, the rest is kept; main too. Refused for a tag, and for a missing branch unless orCreate. See IcebergChange.ReplaceBranch and AlterTable.</summary>
+    static member ReplaceBranch(location: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?minSnapshotsToKeep: int, ?maxSnapshotAge: TimeSpan, ?orCreate: bool, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.ReplaceBranch(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?minSnapshotsToKeep = minSnapshotsToKeep, ?maxSnapshotAge = maxSnapshotAge, ?orCreate = orCreate) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Points a branch at another snapshot (REPLACE BRANCH; the current one when omitted), any snapshot (FastForward moves only forward); the retention given replaces the branch's, the rest is kept; main too. Refused for a tag, and for a missing branch unless orCreate. See IcebergChange.ReplaceBranch and AlterTable.</summary>
+    static member ReplaceBranchAsync(location: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?minSnapshotsToKeep: int, ?maxSnapshotAge: TimeSpan, ?orCreate: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.ReplaceBranch(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?minSnapshotsToKeep = minSnapshotsToKeep, ?maxSnapshotAge = maxSnapshotAge, ?orCreate = orCreate) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Points a tag at another snapshot (REPLACE TAG; the current one when omitted). Refused for a branch, and for a missing tag unless orCreate. See IcebergChange.ReplaceTag and AlterTable.</summary>
+    static member ReplaceTag(location: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?orCreate: bool, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.ReplaceTag(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?orCreate = orCreate) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Points a tag at another snapshot (REPLACE TAG; the current one when omitted). Refused for a branch, and for a missing tag unless orCreate. See IcebergChange.ReplaceTag and AlterTable.</summary>
+    static member ReplaceTagAsync(location: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?orCreate: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.ReplaceTag(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?orCreate = orCreate) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Drops a branch (DROP BRANCH); refused for main and for a tag, and for a missing branch unless ifExists. See IcebergChange.DropBranch and AlterTable.</summary>
+    static member DropBranch(location: string, name: string, ?ifExists: bool, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.DropBranch(name, ?ifExists = ifExists) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Drops a branch (DROP BRANCH); refused for main and for a tag, and for a missing branch unless ifExists. See IcebergChange.DropBranch and AlterTable.</summary>
+    static member DropBranchAsync(location: string, name: string, ?ifExists: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.DropBranch(name, ?ifExists = ifExists) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Drops a tag (DROP TAG); refused for a branch, and for a missing tag unless ifExists. See IcebergChange.DropTag and AlterTable.</summary>
+    static member DropTag(location: string, name: string, ?ifExists: bool, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.DropTag(name, ?ifExists = ifExists) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Drops a tag (DROP TAG); refused for a branch, and for a missing tag unless ifExists. See IcebergChange.DropTag and AlterTable.</summary>
+    static member DropTagAsync(location: string, name: string, ?ifExists: bool, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.DropTag(name, ?ifExists = ifExists) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Renames a branch, its snapshot and retention kept (Iceberg's renameBranch); refused for main, a tag, and a new name the table has a ref of. See IcebergChange.RenameBranch and AlterTable.</summary>
+    static member RenameBranch(location: string, name: string, newName: string, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.RenameBranch(name, newName) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Renames a branch, its snapshot and retention kept (Iceberg's renameBranch); refused for main, a tag, and a new name the table has a ref of. See IcebergChange.RenameBranch and AlterTable.</summary>
+    static member RenameBranchAsync(location: string, name: string, newName: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.RenameBranch(name, newName) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Sets a branch's or tag's retention (a tag's only maxRefAge); what is not given stays as it was; at least one is given. See IcebergChange.SetRetention and AlterTable.</summary>
+    static member SetRetention(location: string, name: string, ?maxRefAge: TimeSpan, ?minSnapshotsToKeep: int, ?maxSnapshotAge: TimeSpan, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.SetRetention(name, ?maxRefAge = maxRefAge, ?minSnapshotsToKeep = minSnapshotsToKeep, ?maxSnapshotAge = maxSnapshotAge) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Sets a branch's or tag's retention (a tag's only maxRefAge); what is not given stays as it was; at least one is given. See IcebergChange.SetRetention and AlterTable.</summary>
+    static member SetRetentionAsync(location: string, name: string, ?maxRefAge: TimeSpan, ?minSnapshotsToKeep: int, ?maxSnapshotAge: TimeSpan, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.SetRetention(name, ?maxRefAge = maxRefAge, ?minSnapshotsToKeep = minSnapshotsToKeep, ?maxSnapshotAge = maxSnapshotAge) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Moves a branch forward to the snapshot of another branch or tag (Spark's fast_forward): its snapshot must be that one or an ancestor of it; a missing branch is made there. See IcebergChange.FastForward and AlterTable.</summary>
+    static member FastForward(location: string, branch: string, ``to``: string, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.FastForward(branch, ``to``) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Moves a branch forward to the snapshot of another branch or tag (Spark's fast_forward): its snapshot must be that one or an ancestor of it; a missing branch is made there. See IcebergChange.FastForward and AlterTable.</summary>
+    static member FastForwardAsync(location: string, branch: string, ``to``: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.FastForward(branch, ``to``) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Makes the current snapshot or an ancestor of it the current one (Spark's rollback_to_snapshot); SetCurrentSnapshot takes any. See IcebergChange.RollbackTo and AlterTable.</summary>
+    static member RollbackTo(location: string, snapshotId: int64, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.RollbackTo(snapshotId) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Makes the current snapshot or an ancestor of it the current one (Spark's rollback_to_snapshot); SetCurrentSnapshot takes any. See IcebergChange.RollbackTo and AlterTable.</summary>
+    static member RollbackToAsync(location: string, snapshotId: int64, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.RollbackTo(snapshotId) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Makes the newest of the current snapshot and its ancestors made before asOf the current one (Spark's rollback_to_timestamp). See IcebergChange.RollbackTo and AlterTable.</summary>
+    static member RollbackTo(location: string, asOf: DateTimeOffset, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.RollbackTo(asOf) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Makes the newest of the current snapshot and its ancestors made before asOf the current one (Spark's rollback_to_timestamp). See IcebergChange.RollbackTo and AlterTable.</summary>
+    static member RollbackToAsync(location: string, asOf: DateTimeOffset, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.RollbackTo(asOf) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Makes any snapshot of the table the current one (Spark's set_current_snapshot). See IcebergChange.SetCurrentSnapshot and AlterTable.</summary>
+    static member SetCurrentSnapshot(location: string, snapshotId: int64, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.SetCurrentSnapshot(snapshotId) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Makes any snapshot of the table the current one (Spark's set_current_snapshot). See IcebergChange.SetCurrentSnapshot and AlterTable.</summary>
+    static member SetCurrentSnapshotAsync(location: string, snapshotId: int64, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.SetCurrentSnapshot(snapshotId) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Makes a branch's or tag's snapshot the table's current one (Spark's set_current_snapshot(ref => ...)). See IcebergChange.SetCurrentSnapshot and AlterTable.</summary>
+    static member SetCurrentSnapshot(location: string, reference: string, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.SetCurrentSnapshot(reference) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Makes a branch's or tag's snapshot the table's current one (Spark's set_current_snapshot(ref => ...)). See IcebergChange.SetCurrentSnapshot and AlterTable.</summary>
+    static member SetCurrentSnapshotAsync(location: string, reference: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.SetCurrentSnapshot(reference) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
 
     /// <summary>
     /// Updates the columns of the rows of an Apache Iceberg table at a path that the predicate matches (every row when
@@ -1492,6 +1695,132 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
             let! __r1 = handle.SnapshotsAsync(ns, table, async = async, cancellationToken = cancellationToken)
             return new DataFrame(__r1)
         }
+
+    /// <summary>The branches and tags of a table of the catalog, as Iceberg.Refs lists them.</summary>
+    member this.Refs(ns: string array, table: string) : DataFrame =
+        new DataFrame(handle.RefsAsync(ns, table, false, CancellationToken.None).AsTask().GetAwaiter().GetResult())
+
+    /// <summary>The branches and tags of a table of the catalog, as Iceberg.Refs lists them.</summary>
+    member this.RefsAsync(ns: string array, table: string, ?cancellationToken: CancellationToken) : Task<DataFrame> =
+        task {
+            let! frame = handle.RefsAsync(ns, table, true, defaultArg cancellationToken CancellationToken.None)
+            return new DataFrame(frame)
+        }
+
+    /// <summary>The snapshot log of a table of the catalog, as Iceberg.History lists it.</summary>
+    member this.History(ns: string array, table: string) : DataFrame =
+        new DataFrame(handle.HistoryAsync(ns, table, false, CancellationToken.None).AsTask().GetAwaiter().GetResult())
+
+    /// <summary>The snapshot log of a table of the catalog, as Iceberg.History lists it.</summary>
+    member this.HistoryAsync(ns: string array, table: string, ?cancellationToken: CancellationToken) : Task<DataFrame> =
+        task {
+            let! frame = handle.HistoryAsync(ns, table, true, defaultArg cancellationToken CancellationToken.None)
+            return new DataFrame(frame)
+        }
+
+    /// <summary>Makes a branch (CREATE BRANCH) at a snapshot (the current one when omitted; a table without one gets an empty snapshot for it, as Spark makes it); refused when a branch or tag of the name exists, unless ifNotExists. Of a table of the catalog; see IcebergChange.CreateBranch and AlterTable.</summary>
+    member this.CreateBranch(ns: string array, table: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?minSnapshotsToKeep: int, ?maxSnapshotAge: TimeSpan, ?ifNotExists: bool) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.CreateBranch(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?minSnapshotsToKeep = minSnapshotsToKeep, ?maxSnapshotAge = maxSnapshotAge, ?ifNotExists = ifNotExists) ])
+
+    /// <summary>Makes a branch (CREATE BRANCH) at a snapshot (the current one when omitted; a table without one gets an empty snapshot for it, as Spark makes it); refused when a branch or tag of the name exists, unless ifNotExists. Of a table of the catalog; see IcebergChange.CreateBranch and AlterTable.</summary>
+    member this.CreateBranchAsync(ns: string array, table: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?minSnapshotsToKeep: int, ?maxSnapshotAge: TimeSpan, ?ifNotExists: bool, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.CreateBranch(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?minSnapshotsToKeep = minSnapshotsToKeep, ?maxSnapshotAge = maxSnapshotAge, ?ifNotExists = ifNotExists) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Makes a tag (CREATE TAG) at a snapshot (the current one when omitted; refused on a table without one), kept for maxRefAge (the table's history.expire.max-ref-age-ms when omitted); refused when a branch or tag of the name exists, unless ifNotExists. Of a table of the catalog; see IcebergChange.CreateTag and AlterTable.</summary>
+    member this.CreateTag(ns: string array, table: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?ifNotExists: bool) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.CreateTag(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?ifNotExists = ifNotExists) ])
+
+    /// <summary>Makes a tag (CREATE TAG) at a snapshot (the current one when omitted; refused on a table without one), kept for maxRefAge (the table's history.expire.max-ref-age-ms when omitted); refused when a branch or tag of the name exists, unless ifNotExists. Of a table of the catalog; see IcebergChange.CreateTag and AlterTable.</summary>
+    member this.CreateTagAsync(ns: string array, table: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?ifNotExists: bool, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.CreateTag(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?ifNotExists = ifNotExists) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Points a branch at another snapshot (REPLACE BRANCH; the current one when omitted), any snapshot (FastForward moves only forward); the retention given replaces the branch's, the rest is kept; main too. Refused for a tag, and for a missing branch unless orCreate. Of a table of the catalog; see IcebergChange.ReplaceBranch and AlterTable.</summary>
+    member this.ReplaceBranch(ns: string array, table: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?minSnapshotsToKeep: int, ?maxSnapshotAge: TimeSpan, ?orCreate: bool) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.ReplaceBranch(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?minSnapshotsToKeep = minSnapshotsToKeep, ?maxSnapshotAge = maxSnapshotAge, ?orCreate = orCreate) ])
+
+    /// <summary>Points a branch at another snapshot (REPLACE BRANCH; the current one when omitted), any snapshot (FastForward moves only forward); the retention given replaces the branch's, the rest is kept; main too. Refused for a tag, and for a missing branch unless orCreate. Of a table of the catalog; see IcebergChange.ReplaceBranch and AlterTable.</summary>
+    member this.ReplaceBranchAsync(ns: string array, table: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?minSnapshotsToKeep: int, ?maxSnapshotAge: TimeSpan, ?orCreate: bool, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.ReplaceBranch(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?minSnapshotsToKeep = minSnapshotsToKeep, ?maxSnapshotAge = maxSnapshotAge, ?orCreate = orCreate) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Points a tag at another snapshot (REPLACE TAG; the current one when omitted). Refused for a branch, and for a missing tag unless orCreate. Of a table of the catalog; see IcebergChange.ReplaceTag and AlterTable.</summary>
+    member this.ReplaceTag(ns: string array, table: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?orCreate: bool) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.ReplaceTag(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?orCreate = orCreate) ])
+
+    /// <summary>Points a tag at another snapshot (REPLACE TAG; the current one when omitted). Refused for a branch, and for a missing tag unless orCreate. Of a table of the catalog; see IcebergChange.ReplaceTag and AlterTable.</summary>
+    member this.ReplaceTagAsync(ns: string array, table: string, name: string, ?snapshotId: int64, ?maxRefAge: TimeSpan, ?orCreate: bool, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.ReplaceTag(name, ?snapshotId = snapshotId, ?maxRefAge = maxRefAge, ?orCreate = orCreate) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Drops a branch (DROP BRANCH); refused for main and for a tag, and for a missing branch unless ifExists. Of a table of the catalog; see IcebergChange.DropBranch and AlterTable.</summary>
+    member this.DropBranch(ns: string array, table: string, name: string, ?ifExists: bool) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.DropBranch(name, ?ifExists = ifExists) ])
+
+    /// <summary>Drops a branch (DROP BRANCH); refused for main and for a tag, and for a missing branch unless ifExists. Of a table of the catalog; see IcebergChange.DropBranch and AlterTable.</summary>
+    member this.DropBranchAsync(ns: string array, table: string, name: string, ?ifExists: bool, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.DropBranch(name, ?ifExists = ifExists) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Drops a tag (DROP TAG); refused for a branch, and for a missing tag unless ifExists. Of a table of the catalog; see IcebergChange.DropTag and AlterTable.</summary>
+    member this.DropTag(ns: string array, table: string, name: string, ?ifExists: bool) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.DropTag(name, ?ifExists = ifExists) ])
+
+    /// <summary>Drops a tag (DROP TAG); refused for a branch, and for a missing tag unless ifExists. Of a table of the catalog; see IcebergChange.DropTag and AlterTable.</summary>
+    member this.DropTagAsync(ns: string array, table: string, name: string, ?ifExists: bool, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.DropTag(name, ?ifExists = ifExists) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Renames a branch, its snapshot and retention kept (Iceberg's renameBranch); refused for main, a tag, and a new name the table has a ref of. Of a table of the catalog; see IcebergChange.RenameBranch and AlterTable.</summary>
+    member this.RenameBranch(ns: string array, table: string, name: string, newName: string) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.RenameBranch(name, newName) ])
+
+    /// <summary>Renames a branch, its snapshot and retention kept (Iceberg's renameBranch); refused for main, a tag, and a new name the table has a ref of. Of a table of the catalog; see IcebergChange.RenameBranch and AlterTable.</summary>
+    member this.RenameBranchAsync(ns: string array, table: string, name: string, newName: string, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.RenameBranch(name, newName) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Sets a branch's or tag's retention (a tag's only maxRefAge); what is not given stays as it was; at least one is given. Of a table of the catalog; see IcebergChange.SetRetention and AlterTable.</summary>
+    member this.SetRetention(ns: string array, table: string, name: string, ?maxRefAge: TimeSpan, ?minSnapshotsToKeep: int, ?maxSnapshotAge: TimeSpan) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.SetRetention(name, ?maxRefAge = maxRefAge, ?minSnapshotsToKeep = minSnapshotsToKeep, ?maxSnapshotAge = maxSnapshotAge) ])
+
+    /// <summary>Sets a branch's or tag's retention (a tag's only maxRefAge); what is not given stays as it was; at least one is given. Of a table of the catalog; see IcebergChange.SetRetention and AlterTable.</summary>
+    member this.SetRetentionAsync(ns: string array, table: string, name: string, ?maxRefAge: TimeSpan, ?minSnapshotsToKeep: int, ?maxSnapshotAge: TimeSpan, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.SetRetention(name, ?maxRefAge = maxRefAge, ?minSnapshotsToKeep = minSnapshotsToKeep, ?maxSnapshotAge = maxSnapshotAge) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Moves a branch forward to the snapshot of another branch or tag (Spark's fast_forward): its snapshot must be that one or an ancestor of it; a missing branch is made there. Of a table of the catalog; see IcebergChange.FastForward and AlterTable.</summary>
+    member this.FastForward(ns: string array, table: string, branch: string, ``to``: string) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.FastForward(branch, ``to``) ])
+
+    /// <summary>Moves a branch forward to the snapshot of another branch or tag (Spark's fast_forward): its snapshot must be that one or an ancestor of it; a missing branch is made there. Of a table of the catalog; see IcebergChange.FastForward and AlterTable.</summary>
+    member this.FastForwardAsync(ns: string array, table: string, branch: string, ``to``: string, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.FastForward(branch, ``to``) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Makes the current snapshot or an ancestor of it the current one (Spark's rollback_to_snapshot); SetCurrentSnapshot takes any. Of a table of the catalog; see IcebergChange.RollbackTo and AlterTable.</summary>
+    member this.RollbackTo(ns: string array, table: string, snapshotId: int64) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.RollbackTo(snapshotId) ])
+
+    /// <summary>Makes the current snapshot or an ancestor of it the current one (Spark's rollback_to_snapshot); SetCurrentSnapshot takes any. Of a table of the catalog; see IcebergChange.RollbackTo and AlterTable.</summary>
+    member this.RollbackToAsync(ns: string array, table: string, snapshotId: int64, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.RollbackTo(snapshotId) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Makes the newest of the current snapshot and its ancestors made before asOf the current one (Spark's rollback_to_timestamp). Of a table of the catalog; see IcebergChange.RollbackTo and AlterTable.</summary>
+    member this.RollbackTo(ns: string array, table: string, asOf: DateTimeOffset) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.RollbackTo(asOf) ])
+
+    /// <summary>Makes the newest of the current snapshot and its ancestors made before asOf the current one (Spark's rollback_to_timestamp). Of a table of the catalog; see IcebergChange.RollbackTo and AlterTable.</summary>
+    member this.RollbackToAsync(ns: string array, table: string, asOf: DateTimeOffset, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.RollbackTo(asOf) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Makes any snapshot of the table the current one (Spark's set_current_snapshot). Of a table of the catalog; see IcebergChange.SetCurrentSnapshot and AlterTable.</summary>
+    member this.SetCurrentSnapshot(ns: string array, table: string, snapshotId: int64) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.SetCurrentSnapshot(snapshotId) ])
+
+    /// <summary>Makes any snapshot of the table the current one (Spark's set_current_snapshot). Of a table of the catalog; see IcebergChange.SetCurrentSnapshot and AlterTable.</summary>
+    member this.SetCurrentSnapshotAsync(ns: string array, table: string, snapshotId: int64, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.SetCurrentSnapshot(snapshotId) ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Makes a branch's or tag's snapshot the table's current one (Spark's set_current_snapshot(ref => ...)). Of a table of the catalog; see IcebergChange.SetCurrentSnapshot and AlterTable.</summary>
+    member this.SetCurrentSnapshot(ns: string array, table: string, reference: string) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.SetCurrentSnapshot(reference) ])
+
+    /// <summary>Makes a branch's or tag's snapshot the table's current one (Spark's set_current_snapshot(ref => ...)). Of a table of the catalog; see IcebergChange.SetCurrentSnapshot and AlterTable.</summary>
+    member this.SetCurrentSnapshotAsync(ns: string array, table: string, reference: string, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.SetCurrentSnapshot(reference) ], ?cancellationToken = cancellationToken)
 
     /// <summary>Updates the rows of a table of the catalog that the predicate matches, as Iceberg.Update updates one at a path.</summary>
     member this.Update(ns: string array, table: string, set: Map<string, Expr>, ?predicate: Expr, ?cloudOptions: CloudOptions) : unit =

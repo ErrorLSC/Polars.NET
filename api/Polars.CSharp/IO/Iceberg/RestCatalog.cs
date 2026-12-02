@@ -69,7 +69,7 @@ public abstract record IcebergRestCredentials
 /// <param name="credentials">How to authenticate; null for an open catalog.</param>
 /// <param name="warehouse">The warehouse to ask the catalog for; null for its default.</param>
 /// <remarks>Namespaces are given by their levels, such as <c>["sales"]</c> or <c>["sales", "eu"]</c>.</remarks>
-public sealed class IcebergRestCatalog(string uri, IcebergRestCredentials? credentials = null, string? warehouse = null) : IDisposable
+public sealed partial class IcebergRestCatalog(string uri, IcebergRestCredentials? credentials = null, string? warehouse = null) : IDisposable
 {
     private readonly IcebergRestCatalogHandle _handle = credentials switch
     {

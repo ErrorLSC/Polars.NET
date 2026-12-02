@@ -88,7 +88,8 @@ public sealed class IcebergRestCommitTests
         JsonElement[] updates = [.. body.RootElement.GetProperty("updates").EnumerateArray()];
         Assert.Equal(["add-snapshot", "set-snapshot-ref"], updates.Select(u => u.GetProperty("action").GetString()));
         Assert.Equal(7, updates[0].GetProperty("snapshot").GetProperty("snapshot-id").GetInt64());
-        Assert.Equal("""{"action":"set-snapshot-ref","ref-name":"main","type":"branch","snapshot-id":7}""", updates[1].GetRawText());
+        // Java's members, in its order (Iceberg 1.12 REST client, 2026-12-02 probe).
+        Assert.Equal("""{"action":"set-snapshot-ref","ref-name":"main","snapshot-id":7,"type":"branch"}""", updates[1].GetRawText());
         Assert.Equal(7, target.Metadata.CurrentSnapshotId); // the table as the catalog committed it
     }
 
