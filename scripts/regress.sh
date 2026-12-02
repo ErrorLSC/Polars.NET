@@ -206,7 +206,7 @@ wait
 declare -A flaky=() failed_alone=()
 status() { # status GROUP: reads the run's status line (a run killed before it wrote one: failed)
     local f="$logs/status/$(safe "$1")"
-    if [ -f "$f" ]; then IFS='|' read -r title secs rc result project _ limit <"$f"
+    if [ -f "$f" ]; then IFS='|' read -r title secs rc result project _ limit _ <"$f"
     else title=$(field "$1" title); secs=0; rc=1; result="no result (killed?)"; project=$(field "$1" project); limit=5m; fi
 }
 for g in "${selected[@]}"; do

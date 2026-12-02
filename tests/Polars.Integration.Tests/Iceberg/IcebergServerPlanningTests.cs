@@ -55,7 +55,7 @@ public class IcebergServerPlanningTests(IcebergPlanningFixture server) : IClassF
     {
         using IcebergRestCatalog catalog = Catalog();
         var (ns, metadata, v3) = Tables(catalog);
-        int before = (await server.PlannedScansAsync()).Length;
+        DateTime since = DateTime.UtcNow;
 
         string[] planned = Rows(catalog.ReadTable([ns], "t"));
         Assert.Equal(Rows(DataFrame.ReadIceberg(metadata)), planned);
@@ -64,7 +64,7 @@ public class IcebergServerPlanningTests(IcebergPlanningFixture server) : IClassF
         Assert.DoesNotContain(planned, r => r.StartsWith("3|", StringComparison.Ordinal));
         Assert.Equal(["1|a", "3|c"], Rows(catalog.ReadTable([ns], "v3")));
         Assert.Equal(Rows(DataFrame.ReadIceberg(v3)), Rows(catalog.ReadTable([ns], "v3")));
-        Assert.True((await server.PlannedScansAsync()).Length > before, "the catalog planned the scans");
+        Assert.NotEmpty(await server.PlannedScansAsync(since)); // the catalog planned the scans
     }
 
     public static TheoryData<string, Expr> Filters => new()
@@ -101,12 +101,12 @@ public class IcebergServerPlanningTests(IcebergPlanningFixture server) : IClassF
         using DataFrame files = LazyFrame.ScanIceberg(metadata, includePathColumn: "file").Select(Col("id"), Col("file")).Collect();
         string damaged = files["file"].ToArray<string>().Distinct().First(f => !files.Filter(Col("file") == f)["id"].ToArray<long>().Contains(7));
         File.WriteAllBytes(new Uri(damaged).IsAbsoluteUri ? new Uri(damaged).LocalPath : damaged, "not parquet"u8.ToArray());
-        int before = (await server.PlannedScansAsync()).Length;
+        DateTime since = DateTime.UtcNow;
 
         using (DataFrame seven = catalog.ScanTable([ns], "t").Filter(Col("id") == 7L).Select(Col("id"), Col("s")).Collect())
             Assert.Equal(["7|ac"], Rows(seven.Clone()));
         // Java logs the filter it planned with, its literals hidden: this read's plan.
-        Assert.Contains((await server.PlannedScansAsync())[before..], l => l.Contains("with filter id = (1-digit-int)", StringComparison.Ordinal));
+        Assert.Contains(await server.PlannedScansAsync(since), l => l.Contains("with filter id = (1-digit-int)", StringComparison.Ordinal));
         Assert.ThrowsAny<Exception>(() => catalog.ReadTable([ns], "t"));
     }
 
@@ -121,9 +121,9 @@ public class IcebergServerPlanningTests(IcebergPlanningFixture server) : IClassF
 
         // A column renamed since: the old snapshot is read (and its filter planned) by its own schema.
         server.Spark($"ALTER TABLE rest.{ns}.t RENAME COLUMN s TO s2");
-        int before = (await server.PlannedScansAsync()).Length;
+        DateTime since = DateTime.UtcNow;
         Assert.Equal(["2|b"], Rows(catalog.ScanTable([ns], "t", snapshotId: first).Filter(Col("s") == "b").Select(Col("id"), Col("s")).Collect()));
-        Assert.Contains((await server.PlannedScansAsync())[before..], l => l.Contains($"snapshot {first} ", StringComparison.Ordinal)
+        Assert.Contains(await server.PlannedScansAsync(since), l => l.Contains($"snapshot {first} ", StringComparison.Ordinal)
                                                                         && l.Contains("with filter s = ", StringComparison.Ordinal));
         Assert.Contains("s2", catalog.ScanTable([ns], "t").Collect().Columns);
     }
@@ -133,13 +133,13 @@ public class IcebergServerPlanningTests(IcebergPlanningFixture server) : IClassF
     {
         using IcebergRestCatalog catalog = Catalog();
         var (ns, _, _) = Tables(catalog);
-        int before = (await server.PlannedScansAsync()).Length;
+        DateTime since = DateTime.UtcNow;
 
         catalog.Delete([ns], "t", Col("id") == 1L);
         catalog.Update([ns], "t", Col("id") == 2L, new Dictionary<string, Expr> { ["s"] = Lit("B") });
         using (DataFrame changes = DataFrame.From<Change>([new(6, "AB"), new(9, "new")]))
             catalog.MergeTable([ns], "t", changes, ["id"]).WhenMatchedUpdate(set: s => s.Set("s", m => m.Source("s"))).WhenNotMatchedInsert(set: s => s.Set("id", m => m.Source("id")).Set("s", m => m.Source("s"))).Execute();
-        int planned = (await server.PlannedScansAsync()).Length - before;
+        int planned = (await server.PlannedScansAsync(since)).Length;
 
         Assert.Equal(["2|B", "4|null", "5|U", "6|AB", "7|ac", "9|new"], Rows(catalog.ScanTable([ns], "t").Select(Col("id"), Col("s")).Collect()));
         Assert.Equal(["2|B", "4|null", "5|U", "6|AB", "7|ac", "9|new"],

@@ -50,10 +50,14 @@ public sealed class IcebergPlanningFixture : IAsyncLifetime
     /// <summary>Runs Spark SQL against the server, as <see cref="IcebergRestFixture.Spark"/> does.</summary>
     public List<string[]> Spark(params string[] statements) => IcebergOracles.Spark("iceberg_rest.py", Url, statements);
 
-    /// <summary>The scans the server planned since it started: the filter of each, as its log tells (<c>Scanning table … with filter …</c>).</summary>
-    public async Task<string[]> PlannedScansAsync()
+    /// <summary>
+    /// The scans the server planned since <paramref name="since"/> (UTC; default: since it started): the filter of each, as
+    /// its log tells (<c>Scanning table … with filter …</c>). By time, not by counting the log's lines: the container's
+    /// log (journald under podman) may drop its oldest lines while a long run logs, so a count taken earlier can exceed a later one.
+    /// </summary>
+    public async Task<string[]> PlannedScansAsync(DateTime since = default)
     {
-        var (stdout, stderr) = await _container!.GetLogsAsync();
+        var (stdout, stderr) = await _container!.GetLogsAsync(since);
         return [.. (stdout + stderr).Split('\n').Where(l => l.Contains("SnapshotScan - Scanning table", StringComparison.Ordinal))];
     }
 
