@@ -40,13 +40,14 @@ internal static class IcebergMergeOnRead
 
     /// <inheritdoc cref="Delete"/>
     /// <remarks>The engine's part (rows found, delete files written) runs as <see cref="EngineWork"/>; the commit is awaited.</remarks>
+    /// <param name="branch">The branch whose rows are deleted.</param>
     public static async ValueTask<Snapshot?> DeleteAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, bool async,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string branch = "main")
     {
         for (int attempt = 1; ; attempt++)
         {
             TableMetadata m = target.Metadata;
-            if (m.CurrentSnapshot is not { } snapshot) return null;
+            if (Kaminari.Seseragi.Lakehouse.Iceberg.Writing.SnapshotProducer.Head(m, branch, target.Name) is not { } snapshot) return null;
             TableLocations locations = TableLocations.Of(m);
             IWritableFileSystem store = t.Files(locations);
             IsolationLevel isolation = Isolation.Of(m.Properties, "delete");
@@ -77,7 +78,7 @@ internal static class IcebergMergeOnRead
             // The engine's part: the rows found and the delete files written; null when no row matches.
             SnapshotOperation? Plan(CancellationToken token)
             {
-                var scans = new PlannedScans(t, m, snapshot);
+                var scans = new PlannedScans(t, m, snapshot, branch);
                 IcebergRowLevel.Candidates candidates = IcebergRowLevel.Find(scans, predicate);
                 if (candidates.Files.Count == 0) return null;
                 if (candidates.Mixed.Count == 0)
@@ -87,7 +88,7 @@ internal static class IcebergMergeOnRead
                     return new DeleteFiles
                     {
                         Removed = candidates.Files.Keys.ToHashSet(StringComparer.Ordinal), RowFilter = RowFilter.Of(m, candidates.KeptPushed),
-                        BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation,
+                        BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation, Branch = branch,
                     };
                 }
                 positions = Positions(scans, candidates.Files.Keys.ToHashSet(StringComparer.Ordinal), predicate);
@@ -99,6 +100,7 @@ internal static class IcebergMergeOnRead
                 {
                     AddedDeletes = written, RemovedDeletes = merged, ReferencedDataFiles = positions.Keys.ToHashSet(StringComparer.Ordinal),
                     Command = RowLevelCommand.Delete, BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation,
+                    Branch = branch,
                 };
             }
         }

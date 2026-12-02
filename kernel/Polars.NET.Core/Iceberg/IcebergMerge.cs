@@ -57,8 +57,9 @@ internal static class IcebergMerge
     /// <param name="canEvolve">Whether a clause of whole rows (an update or insert without assignments) adds the source's
     /// columns the table lacks and widens those the source holds wider values of, in the merge's commit (as Spark's
     /// <c>MERGE WITH SCHEMA EVOLUTION</c>).</param>
+    /// <param name="branch">The branch merged into (its snapshot read, the snapshot committed to it).</param>
     public static async ValueTask<Snapshot?> MergeAsync(IcebergTableFiles t, ICommitTarget target, DataFrameHandle source, string[] keys,
-        IReadOnlyList<MergeClause> clauses, bool canEvolve, bool async, CancellationToken cancellationToken)
+        IReadOnlyList<MergeClause> clauses, bool canEvolve, bool async, CancellationToken cancellationToken, string branch = "main")
     {
         if (keys.Length == 0) throw new ArgumentException("A merge needs at least one key.", nameof(keys));
         if (clauses.Count == 0) throw new ArgumentException("A merge needs at least one clause.", nameof(clauses));
@@ -110,7 +111,7 @@ internal static class IcebergMerge
             // written as soon as it is); null when the merge changes nothing.
             SnapshotOperation? Plan(CancellationToken token)
             {
-                var scans = new PlannedScans(t, m, m.CurrentSnapshot);
+                var scans = new PlannedScans(t, m, Kaminari.Seseragi.Lakehouse.Iceberg.Writing.SnapshotProducer.Head(m, branch, target.Name), branch);
 
                 // The data files that may hold a matching key (every file when unmatched table rows are changed).
                 Dictionary<string, ScanTask> candidates = new(StringComparer.Ordinal);
@@ -145,7 +146,7 @@ internal static class IcebergMerge
                 {
                     // Nothing replaced: the rows inserted are appended (none: nothing is committed).
                     written = IcebergKernelWrite.WriteDataFiles(t, m, newRows, null, token);
-                    return written.Count == 0 ? null : new AppendFiles(written) { SchemaChange = evolution };
+                    return written.Count == 0 ? null : new AppendFiles(written) { SchemaChange = evolution, Branch = branch };
                 }
                 if (mergeOnRead)
                 {
@@ -159,7 +160,7 @@ internal static class IcebergMerge
                     {
                         AddedRows = rows, AddedDeletes = deletes, RemovedDeletes = merged, ReferencedDataFiles = touched.Keys.ToHashSet(StringComparer.Ordinal),
                         Command = RowLevelCommand.Merge, BaseSnapshotId = scans.Snapshot!.SnapshotId, ConflictDetectionFilter = bySource ? null : pushed,
-                        Isolation = isolation, SchemaChange = evolution,
+                        Isolation = isolation, SchemaChange = evolution, Branch = branch,
                     };
                 }
                 // Those files written again: their rows not replaced or deleted, then the rows written.
@@ -169,7 +170,7 @@ internal static class IcebergMerge
                 return new OverwriteFiles
                 {
                     Added = written, Removed = affected, BaseSnapshotId = scans.Snapshot!.SnapshotId, ConflictDetectionFilter = bySource ? null : pushed,
-                    Isolation = isolation, SchemaChange = evolution,
+                    Isolation = isolation, SchemaChange = evolution, Branch = branch,
                 };
             }
         }

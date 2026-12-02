@@ -112,19 +112,22 @@ public static class IcebergKernelWrite
     /// match <paramref name="overwriteWhere"/>), or the commit failed.</exception>
     public static void Write(
         LazyFrameHandle rows, string location, IcebergKernelWriteMode mode, ExprHandle? overwriteWhere, string[]? partitionColumns,
-        string[]? partitionTransforms, string[]? partitionNames, IReadOnlyDictionary<string, string>? properties, bool canEvolve, CloudArgs? cloud) =>
+        string[]? partitionTransforms, string[]? partitionNames, IReadOnlyDictionary<string, string>? properties, bool canEvolve, CloudArgs? cloud,
+        string? branch = null) =>
         DualMode.Sync(WriteAsync(rows, location, mode, overwriteWhere, partitionColumns, partitionTransforms, partitionNames, properties, canEvolve, cloud,
-            async: false, default));
+            async: false, default, branch));
 
     /// <inheritdoc cref="Write"/>
     /// <param name="async">Whether to run asynchronously: metadata read and the commit awaited, the engine's streaming of
     /// the files run on a thread of its own (<see cref="EngineWork"/>). False: all on the calling thread.</param>
     /// <param name="cancellationToken">Cancels the write until its commit is sent (the files written are then deleted); a
     /// commit sent is not cancelled.</param>
+    /// <param name="branch">The branch written to (null: <c>main</c>); one other than <c>main</c> exists already (a table is
+    /// made on <c>main</c>).</param>
     public static async ValueTask WriteAsync(
         LazyFrameHandle rows, string location, IcebergKernelWriteMode mode, ExprHandle? overwriteWhere, string[]? partitionColumns,
         string[]? partitionTransforms, string[]? partitionNames, IReadOnlyDictionary<string, string>? properties, bool canEvolve, CloudArgs? cloud, bool async,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? branch = null)
     {
         ArgumentNullException.ThrowIfNull(rows);
         LazyFrameHandle? owned = rows;
@@ -134,6 +137,7 @@ public static class IcebergKernelWrite
             if (overwriteWhere is not null && mode != IcebergKernelWriteMode.Overwrite)
                 throw new ArgumentException($"overwriteWhere replaces rows: it is given with the save mode Overwrite, not {mode}.", nameof(overwriteWhere));
             NewPartitionField[] partitioning = Partitioning(partitionColumns, partitionTransforms, partitionNames);
+            string to = Branch(branch);
             using IcebergTableFiles t = Open(location, cloud);
             {
                 PathTable? table = await PathTables.LoadAsync(t.Store, t.Root, async, cancellationToken).ConfigureAwait(false);
@@ -145,9 +149,13 @@ public static class IcebergKernelWrite
                         if (mode == IcebergKernelWriteMode.ErrorIfExists) throw new IcebergException($"An Iceberg table exists at {location} already.");
                         if (mode == IcebergKernelWriteMode.Ignore) return;
                         CheckDefinition(table.Metadata, partitioning, properties, location);
+                        SnapshotProducer.Head(table.Metadata, to, $"at {location}"); // a missing branch, or a tag, refused before rows are written
                     }
                     else
                     {
+                        if (to != "main")
+                            throw new IcebergException($"No Iceberg table is at {location}: a table is made on its main branch. Write the table, make the branch "
+                                                       + $"'{to}' (Iceberg.CreateBranch), then write to it.");
                         NewTableMetadata made;
                         using (SchemaHandle schema = PolarsWrapper.GetLazySchema(rows))
                         {
@@ -161,7 +169,7 @@ public static class IcebergKernelWrite
                     }
                     owned = null;
                     using var target = new PathTarget(t.Store, table, t.Root);
-                    await CommitAsync(t, target, rows, created ? IcebergKernelWriteMode.Append : mode, overwriteWhere, canEvolve && !created, async, cancellationToken)
+                    await CommitAsync(t, target, rows, created ? IcebergKernelWriteMode.Append : mode, overwriteWhere, canEvolve && !created, async, cancellationToken, to)
                         .ConfigureAwait(false);
                     if (target.Staged)
                     {
@@ -195,13 +203,15 @@ public static class IcebergKernelWrite
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="IcebergException">The table is not one this writer writes, or the commit failed.</exception>
-    public static void Delete(string location, ExprHandle predicate, CloudArgs? cloud) =>
-        DualMode.Sync(DeleteAsync(location, predicate, cloud, async: false, default));
+    public static void Delete(string location, ExprHandle predicate, CloudArgs? cloud, string? branch = null) =>
+        DualMode.Sync(DeleteAsync(location, predicate, cloud, async: false, default, branch));
 
     /// <inheritdoc cref="Delete"/>
     /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
     /// <param name="cancellationToken">Cancels the delete until its commit is sent (the files written are then deleted).</param>
-    public static async ValueTask DeleteAsync(string location, ExprHandle predicate, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+    /// <param name="branch">The branch whose rows are deleted (null: <c>main</c>).</param>
+    public static async ValueTask DeleteAsync(string location, ExprHandle predicate, CloudArgs? cloud, bool async, CancellationToken cancellationToken,
+        string? branch = null)
     {
         ArgumentNullException.ThrowIfNull(predicate);
         try
@@ -210,7 +220,7 @@ public static class IcebergKernelWrite
             using IcebergTableFiles t = Open(location, cloud);
             using PathTable table = await LoadAsync(t, location, async, cancellationToken).ConfigureAwait(false);
             using var target = new PathTarget(t.Store, table, t.Root);
-            await IcebergRowLevel.DeleteAsync(t, target, predicate, async, cancellationToken).ConfigureAwait(false);
+            await IcebergRowLevel.DeleteAsync(t, target, predicate, async, cancellationToken, Branch(branch)).ConfigureAwait(false);
         }
         finally
         {
@@ -232,14 +242,15 @@ public static class IcebergKernelWrite
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="IcebergException">The table is not one this writer writes, a column set is not the table's, or
     /// the commit failed.</exception>
-    public static void Update(string location, ExprHandle? predicate, string[] columns, ExprHandle[] values, CloudArgs? cloud) =>
-        DualMode.Sync(UpdateAsync(location, predicate, columns, values, cloud, async: false, default));
+    public static void Update(string location, ExprHandle? predicate, string[] columns, ExprHandle[] values, CloudArgs? cloud, string? branch = null) =>
+        DualMode.Sync(UpdateAsync(location, predicate, columns, values, cloud, async: false, default, branch));
 
     /// <inheritdoc cref="Update"/>
     /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
     /// <param name="cancellationToken">Cancels the update until its commit is sent (the files written are then deleted).</param>
+    /// <param name="branch">The branch whose rows are updated (null: <c>main</c>).</param>
     public static async ValueTask UpdateAsync(string location, ExprHandle? predicate, string[] columns, ExprHandle[] values, CloudArgs? cloud, bool async,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? branch = null)
     {
         List<MergeAssignment> set = Assignments(columns, values);
         ExprHandle matches = predicate ?? PolarsWrapper.Lit(true);
@@ -249,7 +260,7 @@ public static class IcebergKernelWrite
             using IcebergTableFiles t = Open(location, cloud);
             using PathTable table = await LoadAsync(t, location, async, cancellationToken).ConfigureAwait(false);
             using var target = new PathTarget(t.Store, table, t.Root);
-            await IcebergUpdate.UpdateAsync(t, target, matches, set, async, cancellationToken).ConfigureAwait(false);
+            await IcebergUpdate.UpdateAsync(t, target, matches, set, async, cancellationToken, Branch(branch)).ConfigureAwait(false);
         }
         finally
         {
@@ -267,15 +278,17 @@ public static class IcebergKernelWrite
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="IcebergException">The table is not one this writer writes, the merge is not valid for it, a
     /// table row is matched by more than one source row with an update of matched rows, or the commit failed.</exception>
-    internal static void Merge(string location, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve, CloudArgs? cloud) =>
-        DualMode.Sync(MergeAsync(location, source, keys, clauses, canEvolve, cloud, async: false, default));
+    internal static void Merge(string location, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve, CloudArgs? cloud,
+        string? branch = null) =>
+        DualMode.Sync(MergeAsync(location, source, keys, clauses, canEvolve, cloud, async: false, default, branch));
 
     /// <inheritdoc cref="Merge"/>
     /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
     /// <param name="cancellationToken">Cancels the merge until its commit is sent (the files written are then deleted).</param>
     /// <param name="canEvolve">Whether a clause of whole rows evolves the table's schema (see <see cref="IcebergMerge.MergeAsync"/>).</param>
+    /// <param name="branch">The branch merged into (null: <c>main</c>).</param>
     internal static async ValueTask MergeAsync(string location, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve,
-        CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+        CloudArgs? cloud, bool async, CancellationToken cancellationToken, string? branch = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         IReadOnlyList<MergeClause> used = clauses.Count == 0 ? Upsert() : clauses;
@@ -288,7 +301,7 @@ public static class IcebergKernelWrite
             using var target = new PathTarget(t.Store, table, t.Root);
             using DataFrameHandle rows = await CollectSourceAsync(source, async, cancellationToken).ConfigureAwait(false);
             source = null!;
-            await IcebergMerge.MergeAsync(t, target, rows, keys, used, canEvolve, async, cancellationToken).ConfigureAwait(false);
+            await IcebergMerge.MergeAsync(t, target, rows, keys, used, canEvolve, async, cancellationToken, Branch(branch)).ConfigureAwait(false);
         }
         finally
         {
@@ -333,7 +346,7 @@ public static class IcebergKernelWrite
     /// whether it took is not known.
     /// </summary>
     internal static async ValueTask CommitAsync(IcebergTableFiles t, ICommitTarget target, LazyFrameHandle rows, IcebergKernelWriteMode mode,
-        ExprHandle? overwriteWhere, bool canEvolve, bool async, CancellationToken cancellationToken)
+        ExprHandle? overwriteWhere, bool canEvolve, bool async, CancellationToken cancellationToken, string branch = "main")
     {
         TableMetadata m = target.Metadata;
         List<ContentFile> files;
@@ -360,21 +373,21 @@ public static class IcebergKernelWrite
             if (mode is IcebergKernelWriteMode.Append or IcebergKernelWriteMode.ErrorIfExists or IcebergKernelWriteMode.Ignore)
             {
                 if (files.Count > 0)
-                    await new AppendFiles(files) { SchemaChange = evolution }.CommitAsync(target, store, locations, async, cancellationToken).ConfigureAwait(false);
+                    await new AppendFiles(files) { SchemaChange = evolution, Branch = branch }.CommitAsync(target, store, locations, async, cancellationToken).ConfigureAwait(false);
                 else if (edits.Count > 0) await Kaminari.Seseragi.Lakehouse.Iceberg.Evolution.AlterTable.RunAsync(target, edits, null, async, cancellationToken).ConfigureAwait(false); // no rows: the schema alone
             }
             else if (overwriteWhere is not null)
             {
-                await IcebergCopyOnWrite.ReplaceRowsAsync(t, target, overwriteWhere, files, overwrite: true, async, cancellationToken, evolution).ConfigureAwait(false);
+                await IcebergCopyOnWrite.ReplaceRowsAsync(t, target, overwriteWhere, files, overwrite: true, async, cancellationToken, evolution, branch).ConfigureAwait(false);
             }
             else if (mode == IcebergKernelWriteMode.Overwrite)
             {
-                await new OverwriteFiles { Added = files, RemovesEveryFile = true, RowFilter = RowFilter.Everything, SchemaChange = evolution }
+                await new OverwriteFiles { Added = files, RemovesEveryFile = true, RowFilter = RowFilter.Everything, SchemaChange = evolution, Branch = branch }
                     .CommitAsync(target, store, locations, async, cancellationToken).ConfigureAwait(false);
             }
             else if (files.Count > 0)
             {
-                await new ReplacePartitions(files, m.Spec(m.DefaultSpecId)) { SchemaChange = evolution }.CommitAsync(target, store, locations, async, cancellationToken)
+                await new ReplacePartitions(files, m.Spec(m.DefaultSpecId)) { SchemaChange = evolution, Branch = branch }.CommitAsync(target, store, locations, async, cancellationToken)
                     .ConfigureAwait(false);
             }
             else if (edits.Count > 0)
@@ -566,6 +579,15 @@ public static class IcebergKernelWrite
     }
 
     /// <summary>The table's storage, its location as the metadata names it (a local table by its full path) and the cloud settings.</summary>
+    /// <summary>The branch a write goes to: <paramref name="branch"/>, <c>main</c> when null.</summary>
+    /// <exception cref="ArgumentException">An empty or blank name.</exception>
+    internal static string Branch(string? branch)
+    {
+        if (branch is null) return "main";
+        ArgumentException.ThrowIfNullOrWhiteSpace(branch);
+        return branch;
+    }
+
     internal static IcebergTableFiles Open(string location, CloudArgs? cloud)
     {
         (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());

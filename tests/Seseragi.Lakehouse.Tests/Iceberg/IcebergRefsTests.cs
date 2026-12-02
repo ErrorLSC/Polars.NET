@@ -364,7 +364,9 @@ public sealed class IcebergRefsTests
         TableMetadata m = MetadataParser.Parse(retained);
         var snapshot = new Snapshot(6, 3, 6, 9000, "/t/metadata/snap-6.avro", null, new Dictionary<string, string> { ["operation"] = "append" }, 0, null, null);
         TableChange change = TableChange.Snapshot(snapshot, m);
-        Assert.Equal([new RefRequirement("main", 3)], change.Requirements);
+        // Every ref as seen (decision D4; Java asserts the branch alone): a concurrent commit to another branch, which moves
+        // the table's last sequence number past this snapshot's, is a lost race (409) to make again.
+        Assert.Equal([new RefRequirement("ahead", 5), new RefRequirement("dev", 4), new RefRequirement("main", 3), new RefRequirement("t", 1)], change.Requirements);
         // Java re-sends main's retention with the snapshot (probe: "min-snapshots-to-keep":3); a catalog sets the ref as sent.
         Assert.EndsWith("""{"action":"set-snapshot-ref","ref-name":"main","snapshot-id":6,"type":"branch","min-snapshots-to-keep":3}]""", Updates(change, m));
         var (json, after) = Commit(change, retained);

@@ -117,6 +117,40 @@ public class IcebergBranchTagTests
 
     private static string Dash<T>(T? value) where T : struct => value?.ToString() ?? "-";
 
+    private sealed record Row(long id, string p);
+
+    private static string[] SparkRows(Warehouse wh, string table) => wh.Spark($"Q:SELECT concat_ws('|', CAST(id AS STRING), p) FROM {table} ORDER BY id")[0];
+
+    [IcebergSparkFact]
+    public void Writes_deletes_updates_and_merges_to_a_branch_commit_what_Sparks_commit()
+    {
+        using var wh = new Warehouse();
+        wh.Spark([.. Twins("w",
+            "CREATE TABLE {t} (id bigint, p string) USING iceberg PARTITIONED BY (p) TBLPROPERTIES ('format-version'='2')",
+            "INSERT INTO {t} VALUES (1, 'x'), (2, 'y')", "ALTER TABLE {t} CREATE BRANCH dev")]);
+        wh.Spark("INSERT INTO local.db.w_spark.branch_dev VALUES (3, 'x')", "DELETE FROM local.db.w_spark.branch_dev WHERE id = 1",
+            "UPDATE local.db.w_spark.branch_dev SET p = 'z' WHERE id = 2",
+            "CREATE TEMPORARY VIEW src AS SELECT * FROM VALUES (3L, 'q'), (4L, 'x') AS s(id, p)",
+            "MERGE INTO local.db.w_spark.branch_dev t USING src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *");
+        string t = wh.Table("w_ours");
+        using (DataFrame rows = DataFrame.From<Row>([new(3, "x")])) rows.WriteIceberg(t, branch: "dev");
+        Polars.CSharp.Iceberg.Delete(t, Polars.CSharp.Polars.Col("id") == 1L, branch: "dev");
+        Polars.CSharp.Iceberg.Update(t, Polars.CSharp.Polars.Col("id") == 2L, new Dictionary<string, Expr> { ["p"] = Polars.CSharp.Polars.Lit("z") }, branch: "dev");
+        using (DataFrame source = DataFrame.From<Row>([new(3, "q"), new(4, "x")]))
+            source.MergeIceberg(t, ["id"], branch: "dev").WhenMatchedUpdate().WhenNotMatchedInsert().Execute();
+
+        Assert.Equal(Shape(wh.Table("w_spark")), Shape(t));
+        string[] dev = ["2|z", "3|q", "4|x"], main = ["1|x", "2|y"];
+        Assert.Equal(dev, SparkRows(wh, "local.db.w_ours.branch_dev"));
+        Assert.Equal(main, SparkRows(wh, "local.db.w_ours"));
+        // Each engine goes on from the other's branch: Spark appends to ours, we to Spark's.
+        wh.Spark("INSERT INTO local.db.w_ours.branch_dev VALUES (5, 'x')");
+        using (DataFrame rows = DataFrame.From<Row>([new(5, "x")])) rows.WriteIceberg(wh.Table("w_spark"), branch: "dev");
+        Assert.Equal(Shape(wh.Table("w_spark")), Shape(t));
+        using DataFrame read = DataFrame.ReadIceberg(wh.Table("w_spark"), reference: "dev");
+        Assert.Equal(4, read.Height);
+    }
+
     [IcebergSparkFact]
     public void A_branch_of_a_table_without_a_snapshot_starts_at_an_empty_one_as_Sparks_does()
     {
@@ -152,6 +186,8 @@ public class IcebergBranchTagTests
 public class IcebergRestBranchTagTests(IcebergRestFixture rest) : IClassFixture<IcebergRestFixture>
 {
     private sealed record Row(long id, string part);
+
+    private sealed record Wider(long id, string part, string extra);
 
     [Fact]
     public async Task Refs_are_changed_through_the_catalog()
@@ -199,5 +235,21 @@ public class IcebergRestBranchTagTests(IcebergRestFixture rest) : IClassFixture<
             Assert.Equal([3, null, 4], refs["min_snapshots_to_keep"].ToArray<int?>());
             Assert.Equal([null, null, 21_600_000L], refs["max_snapshot_age_in_ms"].ToArray<long?>());
         }
+
+        // Writes to a branch through the catalog: x moves, main stays; a tag is no branch.
+        using (DataFrame rows = DataFrame.From<Row>([new(5, "e")])) catalog.WriteTable([ns], "t", rows, branch: "x");
+        catalog.Delete([ns], "t", Polars.CSharp.Polars.Col("id") == 1L, branch: "x");
+        catalog.Update([ns], "t", Polars.CSharp.Polars.Col("id") == 2L, new Dictionary<string, Expr> { ["part"] = Polars.CSharp.Polars.Lit("z") }, branch: "x");
+        using (DataFrame source = DataFrame.From<Row>([new(5, "f"), new(6, "g")]))
+            await catalog.MergeTable([ns], "t", source, ["id"], branch: "x").WhenMatchedUpdate().WhenNotMatchedInsert().ExecuteAsync();
+        using (DataFrame x = catalog.ReadTable([ns], "t", reference: "x"))
+        {
+            Assert.Equal([2L, 5, 6], x["id"].ToArray<long>().Order());
+            Assert.Equal(["f", "g", "z"], x["part"].ToArray<string>().Order());
+        }
+        using (DataFrame main = catalog.ReadTable([ns], "t")) Assert.Equal(3, main.Height);
+        // Refused before the rows are looked at (these the table would refuse for their columns).
+        using (DataFrame rows = DataFrame.From<Wider>([new(7, "h", "x")]))
+            Assert.Contains("'v1' is a tag", Assert.Throws<IcebergException>(() => catalog.WriteTable([ns], "t", rows, branch: "v1")).Message);
     }
 }

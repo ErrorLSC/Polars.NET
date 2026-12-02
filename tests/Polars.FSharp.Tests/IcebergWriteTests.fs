@@ -520,3 +520,26 @@ let ``Branches and tags name snapshots, reads follow them, and a rollback moves 
     Assert.Equal(604800000L, (update commit "set-snapshot-ref").GetProperty("max-ref-age-ms").GetInt64())
     use catalogRefs = catalog.Refs([| "ns" |], "t")
     Assert.Equal(5L, catalogRefs.Height)
+
+[<Fact>]
+let ``Writes, deletes, updates and merges go to the branch they name and main stays`` () =
+    use dir = new TempDirectory("iceberg-fs-branch-")
+    let table = dir.Path
+    use rows = frame [ reading 1L "eu"; reading 2L "us" ]
+    rows.WriteIceberg(table)
+    Iceberg.CreateBranch(table, "dev")
+    let before = Iceberg.Detail table
+
+    use more = frame [ reading 3L "eu" ]
+    more.WriteIceberg(table, branch = "dev")
+    Iceberg.Delete(table, pl.col "Id" .== pl.lit 1L, branch = "dev")
+    Iceberg.Update(table, Map [ "Region", pl.lit "ap" ], predicate = (pl.col "Id" .== pl.lit 2L), branch = "dev")
+    use source = frame [ reading 3L "sa"; reading 4L "af" ]
+    source.MergeIceberg(table, [ "Id" ], branch = "dev").WhenMatchedUpdate().WhenNotMatchedInsert().Execute()
+    Iceberg.DeleteAsync(table, pl.col "Id" .== pl.lit 4L, branch = "dev").GetAwaiter().GetResult()
+
+    use dev = DataFrame.ReadIceberg(table, reference = "dev")
+    Assert.Equal<(int64 * string) list>([ 2L, "ap"; 3L, "sa" ], dev.ToRecords<Reading>() |> Seq.map (fun r -> r.Id, r.Region) |> Seq.sort |> List.ofSeq)
+    Assert.Equal<(int64 * string) list>([ 1L, "eu"; 2L, "us" ], rowsOf table)
+    Assert.Equal(before.CurrentSnapshotId, (Iceberg.Detail table).CurrentSnapshotId)
+    Assert.Throws<IcebergException>(fun () -> more.WriteIceberg(table, branch = "nope")) |> ignore

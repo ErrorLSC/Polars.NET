@@ -5,7 +5,7 @@
 **Polars.NET reads and writes Iceberg tables in managed code** (the Seseragi kernel), with no JVM and no Python: it plans each scan from the metadata and manifests, reads the data files with its own Parquet and Avro readers, and writes data files, manifests and metadata itself. Its behaviour is checked against Apache Spark 4.1 with Iceberg 1.12 and against pyiceberg 0.12 in both directions: tables either one writes, the other reads and writes. Tables are read from a path (as Iceberg's Hadoop tables keep them) or through a catalog that serves the [Iceberg REST catalog API](#_10-rest-catalogs).
 
 * **Reading** (format versions 1 to 3): Parquet and Avro data files (a table may have both), columns matched by field id (through the table's name mapping for files written without ids), schema evolution, position deletes, deletion vectors and equality deletes applied (a key below a struct is null where the struct is, as the spec says), a column a file lacks read as its initial default.
-* **Writing** (format version 2): appends, overwrites (whole table, by a predicate, by partition), deletes, updates and merges (copy-on-write, or merge-on-read with position delete files), each one snapshot, with the partition transforms of the spec and the column metrics readers prune by; schema, partition spec and property changes (`ALTER TABLE`), and writes and merges that evolve the schema.
+* **Writing** (format version 2): appends, overwrites (whole table, by a predicate, by partition), deletes, updates and merges (copy-on-write, or merge-on-read with position delete files), each one snapshot, with the partition transforms of the spec and the column metrics readers prune by; schema, partition spec and property changes (`ALTER TABLE`), and writes and merges that evolve the schema; branches and tags (made, moved, dropped, rollbacks), and writes to a branch.
 
 ---
 
@@ -208,6 +208,81 @@ let main = DataFrame.ReadIceberg("./lake/readings", reference = "main")
 ```
 
 :::
+
+### Branches & tags
+
+A **tag** names one snapshot, which expiry then keeps: a release, an audited state. A **branch** names a line of snapshots that writes move on their own, while the table's current snapshot (its `main` branch) stays: changes staged on `dev` and checked before they reach `main`. Both are refs of the table's metadata, read and written by Spark and every Iceberg reader. They are changed as Spark's `ALTER TABLE … BRANCH|TAG` statements and snapshot procedures change them, by `IcebergChange` (in `Iceberg.AlterTable`, with any other changes, in one commit) or by their single-change forms (`Iceberg.CreateBranch`, …, and the same on a REST catalog's tables):
+
+| Change | Spark |
+| --- | --- |
+| `CreateBranch(name, snapshotId, maxRefAge, minSnapshotsToKeep, maxSnapshotAge, ifNotExists)` | `CREATE BRANCH … AS OF VERSION … RETAIN … WITH SNAPSHOT RETENTION …` |
+| `CreateTag(name, snapshotId, maxRefAge, ifNotExists)` | `CREATE TAG … AS OF VERSION … RETAIN …` |
+| `ReplaceBranch(name, snapshotId, …, orCreate)`, `ReplaceTag(name, snapshotId, maxRefAge, orCreate)` | `[CREATE OR] REPLACE BRANCH` / `TAG` |
+| `DropBranch(name, ifExists)`, `DropTag(name, ifExists)` | `DROP BRANCH` / `TAG` |
+| `RenameBranch(name, newName)`, `SetRetention(name, …)` | Iceberg's `renameBranch`, `setMaxRefAgeMs`, … (no SQL) |
+| `FastForward(branch, to)` | `CALL system.fast_forward` |
+| `RollbackTo(snapshotId)`, `RollbackTo(asOf)` | `CALL system.rollback_to_snapshot` / `rollback_to_timestamp` |
+| `SetCurrentSnapshot(snapshotId)`, `SetCurrentSnapshot(reference)` | `CALL system.set_current_snapshot` |
+
+* A ref is made at a snapshot the table keeps, the current one when none is given. A branch made on a table without a snapshot starts at an empty one (as Spark makes it); a tag needs a snapshot. Branches and tags share their names, which compare with regard to case; `main` is never dropped or renamed.
+* Retention says what expiry keeps (see [Table Maintenance](#_7-table-maintenance)): `maxRefAge` how long the ref is kept once it stops moving, `minSnapshotsToKeep` and `maxSnapshotAge` how many and how old of a branch's snapshots. A replace keeps what it is not given. A tag keeps its one snapshot, so only its `maxRefAge` is set.
+* `FastForward` moves a branch only forward (its snapshot an ancestor of the other's), so no write on it is lost; `ReplaceBranch` moves it anywhere. `RollbackTo` makes an ancestor of the current snapshot current (by its id, or the newest made before a time); `SetCurrentSnapshot` any snapshot, one a rollback left too. Every change of `main` is logged in the table's history.
+* `Iceberg.Refs` lists the refs as Spark's `refs` metadata table does, `Iceberg.History` the snapshot log as its `history` table (`is_current_ancestor` false for a snapshot a rollback left).
+
+**Writes to a branch.** `WriteIceberg`, `SinkIceberg`, `Iceberg.Delete`, `Iceberg.Update`, `MergeIceberg` and `Iceberg.Table<TRow>` take a `branch` (and so do a REST catalog's): the change reads the branch's snapshot, by the table's current schema, as Spark reads a branch, and commits its snapshot to the branch alone; `main` and the history stay. The branch must exist and be a branch: a write to a tag, or to a branch that is not there, is refused before a row is written (a table is made on `main`). A change another writer beat is made again on the branch as it is then (a write to `main` meanwhile does not conflict). A schema change is the table's, wherever it is made.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+using static Polars.CSharp.Polars;
+
+string table = "./lake/readings";
+Iceberg.CreateTag(table, "v1", maxRefAge: TimeSpan.FromDays(365));
+Iceberg.CreateBranch(table, "dev", minSnapshotsToKeep: 5);
+
+// Staged on dev: main does not see them.
+using DataFrame fixes = DataFrame.From<Reading>([new(42, "eu", 17.5)]);
+fixes.MergeIceberg(table, ["Id"], branch: "dev").WhenMatchedUpdate().WhenNotMatchedInsert().Execute();
+Iceberg.Delete(table, Col("Value") < 0, branch: "dev");
+using DataFrame staged = DataFrame.ReadIceberg(table, reference: "dev");
+
+// Published: main moves forward to dev's snapshot.
+Iceberg.FastForward(table, "main", "dev");
+using DataFrame refs = Iceberg.Refs(table);
+
+// Undone: back to the tagged state.
+Iceberg.SetCurrentSnapshot(table, "v1");
+
+record Reading(long Id, string Region, double Value);
+```
+
+```fsharp [F# (Pipeline)]
+open System
+open Polars.FSharp
+
+type Reading = { Id: int64; Region: string; Value: float }
+
+let table = "./lake/readings"
+Iceberg.CreateTag(table, "v1", maxRefAge = TimeSpan.FromDays 365.0)
+Iceberg.CreateBranch(table, "dev", minSnapshotsToKeep = 5)
+
+// Staged on dev: main does not see them.
+let fixes = DataFrame.ofRecords [ { Id = 42L; Region = "eu"; Value = 17.5 } ]
+fixes.MergeIceberg(table, [ "Id" ], branch = "dev").WhenMatchedUpdate().WhenNotMatchedInsert().Execute()
+Iceberg.Delete(table, pl.col "Value" .< pl.lit 0.0, branch = "dev")
+let staged = DataFrame.ReadIceberg(table, reference = "dev")
+
+// Published: main moves forward to dev's snapshot.
+Iceberg.FastForward(table, "main", "dev")
+
+// Undone: back to the tagged state.
+Iceberg.SetCurrentSnapshot(table, "v1")
+```
+
+:::
+
+Not offered: Spark's `cherrypick_snapshot`, write-audit-publish (`write.wap.enabled`, `spark.wap.id`), and compaction or expiry of one branch alone.
 
 ---
 
@@ -586,7 +661,7 @@ A compaction (`RewriteDataFiles`) is made again when another writer removed a fi
 
 ## 9. Asynchronous operations
 
-The writes, deletes, updates and merges have asynchronous forms (`WriteIcebergAsync`, `SinkIcebergAsync`, `Iceberg.DeleteAsync`, `Iceberg.UpdateAsync`, a merge builder's `ExecuteAsync`, `Iceberg.CreateTableAsync`, `Iceberg.ExpireSnapshotsAsync`, `Iceberg.FindOrphanFilesAsync`, `Iceberg.RemoveOrphanFilesAsync`, `Iceberg.RewriteDataFilesAsync`, `Iceberg.RewriteManifestsAsync`, `Iceberg.AlterTableAsync` and the single-change forms, `Iceberg.SetSortOrderAsync` among them), as do the reads of the metadata (`Iceberg.DetailAsync`, `Iceberg.SnapshotsAsync`, `LazyFrame.ScanIcebergAsync`, which make the frame) and every operation of a REST catalog (`ListNamespacesAsync`, `CreateTableAsync`, `ScanTableAsync`, `WriteTableAsync`, `DeleteAsync`, ...). They return a `Task` (F#: `Task`, with an optional `cancellationToken`).
+The writes, deletes, updates and merges have asynchronous forms (`WriteIcebergAsync`, `SinkIcebergAsync`, `Iceberg.DeleteAsync`, `Iceberg.UpdateAsync`, a merge builder's `ExecuteAsync`, `Iceberg.CreateTableAsync`, `Iceberg.ExpireSnapshotsAsync`, `Iceberg.FindOrphanFilesAsync`, `Iceberg.RemoveOrphanFilesAsync`, `Iceberg.RewriteDataFilesAsync`, `Iceberg.RewriteManifestsAsync`, `Iceberg.AlterTableAsync` and the single-change forms, `Iceberg.SetSortOrderAsync` and `Iceberg.CreateBranchAsync` among them), as do the reads of the metadata (`Iceberg.DetailAsync`, `Iceberg.SnapshotsAsync`, `Iceberg.RefsAsync`, `Iceberg.HistoryAsync`, `LazyFrame.ScanIcebergAsync`, which make the frame) and every operation of a REST catalog (`ListNamespacesAsync`, `CreateTableAsync`, `ScanTableAsync`, `WriteTableAsync`, `DeleteAsync`, ...). They return a `Task` (F#: `Task`, with an optional `cancellationToken`).
 
 An asynchronous operation awaits the metadata, the catalog, the uploads and the commit, and runs the engine's part (the queries that compute the rows and stream them into data files, and the position delete files it writes) on a thread of its own: the calling thread is free while it runs. A cancellation is honoured until the commit is sent: the engine stops at its next batch and the files written are deleted, so the table is left as it was. A write that would have made a table makes none, as Spark's `CREATE TABLE AS SELECT` that fails: a table at a path is made by the commit of its first rows (its first metadata file holds their snapshot), one in a REST catalog is staged and made by that commit (a catalog that makes it at once drops it again). Once sent, a commit is not cancelled.
 
@@ -685,4 +760,4 @@ let snapshots = catalog.Snapshots([| "sensors" |], "readings")
 
 :::
 
-Writes to a catalog's tables take the same save modes, `overwriteWhere` and partitioning as writes at a path. The files go to the table's locations (`write.data.path`, `write.metadata.path`, the object-storage layout), and the snapshot is committed through the catalog, requiring the table and its `main` branch to be as the write found them. A commit another writer beat is made again on the table as it is then. A table the catalog lacks is staged and made by the commit of the rows, so it exists with its rows or not at all. A commit the catalog answered with a server error (or did not answer) may have taken: the files are kept, and the exception says so. `CreateTable`, `DropTable` (with `purge` to delete the files too), `RenameTable`, `RegisterTable`, `ListTables`, `TableExists` and `Detail` manage the catalog's tables, and `ListNamespaces`, `NamespaceProperties`, `UpdateNamespaceProperties` and `DropNamespace` its namespaces.
+Writes to a catalog's tables take the same save modes, `overwriteWhere` and partitioning as writes at a path. The files go to the table's locations (`write.data.path`, `write.metadata.path`, the object-storage layout), and the snapshot is committed through the catalog, requiring the table and its branches and tags to be as the write found them. A commit another writer beat is made again on the table as it is then. A table the catalog lacks is staged and made by the commit of the rows, so it exists with its rows or not at all. A commit the catalog answered with a server error (or did not answer) may have taken: the files are kept, and the exception says so. `CreateTable`, `DropTable` (with `purge` to delete the files too), `RenameTable`, `RegisterTable`, `ListTables`, `TableExists` and `Detail` manage the catalog's tables, and `ListNamespaces`, `NamespaceProperties`, `UpdateNamespaceProperties` and `DropNamespace` its namespaces.

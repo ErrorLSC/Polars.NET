@@ -32,13 +32,14 @@ internal static class IcebergUpdate
 
     /// <inheritdoc cref="Update"/>
     /// <remarks>The engine's part (rows found, files written) runs as <see cref="EngineWork"/>; the commit is awaited.</remarks>
+    /// <param name="branch">The branch whose rows are updated.</param>
     public static async ValueTask<Snapshot?> UpdateAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, IReadOnlyList<MergeAssignment> set,
-        bool async, CancellationToken cancellationToken)
+        bool async, CancellationToken cancellationToken, string branch = "main")
     {
         for (int attempt = 1; ; attempt++)
         {
             TableMetadata m = target.Metadata;
-            if (m.CurrentSnapshot is not { } snapshot) return null;
+            if (Kaminari.Seseragi.Lakehouse.Iceberg.Writing.SnapshotProducer.Head(m, branch, target.Name) is not { } snapshot) return null;
             Check(m.CurrentSchema, set, t.Location);
             TableLocations locations = TableLocations.Of(m);
             IWritableFileSystem store = t.Files(locations);
@@ -71,7 +72,7 @@ internal static class IcebergUpdate
             // when no row matches.
             SnapshotOperation? Plan(CancellationToken token)
             {
-                var scans = new PlannedScans(t, m, snapshot);
+                var scans = new PlannedScans(t, m, snapshot, branch);
                 if (!IcebergRowLevel.MergeOnRead(m, t.Location, "update"))
                 {
                     // Every file holding a matching row, written again: its rows, those matching updated.
@@ -84,6 +85,7 @@ internal static class IcebergUpdate
                     return new OverwriteFiles
                     {
                         Added = written, Removed = files, BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = found.Pushed, Isolation = isolation,
+                        Branch = branch,
                     };
                 }
 
@@ -109,7 +111,7 @@ internal static class IcebergUpdate
                 {
                     AddedRows = updated, AddedDeletes = deletes, RemovedDeletes = merged,
                     ReferencedDataFiles = positions.Keys.ToHashSet(StringComparer.Ordinal), Command = RowLevelCommand.Update,
-                    BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation,
+                    BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation, Branch = branch,
                 };
             }
         }

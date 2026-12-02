@@ -25,21 +25,21 @@ public partial class DataFrame : IDisposable, IEnumerable<Series>, IPolarsDataFr
     /// <inheritdoc cref="LazyFrame.SinkIceberg"/>
     public void WriteIceberg(string location, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
         IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
-        bool canEvolve = false, CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(WriteIcebergCore(location, mode, overwriteWhere, partitionBy, properties, canEvolve, cloudOptions, async: false, default));
+        bool canEvolve = false, string? branch = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(WriteIcebergCore(location, mode, overwriteWhere, partitionBy, properties, canEvolve, branch, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="WriteIceberg(string, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, bool, CloudOptions?)"/>
+    /// <inheritdoc cref="WriteIceberg(string, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, bool, string?, CloudOptions?)"/>
     public Task WriteIcebergAsync(string location, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
         IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
-        bool canEvolve = false, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
-        WriteIcebergCore(location, mode, overwriteWhere, partitionBy, properties, canEvolve, cloudOptions, async: true, cancellationToken).AsTask();
+        bool canEvolve = false, string? branch = null, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        WriteIcebergCore(location, mode, overwriteWhere, partitionBy, properties, canEvolve, branch, cloudOptions, async: true, cancellationToken).AsTask();
 
     internal async ValueTask WriteIcebergCore(string location, IcebergSaveMode mode, Expr? overwriteWhere,
-        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, bool canEvolve, CloudOptions? cloudOptions, bool async,
-        CancellationToken cancellationToken)
+        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, bool canEvolve, string? branch, CloudOptions? cloudOptions,
+        bool async, CancellationToken cancellationToken)
     {
         using LazyFrame lf = Lazy();
-        await lf.SinkIcebergCore(location, mode, overwriteWhere, partitionBy, properties, canEvolve, cloudOptions, async,
+        await lf.SinkIcebergCore(location, mode, overwriteWhere, partitionBy, properties, canEvolve, branch, cloudOptions, async,
             cancellationToken).ConfigureAwait(false);
     }
 }

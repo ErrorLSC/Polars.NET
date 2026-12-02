@@ -360,16 +360,17 @@ public sealed partial class IcebergRestCatalog(string uri, IcebergRestCredential
     /// <param name="partitionBy">The partition fields of a table this write creates; for one that is there, its own (or null).</param>
     /// <param name="properties">The properties of a table this write creates.</param>
     /// <param name="canEvolve">Whether rows of another shape evolve the table's schema: it adds the columns the rows have and the table lacks (optional, at the end of the table or of their struct) and widens the columns the rows hold wider values of (int to long, float to double, a decimal's precision) in the same commit as the rows; false refuses such rows. Columns the rows lack are written null either way.</param>
+    /// <param name="branch">The branch written to (null: <c>main</c>), as <see cref="LazyFrame.SinkIceberg"/>'s.</param>
     /// <param name="cloudOptions">Storage settings under the catalog's.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is there (ErrorIfExists), the rows do
     /// not fit it, or the commit failed.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Catalog.CatalogException">The catalog refused it otherwise or could not be reached.</exception>
     public void SinkTable(string[] ns, string table, LazyFrame rows, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
         IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
-        bool canEvolve = false, CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(SinkTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, canEvolve, cloudOptions, async: false, default));
+        bool canEvolve = false, string? branch = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(SinkTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, canEvolve, branch, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="SinkTable(string[], string, LazyFrame, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, bool, CloudOptions?)"/>
+    /// <inheritdoc cref="SinkTable(string[], string, LazyFrame, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, bool, string?, CloudOptions?)"/>
     /// <param name="ns">The table's namespace.</param>
     /// <param name="table">The table's name.</param>
     /// <param name="rows">The rows.</param>
@@ -378,45 +379,46 @@ public sealed partial class IcebergRestCatalog(string uri, IcebergRestCredential
     /// <param name="partitionBy">The partition fields of a table this write creates; for one that is there, its own (or null).</param>
     /// <param name="properties">The properties of a table this write creates.</param>
     /// <param name="canEvolve">Whether rows of another shape evolve the table's schema: it adds the columns the rows have and the table lacks (optional, at the end of the table or of their struct) and widens the columns the rows hold wider values of (int to long, float to double, a decimal's precision) in the same commit as the rows; false refuses such rows. Columns the rows lack are written null either way.</param>
+    /// <param name="branch">The branch written to (null: <c>main</c>), as <see cref="LazyFrame.SinkIceberg"/>'s.</param>
     /// <param name="cloudOptions">Storage settings under the catalog's.</param>
     /// <param name="cancellationToken">Cancels the operation until its request (or commit) is sent; a commit sent is not cancelled.</param>
     public Task SinkTableAsync(string[] ns, string table, LazyFrame rows, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
         IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
-        bool canEvolve = false, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
-        SinkTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, canEvolve, cloudOptions, async: true, cancellationToken).AsTask();
+        bool canEvolve = false, string? branch = null, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        SinkTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, canEvolve, branch, cloudOptions, async: true, cancellationToken).AsTask();
 
     internal async ValueTask SinkTableCore(string[] ns, string table, LazyFrame rows, IcebergSaveMode mode, Expr? overwriteWhere,
-        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, bool canEvolve, CloudOptions? cloudOptions, bool async,
-        CancellationToken cancellationToken)
+        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, bool canEvolve, string? branch, CloudOptions? cloudOptions,
+        bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(rows);
         IcebergPartitionField[] fields = [.. partitionBy ?? []];
         await _handle.WriteAsync(ns, table, rows.CloneHandle(), LazyFrame.KernelMode(mode), overwriteWhere?.CloneHandle(),
             [.. fields.Select(static f => f.Column)],
             [.. fields.Select(Iceberg.TransformText)], [.. fields.Select(static f => f.Name)], properties, canEvolve, CloudOptions.ToCloudArgs(cloudOptions),
-                async, cancellationToken).ConfigureAwait(false);
+                async, cancellationToken, branch).ConfigureAwait(false);
     }
 
     /// <summary>Writes the frame's rows to a table of the catalog, as <see cref="SinkTable"/> writes them.</summary>
     /// <inheritdoc cref="SinkTable"/>
     public void WriteTable(string[] ns, string table, DataFrame rows, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
         IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
-        bool canEvolve = false, CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(WriteTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, canEvolve, cloudOptions, async: false, default));
+        bool canEvolve = false, string? branch = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(WriteTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, canEvolve, branch, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="WriteTable(string[], string, DataFrame, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, bool, CloudOptions?)"/>
+    /// <inheritdoc cref="WriteTable(string[], string, DataFrame, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, bool, string?, CloudOptions?)"/>
     public Task WriteTableAsync(string[] ns, string table, DataFrame rows, IcebergSaveMode mode = IcebergSaveMode.Append,
         Expr? overwriteWhere = null, IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
-        bool canEvolve = false, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
-        WriteTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, canEvolve, cloudOptions, async: true, cancellationToken).AsTask();
+        bool canEvolve = false, string? branch = null, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        WriteTableCore(ns, table, rows, mode, overwriteWhere, partitionBy, properties, canEvolve, branch, cloudOptions, async: true, cancellationToken).AsTask();
 
     internal async ValueTask WriteTableCore(string[] ns, string table, DataFrame rows, IcebergSaveMode mode, Expr? overwriteWhere,
-        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, bool canEvolve, CloudOptions? cloudOptions, bool async,
-        CancellationToken cancellationToken)
+        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, bool canEvolve, string? branch, CloudOptions? cloudOptions,
+        bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(rows);
         using LazyFrame lf = rows.Lazy();
-        await SinkTableCore(ns, table, lf, mode, overwriteWhere, partitionBy, properties, canEvolve, cloudOptions, async,
+        await SinkTableCore(ns, table, lf, mode, overwriteWhere, partitionBy, properties, canEvolve, branch, cloudOptions, async,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -427,59 +429,61 @@ public sealed partial class IcebergRestCatalog(string uri, IcebergRestCredential
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The commit failed.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Catalog.CatalogException">The catalog refused it otherwise or could not be reached.</exception>
-    public void Delete(string[] ns, string table, Expr predicate, CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(DeleteCore(ns, table, predicate, cloudOptions, async: false, default));
+    public void Delete(string[] ns, string table, Expr predicate, string? branch = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(DeleteCore(ns, table, predicate, branch, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="Delete(string[], string, Expr, CloudOptions?)"/>
-    public Task DeleteAsync(string[] ns, string table, Expr predicate, CloudOptions? cloudOptions = null,
+    /// <inheritdoc cref="Delete(string[], string, Expr, string?, CloudOptions?)"/>
+    public Task DeleteAsync(string[] ns, string table, Expr predicate, string? branch = null, CloudOptions? cloudOptions = null,
         CancellationToken cancellationToken = default) =>
-        DeleteCore(ns, table, predicate, cloudOptions, async: true, cancellationToken).AsTask();
+        DeleteCore(ns, table, predicate, branch, cloudOptions, async: true, cancellationToken).AsTask();
 
-    internal async ValueTask DeleteCore(string[] ns, string table, Expr predicate, CloudOptions? cloudOptions, bool async,
+    internal async ValueTask DeleteCore(string[] ns, string table, Expr predicate, string? branch, CloudOptions? cloudOptions, bool async,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(predicate);
         await _handle.DeleteAsync(ns, table, predicate.CloneHandle(), CloudOptions.ToCloudArgs(cloudOptions), async,
-            cancellationToken).ConfigureAwait(false);
+            cancellationToken, branch).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Starts a merge of <paramref name="source"/>'s rows into a table of the catalog by <paramref name="mergeKeys"/>, as
     /// <see cref="LazyFrame.MergeIceberg"/> merges into one at a path; <see cref="IcebergMergeBuilder.Execute"/> runs it.
     /// </summary>
-    public IcebergMergeBuilder MergeTable(string[] ns, string table, LazyFrame source, string[] mergeKeys, bool canEvolve = false, CloudOptions? cloudOptions = null)
+    public IcebergMergeBuilder MergeTable(string[] ns, string table, LazyFrame source, string[] mergeKeys, bool canEvolve = false, string? branch = null,
+        CloudOptions? cloudOptions = null)
     {
         ArgumentNullException.ThrowIfNull(source);
-        return new IcebergMergeBuilder(source, mergeKeys, () => ScanTable(ns, table, cloudOptions: cloudOptions),
+        return new IcebergMergeBuilder(source, mergeKeys, () => ScanTable(ns, table, reference: branch, cloudOptions: cloudOptions),
             (rows, keys, clauses, async, cancellationToken) =>
-                _handle.MergeAsync(ns, table, rows.CloneHandle(), keys, clauses, canEvolve, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken));
+                _handle.MergeAsync(ns, table, rows.CloneHandle(), keys, clauses, canEvolve, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken, branch));
     }
 
-    /// <inheritdoc cref="MergeTable(string[], string, LazyFrame, string[], bool, CloudOptions?)"/>
-    public IcebergMergeBuilder MergeTable(string[] ns, string table, DataFrame source, string[] mergeKeys, bool canEvolve = false, CloudOptions? cloudOptions = null)
+    /// <inheritdoc cref="MergeTable(string[], string, LazyFrame, string[], bool, string?, CloudOptions?)"/>
+    public IcebergMergeBuilder MergeTable(string[] ns, string table, DataFrame source, string[] mergeKeys, bool canEvolve = false, string? branch = null,
+        CloudOptions? cloudOptions = null)
     {
         ArgumentNullException.ThrowIfNull(source);
-        return MergeTable(ns, table, source.Lazy(), mergeKeys, canEvolve, cloudOptions);
+        return MergeTable(ns, table, source.Lazy(), mergeKeys, canEvolve, branch, cloudOptions);
     }
 
     /// <summary>Updates the rows of a table of the catalog that a predicate matches, as <see cref="Iceberg.Update"/> updates one at a path.</summary>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">A column set is not the table's, or the commit failed.</exception>
-    public void Update(string[] ns, string table, Expr? predicate, IReadOnlyDictionary<string, Expr> set, CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(UpdateCore(ns, table, predicate, set, cloudOptions, async: false, default));
+    public void Update(string[] ns, string table, Expr? predicate, IReadOnlyDictionary<string, Expr> set, string? branch = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(UpdateCore(ns, table, predicate, set, branch, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="Update(string[], string, Expr?, IReadOnlyDictionary{string, Expr}, CloudOptions?)"/>
-    public Task UpdateAsync(string[] ns, string table, Expr? predicate, IReadOnlyDictionary<string, Expr> set, CloudOptions? cloudOptions = null,
-        CancellationToken cancellationToken = default) =>
-        UpdateCore(ns, table, predicate, set, cloudOptions, async: true, cancellationToken).AsTask();
+    /// <inheritdoc cref="Update(string[], string, Expr?, IReadOnlyDictionary{string, Expr}, string?, CloudOptions?)"/>
+    public Task UpdateAsync(string[] ns, string table, Expr? predicate, IReadOnlyDictionary<string, Expr> set, string? branch = null,
+        CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        UpdateCore(ns, table, predicate, set, branch, cloudOptions, async: true, cancellationToken).AsTask();
 
-    internal async ValueTask UpdateCore(string[] ns, string table, Expr? predicate, IReadOnlyDictionary<string, Expr> set,
+    internal async ValueTask UpdateCore(string[] ns, string table, Expr? predicate, IReadOnlyDictionary<string, Expr> set, string? branch,
         CloudOptions? cloudOptions, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(set);
         if (set.Count == 0) throw new ArgumentException("An update sets at least one column.", nameof(set));
         await _handle.UpdateAsync(ns, table, predicate?.CloneHandle(), [.. set.Keys], [.. set.Values.Select(static v => v.CloneHandle())],
-            CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken).ConfigureAwait(false);
+            CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken, branch).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -864,13 +868,13 @@ public sealed partial class IcebergRestCatalog(string uri, IcebergRestCredential
     /// A table of the catalog, its rows as <typeparamref name="TRow"/>s, for typed operations
     /// (<see cref="IcebergTable{TRow}.Merge"/>). Nothing is read until one runs.
     /// </summary>
-    public IcebergTable<TRow> Table<TRow>(string[] ns, string table, CloudOptions? cloudOptions = null)
+    public IcebergTable<TRow> Table<TRow>(string[] ns, string table, string? branch = null, CloudOptions? cloudOptions = null)
     {
         ArgumentNullException.ThrowIfNull(ns);
         ArgumentNullException.ThrowIfNull(table);
-        return new(new TypedTableTarget(() => ScanTable(ns, table, cloudOptions: cloudOptions), IcebergMerge.SourceSuffix,
+        return new(new TypedTableTarget(() => ScanTable(ns, table, reference: branch, cloudOptions: cloudOptions), IcebergMerge.SourceSuffix,
             (source, keys, clauses, async, cancellationToken) =>
-                _handle.MergeAsync(ns, table, source.CloneHandle(), keys, clauses, false, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken)));
+                _handle.MergeAsync(ns, table, source.CloneHandle(), keys, clauses, false, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken, branch)));
     }
 
     /// <summary>Closes the catalog: later calls throw <see cref="ObjectDisposedException"/>.</summary>

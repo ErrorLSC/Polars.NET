@@ -23,10 +23,14 @@ internal static class CommitValidation
     public static async ValueTask ValidateAsync(IFileSystem files, TableLocations locations, TableMetadata now, SnapshotChange change, IReadOnlyList<ManifestFile> manifests, string name, bool async, CancellationToken cancellationToken)
     {
         if (change.ConflictsWith is null && change.Required is null && change.MustExist is null && change.ConflictsWithDeletes is null) return;
-        // The snapshots committed since the base: the current one's ancestors after it.
+        // The snapshots committed to the change's branch since the base: the branch's snapshot's ancestors after it.
         HashSet<long> newer = [];
-        for (Snapshot? s = now.CurrentSnapshot; s is not null && s.SnapshotId != change.BaseSnapshotId; s = s.ParentSnapshotId is long p ? now.FindSnapshot(p) : null)
+        Snapshot? s = SnapshotProducer.Head(now, change.Branch, name);
+        for (; s is not null && s.SnapshotId != change.BaseSnapshotId; s = s.ParentSnapshotId is long p ? now.FindSnapshot(p) : null)
             newer.Add(s.SnapshotId);
+        // The branch was pointed at a snapshot that does not descend from the one the change read: what changed is not known.
+        if (s is null && change.BaseSnapshotId is long based && now.FindSnapshot(based) is not null)
+            throw new IcebergCommitConflictException($"The branch '{change.Branch}' of the table {name} was moved to a snapshot that does not descend from the one this change read.");
         if (newer.Count == 0) return;
         if (change.MustExist is { Count: > 0 } mustExist)
         {

@@ -138,7 +138,7 @@ internal static class SnapshotProducer
                 if (now.CurrentSchemaId != m.CurrentSchemaId || now.DefaultSpecId != m.DefaultSpecId)
                     throw new IcebergException($"The table {name} changed its schema or partitioning while this write ran; write again.");
                 long sequence = now.LastSequenceNumber + 1;
-                Snapshot? parent = now.CurrentSnapshot;
+                Snapshot? parent = Head(now, change.Branch, name);
                 if (parent is not null && parent.ManifestList is null)
                     throw new IcebergException($"The current snapshot of the table {name} lists its manifests inline (format version 1); it cannot be written to.");
                 IReadOnlyList<ManifestFile> manifests = parent?.ManifestList is { } list ? await ManifestReader.ReadListAsync(files, locations.Relative(list), async, cancellationToken).ConfigureAwait(false) : [];
@@ -194,9 +194,9 @@ internal static class SnapshotProducer
                     schema.SchemaId, null, null);
                 cancellationToken.ThrowIfCancellationRequested();
                 TableChange commit = change.SchemaChange is { } evolve
-                    ? new TableChange([.. evolve.Updates, new TableUpdate.AddSnapshot(snapshot), TableChange.Moved(now, "main", snapshotId)],
-                        [.. evolve.Requirements, new RefRequirement("main", parent?.SnapshotId)])
-                    : TableChange.Snapshot(snapshot, now);
+                    ? new TableChange([.. evolve.Updates, new TableUpdate.AddSnapshot(snapshot), TableChange.Moved(now, change.Branch, snapshotId)],
+                        [.. evolve.Requirements, .. TableChange.RefsAsSeen(now, change.Branch)])
+                    : TableChange.Snapshot(snapshot, now, change.Branch);
                 if (await target.TryCommitAsync(commit, async).ConfigureAwait(false)) return snapshot;
                 // Another writer committed first: this attempt's list and rewritten manifests are not the table's.
                 foreach (string file in attemptFiles) await files.DeleteAsync(file, async, CancellationToken.None).ConfigureAwait(false);
@@ -240,6 +240,21 @@ internal static class SnapshotProducer
             existing.Count == 0 ? sequence : existing.Min(static f => f.DataSequenceNumber), snapshotId,
             0, existing.Count, gone.Count, 0, existing.Sum(static f => f.RecordCount), gone.Sum(static f => f.RecordCount),
             PartitionSummaries.Of(spec, m.CurrentSchema, live), null);
+    }
+
+    /// <summary>
+    /// The snapshot of <paramref name="branch"/>, which a snapshot committed to it descends from: <c>main</c>'s the current
+    /// one (null: the table has none); another branch's must exist and be a branch.
+    /// </summary>
+    /// <exception cref="IcebergException">The table has no such branch, or it is a tag.</exception>
+    internal static Snapshot? Head(TableMetadata m, string branch, string name)
+    {
+        if (branch == "main") return m.CurrentSnapshot;
+        if (!m.Refs.TryGetValue(branch, out SnapshotRef? r))
+            throw new IcebergException($"The table {name} has no branch '{branch}' to write to: make it first (Iceberg.CreateBranch).");
+        if (r.IsTag) throw new IcebergException($"'{branch}' is a tag of the table {name}, not a branch: a tag names one snapshot, and nothing is written to it.");
+        return m.FindSnapshot(r.SnapshotId)
+               ?? throw new IcebergException($"The branch '{branch}' of the table {name} names snapshot {r.SnapshotId}, which the table does not keep.");
     }
 
     /// <summary>A snapshot id none of the table's snapshots has: random, positive.</summary>
@@ -325,4 +340,10 @@ internal sealed record SnapshotChange
 
     /// <summary>Whether the summary says the partitions of the files added were replaced (<c>replace-partitions</c>).</summary>
     public bool ReplacePartitions { get; init; }
+
+    /// <summary>
+    /// The branch the snapshot is committed to (its parent the branch's snapshot; <c>main</c>'s makes it the table's
+    /// current one); a branch other than <c>main</c> exists already.
+    /// </summary>
+    public string Branch { get; init; } = "main";
 }

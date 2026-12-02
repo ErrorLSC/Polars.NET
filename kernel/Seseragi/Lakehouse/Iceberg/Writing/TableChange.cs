@@ -92,13 +92,24 @@ internal sealed record TableChange(IReadOnlyList<TableUpdate> Updates, IReadOnly
 {
     /// <summary>
     /// A new snapshot made <paramref name="branch"/>'s (its retention as <paramref name="m"/> has it; a branch it lacks made),
-    /// required to be made on the snapshot of the branch the snapshot names as its parent.
+    /// required to be made on <paramref name="m"/>'s refs as they are (<see cref="RefsAsSeen"/>).
     /// </summary>
     /// <param name="snapshot">The snapshot.</param>
     /// <param name="m">The metadata the snapshot was made on.</param>
     /// <param name="branch">The branch.</param>
     public static TableChange Snapshot(Snapshot snapshot, TableMetadata m, string branch = "main") =>
-        new([new TableUpdate.AddSnapshot(snapshot), Moved(m, branch, snapshot.SnapshotId)], [new RefRequirement(branch, snapshot.ParentSnapshotId)]);
+        new([new TableUpdate.AddSnapshot(snapshot), Moved(m, branch, snapshot.SnapshotId)], RefsAsSeen(m, branch));
+
+    /// <summary>
+    /// Every ref of <paramref name="m"/> at its snapshot (sorted by name), and <paramref name="branch"/> missing when the
+    /// table lacks it: a commit made on <paramref name="m"/> requires them so (a concurrent commit to any ref, which moves
+    /// the table's sequence number on, is another writer's first).
+    /// </summary>
+    public static List<RefRequirement> RefsAsSeen(TableMetadata m, string branch) =>
+    [
+        .. m.Refs.Values.OrderBy(static r => r.Name, StringComparer.Ordinal).Select(static r => new RefRequirement(r.Name, r.SnapshotId)),
+        .. m.Refs.ContainsKey(branch) ? (RefRequirement[])[] : [new RefRequirement(branch, null)],
+    ];
 
     /// <summary><paramref name="branch"/> of <paramref name="m"/> moved to <paramref name="snapshotId"/> (its retention kept), or made there.</summary>
     public static TableUpdate.SetRef Moved(TableMetadata m, string branch, long snapshotId) =>

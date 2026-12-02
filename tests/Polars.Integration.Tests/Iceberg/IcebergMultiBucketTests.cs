@@ -80,10 +80,10 @@ public class IcebergMultiBucketTests(MinioFixture minio) : IClassFixture<MinioFi
         }, cloudOptions: Options());
 
         using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x"), new(2, "b", "x"), new(3, "c", "y")])) rows.WriteIceberg(location, cloudOptions: Options());
-        IcebergTables.Delete(location, Col("id") == 2L, Options());
+        IcebergTables.Delete(location, Col("id") == 2L, cloudOptions: Options());
         using (DataFrame rows = DataFrame.From<Row>([new(3, "C", "y"), new(4, "d", "z")])) rows.MergeIceberg(location, ["id"], cloudOptions: Options()).Execute();
         // Deleted again by position: the delete file of the earlier delete is read from the other bucket and merged.
-        IcebergTables.Delete(location, Col("id") == 1L, Options());
+        IcebergTables.Delete(location, Col("id") == 1L, cloudOptions: Options());
 
         string[] expected = ["3|C|y", "4|d|z"];
         Assert.Equal(expected, Ours(location));
@@ -139,11 +139,11 @@ public class IcebergMultiBucketTests(MinioFixture minio) : IClassFixture<MinioFi
             ["write.data.path"] = $"s3://{other}/files", ["write.delete.mode"] = "merge-on-read",
         }, cloudOptions: Options());
         using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x"), new(2, "b", "x"), new(3, "c", "x")])) rows.WriteIceberg(location, cloudOptions: Options());
-        IcebergTables.Delete(location, Col("id") == 1L, Options());
+        IcebergTables.Delete(location, Col("id") == 1L, cloudOptions: Options());
 
         // Now written to the table's own bucket: the earlier delete file (in the other) is read and merged into the new one.
         Unset(home, "write.data.path");
-        IcebergTables.Delete(location, Col("id") == 2L, Options());
+        IcebergTables.Delete(location, Col("id") == 2L, cloudOptions: Options());
 
         Assert.Equal(["3|c|x"], Ours(location));
         Assert.Equal(["3|c|x"], Pyicebergs(IcebergTables.Detail(location, Options()).MetadataLocation!));

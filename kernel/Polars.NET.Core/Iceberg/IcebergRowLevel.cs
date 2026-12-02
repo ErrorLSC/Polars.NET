@@ -35,11 +35,12 @@ internal static class IcebergRowLevel
         DualMode.Sync(DeleteAsync(t, target, predicate, async: false, default));
 
     /// <inheritdoc cref="Delete"/>
+    /// <param name="branch">The branch whose rows are deleted (its snapshot read, the snapshot committed to it).</param>
     public static ValueTask<Snapshot?> DeleteAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, bool async,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken, string branch = "main") =>
         MergeOnRead(target.Metadata, t.Location, "delete")
-            ? IcebergMergeOnRead.DeleteAsync(t, target, predicate, async, cancellationToken)
-            : IcebergCopyOnWrite.ReplaceRowsAsync(t, target, predicate, [], overwrite: false, async, cancellationToken);
+            ? IcebergMergeOnRead.DeleteAsync(t, target, predicate, async, cancellationToken, branch)
+            : IcebergCopyOnWrite.ReplaceRowsAsync(t, target, predicate, [], overwrite: false, async, cancellationToken, branch: branch);
 
     /// <summary>
     /// Whether the table's row-level <paramref name="operation"/>s (<c>delete</c>, <c>update</c>, <c>merge</c>) are
@@ -89,7 +90,9 @@ internal static class IcebergRowLevel
 /// (<see cref="Rows"/>), it gives the rows of chosen files with their deletes applied, each with its data file's path
 /// and its position in that file when asked.
 /// </summary>
-internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapshot? snapshot)
+/// <param name="branch">The branch whose snapshot <paramref name="snapshot"/> is: a branch other than <c>main</c> is read by the
+/// table's current schema, as Spark reads a branch (and as the current snapshot is read).</param>
+internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapshot? snapshot, string branch = "main")
 {
     /// <summary>The column holding each row's data file path as the manifests name it (apart from the table's columns).</summary>
     public const string FileColumn = "__iceberg_dml_file";
@@ -128,9 +131,10 @@ internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapsho
     public LazyFrameHandle Rows(IReadOnlySet<string> files, bool paths = false, bool positions = false) =>
         Scan(new IcebergKernelScan.ScanHooks(OnlyFiles: files, RowIndexColumn: positions ? PositionColumn : null), paths ? FileColumn : null);
 
-    // The current snapshot is read by the current schema (a snapshot asked for by id would be read by its own: the columns
-    // as they were before a schema change made after it), as a change to the table reads it.
+    // The current snapshot and a branch's are read by the current schema (a snapshot asked for by id would be read by its
+    // own: the columns as they were before a schema change made after it), as a change to the table reads it.
     private LazyFrameHandle Scan(IcebergKernelScan.ScanHooks hooks, string? pathColumn) =>
-        IcebergKernelScan.Scan(t.Store, null, snapshot is null || snapshot.SnapshotId == m.CurrentSnapshotId ? null : snapshot.SnapshotId, null, null, pathColumn,
+        IcebergKernelScan.Scan(t.Store, null, branch != "main" || snapshot is null || snapshot.SnapshotId == m.CurrentSnapshotId ? null : snapshot.SnapshotId,
+            branch == "main" ? null : branch, null, pathColumn,
             path => DeltaKernelScan.Combine(t.Root, path), t.Cloud, t.Location, loaded: m, hooks: hooks, planner: t.Planner);
 }

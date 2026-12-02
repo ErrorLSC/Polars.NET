@@ -519,9 +519,10 @@ type Iceberg =
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="predicate">The rows to delete, over the table's columns.</param>
+    /// <param name="branch">The branch whose rows are deleted (main when omitted): its snapshot read and the new one committed to it.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
-    static member Delete(location: string, predicate: Expr, ?cloudOptions: CloudOptions) : unit =
-        Iceberg.DeleteCore(false, CancellationToken.None, location, predicate, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+    static member Delete(location: string, predicate: Expr, ?branch: string, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.DeleteCore(false, CancellationToken.None, location, predicate, ?branch = branch, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
     /// <summary>
     /// Deletes the rows of an Apache Iceberg table at a path that the predicate matches (a row for which it is null is
@@ -533,17 +534,18 @@ type Iceberg =
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="predicate">The rows to delete, over the table's columns.</param>
+    /// <param name="branch">The branch whose rows are deleted (main when omitted): its snapshot read and the new one committed to it.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <param name="cancellationToken">Cancels the operation until its request (or commit) is sent; a commit sent is not cancelled.</param>
-    static member DeleteAsync(location: string, predicate: Expr, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
-        Iceberg.DeleteCore(true, defaultArg cancellationToken CancellationToken.None, location, predicate, ?cloudOptions = cloudOptions)
+    static member DeleteAsync(location: string, predicate: Expr, ?branch: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.DeleteCore(true, defaultArg cancellationToken CancellationToken.None, location, predicate, ?branch = branch, ?cloudOptions = cloudOptions)
 
     static member internal DeleteCore(async: bool, cancellationToken: CancellationToken, location: string, predicate: Expr,
-        ?cloudOptions: CloudOptions) : Task<unit> =
+        ?branch: string, ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             if isNull (box predicate) then nullArg (nameof predicate)
             let! __r1 = IcebergKernelWrite.DeleteAsync(location, predicate.CloneHandle(), CloudOptions.ToCloudArgs cloudOptions, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken, branch = Option.toObj branch)
             return __r1
         }
 
@@ -1020,9 +1022,10 @@ type Iceberg =
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="set">Column names mapped to the expressions of their new values.</param>
     /// <param name="predicate">The rows to update, over the table's columns; every row when omitted.</param>
+    /// <param name="branch">The branch whose rows are updated (main when omitted): its snapshot read and the new one committed to it.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
-    static member Update(location: string, set: Map<string, Expr>, ?predicate: Expr, ?cloudOptions: CloudOptions) : unit =
-        Iceberg.UpdateCore(false, CancellationToken.None, location, set, ?predicate = predicate,
+    static member Update(location: string, set: Map<string, Expr>, ?predicate: Expr, ?branch: string, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.UpdateCore(false, CancellationToken.None, location, set, ?predicate = predicate, ?branch = branch,
             ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
     /// <summary>
@@ -1035,20 +1038,22 @@ type Iceberg =
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="set">Column names mapped to the expressions of their new values.</param>
     /// <param name="predicate">The rows to update, over the table's columns; every row when omitted.</param>
+    /// <param name="branch">The branch whose rows are updated (main when omitted): its snapshot read and the new one committed to it.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <param name="cancellationToken">Cancels the operation until its request (or commit) is sent; a commit sent is not cancelled.</param>
-    static member UpdateAsync(location: string, set: Map<string, Expr>, ?predicate: Expr, ?cloudOptions: CloudOptions,
+    static member UpdateAsync(location: string, set: Map<string, Expr>, ?predicate: Expr, ?branch: string, ?cloudOptions: CloudOptions,
         ?cancellationToken: CancellationToken) =
-        Iceberg.UpdateCore(true, defaultArg cancellationToken CancellationToken.None, location, set, ?predicate = predicate,
+        Iceberg.UpdateCore(true, defaultArg cancellationToken CancellationToken.None, location, set, ?predicate = predicate, ?branch = branch,
             ?cloudOptions = cloudOptions)
 
     static member internal UpdateCore(async: bool, cancellationToken: CancellationToken, location: string, set: Map<string, Expr>, ?predicate: Expr,
-        ?cloudOptions: CloudOptions) : Task<unit> =
+        ?branch: string, ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             if Map.isEmpty set then invalidArg (nameof set) "An update sets at least one column."
             let! __r1 = IcebergKernelWrite.UpdateAsync(
                             location, (match predicate with Some p -> p.CloneHandle() | None -> null), set |> Map.keys |> Seq.toArray,
-                            set |> Map.values |> Seq.map (fun v -> v.CloneHandle()) |> Seq.toArray, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+                            set |> Map.values |> Seq.map (fun v -> v.CloneHandle()) |> Seq.toArray, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken,
+                            branch = Option.toObj branch)
             return __r1
         }
 
@@ -1381,9 +1386,9 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// <param name="properties">The properties of a table this write creates.</param>
     /// <param name="cloudOptions">Storage settings under the catalog's.</param>
     member this.SinkTable(ns: string array, table: string, rows: LazyFrame, ?mode: IcebergSaveMode, ?overwriteWhere: Expr,
-        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool, ?cloudOptions: CloudOptions) : unit =
+        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool, ?branch: string, ?cloudOptions: CloudOptions) : unit =
         this.SinkTableCore(false, CancellationToken.None, ns, table, rows, ?mode = mode, ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy,
-            ?properties = properties, ?canEvolve = canEvolve, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+            ?properties = properties, ?canEvolve = canEvolve, ?branch = branch, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
     /// <summary>
     /// Writes the rows to a table of the catalog as LazyFrame.SinkIceberg writes them to one at a path (the same save
@@ -1403,45 +1408,46 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// <param name="cloudOptions">Storage settings under the catalog's.</param>
     /// <param name="cancellationToken">Cancels the operation until its request (or commit) is sent; a commit sent is not cancelled.</param>
     member this.SinkTableAsync(ns: string array, table: string, rows: LazyFrame, ?mode: IcebergSaveMode, ?overwriteWhere: Expr,
-        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool, ?cloudOptions: CloudOptions,
+        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool, ?branch: string, ?cloudOptions: CloudOptions,
         ?cancellationToken: CancellationToken) =
         this.SinkTableCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, rows, ?mode = mode, ?overwriteWhere = overwriteWhere,
-            ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve, ?cloudOptions = cloudOptions)
+            ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve, ?branch = branch, ?cloudOptions = cloudOptions)
 
     member internal this.SinkTableCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string, rows: LazyFrame,
         ?mode: IcebergSaveMode, ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool,
-        ?cloudOptions: CloudOptions) : Task<unit> =
+        ?branch: string, ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             if isNull (box rows) then nullArg (nameof rows)
             let columns, transforms, names = IcebergWriteArgs.partitioning partitionBy
             let! __r1 = handle.WriteAsync(
                             ns, table, rows.CloneHandle(), IcebergWriteArgs.mode mode, IcebergWriteArgs.expr overwriteWhere, columns, transforms, names,
-                            dictionary properties, defaultArg canEvolve false, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+                            dictionary properties, defaultArg canEvolve false, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken,
+                            branch = Option.toObj branch)
             return __r1
         }
 
     /// <summary>Writes the frame's rows to a table of the catalog, as SinkTable writes them.</summary>
     member this.WriteTable(ns: string array, table: string, rows: DataFrame, ?mode: IcebergSaveMode, ?overwriteWhere: Expr,
-        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool, ?cloudOptions: CloudOptions) : unit =
+        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool, ?branch: string, ?cloudOptions: CloudOptions) : unit =
         this.WriteTableCore(false, CancellationToken.None, ns, table, rows, ?mode = mode, ?overwriteWhere = overwriteWhere,
-            ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+            ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve, ?branch = branch, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
     /// <summary>Writes the frame's rows to a table of the catalog, as SinkTable writes them.</summary>
     member this.WriteTableAsync(ns: string array, table: string, rows: DataFrame, ?mode: IcebergSaveMode, ?overwriteWhere: Expr,
-        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool, ?cloudOptions: CloudOptions,
+        ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool, ?branch: string, ?cloudOptions: CloudOptions,
         ?cancellationToken: CancellationToken) =
         this.WriteTableCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, rows, ?mode = mode,
-            ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve, ?cloudOptions = cloudOptions)
+            ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve, ?branch = branch, ?cloudOptions = cloudOptions)
 
     member internal this.WriteTableCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string, rows: DataFrame,
         ?mode: IcebergSaveMode, ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool,
-        ?cloudOptions: CloudOptions) : Task<unit> =
+        ?branch: string, ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             if isNull (box rows) then nullArg (nameof rows)
             use lf = rows.Lazy()
             let! __r1 = this.SinkTableCore(
                             async, cancellationToken, ns, table, lf, ?mode = mode, ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve,
-                            ?cloudOptions = cloudOptions)
+                            ?branch = branch, ?cloudOptions = cloudOptions)
             return __r1
         }
 
@@ -1449,22 +1455,23 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// Deletes the rows of a table of the catalog that the predicate matches, as Iceberg.Delete deletes them from one at
     /// a path (as the table's write.delete.mode says, one snapshot committed through the catalog; none when no row matches).
     /// </summary>
-    member this.Delete(ns: string array, table: string, predicate: Expr, ?cloudOptions: CloudOptions) : unit =
-        this.DeleteCore(false, CancellationToken.None, ns, table, predicate, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+    member this.Delete(ns: string array, table: string, predicate: Expr, ?branch: string, ?cloudOptions: CloudOptions) : unit =
+        this.DeleteCore(false, CancellationToken.None, ns, table, predicate, ?branch = branch, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
     /// <summary>
     /// Deletes the rows of a table of the catalog that the predicate matches, as Iceberg.Delete deletes them from one at
     /// a path (as the table's write.delete.mode says, one snapshot committed through the catalog; none when no row matches).
     /// </summary>
-    member this.DeleteAsync(ns: string array, table: string, predicate: Expr, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
-        this.DeleteCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, predicate, ?cloudOptions = cloudOptions)
+    member this.DeleteAsync(ns: string array, table: string, predicate: Expr, ?branch: string, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        this.DeleteCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, predicate, ?branch = branch, ?cloudOptions = cloudOptions)
 
     member internal this.DeleteCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string, predicate: Expr,
-        ?cloudOptions: CloudOptions) : Task<unit> =
+        ?branch: string, ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             if isNull (box predicate) then nullArg (nameof predicate)
             let! __r1 = handle.DeleteAsync(ns, table, predicate.CloneHandle(), CloudOptions.ToCloudArgs cloudOptions, async = async,
-                cancellationToken = cancellationToken)
+                cancellationToken = cancellationToken, branch = Option.toObj branch)
             return __r1
         }
 
@@ -1823,22 +1830,23 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
         this.AlterTableAsync(ns, table, [ IcebergChange.SetCurrentSnapshot(reference) ], ?cancellationToken = cancellationToken)
 
     /// <summary>Updates the rows of a table of the catalog that the predicate matches, as Iceberg.Update updates one at a path.</summary>
-    member this.Update(ns: string array, table: string, set: Map<string, Expr>, ?predicate: Expr, ?cloudOptions: CloudOptions) : unit =
-        this.UpdateCore(false, CancellationToken.None, ns, table, set, ?predicate = predicate, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+    member this.Update(ns: string array, table: string, set: Map<string, Expr>, ?predicate: Expr, ?branch: string, ?cloudOptions: CloudOptions) : unit =
+        this.UpdateCore(false, CancellationToken.None, ns, table, set, ?predicate = predicate, ?branch = branch, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
     /// <summary>Updates the rows of a table of the catalog that the predicate matches, as Iceberg.Update updates one at a path.</summary>
-    member this.UpdateAsync(ns: string array, table: string, set: Map<string, Expr>, ?predicate: Expr, ?cloudOptions: CloudOptions,
+    member this.UpdateAsync(ns: string array, table: string, set: Map<string, Expr>, ?predicate: Expr, ?branch: string, ?cloudOptions: CloudOptions,
         ?cancellationToken: CancellationToken) =
-        this.UpdateCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, set, ?predicate = predicate,
+        this.UpdateCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, set, ?predicate = predicate, ?branch = branch,
             ?cloudOptions = cloudOptions)
 
     member internal this.UpdateCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string, set: Map<string, Expr>,
-        ?predicate: Expr, ?cloudOptions: CloudOptions) : Task<unit> =
+        ?predicate: Expr, ?branch: string, ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             if Map.isEmpty set then invalidArg (nameof set) "An update sets at least one column."
             let! __r1 = handle.UpdateAsync(
                             ns, table, (match predicate with Some p -> p.CloneHandle() | None -> null), set |> Map.keys |> Seq.toArray,
-                            set |> Map.values |> Seq.map (fun v -> v.CloneHandle()) |> Seq.toArray, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+                            set |> Map.values |> Seq.map (fun v -> v.CloneHandle()) |> Seq.toArray, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken,
+                            branch = Option.toObj branch)
             return __r1
         }
 
@@ -1847,12 +1855,12 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// into one at a path; Execute runs it.
     /// </summary>
     member this.MergeTable(ns: string array, table: string, source: LazyFrame, mergeKeys: seq<string>,
-        ?canEvolve: bool, ?cloudOptions: CloudOptions) : IcebergMergeBuilder =
+        ?canEvolve: bool, ?branch: string, ?cloudOptions: CloudOptions) : IcebergMergeBuilder =
         let keys = Seq.toArray mergeKeys
         if keys.Length = 0 then invalidArg (nameof mergeKeys) "A merge needs at least one key."
-        IcebergMergeBuilder(source, keys, (fun () -> this.ScanTable(ns, table, ?cloudOptions = cloudOptions)),
+        IcebergMergeBuilder(source, keys, (fun () -> this.ScanTable(ns, table, ?reference = branch, ?cloudOptions = cloudOptions)),
             fun rows keys clauses async ct -> handle.MergeAsync(ns, table, rows.CloneHandle(), keys, clauses, defaultArg canEvolve false,
-                CloudOptions.ToCloudArgs cloudOptions, async, ct))
+                CloudOptions.ToCloudArgs cloudOptions, async, ct, Option.toObj branch))
 
     interface IDisposable with
         /// <summary>Closes the catalog: later calls fail; frames made keep their credentials until they expire.</summary>

@@ -152,27 +152,27 @@ public class DeltaKernelCloudTests(MinioFixture minio) : IClassFixture<MinioFixt
             if (async)
             {
                 await rows.WriteDeltaAsync(delta, cloudOptions: options);
-                await Delta.DeleteAsync(delta, Polars.CSharp.Polars.Col("id") == 1L, options);
-                await Delta.UpdateAsync(delta, Polars.CSharp.Polars.Col("part") == "a", set, options);
+                await Delta.DeleteAsync(delta, Polars.CSharp.Polars.Col("id") == 1L, cloudOptions: options);
+                await Delta.UpdateAsync(delta, Polars.CSharp.Polars.Col("part") == "a", set, cloudOptions: options);
                 using (LazyFrame lf = merged.Lazy()) await lf.MergeDeltaOrdered(delta, ["id"], cloudOptions: options).ExecuteAsync();
                 await Delta.OptimizeAsync(delta, cloudOptions: options);
                 await Delta.VacuumAsync(delta, retentionHours: 0, enforceRetention: false, cloudOptions: options);
                 await rows.WriteIcebergAsync(iceberg, cloudOptions: options);
-                await Polars.CSharp.Iceberg.DeleteAsync(iceberg, Polars.CSharp.Polars.Col("id") == 1L, options);
-                await Polars.CSharp.Iceberg.UpdateAsync(iceberg, Polars.CSharp.Polars.Col("part") == "a", set, options);
+                await Polars.CSharp.Iceberg.DeleteAsync(iceberg, Polars.CSharp.Polars.Col("id") == 1L, cloudOptions: options);
+                await Polars.CSharp.Iceberg.UpdateAsync(iceberg, Polars.CSharp.Polars.Col("part") == "a", set, cloudOptions: options);
                 await merged.MergeIceberg(iceberg, ["id"], cloudOptions: options).ExecuteAsync();
             }
             else
             {
                 rows.WriteDelta(delta, cloudOptions: options);
-                Delta.Delete(delta, Polars.CSharp.Polars.Col("id") == 1L, options);
-                Delta.Update(delta, Polars.CSharp.Polars.Col("part") == "a", set, options);
+                Delta.Delete(delta, Polars.CSharp.Polars.Col("id") == 1L, cloudOptions: options);
+                Delta.Update(delta, Polars.CSharp.Polars.Col("part") == "a", set, cloudOptions: options);
                 using (LazyFrame lf = merged.Lazy()) lf.MergeDeltaOrdered(delta, ["id"], cloudOptions: options).Execute();
                 Delta.Optimize(delta, cloudOptions: options);
                 Delta.Vacuum(delta, retentionHours: 0, enforceRetention: false, cloudOptions: options);
                 rows.WriteIceberg(iceberg, cloudOptions: options);
-                Polars.CSharp.Iceberg.Delete(iceberg, Polars.CSharp.Polars.Col("id") == 1L, options);
-                Polars.CSharp.Iceberg.Update(iceberg, Polars.CSharp.Polars.Col("part") == "a", set, options);
+                Polars.CSharp.Iceberg.Delete(iceberg, Polars.CSharp.Polars.Col("id") == 1L, cloudOptions: options);
+                Polars.CSharp.Iceberg.Update(iceberg, Polars.CSharp.Polars.Col("part") == "a", set, cloudOptions: options);
                 merged.MergeIceberg(iceberg, ["id"], cloudOptions: options).Execute();
             }
             using (LazyFrame scan = await LazyFrame.ScanDeltaAsync(delta, cloudOptions: options))
