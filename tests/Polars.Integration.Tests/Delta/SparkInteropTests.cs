@@ -81,6 +81,7 @@ public static class LocalSpark
         start.ArgumentList.Add(Script);
         foreach (string arg in args) start.ArgumentList.Add(arg);
         start.Environment["JAVA_HOME"] = JavaHome;
+        SparkTests.UseLocalDirs(start);
         return start;
     }
 
@@ -102,16 +103,18 @@ public static class LocalSpark
 
         private readonly Process _process;
         private readonly System.Text.StringBuilder _stderr = new();
+        private readonly System.Text.StringBuilder _head = new(); // the first lines: why a process that died at start died
 
         private SparkServer(Process process)
         {
             _process = process;
-            // Drain stderr all the time, or Spark blocks once the pipe fills; keep the tail for error messages.
+            // Drain stderr all the time, or Spark blocks once the pipe fills; keep the head and the tail for error messages.
             process.ErrorDataReceived += (_, e) =>
             {
                 if (e.Data is null) return;
                 lock (_stderr)
                 {
+                    if (_head.Length < 4000) _head.AppendLine(e.Data);
                     _stderr.AppendLine(e.Data);
                     if (_stderr.Length > 64_000) _stderr.Remove(0, _stderr.Length - 32_000);
                 }
@@ -137,7 +140,14 @@ public static class LocalSpark
             {
                 string? line = _process.StandardOutput.ReadLine();
                 if (line is null)
-                    throw new ServerGoneException($"The Spark process ended unexpectedly:\n{Tail()}");
+                {
+                    // Waiting for the exit also waits for the rest of stderr.
+                    _process.WaitForExit(15_000);
+                    string exit = _process.HasExited ? $"exit code {_process.ExitCode}" : "still running";
+                    string head;
+                    lock (_stderr) head = _head.ToString();
+                    throw new ServerGoneException($"The Spark process ended unexpectedly ({exit}); stderr starts:\n{head}\n... and ends:\n{Tail()}");
+                }
                 if (!line.StartsWith('{')) continue;
                 JsonDocument doc = JsonDocument.Parse(line);
                 if (doc.RootElement.TryGetProperty("done", out _)) return results;
@@ -181,6 +191,20 @@ public static class SparkTests
     public const string Variable = "SESERAGI_RUN_SPARK";
 
     public static bool Enabled => Environment.GetEnvironmentVariable(Variable) == "1";
+
+    /// <summary>
+    /// Points a Spark process's scratch (its copies of the jars, shuffle and spill files: SPARK_LOCAL_DIRS) at
+    /// /var/tmp/seseragi-spark-$USER on disk, unless the environment names a place. /tmp may be a small tmpfs with a
+    /// per-user quota: each process copies about 100 MB of jars there at start, and several starting together failed
+    /// with "Disk quota exceeded".
+    /// </summary>
+    public static void UseLocalDirs(ProcessStartInfo start)
+    {
+        if (Environment.GetEnvironmentVariable("SPARK_LOCAL_DIRS") is { Length: > 0 }) return;
+        string dir = Path.Combine("/var/tmp", $"seseragi-spark-{Environment.UserName}");
+        Directory.CreateDirectory(dir);
+        start.Environment["SPARK_LOCAL_DIRS"] = dir;
+    }
 
     /// <summary>Why a test that starts Spark is skipped, or null when it runs.</summary>
     public static string? SkipReason(bool available, string setUp) =>

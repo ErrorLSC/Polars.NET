@@ -33,6 +33,7 @@ public static class IcebergOracles
         start.Environment["JAVA_HOME"] = Environment.GetEnvironmentVariable("SESERAGI_SPARK_JAVA_HOME") ?? Path.Combine(Home, ".local", "jdk-21");
         start.Environment["SPARK_USER"] = "spark";
         start.Environment["HADOOP_USER_NAME"] = "spark";
+        SparkTests.UseLocalDirs(start);
         string output = Run(start, JsonSerializer.Serialize(statements, IcebergRestJson.Default.StringArray), TimeSpan.FromMinutes(10), "Spark");
         return [.. Lines(output).Select(l => JsonDocument.Parse(l).RootElement.GetProperty("rows").EnumerateArray().Select(r => r.GetString()!).ToArray())];
     }
