@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Text;
 using Kaminari.Sazanami.Buffers;
+using Xunit;
 using Xunit.Abstractions;
 using Xunit.Sdk;
 
@@ -47,10 +48,43 @@ public sealed class LeakCheckFramework : XunitTestFramework
         IMessageSink executionMessageSink, ITestFrameworkExecutionOptions executionOptions)
         : XunitTestAssemblyRunner(testAssembly, testCases, diagnosticMessageSink, executionMessageSink, executionOptions)
     {
-        protected override Task<RunSummary> RunTestCollectionAsync(IMessageBus messageBus, ITestCollection testCollection, IEnumerable<IXunitTestCase> testCases,
-            CancellationTokenSource cancellationTokenSource) =>
-            new CollectionRunner(testCollection, testCases, DiagnosticMessageSink, messageBus, TestCaseOrderer, new ExceptionAggregator(Aggregator),
-                cancellationTokenSource).RunAsync();
+        // The collections that may run at once. xunit bounds them either with its MaxConcurrencySyncContext (xunit 2.5, as
+        // the F# tests use, and the aggressive algorithm of 2.9), under which RunTestCollectionAsync runs, or (2.9's
+        // conservative algorithm, its default) with a semaphore taken inside the xunit RunTestCollectionAsync that this
+        // runner replaces.
+        // Without that context this runner takes the same bound itself: without it every collection ran at once (30 tests
+        // and more on 4 CPUs), and the CPU-bound ones held the pool's workers until the pool stopped dispatching for
+        // seconds.
+        private SemaphoreSlim? _collections;
+
+        protected override async Task<RunSummary> RunTestCollectionsAsync(IMessageBus messageBus, CancellationTokenSource cancellationTokenSource)
+        {
+            // As xunit reads it: the assembly's CollectionBehavior, overridden by the run's options; 0 is a thread per CPU,
+            // below 0 no bound.
+            var behavior = TestAssembly.Assembly.GetCustomAttributes(typeof(CollectionBehaviorAttribute)).SingleOrDefault();
+            int threads = ExecutionOptions.MaxParallelThreads()
+                ?? behavior?.GetNamedArgument<int>(nameof(CollectionBehaviorAttribute.MaxParallelThreads)) ?? 0;
+            if (threads == 0) threads = Environment.ProcessorCount;
+            using var collections = threads > 0 ? new SemaphoreSlim(threads) : null;
+            _collections = collections;
+            return await base.RunTestCollectionsAsync(messageBus, cancellationTokenSource);
+        }
+
+        protected override async Task<RunSummary> RunTestCollectionAsync(IMessageBus messageBus, ITestCollection testCollection,
+            IEnumerable<IXunitTestCase> testCases, CancellationTokenSource cancellationTokenSource)
+        {
+            var bound = SynchronizationContext.Current is MaxConcurrencySyncContext ? null : _collections;
+            if (bound is not null) await bound.WaitAsync(cancellationTokenSource.Token);
+            try
+            {
+                return await new CollectionRunner(testCollection, testCases, DiagnosticMessageSink, messageBus, TestCaseOrderer,
+                    new ExceptionAggregator(Aggregator), cancellationTokenSource).RunAsync();
+            }
+            finally
+            {
+                bound?.Release();
+            }
+        }
 
         protected override async Task BeforeTestAssemblyFinishedAsync()
         {

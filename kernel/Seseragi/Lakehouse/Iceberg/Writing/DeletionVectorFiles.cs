@@ -33,7 +33,7 @@ internal static class DeletionVectorFiles
     private static ReadOnlySpan<byte> VectorMagic => [0xD1, 0xD3, 0x39, 0x64];
 
     /// <summary>What the footer names as the writer.</summary>
-    private static readonly string CreatedBy = $"Polars.NET Seseragi {typeof(DeletionVectorFiles).Assembly.GetName().Version?.ToString(3) ?? "0.0.0"}";
+    private static readonly string CreatedBy = $"Seseragi {typeof(DeletionVectorFiles).Assembly.GetName().Version?.ToString(3) ?? "0.0.0"}";
 
     private static readonly JsonWriterOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
