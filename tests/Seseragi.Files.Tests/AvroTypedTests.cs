@@ -28,11 +28,7 @@ public sealed class AvroTypedTests : IDisposable
         _ => NoCompression.Instance,
     };
 
-    private static void Same(Trade[] expected, List<Trade> read)
-    {
-        Assert.Equal(expected.Length, read.Count);
-        for (int i = 0; i < expected.Length; i++) Assert.True(ParquetWriterOfTTests.Same(expected[i], read[i]), $"row {i}: wrote {expected[i]}, read {read[i]}");
-    }
+    private static void Same(Trade[] expected, List<Trade> read) => ParquetWriterOfTTests.AllSame(expected, read);
 
     [Theory]
     [MemberData(nameof(Codecs))]

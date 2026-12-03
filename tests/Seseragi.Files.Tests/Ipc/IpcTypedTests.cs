@@ -40,9 +40,7 @@ public sealed class IpcTypedTests : IDisposable
             Assert.Equal((40_000 + IpcWriter<Trade>.BatchRows - 1) / IpcWriter<Trade>.BatchRows, file.BatchCount);
         foreach (int parallelism in (int[])[1, 8])
         {
-            List<Trade> read = IpcFile.ReadList<Trade>(path, options: new IpcReadOptions { MaxDegreeOfParallelism = parallelism });
-            Assert.Equal(rows.Length, read.Count);
-            for (int i = 0; i < rows.Length; i++) Assert.True(ParquetWriterOfTTests.Same(rows[i], read[i]), $"row {i}: wrote {rows[i]}, read {read[i]}");
+            ParquetWriterOfTTests.AllSame(rows, IpcFile.ReadList<Trade>(path, options: new IpcReadOptions { MaxDegreeOfParallelism = parallelism }));
         }
     }
 
@@ -183,11 +181,7 @@ public sealed class IpcTypedTests : IDisposable
             }
         }
         List<Trade> read = format == IpcFormat.File ? IpcFile.ReadList<Trade>(again) : [];
-        if (format == IpcFormat.File)
-        {
-            Assert.Equal(rows.Length, read.Count);
-            for (int i = 0; i < rows.Length; i++) Assert.True(ParquetWriterOfTTests.Same(rows[i], read[i]), $"row {i}");
-        }
+        if (format == IpcFormat.File) ParquetWriterOfTTests.AllSame(rows, read);
         else
         {
             using IpcStreamReader stream = IpcStreamReader.Open(File.OpenRead(again));
@@ -212,9 +206,7 @@ public sealed class IpcTypedTests : IDisposable
                    ? await IpcStreamReader<Trade>.OpenAsync(new IpcValueTests.NonSeekable(new MemoryStream(bytes)), options: options)
                    : IpcStreamReader<Trade>.Open(new MemoryStream(bytes), options: options))
         {
-            List<Trade> read = async ? await reader.ReadListAsync() : reader.ReadList();
-            Assert.Equal(rows.Length, read.Count);
-            for (int i = 0; i < rows.Length; i++) Assert.True(ParquetWriterOfTTests.Same(rows[i], read[i]), $"row {i}");
+            ParquetWriterOfTTests.AllSame(rows, async ? await reader.ReadListAsync() : reader.ReadList());
             Assert.Throws<InvalidOperationException>(() => reader.ReadRows());
         }
 

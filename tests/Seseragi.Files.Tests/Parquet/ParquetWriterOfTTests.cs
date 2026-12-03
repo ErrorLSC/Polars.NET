@@ -27,9 +27,7 @@ public sealed class ParquetWriterOfTTests : IDisposable
         using var file = ParquetFile.Open(path);
         Assert.Equal(40_000, file.Metadata.RowCount);
         Assert.Equal([15_000L, 15_000L, 10_000L], file.Metadata.RowGroups.Select(g => g.RowCount));
-        List<Trade> read = ParquetFile.ReadList<Trade>(path);
-        Assert.Equal(rows.Length, read.Count);
-        for (int i = 0; i < rows.Length; i++) Assert.True(Same(rows[i], read[i]), $"row {i}: wrote {rows[i]}, read {read[i]}");
+        AllSame(rows, ParquetFile.ReadList<Trade>(path));
     }
 
     [Fact]
@@ -295,6 +293,16 @@ public sealed class ParquetWriterOfTTests : IDisposable
         });
         using var file = ParquetFile.Open(path);
         Assert.NotNull(file.Metadata.Thrift!.RowGroups[0].Columns[1].MetaData!.BloomFilterOffset);
+    }
+
+    /// <summary>Every row read is the row written; the first that is not is shown (only then: rendering rows costs more than comparing them).</summary>
+    internal static void AllSame(IReadOnlyList<Trade> expected, IReadOnlyList<Trade> read)
+    {
+        Assert.Equal(expected.Count, read.Count);
+        for (int i = 0; i < expected.Count; i++)
+        {
+            if (!Same(expected[i], read[i])) Assert.Fail($"row {i}: wrote {expected[i]}, read {read[i]}");
+        }
     }
 
     internal static bool Same(Trade a, Trade b) =>

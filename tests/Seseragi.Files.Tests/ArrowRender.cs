@@ -31,15 +31,22 @@ internal static class ArrowRender
             FixedSizeBinaryArray f => Hex(f.GetBytes(i)),
             MonthDayNanosecondIntervalArray m => m.GetValue(i)!.Value is var v ? $"{v.Months}m{v.Days}d{v.Nanoseconds}ns" : "",
             DictionaryArray d => Value(d.Dictionary, Convert.ToInt32(((IConvertible?)Boxed(d.Indices, i))!, CultureInfo.InvariantCulture)),
-            StructArray s => "{" + string.Join(", ", s.Fields.Select((f, k) => $"{((Apache.Arrow.Types.StructType)s.Data.DataType).Fields[k].Name}: {Value(f, i)}")) + "}",
-            MapArray m => "{" + string.Join(", ", Enumerable.Range(m.ValueOffsets[i], m.GetValueLength(i)).Select(k => $"{Value(m.Keys, k)}: {Value(m.Values, k)}")) + "}",
-            ListArray l => "[" + string.Join(", ", Enumerable.Range(l.ValueOffsets[i], l.GetValueLength(i)).Select(k => Value(l.Values, k))) + "]",
-            LargeListArray l => "[" + string.Join(", ", Enumerable.Range((int)l.ValueOffsets[i], (int)l.GetValueLength(i)).Select(k => Value(l.Values, k))) + "]",
+            StructArray or ListArray or LargeListArray or FixedSizeListArray => Nested(a, i), // MapArray is a ListArray
             ListViewArray or LargeListViewArray => ListView(a, i),
-            FixedSizeListArray l => "[" + string.Join(", ", Enumerable.Range((l.Offset + i) * ((Apache.Arrow.Types.FixedSizeListType)l.Data.DataType).ListSize, ((Apache.Arrow.Types.FixedSizeListType)l.Data.DataType).ListSize).Select(k => Value(l.Values, k))) + "]",
             _ => Convert.ToString(Boxed(a, i), CultureInfo.InvariantCulture) ?? "?",
         };
     }
+
+    // The nested arrays: their own method, since lambdas capturing i in Value would cost closures on every value rendered.
+    private static string Nested(IArrowArray a, int i) => a switch
+    {
+        StructArray s => "{" + string.Join(", ", s.Fields.Select((f, k) => $"{((Apache.Arrow.Types.StructType)s.Data.DataType).Fields[k].Name}: {Value(f, i)}")) + "}",
+        MapArray m => "{" + string.Join(", ", Enumerable.Range(m.ValueOffsets[i], m.GetValueLength(i)).Select(k => $"{Value(m.Keys, k)}: {Value(m.Values, k)}")) + "}",
+        ListArray l => "[" + string.Join(", ", Enumerable.Range(l.ValueOffsets[i], l.GetValueLength(i)).Select(k => Value(l.Values, k))) + "]",
+        LargeListArray l => "[" + string.Join(", ", Enumerable.Range((int)l.ValueOffsets[i], (int)l.GetValueLength(i)).Select(k => Value(l.Values, k))) + "]",
+        FixedSizeListArray l => "[" + string.Join(", ", Enumerable.Range((l.Offset + i) * ((Apache.Arrow.Types.FixedSizeListType)l.Data.DataType).ListSize, ((Apache.Arrow.Types.FixedSizeListType)l.Data.DataType).ListSize).Select(k => Value(l.Values, k))) + "]",
+        _ => throw new NotSupportedException(a.GetType().Name),
+    };
 
     private static object? Boxed(IArrowArray a, int i) => a switch
     {

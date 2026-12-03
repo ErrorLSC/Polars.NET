@@ -90,7 +90,8 @@ internal static class ParquetNestedData
                 // Null rows sometimes cover items too (Arrow allows it; they must not be written).
                 int[] lengths = [.. valid.Select(v => v ? r.Next(4) : r.Next(3) == 0 ? r.Next(1, 3) : 0)];
                 int total = lengths.Sum();
-                int[] offsets = [0, .. lengths.Select((_, i) => lengths[..(i + 1)].Sum())];
+                int[] offsets = new int[n + 1];
+                for (int i = 0; i < n; i++) offsets[i + 1] = offsets[i] + lengths[i];
                 Column items;
                 string[] itemRows;
                 if (type is MapType map)

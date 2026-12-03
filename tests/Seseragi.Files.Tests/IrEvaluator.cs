@@ -129,11 +129,15 @@ internal static class IrEvaluator
                 return i.negated ? !result : result;
             }
             case ScalarExpr.Coalesce c:
-                return c.exprs.Select(x => Eval(x, column)).FirstOrDefault(x => x is not null);
+                return Coalesce(c, column);
             default:
                 throw new NotSupportedException(e.GetType().Name);
         }
     }
+
+    // Its own method: a lambda capturing column inside Eval would cost a closure on every call of Eval.
+    private static object? Coalesce(ScalarExpr.Coalesce c, Func<string, object?> column) =>
+        c.exprs.Select(x => Eval(x, column)).FirstOrDefault(x => x is not null);
 
     private static bool IsArithmetic(BinaryOp op) =>
         op.IsAdd || op.IsSubtract || op.IsMultiply || op.IsDivide || op.IsTruncatedDivide || op.IsFloorDivide || op.IsModulo || op.IsPower;
