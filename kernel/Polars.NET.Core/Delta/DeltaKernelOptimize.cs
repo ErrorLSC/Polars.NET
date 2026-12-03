@@ -1,4 +1,3 @@
-using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
@@ -467,8 +466,8 @@ internal static class DeltaKernelOptimize
     /// <summary>
     /// Writes the rows of <paramref name="files"/> as one new cube into <paramref name="plan"/>. The rows are cut
     /// into ranges of a Hilbert curve over each column's range ids (boundaries from a sample) and every range is
-    /// written to its own files; rows are not sorted within a file (Spark's default). One pass over the data
-    /// besides the sample; nothing is collected but the sample.
+    /// written to one file (cut only past twice its share of rows); rows are not sorted within a file (Spark's
+    /// default). One pass over the data besides the sample; nothing is collected but the sample.
     /// </summary>
     private static void ClusterCube(
         DmlTable table, List<AddAction> files, List<StructField[]> columns, long target, string cubeColumns, DmlPlan plan, CancellationToken cancellationToken)
@@ -484,18 +483,19 @@ internal static class DeltaKernelOptimize
         ulong[] bucketBoundaries;
         using (RecordBatch batch = Sample(Rows, Keys(), totalRows))
         {
-            boundaries = [.. Enumerable.Range(0, columns.Count).Select(i => RangeBoundaries.FromSample(batch.Column(i), RangeIds))];
-            ulong[] sampleKeys = KeysOf([.. Enumerable.Range(0, columns.Count).Select(batch.Column)], boundaries, batch.Length);
-            bucketBoundaries = ClusteringKeys.BucketBoundaries(sampleKeys, buckets);
+            IArrowArray[] sample = [.. Enumerable.Range(0, columns.Count).Select(batch.Column)];
+            boundaries = [.. sample.Select(c => RangeBoundaries.FromSample(c, RangeIds))];
+            bucketBoundaries = ClusteringKeys.BucketBoundaries(sample, boundaries, buckets, Random.Shared);
         }
 
-        // The data: every row's bucket, from its key; the sink writes each bucket to its own files.
+        // The data: every row's bucket, from its key; the sink writes each bucket to its own file.
         ExprHandle[] keys = Keys();
         ExprHandle bucket = PolarsWrapper.Alias(PolarsWrapper.MapMany(keys[0], keys[1..], Buckets, PolarsWrapper.NewPrimitiveType((int)PlDataType.UInt32)), BucketColumn);
         LazyFrameHandle bucketed = PolarsWrapper.LazyWithColumns(Rows(), [bucket]);
 
-        // Files of about the target size: a bucket holds about that much; a skewed one (equal keys) is cut by rows.
-        ulong maxRows = (ulong)Math.Max(1, (totalRows + buckets - 1) / buckets);
+        // Files of about the target size: a bucket holds about that much, give or take what the sample missed, and is one
+        // file (as Spark's); only a bucket past twice its share (equal keys) is cut by rows, so that none leaves a sliver.
+        ulong maxRows = 2 * (ulong)Math.Max(1, (totalRows + buckets - 1) / buckets);
         var tags = new Dictionary<string, string?>(StringComparer.Ordinal)
         {
             [Clustering.CubeIdTag] = Guid.NewGuid().ToString(),
@@ -511,10 +511,7 @@ internal static class DeltaKernelOptimize
         {
             try
             {
-                ulong[] rowKeys = KeysOf(arrays, boundaries, arrays[0].Length);
-                var ids = new UInt32Array.Builder().Reserve(rowKeys.Length);
-                foreach (ulong key in rowKeys) ids.Append(ClusteringKeys.Bucket(bucketBoundaries, key));
-                return ids.Build(PooledArrowAllocator.Instance);
+                return ClusteringKeys.Buckets(arrays, boundaries, bucketBoundaries, Random.Shared);
             }
             finally
             {
@@ -543,22 +540,6 @@ internal static class DeltaKernelOptimize
         ExprHandle expr = PolarsWrapper.Col(path[0].Name);
         foreach (StructField field in path[1..]) expr = PolarsWrapper.StructFieldByName(expr, [field.Name]);
         return expr;
-    }
-
-    /// <summary>The curve keys of rows: their range ids per column along the Hilbert curve, with a noise byte.</summary>
-    private static ulong[] KeysOf(IReadOnlyList<IArrowArray> columns, RangeBoundaries[] boundaries, int rows)
-    {
-        int bits = ClusteringKeys.BitsFor(boundaries.Max(b => b.RangeCount));
-        var ids = new ReadOnlyMemory<uint>[columns.Count];
-        for (int i = 0; i < columns.Count; i++)
-        {
-            var column = new uint[rows];
-            boundaries[i].Assign(columns[i], column);
-            ids[i] = column;
-        }
-        var keys = new ulong[rows];
-        ClusteringKeys.Compute(ids, bits, Random.Shared, keys);
-        return keys;
     }
 
     /// <summary>

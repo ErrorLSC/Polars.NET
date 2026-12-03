@@ -793,6 +793,28 @@ let ``Clustering makes Spark's number of files, rounded down`` () =
 
         Assert.Equal(1, r.AddedFiles))
 
+[<Fact>]
+let ``Clustering writes each bucket as one file, leaving no sliver`` () =
+    withTable "cluster_slivers" (fun path ->
+        Delta.CreateTable(path, new PolarsSchema([ "id", DataType.Int32; "x", DataType.Int32; "y", DataType.Int32 ]), clusterBy = [ "x"; "y" ])
+        let points = [ for x in 0 .. 63 do for y in 0 .. 63 -> (x, y) ]
+        use g =
+            DataFrame.create [|
+                Series.create("id", points |> List.mapi (fun i _ -> i))
+                Series.create("x", points |> List.map fst)
+                Series.create("y", points |> List.map snd)
+            |]
+        append path g
+
+        // 16 buckets of about 256 rows: the noise byte puts each boundary's cell on either side, so a bucket may hold a
+        // row over its share, which used to be cut off into a file of its own.
+        let r = DeltaKernelOptimize.Optimize(path, totalBytes path / 16L)
+
+        Assert.Equal(16, r.AddedFiles)
+        let rows = Snapshot.Load(LocalFileSystem path).Files |> Seq.map (fun f -> f.ParsedStats.NumRecords.Value) |> List.ofSeq
+        Assert.All(rows, fun n -> Assert.InRange(n, 200L, 312L))
+        Assert.Equal(4096L, List.sum rows))
+
 // ---- vacuum ----
 
 [<Fact>]

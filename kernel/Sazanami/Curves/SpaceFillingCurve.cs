@@ -108,24 +108,29 @@ public static class SpaceFillingCurve
     /// Hilbert keys: the position of each point along a Hilbert curve through the grid of 2^bits cells per
     /// dimension. Unlike Z-order, consecutive keys are always neighbouring cells, so clusters are more compact.
     /// </summary>
-    /// <param name="coordinates">One array per dimension, all as long as <paramref name="keys"/>; each value below 2^bits.</param>
+    /// <param name="coordinates">The coordinates dimension by dimension, as <see cref="ZOrder(ReadOnlySpan{ulong}, int, int, Span{byte})"/>
+    /// takes them: dimension d's at [d × points, (d + 1) × points); each below 2^bits.</param>
+    /// <param name="dimensions">The number of dimensions, k.</param>
     /// <param name="bits">Bits per coordinate; dimensions × bits at most 128.</param>
     /// <param name="keys">Receives one key per point.</param>
-    public static void Hilbert(ReadOnlyMemory<ulong>[] coordinates, int bits, Span<UInt128> keys)
+    /// <exception cref="ArgumentException">The coordinates are not points × k.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">The bits do not fit a key, or a coordinate does not fit the bits.</exception>
+    public static void Hilbert(ReadOnlySpan<ulong> coordinates, int dimensions, int bits, Span<UInt128> keys)
     {
-        int k = Check(coordinates, bits, keys.Length);
+        int k = dimensions;
+        int points = keys.Length;
+        Check(coordinates, k, bits, points);
         if (k == 1)
         {
-            ReadOnlySpan<ulong> only = coordinates[0].Span;
-            for (int p = 0; p < keys.Length; p++) keys[p] = only[p];
+            for (int p = 0; p < points; p++) keys[p] = coordinates[p];
             return;
         }
         UInt128[] spread = SpreadTable(k);
         int bytes = (bits + 7) / 8;
         Span<ulong> x = k <= 32 ? stackalloc ulong[k] : new ulong[k];
-        for (int p = 0; p < keys.Length; p++)
+        for (int p = 0; p < points; p++)
         {
-            for (int d = 0; d < k; d++) x[d] = coordinates[d].Span[p];
+            for (int d = 0; d < k; d++) x[d] = coordinates[d * points + p];
             AxesToTranspose(x, bits);
             // The transposed form read bit level by bit level, dimension 0 first, is the Hilbert index.
             UInt128 key = 0;
@@ -175,23 +180,17 @@ public static class SpaceFillingCurve
         for (int i = 0; i < n; i++) x[i] ^= flip;
     }
 
-    private static int Check(ReadOnlyMemory<ulong>[] coordinates, int bits, int points)
+    private static void Check(ReadOnlySpan<ulong> coordinates, int k, int bits, int points)
     {
-        ArgumentNullException.ThrowIfNull(coordinates);
-        int k = coordinates.Length;
-        if (k < 1) throw new ArgumentException("At least one dimension.", nameof(coordinates));
+        if (k < 1) throw new ArgumentOutOfRangeException(nameof(k), "At least one dimension.");
         if (bits < 1 || bits > BitsPerDimension(k))
             throw new ArgumentOutOfRangeException(nameof(bits), $"{k} dimensions keep 1 to {BitsPerDimension(k)} bits each.");
+        if (coordinates.Length != (long)points * k) throw new ArgumentException("Every dimension needs one coordinate per key.", nameof(coordinates));
         ulong limit = bits == 64 ? ulong.MaxValue : (1UL << bits) - 1;
-        foreach (ReadOnlyMemory<ulong> dimension in coordinates)
+        foreach (ulong v in coordinates)
         {
-            if (dimension.Length != points) throw new ArgumentException("Every dimension needs one coordinate per key.", nameof(coordinates));
-            foreach (ulong v in dimension.Span)
-            {
-                if (v > limit) throw new ArgumentOutOfRangeException(nameof(coordinates), $"A coordinate is above 2^{bits} - 1.");
-            }
+            if (v > limit) throw new ArgumentOutOfRangeException(nameof(coordinates), $"A coordinate is above 2^{bits} - 1.");
         }
-        return k;
     }
 
     // For k dimensions: each byte value with its bit j moved to bit j * k, so that a coordinate's bits land k apart.
