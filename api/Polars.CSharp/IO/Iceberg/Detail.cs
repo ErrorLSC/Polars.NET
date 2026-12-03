@@ -105,10 +105,11 @@ public sealed record IcebergPartitionField(string Column, IcebergTransform Trans
 /// </summary>
 /// <param name="Column">The source column, dotted for a struct's field (<c>a.b</c>).</param>
 /// <param name="Transform">The transform: <see cref="IcebergTransform.Identity"/> (the value itself),
-/// <see cref="IcebergTransform.Truncate"/>, <see cref="IcebergTransform.Year"/>, <see cref="IcebergTransform.Month"/>,
-/// <see cref="IcebergTransform.Day"/> or <see cref="IcebergTransform.Hour"/> (a table another writer sorted by a
-/// bucket shows <see cref="IcebergTransform.Bucket"/> in its <see cref="IcebergTableDetail.SortOrder"/>).</param>
-/// <param name="Parameter">The width of <see cref="IcebergTransform.Truncate"/> (a bucket's count); null for the others.</param>
+/// <see cref="IcebergTransform.Bucket"/> (rows sorted by bucket number), <see cref="IcebergTransform.Truncate"/>,
+/// <see cref="IcebergTransform.Year"/>, <see cref="IcebergTransform.Month"/>, <see cref="IcebergTransform.Day"/> or
+/// <see cref="IcebergTransform.Hour"/>.</param>
+/// <param name="Parameter">The number of buckets of <see cref="IcebergTransform.Bucket"/>, the width of
+/// <see cref="IcebergTransform.Truncate"/>; null for the others.</param>
 /// <param name="Descending">Whether the values sort in descending order.</param>
 /// <param name="NullsFirst">Whether nulls come before the values.</param>
 public sealed record IcebergSortField(string Column, IcebergTransform Transform, int? Parameter, bool Descending, bool NullsFirst)
@@ -116,19 +117,21 @@ public sealed record IcebergSortField(string Column, IcebergTransform Transform,
     /// <summary>Sorts by a column (or a transform of it) in ascending order, nulls first unless <paramref name="nullsFirst"/> is false.</summary>
     /// <param name="column">The source column, dotted for a struct's field.</param>
     /// <param name="transform">The transform of the column sorted by; the value itself by default.</param>
-    /// <param name="width">The width of <see cref="IcebergTransform.Truncate"/> (numbers to a multiple of it, strings to
-    /// as many characters, binaries to as many bytes); null for the other transforms.</param>
+    /// <param name="parameter">The number of buckets of <see cref="IcebergTransform.Bucket"/>, or the width of
+    /// <see cref="IcebergTransform.Truncate"/> (numbers to a multiple of it, strings to as many characters, binaries to
+    /// as many bytes); null for the other transforms.</param>
     /// <param name="nullsFirst">Whether nulls come before the values.</param>
-    public static IcebergSortField Asc(string column, IcebergTransform transform = IcebergTransform.Identity, int? width = null, bool nullsFirst = true) =>
-        Make(column, transform, width, descending: false, nullsFirst);
+    public static IcebergSortField Asc(string column, IcebergTransform transform = IcebergTransform.Identity, int? parameter = null, bool nullsFirst = true) =>
+        Make(column, transform, parameter, descending: false, nullsFirst);
 
     /// <summary>Sorts by a column (or a transform of it) in descending order, nulls last unless <paramref name="nullsFirst"/> is true.</summary>
     /// <param name="column">The source column, dotted for a struct's field.</param>
     /// <param name="transform">The transform of the column sorted by; the value itself by default.</param>
-    /// <param name="width">The width of <see cref="IcebergTransform.Truncate"/>; null for the other transforms.</param>
+    /// <param name="parameter">The number of buckets of <see cref="IcebergTransform.Bucket"/>, or the width of
+    /// <see cref="IcebergTransform.Truncate"/>; null for the other transforms.</param>
     /// <param name="nullsFirst">Whether nulls come before the values.</param>
-    public static IcebergSortField Desc(string column, IcebergTransform transform = IcebergTransform.Identity, int? width = null, bool nullsFirst = false) =>
-        Make(column, transform, width, descending: true, nullsFirst);
+    public static IcebergSortField Desc(string column, IcebergTransform transform = IcebergTransform.Identity, int? parameter = null, bool nullsFirst = false) =>
+        Make(column, transform, parameter, descending: true, nullsFirst);
 
     /// <summary>The field as Spark's <c>WRITE ORDERED BY</c> writes it: <c>days(ts) DESC NULLS LAST</c>, <c>truncate(4, name) ASC NULLS FIRST</c>.</summary>
     public override string ToString() => (Transform switch
@@ -143,25 +146,24 @@ public sealed record IcebergSortField(string Column, IcebergTransform Transform,
         _ => $"{Transform.ToString().ToLowerInvariant()}({Column})",
     }) + (Descending ? " DESC" : " ASC") + (NullsFirst ? " NULLS FIRST" : " NULLS LAST");
 
-    private static IcebergSortField Make(string column, IcebergTransform transform, int? width, bool descending, bool nullsFirst)
+    private static IcebergSortField Make(string column, IcebergTransform transform, int? parameter, bool descending, bool nullsFirst)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(column);
         switch (transform)
         {
-            case IcebergTransform.Truncate:
-                if (width is not int w) throw new ArgumentException($"Sorting by truncate of '{column}' needs its width.", nameof(width));
-                ArgumentOutOfRangeException.ThrowIfNegativeOrZero(w, nameof(width));
+            case IcebergTransform.Bucket or IcebergTransform.Truncate:
+                string what = transform == IcebergTransform.Bucket ? "its number of buckets" : "its width";
+                if (parameter is not int p) throw new ArgumentException($"Sorting by {transform.ToString().ToLowerInvariant()} of '{column}' needs {what} as the parameter.", nameof(parameter));
+                ArgumentOutOfRangeException.ThrowIfNegativeOrZero(p, nameof(parameter));
                 break;
             case IcebergTransform.Identity or IcebergTransform.Year or IcebergTransform.Month or IcebergTransform.Day or IcebergTransform.Hour:
-                if (width is not null) throw new ArgumentException($"Only truncate takes a width; {transform} of '{column}' does not.", nameof(width));
+                if (parameter is not null)
+                    throw new ArgumentException($"Only bucket and truncate take a parameter; {transform} of '{column}' does not.", nameof(parameter));
                 break;
-            case IcebergTransform.Bucket:
-                throw new ArgumentException($"A table is not sorted by a bucket of '{column}': rows are sorted by the engine, which has no expression for "
-                                            + "Iceberg's bucket hash. Sort by the column itself, or by truncate or a time transform of it.", nameof(transform));
             default:
-                throw new ArgumentException($"{transform} is not a sort transform: use Identity, Truncate, Year, Month, Day or Hour.", nameof(transform));
+                throw new ArgumentException($"{transform} is not a sort transform: use Identity, Bucket, Truncate, Year, Month, Day or Hour.", nameof(transform));
         }
-        return new IcebergSortField(column, transform, width, descending, nullsFirst);
+        return new IcebergSortField(column, transform, parameter, descending, nullsFirst);
     }
 
     internal IcebergKernelSortField ToKernel() => new(Column, Transform switch

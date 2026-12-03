@@ -6,6 +6,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Polars.CSharp;
+using static Polars.CSharp.Polars;
 using static Polars.Integration.Tests.Iceberg.IcebergTwins;
 
 namespace Polars.Integration.Tests.Iceberg;
@@ -14,12 +15,14 @@ namespace Polars.Integration.Tests.Iceberg;
 /// Sort orders of Iceberg tables at paths by Polars.NET against Spark 4.1 + Iceberg 1.12 (a Hadoop catalog over the
 /// warehouse): orders set by our API hold the ids and fields Spark's <c>WRITE ORDERED BY</c> statements give; rows we
 /// write into a table Spark sorted are sorted and say so to Spark; our compaction sorts as Spark's <c>sort</c> strategy
-/// does; a bucket order (which we do not apply) leaves our writes and compaction working.
+/// does; bucket orders sort our rows by Spark's own bucket function, type by type.
 /// </summary>
 [Trait("Iceberg", "Path")]
 public class IcebergSortOrderTests
 {
     private sealed record Reading(long id, int? x, string s, DateTimeOffset? ts);
+
+    private sealed record Typed(long id, int? i, long? l, DateOnly? d, DateTimeOffset? ts, DateTime? tn, decimal? dec, string? s, byte[]? b);
 
     private static IEnumerable<string> Twins(string name, params string[] statements) =>
         [.. statements.Select(s => s.Replace("{t}", $"local.db.{name}_spark")), .. statements.Select(s => s.Replace("{t}", $"local.db.{name}_ours"))];
@@ -159,23 +162,67 @@ public class IcebergSortOrderTests
         Assert.Equal(wh.Spark("Q:SELECT to_json(struct(*)) FROM local.db.c_spark ORDER BY id")[0], wh.Spark("Q:SELECT to_json(struct(*)) FROM local.db.c_ours ORDER BY id")[0]);
     }
 
+    /// <summary>
+    /// Bucket orders, type by type (ascending and descending in turn, then id): the rows we write, and those we compact
+    /// (Spark's and ours), lie in every file in the order of Spark's own bucket function (<c>system.bucket</c>), and the
+    /// files carry the order's id. A uuid is not compared: Spark sorts it by its text's hash, we by its bytes' (the spec's).
+    /// </summary>
     [IcebergSparkFact]
-    public void A_bucket_order_leaves_our_writes_unsorted_and_compaction_by_size()
+    public void Bucket_orders_sort_our_rows_by_Sparks_bucket_function()
     {
+        (string Column, string Type, bool Descending, string Spark)[] columns =
+        [
+            ("i", "int", false, "CAST((id * 7919) % 100003 - 50000 AS INT)"),
+            ("l", "bigint", true, "(id * 104729) % 1000000007 - 500000000"),
+            ("d", "date", false, "date_add(DATE '1960-01-01', CAST((id * 37) % 30000 AS INT))"),
+            ("ts", "timestamp", true, "TIMESTAMP '1965-01-01 00:00:00' + make_interval(0, 0, 0, 0, 0, 0, CAST((id * 7907) % 900000000 AS DOUBLE) + 0.123456)"),
+            ("tn", "timestamp_ntz", false, "TIMESTAMP_NTZ '1965-01-01 00:00:00' + make_interval(0, 0, 0, 0, 0, 0, CAST((id * 6007) % 900000000 AS DOUBLE))"),
+            ("dec", "decimal(10,2)", true, "CAST(((id * 3571) % 200001 - 100000) / 100.0 AS DECIMAL(10, 2))"),
+            ("s", "string", false, "concat('k', CAST((id * 613) % 5000 AS STRING), CASE WHEN id % 3 = 0 THEN 'é字' ELSE '' END)"),
+            ("b", "binary", true, "unhex(lpad(hex((id * 2654435761) % 4294967291), 10, '0'))"),
+        ];
         using var wh = new Warehouse();
-        wh.Spark("CREATE TABLE local.db.b (id bigint, x int, s string, ts timestamp) USING iceberg TBLPROPERTIES ('format-version'='2')",
-            "ALTER TABLE local.db.b WRITE ORDERED BY bucket(4, id)");
-        string t = wh.Table("b");
-        Assert.Equal(IcebergTransform.Bucket, Assert.Single(Polars.CSharp.Iceberg.Detail(t).SortOrder).Transform);
-        using (DataFrame rows = DataFrame.From<Reading>([new(3, 1, "c", DateTimeOffset.UnixEpoch), new(1, 2, "a", DateTimeOffset.UnixEpoch),
-                   new(2, 3, "b", DateTimeOffset.UnixEpoch)]))
-            rows.WriteIceberg(t);
-        ContentFile file = Assert.Single(DataFiles(t));
-        Assert.Equal(0, file.SortOrderId);
-        Assert.Equal([1, 2, 3], Xs(t, file));
-        int snapshots = Metadata(t).Snapshots.Count;
-        Polars.CSharp.Iceberg.RewriteDataFiles(t);
-        Assert.Equal(snapshots, Metadata(t).Snapshots.Count);
-        Assert.Equal(["3"], wh.Spark("Q:SELECT CAST(count(*) AS STRING) FROM local.db.b")[0]);
+        wh.Spark([.. columns.SelectMany(c => ((string[])["w", "h"]).SelectMany(t => (string[])[
+            $"CREATE TABLE local.db.{t}_{c.Column} (id bigint, v {c.Type}) USING iceberg TBLPROPERTIES ('format-version'='2', 'write.target-file-size-bytes'='20000')",
+            $"ALTER TABLE local.db.{t}_{c.Column} WRITE ORDERED BY bucket(8, v) {(c.Descending ? "DESC NULLS LAST" : "ASC NULLS FIRST")}, id"])),
+            .. columns.Select(c => $"INSERT INTO local.db.h_{c.Column} SELECT id, CASE WHEN id % 17 = 0 THEN NULL ELSE {c.Spark} END FROM range(0, 1000)")]);
+
+        // Ours: values over decades before and after the epoch, nulls among them.
+        var random = new Random(8);
+        Typed[] rows = [.. Enumerable.Range(1000, 1500).Select(id => id % 13 == 0
+            ? new Typed(id, null, null, null, null, null, null, null, null)
+            : new Typed(id, random.Next(-1_000_000, 1_000_000), random.NextInt64(-4_000_000_000_000, 4_000_000_000_000),
+                DateOnly.FromDayNumber(DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber + random.Next(-20_000, 20_000)),
+                DateTimeOffset.UnixEpoch.AddTicks(random.NextInt64(-20_000_000_000_000_000, 20_000_000_000_000_000) / 10 * 10),
+                DateTime.UnixEpoch.AddTicks(random.NextInt64(-20_000_000_000_000_000, 20_000_000_000_000_000) / 10 * 10),
+                Math.Round((decimal)(random.NextDouble() * 2_000_000 - 1_000_000), 2), $"k{random.Next(5000)}{(id % 3 == 0 ? "é字" : "")}",
+                [.. Enumerable.Range(0, random.Next(0, 6)).Select(_ => (byte)random.Next(256))]))];
+        using DataFrame all = DataFrame.From(rows);
+        foreach (var c in columns)
+        {
+            using DataFrame one = all.Select(Col("id"), (c.Column == "dec" ? Col("dec").Cast(DataType.Decimal(10, 2)) : Col(c.Column)).Alias("v"));
+            one.WriteIceberg(wh.Table($"w_{c.Column}"));
+            one.WriteIceberg(wh.Table($"h_{c.Column}"));
+            Polars.CSharp.Iceberg.RewriteDataFiles(wh.Table($"h_{c.Column}"));
+        }
+
+        List<string[]> layouts = wh.Spark([.. columns.SelectMany(c => ((string[])["w", "h"]).Select(t =>
+            $"Q:SELECT concat_ws('|', _file, CAST(_pos AS STRING), coalesce(CAST(local.system.bucket(8, v) AS STRING), ''), CAST(id AS STRING)) FROM local.db.{t}_{c.Column}"))]);
+        for (int k = 0; k < layouts.Count; k++)
+        {
+            var c = columns[k / 2];
+            string table = $"{(k % 2 == 0 ? "w" : "h")}_{c.Column}";
+            Assert.Equal(k % 2 == 0 ? 1500 : 2500, layouts[k].Length);
+            Assert.All(DataFiles(wh.Table(table)), static f => Assert.Equal(1, f.SortOrderId));
+            foreach (IGrouping<string, string[]> file in layouts[k].Select(static l => l.Split('|')).GroupBy(static p => p[0]))
+            {
+                // The order's key: the bucket (nulls first ascending, last descending), then id.
+                (long Bucket, long Id)[] keys = [.. file.OrderBy(static p => long.Parse(p[1], System.Globalization.CultureInfo.InvariantCulture)).Select(p =>
+                    (p[2].Length == 0 ? (c.Descending ? long.MaxValue : -1) : (c.Descending ? -1 : 1) * long.Parse(p[2], System.Globalization.CultureInfo.InvariantCulture),
+                     long.Parse(p[3], System.Globalization.CultureInfo.InvariantCulture)))];
+                for (int i = 1; i < keys.Length; i++)
+                    Assert.True(keys[i - 1].CompareTo(keys[i]) <= 0, $"{table} {Path.GetFileName(file.Key)} row {i}: {keys[i - 1]} then {keys[i]}");
+            }
+        }
     }
 }

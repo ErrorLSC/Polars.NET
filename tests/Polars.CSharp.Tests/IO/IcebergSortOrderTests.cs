@@ -91,6 +91,28 @@ public class IcebergSortOrderTests
             i % 2 == 0 ? "e" : "o"))];
     }
 
+    /// <summary>The order bucket(4, x) DESC NULLS LAST, s ASC NULLS FIRST, as a comparison of rows (buckets by the spec's hash of x).</summary>
+    private static int ByBucketDescThenS((int? X, string S) a, (int? X, string S) b)
+    {
+        int bucket = (Bucket(a.X), Bucket(b.X)) switch
+        {
+            (null, null) => 0,
+            (null, _) => 1,
+            (_, null) => -1,
+            var (p, q) => q!.Value.CompareTo(p!.Value),
+        };
+        if (bucket != 0) return bucket;
+        return (a.S, b.S) switch
+        {
+            (null, null) => 0,
+            (null, _) => -1,
+            (_, null) => 1,
+            var (p, q) => string.CompareOrdinal(p, q),
+        };
+    }
+
+    private static int? Bucket(int? x) => x is int v ? IcebergBuckets.Of(IcebergBuckets.Hash(v), 4) : null;
+
     /// <summary>Every file sorted by the order, its sort order id the table's; a partition's files of one write in disjoint ranges.</summary>
     private static void AssertSorted(string table, int orderId, Comparison<(int? X, string S)> order, bool disjoint = true)
     {
@@ -120,6 +142,8 @@ public class IcebergSortOrderTests
         { "d", "identity" }, { "d", "year" }, { "d", "month" }, { "d", "day" },
         { "ts", "identity" }, { "ts", "year" }, { "ts", "month" }, { "ts", "day" }, { "ts", "hour" },
         { "naive", "year" }, { "naive", "month" }, { "naive", "day" }, { "naive", "hour" },
+        { "i", "bucket[7]" }, { "l", "bucket[7]" }, { "dec", "bucket[5]" }, { "s", "bucket[16]" }, { "b", "bucket[3]" }, { "d", "bucket[8]" },
+        { "ts", "bucket[8]" }, { "naive", "bucket[8]" },
     };
 
     [Theory]
@@ -192,6 +216,16 @@ public class IcebergSortOrderTests
         static byte[] Bytes(string text) => Convert.FromHexString(text.Replace("-", "", StringComparison.Ordinal));
         string[] byBytes = [.. texts.OrderBy(Bytes, Comparer<byte[]>.Create(static (a, b) => a.AsSpan().SequenceCompareTo(b)))];
         Assert.Equal(texts.Select(t => (long?)System.Array.IndexOf(byBytes, t) + 1), keyed["k"].ToArray<long?>());
+
+        // Their bucket is their bytes' (the spec's uuid hash), not their text's: Spark hashes the text (a difference).
+        var bucket = new SortField([1], MetadataParser.ParseTransform("bucket[8]"), false, true);
+        using DataFrame buckets = rows.Select(new Expr(IcebergSortKeys.Key(bucket, schema, new Dictionary<string, IcebergType> { ["u"] = IcebergPrimitive.String })).Alias("k"));
+        Assert.Equal(texts.Select(t => (int?)IcebergBuckets.Of(IcebergBuckets.Hash(Bytes(t)), 8)), buckets["k"].ToArray<int?>());
+        Assert.NotEqual(texts.Select(t => (int?)IcebergBuckets.Of(IcebergBuckets.Hash(Encoding.UTF8.GetBytes(t.ToLowerInvariant())), 8)), buckets["k"].ToArray<int?>());
+        // Text that is not a uuid: refused, the kernel's exception relayed through the engine.
+        using DataFrame bad = DataFrame.From<Uuid>([new("f79c3e09-677c-4bbd-a479-3f349cb785e")]);
+        Assert.Contains("is not a uuid", Assert.Throws<IcebergException>(() => bad.Select(new Expr(IcebergSortKeys.Key(bucket, schema,
+            new Dictionary<string, IcebergType> { ["u"] = IcebergPrimitive.String })).Alias("k"))).Message);
     }
 
     /// <summary>Iceberg's order of transformed values: numbers by value, strings by their UTF-8 bytes, binaries by unsigned bytes.</summary>
@@ -264,6 +298,70 @@ public class IcebergSortOrderTests
     }
 
     [Fact]
+    public void Bucket_orders_sort_rows_by_bucket_number_and_take_the_files_written_before_them()
+    {
+        using var dir = new TempDirectory("iceberg-sort-");
+        IcebergSortField[] order = [IcebergSortField.Desc("x", IcebergTransform.Bucket, 4), IcebergSortField.Asc("s")];
+
+        // Rows written before the order: unsorted (id 0); compaction rewrites them sorted, with the order's id.
+        string table = Path.Combine(dir.Path, "t");
+        Iceberg.CreateTable(table, PolarsSchema.From<Row>());
+        using (DataFrame df = DataFrame.From(Shuffled(400, 7))) df.WriteIceberg(table);
+        Assert.Equal(0, Assert.Single(DataFiles(table)).SortOrderId);
+        Iceberg.SetSortOrder(table, order);
+        Assert.Equal(["bucket(4, x) DESC NULLS LAST", "s ASC NULLS FIRST"], Iceberg.Detail(table).SortOrder.Select(static f => f.ToString()));
+        Iceberg.RewriteDataFiles(table);
+        AssertSorted(table, 1, ByBucketDescThenS);
+        Assert.Equal(400, FileRows(Assert.Single(DataFiles(table))).Length);
+        // New rows: sorted as they are written.
+        using (DataFrame df = DataFrame.From(Shuffled(300, 8))) df.WriteIceberg(table);
+        Assert.Equal(2, DataFiles(table).Count);
+        AssertSorted(table, 1, ByBucketDescThenS, disjoint: false);
+
+        // Partitioned by the same bucket: a partition is one bucket of the order, its rows sorted by s.
+        string partitioned = Path.Combine(dir.Path, "p");
+        Iceberg.CreateTable(partitioned, PolarsSchema.From<Row>(), partitionBy: [IcebergPartitionField.Bucket("x", 4)], sortOrder: order);
+        using (DataFrame df = DataFrame.From(Shuffled(400, 9))) df.WriteIceberg(partitioned);
+        AssertSorted(partitioned, 1, ByBucketDescThenS);
+        Assert.Equal(5, DataFiles(partitioned).Count); // four buckets and the nulls
+        foreach (ContentFile file in DataFiles(partitioned))
+            Assert.All(FileRows(file), r => Assert.Equal(file.Partition[0], (object)Bucket(r.X)));
+    }
+
+    private sealed record Leaves(long id, double y, long t);
+
+    [Fact]
+    public void Bucket_orders_hash_struct_fields_in_the_tables_types_whatever_types_the_rows_give()
+    {
+        using var dir = new TempDirectory("iceberg-sort-");
+        var random = new Random(12);
+        Leaves[] leaves = [.. Enumerable.Range(0, 400).Select(i => new Leaves(i, Math.Round(random.NextDouble() * 20000 - 10000, 1), random.NextInt64(-2_000_000_000_000, 2_000_000_000_000)))];
+        using DataFrame raw = DataFrame.From(leaves);
+        // The table: st struct<t timestamptz, y decimal(10, 2)>, sorted by the buckets of y, then of t (descending), then id.
+        string table = Path.Combine(dir.Path, "t");
+        using (DataFrame typed = raw.Select(Col("id"), Struct(Col("t").Cast(DataType.Datetime(TimeUnit.Milliseconds, "UTC")).Cast(DataType.Datetime(TimeUnit.Microseconds, "UTC")).Alias("t"),
+                   Col("y").Cast(DataType.Decimal(10, 2)).Alias("y")).Alias("st")))
+            Iceberg.CreateTable(table, typed.Schema, sortOrder: [IcebergSortField.Asc("st.y", IcebergTransform.Bucket, 8), IcebergSortField.Desc("st.t", IcebergTransform.Bucket, 8),
+                IcebergSortField.Asc("id")]);
+        // The rows: the struct's fields in another order, t in milliseconds (the writer converts them as it writes; a decimal of
+        // another scale it refuses).
+        using (DataFrame given = raw.Select(Col("id"), Struct(Col("y").Cast(DataType.Decimal(10, 2)).Alias("y"), Col("t").Cast(DataType.Datetime(TimeUnit.Milliseconds, "UTC")).Alias("t")).Alias("st")))
+            given.WriteIceberg(table);
+
+        ContentFile file = Assert.Single(DataFiles(table));
+        Assert.Equal(1, file.SortOrderId);
+        using DataFrame read = DataFrame.ReadParquet(file.FilePath);
+        decimal?[] y = read["st"].Struct.Field("y").ToArray<decimal?>();
+        DateTimeOffset?[] t = read["st"].Struct.Field("t").ToArray<DateTimeOffset?>();
+        long[] id = read["id"].ToArray<long>();
+        // The keys of the values as written: y's unscaled value at scale 2, t's microseconds.
+        (int Y, int T, long Id)[] keys = [.. Enumerable.Range(0, id.Length).Select(i => (
+            IcebergBuckets.Of(IcebergBuckets.HashDecimal((Int128)(y[i]!.Value * 100)), 8),
+            -IcebergBuckets.Of(IcebergBuckets.Hash((t[i]!.Value.UtcTicks - DateTime.UnixEpoch.Ticks) / 10), 8), id[i]))];
+        for (int i = 1; i < keys.Length; i++) Assert.True(keys[i - 1].CompareTo(keys[i]) <= 0, $"row {i}: {keys[i - 1]} then {keys[i]}");
+    }
+
+    [Fact]
     public async Task Removing_the_order_leaves_rows_as_they_come_and_an_order_the_writer_does_not_apply_too()
     {
         using var dir = new TempDirectory("iceberg-sort-");
@@ -277,15 +375,16 @@ public class IcebergSortOrderTests
         using (DataFrame df = DataFrame.From(rows)) df.WriteIceberg(table);
         Assert.Equal(rows.Select(static r => (r.x, r.s)), FileRows(Assert.Single(DataFiles(table))));
 
-        // A bucket order (another writer's): written unsorted (id 0), and compaction does not take the files for unsorted ones.
+        // An order of a transform this library does not know (another writer's): written unsorted (id 0), and compaction
+        // does not take the files for unsorted ones.
         string bucketed = Path.Combine(dir.Path, "b");
         Iceberg.CreateTable(bucketed, PolarsSchema.From<Row>());
         var fs = new LocalFileSystem(bucketed);
         using (PathTable t = PathTables.Load(fs, bucketed)!)
         using (var target = new PathTarget(fs, t, bucketed))
-            Assert.True(await target.TryCommitAsync(new TableChange([new TableUpdate.AddSortOrder(new SortOrder(1, [new SortField([1], MetadataParser.ParseTransform("bucket[4]"), false, true)])),
+            Assert.True(await target.TryCommitAsync(new TableChange([new TableUpdate.AddSortOrder(new SortOrder(1, [new SortField([1], MetadataParser.ParseTransform("zorder"), false, true)])),
                 new TableUpdate.SetDefaultSortOrder(TableUpdate.LastAdded)], []), async: true));
-        Assert.Equal(IcebergTransform.Bucket, Assert.Single(Iceberg.Detail(bucketed).SortOrder).Transform);
+        Assert.Equal(IcebergTransform.Unknown, Assert.Single(Iceberg.Detail(bucketed).SortOrder).Transform);
         using (DataFrame df = DataFrame.From(rows)) df.WriteIceberg(bucketed);
         ContentFile file = Assert.Single(DataFiles(bucketed));
         Assert.Equal(0, file.SortOrderId);
@@ -429,9 +528,11 @@ public class IcebergSortOrderTests
             Iceberg.CreateTable(Path.Combine(dir.Path, "u"), PolarsSchema.From<Row>(), sortOrder: [IcebergSortField.Asc("nope")])).Message);
         Assert.False(Directory.Exists(Path.Combine(dir.Path, "u", "metadata")));
 
-        Assert.Contains("bucket hash", Assert.Throws<ArgumentException>(() => IcebergSortField.Asc("id", IcebergTransform.Bucket, 4)).Message);
+        Assert.Equal("bucket(4, id) ASC NULLS FIRST", IcebergSortField.Asc("id", IcebergTransform.Bucket, 4).ToString());
+        Assert.Contains("needs its number of buckets", Assert.Throws<ArgumentException>(() => IcebergSortField.Asc("id", IcebergTransform.Bucket)).Message);
+        Assert.Throws<ArgumentOutOfRangeException>(() => IcebergSortField.Desc("id", IcebergTransform.Bucket, 0));
         Assert.Contains("needs its width", Assert.Throws<ArgumentException>(() => IcebergSortField.Asc("s", IcebergTransform.Truncate)).Message);
-        Assert.Contains("Only truncate takes a width", Assert.Throws<ArgumentException>(() => IcebergSortField.Desc("ts", IcebergTransform.Day, 2)).Message);
+        Assert.Contains("Only bucket and truncate take a parameter", Assert.Throws<ArgumentException>(() => IcebergSortField.Desc("ts", IcebergTransform.Day, 2)).Message);
         Assert.Throws<ArgumentOutOfRangeException>(() => IcebergSortField.Asc("s", IcebergTransform.Truncate, 0));
         Assert.Contains("not a sort transform", Assert.Throws<ArgumentException>(() => IcebergSortField.Asc("id", IcebergTransform.Void)).Message);
         Assert.Contains("use RemoveSortOrder", Assert.Throws<ArgumentException>(() => IcebergChange.SetSortOrder([])).Message);

@@ -21,8 +21,7 @@ internal static class SortOrders
     /// <param name="fields">The fields.</param>
     /// <param name="table">The table as messages name it, with what is refused ("The table at X was not changed: ").</param>
     /// <exception cref="IcebergException">A column is not one of the schema's (through structs), not primitive, a transform
-    /// is not one this kernel sorts by (bucket: no engine expression computes Iceberg's hash) or does not apply to its
-    /// column's type.</exception>
+    /// is not a sort transform or does not apply to its column's type.</exception>
     public static SortField[] Fields(IcebergSchema schema, IReadOnlyList<NewSortField> fields, string table)
     {
         var result = new SortField[fields.Count];
@@ -32,11 +31,8 @@ internal static class SortOrders
             IcebergField source = NewTables.Find(schema, field.Column)
                 ?? throw new IcebergException($"{table}the sort column '{field.Column}' is not a column of the table (nor a field of one of its structs).");
             Transform transform = MetadataParser.ParseTransform(field.Transform);
-            if (transform.Kind == TransformKind.Bucket)
-                throw new IcebergException($"{table}the table is not sorted by {transform.Text} of '{field.Column}': rows are sorted by the engine, which "
-                                           + "has no expression for Iceberg's bucket hash. Sort by the column itself, or by truncate[W] or a time transform of it.");
             if (transform.Kind is TransformKind.Unknown or TransformKind.Void)
-                throw new IcebergException($"{table}'{field.Transform}' is not a sort transform: use identity, truncate[W], year, month, day or hour.");
+                throw new IcebergException($"{table}'{field.Transform}' is not a sort transform: use identity, bucket[N], truncate[W], year, month, day or hour.");
             if (source.Type is not IcebergPrimitive primitive)
                 throw new IcebergException($"{table}the column '{field.Column}' is a {Kind(source.Type)}: a table is sorted by primitive columns "
                                            + "(a struct's field as 'struct.field').");
@@ -73,11 +69,12 @@ internal static class SortOrders
 
     /// <summary>
     /// Whether this kernel's writers sort rows by <paramref name="order"/> over <paramref name="schema"/>: a sorted order
-    /// whose every field is an identity, truncate or time transform of a primitive column reached through structs. Others
-    /// (a bucket, an unknown transform, a source gone; tables other writers made) are written unsorted.
+    /// whose every field is an identity, bucket, truncate or time transform of a primitive column reached through structs.
+    /// Others (an unknown transform, a source gone; tables other writers made) are written unsorted.
     /// </summary>
     public static bool Applies(SortOrder order, IcebergSchema schema) =>
         order.Fields.Count > 0 && order.Fields.All(f => f.SourceIds.Count == 1
-            && f.Transform.Kind is TransformKind.Identity or TransformKind.Truncate or TransformKind.Year or TransformKind.Month or TransformKind.Day or TransformKind.Hour
+            && f.Transform.Kind is TransformKind.Identity or TransformKind.Bucket or TransformKind.Truncate or TransformKind.Year or TransformKind.Month
+                or TransformKind.Day or TransformKind.Hour
             && schema.PathOf(f.SourceIds[0]) is not null && schema.FindField(f.SourceIds[0])?.Type is IcebergPrimitive p && NewTables.Applies(f.Transform.Kind, p.Kind));
 }

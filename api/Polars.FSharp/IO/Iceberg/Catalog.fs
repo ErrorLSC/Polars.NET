@@ -114,7 +114,7 @@ type IcebergPartitionField =
         { Column = info.Column; Transform = transform; Name = info.Name }
 
 /// <summary>
-/// A field of an Iceberg sort order: a source column (dotted for a struct's field), a transform of it (Identity, Truncate,
+/// A field of an Iceberg sort order: a source column (dotted for a struct's field), a transform of it (Identity, Bucket, Truncate,
 /// Year, Month, Day or Hour), the direction and where nulls go. Made with Asc or Desc; nulls come first in ascending order
 /// and last in descending order unless told otherwise (Iceberg's defaults). Rows are sorted by the transform's value, then
 /// by the next field.
@@ -122,7 +122,7 @@ type IcebergPartitionField =
 type IcebergSortField =
     { /// <summary>The source column, dotted for a nested one.</summary>
       Column: string
-      /// <summary>The transform (a table another writer sorted by a bucket shows Bucket in its detail).</summary>
+      /// <summary>The transform (Bucket: rows sorted by bucket number).</summary>
       Transform: IcebergTransform
       /// <summary>Whether the values sort in descending order.</summary>
       Descending: bool
@@ -134,11 +134,10 @@ type IcebergSortField =
         match transform with
         | IcebergTransform.Truncate w when w <= 0 ->
             raise (ArgumentOutOfRangeException(nameof transform, w, "A truncate transform needs a positive width."))
-        | IcebergTransform.Bucket _ ->
-            invalidArg (nameof transform) ($"A table is not sorted by a bucket of '{column}': rows are sorted by the engine, which has no expression for "
-                                           + "Iceberg's bucket hash. Sort by the column itself, or by Truncate or a time transform of it.")
+        | IcebergTransform.Bucket n when n <= 0 ->
+            raise (ArgumentOutOfRangeException(nameof transform, n, "A bucket transform needs a positive number of buckets."))
         | IcebergTransform.Void | IcebergTransform.Unknown ->
-            invalidArg (nameof transform) $"{transform} is not a sort transform: use Identity, Truncate, Year, Month, Day or Hour."
+            invalidArg (nameof transform) $"{transform} is not a sort transform: use Identity, Bucket, Truncate, Year, Month, Day or Hour."
         | _ -> ()
         { Column = column; Transform = transform; Descending = descending; NullsFirst = nullsFirst }
 
@@ -174,7 +173,7 @@ type IcebergSortField =
             | IcebergTransform.Month -> "month"
             | IcebergTransform.Day -> "day"
             | IcebergTransform.Hour -> "hour"
-            | t -> invalidArg "sortOrder" $"{t} is not a sort transform: use Identity, Truncate, Year, Month, Day or Hour."
+            | t -> invalidArg "sortOrder" $"{t} is not a sort transform: use Identity, Bucket, Truncate, Year, Month, Day or Hour."
         IcebergKernelSortField(this.Column, transform, this.Descending, this.NullsFirst)
 
     static member internal Kernels(fields: IcebergSortField seq option) =

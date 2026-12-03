@@ -470,7 +470,8 @@ let ``A table made with a sort order writes its rows sorted, and the order chang
     Assert.Empty((Iceberg.Detail table).SortOrder)
     Iceberg.SetSortOrder(table, [ IcebergSortField.Desc("Region", IcebergTransform.Truncate 1, nullsFirst = true) ])
     Assert.Equal<string list>([ "truncate(1, Region) DESC NULLS FIRST" ], (Iceberg.Detail table).SortOrder |> List.map string)
-    Assert.Throws<ArgumentException>(fun () -> IcebergSortField.Asc("Id", IcebergTransform.Bucket 4) |> ignore) |> ignore
+    Assert.Equal("bucket(4, Id) DESC NULLS LAST", string (IcebergSortField.Desc("Id", IcebergTransform.Bucket 4)))
+    Assert.Throws<ArgumentOutOfRangeException>(fun () -> IcebergSortField.Asc("Id", IcebergTransform.Bucket 0) |> ignore) |> ignore
     Assert.Throws<ArgumentException>(fun () -> IcebergChange.SetSortOrder [] |> ignore) |> ignore
     Assert.Throws<IcebergException>(fun () -> Iceberg.SetSortOrder(table, [ IcebergSortField.Asc("Day", IcebergTransform.Hour) ])) |> ignore
 

@@ -1,8 +1,11 @@
 using Apache.Arrow;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Polars.NET.Core.Enums;
+using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Helpers;
 using Polars.NET.Core.Wrappers;
 
@@ -11,7 +14,8 @@ namespace Polars.NET.Core.Iceberg;
 /// <summary>
 /// A table's sort order as the engine's sort: per sort field the value its transform gives (computed as the spec
 /// defines it: time transforms from the UTC instant, by floor division; truncation of numbers by floor division by the
-/// width, of strings to code points, of binaries to bytes), its direction and null order. Values compare as Iceberg
+/// width, of strings to code points, of binaries to bytes; buckets by Iceberg's hash, batch by batch), its direction and
+/// null order. Values compare as Iceberg
 /// orders them: strings and binaries by their bytes, NaN after every number (the engine's order).
 /// </summary>
 internal static class IcebergSortKeys
@@ -21,7 +25,7 @@ internal static class IcebergSortKeys
     /// <summary>
     /// <paramref name="rows"/> (the table's columns, as <see cref="IcebergWriteColumns.Aligned"/> shapes them; consumed)
     /// sorted by the table's default order, and the order's id; the rows as they are and 0 when the table is unsorted or
-    /// its order is not one this writer applies (<see cref="SortOrders.Applies"/>: a bucket, an unknown transform).
+    /// its order is not one this writer applies (<see cref="SortOrders.Applies"/>: an unknown transform).
     /// </summary>
     internal static (LazyFrameHandle Rows, int OrderId) Sorted(LazyFrameHandle rows, TableMetadata m)
     {
@@ -99,8 +103,37 @@ internal static class IcebergSortKeys
             (TransformKind.Truncate, PrimitiveKind.Decimal) => PolarsWrapper.FloorDiv(PolarsWrapper.ExprToPhysical(value), PolarsWrapper.Lit((Int128)t.Parameter)),
             (TransformKind.Truncate, PrimitiveKind.String) => PolarsWrapper.StrHead(value, PolarsWrapper.Lit((long)t.Parameter)),
             (TransformKind.Truncate, PrimitiveKind.Binary) => PolarsWrapper.BinHead(value, PolarsWrapper.Lit((long)t.Parameter)),
+            // Hashed in the table's type: a struct the engine could not shape comes with its leaves as given (a timestamp
+            // in milliseconds, say), cast only when written. Uuids and fixed values go as given (bytes, or a uuid's text).
+            (TransformKind.Bucket, PrimitiveKind.Uuid or PrimitiveKind.Fixed) => Bucketed(value, source, t.Parameter),
+            (TransformKind.Bucket, _) => Bucketed(IcebergWriteColumns.CastTo(value, source, string.Join('.', path)), source, t.Parameter),
             _ => throw new InvalidOperationException($"The sort transform {t.Text} of a {source} column is not applied here."),
         };
+
+        // A bucket (Iceberg's hash, no engine expression computes it): made from the batches the engine hands over.
+        static ExprHandle Bucketed(ExprHandle value, IcebergPrimitive type, int buckets)
+        {
+            using DataTypeHandle int32 = PolarsWrapper.NewPrimitiveType((int)PlDataType.Int32);
+            return PolarsWrapper.MapMany(value, [], Buckets, int32);
+
+            // The engine's array is released as soon as the buckets are made (else it waits for the collector).
+            IArrowArray Buckets(IReadOnlyList<IArrowArray> values)
+            {
+                try
+                {
+                    return IcebergBuckets.Of(values[0], type, buckets);
+                }
+                catch (IcebergException e)
+                {
+                    // Relayed through the engine: the caller sees this exception, not the engine's.
+                    throw ManagedErrorRelay.Capture(e);
+                }
+                finally
+                {
+                    foreach (IArrowArray v in values) v.Dispose();
+                }
+            }
+        }
 
         static ExprHandle Int32(ExprHandle e) => Cast(e, PolarsWrapper.NewPrimitiveType((int)PlDataType.Int32));
 

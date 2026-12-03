@@ -173,7 +173,7 @@ internal sealed class PartitionKeys
                     Identity(builder, key, source, i);
                     break;
                 case TransformKind.Bucket:
-                    ((NativeFixedWidthBuilder<int>)builder).Append(IcebergBuckets.Of(Hash(key.Source, source, i), t.Parameter));
+                    ((NativeFixedWidthBuilder<int>)builder).Append(IcebergBuckets.Of(IcebergBuckets.HashAt(key.Source, source, i), t.Parameter));
                     break;
                 case TransformKind.Truncate:
                     Truncate(builder, key, source, i, t.Parameter);
@@ -269,20 +269,8 @@ internal sealed class PartitionKeys
         static long Floor(long value, long unit) => Math.DivRem(value, unit, out long r) - (r < 0 ? 1 : 0);
     }
 
-    /// <summary>A value's bucket hash (the spec's Appendix B): integers, dates, times and timestamps as longs, strings by their UTF-8 bytes.</summary>
-    private static int Hash(IcebergPrimitive type, IArrowArray source, int i) => type.Kind switch
-    {
-        PrimitiveKind.Int or PrimitiveKind.Long or PrimitiveKind.Date or PrimitiveKind.Time or PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz =>
-            IcebergBuckets.Hash(Integer(source, i)),
-        // Nanoseconds hash as the microseconds they fall in (floored), so that both units bucket a value alike.
-        PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs => IcebergBuckets.HashNanos(Integer(source, i)),
-        PrimitiveKind.String or PrimitiveKind.Binary or PrimitiveKind.Fixed or PrimitiveKind.Uuid => IcebergBuckets.Hash(ArrowBytes.Of(source, i)),
-        PrimitiveKind.Decimal => IcebergBuckets.HashDecimal(Unscaled((Decimal128Array)source, i)),
-        _ => throw new IcebergException($"No bucket is computed for values of type {type}."),
-    };
-
     /// <summary>An integer, date (days), time (microseconds) or timestamp (in its column's unit: the table's) value of the rows.</summary>
-    private static long Integer(IArrowArray a, int i) => a switch
+    internal static long Integer(IArrowArray a, int i) => a switch
     {
         Int32Array x => x.GetValue(i)!.Value,
         Int64Array x => x.GetValue(i)!.Value,
@@ -294,7 +282,7 @@ internal sealed class PartitionKeys
         _ => throw new IcebergException($"A partition source column came as {a.Data.DataType.Name}, not as integers."),
     };
 
-    private static Int128 Unscaled(Decimal128Array a, int i) =>
+    internal static Int128 Unscaled(Decimal128Array a, int i) =>
         MemoryMarshal.Cast<byte, Int128>(a.ValueBuffer.Span)[a.Offset + i];
 
     /// <summary>The column at a path of struct field indices (a null struct makes its fields null).</summary>

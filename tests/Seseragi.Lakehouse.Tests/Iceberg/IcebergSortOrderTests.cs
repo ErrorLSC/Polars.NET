@@ -167,7 +167,7 @@ public sealed class IcebergSortOrderTests
         Assert.Contains("the sort column 'X' is not a column", Refused(m, new TableEdit.SetSortOrder([F("X")])));
         Assert.Contains("the transform hour does not apply to the column 'd' of type date", Refused(m, new TableEdit.SetSortOrder([F("d", "hour")])));
         Assert.Contains("the transform truncate[2] does not apply to the column 'ts'", Refused(m, new TableEdit.SetSortOrder([F("ts", "truncate[2]")])));
-        Assert.Contains("not sorted by bucket[4] of 'id'", Refused(m, new TableEdit.SetSortOrder([F("id", "bucket[4]")])));
+        Assert.Contains("'bucket[0]' is not a sort transform: use identity, bucket[N]", Refused(m, new TableEdit.SetSortOrder([F("id", "bucket[0]")])));
         Assert.Contains("'void' is not a sort transform", Refused(m, new TableEdit.SetSortOrder([F("id", "void")])));
         Assert.Contains("'zorder' is not a sort transform", Refused(m, new TableEdit.SetSortOrder([F("id", "zorder")])));
     }
@@ -226,12 +226,12 @@ public sealed class IcebergSortOrderTests
     }
 
     [Fact]
-    public void Writers_apply_orders_of_identity_truncate_and_time_transforms_only()
+    public void Writers_apply_orders_of_identity_bucket_truncate_and_time_transforms_only()
     {
         IcebergSchema schema = new(0, Columns, []);
         Assert.True(SortOrders.Applies(new SortOrder(1, [Desc(2), Asc(3, "truncate[2]"), Asc(4, "hour"), Asc(5, "day"), Asc(8)]), schema));
         Assert.False(SortOrders.Applies(new SortOrder(0, []), schema));
-        Assert.False(SortOrders.Applies(new SortOrder(1, [Asc(2), Asc(1, "bucket[4]")]), schema));
+        Assert.True(SortOrders.Applies(new SortOrder(1, [Asc(2), Asc(1, "bucket[4]"), Desc(3, "bucket[16]")]), schema));
         Assert.False(SortOrders.Applies(new SortOrder(1, [Asc(1, "zorder")]), schema));
         // A source gone, inside a list, or not primitive.
         Assert.False(SortOrders.Applies(new SortOrder(1, [Asc(42)]), schema));
@@ -264,8 +264,10 @@ public sealed class IcebergSortOrderTests
         Assert.Empty(Groups(sorted, Data("ok", Target, 2), Data("ok2", Target * 3 / 2, 2)));
         // Small files of the order: Spark's rules (five, or more than the target).
         Assert.Empty(Groups(sorted, Data("a", 100, 2), Data("b", 100, 2)));
-        // Unsorted tables, and orders writers do not apply (a bucket): sizes alone.
+        // Unsorted tables, and orders writers do not apply (an unknown transform): sizes alone.
         Assert.Empty(Groups(Table(), Data("a", Target, 0), Data("b", Target, null)));
-        Assert.Empty(Groups(Table([new(0, []), new(1, [Asc(1, "bucket[4]")])], 1), Data("a", Target, 0)));
+        Assert.Empty(Groups(Table([new(0, []), new(1, [Asc(1, "zorder")])], 1), Data("a", Target, 0)));
+        // A bucket order is applied: a file not written in it is rewritten.
+        Assert.Equal([["a"]], Groups(Table([new(0, []), new(1, [Asc(1, "bucket[4]")])], 1), Data("a", Target, 0)));
     }
 }

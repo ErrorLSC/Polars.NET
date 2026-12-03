@@ -1,5 +1,8 @@
 using Apache.Arrow;
 using Apache.Arrow.Arrays;
+using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
@@ -32,6 +35,101 @@ public sealed class IcebergBucketTests
         Assert.Equal(1210000089, IcebergBuckets.Hash("iceberg"u8));
         Assert.Equal(1488055340, IcebergBuckets.Hash(Convert.FromHexString("F79C3E09677C4BBDA4793F349CB785E7")));
         Assert.Equal(-188683207, IcebergBuckets.Hash([0x00, 0x01, 0x02, 0x03]));
+    }
+
+    [Fact]
+    public void ArraysBucketEveryValueAsItsHashDoes_NullsStayNull()
+    {
+        var random = new Random(5);
+        long?[] longs = [.. Enumerable.Range(0, 300).Select(i => i % 13 == 0 ? null : (long?)random.NextInt64(-5_000_000_000_000_000, 5_000_000_000_000_000))];
+        string?[] strings = [.. Enumerable.Range(0, 300).Select(i => i % 11 == 0 ? null : $"customer_{random.Next(100_000)}{(i % 3 == 0 ? "é字" : "")}")];
+
+        // Integers, dates and timestamps by their count; nanoseconds floored to microseconds.
+        var intBuilder = new Int32Array.Builder();
+        var longBuilder = new Int64Array.Builder();
+        foreach (long? v in longs)
+        {
+            if (v is long l)
+            {
+                intBuilder.Append((int)(l % 1_000_000));
+                longBuilder.Append(l);
+            }
+            else
+            {
+                intBuilder.AppendNull();
+                longBuilder.AppendNull();
+            }
+        }
+        using Int32Array ints = intBuilder.Build(PooledArrowAllocator.Instance);
+        Same(ints, IcebergPrimitive.Int, 7, i => IcebergBuckets.Hash(ints.GetValue(i)!.Value));
+        using Int64Array wide = longBuilder.Build(PooledArrowAllocator.Instance);
+        Same(wide, IcebergPrimitive.Long, 7, i => IcebergBuckets.Hash(longs[i]!.Value));
+        using TimestampArray nanos = Timestamps(TimeUnit.Nanosecond);
+        Same(nanos, IcebergPrimitive.TimestampNs, 16, i => IcebergBuckets.HashNanos(nanos.Values[i]));
+        using TimestampArray micros = Timestamps(TimeUnit.Microsecond);
+        Same(micros, IcebergPrimitive.TimestampTz, 16, i => IcebergBuckets.Hash(micros.Values[i]));
+        // Decimals by their unscaled value.
+        var decimals = new Decimal128Array.Builder(new Decimal128Type(20, 2));
+        foreach (long? v in longs)
+        {
+            if (v is long l) decimals.Append(l / 1000 / 100m);
+            else decimals.AppendNull();
+        }
+        using Decimal128Array dec = decimals.Build(PooledArrowAllocator.Instance);
+        Same(dec, new IcebergPrimitive(PrimitiveKind.Decimal, 20, 2), 5, i => IcebergBuckets.HashDecimal(longs[i]!.Value / 1000));
+        // Strings by their UTF-8, whatever their layout; binary and fixed values by their bytes.
+        using StringArray plain = new StringArray.Builder().AppendRange(strings).Build(PooledArrowAllocator.Instance);
+        using LargeStringArray large = new LargeStringArray.Builder().AppendRange(strings).Build(PooledArrowAllocator.Instance);
+        var viewBuilder = new StringViewArray.Builder();
+        foreach (string? v in strings)
+        {
+            if (v is null) viewBuilder.AppendNull();
+            else viewBuilder.Append(v);
+        }
+        using StringViewArray views = viewBuilder.Build(PooledArrowAllocator.Instance);
+        foreach (IArrowArray layout in (IArrowArray[])[plain, large, views])
+            Same(layout, IcebergPrimitive.String, 16, i => IcebergBuckets.Hash(System.Text.Encoding.UTF8.GetBytes(strings[i]!)));
+        Same(plain, IcebergPrimitive.Binary, 3, i => IcebergBuckets.Hash(System.Text.Encoding.UTF8.GetBytes(strings[i]!)));
+
+        // A slice: from where it is cut.
+        using IArrowArray slice = wide.Slice(5, 100);
+        using Int32Array sliced = IcebergBuckets.Of(slice, IcebergPrimitive.Long, 7);
+        using Int32Array whole = IcebergBuckets.Of(wide, IcebergPrimitive.Long, 7);
+        Assert.Equal(whole.ToArray().Skip(5).Take(100), sliced.ToArray());
+
+        // Instants over decades around the epoch, to the tick (100 ns): before the epoch, nanoseconds floor to the microsecond.
+        TimestampArray Timestamps(TimeUnit unit)
+        {
+            var b = new TimestampArray.Builder(unit, "UTC");
+            foreach (long? v in longs)
+            {
+                if (v is long l) b.Append(DateTimeOffset.UnixEpoch.AddTicks(l / 1000 + 3));
+                else b.AppendNull();
+            }
+            return b.Build(PooledArrowAllocator.Instance);
+        }
+
+        static void Same(IArrowArray values, IcebergPrimitive type, int n, Func<int, int> hash)
+        {
+            using Int32Array buckets = IcebergBuckets.Of(values, type, n);
+            Assert.Equal(values.Length, buckets.Length);
+            for (int i = 0; i < values.Length; i++)
+                Assert.Equal(values.IsNull(i) ? null : IcebergBuckets.Of(hash(i), n), buckets.GetValue(i));
+        }
+    }
+
+    [Fact]
+    public void UuidsHashTheirBytes_AlsoWhenGivenAsText()
+    {
+        // The spec's uuid (Appendix B: 1488055340), as 16 bytes and as text in either case.
+        byte[] bytes = Convert.FromHexString("F79C3E09677C4BBDA4793F349CB785E7");
+        using BinaryArray given = new BinaryArray.Builder().Append(bytes.AsSpan()).Build(PooledArrowAllocator.Instance);
+        using StringArray texts = new StringArray.Builder().AppendRange(["f79c3e09-677c-4bbd-a479-3f349cb785e7", "F79C3E09-677C-4BBD-A479-3F349CB785E7"]).Build(PooledArrowAllocator.Instance);
+        int expected = IcebergBuckets.Of(1488055340, 16);
+        using (Int32Array b = IcebergBuckets.Of(given, IcebergPrimitive.Uuid, 16)) Assert.Equal([expected], b.ToArray());
+        using (Int32Array b = IcebergBuckets.Of(texts, IcebergPrimitive.Uuid, 16)) Assert.Equal([expected, expected], b.ToArray());
+        using StringArray bad = new StringArray.Builder().Append("f79c3e09-677c-4bbd-a479-3f349cb785e").Build(PooledArrowAllocator.Instance);
+        Assert.Contains("is not a uuid", Assert.Throws<IcebergException>(() => IcebergBuckets.Of(bad, IcebergPrimitive.Uuid, 16)).Message);
     }
 
     [Fact]
