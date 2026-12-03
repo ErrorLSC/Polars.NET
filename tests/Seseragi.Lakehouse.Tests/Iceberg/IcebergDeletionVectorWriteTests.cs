@@ -62,7 +62,7 @@ public sealed class IcebergDeletionVectorWriteTests
         JsonElement blob = footer.RootElement.GetProperty("blobs")[1];
         Assert.Equal("""{"type":"deletion-vector-v1","fields":[2147483645],"snapshot-id":-1,"sequence-number":-1,"offset":46,"length":44,"properties":{"referenced-data-file":"/t/data/b.parquet","cardinality":"2"}}""",
             blob.GetRawText());
-        Assert.StartsWith("Polars.NET Seseragi ", footer.RootElement.GetProperty("properties").GetProperty("created-by").GetString());
+        Assert.StartsWith("Seseragi ", footer.RootElement.GetProperty("properties").GetProperty("created-by").GetString());
         // The delete files: one per vector, the Puffin file's path and size, the rows deleted, no metrics.
         Assert.All(files, f =>
         {

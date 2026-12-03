@@ -5,8 +5,8 @@ namespace Kaminari.Sazanami.Concurrency;
 
 /// <summary>
 /// Work any thread may run, once — the thread pool's helpers and every thread that waits for it (the rayon way, scoped
-/// to the group). <see cref="Fork{T}"/> queues an item and a helper on the thread pool, which runs the group's oldest
-/// items not started yet while its budget has a thread for it; a thread that needs an item (<see cref="Join{T}"/>) runs
+/// to the group). <see cref="Fork{T}"/> queues an item, and a helper on the thread pool unless as many as may run at once
+/// are queued already; a helper runs the group's oldest items not started yet while its budget has a thread for it; a thread that needs an item (<see cref="Join{T}"/>) runs
 /// it itself when no one has started it, else runs the group's other items not started yet meanwhile, and only then
 /// waits — for the thread running it. Work on the pool is help, never a dependency: a caller on a pool with no worker
 /// to spare still finishes, on its own thread.
@@ -22,6 +22,8 @@ namespace Kaminari.Sazanami.Concurrency;
 internal sealed class WorkGroup(WorkBudget? budget = null)
 {
     private readonly ConcurrentQueue<Work> _queued = new();
+    private int _asked; // helpers queued to the pool that have not started
+    private int _deferred; // helpers not queued because as many as may run were queued already: asked for as those start
 
     /// <summary>Queues <paramref name="body"/> for a helper; whoever joins it first when no helper has started it runs it.</summary>
     public Work<T> Fork<T>(Func<T> body) => Queue(new Work<T>(body));
@@ -32,35 +34,65 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
     private TWork Queue<TWork>(TWork work) where TWork : Work
     {
         _queued.Enqueue(work);
-        ThreadPool.UnsafeQueueUserWorkItem(static group => group.Help(), this, preferLocal: false);
+        AskForHelper();
         return work;
+    }
+
+    // Queues a helper unless as many as may run at once (the budget's threads; with none, a thread per CPU) are queued
+    // already and have not started: those run the items queued meanwhile, and the helper not queued is deferred — asked
+    // for by one of them as it starts, while items are left. So a helper per item, as before, but never more than that
+    // many waiting in the pool's queue: a helper per item queued at once filled it with requests that find nothing to do
+    // wherever callers run their items themselves (thousands, ahead of everyone else's work on a busy pool).
+    private void AskForHelper()
+    {
+        int most = budget?.Max ?? Environment.ProcessorCount;
+        for (int asked = Volatile.Read(ref _asked); asked < most; asked = Volatile.Read(ref _asked))
+        {
+            if (Interlocked.CompareExchange(ref _asked, asked + 1, asked) != asked) continue;
+            ThreadPool.UnsafeQueueUserWorkItem(static group => group.Help(), this, preferLocal: false);
+            return;
+        }
+        Interlocked.Increment(ref _deferred);
+    }
+
+    // Takes a deferred helper's place (false: none deferred).
+    private bool TakeDeferred()
+    {
+        for (int deferred = Volatile.Read(ref _deferred); deferred > 0; deferred = Volatile.Read(ref _deferred))
+            if (Interlocked.CompareExchange(ref _deferred, deferred - 1, deferred) == deferred) return true;
+        return false;
     }
 
     // A helper: the group's items not started yet, oldest first, while its slot is held (none free: left to the joiners
     // and the helpers already running).
     private void Help()
     {
+        Interlocked.Decrement(ref _asked);
         if (budget is not null && !budget.TryEnter()) return;
         try
         {
-            while (RunNext()) { }
+            bool asked = false;
+            while (_queued.TryDequeue(out Work? work))
+            {
+                if (!work.TryClaim()) continue;
+                if (!asked)
+                {
+                    asked = true;
+                    // A deferred one, while this one works; none needed once the queue is empty (the helpers queued
+                    // when one was deferred run what comes until then).
+                    if (TakeDeferred())
+                    {
+                        if (!_queued.IsEmpty) AskForHelper();
+                        else Volatile.Write(ref _deferred, 0);
+                    }
+                }
+                work.Run();
+            }
         }
         finally
         {
             budget?.Exit();
         }
-    }
-
-    // Runs the oldest item no one has started (false: none left).
-    private bool RunNext()
-    {
-        while (_queued.TryDequeue(out Work? work))
-        {
-            if (!work.TryClaim()) continue;
-            work.Run();
-            return true;
-        }
-        return false;
     }
 
     // A joiner's run of an item it claimed: counted among the threads at work while it runs.
@@ -211,8 +243,9 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
     /// <summary>
     /// Runs <paramref name="body"/> for every index from <paramref name="fromInclusive"/> to <paramref name="toExclusive"/>:
     /// this thread takes the indices in turn, and helpers of the pool (<paramref name="maxDegreeOfParallelism"/> threads
-    /// in all) take them too while they last; returns once every index is done — waiting only for the indices running
-    /// helpers took (a helper that starts late finds none and is not waited for). After a failure no index starts; the
+    /// in all, asked for one at a time: each that starts asks for the next while indices are left) take them too while
+    /// they last; returns once every index is done — waiting only for the indices running helpers took (a helper that
+    /// starts late finds none and is not waited for). After a failure no index starts; the
     /// failure of the lowest index that failed is rethrown as thrown. The replacement of <c>Parallel.For</c>, whose
     /// caller waits for a queued task of its own at the end (a worker of the pool, unless the caller is one).
     /// </summary>
@@ -230,9 +263,8 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxDegreeOfParallelism);
         int count = toExclusive - fromInclusive;
         if (count <= 0) return;
-        var loop = new Loop<TLocal>(fromInclusive, toExclusive, init, body, finish);
-        int helpers = Math.Min(maxDegreeOfParallelism, count) - 1;
-        for (int h = 0; h < helpers; h++) ThreadPool.UnsafeQueueUserWorkItem(static loop => loop.Help(), loop, preferLocal: false);
+        var loop = new Loop<TLocal>(fromInclusive, toExclusive, Math.Min(maxDegreeOfParallelism, count) - 1, init, body, finish);
+        loop.AskForHelper();
         loop.Run();
         loop.Close();
         loop.ThrowIfFailed();
@@ -292,17 +324,31 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
     }
 
     // One For: an index counter taken by the caller and its helpers; the helpers at work counted, so the caller waits
-    // for those alone (a helper starting after the caller closed the loop does nothing).
-    private sealed class Loop<TLocal>(int from, int to, Func<TLocal> init, Action<int, TLocal> body, Action<TLocal> finish)
+    // for those alone (a helper starting after the caller closed the loop does nothing). Helpers are asked for one at a
+    // time: the loop asks for one, and each that starts asks for the next while indices are left, up to `helpers` in
+    // all. A loop its caller ran through alone (a busy pool, a small loop) leaves at most one request in the pool's
+    // queue, not one per helper it could have had; and that request, run late, holds no more than the closed loop (its
+    // delegates let go).
+    private sealed class Loop<TLocal>(int from, int to, int helpers, Func<TLocal> init, Action<int, TLocal> body, Action<TLocal> finish)
     {
         private readonly object _gate = new();
         private int _next = from;
+        private int _unasked = helpers;
         private int _helping;
         private bool _closed, _failed;
         private int _failedAt = int.MaxValue;
         private Exception? _failure;
+        private Func<TLocal>? _init = init;
+        private Action<int, TLocal>? _body = body;
+        private Action<TLocal>? _finish = finish;
 
-        public void Help()
+        // Queues a helper while the loop may still have one.
+        public void AskForHelper()
+        {
+            if (Interlocked.Decrement(ref _unasked) >= 0) ThreadPool.UnsafeQueueUserWorkItem(static loop => loop.Help(), this, preferLocal: false);
+        }
+
+        private void Help()
         {
             lock (_gate)
             {
@@ -311,6 +357,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
             }
             try
             {
+                if (!Volatile.Read(ref _failed) && Volatile.Read(ref _next) < to) AskForHelper(); // the next, while this one works
                 Run();
             }
             finally
@@ -322,9 +369,11 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
             }
         }
 
+        // The caller's run (before Close) and a helper's (counted: Close waits for it), so the delegates are still there.
         public void Run()
         {
             if (Volatile.Read(ref _failed) || Volatile.Read(ref _next) >= to) return;
+            var (init, body, finish) = (_init!, _body!, _finish!);
             TLocal local = default!;
             bool made = false;
             try
@@ -380,6 +429,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
                 _closed = true;
                 while (_helping > 0) Monitor.Wait(_gate);
             }
+            (_init, _body, _finish) = (null, null, null); // no one runs the loop now: a late helper holds nothing of the caller's
         }
 
         public void ThrowIfFailed()

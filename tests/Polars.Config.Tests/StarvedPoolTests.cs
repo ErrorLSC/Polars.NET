@@ -144,7 +144,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     /// </summary>
     /// <param name="call">The call.</param>
     /// <param name="spare">Workers let go before the call starts (free for it: an asynchronous call's continuations).</param>
-    private static TimeSpan OnAFullPool(Action call, int spare = 0)
+    internal static TimeSpan OnAFullPool(Action call, int spare = 0)
     {
         ThreadPool.GetMaxThreads(out int workers, out int ports);
         ThreadPool.GetMinThreads(out int minWorkers, out _);
