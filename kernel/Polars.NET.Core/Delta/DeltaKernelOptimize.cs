@@ -6,7 +6,6 @@ using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Parquet;
 using Apache.Arrow;
-using Kaminari.Sazanami.Curves;
 using Kaminari.Sazanami.Ordering;
 using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Enums;
@@ -44,8 +43,6 @@ internal sealed record CubeSizes(long Min, long Target)
 /// </summary>
 internal static class DeltaKernelOptimize
 {
-    private const string ZPrefix = "__seseragi_z";
-
     /// <param name="tablePath">The table location: a local directory or a cloud URL.</param>
     /// <param name="targetFileSize">The size, in bytes, files are compacted toward.</param>
     /// <param name="partitionFilters">Only partitions whose partition columns have these values (text, as in the log).</param>
@@ -178,7 +175,6 @@ internal static class DeltaKernelOptimize
             if (field.Type is not (PrimitiveType or DecimalType) || field.Type is PrimitiveType { Name: PrimitiveType.Binary or PrimitiveType.Variant })
                 throw new DeltaException($"The column '{column}' of type {field.Type} cannot be Z-ordered by.");
         }
-        if (zOrderColumns is { Length: > 63 }) throw new DeltaException("Z-ordering takes at most 63 columns.");
     }
 
     /// <summary>
@@ -354,18 +350,20 @@ internal static class DeltaKernelOptimize
     private static void Rewrite(DmlTable table, List<AddAction> bin, string[]? zOrderColumns, long target, DmlPlan plan, CancellationToken cancellationToken)
     {
         StructType schema = table.Snapshot.Schema;
-        LazyFrameHandle rows = DmlTable.Concat([.. bin.Select(f => table.ScanFile(f))])!;
+        LazyFrameHandle Rows() => DmlTable.Concat([.. bin.Select(f => table.ScanFile(f))])!;
 
         // A compacted bin is streamed into one file: bins are packed by size on disk, and splitting by the sink's
         // in-memory estimate would leave small files that the next optimize compacts again. Z-ordered rows are cut
-        // in order into files of about the target size on disk, by rows.
+        // in order, by rows, into Spark's number of files: max(1, ⌊bytes on disk / target⌋).
+        LazyFrameHandle rows;
         ulong maxRows = 0;
-        if (zOrderColumns is not null)
+        if (zOrderColumns is null) rows = Rows();
+        else
         {
-            rows = ZOrder(rows, zOrderColumns, schema, table.RowIdColumns, out long height);
-            long inputBytes = bin.Sum(f => f.Size);
-            long files = Math.Max(1, (inputBytes + target - 1) / target);
+            long height = bin.Sum(table.LiveRows);
+            long files = Math.Max(1, bin.Sum(f => f.Size) / target);
             maxRows = (ulong)Math.Max(1, (height + files - 1) / files);
+            rows = ZOrdered(Rows, zOrderColumns, height);
         }
         foreach (AddAction add in DeltaKernelWrite.WriteFiles(table, rows, schema, plan.Now, checkNotNull: false, maxRows, approxBytesPerFile: 0,
                      cancellationToken: cancellationToken))
@@ -475,22 +473,17 @@ internal static class DeltaKernelOptimize
     private static void ClusterCube(
         DmlTable table, List<AddAction> files, List<StructField[]> columns, long target, string cubeColumns, DmlPlan plan, CancellationToken cancellationToken)
     {
-        long totalRows = files.Sum(f => Math.Max(0, (f.ParsedStats?.NumRecords ?? 0) - (f.DeletionVector?.Cardinality ?? 0)));
+        long totalRows = files.Sum(table.LiveRows);
         long totalBytes = files.Sum(f => f.Size);
-        int buckets = (int)Math.Clamp((totalBytes + target - 1) / target, 1, 1 << 20);
+        int buckets = (int)Math.Clamp(totalBytes / target, 1, 1 << 20); // Spark's max(1, ⌊bytes / target⌋)
 
         // The sample: every n-th row's clustering columns.
         ExprHandle[] Keys() => [.. columns.Select((path, i) => PolarsWrapper.Alias(PathExpr(path), $"c{i}"))];
         LazyFrameHandle Rows() => DmlTable.Concat([.. files.Select(f => table.ScanFile(f))])!;
-        long step = Math.Max(1, totalRows / SampleRows);
         RangeBoundaries[] boundaries;
         ulong[] bucketBoundaries;
-        using (LazyFrameHandle indexed = PolarsWrapper.LazyFrameWithRowIndex(Rows(), SampleIndexColumn, 0))
+        using (RecordBatch batch = Sample(Rows, Keys(), totalRows))
         {
-            LazyFrameHandle sampled = PolarsWrapper.LazyFilter(PolarsWrapper.LazyClone(indexed),
-                PolarsWrapper.Eq(PolarsWrapper.Rem(PolarsWrapper.Col(SampleIndexColumn), PolarsWrapper.Lit(step)), PolarsWrapper.Lit(0L)));
-            using DataFrameHandle sample = PolarsWrapper.LazyCollect(PolarsWrapper.LazySelect(sampled, Keys()), PlEngine.Streaming);
-            using RecordBatch batch = ArrowFfiBridge.ExportDataFrame(sample);
             boundaries = [.. Enumerable.Range(0, columns.Count).Select(i => RangeBoundaries.FromSample(batch.Column(i), RangeIds))];
             ulong[] sampleKeys = KeysOf([.. Enumerable.Range(0, columns.Count).Select(batch.Column)], boundaries, batch.Length);
             bucketBoundaries = ClusteringKeys.BucketBoundaries(sampleKeys, buckets);
@@ -498,13 +491,7 @@ internal static class DeltaKernelOptimize
 
         // The data: every row's bucket, from its key; the sink writes each bucket to its own files.
         ExprHandle[] keys = Keys();
-        ExprHandle bucket = PolarsWrapper.Alias(PolarsWrapper.MapMany(keys[0], keys[1..], arrays =>
-        {
-            ulong[] rowKeys = KeysOf(arrays, boundaries, arrays[0].Length);
-            var ids = new UInt32Array.Builder().Reserve(rowKeys.Length);
-            foreach (ulong key in rowKeys) ids.Append(ClusteringKeys.Bucket(bucketBoundaries, key));
-            return ids.Build(PooledArrowAllocator.Instance);
-        }, PolarsWrapper.NewPrimitiveType((int)PlDataType.UInt32)), BucketColumn);
+        ExprHandle bucket = PolarsWrapper.Alias(PolarsWrapper.MapMany(keys[0], keys[1..], Buckets, PolarsWrapper.NewPrimitiveType((int)PlDataType.UInt32)), BucketColumn);
         LazyFrameHandle bucketed = PolarsWrapper.LazyWithColumns(Rows(), [bucket]);
 
         // Files of about the target size: a bucket holds about that much; a skewed one (equal keys) is cut by rows.
@@ -518,6 +505,36 @@ internal static class DeltaKernelOptimize
                      table, bucketed, table.Snapshot.Schema, plan.Now, checkNotNull: false, maxRows, approxBytesPerFile: 0, bucketColumn: BucketColumn,
                      cancellationToken: cancellationToken))
             plan.Adds.Add(Rearranged(add, tags, Clustering.Provider));
+
+        // The engine's arrays are released as soon as the buckets are made (else they wait for the collector).
+        IArrowArray Buckets(IReadOnlyList<IArrowArray> arrays)
+        {
+            try
+            {
+                ulong[] rowKeys = KeysOf(arrays, boundaries, arrays[0].Length);
+                var ids = new UInt32Array.Builder().Reserve(rowKeys.Length);
+                foreach (ulong key in rowKeys) ids.Append(ClusteringKeys.Bucket(bucketBoundaries, key));
+                return ids.Build(PooledArrowAllocator.Instance);
+            }
+            finally
+            {
+                foreach (IArrowArray array in arrays) array.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Every n-th row of <paramref name="keys"/> over <paramref name="rows"/> (<paramref name="count"/> rows, of which
+    /// about <see cref="SampleRows"/> are taken), as one batch for the caller to dispose.
+    /// </summary>
+    private static RecordBatch Sample(Func<LazyFrameHandle> rows, ExprHandle[] keys, long count)
+    {
+        long step = Math.Max(1, count / SampleRows);
+        using LazyFrameHandle indexed = PolarsWrapper.LazyFrameWithRowIndex(rows(), SampleIndexColumn, 0);
+        LazyFrameHandle sampled = PolarsWrapper.LazyFilter(PolarsWrapper.LazyClone(indexed),
+            PolarsWrapper.Eq(PolarsWrapper.Rem(PolarsWrapper.Col(SampleIndexColumn), PolarsWrapper.Lit(step)), PolarsWrapper.Lit(0L)));
+        using DataFrameHandle sample = PolarsWrapper.LazyCollect(PolarsWrapper.LazySelect(sampled, keys), PlEngine.Streaming);
+        return ArrowFfiBridge.ExportDataFrame(sample);
     }
 
     /// <summary>The expression of a clustering column (a nested field by its path).</summary>
@@ -545,53 +562,34 @@ internal static class DeltaKernelOptimize
     }
 
     /// <summary>
-    /// Sorts rows along a Z-order curve over the columns. The engine gives each column's zero-based dense rank
-    /// (nulls first) and sorts; the curve itself is <see cref="SpaceFillingCurve"/>: ranks quantized to an equal
-    /// number of bits, interleaved into 128-bit keys.
+    /// The rows (of <paramref name="height"/> live rows; taken from <paramref name="rows"/> twice: a sample, then the data)
+    /// sorted along a Z-order curve over the columns. As Spark's OPTIMIZE ZORDER BY keys them: each value's range id
+    /// among at most <see cref="RangeIds"/> ranges cut from a sample, the ids interleaved, column 0 first; then, unlike
+    /// Spark, the ids are scaled to one width (<see cref="ClusteringKeys.Scaled"/>) so that a column of few values
+    /// clusters too, and the rows are sorted (Spark's <c>mdc.sortWithinFiles</c>) so that row groups and pages skip as
+    /// well as files. The engine sorts by the key, made batch by batch, spilling when it must: nothing but the sample
+    /// is collected.
     /// </summary>
-    private static LazyFrameHandle ZOrder(LazyFrameHandle rows, string[] columns, StructType schema, string[] rowIds, out long height)
+    private static LazyFrameHandle ZOrdered(Func<LazyFrameHandle> rows, string[] columns, long height)
     {
-        int k = columns.Length;
-        int bits = SpaceFillingCurve.BitsPerDimension(k);
-        using DataTypeHandle uint64 = PolarsWrapper.NewPrimitiveType((int)PlDataType.UInt64);
+        RangeBoundaries[] boundaries;
+        using (RecordBatch sample = Sample(rows, [.. columns.Select((c, i) => PolarsWrapper.Alias(PolarsWrapper.Col(c), $"c{i}"))], height))
+            boundaries = [.. Enumerable.Range(0, columns.Length).Select(i => RangeBoundaries.FromSample(sample.Column(i), RangeIds))];
+        using DataTypeHandle binary = PolarsWrapper.NewPrimitiveType((int)PlDataType.Binary);
+        ExprHandle key = PolarsWrapper.MapMany(PolarsWrapper.Col(columns[0]), [.. columns.Skip(1).Select(PolarsWrapper.Col)], Keys, binary);
+        return PolarsWrapper.LazyFrameSort(rows(), [key], [false], [false], maintainOrder: false);
 
-        var ranks = new ExprHandle[k];
-        for (int i = 0; i < k; i++)
+        // The engine's arrays are released as soon as the keys are made (else they wait for the collector).
+        IArrowArray Keys(IReadOnlyList<IArrowArray> values)
         {
-            ExprHandle rank = PolarsWrapper.ExprCast(
-                PolarsWrapper.Rank(PolarsWrapper.Col(columns[i]), PlRankMethod.Dense, false, null),
-                PolarsWrapper.DataTypeExprFromDataType(uint64), strict: true, wrapNumerical: false);
-            // Zero-based, nulls sharing 0 with the smallest value.
-            ranks[i] = PolarsWrapper.Alias(
-                PolarsWrapper.FillNull(PolarsWrapper.Sub(rank, PolarsWrapper.Lit(1UL)), PolarsWrapper.Lit(0UL)), $"{ZPrefix}{i}");
+            try
+            {
+                return ClusteringKeys.ZOrderKeys(values, boundaries);
+            }
+            finally
+            {
+                foreach (IArrowArray v in values) v.Dispose();
+            }
         }
-        using DataFrameHandle ranked = PolarsWrapper.LazyCollect(PolarsWrapper.LazyWithColumns(rows, ranks), PlEngine.Auto);
-
-        int rowCount = checked((int)PolarsWrapper.DataFrameHeight(ranked));
-        height = rowCount;
-        var coordinates = new ReadOnlyMemory<ulong>[k];
-        for (int i = 0; i < k; i++)
-        {
-            ulong[] ordinals = DmlTable.UInt64Column(ranked, $"{ZPrefix}{i}");
-            ulong max = ordinals.Length == 0 ? 0 : ordinals.Max();
-            SpaceFillingCurve.Quantize(ordinals, max, bits, ordinals);
-            coordinates[i] = ordinals;
-        }
-        var keys = new UInt128[rowCount];
-        SpaceFillingCurve.ZOrder(coordinates, bits, keys);
-        ulong[] high = new ulong[rowCount], low = new ulong[rowCount];
-        for (int p = 0; p < rowCount; p++)
-        {
-            high[p] = (ulong)(keys[p] >> 64);
-            low[p] = (ulong)keys[p];
-        }
-
-        LazyFrameHandle keyed = PolarsWrapper.LazyWithColumns(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(ranked)),
-        [
-            PolarsWrapper.Alias(PolarsWrapper.Lit(PolarsWrapper.SeriesNew(ZPrefix + "hi", high)), ZPrefix + "hi"),
-            PolarsWrapper.Alias(PolarsWrapper.Lit(PolarsWrapper.SeriesNew(ZPrefix + "lo", low)), ZPrefix + "lo"),
-        ]);
-        keyed = PolarsWrapper.LazyFrameSort(keyed, [PolarsWrapper.Col(ZPrefix + "hi"), PolarsWrapper.Col(ZPrefix + "lo")], [false], [false], maintainOrder: true);
-        return PolarsWrapper.LazySelect(keyed, [.. schema.Fields.Select(f => PolarsWrapper.Col(f.Name)), .. rowIds.Select(PolarsWrapper.Col)]);
     }
 }

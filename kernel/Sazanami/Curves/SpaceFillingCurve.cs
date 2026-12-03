@@ -1,11 +1,11 @@
 namespace Kaminari.Sazanami.Curves;
 
 /// <summary>
-/// Space-filling curves over k dimensions: each point (one unsigned coordinate per dimension) gets a 128-bit key,
-/// and sorting by the key keeps points that are close in every dimension close in the order. Used to lay out data
-/// files (Z-ordering, clustering) so that filters on any of the dimensions skip files.
-/// Coordinates are ordinals (for instance dense ranks), each below 2^bits; <see cref="Quantize"/> brings larger
-/// ones into range. Portable code only: no instruction-set specific paths.
+/// Space-filling curves over k dimensions: each point (one unsigned coordinate per dimension) gets a key, and sorting
+/// by the key keeps points that are close in every dimension close in the order. Used to lay out data files
+/// (Z-ordering, clustering) so that filters on any of the dimensions skip files. Z-order keys are byte strings of any
+/// number of dimensions; Hilbert keys are 128-bit. Coordinates are ordinals (for instance range ids) or
+/// order-preserving images of values. Portable code only: no instruction-set specific paths.
 /// </summary>
 public static class SpaceFillingCurve
 {
@@ -20,55 +20,6 @@ public static class SpaceFillingCurve
     }
 
     /// <summary>
-    /// Scales ordinals in [0, <paramref name="max"/>] onto [0, 2^<paramref name="bits"/>) keeping their order: unchanged
-    /// when they fit, else proportionally (equal ordinals stay equal, distinct ones may merge).
-    /// </summary>
-    public static void Quantize(ReadOnlySpan<ulong> ordinals, ulong max, int bits, Span<ulong> output)
-    {
-        if (bits is < 1 or > 64) throw new ArgumentOutOfRangeException(nameof(bits));
-        if (output.Length < ordinals.Length) throw new ArgumentException("The output is shorter than the input.", nameof(output));
-        if (bits == 64 || max < 1UL << bits)
-        {
-            ordinals.CopyTo(output);
-            return;
-        }
-        UInt128 range = (UInt128)max + 1;
-        for (int i = 0; i < ordinals.Length; i++)
-        {
-            if (ordinals[i] > max) throw new ArgumentOutOfRangeException(nameof(ordinals), $"An ordinal is above the maximum {max}.");
-            output[i] = (ulong)(((UInt128)ordinals[i] << bits) / range);
-        }
-    }
-
-    /// <summary>
-    /// Z-order (Morton) keys: the coordinates' bits interleaved, high bits first and, within one bit level,
-    /// dimension 0 first.
-    /// </summary>
-    /// <param name="coordinates">One array per dimension, all as long as <paramref name="keys"/>; each value below 2^bits.</param>
-    /// <param name="bits">Bits per coordinate; dimensions × bits at most 128.</param>
-    /// <param name="keys">Receives one key per point.</param>
-    public static void ZOrder(ReadOnlyMemory<ulong>[] coordinates, int bits, Span<UInt128> keys)
-    {
-        int k = Check(coordinates, bits, keys.Length);
-        UInt128[] spread = SpreadTable(k);
-        keys.Clear();
-        int bytes = (bits + 7) / 8;
-        for (int d = 0; d < k; d++)
-        {
-            ReadOnlySpan<ulong> values = coordinates[d].Span;
-            int lane = k - 1 - d; // dimension 0 takes the highest position of each bit level
-            for (int p = 0; p < keys.Length; p++)
-            {
-                ulong v = values[p];
-                UInt128 key = keys[p];
-                for (int j = 0; j < bytes; j++)
-                    key |= spread[(int)((v >> (8 * j)) & 0xFF)] << (8 * j * k + lane);
-                keys[p] = key;
-            }
-        }
-    }
-
-    /// <summary>
     /// Z-order keys of full 64-bit coordinates in any number of dimensions, as bytes: each key is 8 × k bytes, the
     /// coordinates' bits interleaved high bits first and, within one bit level, dimension 0 first, written big-endian,
     /// so that keys compare as unsigned byte strings in the curve's order. Coordinates are ordinals or order-preserving
@@ -79,28 +30,58 @@ public static class SpaceFillingCurve
     /// <param name="dimensions">The number of dimensions, k.</param>
     /// <param name="keys">Receives the keys one after another: points × 8 × k bytes.</param>
     /// <exception cref="ArgumentException">The coordinates are not points × k, or the keys not points × 8 × k bytes.</exception>
-    public static void ZOrder(ReadOnlySpan<ulong> coordinates, int dimensions, Span<byte> keys)
+    public static void ZOrder(ReadOnlySpan<ulong> coordinates, int dimensions, Span<byte> keys) => ZOrder(coordinates, dimensions, 64, keys);
+
+    /// <summary>The bytes of a Z-order key of <paramref name="dimensions"/> coordinates of <paramref name="bits"/> bits each.</summary>
+    public static int ZOrderWidth(int dimensions, int bits) => (dimensions * bits + 7) / 8;
+
+    /// <summary>
+    /// Z-order keys of coordinates of <paramref name="bits"/> bits each, in any number of dimensions, as bytes: each key
+    /// is <see cref="ZOrderWidth"/> bytes, the coordinates' bits interleaved high bits first and, within one bit level,
+    /// dimension 0 first, zero-padded to the last byte, so that keys compare as unsigned byte strings in the curve's
+    /// order. With 64 bits, the keys of <see cref="ZOrder(ReadOnlySpan{ulong}, int, Span{byte})"/>.
+    /// </summary>
+    /// <param name="coordinates">The coordinates dimension by dimension: dimension d's at [d × points, (d + 1) × points); each below 2^bits.</param>
+    /// <param name="dimensions">The number of dimensions, k.</param>
+    /// <param name="bits">The bits of a coordinate, 1 to 64.</param>
+    /// <param name="keys">Receives the keys one after another: points × <see cref="ZOrderWidth"/> bytes.</param>
+    /// <exception cref="ArgumentException">The coordinates are not points × k, or the keys not points × the width.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">No dimension, bits outside 1 to 64, or a coordinate of more bits.</exception>
+    public static void ZOrder(ReadOnlySpan<ulong> coordinates, int dimensions, int bits, Span<byte> keys)
     {
         if (dimensions < 1) throw new ArgumentOutOfRangeException(nameof(dimensions), "At least one dimension.");
+        if (bits is < 1 or > 64) throw new ArgumentOutOfRangeException(nameof(bits), "1 to 64 bits a coordinate.");
         if (coordinates.Length % dimensions != 0) throw new ArgumentException($"{coordinates.Length} coordinates do not make points of {dimensions} dimensions.", nameof(coordinates));
-        int points = coordinates.Length / dimensions, width = 8 * dimensions;
+        int points = coordinates.Length / dimensions, width = ZOrderWidth(dimensions, bits);
         if (keys.Length != (long)points * width) throw new ArgumentException($"{points} keys of {width} bytes take {(long)points * width} bytes, not {keys.Length}.", nameof(keys));
+        if (bits < 64)
+        {
+            ulong limit = 1UL << bits;
+            foreach (ulong c in coordinates)
+            {
+                if (c >= limit) throw new ArgumentOutOfRangeException(nameof(coordinates), $"A coordinate is above 2^{bits} - 1.");
+            }
+        }
+        int up = 64 - bits; // each coordinate moved to the top: its high bit first
         if (dimensions <= Spread128Dimensions)
         {
-            // A byte level of every coordinate at a time: their k bytes spread k bits apart and merged make k key bytes.
+            // A byte level of every coordinate at a time: their k bytes spread k bits apart and merged make k key bytes;
+            // the levels past the coordinates' bits hold only zeros and are not computed.
             UInt128[] spread = SpreadTable(dimensions);
+            int levels = (bits + 7) / 8;
+            Span<byte> full = stackalloc byte[8 * Spread128Dimensions];
             for (int p = 0; p < points; p++)
             {
-                Span<byte> key = keys.Slice(p * width, width);
-                for (int level = 0; level < 8; level++)
+                for (int level = 0; level < levels; level++)
                 {
                     int shift = 56 - 8 * level;
                     UInt128 merged = 0;
                     for (int d = 0; d < dimensions; d++)
-                        merged |= spread[(int)((coordinates[d * points + p] >> shift) & 0xFF)] << (dimensions - 1 - d);
-                    Span<byte> bytes = key.Slice(level * dimensions, dimensions);
+                        merged |= spread[(int)(((coordinates[d * points + p] << up) >> shift) & 0xFF)] << (dimensions - 1 - d);
+                    Span<byte> bytes = full.Slice(level * dimensions, dimensions);
                     for (int b = 0; b < dimensions; b++) bytes[b] = (byte)(merged >> (8 * (dimensions - 1 - b)));
                 }
+                full[..width].CopyTo(keys.Slice(p * width, width));
             }
             return;
         }
@@ -110,11 +91,11 @@ public static class SpaceFillingCurve
         {
             Span<byte> key = keys.Slice(p * width, width);
             int at = 0;
-            for (int bit = 63; bit >= 0; bit--)
+            for (int bit = 63; bit >= up; bit--)
             {
                 for (int d = 0; d < dimensions; d++, at++)
                 {
-                    if (((coordinates[d * points + p] >> bit) & 1) != 0) key[at >> 3] |= (byte)(0x80 >> (at & 7));
+                    if ((((coordinates[d * points + p] << up) >> bit) & 1) != 0) key[at >> 3] |= (byte)(0x80 >> (at & 7));
                 }
             }
         }
@@ -207,7 +188,7 @@ public static class SpaceFillingCurve
             if (dimension.Length != points) throw new ArgumentException("Every dimension needs one coordinate per key.", nameof(coordinates));
             foreach (ulong v in dimension.Span)
             {
-                if (v > limit) throw new ArgumentOutOfRangeException(nameof(coordinates), $"A coordinate is above 2^{bits} - 1; quantize first.");
+                if (v > limit) throw new ArgumentOutOfRangeException(nameof(coordinates), $"A coordinate is above 2^{bits} - 1.");
             }
         }
         return k;

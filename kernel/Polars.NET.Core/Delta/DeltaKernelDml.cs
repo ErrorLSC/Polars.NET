@@ -252,14 +252,6 @@ internal sealed class DmlTable : IDisposable
         using (array) return array.Values.ToArray();
     }
 
-    internal static ulong[] UInt64Column(DataFrameHandle df, string name)
-    {
-        using SeriesHandle column = PolarsWrapper.DataFrameGetColumn(df, name);
-        using SeriesHandle chunked = PolarsWrapper.SeriesRechunk(column);
-        var array = (UInt64Array)PolarsWrapper.SeriesToArrow(chunked);
-        using (array) return array.Values.ToArray();
-    }
-
     internal static long[] Int64Column(DataFrameHandle df, string name)
     {
         using SeriesHandle column = PolarsWrapper.DataFrameGetColumn(df, name);

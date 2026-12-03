@@ -561,21 +561,52 @@ let ``Optimize drops rows deleted through deletion vectors, only in the chosen p
         use changes = (new LazyFrame(DeltaKernelScan.ReadChangeFeed(path, r.Version.Value))).Collect()
         Assert.Equal(0L, changes.Height))
 
+/// A 16 x 16 grid (x, y in 0 .. 15), written in x order: a file of it spans every y.
+let private grid () =
+    let points = [ for x in 0 .. 15 do for y in 0 .. 15 -> (x, y) ]
+    DataFrame.create [|
+        Series.create("id", points |> List.mapi (fun i _ -> i))
+        Series.create("x", points |> List.map fst)
+        Series.create("y", points |> List.map snd)
+    |]
+
+/// A grid point's Z-order key as the kernel makes it: 16 values make 16 ranges (4 bits; the range id is the value), x first.
+let private gridZ (x: int) (y: int) =
+    let mutable key = 0
+    for b in 3 .. -1 .. 0 do
+        key <- (key <<< 2) ||| (((x >>> b) &&& 1) <<< 1) ||| ((y >>> b) &&& 1)
+    key
+
+/// A data file's values of a column, in the file's order.
+let private fileColumn (path: string) (f: AddAction) (column: string) =
+    use df = DataFrame.ReadParquet(Path.Combine(path, f.DecodedPath))
+    df.[column].ToArray<int>()
+
+let private totalBytes (path: string) = Snapshot.Load(LocalFileSystem path).Files |> Seq.sumBy (fun f -> f.Size)
+
+/// The live files' grid keys, file by file in key order: each file's keys in its rows' order.
+let private gridKeysByFile (path: string) =
+    Snapshot.Load(LocalFileSystem path).Files
+    |> Seq.map (fun f -> Array.map2 gridZ (fileColumn path f "x") (fileColumn path f "y"))
+    |> Seq.sortBy Array.head
+    |> List.ofSeq
+
+/// Rows sorted along the curve within every file, and the files one after another along it.
+let private assertAlongTheCurve (byFile: int[] list) =
+    for keys in byFile do
+        Assert.True(Array.pairwise keys |> Array.forall (fun (a, b) -> a <= b), $"keys out of order: %A{keys}")
+    for a, b in List.pairwise byFile do
+        Assert.True(Array.last a < Array.head b, "files overlap along the curve")
+
 [<Fact>]
 let ``Optimize Z-orders rows so files cluster on every column`` () =
     withTable "optimize_zorder" (fun path ->
-        // A 16 x 16 grid in four files written in x order: each file spans every y.
-        let points = [ for x in 0 .. 15 do for y in 0 .. 15 -> (x, y) ]
-        use grid =
-            DataFrame.create [|
-                Series.create("id", points |> List.mapi (fun i _ -> i))
-                Series.create("x", points |> List.map fst)
-                Series.create("y", points |> List.map snd)
-            |]
-        create path grid [||] []
-        let total = Snapshot.Load(LocalFileSystem path).Files |> Seq.sumBy (fun f -> f.Size)
+        use g = grid ()
+        create path g [||] []
+        let total = totalBytes path
 
-        let r = optimize path ((total + 3L) / 4L) [] [ "x"; "y" ]
+        // Spark's number of files: max(1, ⌊bytes / target⌋).
+        let r = optimize path (total / 4L) [] [ "x"; "y" ]
 
         Assert.Equal(4, r.AddedFiles)
         use df = (new LazyFrame(DeltaKernelScan.Scan path)).Collect()
@@ -590,10 +621,177 @@ let ``Optimize Z-orders rows so files cluster on every column`` () =
         Assert.All(files, fun f ->
             let sx, sy = span f "x", span f "y"
             Assert.True(sx < 15 && sy < 15, $"x span {sx}, y span {sy}"))
+        // Rows are sorted along the curve within each file (Spark's sortWithinFiles), so row groups and pages skip too.
+        assertAlongTheCurve (gridKeysByFile path)
         let info = commitInfo path r.Version.Value
         Assert.Equal("[\"x\",\"y\"]", info.GetProperty("operationParameters").GetProperty("zOrderBy").GetString())
 
+        // 1.6 times the target makes one file, as in Spark: still sorted along the curve.
+        let again = optimize path (totalBytes path * 5L / 8L) [] [ "x"; "y" ]
+        Assert.Equal(1, again.AddedFiles)
+        assertAlongTheCurve (gridKeysByFile path)
+
         Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> optimize path 1000L [] [ "nope" ] |> ignore) |> ignore)
+
+[<Fact>]
+let ``Z-ordering by a column of two values next to one of a thousand clusters both`` () =
+    withTable "optimize_zorder_balance" (fun path ->
+        // Unscaled, the flag's one bit would come last in every key and each file would hold both of its values.
+        use df =
+            DataFrame.create [|
+                Series.create("n", [ 0 .. 999 ])
+                Series.create("flag", [ for i in 0 .. 999 -> i % 2 ])
+            |]
+        create path df [||] []
+
+        let r = optimize path (totalBytes path / 4L) [] [ "n"; "flag" ]
+
+        Assert.Equal(4, r.AddedFiles)
+        for f in Snapshot.Load(LocalFileSystem path).Files do
+            let n, flag = fileColumn path f "n", fileColumn path f "flag"
+            Assert.Equal(250, n.Length)
+            Assert.Single(Array.distinct flag) |> ignore
+            Assert.True(Array.max n - Array.min n < 500, $"n spans {Array.min n} .. {Array.max n}"))
+
+[<Fact>]
+let ``Z-ordering takes any number of columns of every orderable type, nulls included, and keeps every row`` () =
+    withTable "optimize_zorder_types" (fun path ->
+        let rows = [ 0 .. 199 ]
+        let maybe f i = if i % 13 = 0 then None else Some(f i)
+        use df =
+            DataFrame.create [|
+                Series.create("id", rows)
+                Series.create("s", rows |> List.map (maybe (fun i -> $"v{(i * 37) % 101}")))
+                Series.create("f", rows |> List.map (maybe (fun i -> float ((i * 53) % 97) / 3.0)))
+                Series.create("b", rows |> List.map (fun i -> i % 3 = 0))
+                Series.create("day", rows |> List.map (fun i -> DateOnly(2024, 1, 1).AddDays((i * 7) % 60)))
+                Series.create("at", rows |> List.map (maybe (fun i -> DateTime(2024, 5, 6).AddMinutes(float ((i * 11) % 500)))))
+                Series.create("dec", rows |> List.map (fun i -> decimal ((i * 29) % 83) * 0.25m - 3m))
+                Series.create("big", rows |> List.map (fun i -> int64 ((i * 17) % 199) - 100L))
+            |]
+        create path df [||] []
+        let columns = [ "s"; "f"; "b"; "day"; "at"; "dec"; "big" ]
+        use before = (new LazyFrame(DeltaKernelScan.Scan path)).Collect().Sort(pl.col "id")
+
+        optimize path (totalBytes path / 2L) [] columns |> ignore
+
+        use after = (new LazyFrame(DeltaKernelScan.Scan path)).Collect().Sort(pl.col "id")
+        Assert.True(before.Equals(after), "the rows changed")
+
+        // More columns than one 128-bit key holds (and than the 63 the kernel once took): 70 of them.
+        use wide =
+            DataFrame.create [|
+                yield Series.create("id", [ 0 .. 99 ])
+                for c in 0 .. 69 do yield Series.create($"c{c}", [ for i in 0 .. 99 -> (i * (c + 3)) % 17 ]) |]
+        let widePath = path + "_wide"
+        try
+            create widePath wide [||] []
+            let r = optimize widePath (totalBytes widePath / 2L) [] [ for c in 0 .. 69 -> $"c{c}" ]
+            Assert.Equal(2, r.AddedFiles)
+            use back = (new LazyFrame(DeltaKernelScan.Scan widePath)).Collect().Sort(pl.col "id")
+            Assert.True(wide.Equals(back), "the rows changed")
+        finally
+            if Directory.Exists widePath then Directory.Delete(widePath, true))
+
+[<Fact>]
+let ``Z-ordering a partitioned table orders and cuts each partition on its own`` () =
+    withTable "optimize_zorder_partitions" (fun path ->
+        use g = grid ()
+        use east = g.WithColumns([ pl.lit("east").Alias("region") ])
+        use west = g.WithColumns([ pl.lit("west").Alias("region") ])
+        use both = east.VStack west
+        create path both [| "region" |] []
+
+        // Half the smaller partition's bytes: two files each (the partitions are of about the same size).
+        let smaller = Snapshot.Load(LocalFileSystem path).Files |> Seq.map (fun f -> f.Size) |> Seq.min
+        let r = optimize path (smaller / 2L) [] [ "x"; "y" ]
+
+        Assert.Equal(4, r.AddedFiles)
+        let files = Snapshot.Load(LocalFileSystem path).Files
+        for region in [ "east"; "west" ] do
+            let mine = files |> Seq.filter (fun f -> f.PartitionValues["region"] = region) |> List.ofSeq
+            Assert.Equal(2, mine.Length)
+            mine
+            |> List.map (fun f -> Array.map2 gridZ (fileColumn path f "x") (fileColumn path f "y"))
+            |> List.sortBy Array.head
+            |> assertAlongTheCurve
+            Assert.Equal(256, mine |> List.sumBy (fun f -> (fileColumn path f "x").Length)))
+
+/// Drops the row counts (and every other statistic) of a commit's added files, as writers that record none leave them.
+let private dropStats (path: string) (version: int64) =
+    let file = Path.Combine(path, "_delta_log", $"{version:D20}.json")
+    let lines =
+        File.ReadAllLines file
+        |> Array.map (fun line ->
+            let node = System.Text.Json.Nodes.JsonNode.Parse(line)
+            match node["add"] with
+            | null -> line
+            | add ->
+                add.AsObject().Remove("stats") |> ignore
+                node.ToJsonString())
+    File.WriteAllLines(file, lines)
+
+[<Fact>]
+let ``Z-ordering and clustering count the rows of files without statistics`` () =
+    withTable "optimize_nostats" (fun path ->
+        use g = grid ()
+        create path g [||] []
+        dropStats path 0L
+        Assert.Null(Snapshot.Load(LocalFileSystem path).Files[0].ParsedStats)
+
+        let r = optimize path (totalBytes path / 2L) [] [ "x"; "y" ]
+
+        Assert.Equal(2, r.AddedFiles)
+        assertAlongTheCurve (gridKeysByFile path))
+    withTable "cluster_nostats" (fun path ->
+        Delta.CreateTable(path, new PolarsSchema([ "id", DataType.Int32; "x", DataType.Int32; "y", DataType.Int32 ]), clusterBy = [ "x"; "y" ])
+        use g = grid ()
+        append path g
+        dropStats path 1L
+
+        // Without the counts, the sample took every row and the files held a row each.
+        let r = DeltaKernelOptimize.Optimize(path, totalBytes path / 2L)
+
+        Assert.InRange(r.AddedFiles, 2, 4)
+        use df = (new LazyFrame(DeltaKernelScan.Scan path)).Collect()
+        Assert.Equal(256L, df.Height))
+
+[<Fact>]
+let ``Z-ordering a partition whose only file holds no row writes nothing for it`` () =
+    withTable "optimize_zorder_empty" (fun path ->
+        use g = grid ()
+        use east = g.WithColumns([ pl.lit("east").Alias("region") ])
+        create path east [| "region" |] []
+        let eastBytes = totalBytes path
+        // A writer that leaves a file without rows (the kernel removes a file whose rows are all deleted).
+        use empty = g.Head(0).WithColumns([ pl.lit("west").Alias("region") ]).Drop("region")
+        Directory.CreateDirectory(Path.Combine(path, "region=west")) |> ignore
+        empty.WriteParquet(Path.Combine(path, "region=west", "empty.parquet")) |> ignore
+        let size = FileInfo(Path.Combine(path, "region=west", "empty.parquet")).Length
+        File.WriteAllLines(
+            Path.Combine(path, "_delta_log", $"{1:D20}.json"),
+            [| $"{{\"add\":{{\"path\":\"region=west/empty.parquet\",\"partitionValues\":{{\"region\":\"west\"}},\"size\":{size},\"modificationTime\":1,\"dataChange\":true,\"stats\":\"{{\\\"numRecords\\\":0}}\"}}}}" |])
+
+        let r = optimize path (eastBytes / 2L) [] [ "x"; "y" ]
+
+        // East is cut in two along the curve; west has nothing to write, and its empty file is replaced by none.
+        let files = Snapshot.Load(LocalFileSystem path).Files
+        Assert.Equal(2, r.AddedFiles)
+        Assert.All(files, fun f -> Assert.Equal("east", f.PartitionValues["region"]))
+        use df = (new LazyFrame(DeltaKernelScan.Scan path)).Collect()
+        Assert.Equal(256L, df.Height))
+
+[<Fact>]
+let ``Clustering makes Spark's number of files, rounded down`` () =
+    withTable "cluster_files" (fun path ->
+        Delta.CreateTable(path, new PolarsSchema([ "id", DataType.Int32; "x", DataType.Int32; "y", DataType.Int32 ]), clusterBy = [ "x"; "y" ])
+        use g = grid ()
+        append path g
+
+        // 1.6 times the target: one file, as Spark's max(1, ⌊bytes / target⌋).
+        let r = DeltaKernelOptimize.Optimize(path, totalBytes path * 5L / 8L)
+
+        Assert.Equal(1, r.AddedFiles))
 
 // ---- vacuum ----
 

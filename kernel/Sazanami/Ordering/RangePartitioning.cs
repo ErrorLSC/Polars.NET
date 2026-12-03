@@ -1,6 +1,10 @@
 using System.Buffers.Binary;
 using System.Numerics;
 using Apache.Arrow;
+using Apache.Arrow.Arrays;
+using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Curves;
 
 namespace Kaminari.Sazanami.Ordering;
@@ -33,9 +37,10 @@ public sealed class RangeBoundaries
         for (int r = 1; r < maxRanges && n > 0; r++)
         {
             int at = (int)((long)r * n / maxRanges);
-            // A boundary starts a range: the first value of the next range; equal values never straddle one.
-            if (at == 0 || (picked.Count > 0 && values.Compare(picked[^1], at) == 0)) continue;
-            if (values.Compare(at - 1, at) == 0) continue; // inside a run of equal values: no cut here
+            // A boundary starts a range: the value at the cut (as Spark's range bounds), so that a cut inside a run of
+            // equal values starts the range at the run; none equal to the smallest value (the first range would be
+            // empty) or to the boundary before (equal values never straddle one).
+            if (values.Compare(at, 0) == 0 || (picked.Count > 0 && values.Compare(picked[^1], at) == 0)) continue;
             picked.Add(at);
         }
         return new RangeBoundaries(values.Select(picked));
@@ -194,13 +199,58 @@ public sealed class RangeBoundaries
 }
 
 /// <summary>
-/// Keys and buckets of liquid clustering, as Spark's multi-dimensional clustering makes them: each row's range ids
-/// (one per clustering column) are placed along a Hilbert curve, a random byte is added to spread rows with equal
-/// ids, and rows are assigned to buckets by key range, the bucket boundaries taken from a sample's keys. Rows are
-/// not sorted within a bucket (Spark's default).
+/// Curve keys of rows from their range ids (one per column), as Spark's multi-dimensional clustering makes them.
+/// Liquid clustering: the ids placed along a Hilbert curve, a random byte added to spread rows with equal ids, rows
+/// assigned to buckets by key range, the bucket boundaries taken from a sample's keys; rows are not sorted within a
+/// bucket (Spark's default). Z-ordering: the ids, scaled to one width, interleaved into byte keys rows are sorted by.
 /// </summary>
 public static class ClusteringKeys
 {
+    /// <summary>
+    /// A range id spread over <paramref name="bits"/> bits: 0 stays 0, the last of <paramref name="ranges"/> becomes
+    /// 2^bits − 1, the others in proportion. A curve then gives every column the whole width whatever its number of
+    /// ranges: a column of few ranges would otherwise stay in the low bits, below those of a column of many, and
+    /// cluster nothing.
+    /// </summary>
+    /// <param name="id">The range id, below <paramref name="ranges"/>.</param>
+    /// <param name="ranges">The column's number of ranges.</param>
+    /// <param name="bits">The width, 1 to 32 bits.</param>
+    public static ulong Scaled(uint id, int ranges, int bits) =>
+        ranges <= 1 ? 0 : (ulong)id * ((1UL << bits) - 1) / (ulong)(ranges - 1);
+
+    /// <summary>
+    /// The Z-order key of every row of <paramref name="columns"/>: each value's range id (from the column's
+    /// <paramref name="boundaries"/>), scaled to the bits of the most ranges (<see cref="Scaled"/>), the ids interleaved
+    /// (<see cref="SpaceFillingCurve.ZOrder(ReadOnlySpan{ulong}, int, int, Span{byte})"/>, column 0 first). Keys compare as
+    /// unsigned byte strings; nulls take range 0, with the smallest values. Built in native memory.
+    /// </summary>
+    /// <param name="columns">One array per column, as long as each other.</param>
+    /// <param name="boundaries">The range boundaries of each column, in the same order.</param>
+    /// <exception cref="ArgumentException">The arrays are not one per boundaries, or not as long as each other.</exception>
+    public static FixedSizeBinaryArray ZOrderKeys(IReadOnlyList<IArrowArray> columns, IReadOnlyList<RangeBoundaries> boundaries)
+    {
+        ArgumentNullException.ThrowIfNull(columns);
+        ArgumentNullException.ThrowIfNull(boundaries);
+        int k = boundaries.Count;
+        if (k == 0 || columns.Count != k) throw new ArgumentException($"{columns.Count} arrays for {k} columns.", nameof(columns));
+        int rows = columns[0].Length;
+        if (columns.Any(c => c.Length != rows)) throw new ArgumentException("The arrays are not as long as each other.", nameof(columns));
+        int bits = BitsFor(boundaries.Max(static b => b.RangeCount));
+        using var ids = new NativeArray<uint>(rows);
+        using var coordinates = new NativeArray<ulong>(checked(rows * k));
+        for (int c = 0; c < k; c++)
+        {
+            Span<uint> id = ids.AsSpan(0, rows);
+            boundaries[c].Assign(columns[c], id);
+            Span<ulong> to = coordinates.AsSpan(c * rows, rows);
+            int ranges = boundaries[c].RangeCount;
+            for (int i = 0; i < rows; i++) to[i] = Scaled(id[i], ranges, bits);
+        }
+        using var builder = new NativeFixedSizeBinaryBuilder(new FixedSizeBinaryType(SpaceFillingCurve.ZOrderWidth(k, bits)));
+        SpaceFillingCurve.ZOrder(coordinates.AsSpan(0, rows * k), k, bits, builder.AppendSlots(rows));
+        return (FixedSizeBinaryArray)builder.ExportArray();
+    }
+
     /// <summary>The bits a range id takes for <paramref name="ranges"/> ranges.</summary>
     public static int BitsFor(int ranges) => Math.Max(1, 32 - BitOperations.LeadingZeroCount((uint)Math.Max(1, ranges - 1)));
 

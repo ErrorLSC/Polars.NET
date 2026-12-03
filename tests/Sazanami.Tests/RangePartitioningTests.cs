@@ -1,4 +1,6 @@
 using Apache.Arrow;
+using Apache.Arrow.Arrays;
+using Apache.Arrow.Types;
 using Kaminari.Sazanami.Ordering;
 
 namespace Sazanami.Tests;
@@ -57,6 +59,26 @@ public class RangePartitioningTests
     }
 
     [Fact]
+    public void RepeatedValues_AreCutIntoTheRangesAsked()
+    {
+        // 100 values, 30 times each: every cut falls inside a run of equal values, which then starts the range (cuts
+        // there used to be dropped: one range).
+        Int32Array sample = Ints([.. Enumerable.Range(0, 3000).Select(i => (int?)(i / 30))]);
+        RangeBoundaries boundaries = RangeBoundaries.FromSample(sample, 7);
+        Assert.Equal(7, boundaries.RangeCount);
+        uint[] ids = Ids(boundaries, sample);
+        Assert.True(ids.Zip(ids.Skip(1)).All(p => p.First <= p.Second));
+        Assert.Equal(7, ids.Distinct().Count());
+        // Values the sample holds 30 times keep one range each.
+        Assert.All(ids.Chunk(30), run => Assert.Single(run.Distinct()));
+
+        // Two values, unevenly: two ranges, the smaller value alone in the first.
+        RangeBoundaries two = RangeBoundaries.FromSample(Ints([.. Enumerable.Range(0, 1000).Select(i => (int?)(i < 517 ? 0 : 1))]), 7);
+        Assert.Equal(2, two.RangeCount);
+        Assert.Equal([0u, 1u], Ids(two, Ints(0, 1)));
+    }
+
+    [Fact]
     public void Strings_OrderByTheirBytes_AndDoublesPutNaNLast()
     {
         var strings = new StringArray.Builder().AppendRange(["b", "a", "ab", "c", "aa", "bb"]).Build();
@@ -108,5 +130,66 @@ public class RangePartitioningTests
         Assert.All(counts, c => Assert.Equal(250, c));
         // Keys all alike: one bucket.
         Assert.Empty(ClusteringKeys.BucketBoundaries([5, 5, 5, 5], 4));
+    }
+
+    [Fact]
+    public void Scaled_SpreadsRangeIdsOverTheWholeWidth()
+    {
+        Assert.Equal(0UL, ClusteringKeys.Scaled(0, 1000, 10));
+        Assert.Equal(1023UL, ClusteringKeys.Scaled(999, 1000, 10));
+        Assert.Equal(511UL, ClusteringKeys.Scaled(50, 101, 10)); // 50 × 1023 / 100
+        Assert.Equal(1023UL, ClusteringKeys.Scaled(1, 2, 10));   // two ranges: the two ends
+        Assert.Equal(0UL, ClusteringKeys.Scaled(0, 1, 10));      // one range: nothing to spread
+        Assert.Equal((ulong)uint.MaxValue, ClusteringKeys.Scaled(999, 1000, 32));
+    }
+
+    [Fact]
+    public void ZOrderKeys_ScaleEveryColumnToOneWidth_AndInterleaveColumn0First()
+    {
+        // a: two values (two ranges); b: a thousand (10 bits). Scaled, a's id is 0 or 1023: its top bit leads the key.
+        Int32Array a = Ints([.. Enumerable.Range(0, 1000).Select(i => (int?)(i % 2))]);
+        Int32Array b = Ints([.. Enumerable.Range(0, 1000).Select(i => (int?)(999 - i))]);
+        RangeBoundaries[] boundaries = [RangeBoundaries.FromSample(a, 1000), RangeBoundaries.FromSample(b, 1000)];
+        Assert.Equal(2, boundaries[0].RangeCount);
+        Assert.Equal(1000, boundaries[1].RangeCount);
+
+        using FixedSizeBinaryArray keys = ClusteringKeys.ZOrderKeys([a, b], boundaries);
+
+        Assert.Equal(1000, keys.Length);
+        Assert.Equal(3, ((FixedSizeBinaryType)keys.Data.DataType).ByteWidth); // 2 × 10 bits
+        uint[] idsA = Ids(boundaries[0], a), idsB = Ids(boundaries[1], b);
+        for (int i = 0; i < 1000; i++)
+        {
+            ulong x = ClusteringKeys.Scaled(idsA[i], 2, 10), y = ClusteringKeys.Scaled(idsB[i], 1000, 10);
+            byte[] expected = new byte[3];
+            for (int bit = 9, at = 0; bit >= 0; bit--, at += 2)
+            {
+                if (((x >> bit) & 1) != 0) expected[at / 8] |= (byte)(0x80 >> (at % 8));
+                if (((y >> bit) & 1) != 0) expected[(at + 1) / 8] |= (byte)(0x80 >> ((at + 1) % 8));
+            }
+            Assert.Equal(expected, keys.GetBytes(i).ToArray());
+        }
+        // Sorted by key, every row of a's first value comes before every row of its second: a column of two values
+        // splits the order in half (unscaled, its one bit would be the key's last).
+        int[] order = [.. Enumerable.Range(0, 1000).OrderBy(i => Convert.ToHexString(keys.GetBytes(i)), StringComparer.Ordinal)];
+        Assert.Equal(500, order.TakeWhile(i => a.GetValue(i) == 0).Count());
+    }
+
+    [Fact]
+    public void ZOrderKeys_PutNullsWithTheSmallestValues_AndCheckTheirInputs()
+    {
+        Int32Array a = Ints(3, null, 1, 2);
+        RangeBoundaries[] boundaries = [RangeBoundaries.FromSample(a, 1000)];
+        using (FixedSizeBinaryArray keys = ClusteringKeys.ZOrderKeys([a], boundaries))
+        {
+            Assert.Equal(keys.GetBytes(2).ToArray(), keys.GetBytes(1).ToArray()); // null as 1
+            Assert.True(keys.GetBytes(2).SequenceCompareTo(keys.GetBytes(3)) < 0);
+            Assert.True(keys.GetBytes(3).SequenceCompareTo(keys.GetBytes(0)) < 0);
+        }
+        using (FixedSizeBinaryArray none = ClusteringKeys.ZOrderKeys([Ints()], [RangeBoundaries.FromSample(Ints(), 1000)]))
+            Assert.Equal(0, none.Length);
+        Assert.Throws<ArgumentException>(() => ClusteringKeys.ZOrderKeys([a, a], boundaries));
+        Assert.Throws<ArgumentException>(() => ClusteringKeys.ZOrderKeys([], []));
+        Assert.Throws<ArgumentException>(() => ClusteringKeys.ZOrderKeys([a, Ints(1)], [boundaries[0], boundaries[0]]));
     }
 }
