@@ -62,12 +62,19 @@ internal static class LeafReaders
         return value;
     }
 
-    /// <summary>The PLAIN BYTE_ARRAY values of a dictionary page, copied: offsets (count + 1) and bytes.</summary>
-    public static (int[] Offsets, byte[] Data) ByteArrayDictionary(ReadOnlySpan<byte> plain, int count, bool utf8)
+    /// <summary>
+    /// The PLAIN BYTE_ARRAY values of a dictionary page, copied into native memory: <paramref name="offsets"/> gets
+    /// count + 1 offsets, <paramref name="data"/> the bytes; returns their length.
+    /// </summary>
+    public static int LoadByteArrays(ReadOnlySpan<byte> plain, int count, bool utf8, ref NativeScratch<int> offsets, ref NativeScratch<byte> data)
     {
         if (count > plain.Length / 4) throw new ParquetFormatException($"a dictionary page of {plain.Length} bytes cannot hold {count} BYTE_ARRAY values.");
-        var offsets = new int[count + 1];
-        var data = new byte[Math.Max(0, plain.Length - 4 * count)];
+        int room = Math.Max(0, plain.Length - 4 * count);
+        offsets.Reserve(count + 1);
+        data.Reserve(room);
+        Span<int> ends = offsets.AsSpan(0, count + 1);
+        Span<byte> bytes = data.AsSpan(0, room);
+        ends[0] = 0;
         // One check for the page when all of it is ASCII (length prefixes of values under 128 bytes included).
         bool check = utf8 && !System.Text.Ascii.IsValid(plain);
         int position = 0, at = 0;
@@ -76,12 +83,12 @@ internal static class LeafReaders
             ReadOnlySpan<byte> value = NextByteArray(plain, ref position);
             if (check && !Utf8.IsValid(value)) throw InvalidUtf8();
             // The room was sized by the declared count: values longer than that leaves mean fewer values than declared.
-            if (value.Length > data.Length - at) throw FewerEntries(plain.Length, count);
-            value.CopyTo(data.AsSpan(at));
+            if (value.Length > bytes.Length - at) throw FewerEntries(plain.Length, count);
+            value.CopyTo(bytes[at..]);
             at += value.Length;
-            offsets[i + 1] = at;
+            ends[i + 1] = at;
         }
-        return (offsets, data);
+        return at;
     }
 
     public static ParquetFormatException InvalidUtf8() => new("a STRING value is not valid UTF-8.");
@@ -144,22 +151,19 @@ internal static class LeafReaders
     }
 }
 
-/// <summary>Pooled scratch for the starts and lengths of PLAIN BYTE_ARRAY values.</summary>
+/// <summary>Native scratch for the starts and lengths of PLAIN BYTE_ARRAY values.</summary>
 internal static class PlainScratch
 {
-    public static void Ensure(ref int[] starts, ref int[] lengths, int count)
+    public static void Ensure(ref NativeScratch<int> starts, ref NativeScratch<int> lengths, int count)
     {
-        if (starts.Length >= count) return;
-        Return(ref starts, ref lengths);
-        starts = ArrayPool<int>.Shared.Rent(count);
-        lengths = ArrayPool<int>.Shared.Rent(count);
+        starts.Reserve(count);
+        lengths.Reserve(count);
     }
 
-    public static void Return(ref int[] starts, ref int[] lengths)
+    public static void Return(ref NativeScratch<int> starts, ref NativeScratch<int> lengths)
     {
-        if (starts.Length > 0) ArrayPool<int>.Shared.Return(starts);
-        if (lengths.Length > 0) ArrayPool<int>.Shared.Return(lengths);
-        starts = lengths = [];
+        starts.Dispose();
+        lengths.Dispose();
     }
 }
 
@@ -168,17 +172,18 @@ internal sealed class FixedLeafReader<T, TConvert>(PageReader pages, SchemaNode 
     : LeafReader(pages, leaf, type, valueCount) where T : unmanaged where TConvert : IValueConverter<T>
 {
     private readonly NativeFixedWidthBuilder<T> _builder = (NativeFixedWidthBuilder<T>)NativeColumnBuilder.Create(type.ArrowType);
-    private T[] _dictionary = [];
+    private NativeScratch<T> _dictionary;
     private int _dictionaryCount;
 
     public override NativeColumnBuilder Builder => _builder;
     protected override int DictionaryCount => _dictionaryCount;
+    private ReadOnlySpan<T> Dictionary => _dictionary.AsSpan(0, _dictionaryCount);
 
     protected override void LoadDictionary(ReadOnlySpan<byte> plain, int count)
     {
         int width = TConvert.Width(Type);
         if (count > plain.Length / width) throw new ParquetFormatException($"a dictionary page of {plain.Length} bytes cannot hold {count} values of {width} bytes.");
-        _dictionary = count == 0 ? [] : ArrayPool<T>.Shared.Rent(count);
+        _dictionary.Reserve(count);
         _dictionaryCount = count;
         TConvert.Convert(plain, _dictionary.AsSpan(0, count), Type);
     }
@@ -217,16 +222,15 @@ internal sealed class FixedLeafReader<T, TConvert>(PageReader pages, SchemaNode 
         // The indices were checked against the dictionary when the page was entered.
         if (!mask.IsEmpty)
         {
-            MaskExpand.Gather(_dictionary.AsSpan(0, _dictionaryCount), indices, _builder.AppendUninitializedSlots(mask), mask);
+            MaskExpand.Gather(Dictionary, indices, _builder.AppendUninitializedSlots(mask), mask);
             return;
         }
-        NonTemporal.Gather<T>(_dictionary.AsSpan(0, _dictionaryCount), indices, _builder.AppendSlots(rows));
+        NonTemporal.Gather(Dictionary, indices, _builder.AppendSlots(rows));
     }
 
     public override void Dispose()
     {
-        if (_dictionary.Length > 0) ArrayPool<T>.Shared.Return(_dictionary);
-        _dictionary = [];
+        _dictionary.Dispose();
         base.Dispose();
     }
 }
@@ -239,21 +243,24 @@ internal sealed class BooleanLeafReader(PageReader pages, SchemaNode leaf, LeafT
     : LeafReader(pages, leaf, type, valueCount)
 {
     private readonly NativeBooleanBuilder _builder = new();
-    private byte[] _pageBits = [];   // an RLE page's present values, as bits
+    private NativeScratch<byte> _pageBits;  // an RLE page's present values, as bits
     private int _at;                 // the next of them
-    private ulong[] _slotBits = [];  // values laid over a run of slots
-    private byte[] _dictionary = [];
-    private byte[] _page = [];       // dictionary values of a run, one byte each
-    private byte[] _expanded = [];
+    private NativeScratch<ulong> _slotBits; // values laid over a run of slots
+    private NativeScratch<byte> _dictionary; // one byte per entry
+    private int _dictionaryCount;
+    private NativeScratch<byte> _page;      // dictionary values of a run, one byte each
+    private NativeScratch<byte> _expanded;
 
     public override NativeColumnBuilder Builder => _builder;
-    protected override int DictionaryCount => _dictionary.Length;
+    protected override int DictionaryCount => _dictionaryCount;
+    private ReadOnlySpan<byte> Dictionary => _dictionary.AsSpan(0, _dictionaryCount);
 
     protected override void LoadDictionary(ReadOnlySpan<byte> plain, int count)
     {
         if (count > plain.Length * 8L) throw new ParquetFormatException($"a dictionary page of {plain.Length} bytes cannot hold {count} booleans.");
-        _dictionary = new byte[count];
-        BitUnpacking.Unpack(plain, 0, 1, _dictionary.AsSpan());
+        _dictionary.Reserve(count);
+        _dictionaryCount = count;
+        BitUnpacking.Unpack(plain, 0, 1, _dictionary.AsSpan(0, count));
     }
 
     protected override bool BeginOtherEncoding(ParquetEncoding encoding, ReadOnlySpan<byte> values, int valid)
@@ -263,8 +270,8 @@ internal sealed class BooleanLeafReader(PageReader pages, SchemaNode leaf, LeafT
         int length = BinaryPrimitives.ReadInt32LittleEndian(values);
         if (length < 0 || length > values.Length - 4) throw new ParquetFormatException($"RLE booleans of {length} bytes run past the page.");
         // Slack after the bits: they are read 8 bytes at a time (Bits.Word's fast path).
-        Ensure(ref _pageBits, (valid + 7) / 8 + 8);
-        if (RleBitPackedDecoder.ReadAllBits(values.Slice(4, length), _pageBits, valid, out _) != valid)
+        _pageBits.Reserve((valid + 7) / 8 + 8);
+        if (RleBitPackedDecoder.ReadAllBits(values.Slice(4, length), _pageBits.Span, valid, out _) != valid)
             throw new ParquetFormatException($"the page has fewer booleans than its {valid} present values.");
         _at = 0;
         return true;
@@ -272,7 +279,7 @@ internal sealed class BooleanLeafReader(PageReader pages, SchemaNode leaf, LeafT
 
     protected override void AppendOther(int rows, SlotMask mask, int valid)
     {
-        AppendBits(rows, mask, _pageBits, _at);
+        AppendBits(rows, mask, _pageBits.Span, _at);
         _at += valid;
     }
 
@@ -301,11 +308,7 @@ internal sealed class BooleanLeafReader(PageReader pages, SchemaNode leaf, LeafT
             return;
         }
         int words = (rows + 63) / 64;
-        if (_slotBits.Length < words)
-        {
-            if (_slotBits.Length > 0) ArrayPool<ulong>.Shared.Return(_slotBits);
-            _slotBits = ArrayPool<ulong>.Shared.Rent(words);
-        }
+        _slotBits.Reserve(words);
         Span<ulong> slots = _slotBits.AsSpan(0, words);
         MaskExpand.Bits(bits, first, slots, mask);
         _builder.AppendBits(MemoryMarshal.AsBytes(slots), 0, mask);
@@ -315,33 +318,25 @@ internal sealed class BooleanLeafReader(PageReader pages, SchemaNode leaf, LeafT
     {
         if (!mask.IsEmpty)
         {
-            Ensure(ref _expanded, rows);
+            _expanded.Reserve(rows);
             Span<byte> values = _expanded.AsSpan(0, rows);
-            MaskExpand.Gather(_dictionary, indices, values, mask);
+            MaskExpand.Gather(Dictionary, indices, values, mask);
             _builder.AppendValues(values, mask);
             return;
         }
-        Ensure(ref _page, indices.Length);
-        for (int i = 0; i < indices.Length; i++) _page[i] = _dictionary[indices[i]];
+        _page.Reserve(indices.Length);
+        ReadOnlySpan<byte> dictionary = Dictionary;
+        for (int i = 0; i < indices.Length; i++) _page[i] = dictionary[indices[i]];
         _builder.AppendValues(_page.AsSpan(0, indices.Length));
-    }
-
-    private static void Ensure(ref byte[] buffer, int length)
-    {
-        if (buffer.Length >= length) return;
-        if (buffer.Length > 0) ArrayPool<byte>.Shared.Return(buffer);
-        buffer = ArrayPool<byte>.Shared.Rent(length);
     }
 
     public override void Dispose()
     {
-        foreach (byte[] buffer in (byte[][])[_page, _expanded, _pageBits])
-        {
-            if (buffer.Length > 0) ArrayPool<byte>.Shared.Return(buffer);
-        }
-        if (_slotBits.Length > 0) ArrayPool<ulong>.Shared.Return(_slotBits);
-        _page = _expanded = _pageBits = [];
-        _slotBits = [];
+        _page.Dispose();
+        _expanded.Dispose();
+        _pageBits.Dispose();
+        _dictionary.Dispose();
+        _slotBits.Dispose();
         base.Dispose();
     }
 }
@@ -352,21 +347,25 @@ internal sealed class BinaryLeafReader(PageReader pages, SchemaNode leaf, LeafTy
 {
     private readonly NativeBinaryBuilder _builder = new(type.ArrowType);
     private readonly bool _utf8 = type.Kind == ValueKind.Utf8;
-    private int[] _offsets = [0];
-    private byte[] _data = [];
+    private NativeScratch<int> _offsets; // entry i is _data[_offsets[i].._offsets[i + 1]]
+    private NativeScratch<byte> _data;
+    private int _count, _dataLength;
 
     public override NativeColumnBuilder Builder => _builder;
-    protected override int DictionaryCount => _offsets.Length - 1;
+    protected override int DictionaryCount => _count;
 
-    protected override void LoadDictionary(ReadOnlySpan<byte> plain, int count) =>
-        (_offsets, _data) = LeafReaders.ByteArrayDictionary(plain, count, _utf8);
+    protected override void LoadDictionary(ReadOnlySpan<byte> plain, int count)
+    {
+        _dataLength = LeafReaders.LoadByteArrays(plain, count, _utf8, ref _offsets, ref _data);
+        _count = count;
+    }
 
     // Dictionary-encoded: the average entry; PLAIN: the chunk's bytes per value (lengths and headers included).
     protected override long DataBytes(long slots) => DictionaryCount > 0
-        ? (long)Math.Min(Math.Ceiling((double)_data.Length * slots / DictionaryCount), 1L << 30)
+        ? (long)Math.Min(Math.Ceiling((double)_dataLength * slots / DictionaryCount), 1L << 30)
         : ChunkBytesPerValue(slots);
 
-    private int[] _starts = [], _lengths = [];
+    private NativeScratch<int> _starts, _lengths;
 
     protected override void AppendPlain(int rows, SlotMask mask, int valid, ReadOnlySpan<byte> values, ref int position)
     {
@@ -394,11 +393,15 @@ internal sealed class BinaryLeafReader(PageReader pages, SchemaNode leaf, LeafTy
     public override void Dispose()
     {
         PlainScratch.Return(ref _starts, ref _lengths);
+        _offsets.Dispose();
+        _data.Dispose();
         base.Dispose();
     }
 
     protected override void AppendFromDictionary(int rows, SlotMask mask, ReadOnlySpan<int> indices)
     {
+        ReadOnlySpan<int> offsets = _offsets.AsSpan(0, _count + 1);
+        ReadOnlySpan<byte> data = _data.AsSpan(0, _dataLength);
         for (int i = 0, j = 0; i < rows; i++)
         {
             if (!mask.IsEmpty && !mask.IsValid(i))
@@ -407,7 +410,7 @@ internal sealed class BinaryLeafReader(PageReader pages, SchemaNode leaf, LeafTy
                 continue;
             }
             int index = indices[j++];
-            _builder.Append(_data.AsSpan(_offsets[index], _offsets[index + 1] - _offsets[index]));
+            _builder.Append(data[offsets[index]..offsets[index + 1]]);
         }
     }
 }
@@ -421,14 +424,15 @@ internal sealed class BinaryViewLeafReader(PageReader pages, SchemaNode leaf, Le
 {
     private readonly NativeBinaryViewBuilder _builder = new(type.ArrowType);
     private readonly bool _utf8 = type.Kind == ValueKind.Utf8;
-    private byte[] _data = [];          // the bytes of the dictionary's entries that are not inline (pooled)
+    private NativeScratch<byte> _data;    // the bytes of the dictionary's entries that are not inline
     private int _dataLength;
-    private Int128[] _views = [];       // the dictionary's entries, the long ones pointing into buffer 0 (pooled)
+    private NativeScratch<Int128> _views; // the dictionary's entries, the long ones pointing into buffer 0
     private int _viewCount;
     private int _batchBuffer = -1;      // the index of the dictionary's bytes in the current batch
 
     public override NativeColumnBuilder Builder => _builder;
     protected override int DictionaryCount => _viewCount;
+    private ReadOnlySpan<Int128> Views => _views.AsSpan(0, _viewCount);
 
     /// <summary>
     /// The entries' views, made in one pass over the page: short values inline, long ones pointing into the copied
@@ -437,10 +441,11 @@ internal sealed class BinaryViewLeafReader(PageReader pages, SchemaNode leaf, Le
     protected override void LoadDictionary(ReadOnlySpan<byte> plain, int count)
     {
         if (count > plain.Length / 4) throw new ParquetFormatException($"a dictionary page of {plain.Length} bytes cannot hold {count} BYTE_ARRAY values.");
-        ReturnDictionary();
-        _views = count == 0 ? [] : ArrayPool<Int128>.Shared.Rent(count);
         int bytes = plain.Length - 4 * count;
-        _data = bytes == 0 ? [] : ArrayPool<byte>.Shared.Rent(bytes);
+        _views.Reserve(count);
+        _data.Reserve(bytes);
+        Span<Int128> views = _views.AsSpan(0, count);
+        Span<byte> data = _data.AsSpan(0, bytes);
         // One check for the page when all of it is ASCII (length prefixes of values under 128 bytes included).
         bool check = _utf8 && !System.Text.Ascii.IsValid(plain);
         int position = 0, at = 0;
@@ -448,10 +453,10 @@ internal sealed class BinaryViewLeafReader(PageReader pages, SchemaNode leaf, Le
         {
             ReadOnlySpan<byte> value = LeafReaders.NextByteArray(plain, ref position);
             if (check && !Utf8.IsValid(value)) throw LeafReaders.InvalidUtf8();
-            _views[i] = NativeBinaryViewBuilder.View(value, 0, at);
+            views[i] = NativeBinaryViewBuilder.View(value, 0, at);
             if (value.Length <= NativeBinaryViewBuilder.MaxInline) continue;
             if (value.Length > bytes - at) throw LeafReaders.FewerEntries(plain.Length, count);
-            value.CopyTo(_data.AsSpan(at));
+            value.CopyTo(data[at..]);
             at += value.Length;
         }
         _viewCount = count;
@@ -459,21 +464,13 @@ internal sealed class BinaryViewLeafReader(PageReader pages, SchemaNode leaf, Le
         _batchBuffer = -1;
     }
 
-    private void ReturnDictionary()
-    {
-        if (_views.Length > 0) ArrayPool<Int128>.Shared.Return(_views);
-        if (_data.Length > 0) ArrayPool<byte>.Shared.Return(_data);
-        _views = [];
-        _data = [];
-        _viewCount = _dataLength = 0;
-    }
 
     protected override void OnBatchExported() => _batchBuffer = -1;
 
     // Dictionary pages copy no values; PLAIN ones about the chunk's bytes per value.
     protected override long DataBytes(long slots) => DictionaryCount > 0 ? 0 : ChunkBytesPerValue(slots);
 
-    private int[] _starts = [], _lengths = [];
+    private NativeScratch<int> _starts, _lengths;
 
     protected override void AppendPlain(int rows, SlotMask mask, int valid, ReadOnlySpan<byte> values, ref int position)
     {
@@ -501,7 +498,9 @@ internal sealed class BinaryViewLeafReader(PageReader pages, SchemaNode leaf, Le
     public override void Dispose()
     {
         PlainScratch.Return(ref _starts, ref _lengths);
-        ReturnDictionary();
+        _views.Dispose();
+        _data.Dispose();
+        _viewCount = _dataLength = 0;
         base.Dispose();
     }
 
@@ -513,12 +512,12 @@ internal sealed class BinaryViewLeafReader(PageReader pages, SchemaNode leaf, Le
         if (mask.IsEmpty)
         {
             slots = _builder.AppendViewSlots(rows);
-            NonTemporal.Gather<Int128>(_views, indices, slots);
+            NonTemporal.Gather(Views, indices, slots);
         }
         else
         {
             slots = _builder.AppendUninitializedViewSlots(mask);
-            MaskExpand.Gather(_views, indices, slots, mask);
+            MaskExpand.Gather(Views, indices, slots, mask);
         }
         if (_batchBuffer > 0)
         {
@@ -543,7 +542,7 @@ internal sealed class DictionaryOutputLeafReader(PageReader pages, SchemaNode le
 {
     private readonly NativeDictionaryBuilder _builder = new((DictionaryType)type.ArrowType);
     private readonly bool _utf8 = type.Kind == ValueKind.Utf8;
-    private readonly Dictionary<byte[], int> _batchEntries = new(ByteArrayComparer.Instance);
+    private ByteArrayDictionary? _batchEntries; // deduplicating: the batch's entries (made when the first is added)
     private int _entries; // in the batch's dictionary
     private int _wholeAt = -1; // where the chunk's dictionary page starts in the batch's dictionary, when put there whole
 
@@ -552,35 +551,47 @@ internal sealed class DictionaryOutputLeafReader(PageReader pages, SchemaNode le
     /// than the entries its rows use: testing a few thousand entries per batch costs less than mapping every row.
     /// </summary>
     internal const int WholeDictionaryEntries = 4096;
-    private int[] _offsets = [0];
-    private byte[] _data = [];
-    private int[] _fileToBatch = [];  // dictionary page entry → batch entry, -1 until seen in this batch
+    private NativeScratch<int> _offsets; // entry i of the chunk's dictionary page is _data[_offsets[i].._offsets[i + 1]]
+    private NativeScratch<byte> _data;
+    private int _count, _dataLength;
+    private NativeScratch<int> _fileToBatch; // dictionary page entry → batch entry, -1 until seen in this batch
 
     public override NativeColumnBuilder Builder => _builder;
-    protected override int DictionaryCount => _offsets.Length - 1;
+    protected override int DictionaryCount => _count;
 
     protected override void LoadDictionary(ReadOnlySpan<byte> plain, int count)
     {
-        (_offsets, _data) = LeafReaders.ByteArrayDictionary(plain, count, _utf8);
-        _fileToBatch = new int[count];
-        _fileToBatch.AsSpan().Fill(-1);
+        _dataLength = LeafReaders.LoadByteArrays(plain, count, _utf8, ref _offsets, ref _data);
+        _count = count;
+        _fileToBatch.Reserve(count);
+        FileToBatch.Fill(-1);
+    }
+
+    private Span<int> FileToBatch => _fileToBatch.AsSpan(0, _count);
+
+    // Entry e of the chunk's dictionary page.
+    private ReadOnlySpan<byte> FileEntry(int e)
+    {
+        ReadOnlySpan<int> offsets = _offsets.AsSpan(e, 2);
+        return _data.AsSpan(0, _dataLength)[offsets[0]..offsets[1]];
     }
 
     protected override void OnBatchExported()
     {
-        _batchEntries.Clear();
+        _batchEntries?.Clear();
         _entries = 0;
         _wholeAt = -1;
-        _fileToBatch.AsSpan().Fill(-1);
+        FileToBatch.Fill(-1);
     }
 
     private int Entry(ReadOnlySpan<byte> value)
     {
         if (!deduplicate) return Added(value);
-        byte[] key = value.ToArray();
-        if (_batchEntries.TryGetValue(key, out int index)) return index;
-        _batchEntries.Add(key, _entries);
-        return Added(value);
+        // Deduplicating, every entry of the batch is added here: the batch's entries are the dictionary's, in order.
+        _batchEntries ??= new ByteArrayDictionary();
+        int known = _batchEntries.Count;
+        int index = _batchEntries.GetOrAdd(value);
+        return index < known ? index : Added(value);
     }
 
     private int Added(ReadOnlySpan<byte> value)
@@ -618,11 +629,16 @@ internal sealed class DictionaryOutputLeafReader(PageReader pages, SchemaNode le
         }
     }
 
-    private int[] _starts = [], _lengths = [];
+    private NativeScratch<int> _starts, _lengths;
 
     public override void Dispose()
     {
         PlainScratch.Return(ref _starts, ref _lengths);
+        _offsets.Dispose();
+        _data.Dispose();
+        _fileToBatch.Dispose();
+        _batchEntries?.Dispose();
+        _ones.Dispose();
         base.Dispose();
     }
 
@@ -640,12 +656,13 @@ internal sealed class DictionaryOutputLeafReader(PageReader pages, SchemaNode le
         }
         ReadOnlySpan<byte> present = mask.IsEmpty ? Ones(rows) : MaskBytes(mask);
         Span<int> slots = _builder.AppendSlots(present);
+        Span<int> fileToBatch = FileToBatch;
         for (int i = 0, j = 0; i < rows; i++)
         {
             if (present[i] == 0) continue;
             int file = indices[j++];
-            int batch = _fileToBatch[file];
-            if (batch < 0) _fileToBatch[file] = batch = Entry(_data.AsSpan(_offsets[file], _offsets[file + 1] - _offsets[file]));
+            int batch = fileToBatch[file];
+            if (batch < 0) fileToBatch[file] = batch = Entry(FileEntry(file));
             slots[i] = batch;
         }
     }
@@ -656,7 +673,7 @@ internal sealed class DictionaryOutputLeafReader(PageReader pages, SchemaNode le
         if (_wholeAt < 0)
         {
             _wholeAt = _entries;
-            for (int e = 0; e < DictionaryCount; e++) Added(_data.AsSpan(_offsets[e], _offsets[e + 1] - _offsets[e]));
+            for (int e = 0; e < DictionaryCount; e++) Added(FileEntry(e));
         }
         int at = _wholeAt;
         if (mask.IsEmpty)
@@ -673,23 +690,18 @@ internal sealed class DictionaryOutputLeafReader(PageReader pages, SchemaNode le
         }
     }
 
-    private byte[] _ones = [];
+    private NativeScratch<byte> _ones;
+    private int _onesSet; // the first of them set to 1
 
     private ReadOnlySpan<byte> Ones(int rows)
     {
-        if (_ones.Length < rows)
+        if (_onesSet < rows)
         {
-            _ones = new byte[rows];
-            _ones.AsSpan().Fill(1);
+            _ones.Reserve(rows);
+            _ones.Span.Fill(1);
+            _onesSet = _ones.Capacity;
         }
         return _ones.AsSpan(0, rows);
-    }
-
-    private sealed class ByteArrayComparer : IEqualityComparer<byte[]>
-    {
-        public static readonly ByteArrayComparer Instance = new();
-        public bool Equals(byte[]? x, byte[]? y) => x.AsSpan().SequenceEqual(y);
-        public int GetHashCode(byte[] obj) => (int)System.IO.Hashing.XxHash3.HashToUInt64(obj);
     }
 }
 
@@ -699,15 +711,24 @@ internal sealed class FixedBinaryLeafReader(PageReader pages, SchemaNode leaf, L
 {
     private readonly NativeFixedSizeBinaryBuilder _builder = new((FixedSizeBinaryType)type.ArrowType);
     private readonly int _width = type.TypeLength;
-    private byte[] _dictionary = [];
+    private NativeScratch<byte> _dictionary; // the entries, _width bytes each
+    private int _dictionaryCount;
 
     public override NativeColumnBuilder Builder => _builder;
-    protected override int DictionaryCount => _dictionary.Length / _width;
+    protected override int DictionaryCount => _dictionaryCount;
 
     protected override void LoadDictionary(ReadOnlySpan<byte> plain, int count)
     {
         if (count > plain.Length / _width) throw new ParquetFormatException($"a dictionary page of {plain.Length} bytes cannot hold {count} values of {_width} bytes.");
-        _dictionary = plain[..(count * _width)].ToArray();
+        _dictionary.Reserve(count * _width);
+        plain[..(count * _width)].CopyTo(_dictionary.AsSpan(0, count * _width));
+        _dictionaryCount = count;
+    }
+
+    public override void Dispose()
+    {
+        _dictionary.Dispose();
+        base.Dispose();
     }
 
     protected override void AppendPlain(int rows, SlotMask mask, int valid, ReadOnlySpan<byte> values, ref int position)
@@ -732,7 +753,8 @@ internal sealed class FixedBinaryLeafReader(PageReader pages, SchemaNode leaf, L
     {
         ReadOnlySpan<byte> present = MaskBytes(mask);
         Span<byte> slots = _builder.AppendSlots(rows, present);
-        for (int i = 0; i < indices.Length; i++) _dictionary.AsSpan(indices[i] * _width, _width).CopyTo(slots[(i * _width)..]);
+        ReadOnlySpan<byte> dictionary = _dictionary.AsSpan(0, _dictionaryCount * _width);
+        for (int i = 0; i < indices.Length; i++) dictionary.Slice(indices[i] * _width, _width).CopyTo(slots[(i * _width)..]);
         SpreadBytes(slots, indices.Length, present);
     }
 
@@ -756,17 +778,27 @@ internal sealed class ByteArrayDecimalLeafReader<T>(PageReader pages, SchemaNode
     public delegate T Converter(ReadOnlySpan<byte> bigEndian, LeafType type);
 
     private readonly NativeFixedWidthBuilder<T> _builder = (NativeFixedWidthBuilder<T>)NativeColumnBuilder.Create(type.ArrowType);
-    private T[] _dictionary = [];
+    private NativeScratch<T> _dictionary;
+    private int _dictionaryCount;
 
     public override NativeColumnBuilder Builder => _builder;
-    protected override int DictionaryCount => _dictionary.Length;
+    protected override int DictionaryCount => _dictionaryCount;
+    private ReadOnlySpan<T> Dictionary => _dictionary.AsSpan(0, _dictionaryCount);
 
     protected override void LoadDictionary(ReadOnlySpan<byte> plain, int count)
     {
         if (count > plain.Length / 4) throw new ParquetFormatException($"a dictionary page of {plain.Length} bytes cannot hold {count} BYTE_ARRAY values.");
-        _dictionary = new T[count];
+        _dictionary.Reserve(count);
+        Span<T> entries = _dictionary.AsSpan(0, count);
         int position = 0;
-        for (int i = 0; i < count; i++) _dictionary[i] = convert(LeafReaders.NextByteArray(plain, ref position), Type);
+        for (int i = 0; i < count; i++) entries[i] = convert(LeafReaders.NextByteArray(plain, ref position), Type);
+        _dictionaryCount = count;
+    }
+
+    public override void Dispose()
+    {
+        _dictionary.Dispose();
+        base.Dispose();
     }
 
     protected override void AppendPlain(int rows, SlotMask mask, int valid, ReadOnlySpan<byte> values, ref int position)
@@ -789,11 +821,12 @@ internal sealed class ByteArrayDecimalLeafReader<T>(PageReader pages, SchemaNode
     {
         if (!mask.IsEmpty)
         {
-            MaskExpand.Gather(_dictionary, indices, _builder.AppendUninitializedSlots(mask), mask);
+            MaskExpand.Gather(Dictionary, indices, _builder.AppendUninitializedSlots(mask), mask);
             return;
         }
         Span<T> slots = _builder.AppendSlots(rows);
-        for (int i = 0; i < indices.Length; i++) slots[i] = _dictionary[indices[i]];
+        ReadOnlySpan<T> dictionary = Dictionary;
+        for (int i = 0; i < indices.Length; i++) slots[i] = dictionary[indices[i]];
     }
 }
 

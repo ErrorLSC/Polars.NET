@@ -37,35 +37,35 @@ internal abstract class LeafReader : IDisposable
     private bool _keepLevels;
     private bool _bitLevels; // a flat optional leaf: the page's definition levels are kept as validity bits (_defBits)
 
-    private byte[] _def = [], _rep = [];   // the page's levels
-    private byte[] _defBits = [];          // the page's definition levels as an LSB-first bitmap (with slack for word reads)
+    private NativeScratch<byte> _def, _rep; // the page's levels
+    private NativeScratch<byte> _defBits;           // the page's definition levels as an LSB-first bitmap (with slack for word reads)
     private int _defBitsSet;               // how many of them are 1
-    private byte[] _maskBytes = [];        // a bit mask unpacked for the kinds that take bytes
+    private NativeScratch<byte> _maskBytes;         // a bit mask unpacked for the kinds that take bytes
     private int _pageValues, _pageAt;
     private ReadOnlyMemory<byte> _values;
     private int _valuePosition;
     private bool _fromDictionary, _other, _hasDictionary;
-    private int[] _indices = [];
+    private NativeScratch<int> _indices;
     private int _indexAt;
 
     private NativeByteBuffer? _transcoded;    // the current page's values decoded into PLAIN layout (other encodings)
-    private ulong[]? _deltaScratch;
-    private int[] _lengths = [], _prefixes = [];  // a page's byte array lengths and prefix lengths (delta encodings)
-    private int[] _starts = [];                   // where its byte arrays start in _arrayData (kinds that take them so)
+    private NativeScratch<ulong> _deltaScratch;
+    private NativeScratch<int> _lengths, _prefixes; // a page's byte array lengths and prefix lengths (delta encodings)
+    private NativeScratch<int> _starts;                     // where its byte arrays start in _arrayData (kinds that take them so)
     private ReadOnlyMemory<byte> _arrayData;
     private bool _fromArrays;
     private int _arrayAt;
 
-    private byte[] _batchDef = [], _batchRep = [];
+    private NativeScratch<byte> _batchDef, _batchRep;
     private int _batchCount;
-    private byte[] _mask = [];
+    private NativeScratch<byte> _mask;
 
     // Rows kept (Keep): a bit per row of the batch being read, and the bit of the next row read; scratch for them.
     private ulong[]? _keep;
     private int _keepAt;
-    private ulong[] _keepBits = [], _validBits = [], _keptValidity = [];
-    private int[] _keptStarts = [], _keptLengths = [], _plainStarts = [], _plainLengths = [];
-    private byte[] _keptValues = [];
+    private NativeScratch<ulong> _keepBits, _validBits, _keptValidity;
+    private NativeScratch<int> _keptStarts, _keptLengths, _plainStarts, _plainLengths;
+    private NativeScratch<byte> _keptValues;
 
     protected LeafReader(PageReader pages, SchemaNode leaf, LeafType type, long valueCount)
     {
@@ -198,7 +198,7 @@ internal abstract class LeafReader : IDisposable
     {
         if (!mask.IsBits) return mask.Bytes;
         Ensure(ref _maskBytes, mask.Length);
-        return mask.ToBytes(_maskBytes);
+        return mask.ToBytes(_maskBytes.Span);
     }
 
     protected virtual void SkipOther(int valid) => throw new InvalidOperationException();
@@ -329,8 +329,8 @@ internal abstract class LeafReader : IDisposable
         if (_keep is not null && ConsumeKept(a, n)) return;
         if (_bitLevels)
         {
-            int present = (int)Bits.Count(_defBits, a, n);
-            Append(n, present == n ? default : SlotMask.FromBits(_defBits, a, n), present);
+            int present = (int)Bits.Count(_defBits.Span, a, n);
+            Append(n, present == n ? default : SlotMask.FromBits(_defBits.Span, a, n), present);
             return;
         }
         ReadOnlySpan<byte> def = _maxDefinition == 0 ? default : _def.AsSpan(a, n);
@@ -407,8 +407,8 @@ internal abstract class LeafReader : IDisposable
     private bool ConsumeKept(int a, int n)
     {
         int words = Masks.Words(n);
-        EnsureWords(ref _keepBits, words);
-        Masks.Load(MemoryMarshal.AsBytes(_keep.AsSpan()), _keepAt, n, _keepBits);
+        _keepBits.Reserve(words);
+        Masks.Load(MemoryMarshal.AsBytes(_keep.AsSpan()), _keepAt, n, _keepBits.Span);
         _keepAt += n;
         ReadOnlySpan<ulong> keep = _keepBits.AsSpan(0, words);
         int kept = Masks.Count(keep);
@@ -424,9 +424,9 @@ internal abstract class LeafReader : IDisposable
         int present = n;
         if (_maxDefinition > 0)
         {
-            EnsureWords(ref _validBits, words);
+            _validBits.Reserve(words);
             Span<ulong> bits = _validBits.AsSpan(0, words);
-            if (_bitLevels) Masks.Load(_defBits, a, n, bits);
+            if (_bitLevels) Masks.Load(_defBits.Span, a, n, bits);
             else
             {
                 // A flat leaf's levels are 0 or 1: the bytes are the mask.
@@ -440,15 +440,15 @@ internal abstract class LeafReader : IDisposable
         SlotMask keptMask = default;
         if (!valid.IsEmpty)
         {
-            EnsureWords(ref _keptValidity, Masks.Words(kept));
-            keptValid = MaskCompact.Bits(valid, keep, n, _keptValidity);
-            if (keptValid != kept) keptMask = SlotMask.FromBits(MemoryMarshal.AsBytes(_keptValidity.AsSpan()), 0, kept);
+            _keptValidity.Reserve(Masks.Words(kept));
+            keptValid = MaskCompact.Bits(valid, keep, n, _keptValidity.Span);
+            if (keptValid != kept) keptMask = SlotMask.FromBits(MemoryMarshal.AsBytes(_keptValidity.Span), 0, kept);
         }
 
         if (_fromDictionary)
         {
-            EnsureInts(ref _keptStarts, keptValid);
-            MaskCompact.Values(_indices.AsSpan(_indexAt, present), keep, valid, n, _keptStarts.AsSpan());
+            _keptStarts.Reserve(keptValid);
+            MaskCompact.Values(_indices.AsSpan(_indexAt, present), keep, valid, n, _keptStarts.Span);
             _indexAt += present;
             AppendFromDictionary(kept, keptMask, _keptStarts.AsSpan(0, keptValid));
         }
@@ -461,8 +461,8 @@ internal abstract class LeafReader : IDisposable
         else if (Leaf.Element.Type == ParquetType.ByteArray)
         {
             ReadOnlySpan<byte> values = _values.Span;
-            EnsureInts(ref _plainStarts, present);
-            EnsureInts(ref _plainLengths, present);
+            _plainStarts.Reserve(present);
+            _plainLengths.Reserve(present);
             LeafReaders.ParsePlain(values, ref _valuePosition, _plainStarts.AsSpan(0, present), _plainLengths.AsSpan(0, present), int.MaxValue);
             AppendKeptByteArrays(kept, keptMask, keptValid, values, _plainStarts.AsSpan(0, present), _plainLengths.AsSpan(0, present), keep, valid, n);
         }
@@ -478,7 +478,7 @@ internal abstract class LeafReader : IDisposable
             ReadOnlySpan<byte> values = _values.Span;
             if ((long)present * width > values.Length - _valuePosition) throw new ParquetFormatException($"the page holds fewer values than its {present} present ones.");
             Ensure(ref _keptValues, keptValid * width);
-            MaskCompact.Values(values.Slice(_valuePosition, present * width), width, keep, valid, n, _keptValues);
+            MaskCompact.Values(values.Slice(_valuePosition, present * width), width, keep, valid, n, _keptValues.Span);
             _valuePosition += present * width;
             int position = 0;
             AppendPlain(kept, keptMask, keptValid, _keptValues.AsSpan(0, keptValid * width), ref position);
@@ -493,8 +493,8 @@ internal abstract class LeafReader : IDisposable
     private void AppendKeptByteArrays(int kept, SlotMask keptMask, int keptValid, ReadOnlySpan<byte> data, ReadOnlySpan<int> starts, ReadOnlySpan<int> lengths,
         ReadOnlySpan<ulong> keep, ReadOnlySpan<ulong> valid, int n)
     {
-        EnsureInts(ref _keptStarts, keptValid);
-        EnsureInts(ref _keptLengths, keptValid);
+        _keptStarts.Reserve(keptValid);
+        _keptLengths.Reserve(keptValid);
         Span<int> keptStarts = _keptStarts.AsSpan(0, keptValid), keptLengths = _keptLengths.AsSpan(0, keptValid);
         MaskCompact.Values(starts, keep, valid, n, keptStarts);
         MaskCompact.Values(lengths, keep, valid, n, keptLengths);
@@ -539,7 +539,7 @@ internal abstract class LeafReader : IDisposable
     private void SkipEntries(int a, int b)
     {
         int n = b - a;
-        int valid = _maxDefinition == 0 ? n : _bitLevels ? (int)Bits.Count(_defBits, a, n) : _def.AsSpan(a, n).Count((byte)_maxDefinition);
+        int valid = _maxDefinition == 0 ? n : _bitLevels ? (int)Bits.Count(_defBits.Span, a, n) : _def.AsSpan(a, n).Count((byte)_maxDefinition);
         if (valid == 0) return;
         if (_other) SkipOther(valid);
         else if (_fromArrays) _arrayAt += valid;
@@ -657,7 +657,7 @@ internal abstract class LeafReader : IDisposable
         }
     }
 
-    private static int LevelsV1(ReadOnlySpan<byte> span, int position, ParquetEncoding encoding, ref byte[] levels, int count, int bits, int max, string what)
+    private static int LevelsV1(ReadOnlySpan<byte> span, int position, ParquetEncoding encoding, ref NativeScratch<byte> levels, int count, int bits, int max, string what)
     {
         ReadOnlySpan<byte> rest = span[position..];
         if (encoding == ParquetEncoding.Rle)
@@ -685,18 +685,12 @@ internal abstract class LeafReader : IDisposable
     {
         // Slack after the bits: words are read 8 bytes at a time.
         EnsureBits(count);
-        if (RleBitPackedDecoder.ReadAllBits(encoded, _defBits, count, out long set) != count)
+        if (RleBitPackedDecoder.ReadAllBits(encoded, _defBits.Span, count, out long set) != count)
             throw new ParquetFormatException($"the page has fewer definition levels than its {count} values.");
         _defBitsSet = (int)set;
     }
 
-    private void EnsureBits(int count)
-    {
-        int bytes = (count + 7) / 8 + 16;
-        if (_defBits.Length >= bytes) return;
-        if (_defBits.Length > 0) ArrayPool<byte>.Shared.Return(_defBits);
-        _defBits = ArrayPool<byte>.Shared.Rent(bytes);
-    }
+    private void EnsureBits(int count) => _defBits.Reserve((count + 7) / 8 + 16);
 
     /// <summary>Data page v1 definition levels of a flat optional leaf, as bits: RLE (after a 4-byte length) or the deprecated BIT_PACKED.</summary>
     private int LevelBitsV1(ReadOnlySpan<byte> span, int position, ParquetEncoding encoding, int count)
@@ -715,11 +709,11 @@ internal abstract class LeafReader : IDisposable
         EnsureBits(count);
         _defBits.AsSpan(0, (count + 7) / 8).Clear();
         for (int i = 0; i < count; i++) _defBits[i >> 3] |= (byte)(_def[i] << (i & 7));
-        _defBitsSet = (int)Bits.Count(_defBits, 0, count);
+        _defBitsSet = (int)Bits.Count(_defBits.Span, 0, count);
         return end;
     }
 
-    private static void DecodeLevels(ReadOnlySpan<byte> encoded, ref byte[] levels, int count, int bits, int max, string what)
+    private static void DecodeLevels(ReadOnlySpan<byte> encoded, ref NativeScratch<byte> levels, int count, int bits, int max, string what)
     {
         Ensure(ref levels, count);
         var decoder = new RleBitPackedDecoder(encoded, bits);
@@ -734,14 +728,8 @@ internal abstract class LeafReader : IDisposable
         if (at >= 0) throw new ParquetFormatException($"a {what} level {levels[at]} exceeds the maximum {max}.");
     }
 
-    private static void Ensure(ref byte[] buffer, int length)
-    {
-        if (buffer.Length >= length) return;
-        byte[] grown = ArrayPool<byte>.Shared.Rent(Math.Max(length, buffer.Length * 2));
-        buffer.CopyTo(grown, 0);
-        if (buffer.Length > 0) ArrayPool<byte>.Shared.Return(buffer);
-        buffer = grown;
-    }
+    // Room for length bytes, those it holds kept.
+    private static void Ensure(ref NativeScratch<byte> buffer, int length) => buffer.Grow(length, buffer.Capacity);
 
     /// <summary>
     /// The values of a page in one of the encodings decoded here, whole and into PLAIN layout (a buffer the next
@@ -802,9 +790,9 @@ internal abstract class LeafReader : IDisposable
     /// </summary>
     private void BeginByteArrays(ReadOnlyMemory<byte> encoded, bool prefixed, int valid)
     {
-        EnsureInts(ref _lengths, valid);
-        EnsureInts(ref _starts, valid);
-        if (prefixed) EnsureInts(ref _prefixes, valid);
+        _lengths.Reserve(valid);
+        _starts.Reserve(valid);
+        if (prefixed) _prefixes.Reserve(valid);
         Span<int> lengths = _lengths.AsSpan(0, valid), starts = _starts.AsSpan(0, valid), prefixes = prefixed ? _prefixes.AsSpan(0, valid) : default;
         DeltaByteArrays.Sections sections = DeltaByteArrays.Read(encoded.Span, prefixed, prefixes, lengths, DeltaScratch);
         ReadOnlyMemory<byte> data = encoded.Slice(sections.DataStart, (int)sections.DataBytes);
@@ -826,27 +814,13 @@ internal abstract class LeafReader : IDisposable
     /// <summary>DELTA_LENGTH_BYTE_ARRAY or DELTA_BYTE_ARRAY values as PLAIN BYTE_ARRAY (or FIXED_LEN_BYTE_ARRAY when <paramref name="fixedLength"/> is set).</summary>
     private ReadOnlyMemory<byte> ByteArrays(ReadOnlySpan<byte> encoded, int valid, bool prefixed, int fixedLength)
     {
-        EnsureInts(ref _lengths, valid);
-        if (prefixed) EnsureInts(ref _prefixes, valid);
+        _lengths.Reserve(valid);
+        if (prefixed) _prefixes.Reserve(valid);
         Span<int> lengths = _lengths.AsSpan(0, valid), prefixes = prefixed ? _prefixes.AsSpan(0, valid) : default;
         DeltaByteArrays.Sections sections = DeltaByteArrays.Read(encoded, prefixed, prefixes, lengths, DeltaScratch);
         Span<byte> plain = TranscodeBuffer(DeltaByteArrays.PlainLength(prefixes, lengths, fixedLength), 1);
         DeltaByteArrays.WritePlain(encoded.Slice(sections.DataStart, (int)sections.DataBytes), prefixes, lengths, plain, fixedLength);
         return _transcoded!.Memory[..plain.Length];
-    }
-
-    private static void EnsureWords(ref ulong[] buffer, int length)
-    {
-        if (buffer.Length >= length) return;
-        if (buffer.Length > 0) ArrayPool<ulong>.Shared.Return(buffer);
-        buffer = ArrayPool<ulong>.Shared.Rent(length);
-    }
-
-    private static void EnsureInts(ref int[] buffer, int length)
-    {
-        if (buffer.Length >= length) return;
-        if (buffer.Length > 0) ArrayPool<int>.Shared.Return(buffer);
-        buffer = ArrayPool<int>.Shared.Rent(length);
     }
 
     /// <summary>The transcoding buffer, room for <paramref name="count"/> values of <paramref name="width"/> bytes.</summary>
@@ -859,15 +833,18 @@ internal abstract class LeafReader : IDisposable
         return _transcoded.Span[..(int)bytes];
     }
 
-    private Span<ulong> DeltaScratch => _deltaScratch ??= new ulong[DeltaBinaryPacked.Chunk];
+    private Span<ulong> DeltaScratch
+    {
+        get
+        {
+            _deltaScratch.Reserve(DeltaBinaryPacked.Chunk);
+            return _deltaScratch.AsSpan(0, DeltaBinaryPacked.Chunk);
+        }
+    }
 
     private void DecodeIndices(ReadOnlySpan<byte> values, int valid)
     {
-        if (_indices.Length < valid)
-        {
-            if (_indices.Length > 0) ArrayPool<int>.Shared.Return(_indices);
-            _indices = ArrayPool<int>.Shared.Rent(valid);
-        }
+        _indices.Reserve(valid);
         _indexAt = 0;
         if (valid == 0) return;
         if (values.IsEmpty) throw new ParquetFormatException("a dictionary-encoded page has no bit width.");
@@ -894,31 +871,32 @@ internal abstract class LeafReader : IDisposable
         _pages.Dispose();
         _transcoded?.Release();
         _transcoded = null;
-        if (_lengths.Length > 0) ArrayPool<int>.Shared.Return(_lengths);
-        if (_prefixes.Length > 0) ArrayPool<int>.Shared.Return(_prefixes);
-        if (_starts.Length > 0) ArrayPool<int>.Shared.Return(_starts);
-        _lengths = _prefixes = _starts = [];
+        _lengths.Dispose();
+        _prefixes.Dispose();
+        _starts.Dispose();
         _arrayData = default;
     }
 
     public virtual void Dispose()
     {
         ReleasePages();
-        foreach (byte[] buffer in (byte[][])[_mask, _def, _rep, _batchDef, _batchRep, _defBits, _maskBytes, _keptValues])
-        {
-            if (buffer.Length > 0) ArrayPool<byte>.Shared.Return(buffer);
-        }
-        foreach (int[] buffer in (int[][])[_indices, _keptStarts, _keptLengths, _plainStarts, _plainLengths])
-        {
-            if (buffer.Length > 0) ArrayPool<int>.Shared.Return(buffer);
-        }
-        foreach (ulong[] buffer in (ulong[][])[_keepBits, _validBits, _keptValidity])
-        {
-            if (buffer.Length > 0) ArrayPool<ulong>.Shared.Return(buffer);
-        }
-        _mask = _def = _rep = _batchDef = _batchRep = _defBits = _maskBytes = _keptValues = [];
-        _indices = _keptStarts = _keptLengths = _plainStarts = _plainLengths = [];
-        _keepBits = _validBits = _keptValidity = [];
+        _mask.Dispose();
+        _def.Dispose();
+        _rep.Dispose();
+        _batchDef.Dispose();
+        _batchRep.Dispose();
+        _defBits.Dispose();
+        _maskBytes.Dispose();
+        _keptValues.Dispose();
+        _indices.Dispose();
+        _keptStarts.Dispose();
+        _keptLengths.Dispose();
+        _plainStarts.Dispose();
+        _plainLengths.Dispose();
+        _keepBits.Dispose();
+        _validBits.Dispose();
+        _keptValidity.Dispose();
+        _deltaScratch.Dispose();
         _keep = null;
         Builder.Dispose();
         GC.SuppressFinalize(this);
