@@ -183,7 +183,7 @@ public sealed class LeakCheckFramework : XunitTestFramework
                 if (frame.GetMethod() is not { } method) continue;
                 string type = method.DeclaringType?.FullName ?? "?";
                 if (frames.Count == 0 && (method.DeclaringType == typeof(NativeLeakTracking) || method.DeclaringType == typeof(NativeByteBuffer)
-                    || method.DeclaringType is { IsGenericType: true } generic && generic.GetGenericTypeDefinition() == typeof(NativeArray<>))) continue;
+                    || method.DeclaringType is { IsGenericType: true } generic && generic.GetGenericTypeDefinition() is var definition && (definition == typeof(NativeArray<>) || definition == typeof(NativeScratch<>)))) continue;
                 if (type.StartsWith("Xunit.", StringComparison.Ordinal) || type.StartsWith("System.Reflection.", StringComparison.Ordinal)) break;
                 if (type.StartsWith("System.Runtime.CompilerServices.", StringComparison.Ordinal) || type.StartsWith("System.Threading.", StringComparison.Ordinal)) continue;
                 frames.Add($"   at {type}.{method.Name}");

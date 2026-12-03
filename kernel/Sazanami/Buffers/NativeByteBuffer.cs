@@ -34,13 +34,14 @@ internal sealed unsafe class NativeByteBuffer : MemoryManager<byte>, INativeMemo
     // Whether this buffer is in the leak record (NativeLeakTracking: tests).
     private bool _tracked;
 
-    private void Allocated() => _tracked = NativeLeakTracking.Allocated(this);
+    // Recorded by address: called once the memory is held, and before it is given up (its address may be handed out again at once).
+    private void Allocated() => _tracked = NativeLeakTracking.Allocated((nint)_ptr, typeof(NativeByteBuffer));
 
     private void Freed()
     {
         if (!_tracked) return;
         _tracked = false;
-        NativeLeakTracking.Freed(this);
+        NativeLeakTracking.Freed((nint)_ptr);
     }
 
     public int Capacity => _capacity;
@@ -54,6 +55,7 @@ internal sealed unsafe class NativeByteBuffer : MemoryManager<byte>, INativeMemo
         if (size <= _capacity) return;
         if (size > Array.MaxLength) throw new InvalidOperationException("A native buffer cannot exceed 2 GB.");
         long next = Math.Min(Math.Max(size, (long)_capacity * 2), Array.MaxLength);
+        Freed(); // the memory moves
         if (_pooled)
         {
             byte* grown = NativeMemoryPool.Alloc(next);
@@ -65,7 +67,7 @@ internal sealed unsafe class NativeByteBuffer : MemoryManager<byte>, INativeMemo
             _ptr = grown;
         }
         else _ptr = (byte*)NativeMemory.Realloc(_ptr, (nuint)next);
-        if (_capacity == 0) Allocated();
+        Allocated();
         _capacity = (int)next;
     }
 
@@ -81,9 +83,9 @@ internal sealed unsafe class NativeByteBuffer : MemoryManager<byte>, INativeMemo
     protected override void Dispose(bool disposing)
     {
         if (_ptr == null) return;
+        Freed();
         if (_pooled) NativeMemoryPool.Free(_ptr);
         else NativeMemory.Free(_ptr);
-        Freed();
         _ptr = null;
         _capacity = 0;
     }

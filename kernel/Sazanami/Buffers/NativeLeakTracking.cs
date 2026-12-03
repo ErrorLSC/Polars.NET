@@ -4,17 +4,20 @@ using System.Diagnostics;
 namespace Kaminari.Sazanami.Buffers;
 
 /// <summary>
-/// A record of the native buffers (<see cref="NativeByteBuffer"/>, <see cref="NativeArray{T}"/>; <see cref="NativeScratch{T}"/>,
-/// a struct, by its memory's address) holding memory, with where
-/// each was allocated: tests turn it on and check at the end that every buffer was released, since nothing frees one that
-/// is not (they have no finalizer: spans taken from them do not keep them reachable). Off in production: one static read
-/// per allocation.
+/// A record of the memory native buffers (<see cref="NativeByteBuffer"/>, <see cref="NativeArray{T}"/>,
+/// <see cref="NativeScratch{T}"/>) hold, by its address, with where each block was allocated: tests turn it on and check
+/// at the end that every buffer was released, since nothing frees one that is not (they have no finalizer: spans taken
+/// from them do not keep them reachable). Off in production: one static read per allocation.
 /// </summary>
+/// <remarks>
+/// Keyed by address, not by buffer object: hashing objects by identity (<see cref="System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(object)"/>)
+/// cost the Files suite 7 % of its CPU. A buffer leaves the record before it gives its memory up (the address may be
+/// handed out again at once) and joins it again once it holds new memory (growing moves it).
+/// </remarks>
 internal static class NativeLeakTracking
 {
     private static bool _enabled;
-    private static ConcurrentDictionary<object, Allocation>? _live;
-    private static ConcurrentDictionary<nint, Allocation>? _liveAt; // by address: buffers that are structs
+    private static ConcurrentDictionary<nint, Allocation>? _live;
 
     /// <summary>
     /// Whether allocations are recorded. Turned off, buffers recorded before still leave the record when released (tests
@@ -26,11 +29,7 @@ internal static class NativeLeakTracking
         set
         {
             // Made on first use: code that never tracks keeps no record at all.
-            if (value)
-            {
-                Interlocked.CompareExchange(ref _live, new(ReferenceEqualityComparer.Instance), null);
-                Interlocked.CompareExchange(ref _liveAt, new(), null);
-            }
+            if (value) Interlocked.CompareExchange(ref _live, new(), null);
             _enabled = value;
         }
     }
@@ -45,30 +44,19 @@ internal static class NativeLeakTracking
     internal readonly record struct Allocation(Type Type, string? Context, StackTrace? Stack);
 
     /// <summary>The recorded buffers holding memory now.</summary>
-    internal static Allocation[] Live => [.. _live?.Values ?? [], .. _liveAt?.Values ?? []];
-
-    /// <summary>Records <paramref name="buffer"/> as holding memory, when tracking is on; returns whether it was recorded.</summary>
-    internal static bool Allocated(object buffer)
-    {
-        if (!_enabled) return false;
-        _live!.TryAdd(buffer, new Allocation(buffer.GetType(), Context?.Invoke(), Stacks ? new StackTrace(1, false) : null));
-        return true;
-    }
-
-    /// <summary>Removes a recorded buffer (it released its memory).</summary>
-    internal static void Freed(object buffer) => _live!.TryRemove(buffer, out _);
+    internal static Allocation[] Live => _live is { } live ? [.. live.Values] : [];
 
     /// <summary>
-    /// Records the memory at <paramref name="address"/>, held by a buffer of <paramref name="type"/> that is a struct (no
-    /// identity of its own), when tracking is on; returns whether it was recorded.
+    /// Records the memory at <paramref name="address"/>, held by a buffer of <paramref name="type"/>, when tracking is
+    /// on; returns whether it was recorded.
     /// </summary>
     internal static bool Allocated(nint address, Type type)
     {
         if (!_enabled) return false;
-        _liveAt!.TryAdd(address, new Allocation(type, Context?.Invoke(), Stacks ? new StackTrace(1, false) : null));
+        _live!.TryAdd(address, new Allocation(type, Context?.Invoke(), Stacks ? new StackTrace(1, false) : null));
         return true;
     }
 
-    /// <summary>Removes the memory at <paramref name="address"/> from the record (its buffer released it).</summary>
-    internal static void Freed(nint address) => _liveAt!.TryRemove(address, out _);
+    /// <summary>Removes the memory at <paramref name="address"/> from the record (its buffer is giving it up).</summary>
+    internal static void Freed(nint address) => _live!.TryRemove(address, out _);
 }
