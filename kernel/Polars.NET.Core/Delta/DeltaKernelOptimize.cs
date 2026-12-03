@@ -11,6 +11,7 @@ using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.IO;
 using Polars.NET.Core.Helpers;
 
 namespace Polars.NET.Core.Delta;
@@ -121,8 +122,7 @@ internal static class DeltaKernelOptimize
         if (bins.Count == 0) return null;
 
         var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        foreach (List<AddAction> bin in bins)
-            Rewrite(table, bin, zOrderColumns, targetFileSize, plan, cancellationToken);
+        RewriteBins(table, bins, zOrderColumns, targetFileSize, plan, cancellationToken);
 
         var transaction = Transaction.Start(table.FileSystem, snapshot, "OPTIMIZE");
         // Rewriting reads the files: a concurrent change to one of them is a conflict; new files are not.
@@ -265,8 +265,7 @@ internal static class DeltaKernelOptimize
         }
         else
         {
-            foreach (List<AddAction> bin in ByPartition(snapshot, files).SelectMany(p => Pack(p, targetFileSize)))
-                Rewrite(table, bin, null, targetFileSize, plan, cancellationToken);
+            RewriteBins(table, [.. ByPartition(snapshot, files).SelectMany(p => Pack(p, targetFileSize))], null, targetFileSize, plan, cancellationToken);
         }
 
         var transaction = Transaction.Start(table.FileSystem, snapshot, "REORG");
@@ -345,8 +344,26 @@ internal static class DeltaKernelOptimize
         return [.. extra.Concat(deleted).Distinct()];
     }
 
-    /// <summary>Replaces the files of a bin (all of one partition) with files holding their live rows.</summary>
-    private static void Rewrite(DmlTable table, List<AddAction> bin, string[]? zOrderColumns, long target, DmlPlan plan, CancellationToken cancellationToken)
+    /// <summary>
+    /// Replaces the files of each bin (all of one partition) with files holding their live rows: small bins written
+    /// several at once (<see cref="RewriteGroups.Window"/>), their files planned in the bins' order (the files of bins written meanwhile when one fails are deleted
+    /// with the table's other uncommitted files).
+    /// </summary>
+    private static void RewriteBins(DmlTable table, List<List<AddAction>> bins, string[]? zOrderColumns, long target, DmlPlan plan, CancellationToken cancellationToken)
+    {
+        foreach ((List<AddAction> bin, List<AddAction> added) in OrderedParallel.Map(bins, bin =>
+                 {
+                     cancellationToken.ThrowIfCancellationRequested();
+                     return (bin, Rewrite(table, bin, zOrderColumns, target, plan.Now, cancellationToken));
+                 }, RewriteGroups.Window(bins.Select(static b => b.Sum(static f => f.Size)))))
+        {
+            foreach (AddAction add in added) plan.Adds.Add(Rearranged(add));
+            foreach (AddAction file in bin) plan.Remove(file, dataChange: false);
+        }
+    }
+
+    /// <summary>The files holding the live rows of a bin (all of one partition), written to replace it.</summary>
+    private static List<AddAction> Rewrite(DmlTable table, List<AddAction> bin, string[]? zOrderColumns, long target, long now, CancellationToken cancellationToken)
     {
         StructType schema = table.Snapshot.Schema;
         LazyFrameHandle Rows() => DmlTable.Concat([.. bin.Select(f => table.ScanFile(f))])!;
@@ -364,10 +381,7 @@ internal static class DeltaKernelOptimize
             maxRows = (ulong)Math.Max(1, (height + files - 1) / files);
             rows = ZOrdered(Rows, zOrderColumns, height);
         }
-        foreach (AddAction add in DeltaKernelWrite.WriteFiles(table, rows, schema, plan.Now, checkNotNull: false, maxRows, approxBytesPerFile: 0,
-                     cancellationToken: cancellationToken))
-            plan.Adds.Add(Rearranged(add));
-        foreach (AddAction file in bin) plan.Remove(file, dataChange: false);
+        return DeltaKernelWrite.WriteFiles(table, rows, schema, now, checkNotNull: false, maxRows, approxBytesPerFile: 0, cancellationToken: cancellationToken);
     }
 
     /// <summary>The same file, marked as rows rearranged rather than changed (clustered files with their cube).</summary>

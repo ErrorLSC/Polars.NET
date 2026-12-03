@@ -800,6 +800,7 @@ Many small writes leave many small files (and many manifests), and merge-on-read
 * With `where`, only the files whose partition values and column statistics show they may hold a row it matches are looked at (each rewritten whole). A predicate that cannot choose files that way (a window, a shift) is refused.
 * Delete files that apply to no row any more go in the same commit: position deletes and deletion vectors of a rewritten file, and delete files older than every data file left. (Spark leaves the former in place.)
 * The new files keep the sequence number of the snapshot the rewrite read, so equality deletes committed meanwhile still apply to their rows.
+* Small groups of files are rewritten several at a time (up to four, as long as their input together stays within 64 MiB; larger groups one at a time), as Spark rewrites up to `max-concurrent-file-group-rewrites` (five) at once; the files are committed in the groups' order, and when one group fails the files of the others are deleted too.
 
 `Iceberg.RewriteManifests` rewrites the manifests of the current snapshot as Spark's `rewrite_manifests` does: those of the current partition spec (data and delete manifests apart) become as few manifests of about `commit.manifest.target-size-bytes` (8 MiB) each, the files of a partition together, so that a scan reads fewer manifests and skips more of them by partition. The files keep their snapshots and sequence numbers.
 

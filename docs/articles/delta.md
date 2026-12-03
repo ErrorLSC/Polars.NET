@@ -202,7 +202,7 @@ let newVersion = Delta.Restore("./lake/devices", version = 1L)
 Frequent incremental writes create many small Parquet files. This fragmentation degrades read performance.
 
 Polars.NET provides native table maintenance operations:
-* **Bin-packing**: Merges small files into target sizes (e.g. 128 MB), and materializes deletion vectors.
+* **Bin-packing**: Merges small files into target sizes (e.g. 128 MB), and materializes deletion vectors. Small bins are rewritten several at a time (up to four, as long as their files together stay within 64 MiB; larger bins one at a time).
 * **Z-Order Clustering**: Rewrites every file of the chosen partitions with its rows sorted along a Z-order curve over the given columns, so that filters on any of them skip files, row groups and pages. As in Spark's `OPTIMIZE ZORDER BY`, each value is keyed by its range among up to 1,000 ranges sampled from its column, and the rows are cut into `max(1, ⌊bytes / target size⌋)` files; the ranges are spread over one width, so that a column of few values clusters as well as one of many. As in Spark, partition filters may name partition columns only, and Z-order columns may not be partition columns.
 * **Vacuum**: Purges obsolete data files older than the configured retention threshold.
 

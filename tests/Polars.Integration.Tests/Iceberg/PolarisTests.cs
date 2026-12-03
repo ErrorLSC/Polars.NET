@@ -136,6 +136,29 @@ public class PolarisTests(PolarisFixture polaris) : IClassFixture<PolarisFixture
     }
 
     [Fact]
+    public void Compaction_rewrites_its_groups_side_by_side_through_the_catalog_with_its_credentials()
+    {
+        using var catalog = new IcebergRestCatalog(polaris.Url, PolarisFixture.Credentials, PolarisFixture.Warehouse);
+        string ns = PolarisFixture.NewNamespace();
+        catalog.CreateNamespace([ns]);
+        // Five appends of a row in each of four partitions: four groups of five files, written at once.
+        for (int i = 0; i < 5; i++)
+        {
+            using DataFrame rows = DataFrame.From<Row>([.. "abcd".Select((p, j) => new Row(i * 4 + j, p.ToString()))]);
+            catalog.WriteTable([ns], "t", rows, partitionBy: [IcebergPartitionField.Identity("s")]);
+        }
+        string[] before;
+        using (DataFrame read = catalog.ReadTable([ns], "t")) before = Rows(read);
+
+        catalog.RewriteDataFiles([ns], "t");
+
+        using DataFrame after = catalog.ReadTable([ns], "t", includePathColumn: "_file");
+        Assert.Equal(before, Rows(after));
+        Assert.Equal(20, before.Length);
+        Assert.Equal(4, after["_file"].ToArray<string>().Distinct().Count());
+    }
+
+    [Fact]
     public void Updates_and_merges_write_through_the_catalog_to_the_store()
     {
         using var catalog = new IcebergRestCatalog(polaris.Url, PolarisFixture.Credentials, PolarisFixture.Warehouse);

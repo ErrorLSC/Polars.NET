@@ -9,9 +9,11 @@ namespace Polars.NET.Core.Iceberg;
 /// A table's storage as writes use it: rooted at its location, that location as the metadata names it, the settings to
 /// read and write its files with, and the location as the caller named it (for messages); a store rooted elsewhere, for
 /// files the table's properties place outside its location, is opened when first asked for and disposed with it.
+/// Thread-safe: a compaction writes several groups of files at once.
 /// </summary>
 internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, CloudArgs cloud, string location) : IDisposable
 {
+    private readonly object _lock = new();
     private readonly Dictionary<string, IWritableFileSystem> _others = new(StringComparer.Ordinal);
 
     public IWritableFileSystem Store => store;
@@ -33,9 +35,12 @@ internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, 
     {
         if (locations.SpansBuckets) return Routing();
         if (PathTables.SameLocation(locations.Root, root)) return store;
-        if (!_others.TryGetValue(locations.Root, out IWritableFileSystem? other))
-            _others[locations.Root] = other = TableStorage.Open(DeltaKernelScan.Combine("", locations.Root), cloud).Store;
-        return other;
+        lock (_lock)
+        {
+            if (!_others.TryGetValue(locations.Root, out IWritableFileSystem? other))
+                _others[locations.Root] = other = TableStorage.Open(DeltaKernelScan.Combine("", locations.Root), cloud).Store;
+            return other;
+        }
     }
 
     /// <summary>
@@ -61,14 +66,20 @@ internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, 
 
     private RoutingFileSystem Routing()
     {
-        if (!_others.TryGetValue("", out IWritableFileSystem? routing))
-            _others[""] = routing = new RoutingFileSystem(bucket => TableStorage.Open(bucket, ManagedStores.ForBucket(bucket, cloud)).Store);
-        return (RoutingFileSystem)routing;
+        lock (_lock)
+        {
+            if (!_others.TryGetValue("", out IWritableFileSystem? routing))
+                _others[""] = routing = new RoutingFileSystem(bucket => TableStorage.Open(bucket, ManagedStores.ForBucket(bucket, cloud)).Store);
+            return (RoutingFileSystem)routing;
+        }
     }
 
     public void Dispose()
     {
-        foreach (IWritableFileSystem other in _others.Values) (other as IDisposable)?.Dispose();
+        lock (_lock)
+        {
+            foreach (IWritableFileSystem other in _others.Values) (other as IDisposable)?.Dispose();
+        }
         (store as IDisposable)?.Dispose();
     }
 }

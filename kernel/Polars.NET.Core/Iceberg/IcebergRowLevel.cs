@@ -101,6 +101,9 @@ internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapsho
     /// <summary>The column holding each row's position in its data file (rows deleted before it counted).</summary>
     public const string PositionColumn = "__iceberg_dml_pos";
 
+    private readonly object _lock = new();
+    private TableScan? _plan;
+
     public TableMetadata Metadata => m;
 
     /// <summary>The snapshot scanned; null for a table without one (its scans read no row).</summary>
@@ -142,8 +145,15 @@ internal sealed class PlannedScans(IcebergTableFiles t, TableMetadata m, Snapsho
 
     // The current snapshot and a branch's are read by the current schema (a snapshot asked for by id would be read by its
     // own: the columns as they were before a schema change made after it), as a change to the table reads it.
-    private LazyFrameHandle Scan(IcebergKernelScan.ScanHooks hooks, string? pathColumn) =>
-        IcebergKernelScan.Scan(t.Store, null, branch != "main" || snapshot is null || snapshot.SnapshotId == m.CurrentSnapshotId ? null : snapshot.SnapshotId,
-            branch == "main" ? null : branch, null, pathColumn,
-            path => DeltaKernelScan.Combine(t.Root, path), t.Cloud, t.Location, loaded: m, hooks: hooks, planner: t.Planner);
+    // Every scan reads the snapshot as planned once: its manifests are read by the first scan that needs them, then kept
+    // (a compaction scans each of its groups of files, a row-level change the files it changes).
+    private LazyFrameHandle Scan(IcebergKernelScan.ScanHooks hooks, string? pathColumn)
+    {
+        long? snapshotId = branch != "main" || snapshot is null || snapshot.SnapshotId == m.CurrentSnapshotId ? null : snapshot.SnapshotId;
+        string? reference = branch == "main" ? null : branch;
+        TableScan plan;
+        lock (_lock) plan = _plan ??= TableScan.Plan(t.Store, m, new SnapshotSelector(snapshotId, reference), t.Planner);
+        return IcebergKernelScan.Scan(t.Store, null, snapshotId, reference, null, pathColumn,
+            path => DeltaKernelScan.Combine(t.Root, path), t.Cloud, t.Location, loaded: m, hooks: hooks with { Plan = plan }, planner: t.Planner);
+    }
 }

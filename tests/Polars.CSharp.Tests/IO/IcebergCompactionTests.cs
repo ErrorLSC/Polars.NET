@@ -4,6 +4,8 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+using Polars.NET.Core;
+using Polars.NET.Core.Delta;
 using Polars.NET.Core.Iceberg;
 using Seseragi.Lakehouse.Tests.Iceberg;
 using static Polars.CSharp.Polars;
@@ -214,6 +216,82 @@ public class IcebergCompactionTests
         Assert.Equal("a:2 b:2 deletes:0", Layout(table));
         Assert.Equal([.. Rows.Append(7L).Order()], Ids(table));
         Assert.Empty(await IcebergMaintenance.OrphansOfAgeAsync(table, TimeSpan.Zero, null, remove: false, async: true, default));
+    }
+
+    /// <summary>A table's storage that counts the reads of each of its manifests (not manifest lists), by file name (the
+    /// scan reads them by their locations, the commit by paths in the table).</summary>
+    private sealed class ManifestReads(IWritableFileSystem inner) : IWritableFileSystem
+    {
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _reads = new(StringComparer.Ordinal);
+
+        public IReadOnlyDictionary<string, int> Reads => _reads;
+
+        private void Seen(string path)
+        {
+            string name = Path.GetFileName(path);
+            if (name.EndsWith(".avro", StringComparison.Ordinal) && !name.StartsWith("snap-", StringComparison.Ordinal)) _reads.AddOrUpdate(name, 1, static (_, n) => n + 1);
+        }
+
+        public ValueTask<bool> TryReadAllAsync(string path, System.Buffers.IBufferWriter<byte> into, bool async, CancellationToken cancellationToken)
+        {
+            Seen(path);
+            return inner.TryReadAllAsync(path, into, async, cancellationToken);
+        }
+
+        public ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string version, bool async,
+            CancellationToken cancellationToken)
+        {
+            Seen(path);
+            return inner.ReadRangeAsync(path, offset, destination, version, async, cancellationToken);
+        }
+
+        public Kaminari.Seseragi.Files.IO.FileWriteStream OpenWrite(string path, bool createOnly) => inner.OpenWrite(path, createOnly);
+
+        public ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken) =>
+            inner.TryCreateAsync(path, content, async, cancellationToken);
+
+        public ValueTask OverwriteAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken) =>
+            inner.OverwriteAsync(path, content, async, cancellationToken);
+
+        public ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string startFrom, bool async, CancellationToken cancellationToken) =>
+            inner.ListAsync(directory, startFrom, async, cancellationToken);
+
+        public ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken) => inner.DeleteAsync(path, async, cancellationToken);
+
+        public ValueTask<IReadOnlyList<FileEntry>> ListAllAsync(string directory, bool async, CancellationToken cancellationToken) =>
+            inner.ListAllAsync(directory, async, cancellationToken);
+
+        public IReadOnlyList<string> ListDirectories(string directory) => inner.ListDirectories(directory);
+
+        public bool DeleteDirectoryIfEmpty(string directory) => inner.DeleteDirectoryIfEmpty(directory);
+
+        public void CreateDirectory(string directory) => inner.CreateDirectory(directory);
+    }
+
+    [Fact]
+    public async Task A_compaction_reads_each_manifest_once_whatever_its_number_of_groups()
+    {
+        using var dir = new TempDirectory("iceberg-compaction-");
+        string table = Path.Combine(dir.Path, "t");
+        Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("part")]);
+        // Six appends of a row in each of twelve partitions: six manifests, twelve groups.
+        for (int i = 0; i < 6; i++)
+        {
+            using DataFrame rows = DataFrame.From<Row>([.. Enumerable.Range(0, 12).Select(p => new Row(i * 12 + p, $"p{p:D2}"))]);
+            rows.WriteIceberg(table);
+        }
+        (IWritableFileSystem store, string root) = TableStorage.Open(table, CloudArgs.Local);
+        var counted = new ManifestReads(store);
+        using (var t = new IcebergTableFiles(counted, root, CloudArgs.Local, table))
+        using (PathTable loaded = PathTables.Load(counted, root)!)
+        using (var target = new PathTarget(counted, loaded, root))
+            await IcebergMaintenance.RewriteDataFilesAsync(t, target, null, null, async: true, default);
+
+        Assert.Equal("p00:1 p01:1 p02:1 p03:1 p04:1 p05:1 p06:1 p07:1 p08:1 p09:1 p10:1 p11:1 deletes:0", Layout(table));
+        // The groups' scans share the plan: each manifest is read for it once (and once more by the commit, which
+        // rewrites those that list a file rewritten), not once per group.
+        Assert.Equal(6, counted.Reads.Count);
+        Assert.All(counted.Reads, read => Assert.True(read.Value <= 2, $"{read.Key} read {read.Value} times"));
     }
 
     [Fact]

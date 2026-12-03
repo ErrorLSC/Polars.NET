@@ -103,7 +103,7 @@ public static class IcebergKernelScan
             CheckOptions(snapshotId, reference, asOf, includePathColumn);
             TableMetadata metadata = loaded ?? (await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false)).Metadata;
             // The snapshot and its manifest list: the manifests are read as runs need them.
-            TableScan scan = await TableScan.PlanAsync(fileSystem, metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds()), planner,
+            TableScan scan = hooks?.Plan ?? await TableScan.PlanAsync(fileSystem, metadata, new SnapshotSelector(snapshotId, reference, asOf?.ToUnixTimeMilliseconds()), planner,
                 async, cancellationToken).ConfigureAwait(false);
             // The data files (and delete files) are read through a store of the bucket (or container) of each, opened as
             // they come (the first data file's, or the table location's, tells local files from buckets).
@@ -233,10 +233,12 @@ public static class IcebergKernelScan
     /// the manifests; null for all), each run's data files and the engine's filter told to <paramref name="Planned"/>,
     /// and with <paramref name="PlanOnly"/> nothing read (the run delivers no rows); with <paramref name="RowIndexColumn"/>,
     /// a last Int64 column of each row's position in its data file; with <paramref name="RowLineage"/>, the row lineage
-    /// columns <c>_row_id</c> and <c>_last_updated_sequence_number</c> after the table's columns (format version 3).
+    /// columns <c>_row_id</c> and <c>_last_updated_sequence_number</c> after the table's columns (format version 3); with
+    /// <paramref name="Plan"/>, the table's snapshot as already planned (of the snapshot the scan asks for), whose
+    /// manifests, read once, serve every scan given it.
     /// </summary>
     internal sealed record ScanHooks(IReadOnlySet<string>? OnlyFiles = null, Action<IReadOnlyList<ScanTask>, ScalarExpr?>? Planned = null, bool PlanOnly = false,
-        string? RowIndexColumn = null, bool RowLineage = false);
+        string? RowIndexColumn = null, bool RowLineage = false, TableScan? Plan = null);
 
     /// <summary>
     /// What a scan's runs read from: the plan, the store, the dataset that tells exact filters, and the data files with

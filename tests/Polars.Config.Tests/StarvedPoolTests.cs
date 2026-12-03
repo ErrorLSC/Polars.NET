@@ -46,6 +46,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "parquet writer, writer's batches", "parquet dataset writer", "delta checkpoint read side by side",
         "request gate, a place freed by another thread", "csv typed reader", "json typed reader",
         "database read (prefetched batches)", "ordered maps, stopped early",
+        "iceberg compaction, groups side by side", "delta optimize, bins side by side",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -268,6 +269,22 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 for (int i = 0; i < 3; i++)
                     using (DataFrame rows = Frame(Rows, i * Rows)) rows.WriteIceberg(table);
                 return () => { using DataFrame read = DataFrame.ReadIceberg(table); Assert.Equal(3 * Rows, read.Height); };
+            case "iceberg compaction, groups side by side":
+                // Six files in each of four partitions: four groups.
+                Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("Part")]);
+                for (int i = 0; i < 6; i++)
+                {
+                    using DataFrame rows = Frame(Rows / 10, i * Rows);
+                    rows.WriteIceberg(table);
+                }
+                return () => Iceberg.RewriteDataFiles(table);
+            case "delta optimize, bins side by side":
+                for (int i = 0; i < 3; i++)
+                {
+                    using DataFrame rows = Frame(Rows / 10, i * Rows);
+                    rows.WriteDelta(table, partitionBy: "Part", mode: DeltaSaveMode.Append);
+                }
+                return () => Delta.Optimize(table);
             case "delta append":
                 using (DataFrame rows = Frame(Rows)) rows.WriteDelta(table);
                 return () => { using DataFrame rows = Frame(Rows, Rows); rows.WriteDelta(table, mode: DeltaSaveMode.Append); };

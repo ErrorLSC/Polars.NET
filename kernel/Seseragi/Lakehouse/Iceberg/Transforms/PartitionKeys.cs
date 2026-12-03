@@ -160,6 +160,7 @@ internal sealed class PartitionKeys
             _ => throw new InvalidOperationException(),
         });
         builder.Reserve(length);
+        if (t.Kind == TransformKind.Identity && source.NullCount == 0 && Copied(builder, key.Held, source, length)) return builder.ExportArray();
         for (int i = 0; i < length; i++)
         {
             if (source.IsNull(i))
@@ -184,6 +185,28 @@ internal sealed class PartitionKeys
             }
         }
         return builder.ExportArray();
+    }
+
+    /// <summary>
+    /// The identity keys of a column without nulls whose values are the keys themselves (integers, dates and timestamps
+    /// held at their own width), copied at once; false for the others, made row by row.
+    /// </summary>
+    private static bool Copied(NativeColumnBuilder b, Held held, IArrowArray source, int length)
+    {
+        return (held, source) switch
+        {
+            (Held.Int, Int32Array x) => Copy(b, x.Values, length),
+            (Held.Int, Date32Array x) => Copy(b, x.Values, length),
+            (Held.Long, Int64Array x) => Copy(b, x.Values, length),
+            (Held.Long, TimestampArray x) => Copy(b, x.Values, length),
+            _ => false,
+        };
+
+        static bool Copy<T>(NativeColumnBuilder b, ReadOnlySpan<T> values, int length) where T : unmanaged
+        {
+            values[..length].CopyTo(((NativeFixedWidthBuilder<T>)b).AppendSlots(length));
+            return true;
+        }
     }
 
     private static void Identity(NativeColumnBuilder b, Key key, IArrowArray source, int i)

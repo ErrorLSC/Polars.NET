@@ -1,4 +1,5 @@
 using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.IO;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance;
@@ -207,13 +208,16 @@ internal static class IcebergMaintenance
                 List<RewriteGroup> groups = Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteDataFiles.Plan(m, chosen,
                     (long)Math.Min(IcebergWriteSettings.TargetFileSize(m.Properties), long.MaxValue), everyFile: zOrder is not null);
                 if (groups.Count == 0) return null;
-                foreach (RewriteGroup group in groups)
-                {
-                    token.ThrowIfCancellationRequested();
-                    // Row lineage (v3): every row keeps its id and sequence number, written out (Spark's rewrite_data_files).
-                    bool lineage = IcebergRowLineage.Kept(m);
-                    written.AddRange(IcebergKernelWrite.WriteDataFiles(t, m, scans.Rows(group.Paths, lineage: lineage), null, token, (ulong)group.FileSize, lineage, zOrder));
-                }
+                // Row lineage (v3): every row keeps its id and sequence number, written out (Spark's rewrite_data_files).
+                bool lineage = IcebergRowLineage.Kept(m);
+                // Small groups written several at once (RewriteGroups.Window), their files taken in the groups' order; when
+                // one fails, the files of those written meanwhile are the rewrite's too (deleted with the rest).
+                foreach (List<ContentFile> files in OrderedParallel.Map(groups, group =>
+                         {
+                             token.ThrowIfCancellationRequested();
+                             return IcebergKernelWrite.WriteDataFiles(t, m, scans.Rows(group.Paths, lineage: lineage), null, token, (ulong)group.FileSize, lineage, zOrder);
+                         }, RewriteGroups.Window(groups.Select(static g => g.InputBytes)), written.AddRange))
+                    written.AddRange(files);
                 return Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteDataFiles.Change(start, all, groups, written);
             }
         }
