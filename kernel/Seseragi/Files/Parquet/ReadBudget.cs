@@ -41,21 +41,36 @@ internal sealed class ReadBudget(int parallelism, long bytes, int buffers, bool 
     /// <summary>The requests to the store at once, admitted by file order (null: not bounded).</summary>
     public RequestGate? Requests => requests;
 
-    private int _decoding, _peakDecoding;
+    private int _decoding, _peakDecoding, _helping, _peakHelping;
 
     /// <summary>The most decodes running at once: units decoding their columns in turn, or columns of a unit side by side (for tests).</summary>
     public int PeakDecoding => Volatile.Read(ref _peakDecoding);
 
-    /// <summary>A decode starts on a thread (counted for <see cref="PeakDecoding"/>).</summary>
+    /// <summary>
+    /// The most decodes running at once on helpers of <see cref="Decodes"/> (each holding a thread of <see cref="Work"/>,
+    /// so at most <see cref="Threads"/>); the others ran on threads that joined them (for tests).
+    /// </summary>
+    public int PeakHelperDecoding => Volatile.Read(ref _peakHelping);
+
+    /// <summary>A decode starts on a thread (counted for <see cref="PeakDecoding"/> and <see cref="PeakHelperDecoding"/>).</summary>
     public void DecodeStarts()
     {
-        int now = Interlocked.Increment(ref _decoding);
-        int peak;
-        while (now > (peak = Volatile.Read(ref _peakDecoding)) && Interlocked.CompareExchange(ref _peakDecoding, now, peak) != peak) { }
+        Raise(ref _peakDecoding, Interlocked.Increment(ref _decoding));
+        if (_decodes?.OnHelper == true) Raise(ref _peakHelping, Interlocked.Increment(ref _helping));
+
+        static void Raise(ref int peak, int now)
+        {
+            int seen;
+            while (now > (seen = Volatile.Read(ref peak)) && Interlocked.CompareExchange(ref peak, now, seen) != seen) { }
+        }
     }
 
-    /// <summary>That decode is done.</summary>
-    public void DecodeEnds() => Interlocked.Decrement(ref _decoding);
+    /// <summary>That decode is done (on the thread it started on).</summary>
+    public void DecodeEnds()
+    {
+        Interlocked.Decrement(ref _decoding);
+        if (_decodes?.OnHelper == true) Interlocked.Decrement(ref _helping);
+    }
 
     public void Dispose()
     {

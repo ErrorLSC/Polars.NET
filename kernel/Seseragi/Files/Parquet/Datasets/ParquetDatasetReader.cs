@@ -151,6 +151,9 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
     /// <summary>The most decodes running at once in the last windowed read (see <see cref="ReadBudget.PeakDecoding"/>; for tests).</summary>
     internal int PeakDecoding { get; private set; }
 
+    /// <summary>The most of those decodes running on helpers at once (see <see cref="ReadBudget.PeakHelperDecoding"/>; for tests).</summary>
+    internal int PeakHelperDecoding { get; private set; }
+
     /// <summary>The schema of the batches: the row index if asked, the columns read (nullable), the file path if asked.</summary>
     public Apache.Arrow.Schema Schema { get; }
 
@@ -305,6 +308,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
         PeakInFlight = window.Peak;
         PeakRequests = units.Budget.Requests?.PeakInside ?? 0;
         PeakDecoding = units.Budget.PeakDecoding;
+        PeakHelperDecoding = units.Budget.PeakHelperDecoding;
     }
 
     /// <inheritdoc cref="ReadWindowed"/>

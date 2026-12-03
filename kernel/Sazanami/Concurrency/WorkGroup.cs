@@ -22,6 +22,12 @@ namespace Kaminari.Sazanami.Concurrency;
 internal sealed class WorkGroup(WorkBudget? budget = null)
 {
     private readonly ConcurrentQueue<Work> _queued = new();
+
+    // The group this thread runs items of as one of its helpers (null: none; a joiner is not a helper).
+    [ThreadStatic] private static WorkGroup? t_helping;
+
+    /// <summary>Whether this thread is running an item as one of the group's helpers, not as a thread that joined it (for tests).</summary>
+    public bool OnHelper => t_helping == this;
     private int _asked; // helpers queued to the pool that have not started
     private int _deferred; // helpers not queued because as many as may run were queued already: asked for as those start
 
@@ -69,6 +75,8 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
     {
         Interlocked.Decrement(ref _asked);
         if (budget is not null && !budget.TryEnter()) return;
+        WorkGroup? outer = t_helping;
+        t_helping = this;
         try
         {
             bool asked = false;
@@ -91,6 +99,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
         }
         finally
         {
+            t_helping = outer;
             budget?.Exit();
         }
     }
