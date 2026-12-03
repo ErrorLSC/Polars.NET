@@ -183,7 +183,7 @@ public class IcebergCompactionTests
         using IcebergTableFiles t = IcebergKernelWrite.Open(table, null);
         using PathTable loaded = PathTables.Load(t.Store, t.Root)!;
         using var target = new Racing(t, loaded, meanwhile);
-        return await IcebergMaintenance.RewriteDataFilesAsync(t, target, null, async: true, cancellationToken);
+        return await IcebergMaintenance.RewriteDataFilesAsync(t, target, null, null, async: true, cancellationToken);
     }
 
     [Fact]

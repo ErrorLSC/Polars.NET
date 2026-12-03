@@ -16,7 +16,7 @@ namespace Polars.NET.Core.Iceberg;
 /// <summary>
 /// Table maintenance of Iceberg tables, as Iceberg's Java library does it: expiring old snapshots
 /// (<see cref="ExpireSnapshots"/>) and removing orphan files (<see cref="OrphanFiles"/>), on tables of every format
-/// version (1 to 3: neither writes data); compacting data files (<see cref="RewriteDataFiles(string, ExprHandle?, CloudArgs?)"/>)
+/// version (1 to 3: neither writes data); compacting data files (<see cref="RewriteDataFiles(string, ExprHandle?, IReadOnlyList{string}?, CloudArgs?)"/>)
 /// and rewriting manifests (<see cref="RewriteManifests(string, CloudArgs?)"/>), on version 2 and 3 tables (row lineage kept).
 /// </summary>
 internal static class IcebergMaintenance
@@ -105,26 +105,29 @@ internal static class IcebergMaintenance
     }
 
     /// <summary>
-    /// Compacts the data files of the table at a path (see <see cref="RewriteDataFilesAsync(IcebergTableFiles, ICommitTarget, ExprHandle?, bool, CancellationToken)"/>).
+    /// Compacts the data files of the table at a path (see <see cref="RewriteDataFilesAsync(IcebergTableFiles, ICommitTarget, ExprHandle?, IReadOnlyList{string}?, bool, CancellationToken)"/>).
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="where">The rows whose files may be rewritten, over the table's columns (consumed); null for every file.</param>
+    /// <param name="zOrderBy">The columns to Z-order the rows of every file <paramref name="where"/> chooses by; null to compact.</param>
     /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
     /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="IcebergException">The table is not one this writer writes, <paramref name="where"/> cannot choose
-    /// files by their metadata, or the commit failed.</exception>
-    public static void RewriteDataFiles(string location, ExprHandle? where, CloudArgs? cloud) =>
-        DualMode.Sync(RewriteDataFilesAsync(location, where, cloud, async: false, default));
+    /// files by their metadata, a column cannot be Z-ordered by, or the commit failed.</exception>
+    public static void RewriteDataFiles(string location, ExprHandle? where, IReadOnlyList<string>? zOrderBy, CloudArgs? cloud) =>
+        DualMode.Sync(RewriteDataFilesAsync(location, where, zOrderBy, cloud, async: false, default));
 
-    /// <inheritdoc cref="RewriteDataFiles(string, ExprHandle?, CloudArgs?)"/>
+    /// <inheritdoc cref="RewriteDataFiles(string, ExprHandle?, IReadOnlyList{string}?, CloudArgs?)"/>
     /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
     /// <param name="cancellationToken">Cancels the rewrite until its commit is sent (the files written are then deleted).</param>
-    public static async ValueTask RewriteDataFilesAsync(string location, ExprHandle? where, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
-        await RewrittenAsync(location, where, cloud, async, cancellationToken).ConfigureAwait(false);
+    public static async ValueTask RewriteDataFilesAsync(string location, ExprHandle? where, IReadOnlyList<string>? zOrderBy, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken) =>
+        await RewrittenAsync(location, where, zOrderBy, cloud, async, cancellationToken).ConfigureAwait(false);
 
-    /// <inheritdoc cref="RewriteDataFilesAsync(string, ExprHandle?, CloudArgs?, bool, CancellationToken)"/>
+    /// <inheritdoc cref="RewriteDataFilesAsync(string, ExprHandle?, IReadOnlyList{string}?, CloudArgs?, bool, CancellationToken)"/>
     /// <returns>The snapshot committed, or null (for tests).</returns>
-    internal static async ValueTask<Snapshot?> RewrittenAsync(string location, ExprHandle? where, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+    internal static async ValueTask<Snapshot?> RewrittenAsync(string location, ExprHandle? where, IReadOnlyList<string>? zOrderBy, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken)
     {
         try
         {
@@ -133,7 +136,7 @@ internal static class IcebergMaintenance
             using PathTable table = await PathTables.LoadAsync(t.Store, t.Root, anyFormatVersion: false, async, cancellationToken).ConfigureAwait(false)
                                     ?? throw new IcebergTableNotFoundException($"No Iceberg table is at {location}.");
             using var target = new PathTarget(t.Store, table, t.Root);
-            return await RewriteDataFilesAsync(t, target, where, async, cancellationToken).ConfigureAwait(false);
+            return await RewriteDataFilesAsync(t, target, where, zOrderBy, async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -151,8 +154,14 @@ internal static class IcebergMaintenance
     /// table as it is then, up to <c>commit.retry.num-retries</c> times.
     /// </summary>
     /// <param name="where">The rows whose files may be rewritten (not consumed); null for every file.</param>
+    /// <param name="zOrderBy">
+    /// The columns to Z-order by (<see cref="ZOrdering"/>); null to compact. Z-ordering rewrites every file
+    /// <paramref name="where"/> chooses (Spark's <c>rewrite-all</c>), by partition, each group's rows sorted along the curve
+    /// into files of contiguous ranges that record no sort order (id 0, as Spark's). In a sorted table, a later compaction
+    /// without it sorts them by the table's order again.
+    /// </param>
     /// <returns>The snapshot committed; null when nothing was rewritten.</returns>
-    internal static async ValueTask<Snapshot?> RewriteDataFilesAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle? where, bool async,
+    internal static async ValueTask<Snapshot?> RewriteDataFilesAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle? where, IReadOnlyList<string>? zOrderBy, bool async,
         CancellationToken cancellationToken)
     {
         for (int attempt = 1; ; attempt++)
@@ -194,15 +203,16 @@ internal static class IcebergMaintenance
                                                    + "values and metrics: give one over the table's columns that a scan can filter files by (comparisons, IN, "
                                                    + "IS NULL, AND, OR).");
                 }
+                IReadOnlyList<ZOrderColumn>? zOrder = zOrderBy is null ? null : ZOrdering.Columns(m, zOrderBy, $"The table {target.Name} was not compacted: ");
                 List<RewriteGroup> groups = Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteDataFiles.Plan(m, chosen,
-                    (long)Math.Min(IcebergWriteSettings.TargetFileSize(m.Properties), long.MaxValue));
+                    (long)Math.Min(IcebergWriteSettings.TargetFileSize(m.Properties), long.MaxValue), everyFile: zOrder is not null);
                 if (groups.Count == 0) return null;
                 foreach (RewriteGroup group in groups)
                 {
                     token.ThrowIfCancellationRequested();
                     // Row lineage (v3): every row keeps its id and sequence number, written out (Spark's rewrite_data_files).
                     bool lineage = IcebergRowLineage.Kept(m);
-                    written.AddRange(IcebergKernelWrite.WriteDataFiles(t, m, scans.Rows(group.Paths, lineage: lineage), null, token, (ulong)group.FileSize, lineage));
+                    written.AddRange(IcebergKernelWrite.WriteDataFiles(t, m, scans.Rows(group.Paths, lineage: lineage), null, token, (ulong)group.FileSize, lineage, zOrder));
                 }
                 return Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteDataFiles.Change(start, all, groups, written);
             }

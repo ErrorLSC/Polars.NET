@@ -1,3 +1,5 @@
+using Apache.Arrow;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Polars.NET.Core.Enums;
@@ -43,6 +45,30 @@ internal static class IcebergSortKeys
         {
             foreach (ExprHandle key in keys) key?.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="rows"/> (consumed) sorted along the Z-order curve over <paramref name="columns"/>: each row's key
+    /// made by <see cref="ZOrdering.Keys"/> from the batches the engine hands over, the rows sorted by it.
+    /// </summary>
+    internal static LazyFrameHandle ZOrdered(LazyFrameHandle rows, IReadOnlyList<ZOrderColumn> columns)
+    {
+        using DataTypeHandle binary = PolarsWrapper.NewPrimitiveType((int)PlDataType.Binary);
+        ExprHandle key = PolarsWrapper.MapMany(PolarsWrapper.Col(columns[0].Name), [.. columns.Skip(1).Select(static c => PolarsWrapper.Col(c.Name))], Keys, binary);
+        return PolarsWrapper.LazyFrameSort(rows, [key], [false], [false], maintainOrder: false);
+
+        // The engine's arrays are released as soon as the keys are made (else they wait for the collector).
+        IArrowArray Keys(IReadOnlyList<IArrowArray> values)
+        {
+            try
+            {
+                return ZOrdering.Keys(values, columns);
+            }
+            finally
+            {
+                foreach (IArrowArray v in values) v.Dispose();
+            }
         }
     }
 

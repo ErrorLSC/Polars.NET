@@ -402,6 +402,13 @@ public class IcebergRestMaintenanceTests(IcebergRestFixture rest) : IClassFixtur
         await catalog.RewriteDataFilesAsync([ns], "o", Polars.CSharp.Polars.Col("p") == Polars.CSharp.Polars.Lit("x"));
         catalog.RewriteManifests([ns], "o");
         Assert.Equal(current, Metadata(catalog, ns, "o").CurrentSnapshotId);
+
+        // Z-ordering through the catalog: every file rewritten (one per partition here), the rows kept.
+        await catalog.RewriteDataFilesAsync([ns], "o", zOrderColumns: ["id"]);
+        Assert.NotEqual(current, Metadata(catalog, ns, "o").CurrentSnapshotId);
+        Assert.Equal(("replace", "2", "2"), (Metadata(catalog, ns, "o").CurrentSnapshot!.Summary["operation"],
+            Metadata(catalog, ns, "o").CurrentSnapshot!.Summary["deleted-data-files"], Files("o", "data_files")));
+        Assert.Equal(SparkRows(ns, "s"), SparkRows(ns, "o"));
     }
 
     /// <summary>How many data (0) or delete (1) manifests the current snapshot of a table lists.</summary>

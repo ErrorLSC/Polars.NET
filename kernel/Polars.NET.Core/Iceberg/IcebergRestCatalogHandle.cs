@@ -511,26 +511,30 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     }
 
     /// <summary>
-    /// Compacts the data files of a table of the catalog, as <see cref="IcebergMaintenance.RewriteDataFiles(string, ExprHandle?, CloudArgs?)"/>
+    /// Compacts the data files of a table of the catalog, as <see cref="IcebergMaintenance.RewriteDataFiles(string, ExprHandle?, IReadOnlyList{string}?, CloudArgs?)"/>
     /// does at a path (the commit through the catalog).
     /// </summary>
     /// <param name="where">The rows whose files may be rewritten (consumed); null for every file.</param>
+    /// <param name="zOrderBy">The columns to Z-order by; null to compact.</param>
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
-    /// <exception cref="IcebergException">The table is not one this writer writes, the predicate cannot choose files, or the commit failed.</exception>
+    /// <exception cref="IcebergException">The table is not one this writer writes, the predicate cannot choose files, a
+    /// column cannot be Z-ordered by, or the commit failed.</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
-    internal async ValueTask RewriteDataFilesAsync(string[] ns, string table, ExprHandle? where, CloudArgs? cloud, bool async, CancellationToken cancellationToken) =>
-        await RewrittenAsync(ns, table, where, cloud, async, cancellationToken).ConfigureAwait(false);
+    internal async ValueTask RewriteDataFilesAsync(string[] ns, string table, ExprHandle? where, IReadOnlyList<string>? zOrderBy, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken) =>
+        await RewrittenAsync(ns, table, where, zOrderBy, cloud, async, cancellationToken).ConfigureAwait(false);
 
     /// <inheritdoc cref="RewriteDataFilesAsync"/>
     /// <returns>The snapshot committed, or null (for tests).</returns>
-    internal async ValueTask<Snapshot?> RewrittenAsync(string[] ns, string table, ExprHandle? where, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+    internal async ValueTask<Snapshot?> RewrittenAsync(string[] ns, string table, ExprHandle? where, IReadOnlyList<string>? zOrderBy, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken)
     {
         try
         {
             IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
             using IcebergTableFiles t = Files(ns, table, loaded, cloud);
             using var target = new RestTarget(_client, ns, table, loaded);
-            return await IcebergMaintenance.RewriteDataFilesAsync(t, target, where, async, cancellationToken).ConfigureAwait(false);
+            return await IcebergMaintenance.RewriteDataFilesAsync(t, target, where, zOrderBy, async, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception e) when (Denied(e))
         {

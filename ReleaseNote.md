@@ -473,6 +473,12 @@ Every scan Polars.NET runs itself (CSV, NDJSON, Excel, Avro, Delta tables with v
 * `Iceberg.RewriteManifests(location)` rewrites the current snapshot's manifests of the current partition spec (data and delete manifests apart) as Spark's `rewrite_manifests` does: as few manifests of about `commit.manifest.target-size-bytes` each, a partition's files together, every entry kept with its snapshot and sequence numbers.
 * `IcebergRestCatalog` has both (`RewriteDataFiles(ns, table, where)`, `RewriteManifests(ns, table)`); F# alike; every one has an `...Async` form, cancelled until its commit is sent (the files written are then deleted). Nothing is committed when there is nothing to rewrite.
 
+## Iceberg: Z-order compaction
+
+### New
+
+* `Iceberg.RewriteDataFiles(location, where, zOrderColumns: [...])` Z-orders a table, as Spark's `rewrite_data_files(strategy => 'sort', sort_order => 'zorder(...)')` with `rewrite-all` does: every data file (those `where` may match) is rewritten partition by partition, its rows sorted along Iceberg's Z-order curve over the columns (the same bytes per value as Spark's, so both lay rows out alike), into files of contiguous ranges that record no sort order. Top-level int, long, float, double, boolean, string, binary, fixed, uuid, date, timestamp and timestamptz columns; identity partition columns are passed over. `IcebergRestCatalog.RewriteDataFiles(ns, table, where, zOrderColumns)`; F# alike; `...Async` forms.
+
 ## Iceberg: columns of every type written
 
 ### New

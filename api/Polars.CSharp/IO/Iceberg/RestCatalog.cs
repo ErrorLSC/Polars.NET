@@ -770,23 +770,26 @@ public sealed partial class IcebergRestCatalog(string uri, IcebergRestCredential
     /// <param name="ns">The table's namespace.</param>
     /// <param name="table">The table's name.</param>
     /// <param name="where">The rows whose data files may be rewritten, over the table's columns; null for every file.</param>
+    /// <param name="zOrderColumns">The columns to Z-order the rows by (see <see cref="Iceberg.RewriteDataFiles"/>); null to compact.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication (beside the credentials the catalog vends).</param>
-    public void RewriteDataFiles(string[] ns, string table, Expr? where = null, CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(RewriteDataFilesCore(ns, table, where, cloudOptions, async: false, default));
+    public void RewriteDataFiles(string[] ns, string table, Expr? where = null, IEnumerable<string>? zOrderColumns = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(RewriteDataFilesCore(ns, table, where, zOrderColumns, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="RewriteDataFiles(string[], string, Expr?, CloudOptions?)"/>
+    /// <inheritdoc cref="RewriteDataFiles(string[], string, Expr?, IEnumerable{string}?, CloudOptions?)"/>
     /// <param name="ns">The table's namespace.</param>
     /// <param name="table">The table's name.</param>
     /// <param name="where">The rows whose data files may be rewritten, over the table's columns; null for every file.</param>
+    /// <param name="zOrderColumns">The columns to Z-order the rows by; null to compact.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication (beside the credentials the catalog vends).</param>
     /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
-    public Task RewriteDataFilesAsync(string[] ns, string table, Expr? where = null, CloudOptions? cloudOptions = null,
+    public Task RewriteDataFilesAsync(string[] ns, string table, Expr? where = null, IEnumerable<string>? zOrderColumns = null, CloudOptions? cloudOptions = null,
         CancellationToken cancellationToken = default) =>
-        RewriteDataFilesCore(ns, table, where, cloudOptions, async: true, cancellationToken).AsTask();
+        RewriteDataFilesCore(ns, table, where, zOrderColumns, cloudOptions, async: true, cancellationToken).AsTask();
 
-    internal async ValueTask RewriteDataFilesCore(string[] ns, string table, Expr? where, CloudOptions? cloudOptions, bool async,
+    internal async ValueTask RewriteDataFilesCore(string[] ns, string table, Expr? where, IEnumerable<string>? zOrderColumns, CloudOptions? cloudOptions, bool async,
         CancellationToken cancellationToken) =>
-        await _handle.RewriteDataFilesAsync(ns, table, where?.CloneHandle(), CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken).ConfigureAwait(false);
+        await _handle.RewriteDataFilesAsync(ns, table, where?.CloneHandle(), zOrderColumns is null ? null : [.. zOrderColumns], CloudOptions.ToCloudArgs(cloudOptions),
+            async, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
     /// Rewrites the manifests of a table of the catalog, as <see cref="Iceberg.RewriteManifests"/> does at a path (the

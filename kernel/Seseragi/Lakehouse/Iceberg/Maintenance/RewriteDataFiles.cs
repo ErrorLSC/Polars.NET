@@ -44,7 +44,9 @@ internal static class RewriteDataFiles
     /// <param name="m">The table's metadata.</param>
     /// <param name="tasks">The data files, with their deletes (a file in several tasks counted once).</param>
     /// <param name="targetFileSize">The table's target data file size.</param>
-    public static List<RewriteGroup> Plan(TableMetadata m, IReadOnlyList<ScanTask> tasks, long targetFileSize)
+    /// <param name="everyFile">Whether every file of <paramref name="tasks"/> is rewritten, every group whatever its files
+    /// (as Spark's <c>rewrite-all</c>): a Z-order rewrite (<see cref="ZOrdering"/>) lays out all the files it is given.</param>
+    public static List<RewriteGroup> Plan(TableMetadata m, IReadOnlyList<ScanTask> tasks, long targetFileSize, bool everyFile = false)
     {
         long minSize = (long)(targetFileSize * MinFileSizeRatio), maxSize = (long)(targetFileSize * MaxFileSizeRatio);
         long writeMaxSize = (long)(targetFileSize + (maxSize - targetFileSize) * 0.5);
@@ -57,7 +59,7 @@ internal static class RewriteDataFiles
         {
             ContentFile file = task.File;
             if (!seen.Add(file.FilePath)) continue;
-            if (file.FileSizeInBytes >= minSize && file.FileSizeInBytes <= maxSize && !DeleteHeavy(task) && !Unsorted(task)) continue;
+            if (!everyFile && file.FileSizeInBytes >= minSize && file.FileSizeInBytes <= maxSize && !DeleteHeavy(task) && !Unsorted(task)) continue;
             (bool, string) key = file.SpecId == m.DefaultSpecId ? (false, PartitionKeys.TupleKey(file.Partition)) : (true, "");
             (byPartition.TryGetValue(key, out List<ScanTask>? list) ? list : byPartition[key] = []).Add(task);
         }
@@ -84,7 +86,7 @@ internal static class RewriteDataFiles
 
         void Close(List<ScanTask> group, long bytes)
         {
-            bool rewrite = (group.Count > 1 && group.Count >= MinInputFiles) || (group.Count > 1 && bytes > targetFileSize) || bytes > maxSize
+            bool rewrite = everyFile || (group.Count > 1 && group.Count >= MinInputFiles) || (group.Count > 1 && bytes > targetFileSize) || bytes > maxSize
                            || group.Any(DeleteHeavy) || group.Any(Unsorted);
             if (rewrite) groups.Add(new RewriteGroup(group, bytes, FileSize(bytes)));
         }

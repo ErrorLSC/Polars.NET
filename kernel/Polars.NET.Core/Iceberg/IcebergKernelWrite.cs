@@ -6,6 +6,7 @@ using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Evolution;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
@@ -442,8 +443,10 @@ public static class IcebergKernelWrite
     /// <param name="fileSize">The size a file closes at; null for the table's target size (<c>write.target-file-size-bytes</c>).</param>
     /// <param name="lineage">Whether the rows are written again with their row lineage (moved rows of a table that keeps it,
     /// <see cref="IcebergRowLineage"/>): the two lineage columns after the table's (null where the rows lack them).</param>
+    /// <param name="zOrder">The columns to Z-order the rows by instead of the table's order (the files then record none); null
+    /// for the table's order.</param>
     internal static List<ContentFile> WriteDataFiles(IcebergTableFiles t, TableMetadata m, LazyFrameHandle rows, ExprHandle? mustMatch,
-        CancellationToken cancellationToken = default, ulong? fileSize = null, bool lineage = false)
+        CancellationToken cancellationToken = default, ulong? fileSize = null, bool lineage = false, IReadOnlyList<ZOrderColumn>? zOrder = null)
     {
         string location = t.Location;
         TableLocations locations = TableLocations.Of(m);
@@ -473,11 +476,11 @@ public static class IcebergKernelWrite
         {
             mustMatch?.Dispose();
         }
-        // Sorted by the table's order (when it has one this writer applies), as Spark's writes sort.
+        // Sorted by the table's order (when it has one this writer applies), as Spark's writes sort; or along a Z-order curve.
         int sortOrderId;
         try
         {
-            (shaped, sortOrderId) = IcebergSortKeys.Sorted(shaped, m);
+            (shaped, sortOrderId) = zOrder is null ? IcebergSortKeys.Sorted(shaped, m) : (IcebergSortKeys.ZOrdered(shaped, zOrder), 0);
         }
         catch
         {

@@ -750,7 +750,14 @@ Many small writes leave many small files (and many manifests), and merge-on-read
 
 `Iceberg.RewriteManifests` rewrites the manifests of the current snapshot as Spark's `rewrite_manifests` does: those of the current partition spec (data and delete manifests apart) become as few manifests of about `commit.manifest.target-size-bytes` (8 MiB) each, the files of a partition together, so that a scan reads fewer manifests and skips more of them by partition. The files keep their snapshots and sequence numbers.
 
-On a sorted table the rewritten files are sorted by its order, and files not written in that order are rewritten too (see [Sorting tables](#sorting-tables)). When nothing is to be rewritten, nothing is committed. Both work on tables of format version 2 (`catalog.RewriteDataFiles(ns, table, ...)` and `catalog.RewriteManifests(ns, table)` for a REST catalog's), and can be cancelled until their commit is sent (the files written are then deleted). Z-ordering is not offered.
+On a sorted table the rewritten files are sorted by its order, and files not written in that order are rewritten too (see [Sorting tables](#sorting-tables)). When nothing is to be rewritten, nothing is committed. Both work on tables of format version 2 (`catalog.RewriteDataFiles(ns, table, ...)` and `catalog.RewriteManifests(ns, table)` for a REST catalog's), and can be cancelled until their commit is sent (the files written are then deleted).
+
+With `zOrderColumns`, `Iceberg.RewriteDataFiles` **Z-orders** the table instead: every data file (those `where` may match, when given) is rewritten, partition by partition, its rows sorted along a Z-order curve over the columns, as Spark's `rewrite_data_files(strategy => 'sort', sort_order => 'zorder(...)', options => map('rewrite-all', 'true'))` does. Rows close in every one of the columns end up in the same files, so a filter on any of them skips files, where sorting by columns helps filters on the first one most.
+
+* The curve is Iceberg's, so Spark and this library lay rows out alike: each value becomes 8 ordered bytes, as Iceberg's Java library makes them, and the columns' bits are interleaved, the first column's first. The columns are top-level columns of types int, long, float, double, boolean, string and binary (by their first 8 bytes), fixed, uuid, date, timestamp and timestamptz (by whole seconds, as Spark keys it), named exactly. Identity partition columns are passed over: their value is one per partition.
+* Every file is rewritten each time (there is no "already Z-ordered" check) into files of about the target size, each a contiguous range of the curve.
+* The files record no sort order (`sort_order_id` 0, as Spark's): in a sorted table, a later compaction without `zOrderColumns` sorts them by the table's order again.
+* A partition's rows are sorted together by the engine's streaming sort, which spills to disk past its memory budget.
 
 ::: code-group
 
@@ -761,6 +768,9 @@ using static Polars.CSharp.Polars;
 // Compact last month's partitions, then the manifests.
 Iceberg.RewriteDataFiles("./lake/readings", where: Col("Day") >= new DateOnly(2026, 11, 1));
 Iceberg.RewriteManifests("./lake/readings");
+
+// Lay every file's rows out along a Z-order curve over two columns.
+Iceberg.RewriteDataFiles("./lake/readings", zOrderColumns: ["Site", "Value"]);
 ```
 
 ```fsharp [F# (Pipeline)]
@@ -770,6 +780,9 @@ open Polars.FSharp
 // Compact last month's partitions, then the manifests.
 Iceberg.RewriteDataFiles("./lake/readings", where = (pl.col "Day" .>= pl.lit (DateOnly(2026, 11, 1))))
 Iceberg.RewriteManifests "./lake/readings"
+
+// Lay every file's rows out along a Z-order curve over two columns.
+Iceberg.RewriteDataFiles("./lake/readings", zOrderColumns = [ "Site"; "Value" ])
 ```
 
 :::

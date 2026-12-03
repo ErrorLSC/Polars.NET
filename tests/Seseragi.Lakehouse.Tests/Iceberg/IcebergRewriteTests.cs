@@ -71,6 +71,21 @@ public sealed class IcebergRewriteTests
     }
 
     [Fact]
+    public void A_z_order_rewrite_takes_every_file_by_partition_whatever_its_size()
+    {
+        ScanTask[] tasks =
+        [
+            Task(Data("v0", 800_000, partition: "v")), Task(Data("v1", 1_700_000, partition: "v")), // of a good size: taken
+            Task(Data("y0", 1000, partition: "y")), // one small file alone: taken
+            Task(Data("o0", 1000, partition: "", spec: 1)), // an older spec's
+            Task(Data("v0", 800_000, partition: "v")), // the same file in another task: counted once
+        ];
+        List<RewriteGroup> groups = RewriteDataFiles.Plan(Table(), tasks, Target, everyFile: true);
+        Assert.Equal([["v0", "v1"], ["y0"], ["o0"]], groups.Select(static g => g.Tasks.Select(static t => Path.GetFileName(t.File.FilePath)).ToArray()));
+        Assert.Empty(RewriteDataFiles.Plan(Table(), tasks[..2], Target));
+    }
+
+    [Fact]
     public void A_file_its_file_scoped_deletes_take_thirty_percent_of_is_rewritten_alone()
     {
         ScanTask[] tasks =

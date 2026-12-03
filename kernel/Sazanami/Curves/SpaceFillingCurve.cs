@@ -69,6 +69,61 @@ public static class SpaceFillingCurve
     }
 
     /// <summary>
+    /// Z-order keys of full 64-bit coordinates in any number of dimensions, as bytes: each key is 8 × k bytes, the
+    /// coordinates' bits interleaved high bits first and, within one bit level, dimension 0 first, written big-endian,
+    /// so that keys compare as unsigned byte strings in the curve's order. Coordinates are ordinals or order-preserving
+    /// images of values (<see cref="Ordering.OrderedPrefix"/>); none are lost, whatever the number of dimensions.
+    /// </summary>
+    /// <remarks>Iceberg's <c>ZOrderByteUtils.interleaveBits</c> over 8-byte columns lays its keys out the same.</remarks>
+    /// <param name="coordinates">The coordinates dimension by dimension: dimension d's at [d × points, (d + 1) × points).</param>
+    /// <param name="dimensions">The number of dimensions, k.</param>
+    /// <param name="keys">Receives the keys one after another: points × 8 × k bytes.</param>
+    /// <exception cref="ArgumentException">The coordinates are not points × k, or the keys not points × 8 × k bytes.</exception>
+    public static void ZOrder(ReadOnlySpan<ulong> coordinates, int dimensions, Span<byte> keys)
+    {
+        if (dimensions < 1) throw new ArgumentOutOfRangeException(nameof(dimensions), "At least one dimension.");
+        if (coordinates.Length % dimensions != 0) throw new ArgumentException($"{coordinates.Length} coordinates do not make points of {dimensions} dimensions.", nameof(coordinates));
+        int points = coordinates.Length / dimensions, width = 8 * dimensions;
+        if (keys.Length != (long)points * width) throw new ArgumentException($"{points} keys of {width} bytes take {(long)points * width} bytes, not {keys.Length}.", nameof(keys));
+        if (dimensions <= Spread128Dimensions)
+        {
+            // A byte level of every coordinate at a time: their k bytes spread k bits apart and merged make k key bytes.
+            UInt128[] spread = SpreadTable(dimensions);
+            for (int p = 0; p < points; p++)
+            {
+                Span<byte> key = keys.Slice(p * width, width);
+                for (int level = 0; level < 8; level++)
+                {
+                    int shift = 56 - 8 * level;
+                    UInt128 merged = 0;
+                    for (int d = 0; d < dimensions; d++)
+                        merged |= spread[(int)((coordinates[d * points + p] >> shift) & 0xFF)] << (dimensions - 1 - d);
+                    Span<byte> bytes = key.Slice(level * dimensions, dimensions);
+                    for (int b = 0; b < dimensions; b++) bytes[b] = (byte)(merged >> (8 * (dimensions - 1 - b)));
+                }
+            }
+            return;
+        }
+        // More dimensions than one 128-bit merge holds: bit by bit.
+        keys.Clear();
+        for (int p = 0; p < points; p++)
+        {
+            Span<byte> key = keys.Slice(p * width, width);
+            int at = 0;
+            for (int bit = 63; bit >= 0; bit--)
+            {
+                for (int d = 0; d < dimensions; d++, at++)
+                {
+                    if (((coordinates[d * points + p] >> bit) & 1) != 0) key[at >> 3] |= (byte)(0x80 >> (at & 7));
+                }
+            }
+        }
+    }
+
+    // The most dimensions whose merged byte level (8 × k bits) fits one 128-bit value.
+    private const int Spread128Dimensions = 16;
+
+    /// <summary>
     /// Hilbert keys: the position of each point along a Hilbert curve through the grid of 2^bits cells per
     /// dimension. Unlike Z-order, consecutive keys are always neighbouring cells, so clusters are more compact.
     /// </summary>

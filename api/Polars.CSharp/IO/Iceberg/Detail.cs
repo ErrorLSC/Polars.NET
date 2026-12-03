@@ -545,34 +545,49 @@ public static partial class Iceberg
     /// Another writer's commit meanwhile that removes a file being rewritten, or deletes rows of one by position, makes
     /// the rewrite run again on the table as it is then; appends and equality deletes do not. Version 2 and 3 tables.
     /// </para>
+    /// <para>
+    /// With <paramref name="zOrderColumns"/>, every data file (those <paramref name="where"/> may match, when given) is
+    /// rewritten, partition by partition, its rows sorted along a Z-order curve over the columns, as Spark's
+    /// <c>rewrite_data_files(strategy =&gt; 'sort', sort_order =&gt; 'zorder(...)', options =&gt; map('rewrite-all', 'true'))</c>
+    /// does: rows close in all of them end up in the same files, so that filters on any of them skip files. The curve is
+    /// Iceberg's (the same bytes per value as Spark's, so both lay rows out alike): top-level columns of types int, long,
+    /// float, double, boolean, string (its first 8 bytes), binary, fixed, uuid, date, timestamp and timestamptz (by whole
+    /// seconds, as Spark); identity partition columns are passed over. The files record no sort order: in a sorted table, a
+    /// later compaction without Z-order sorts them by the table's order again.
+    /// </para>
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="where">The rows whose data files may be rewritten, over the table's columns (a filter on partition
     /// values and statistics: comparisons, <c>IsIn</c>, <c>IsNull</c>, <c>And</c>, <c>Or</c>); null for every file.</param>
+    /// <param name="zOrderColumns">The columns to Z-order the rows by (names exact, the first one's bits first); null to compact.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is not one this writer writes
-    /// (format version 1), <paramref name="where"/> cannot choose files by their metadata, or the commit failed.</exception>
+    /// (format version 1), <paramref name="where"/> cannot choose files by their metadata, a column cannot be Z-ordered by,
+    /// or the commit failed.</exception>
     /// <example>
     /// <code>
     /// Iceberg.RewriteDataFiles(location, where: Col("day") &lt; new DateOnly(2026, 12, 1));
+    /// Iceberg.RewriteDataFiles(location, zOrderColumns: ["x", "y"]);
     /// </code>
     /// </example>
-    public static void RewriteDataFiles(string location, Expr? where = null, CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(RewriteDataFilesCore(location, where, cloudOptions, async: false, default));
+    public static void RewriteDataFiles(string location, Expr? where = null, IEnumerable<string>? zOrderColumns = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(RewriteDataFilesCore(location, where, zOrderColumns, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="RewriteDataFiles(string, Expr?, CloudOptions?)"/>
+    /// <inheritdoc cref="RewriteDataFiles(string, Expr?, IEnumerable{string}?, CloudOptions?)"/>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="where">The rows whose data files may be rewritten, over the table's columns; null for every file.</param>
+    /// <param name="zOrderColumns">The columns to Z-order the rows by; null to compact.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
-    public static Task RewriteDataFilesAsync(string location, Expr? where = null, CloudOptions? cloudOptions = null,
+    public static Task RewriteDataFilesAsync(string location, Expr? where = null, IEnumerable<string>? zOrderColumns = null, CloudOptions? cloudOptions = null,
         CancellationToken cancellationToken = default) =>
-        RewriteDataFilesCore(location, where, cloudOptions, async: true, cancellationToken).AsTask();
+        RewriteDataFilesCore(location, where, zOrderColumns, cloudOptions, async: true, cancellationToken).AsTask();
 
-    internal static async ValueTask RewriteDataFilesCore(string location, Expr? where, CloudOptions? cloudOptions, bool async,
+    internal static async ValueTask RewriteDataFilesCore(string location, Expr? where, IEnumerable<string>? zOrderColumns, CloudOptions? cloudOptions, bool async,
         CancellationToken cancellationToken) =>
-        await IcebergMaintenance.RewriteDataFilesAsync(location, where?.CloneHandle(), CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken)
+        await IcebergMaintenance.RewriteDataFilesAsync(location, where?.CloneHandle(), zOrderColumns is null ? null : [.. zOrderColumns],
+                CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken)
             .ConfigureAwait(false);
 
     /// <summary>

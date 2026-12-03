@@ -799,12 +799,18 @@ type Iceberg =
     /// partition by partition, in one commit; the rows do not change. With <c>where</c>, only the files whose partition
     /// values and statistics show they may hold a matching row are looked at. Delete files that apply to no row any more
     /// go in the same commit. When nothing is to be rewritten, nothing is committed. Version 2 and 3 tables.
+    /// With <c>zOrderColumns</c>, every data file (those <c>where</c> may match) is rewritten, partition by partition, its
+    /// rows sorted along Iceberg's Z-order curve over the columns (as Spark's <c>sort_order => 'zorder(...)'</c> with
+    /// <c>rewrite-all</c>): top-level int, long, float, double, boolean, string, binary, fixed, uuid, date, timestamp and
+    /// timestamptz columns; identity partition columns are passed over; the files record no sort order.
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="where">The rows whose data files may be rewritten, over the table's columns (default: every file).</param>
+    /// <param name="zOrderColumns">The columns to Z-order the rows by (default: compact).</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
-    static member RewriteDataFiles(location: string, ?where: Expr, ?cloudOptions: CloudOptions) : unit =
-        Iceberg.RewriteDataFilesCore(false, CancellationToken.None, location, ?where = where, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+    static member RewriteDataFiles(location: string, ?where: Expr, ?zOrderColumns: seq<string>, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.RewriteDataFilesCore(false, CancellationToken.None, location, ?where = where, ?zOrderColumns = zOrderColumns, ?cloudOptions = cloudOptions)
+            .GetAwaiter().GetResult()
 
     /// <summary>
     /// Compacts the data files of an Apache Iceberg table at a path, as Spark's <c>rewrite_data_files</c> procedure does
@@ -812,16 +818,19 @@ type Iceberg =
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="where">The rows whose data files may be rewritten, over the table's columns (default: every file).</param>
+    /// <param name="zOrderColumns">The columns to Z-order the rows by (default: compact).</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
-    static member RewriteDataFilesAsync(location: string, ?where: Expr, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
-        Iceberg.RewriteDataFilesCore(true, defaultArg cancellationToken CancellationToken.None, location, ?where = where, ?cloudOptions = cloudOptions)
+    static member RewriteDataFilesAsync(location: string, ?where: Expr, ?zOrderColumns: seq<string>, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.RewriteDataFilesCore(true, defaultArg cancellationToken CancellationToken.None, location, ?where = where, ?zOrderColumns = zOrderColumns,
+            ?cloudOptions = cloudOptions)
 
     static member internal RewriteDataFilesCore(async: bool, cancellationToken: CancellationToken, location: string, ?where: Expr,
-        ?cloudOptions: CloudOptions) : Task<unit> =
+        ?zOrderColumns: seq<string>, ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             let predicate = match where with Some w -> w.CloneHandle() | None -> null
-            do! IcebergMaintenance.RewriteDataFilesAsync(location, predicate, CloudOptions.ToCloudArgs cloudOptions, async = async,
+            let columns = match zOrderColumns with Some c -> Array.ofSeq c :> System.Collections.Generic.IReadOnlyList<string> | None -> null
+            do! IcebergMaintenance.RewriteDataFilesAsync(location, predicate, columns, CloudOptions.ToCloudArgs cloudOptions, async = async,
                     cancellationToken = cancellationToken)
         }
 
@@ -1647,21 +1656,25 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// Compacts the data files of a table of the catalog, as Iceberg.RewriteDataFiles does at a path (the files written
     /// with the credentials the catalog vends, the commit made through the catalog).
     /// </summary>
-    member this.RewriteDataFiles(ns: string array, table: string, ?where: Expr, ?cloudOptions: CloudOptions) : unit =
-        this.RewriteDataFilesCore(false, CancellationToken.None, ns, table, ?where = where, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+    member this.RewriteDataFiles(ns: string array, table: string, ?where: Expr, ?zOrderColumns: seq<string>, ?cloudOptions: CloudOptions) : unit =
+        this.RewriteDataFilesCore(false, CancellationToken.None, ns, table, ?where = where, ?zOrderColumns = zOrderColumns, ?cloudOptions = cloudOptions)
+            .GetAwaiter().GetResult()
 
     /// <summary>
     /// Compacts the data files of a table of the catalog, as Iceberg.RewriteDataFiles does at a path (the files written
     /// with the credentials the catalog vends, the commit made through the catalog).
     /// </summary>
-    member this.RewriteDataFilesAsync(ns: string array, table: string, ?where: Expr, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
-        this.RewriteDataFilesCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, ?where = where, ?cloudOptions = cloudOptions)
+    member this.RewriteDataFilesAsync(ns: string array, table: string, ?where: Expr, ?zOrderColumns: seq<string>, ?cloudOptions: CloudOptions,
+        ?cancellationToken: CancellationToken) =
+        this.RewriteDataFilesCore(true, defaultArg cancellationToken CancellationToken.None, ns, table, ?where = where, ?zOrderColumns = zOrderColumns,
+            ?cloudOptions = cloudOptions)
 
     member internal this.RewriteDataFilesCore(async: bool, cancellationToken: CancellationToken, ns: string array, table: string, ?where: Expr,
-        ?cloudOptions: CloudOptions) : Task<unit> =
+        ?zOrderColumns: seq<string>, ?cloudOptions: CloudOptions) : Task<unit> =
         task {
             let predicate = match where with Some w -> w.CloneHandle() | None -> null
-            do! handle.RewriteDataFilesAsync(ns, table, predicate, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
+            let columns = match zOrderColumns with Some c -> Array.ofSeq c :> System.Collections.Generic.IReadOnlyList<string> | None -> null
+            do! handle.RewriteDataFilesAsync(ns, table, predicate, columns, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken)
         }
 
     /// <summary>Rewrites the manifests of a table of the catalog, as Iceberg.RewriteManifests does at a path (the commit made through the catalog).</summary>

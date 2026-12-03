@@ -369,6 +369,26 @@ let ``RewriteDataFiles merges small files and RewriteManifests their manifests, 
     Assert.Equal<(int64 * string) list>(before, rowsOf table)
 
 [<Fact>]
+let ``RewriteDataFiles with zOrderColumns lays every file's rows out along the curve`` () =
+    use dir = new TempDirectory("iceberg-fs-zorder-")
+    let table = dir.Path
+    for ids in [ [ 9L; 8L; 7L ]; [ 6L; 5L; 4L ]; [ 3L; 2L; 1L ] ] do
+        use rows = frame [ for i in ids -> reading i (if i % 2L = 0L then "eu" else "us") ]
+        rows.WriteIceberg table
+
+    // One column: the curve is its order; every file is rewritten (three small files would not be compacted).
+    Iceberg.RewriteDataFiles(table, zOrderColumns = [ "Id" ])
+    Assert.Equal<string list>([ "append"; "append"; "append"; "replace" ], operations table)
+    use read = DataFrame.ReadIceberg table
+    Assert.Equal<int64 list>([ 1L .. 9L ], read.ToRecords<Reading>() |> Seq.map _.Id |> List.ofSeq)
+
+    Iceberg.RewriteDataFilesAsync(table, zOrderColumns = [ "Region"; "Id" ]).GetAwaiter().GetResult()
+    Assert.Equal(5, (operations table).Length)
+    Assert.Equal<(int64 * string) list>([ for i in 1L .. 9L -> i, (if i % 2L = 0L then "eu" else "us") ], rowsOf table)
+    let refused = Assert.Throws<IcebergException>(fun () -> Iceberg.RewriteDataFiles(table, zOrderColumns = [ "id" ]))
+    Assert.Contains("no column 'id' to Z-order by", refused.Message)
+
+[<Fact>]
 let ``AlterTable changes the schema in one commit and a write may evolve it`` () =
     use dir = new TempDirectory("iceberg-fs-evolution-")
     let table = dir.Path
