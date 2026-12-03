@@ -180,13 +180,16 @@ public sealed class ParquetWriterOwnershipTests
     /// <summary>
     /// Row groups blocking calls opened, finished by an asynchronous call: their lanes are run by the asynchronous waiter
     /// as by a blocking one, whether it waits for the group's chunks or for the rows waiting for encoders to go down
-    /// (held by their bytes: then every call after the first is asynchronous). Here no helper of the pool ever runs one
-    /// (the budget the writer shares is kept busy by others), as when a lane's pump finds no thread of the budget free.
+    /// (held by their bytes: then every call after the first is asynchronous; with <paramref name="allAsync"/> the
+    /// first too). Here no helper of the pool ever runs one (the budget the writer shares is kept busy by others), as
+    /// when a lane's pump finds no thread of the budget free: the waiters run every lane themselves.
     /// </summary>
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task RowGroupsBlockingCallsOpened_AreFinishedByAsyncCalls(bool heldByBytes)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task RowGroupsBlockingCallsOpened_AreFinishedByAsyncCalls(bool heldByBytes, bool allAsync)
     {
         var (nested, _) = ParquetNestedData.Batch(85, 12_000);
         RecordBatch[] slices = Uneven(nested);
@@ -206,7 +209,7 @@ public sealed class ParquetWriterOwnershipTests
             var writer = ParquetWriter.Create(stream, nested.Schema, options);
             for (int b = 0; b < slices.Length; b++)
             {
-                if (heldByBytes && b > 0) await Within(writer.WriteAsync(tracker.Copy(slices[b])).AsTask(), $"writing batch {b}");
+                if (allAsync || heldByBytes && b > 0) await Within(writer.WriteAsync(tracker.Copy(slices[b])).AsTask(), $"writing batch {b}");
                 else writer.Write(tracker.Copy(slices[b]));
             }
             await Within(writer.CompleteAsync().AsTask(), "completing");
@@ -229,8 +232,69 @@ public sealed class ParquetWriterOwnershipTests
     }
 
     /// <summary>
-    /// Owned batches written both ways (row groups opened by blocking calls encoded by work items, by asynchronous ones
-    /// by tasks; a group takes the rows of calls of either way) write the caller's file, each batch disposed once.
+    /// Asynchronous calls waiting while a helper of the pool holds a lane (one thread of the budget free: the caller
+    /// runs the lanes no one is at, then waits for the helper's) are woken by the helper, with no polling: for the
+    /// group's chunks, or for the rows waiting for encoders to go down (held by their bytes). Some wait on a lane must
+    /// not have completed at once (<see cref="ParquetWriter.AsyncLaneWaits"/>), else the test proves nothing; the file
+    /// is the caller's all the same. Blocking calls under the same budget are the control.
+    /// </summary>
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task AsyncCallsWaitingForAHelper_AreWokenByIt(bool heldByBytes, bool useAsync)
+    {
+        var (nested, _) = ParquetNestedData.Batch(85, 12_000);
+        RecordBatch[] slices = Uneven(nested);
+        var options = new ParquetWriteOptions
+        {
+            RowGroupRows = 2500, MaxDegreeOfParallelism = 2, LeaveOpen = true, BatchOwnership = BatchOwnership.Writer,
+            InFlightBytes = heldByBytes ? 1 : new ParquetWriteOptions().InFlightBytes,
+        };
+        byte[] expected = Written(slices, nested.Schema, options with { MaxDegreeOfParallelism = 1, BatchOwnership = BatchOwnership.Caller });
+        int waited = 0;
+        for (int round = 0; round < 10; round++)
+        {
+            var budget = new WorkBudget(2);
+            var tracker = new Tracker();
+            using var stream = new MemoryStream();
+            budget.Enter(); // another writer's thread: one left for a helper
+            try
+            {
+                var writer = ParquetWriter.Create(stream, nested.Schema, options with { SharedBudget = budget });
+                for (int b = 0; b < slices.Length; b++)
+                {
+                    if (useAsync) await Within(writer.WriteAsync(tracker.Copy(slices[b])), $"round {round}, writing batch {b}");
+                    else writer.Write(tracker.Copy(slices[b]));
+                }
+                if (useAsync) await Within(writer.CompleteAsync(), $"round {round}, completing");
+                else writer.Complete();
+                waited += writer.AsyncLaneWaits;
+                await writer.DisposeAsync();
+            }
+            finally
+            {
+                budget.Exit();
+            }
+            byte[] got = stream.ToArray();
+            Assert.True(expected.AsSpan().SequenceEqual(got), $"round {round}: another file ({got.Length} bytes against {expected.Length}, first difference at {expected.AsSpan().CommonPrefixLength(got)})");
+            tracker.AssertEachDisposedOnce();
+        }
+        if (useAsync) Assert.True(waited > 0, "no asynchronous wait on a lane was left to a helper: the test proves nothing");
+
+        static async Task Within(ValueTask call, string what)
+        {
+            Task task = call.AsTask();
+            if (await Task.WhenAny(task, Task.Delay(TimeSpan.FromSeconds(20))) != task)
+                Assert.Fail($"{what}: the asynchronous call waits for a helper that never wakes it");
+            await task;
+        }
+    }
+
+    /// <summary>
+    /// Owned batches written both ways (every row group encoded by work items, driven by waiters of either way; a group
+    /// takes the rows of calls of either way) write the caller's file, each batch disposed once.
     /// </summary>
     [Theory]
     [InlineData(0)]
@@ -629,5 +693,30 @@ public sealed class ParquetWriterOwnershipTests
         using var file = ParquetFile.Open(stream);
         long last = file.Metadata.Thrift!.RowGroups[^1].TotalCompressedSize!.Value;
         Assert.InRange(estimate, last * 8 / 10, last * 12 / 10);
+    }
+
+
+    /// <summary>
+    /// A batch is validated (its nested columns walked for nulls the schema refuses) while row groups of the batches
+    /// before it are encoded: the validation walk shares no shredder with the encoders. Column 0 of this data has
+    /// non-nullable nodes whose arrays may hold nulls (a null count not zero, or unknown), so its batches are walked;
+    /// when the walk used the open set's shredders, encoders lost value positions (another file, or an
+    /// ArgumentOutOfRangeException).
+    /// </summary>
+    [Fact]
+    public void ValidatingABatch_WhileRowGroupsEncode_SharesNoShredder()
+    {
+        var (nested, _) = ParquetNestedData.Batch(86, 12_000);
+        RecordBatch column = new(new Apache.Arrow.Schema([nested.Schema.FieldsList[0]], null), [nested.Column(0)], nested.Length);
+        RecordBatch[] slices = Uneven(column);
+        var options = new ParquetWriteOptions { RowGroupRows = 2500, LeaveOpen = true };
+        byte[] expected = Written(slices, column.Schema, options with { MaxDegreeOfParallelism = 1 });
+        for (int round = 0; round < 30; round++)
+        {
+            var tracker = new Tracker();
+            byte[] written = Written([.. slices.Select(tracker.Copy)], column.Schema, options with { MaxDegreeOfParallelism = 8, BatchOwnership = BatchOwnership.Writer });
+            Assert.True(expected.AsSpan().SequenceEqual(written), $"round {round}: another file ({written.Length} bytes against {expected.Length})");
+            tracker.AssertEachDisposedOnce();
+        }
     }
 }
