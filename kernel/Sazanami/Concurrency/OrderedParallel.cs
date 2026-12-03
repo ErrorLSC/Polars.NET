@@ -10,7 +10,9 @@ namespace Kaminari.Sazanami.Concurrency;
 /// owns it from then on (disposes it when it must). A failing <c>map</c> fails the sequence at its item's place; a
 /// failing source fails it after the results of the items taken before. Whenever the consumer stops (early, or on a
 /// failure) the maps still running are waited for and their results dropped: given to <c>dropped</c> (which frees
-/// what they hold), or left to the collector when there is none.
+/// what they hold), or left to the collector when there is none. Blocking (<see cref="Map"/>), the maps are items of a
+/// <see cref="WorkGroup"/>: a helper of the pool runs one when free, else the consumer runs the one it needs next
+/// (the pool's threads are help, never a dependency).
 /// </summary>
 internal static class OrderedParallel
 {
@@ -21,7 +23,8 @@ internal static class OrderedParallel
 
         static IEnumerable<TResult> Iterate(IEnumerable<TSource> source, Func<TSource, TResult> map, int window, Action<TResult>? dropped)
         {
-            Queue<Task<TResult>> running = new(window);
+            var maps = new WorkGroup();
+            Queue<Work<TResult>> running = new(window);
             ExceptionDispatchInfo? failed = null;
             using IEnumerator<TSource> items = source.GetEnumerator();
             bool more = true;
@@ -36,20 +39,24 @@ internal static class OrderedParallel
                         if (more)
                         {
                             TSource item = items.Current;
-                            running.Enqueue(Task.Run(() => map(item)));
+                            running.Enqueue(maps.Fork(() => map(item)));
                         }
                     }
                     if (running.Count == 0) break;
-                    yield return running.Dequeue().GetAwaiter().GetResult();
+                    // In order: the next result made here when no helper has started it (none of those after it run
+                    // meanwhile: they would hold the consumer past the moment its result is done).
+                    yield return maps.Join(running.Dequeue(), help: false);
                     open = Math.Min(window, 2 * open);
                 }
             }
             finally
             {
-                foreach (Task<TResult> task in running)
+                // Every item taken is handed to its map (which owns it): those not started are run here, their results
+                // dropped with those of the maps running.
+                foreach (Work<TResult> work in running)
                 {
-                    ((Task)task).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
-                    if (dropped is not null && task.IsCompletedSuccessfully) dropped(task.Result);
+                    maps.Wait(work, help: false);
+                    if (dropped is not null && work.Failure is null) dropped(work.Result);
                 }
             }
             failed?.Throw();

@@ -933,8 +933,11 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                     // The rows waiting for encoders held within their bytes (one segment at least goes).
                     while (Volatile.Read(ref _backlog) > 0 && Volatile.Read(ref _backlog) + share > _options.InFlightBytes)
                     {
-                        if (useAsync) await _progress.WaitAsync(ct).ConfigureAwait(false);
-                        else if (!HelpEncode()) _progress.Wait(5, ct); // the encoders at work release it
+                        // The encoders at work release it; the lanes of a row group a blocking call opened are driven
+                        // by their waiters, asynchronous ones too (a pump of theirs may find no thread of the budget).
+                        if (HelpEncode()) continue;
+                        if (useAsync) await _progress.WaitAsync(5, ct).ConfigureAwait(false);
+                        else _progress.Wait(5, ct);
                     }
                     taken.Read();
                     PeakBacklogBytes = Math.Max(PeakBacklogBytes, Interlocked.Add(ref _backlog, share));
@@ -1291,6 +1294,18 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         return encoding.GetAwaiter().GetResult();
     }
 
+    // An asynchronous call's wait for a row group's chunks: one a blocking call opened has its lanes run here as
+    // WaitEncoded runs them (a pump of theirs may have found no thread of the budget: no one else would), else awaited.
+    private async ValueTask<FinishedChunk[]> EncodedAsync(OpenGroup group)
+    {
+        Task<FinishedChunk[]> encoding = group.Encoding;
+        while (group.Blocking && !encoding.IsCompleted)
+        {
+            if (!HelpLanes(group)) await Task.WhenAny(encoding, Task.Delay(5)).ConfigureAwait(false); // set by the last lane
+        }
+        return await encoding.ConfigureAwait(false);
+    }
+
     // A blocking call waiting for the backlog to go down: the lanes of the oldest row groups with work and no one at
     // them, run here (false: every one is at work, or none has work).
     private bool HelpEncode()
@@ -1357,7 +1372,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         {
             (OpenGroup group, rows, long bytes) = _encoding.Dequeue();
             _encodingBytes -= bytes;
-            finished = useAsync ? await group.Encoding.ConfigureAwait(false) : WaitEncoded(group);
+            finished = useAsync ? await EncodedAsync(group).ConfigureAwait(false) : WaitEncoded(group);
             _laidOutLogicalBytes += bytes;
             _laidOutChunkBytes += finished.Sum(c => c.CompressedSize);
         }

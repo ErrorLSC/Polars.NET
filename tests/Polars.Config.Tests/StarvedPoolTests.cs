@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Apache.Arrow;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.Csv;
@@ -42,7 +43,8 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "dataset readers, one request at a time", "iceberg read", "iceberg delete merge-on-read", "iceberg delete copy-on-write", "iceberg merge",
         "csv writer", "json writer", "csv dataset writer", "json dataset writer", "ipc writer",
         "parquet writer, writer's batches", "parquet dataset writer", "delta checkpoint read side by side",
-        "request gate, a place freed by another thread",
+        "request gate, a place freed by another thread", "csv typed reader", "json typed reader",
+        "database read (prefetched batches)", "ordered maps, stopped early",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -56,7 +58,49 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     public void A_blocking_call_finishes_with_no_worker_to_spare(string call, string place)
     {
         Directory.CreateDirectory(_dir);
-        Action blocking = Arrange(call);
+        TimeSpan took = Measure(Arrange(call), place, spare: 0);
+        output.WriteLine($"{call} {place}: {took.TotalMilliseconds:F0} ms");
+        Assert.True(took < Limit, $"{call} {place} waited for a thread-pool worker ({took.TotalSeconds:F1} s): work it queued to the pool ran only once the held workers let go.");
+    }
+
+    private static readonly string[] AsyncCalls = ["ipc stream write async", "ipc sink async", "parquet sink async"];
+
+    public static IEnumerable<object[]> Asynchronous() => AsyncCalls.SelectMany(call => Places.Select(place => (object[])[call, place]));
+
+    /// <summary>
+    /// An asynchronous call waited for with one worker of the pool free (its continuations' worker) finishes: none of its
+    /// parts holds a worker while it waits for another (native output written on a thread of its own, its pump on the
+    /// pool), so one is enough.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Asynchronous))]
+    public void An_async_call_finishes_with_one_worker_to_spare(string call, string place)
+    {
+        // Output past the pipe's pause threshold (about 1 MB): the native writer waits for the pump.
+        DataFrame frame = Frame(200_000);
+        Func<Stream, Task> write = call switch
+        {
+            "ipc stream write async" => stream => frame.WriteIpcStreamAsync(stream),
+            "ipc sink async" => stream => frame.Lazy().SinkIpcAsync(stream),
+            "parquet sink async" => stream => frame.Lazy().SinkParquetAsync(stream, ParquetCompression.None),
+            _ => throw new ArgumentException(call),
+        };
+        long written = 0;
+        TimeSpan took = Measure(() =>
+        {
+            using var stream = new MemoryStream();
+            write(stream).GetAwaiter().GetResult();
+            written = stream.Length;
+        }, place, spare: 1);
+        frame.Dispose();
+        output.WriteLine($"{call} {place}: {took.TotalMilliseconds:F0} ms, {written} bytes");
+        Assert.True(written > 2 << 20, $"{call} wrote {written} bytes: too few to fill the pipe");
+        Assert.True(took < Limit, $"{call} {place} waited for a second thread-pool worker ({took.TotalSeconds:F1} s).");
+    }
+
+    // Runs the call on a full pool (see OnAFullPool) from the place given: a worker of the pool or a thread of its own.
+    private static TimeSpan Measure(Action blocking, string place, int spare)
+    {
         bool pool = place == Places[0];
         TimeSpan took = default;
         Exception? failure = null;
@@ -65,7 +109,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             try
             {
                 Assert.Equal(pool, Thread.CurrentThread.IsThreadPoolThread);
-                took = OnAFullPool(blocking);
+                took = OnAFullPool(blocking, spare);
             }
             catch (Exception e)
             {
@@ -89,8 +133,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             own.Join();
         }
         if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
-        output.WriteLine($"{call} {place}: {took.TotalMilliseconds:F0} ms");
-        Assert.True(took < Limit, $"{call} {place} waited for a thread-pool worker ({took.TotalSeconds:F1} s): work it queued to the pool ran only once the held workers let go.");
+        return took;
     }
 
     /// <summary>
@@ -99,7 +142,9 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     /// pool's) lets the held workers go and the pool grow again, so a call that waits for the pool still ends — even one
     /// whose own workers wait for one another. Returns how long the call took.
     /// </summary>
-    private static TimeSpan OnAFullPool(Action call)
+    /// <param name="call">The call.</param>
+    /// <param name="spare">Workers let go before the call starts (free for it: an asynchronous call's continuations).</param>
+    private static TimeSpan OnAFullPool(Action call, int spare = 0)
     {
         ThreadPool.GetMaxThreads(out int workers, out int ports);
         ThreadPool.GetMinThreads(out int minWorkers, out _);
@@ -109,6 +154,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         Assert.True(ThreadPool.SetMaxThreads(threads, ports), $"the pool's workers could not be limited to {threads}");
         // Not disposed: a held worker or the watchdog may still be leaving its wait.
         var release = new ManualResetEventSlim();
+        var spared = new SemaphoreSlim(0);
         var calling = new ManualResetEventSlim();
         var finished = new ManualResetEventSlim();
         var watch = new Stopwatch();
@@ -128,7 +174,8 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 ThreadPool.UnsafeQueueUserWorkItem(_ =>
                 {
                     Interlocked.Increment(ref holding);
-                    release.Wait();
+                    while (!release.IsSet && !spared.Wait(50)) { }
+                    Interlocked.Decrement(ref holding);
                 }, null);
             var started = Stopwatch.StartNew();
             // Every free worker takes a holder at once; settled once no more start for a while (a worker busy already —
@@ -142,6 +189,16 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             ThreadPool.UnsafeQueueUserWorkItem(_ => Volatile.Write(ref ran, 1), null);
             Thread.Sleep(200);
             Assert.True(Volatile.Read(ref ran) == 0, "a worker of the pool was still free");
+            if (spare > 0)
+            {
+                // The holders still queued (no worker free for them) leave as soon as they start, then `spare` of those
+                // holding go: that many workers free.
+                int held = Volatile.Read(ref holding);
+                spared.Release(threads - held + spare);
+                var letting = Stopwatch.StartNew();
+                while (Volatile.Read(ref holding) > held - spare && letting.Elapsed < TimeSpan.FromSeconds(5)) Thread.Sleep(10);
+                Assert.True(Volatile.Read(ref holding) <= held - spare, $"{spare} held workers were not let go");
+            }
             watchdog.Start();
             watch.Start();
             calling.Set();
@@ -265,6 +322,42 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "csv reader":
                 Written("w.csv", path => { using var writer = CsvWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
                 return () => { using CsvReader reader = CsvReader.Open(At("w.csv"), new CsvReadOptions { UnitBytes = 64 << 10 }); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "database read (prefetched batches)":
+            {
+                var rows = new System.Data.DataTable();
+                rows.Columns.Add("Id", typeof(long));
+                for (long i = 0; i < Rows; i++) rows.Rows.Add(i);
+                return () =>
+                {
+                    using var reader = rows.CreateDataReader();
+                    using var frame = Polars.CSharp.DataFrame.ReadDatabase(reader, batchSize: 500);
+                    Assert.Equal(Rows, frame.Height);
+                };
+            }
+            case "ordered maps, stopped early":
+                // Maps taken from the source but not started when the consumer stops (no helper ever starts one here)
+                // are run all the same: each map owns its item.
+                return () =>
+                {
+                    int taken = 0, mapped = 0;
+                    IEnumerable<int> Source()
+                    {
+                        for (int i = 0; i < 40; i++)
+                        {
+                            taken++;
+                            yield return i;
+                        }
+                    }
+                    Assert.Equal([0, 1, 2, 3, 4], OrderedParallel.Map(Source(), i => { Interlocked.Increment(ref mapped); return i; }, 8).Take(5));
+                    Assert.True(taken > 5, "no map was left when the consumer stopped");
+                    Assert.Equal(taken, mapped);
+                };
+            case "csv typed reader":
+                Written("w.csv", path => { using var writer = CsvWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () => { using var reader = CsvReader<Row>.Open(At("w.csv"), options: new CsvReadOptions { UnitBytes = 64 << 10 }); Assert.Equal(Rows, reader.ReadRows().Count()); };
+            case "json typed reader":
+                Written("w.json", path => { using var writer = JsonWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () => { using var reader = JsonReader<Row>.Open(At("w.json")); Assert.Equal(Rows, reader.ReadRows().Count()); };
             case "json reader":
                 Written("w.json", path => { using var writer = JsonWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
                 return () => { using JsonReader reader = JsonReader.Open(At("w.json")); Assert.Equal(Rows, Count(reader.ReadBatches())); };

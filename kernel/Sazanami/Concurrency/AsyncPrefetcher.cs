@@ -1,4 +1,4 @@
-using System.Threading.Channels;
+using System.Collections.Concurrent;
 using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.Interop;
 
@@ -49,12 +49,14 @@ public static class PrefetchExtensions
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
+    // The source read ahead on a thread of its own (not a worker of the pool: it blocks in the source's reads and while
+    // the buffer is full), up to bufferSize batches; the consumer waits only for that thread, which is running.
     private sealed class PrefetchingEnumerator : IEnumerator<RecordBatch>
     {
         private readonly IEnumerator<RecordBatch> _source;
-        private readonly Channel<RecordBatch> _channel;
-        private readonly CancellationTokenSource _cts;
-        private readonly Task _producerTask;
+        private readonly BlockingCollection<RecordBatch> _buffer;
+        private readonly CancellationTokenSource _cts = new();
+        private readonly Thread _producer;
 
         private RecordBatch? _current;
         private Exception? _backgroundException;
@@ -63,74 +65,49 @@ public static class PrefetchExtensions
         public PrefetchingEnumerator(IEnumerator<RecordBatch> source, int bufferSize)
         {
             _source = source;
-            _cts = new CancellationTokenSource();
-            _channel = Channel.CreateBounded<RecordBatch>(new BoundedChannelOptions(bufferSize)
-            {
-                SingleWriter = true,
-                SingleReader = true,
-                FullMode = BoundedChannelFullMode.Wait
-            });
-
-            _producerTask = Task.Factory.StartNew(
-                ProducerLoopAsync,
-                _cts.Token,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default).Unwrap();
+            _buffer = new BlockingCollection<RecordBatch>(new ConcurrentQueue<RecordBatch>(), bufferSize);
+            _producer = new Thread(Produce) { IsBackground = true, Name = "Sazanami prefetch" };
+            _producer.Start();
         }
 
-        private async Task ProducerLoopAsync()
+        private void Produce()
         {
             try
             {
-                while (_source.MoveNext())
+                while (!_cts.IsCancellationRequested && _source.MoveNext())
                 {
-                    await _channel.Writer.WriteAsync(_source.Current, _cts.Token);
+                    RecordBatch batch = _source.Current;
+                    try
+                    {
+                        _buffer.Add(batch, _cts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        batch.Dispose(); // the consumer stopped: no one takes it
+                        return;
+                    }
                 }
             }
-            catch (OperationCanceledException) { /* Normal Cancellation */ }
-            catch (Exception ex) { _backgroundException = ex; }
-            finally { _channel.Writer.Complete(); }
+            catch (OperationCanceledException) when (_cts.IsCancellationRequested) { /* Normal Cancellation */ }
+            catch (Exception ex) { Volatile.Write(ref _backgroundException, ex); }
+            finally { _buffer.CompleteAdding(); }
         }
 
         public bool MoveNext()
         {
             ObjectDisposedException.ThrowIf(_isDisposed, this);
-            if (_backgroundException != null)
-                throw new InvalidOperationException("Prefetch Pipeline Crashed.", _backgroundException);
 
             _current?.Dispose();
             _current = null;
 
-            bool canRead;
-            try
-            {
-                var wait = _channel.Reader.WaitToReadAsync(_cts.Token);
-
-                if (wait.IsCompleted)
-                {
-                    // Fast Path
-                    canRead = wait.Result;
-                }
-                else
-                {
-                    // Slow Path
-                    canRead = wait.AsTask().GetAwaiter().GetResult();
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                return false;
-            }
-
-            if (canRead && _channel.Reader.TryRead(out var batch))
+            // The batches read before a failure come first, then the failure.
+            if (_buffer.TryTake(out RecordBatch? batch, Timeout.Infinite))
             {
                 _current = batch;
                 return true;
             }
-
-            if (_backgroundException != null)
-                throw new InvalidOperationException("Prefetch Pipeline Crashed.", _backgroundException);
-
+            if (Volatile.Read(ref _backgroundException) is { } failure)
+                throw new InvalidOperationException("Prefetch Pipeline Crashed.", failure);
             return false;
         }
 
@@ -143,19 +120,14 @@ public static class PrefetchExtensions
             if (_isDisposed) return;
             _isDisposed = true;
 
-            // Cancel pipeline
+            // Stop the producer and wait for it (a running thread: at most its read under way), so that the source is
+            // never disposed while it reads, and no batch comes after those freed here.
             _cts.Cancel();
+            _producer.Join();
 
-            // Dispose current batch
             _current?.Dispose();
+            while (_buffer.TryTake(out RecordBatch? batch)) batch.Dispose();
 
-            // Dispose other batch
-            while (_channel.Reader.TryRead(out var batch))
-            {
-                batch.Dispose();
-            }
-
-            // Release source
             try
             {
                 _source.Dispose();
@@ -165,6 +137,7 @@ public static class PrefetchExtensions
                 // catch potential exceptions to make sure dispose be done
             }
 
+            _buffer.Dispose();
             _cts.Dispose();
         }
     }

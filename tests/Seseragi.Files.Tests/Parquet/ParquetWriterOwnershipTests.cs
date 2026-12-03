@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Parquet;
 using static Seseragi.Files.Tests.TestBatches;
@@ -174,6 +175,57 @@ public sealed class ParquetWriterOwnershipTests
         tracker.AssertEachDisposedOnce();
         using var file = ParquetFile.Open(new MemoryStream(stream.ToArray()));
         Assert.Equal(24, file.Metadata.RowGroups.Count);
+    }
+
+    /// <summary>
+    /// Row groups blocking calls opened, finished by an asynchronous call: their lanes are run by the asynchronous waiter
+    /// as by a blocking one, whether it waits for the group's chunks or for the rows waiting for encoders to go down
+    /// (held by their bytes: then every call after the first is asynchronous). Here no helper of the pool ever runs one
+    /// (the budget the writer shares is kept busy by others), as when a lane's pump finds no thread of the budget free.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RowGroupsBlockingCallsOpened_AreFinishedByAsyncCalls(bool heldByBytes)
+    {
+        var (nested, _) = ParquetNestedData.Batch(85, 12_000);
+        RecordBatch[] slices = Uneven(nested);
+        var budget = new WorkBudget(2);
+        var options = new ParquetWriteOptions
+        {
+            RowGroupRows = 2500, MaxDegreeOfParallelism = 2, LeaveOpen = true, BatchOwnership = BatchOwnership.Writer, SharedBudget = budget,
+            InFlightBytes = heldByBytes ? 1 : new ParquetWriteOptions().InFlightBytes,
+        };
+        byte[] expected = Written(slices, nested.Schema, options with { MaxDegreeOfParallelism = 1, BatchOwnership = BatchOwnership.Caller, SharedBudget = null });
+        var tracker = new Tracker();
+        using var stream = new MemoryStream();
+        budget.Enter();
+        budget.Enter(); // the other writers' threads: no helper starts
+        try
+        {
+            var writer = ParquetWriter.Create(stream, nested.Schema, options);
+            for (int b = 0; b < slices.Length; b++)
+            {
+                if (heldByBytes && b > 0) await Within(writer.WriteAsync(tracker.Copy(slices[b])).AsTask(), $"writing batch {b}");
+                else writer.Write(tracker.Copy(slices[b]));
+            }
+            await Within(writer.CompleteAsync().AsTask(), "completing");
+            await writer.DisposeAsync();
+        }
+        finally
+        {
+            budget.Exit();
+            budget.Exit();
+        }
+        Assert.True(expected.AsSpan().SequenceEqual(stream.ToArray()), "another file");
+        tracker.AssertEachDisposedOnce();
+
+        static async Task Within(Task call, string what)
+        {
+            if (await Task.WhenAny(call, Task.Delay(TimeSpan.FromSeconds(20))) != call)
+                Assert.Fail($"{what}: the asynchronous call waits for lanes no one runs");
+            await call;
+        }
     }
 
     /// <summary>

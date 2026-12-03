@@ -58,7 +58,7 @@ public static class NativeStreamWriter
     /// <summary>
     /// Asynchronously streams native output into <paramref name="destination"/>.
     /// <para>
-    /// The native writer runs on a thread-pool thread and hands chunks over a bounded queue (~1 MB);
+    /// The native writer runs on a thread of its own and hands chunks over a bounded queue (~1 MB);
     /// a pump copies them to the destination with <see cref="Stream.WriteAsync(ReadOnlyMemory{byte}, CancellationToken)"/>.
     /// Safe for destinations that disallow synchronous I/O (e.g. ASP.NET Core response bodies).
     /// </para>
@@ -84,8 +84,7 @@ public static class NativeStreamWriter
         Exception? producerError = null;
         try
         {
-            await Task.Run(() => Run(new PipeState(pipe.Writer, cancellationToken), invoke), CancellationToken.None)
-                      .ConfigureAwait(false);
+            await OnItsOwnThread(() => Run(new PipeState(pipe.Writer, cancellationToken), invoke)).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -111,7 +110,7 @@ public static class NativeStreamWriter
     /// Asynchronously streams native output into <paramref name="destination"/>
     /// (e.g. ASP.NET Core <c>HttpResponse.BodyWriter</c>).
     /// <para>
-    /// The native writer runs on a thread-pool thread and writes directly into the pipe, blocking that
+    /// The native writer runs on a thread of its own and writes directly into the pipe, blocking that
     /// thread while the pipe applies backpressure. The writer is flushed at the end but not completed.
     /// </para>
     /// </summary>
@@ -124,8 +123,7 @@ public static class NativeStreamWriter
         ArgumentNullException.ThrowIfNull(invoke);
         cancellationToken.ThrowIfCancellationRequested();
 
-        await Task.Run(() => Run(new PipeState(destination, cancellationToken), invoke), CancellationToken.None)
-                  .ConfigureAwait(false);
+        await OnItsOwnThread(() => Run(new PipeState(destination, cancellationToken), invoke)).ConfigureAwait(false);
 
         FlushResult result = await destination.FlushAsync(cancellationToken).ConfigureAwait(false);
         if (result.IsCanceled)
@@ -133,6 +131,12 @@ public static class NativeStreamWriter
     }
 
     // ------------------------------------------------------------------
+
+    // The native writer on a thread of its own, not a worker of the pool: it blocks while the pipe pushes back, waiting
+    // for the pump (a continuation on the pool), so on a pool worker it would hold one worker while it waits for another
+    // (work on the pool is help, never a dependency).
+    private static Task OnItsOwnThread(Action write) =>
+        Task.Factory.StartNew(write, CancellationToken.None, TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
 
     private static void ValidateStream(Stream destination)
     {
@@ -264,7 +268,7 @@ public static class NativeStreamWriter
                 data = data[n..];
             }
 
-            // Blocks this (native / thread-pool) thread while the pipe is over its pause threshold.
+            // Blocks this thread (the native writer's own) while the pipe is over its pause threshold.
             ValueTask<FlushResult> flush = writer.FlushAsync(cancellationToken);
             FlushResult result = flush.IsCompletedSuccessfully
                 ? flush.Result
