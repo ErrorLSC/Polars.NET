@@ -71,16 +71,21 @@ internal sealed class StagedTarget(IcebergRestClient client, string[] ns, string
     public ValueTask CommitCreateAsync(bool async) => CommitAsync(null, async);
 
     /// <exception cref="IcebergException">Another writer made a table of the name meanwhile.</exception>
-    /// <exception cref="InvalidOperationException">The change is not one snapshot (a staged table is made by its first).</exception>
+    /// <exception cref="InvalidOperationException">The change is not one snapshot (a staged table is made by its first: of
+    /// main, or staged by write-audit-publish).</exception>
     public async ValueTask<bool> TryCommitAsync(TableChange change, bool async)
     {
-        if (change.Updates is not [TableUpdate.AddSnapshot { Snapshot: var snapshot }, TableUpdate.SetRef { Ref.Name: "main" }])
-            throw new InvalidOperationException("A staged table is made by a snapshot of main alone.");
-        await CommitAsync(snapshot, async).ConfigureAwait(false);
+        (Snapshot snapshot, bool main) = change.Updates switch
+        {
+            [TableUpdate.AddSnapshot { Snapshot: var s }, TableUpdate.SetRef { Ref.Name: "main" }] => (s, true),
+            [TableUpdate.AddSnapshot { Snapshot: var s }] => (s, false),
+            _ => throw new InvalidOperationException("A staged table is made by a snapshot of main, or one staged, alone."),
+        };
+        await CommitAsync(snapshot, async, main).ConfigureAwait(false);
         return true;
     }
 
-    private async ValueTask CommitAsync(Snapshot? snapshot, bool async)
+    private async ValueTask CommitAsync(Snapshot? snapshot, bool async, bool main = true)
     {
         TableMetadata m = Current.Metadata;
         IcebergRestTable? committed = await client.CommitTableAsync(ns, table, static w =>
@@ -118,7 +123,7 @@ internal sealed class StagedTarget(IcebergRestClient client, string[] ns, string
                 foreach (var (key, value) in m.Properties) w.WriteString(key, value);
                 w.WriteEndObject();
             });
-            if (snapshot is not null) RestUpdates.Snapshot(w, snapshot);
+            if (snapshot is not null) RestUpdates.Snapshot(w, snapshot, main);
         }, async, CancellationToken.None).ConfigureAwait(false);
         Current = committed ?? throw new IcebergException($"Another writer made a table {Name} while this write created it; write to it again.");
     }
@@ -289,11 +294,11 @@ internal static class RestUpdates
         w.WriteEndObject();
     }
 
-    /// <summary>A snapshot added and made <c>main</c>'s (of a new table: no retention).</summary>
-    public static void Snapshot(Utf8JsonWriter w, Snapshot snapshot)
+    /// <summary>A snapshot added and (<paramref name="main"/>) made <c>main</c>'s (of a new table: no retention), or staged.</summary>
+    public static void Snapshot(Utf8JsonWriter w, Snapshot snapshot, bool main = true)
     {
         AddSnapshot(w, snapshot);
-        SetRef(w, new SnapshotRef("main", snapshot.SnapshotId, false, null, null, null));
+        if (main) SetRef(w, new SnapshotRef("main", snapshot.SnapshotId, false, null, null, null));
     }
 
     private static void AddSnapshot(Utf8JsonWriter w, Snapshot snapshot)

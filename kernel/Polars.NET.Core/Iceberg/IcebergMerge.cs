@@ -58,8 +58,9 @@ internal static class IcebergMerge
     /// columns the table lacks and widens those the source holds wider values of, in the merge's commit (as Spark's
     /// <c>MERGE WITH SCHEMA EVOLUTION</c>).</param>
     /// <param name="branch">The branch merged into (its snapshot read, the snapshot committed to it).</param>
+    /// <param name="wapId">The write-audit-publish id the snapshot is staged under (no ref moved to it; Iceberg.PublishChanges publishes it); null: committed to the branch.</param>
     public static async ValueTask<Snapshot?> MergeAsync(IcebergTableFiles t, ICommitTarget target, DataFrameHandle source, string[] keys,
-        IReadOnlyList<MergeClause> clauses, bool canEvolve, bool async, CancellationToken cancellationToken, string branch = "main")
+        IReadOnlyList<MergeClause> clauses, bool canEvolve, bool async, CancellationToken cancellationToken, string branch = "main", string? wapId = null)
     {
         if (keys.Length == 0) throw new ArgumentException("A merge needs at least one key.", nameof(keys));
         if (clauses.Count == 0) throw new ArgumentException("A merge needs at least one clause.", nameof(clauses));
@@ -150,7 +151,7 @@ internal static class IcebergMerge
                 {
                     // Nothing replaced: the rows inserted are appended (none: nothing is committed).
                     written = IcebergKernelWrite.WriteDataFiles(t, m, newRows, null, token, lineage: lineage);
-                    return written.Count == 0 ? null : new AppendFiles(written) { SchemaChange = evolution, Branch = branch };
+                    return written.Count == 0 ? null : new AppendFiles(written) { SchemaChange = evolution, Branch = branch, WapId = wapId };
                 }
                 if (mergeOnRead)
                 {
@@ -164,7 +165,7 @@ internal static class IcebergMerge
                     {
                         AddedRows = rows, AddedDeletes = deletes, RemovedDeletes = merged, ReferencedDataFiles = touched.Keys.ToHashSet(StringComparer.Ordinal),
                         Command = RowLevelCommand.Merge, BaseSnapshotId = scans.Snapshot!.SnapshotId, ConflictDetectionFilter = bySource ? null : pushed,
-                        Isolation = isolation, SchemaChange = evolution, Branch = branch,
+                        Isolation = isolation, SchemaChange = evolution, Branch = branch, WapId = wapId,
                     };
                 }
                 // Those files written again: their rows not replaced or deleted, then the rows written.
@@ -174,7 +175,7 @@ internal static class IcebergMerge
                 return new OverwriteFiles
                 {
                     Added = written, Removed = affected, BaseSnapshotId = scans.Snapshot!.SnapshotId, ConflictDetectionFilter = bySource ? null : pushed,
-                    Isolation = isolation, SchemaChange = evolution, Branch = branch,
+                    Isolation = isolation, SchemaChange = evolution, Branch = branch, WapId = wapId,
                 };
             }
         }

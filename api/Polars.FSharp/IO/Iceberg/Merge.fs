@@ -97,16 +97,18 @@ module IcebergMergeExtensions =
         /// <param name="canEvolve">Whether a clause of whole rows (an update or insert without assignments) adds the source's columns the
         /// table lacks and widens those it holds wider values of, in the merge's commit (as Spark's MERGE WITH SCHEMA EVOLUTION).</param>
         /// <param name="branch">The branch merged into (main when omitted): its snapshot read and the new one committed to it.</param>
+        /// <param name="wapId">Stages the snapshot under this write-audit-publish id instead of committing it to the branch (Spark's spark.wap.id):
+        /// no branch moves to it until Iceberg.PublishChanges publishes it; an id is used once. Omitted: committed to the branch.</param>
         /// <param name="cloudOptions">Options for cloud storage authentication.</param>
-        member this.MergeIceberg(location: string, mergeKeys: seq<string>, ?canEvolve: bool, ?branch: string, ?cloudOptions: CloudOptions) : IcebergMergeBuilder =
+        member this.MergeIceberg(location: string, mergeKeys: seq<string>, ?canEvolve: bool, ?branch: string, ?wapId: string, ?cloudOptions: CloudOptions) : IcebergMergeBuilder =
             let keys = Seq.toArray mergeKeys
             if keys.Length = 0 then invalidArg (nameof mergeKeys) "A merge needs at least one key."
             IcebergMergeBuilder(this, keys, (fun () -> LazyFrame.ScanIceberg(location, ?reference = branch, ?cloudOptions = cloudOptions)),
                 fun rows keys clauses async ct ->
                     IcebergKernelWrite.MergeAsync(location, rows.CloneHandle(), keys, clauses, defaultArg canEvolve false, CloudOptions.ToCloudArgs cloudOptions, async, ct,
-                        Option.toObj branch))
+                        Option.toObj branch, Option.toObj wapId))
 
     type DataFrame with
         /// <summary>Starts a merge of these rows into the Apache Iceberg table at a path (see LazyFrame.MergeIceberg).</summary>
-        member this.MergeIceberg(location: string, mergeKeys: seq<string>, ?canEvolve: bool, ?branch: string, ?cloudOptions: CloudOptions) : IcebergMergeBuilder =
-            this.Lazy().MergeIceberg(location, mergeKeys, ?canEvolve = canEvolve, ?branch = branch, ?cloudOptions = cloudOptions)
+        member this.MergeIceberg(location: string, mergeKeys: seq<string>, ?canEvolve: bool, ?branch: string, ?wapId: string, ?cloudOptions: CloudOptions) : IcebergMergeBuilder =
+            this.Lazy().MergeIceberg(location, mergeKeys, ?canEvolve = canEvolve, ?branch = branch, ?wapId = wapId, ?cloudOptions = cloudOptions)

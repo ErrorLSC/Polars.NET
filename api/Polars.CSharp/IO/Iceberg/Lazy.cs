@@ -90,6 +90,13 @@ public partial class LazyFrame : IDisposable
     /// <param name="branch">The branch written to (null: <c>main</c>): the snapshot is made on the branch's and committed to
     /// it; the table's current snapshot (<c>main</c>'s) stays. The branch must exist (<see cref="Iceberg.CreateBranch(string, string, long?, TimeSpan?, int?, TimeSpan?, bool, CloudOptions?)"/>);
     /// a write that would make the table is refused with one (a table is made on <c>main</c>).</param>
+    /// <param name="wapId">Stages the snapshot under this write-audit-publish id instead of committing it to the branch
+    /// (Spark's <c>spark.wap.id</c>): it is added to the table with <c>wap.id</c> in its summary, made on the branch's
+    /// snapshot, and no branch moves to it, so readers do not see its rows until
+    /// <see cref="Iceberg.PublishChanges(string, string, CloudOptions?)"/> publishes them onto <c>main</c> (audit them
+    /// meanwhile by the snapshot's id, which <see cref="Iceberg.Snapshots(string, CloudOptions?)"/> lists). An id is used
+    /// once: refused when a snapshot of the table has it already. A staged snapshot no branch reaches is expired by
+    /// <see cref="Iceberg.ExpireSnapshots(string, TimeSpan?, int?, CloudOptions?)"/> once old enough. Null: committed to the branch.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is there (with
     /// <see cref="IcebergSaveMode.ErrorIfExists"/>), is not one this writer writes (format version 1, a catalog's
@@ -97,10 +104,10 @@ public partial class LazyFrame : IDisposable
     /// <exception cref="ArgumentException"><paramref name="overwriteWhere"/> is given with another mode than Overwrite.</exception>
     public void SinkIceberg(string location, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
         IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
-        bool canEvolve = false, string? branch = null, CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(SinkIcebergCore(location, mode, overwriteWhere, partitionBy, properties, canEvolve, branch, cloudOptions, async: false, default));
+        bool canEvolve = false, string? branch = null, string? wapId = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(SinkIcebergCore(location, mode, overwriteWhere, partitionBy, properties, canEvolve, branch, wapId, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="SinkIceberg(string, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, bool, string?, CloudOptions?)"/>
+    /// <inheritdoc cref="SinkIceberg(string, IcebergSaveMode, Expr?, IEnumerable{IcebergPartitionField}, IReadOnlyDictionary{string, string}, bool, string?, string?, CloudOptions?)"/>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="mode">What to do with a table that is there: append to it (the default), replace its rows or partitions, refuse, or write nothing.</param>
     /// <param name="overwriteWhere">With <see cref="IcebergSaveMode.Overwrite"/>, the rows replaced (a row for which it is
@@ -112,22 +119,29 @@ public partial class LazyFrame : IDisposable
     /// <param name="branch">The branch written to (null: <c>main</c>): the snapshot is made on the branch's and committed to
     /// it; the table's current snapshot (<c>main</c>'s) stays. The branch must exist (<see cref="Iceberg.CreateBranch(string, string, long?, TimeSpan?, int?, TimeSpan?, bool, CloudOptions?)"/>);
     /// a write that would make the table is refused with one (a table is made on <c>main</c>).</param>
+    /// <param name="wapId">Stages the snapshot under this write-audit-publish id instead of committing it to the branch
+    /// (Spark's <c>spark.wap.id</c>): it is added to the table with <c>wap.id</c> in its summary, made on the branch's
+    /// snapshot, and no branch moves to it, so readers do not see its rows until
+    /// <see cref="Iceberg.PublishChanges(string, string, CloudOptions?)"/> publishes them onto <c>main</c> (audit them
+    /// meanwhile by the snapshot's id, which <see cref="Iceberg.Snapshots(string, CloudOptions?)"/> lists). An id is used
+    /// once: refused when a snapshot of the table has it already. A staged snapshot no branch reaches is expired by
+    /// <see cref="Iceberg.ExpireSnapshots(string, TimeSpan?, int?, CloudOptions?)"/> once old enough. Null: committed to the branch.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
     public Task SinkIcebergAsync(string location, IcebergSaveMode mode = IcebergSaveMode.Append, Expr? overwriteWhere = null,
         IEnumerable<IcebergPartitionField>? partitionBy = null, IReadOnlyDictionary<string, string>? properties = null,
-        bool canEvolve = false, string? branch = null, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
-        SinkIcebergCore(location, mode, overwriteWhere, partitionBy, properties, canEvolve, branch, cloudOptions, async: true, cancellationToken).AsTask();
+        bool canEvolve = false, string? branch = null, string? wapId = null, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        SinkIcebergCore(location, mode, overwriteWhere, partitionBy, properties, canEvolve, branch, wapId, cloudOptions, async: true, cancellationToken).AsTask();
 
     internal async ValueTask SinkIcebergCore(string location, IcebergSaveMode mode, Expr? overwriteWhere,
-        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, bool canEvolve, string? branch, CloudOptions? cloudOptions,
+        IEnumerable<IcebergPartitionField>? partitionBy, IReadOnlyDictionary<string, string>? properties, bool canEvolve, string? branch, string? wapId, CloudOptions? cloudOptions,
         bool async, CancellationToken cancellationToken)
     {
         IcebergPartitionField[] fields = [.. partitionBy ?? []];
         await IcebergKernelWrite.WriteAsync(CloneHandle(), location, KernelMode(mode),
             overwriteWhere?.CloneHandle(),
             [.. fields.Select(static f => f.Column)], [.. fields.Select(Iceberg.TransformText)], [.. fields.Select(static f => f.Name)],
-            properties, canEvolve, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken, branch).ConfigureAwait(false);
+            properties, canEvolve, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken, branch, wapId).ConfigureAwait(false);
     }
 
     internal static IcebergKernelWriteMode KernelMode(IcebergSaveMode mode) => mode switch

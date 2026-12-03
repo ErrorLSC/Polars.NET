@@ -247,9 +247,9 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
     public void Write(string[] ns, string table, LazyFrameHandle rows, IcebergKernelWriteMode mode, ExprHandle? overwriteWhere,
         string[]? partitionColumns, string[]? partitionTransforms, string[]? partitionNames, IReadOnlyDictionary<string, string>? properties,
-        bool canEvolve, CloudArgs? cloud, string? branch = null) =>
+        bool canEvolve, CloudArgs? cloud, string? branch = null, string? wapId = null) =>
         DualMode.Sync(WriteAsync(ns, table, rows, mode, overwriteWhere, partitionColumns, partitionTransforms, partitionNames, properties, canEvolve, cloud,
-            async: false, default, branch));
+            async: false, default, branch, wapId));
 
     /// <inheritdoc cref="Write"/>
     /// <param name="async">Whether to run asynchronously: catalog calls and the commit awaited, the engine's streaming of the
@@ -257,14 +257,16 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// <param name="cancellationToken">Cancels the write until its commit is sent (the files written are then deleted); a
     /// commit sent is not cancelled.</param>
     /// <param name="branch">The branch written to (null: <c>main</c>); one other than <c>main</c> exists already.</param>
+    /// <param name="wapId">The write-audit-publish id the snapshot is staged under (no ref moved to it; Iceberg.PublishChanges publishes it); null: committed to the branch.</param>
     public async ValueTask WriteAsync(string[] ns, string table, LazyFrameHandle rows, IcebergKernelWriteMode mode, ExprHandle? overwriteWhere,
         string[]? partitionColumns, string[]? partitionTransforms, string[]? partitionNames, IReadOnlyDictionary<string, string>? properties,
-        bool canEvolve, CloudArgs? cloud, bool async, CancellationToken cancellationToken, string? branch = null)
+        bool canEvolve, CloudArgs? cloud, bool async, CancellationToken cancellationToken, string? branch = null, string? wapId = null)
     {
         try
         {
+            IcebergKernelWrite.CheckWapId(wapId);
             await WriteCoreAsync(ns, table, rows, mode, overwriteWhere, partitionColumns, partitionTransforms, partitionNames, properties, canEvolve, cloud,
-                async, cancellationToken, IcebergKernelWrite.Branch(branch)).ConfigureAwait(false);
+                async, cancellationToken, IcebergKernelWrite.Branch(branch), wapId).ConfigureAwait(false);
         }
         catch (Exception e) when (Denied(e))
         {
@@ -274,7 +276,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
 
     private async ValueTask WriteCoreAsync(string[] ns, string table, LazyFrameHandle rows, IcebergKernelWriteMode mode, ExprHandle? overwriteWhere,
         string[]? partitionColumns, string[]? partitionTransforms, string[]? partitionNames, IReadOnlyDictionary<string, string>? properties,
-        bool canEvolve, CloudArgs? cloud, bool async, CancellationToken cancellationToken, string branch)
+        bool canEvolve, CloudArgs? cloud, bool async, CancellationToken cancellationToken, string branch, string? wapId)
     {
         ArgumentNullException.ThrowIfNull(rows);
         LazyFrameHandle? owned = rows;
@@ -298,10 +300,11 @@ public sealed class IcebergRestCatalogHandle : IDisposable
                 if (mode == IcebergKernelWriteMode.Ignore) return;
                 IcebergKernelWrite.CheckDefinition(loaded.Metadata, partitioning, properties, loaded.Name);
                 Kaminari.Seseragi.Lakehouse.Iceberg.Writing.SnapshotProducer.Head(loaded.Metadata, branch, loaded.Name); // refused before rows are written
+                if (wapId is not null) Kaminari.Seseragi.Lakehouse.Iceberg.Writing.Wap.CheckNew(loaded.Metadata, wapId, loaded.Name);
                 using IcebergTableFiles t = Files(ns, table, loaded, cloud);
                 using var target = new RestTarget(_client, ns, table, loaded);
                 owned = null;
-                await IcebergKernelWrite.CommitAsync(t, target, rows, mode, overwriteWhere, canEvolve, async, cancellationToken, branch).ConfigureAwait(false);
+                await IcebergKernelWrite.CommitAsync(t, target, rows, mode, overwriteWhere, canEvolve, async, cancellationToken, branch, wapId).ConfigureAwait(false);
                 return;
             }
             if (branch != "main")
@@ -322,8 +325,8 @@ public sealed class IcebergRestCatalogHandle : IDisposable
                 using var made = new RestTarget(_client, ns, table, staged);
                 try
                 {
-                    await IcebergKernelWrite.CommitAsync(files, made, rows, IcebergKernelWriteMode.Append, overwriteWhere, false, async, cancellationToken)
-                        .ConfigureAwait(false);
+                    await IcebergKernelWrite.CommitAsync(files, made, rows, IcebergKernelWriteMode.Append, overwriteWhere, false, async, cancellationToken,
+                        wapId: wapId).ConfigureAwait(false);
                 }
                 catch (Exception e) when (e is not IcebergCommitStateUnknownException)
                 {
@@ -334,8 +337,8 @@ public sealed class IcebergRestCatalogHandle : IDisposable
                 return;
             }
             using var target2 = new StagedTarget(_client, ns, table, staged);
-            await IcebergKernelWrite.CommitAsync(files, target2, rows, IcebergKernelWriteMode.Append, overwriteWhere, false, async, cancellationToken)
-                .ConfigureAwait(false);
+            await IcebergKernelWrite.CommitAsync(files, target2, rows, IcebergKernelWriteMode.Append, overwriteWhere, false, async, cancellationToken,
+                wapId: wapId).ConfigureAwait(false);
             // No rows: the table is made empty (as a commit, once begun, not cancelled).
             if (target2.Current.MetadataLocation is null) await target2.CommitCreateAsync(async).ConfigureAwait(false);
         }
@@ -354,12 +357,12 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// <exception cref="IcebergException">The merge is not valid for the table, or the commit failed.</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
     internal void Merge(string[] ns, string table, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve, CloudArgs? cloud,
-        string? branch = null) =>
-        DualMode.Sync(MergeAsync(ns, table, source, keys, clauses, canEvolve, cloud, async: false, default, branch));
+        string? branch = null, string? wapId = null) =>
+        DualMode.Sync(MergeAsync(ns, table, source, keys, clauses, canEvolve, cloud, async: false, default, branch, wapId));
 
     /// <inheritdoc cref="Merge"/>
     internal async ValueTask MergeAsync(string[] ns, string table, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve,
-        CloudArgs? cloud, bool async, CancellationToken cancellationToken, string? branch = null)
+        CloudArgs? cloud, bool async, CancellationToken cancellationToken, string? branch = null, string? wapId = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         IReadOnlyList<MergeClause> used = clauses.Count == 0 ? IcebergKernelWrite.Upsert() : clauses;
@@ -370,7 +373,8 @@ public sealed class IcebergRestCatalogHandle : IDisposable
             using var target = new RestTarget(_client, ns, table, loaded);
             using DataFrameHandle rows = await IcebergKernelWrite.CollectSourceAsync(source, async, cancellationToken).ConfigureAwait(false);
             source = null!;
-            await IcebergMerge.MergeAsync(t, target, rows, keys, used, canEvolve, async, cancellationToken, IcebergKernelWrite.Branch(branch)).ConfigureAwait(false);
+            await IcebergMerge.MergeAsync(t, target, rows, keys, used, canEvolve, async, cancellationToken, IcebergKernelWrite.Branch(branch),
+                IcebergKernelWrite.StagedUnder(target, wapId)).ConfigureAwait(false);
         }
         catch (Exception e) when (Denied(e))
         {
@@ -391,12 +395,13 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="IcebergException">A column set is not the table's, or the commit failed.</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
-    public void Update(string[] ns, string table, ExprHandle? predicate, string[] columns, ExprHandle[] values, CloudArgs? cloud, string? branch = null) =>
-        DualMode.Sync(UpdateAsync(ns, table, predicate, columns, values, cloud, async: false, default, branch));
+    public void Update(string[] ns, string table, ExprHandle? predicate, string[] columns, ExprHandle[] values, CloudArgs? cloud, string? branch = null,
+        string? wapId = null) =>
+        DualMode.Sync(UpdateAsync(ns, table, predicate, columns, values, cloud, async: false, default, branch, wapId));
 
     /// <inheritdoc cref="Update"/>
     public async ValueTask UpdateAsync(string[] ns, string table, ExprHandle? predicate, string[] columns, ExprHandle[] values, CloudArgs? cloud, bool async,
-        CancellationToken cancellationToken, string? branch = null)
+        CancellationToken cancellationToken, string? branch = null, string? wapId = null)
     {
         List<MergeAssignment> set = IcebergKernelWrite.Assignments(columns, values);
         ExprHandle matches = predicate ?? PolarsWrapper.Lit(true);
@@ -405,7 +410,8 @@ public sealed class IcebergRestCatalogHandle : IDisposable
             IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
             using IcebergTableFiles t = Files(ns, table, loaded, cloud);
             using var target = new RestTarget(_client, ns, table, loaded);
-            await IcebergUpdate.UpdateAsync(t, target, matches, set, async, cancellationToken, IcebergKernelWrite.Branch(branch)).ConfigureAwait(false);
+            await IcebergUpdate.UpdateAsync(t, target, matches, set, async, cancellationToken, IcebergKernelWrite.Branch(branch),
+                IcebergKernelWrite.StagedUnder(target, wapId)).ConfigureAwait(false);
         }
         catch (Exception e) when (Denied(e))
         {
@@ -425,12 +431,12 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
     /// <exception cref="IcebergException">The commit failed.</exception>
     /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
-    public void Delete(string[] ns, string table, ExprHandle predicate, CloudArgs? cloud, string? branch = null) =>
-        DualMode.Sync(DeleteAsync(ns, table, predicate, cloud, async: false, default, branch));
+    public void Delete(string[] ns, string table, ExprHandle predicate, CloudArgs? cloud, string? branch = null, string? wapId = null) =>
+        DualMode.Sync(DeleteAsync(ns, table, predicate, cloud, async: false, default, branch, wapId));
 
     /// <inheritdoc cref="Delete"/>
     public async ValueTask DeleteAsync(string[] ns, string table, ExprHandle predicate, CloudArgs? cloud, bool async, CancellationToken cancellationToken,
-        string? branch = null)
+        string? branch = null, string? wapId = null)
     {
         ArgumentNullException.ThrowIfNull(predicate);
         try
@@ -438,7 +444,8 @@ public sealed class IcebergRestCatalogHandle : IDisposable
             IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
             using IcebergTableFiles t = Files(ns, table, loaded, cloud);
             using var target = new RestTarget(_client, ns, table, loaded);
-            await IcebergRowLevel.DeleteAsync(t, target, predicate, async, cancellationToken, IcebergKernelWrite.Branch(branch)).ConfigureAwait(false);
+            await IcebergRowLevel.DeleteAsync(t, target, predicate, async, cancellationToken, IcebergKernelWrite.Branch(branch),
+                IcebergKernelWrite.StagedUnder(target, wapId)).ConfigureAwait(false);
         }
         catch (Exception e) when (Denied(e))
         {
@@ -543,6 +550,36 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         finally
         {
             where?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Applies a snapshot of a table of the catalog to its <c>main</c> branch, as
+    /// <see cref="IcebergMaintenance.CherryPickAsync(string, long?, string?, CloudArgs?, bool, CancellationToken)"/> does at a path (the commit through the catalog).
+    /// </summary>
+    /// <exception cref="IcebergTableNotFoundException">The catalog has no such table.</exception>
+    /// <exception cref="IcebergException">The snapshot is not one that goes onto <c>main</c>, or the commit failed.</exception>
+    /// <exception cref="CatalogException">The catalog refused it otherwise or could not be reached.</exception>
+    internal async ValueTask CherryPickAsync(string[] ns, string table, long? snapshotId, string? wapId, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken) =>
+        await CherryPickedAsync(ns, table, snapshotId, wapId, cloud, async, cancellationToken).ConfigureAwait(false);
+
+    /// <inheritdoc cref="CherryPickAsync"/>
+    /// <returns><c>main</c>'s snapshot after the commit (for tests).</returns>
+    internal async ValueTask<Snapshot> CherryPickedAsync(string[] ns, string table, long? snapshotId, string? wapId, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken)
+    {
+        if (wapId is not null) ArgumentException.ThrowIfNullOrWhiteSpace(wapId, nameof(wapId));
+        try
+        {
+            IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
+            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+            using var target = new RestTarget(_client, ns, table, loaded);
+            return await IcebergMaintenance.CherryPickAsync(t, target, snapshotId, wapId, async, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception e) when (Denied(e))
+        {
+            throw WritesDenied(ns, table, e);
         }
     }
 

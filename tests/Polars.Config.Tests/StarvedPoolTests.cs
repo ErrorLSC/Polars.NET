@@ -41,6 +41,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
         "avro dataset reader", "parquet dataset united", "csv dataset united", "json dataset united", "ipc dataset united", "avro dataset united",
         "dataset readers, one request at a time", "iceberg read", "iceberg delete merge-on-read", "iceberg delete copy-on-write", "iceberg merge",
+        "iceberg publish (a copy)",
         "csv writer", "json writer", "csv dataset writer", "json dataset writer", "ipc writer",
         "parquet writer, writer's batches", "parquet dataset writer", "delta checkpoint read side by side",
         "request gate, a place freed by another thread", "csv typed reader", "json typed reader",
@@ -256,6 +257,12 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("Part")]);
                 using (DataFrame rows = Frame(Rows)) rows.WriteIceberg(table);
                 return () => { using DataFrame source = Frame(Rows / 2, Rows / 4 * 3); source.MergeIceberg(table, ["Id"]).Execute(); };
+            case "iceberg publish (a copy)":
+                // A staged write published after main moved: the staged files read, a new snapshot committed.
+                Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("Part")]);
+                using (DataFrame rows = Frame(Rows)) rows.WriteIceberg(table, wapId: "staged");
+                using (DataFrame rows = Frame(Rows, Rows)) rows.WriteIceberg(table);
+                return () => Iceberg.PublishChanges(table, "staged");
             case "iceberg read":
                 Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("Part")]);
                 for (int i = 0; i < 3; i++)

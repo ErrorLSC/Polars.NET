@@ -107,6 +107,13 @@ internal sealed record TableChange(IReadOnlyList<TableUpdate> Updates, IReadOnly
         new([new TableUpdate.AddSnapshot(snapshot), Moved(m, branch, snapshot.SnapshotId)], RefsAsSeen(m, branch));
 
     /// <summary>
+    /// A new snapshot staged (write-audit-publish): added to the table, no ref moved to it; required to be made on
+    /// <paramref name="m"/>'s refs as they are (<see cref="RefsAsSeen"/>: its parent is <paramref name="branch"/>'s snapshot).
+    /// </summary>
+    public static TableChange Staged(Snapshot snapshot, TableMetadata m, string branch = "main") =>
+        new([new TableUpdate.AddSnapshot(snapshot)], RefsAsSeen(m, branch));
+
+    /// <summary>
     /// Every ref of <paramref name="m"/> at its snapshot (sorted by name), and <paramref name="branch"/> missing when the
     /// table lacks it: a commit made on <paramref name="m"/> requires them so (a concurrent commit to any ref, which moves
     /// the table's sequence number on, is another writer's first).

@@ -42,8 +42,9 @@ internal static class IcebergMergeOnRead
     /// <inheritdoc cref="Delete"/>
     /// <remarks>The engine's part (rows found, delete files written) runs as <see cref="EngineWork"/>; the commit is awaited.</remarks>
     /// <param name="branch">The branch whose rows are deleted.</param>
+    /// <param name="wapId">The write-audit-publish id the snapshot is staged under (no ref moved to it; Iceberg.PublishChanges publishes it); null: committed to the branch.</param>
     public static async ValueTask<Snapshot?> DeleteAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, bool async,
-        CancellationToken cancellationToken, string branch = "main")
+        CancellationToken cancellationToken, string branch = "main", string? wapId = null)
     {
         for (int attempt = 1; ; attempt++)
         {
@@ -89,7 +90,7 @@ internal static class IcebergMergeOnRead
                     return new DeleteFiles
                     {
                         Removed = candidates.Files.Keys.ToHashSet(StringComparer.Ordinal), RowFilter = RowFilter.Of(m, candidates.KeptPushed),
-                        BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation, Branch = branch,
+                        BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation, Branch = branch, WapId = wapId,
                     };
                 }
                 positions = Positions(scans, candidates.Files.Keys.ToHashSet(StringComparer.Ordinal), predicate);
@@ -101,7 +102,7 @@ internal static class IcebergMergeOnRead
                 {
                     AddedDeletes = written, RemovedDeletes = merged, ReferencedDataFiles = positions.Keys.ToHashSet(StringComparer.Ordinal),
                     Command = RowLevelCommand.Delete, BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation,
-                    Branch = branch,
+                    Branch = branch, WapId = wapId,
                 };
             }
         }

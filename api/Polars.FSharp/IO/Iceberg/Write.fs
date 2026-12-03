@@ -38,11 +38,13 @@ module IcebergWrite =
         /// <param name="canEvolve">Whether rows of another shape evolve the table's schema: columns the rows have and the table lacks are added (optional, at the end of the table or of their struct), columns the rows hold wider values of are widened (int to long, float to double, a decimal's precision), in the same commit as the rows; otherwise such rows are refused.</param>
         /// <param name="branch">The branch written to (main when omitted): the snapshot is made on the branch's and committed to it;
         /// the table's current snapshot stays. The branch must exist (Iceberg.CreateBranch); a write that would make the table is refused with one.</param>
+        /// <param name="wapId">Stages the snapshot under this write-audit-publish id instead of committing it to the branch (Spark's spark.wap.id):
+        /// no branch moves to it until Iceberg.PublishChanges publishes it; an id is used once. Omitted: committed to the branch.</param>
         /// <param name="cloudOptions">Options for cloud storage authentication.</param>
         member this.SinkIceberg(location: string, ?mode: IcebergSaveMode, ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq,
-            ?properties: Map<string, string>, ?canEvolve: bool, ?branch: string, ?cloudOptions: CloudOptions) : unit =
+            ?properties: Map<string, string>, ?canEvolve: bool, ?branch: string, ?wapId: string, ?cloudOptions: CloudOptions) : unit =
             this.SinkIcebergCore(false, CancellationToken.None, location, ?mode = mode, ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy,
-                ?properties = properties, ?canEvolve = canEvolve, ?branch = branch, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+                ?properties = properties, ?canEvolve = canEvolve, ?branch = branch, ?wapId = wapId, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
         /// <summary>
         /// Writes the rows to an Apache Iceberg table at a path (format version 2, or 3 with the property format-version 3, as Iceberg's Hadoop catalog keeps it:
@@ -75,45 +77,47 @@ module IcebergWrite =
         /// <param name="canEvolve">Whether rows of another shape evolve the table's schema: columns the rows have and the table lacks are added (optional, at the end of the table or of their struct), columns the rows hold wider values of are widened (int to long, float to double, a decimal's precision), in the same commit as the rows; otherwise such rows are refused.</param>
         /// <param name="branch">The branch written to (main when omitted): the snapshot is made on the branch's and committed to it;
         /// the table's current snapshot stays. The branch must exist (Iceberg.CreateBranch); a write that would make the table is refused with one.</param>
+        /// <param name="wapId">Stages the snapshot under this write-audit-publish id instead of committing it to the branch (Spark's spark.wap.id):
+        /// no branch moves to it until Iceberg.PublishChanges publishes it; an id is used once. Omitted: committed to the branch.</param>
         /// <param name="cloudOptions">Options for cloud storage authentication.</param>
         /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
         member this.SinkIcebergAsync(location: string, ?mode: IcebergSaveMode, ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq,
-            ?properties: Map<string, string>, ?canEvolve: bool, ?branch: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+            ?properties: Map<string, string>, ?canEvolve: bool, ?branch: string, ?wapId: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
             this.SinkIcebergCore(true, defaultArg cancellationToken CancellationToken.None, location, ?mode = mode, ?overwriteWhere = overwriteWhere,
-                ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve, ?branch = branch, ?cloudOptions = cloudOptions)
+                ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve, ?branch = branch, ?wapId = wapId, ?cloudOptions = cloudOptions)
 
         member internal this.SinkIcebergCore(async: bool, cancellationToken: CancellationToken, location: string, ?mode: IcebergSaveMode,
             ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool,
-            ?branch: string, ?cloudOptions: CloudOptions) : Task<unit> =
+            ?branch: string, ?wapId: string, ?cloudOptions: CloudOptions) : Task<unit> =
             task {
                 let columns, transforms, names = IcebergWriteArgs.partitioning partitionBy
                 let! __r1 = IcebergKernelWrite.WriteAsync(
                                 this.CloneHandle(), location, IcebergWriteArgs.mode mode, IcebergWriteArgs.expr overwriteWhere, columns, transforms, names,
                                 IcebergWriteArgs.dictionary properties, defaultArg canEvolve false, CloudOptions.ToCloudArgs cloudOptions, async = async, cancellationToken = cancellationToken,
-                                branch = Option.toObj branch)
+                                branch = Option.toObj branch, wapId = Option.toObj wapId)
                 return __r1
             }
 
     type DataFrame with
         /// <summary>Writes the frame's rows to an Apache Iceberg table at a path, as LazyFrame.SinkIceberg writes them.</summary>
         member this.WriteIceberg(location: string, ?mode: IcebergSaveMode, ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq,
-            ?properties: Map<string, string>, ?canEvolve: bool, ?branch: string, ?cloudOptions: CloudOptions) : unit =
+            ?properties: Map<string, string>, ?canEvolve: bool, ?branch: string, ?wapId: string, ?cloudOptions: CloudOptions) : unit =
             this.WriteIcebergCore(false, CancellationToken.None, location, ?mode = mode, ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy,
-                ?properties = properties, ?canEvolve = canEvolve, ?branch = branch, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
+                ?properties = properties, ?canEvolve = canEvolve, ?branch = branch, ?wapId = wapId, ?cloudOptions = cloudOptions).GetAwaiter().GetResult()
 
         /// <summary>Writes the frame's rows to an Apache Iceberg table at a path, as LazyFrame.SinkIceberg writes them.</summary>
         member this.WriteIcebergAsync(location: string, ?mode: IcebergSaveMode, ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq,
-            ?properties: Map<string, string>, ?canEvolve: bool, ?branch: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+            ?properties: Map<string, string>, ?canEvolve: bool, ?branch: string, ?wapId: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
             this.WriteIcebergCore(true, defaultArg cancellationToken CancellationToken.None, location, ?mode = mode, ?overwriteWhere = overwriteWhere,
-                ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve, ?branch = branch, ?cloudOptions = cloudOptions)
+                ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve, ?branch = branch, ?wapId = wapId, ?cloudOptions = cloudOptions)
 
         member internal this.WriteIcebergCore(async: bool, cancellationToken: CancellationToken, location: string, ?mode: IcebergSaveMode,
             ?overwriteWhere: Expr, ?partitionBy: IcebergPartitionField seq, ?properties: Map<string, string>, ?canEvolve: bool,
-            ?branch: string, ?cloudOptions: CloudOptions) : Task<unit> =
+            ?branch: string, ?wapId: string, ?cloudOptions: CloudOptions) : Task<unit> =
             task {
                 use lf = this.Lazy()
                 let! __r1 = lf.SinkIcebergCore(
                                 async, cancellationToken, location, ?mode = mode, ?overwriteWhere = overwriteWhere, ?partitionBy = partitionBy, ?properties = properties, ?canEvolve = canEvolve,
-                                ?branch = branch, ?cloudOptions = cloudOptions)
+                                ?branch = branch, ?wapId = wapId, ?cloudOptions = cloudOptions)
                 return __r1
             }

@@ -167,6 +167,31 @@ public sealed class IcebergRestCommitTests
     }
 
     [Fact]
+    public void A_snapshot_staged_by_write_audit_publish_is_added_alone()
+    {
+        // A table's: the snapshot added, no ref set (Java's stageOnly); the refs required as seen (D4: Java sends the uuid alone).
+        var (client, server) = Make(r => r.Method == "POST" ? (HttpStatusCode.OK, Table("s3://b/t", snapshots: [7, 8])) : (HttpStatusCode.OK, Table("s3://b/t", snapshots: [7])));
+        var target = new RestTarget(client, ["db"], "t", client.LoadTable(["db"], "t"));
+        Assert.True(target.TryCommit(TableChange.Staged(NewSnapshot(8, 7, 2), target.Metadata)));
+        using (JsonDocument body = JsonDocument.Parse(server.Requests.Single(r => r.Method == "POST").Body))
+        {
+            Assert.Equal("""[{"type":"assert-table-uuid","uuid":"6f9b07f6-5c4d-4e8e-9a83-2a1c3f5b7d11"},{"type":"assert-ref-snapshot-id","ref":"main","snapshot-id":7}]""",
+                body.RootElement.GetProperty("requirements").GetRawText());
+            Assert.Equal(["add-snapshot"], body.RootElement.GetProperty("updates").EnumerateArray().Select(u => u.GetProperty("action").GetString()));
+        }
+
+        // A table a staged write makes: created with the snapshot, and no main.
+        var (client2, server2) = Make(r => r.Method == "POST" && r.Path.EndsWith("/tables", StringComparison.Ordinal)
+            ? (HttpStatusCode.OK, Table("s3://b/t").Replace("\"metadata-location\": \"s3://b/t/metadata/00000-x.metadata.json\"", "\"metadata-location\": null"))
+            : r.Method == "POST" ? (HttpStatusCode.OK, Table("s3://b/t")) : (HttpStatusCode.NotFound, "{}"));
+        IcebergRestTable staged = client2.CreateTable(["db"], "t", Schema, new PartitionSpec(0, []), new SortOrder(0, []), new Dictionary<string, string>(), null, stage: true);
+        var made = new StagedTarget(client2, ["db"], "t", staged);
+        Assert.True(made.TryCommit(TableChange.Staged(NewSnapshot(9, null, 1), made.Metadata)));
+        using JsonDocument create = JsonDocument.Parse(server2.Requests.Single(r => r.Path == "/v1/namespaces/db/tables/t").Body);
+        Assert.Equal("add-snapshot", create.RootElement.GetProperty("updates").EnumerateArray().Last().GetProperty("action").GetString());
+    }
+
+    [Fact]
     public void A_staged_table_another_writer_made_first_is_refused()
     {
         var (client, _) = Make(r => r.Method == "POST" ? (HttpStatusCode.Conflict, """{"error": {"message": "exists", "type": "CommitFailedException", "code": 409}}""")

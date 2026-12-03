@@ -565,6 +565,55 @@ let ``Writes, deletes, updates and merges go to the branch they name and main st
     Assert.Equal(before.CurrentSnapshotId, (Iceberg.Detail table).CurrentSnapshotId)
     Assert.Throws<IcebergException>(fun () -> more.WriteIceberg(table, branch = "nope")) |> ignore
 
+[<Fact>]
+let ``Writes staged under a write-audit-publish id stay off main until published, and cherry-picks apply a branch's`` () =
+    use dir = new TempDirectory("iceberg-fs-wap-")
+    let table = dir.Path
+    use rows = frame [ reading 1L "eu"; reading 2L "us" ]
+    rows.WriteIceberg(table)
+    let head = (Iceberg.Detail table).CurrentSnapshotId
+
+    use three = frame [ reading 3L "eu" ]
+    three.WriteIceberg(table, wapId = "w1")
+    Iceberg.Delete(table, pl.col "Id" .== pl.lit 1L, wapId = "d1")
+    Assert.Equal(head, (Iceberg.Detail table).CurrentSnapshotId)
+    Assert.Equal<(int64 * string) list>([ 1L, "eu"; 2L, "us" ], rowsOf table)
+    // d1 fast-forwarded to; w1 then published as a new snapshot on it.
+    Iceberg.PublishChanges(table, "d1")
+    Iceberg.PublishChangesAsync(table, "w1").GetAwaiter().GetResult()
+    Assert.Equal<(int64 * string) list>([ 2L, "us"; 3L, "eu" ], rowsOf table)
+    Assert.Throws<IcebergException>(fun () -> Iceberg.PublishChanges(table, "w1")) |> ignore
+    Assert.Throws<IcebergException>(fun () -> three.WriteIceberg(table, wapId = "w1")) |> ignore
+
+    // Every other write staged: main does not move.
+    let published = (Iceberg.Detail table).CurrentSnapshotId
+    Iceberg.Update(table, Map [ "Region", pl.lit "ap" ], predicate = (pl.col "Id" .== pl.lit 2L), wapId = "u1")
+    use merged = frame [ reading 7L "sa" ]
+    merged.MergeIceberg(table, [ "Id" ], wapId = "m1").WhenMatchedUpdate().WhenNotMatchedInsert().Execute()
+    use sunk = frame [ reading 8L "af" ]
+    use sunkLazy = sunk.Lazy()
+    sunkLazy.SinkIceberg(table, wapId = "s1")
+    Assert.Equal(published, (Iceberg.Detail table).CurrentSnapshotId)
+    Assert.Equal<(int64 * string) list>([ 2L, "us"; 3L, "eu" ], rowsOf table)
+    // Through a catalog: the staged snapshot sent alone, no ref set.
+    use catalog' = new FakeCatalog(Map [ "t", table ], None)
+    use catalog = new IcebergRestCatalog(catalog'.Root)
+    use nine = frame [ reading 9L "eu" ]
+    catalog.WriteTable([| "ns" |], "t", nine, wapId = "r1")
+    let commit = catalog'.Bodies("POST", "/v1/namespaces/ns/tables/t") |> List.exactlyOne
+    Assert.Equal<string list>([ "add-snapshot" ], commit.RootElement.GetProperty("updates").EnumerateArray() |> Seq.map (fun u -> u.GetProperty("action").GetString()) |> List.ofSeq)
+    Assert.Equal("r1", summary commit "wap.id")
+
+    Iceberg.CreateBranch(table, "dev")
+    use four = frame [ reading 4L "ap" ]
+    four.WriteIceberg(table, branch = "dev")
+    use five = frame [ reading 5L "sa" ]
+    five.WriteIceberg(table)
+    use refs = Iceberg.Refs table
+    let dev = refs.["snapshot_id"].ToArray<int64>() |> Array.head
+    Iceberg.CherryPick(table, dev)
+    Assert.Equal<(int64 * string) list>([ 2L, "us"; 3L, "eu"; 4L, "ap"; 5L, "sa" ], rowsOf table)
+
 type Lineage = { Id: int64; _row_id: Nullable<int64>; _last_updated_sequence_number: Nullable<int64> }
 
 /// The rows' (id, row id, sequence number), by id; null as -1.

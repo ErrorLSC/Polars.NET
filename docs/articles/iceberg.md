@@ -407,7 +407,59 @@ Iceberg.SetCurrentSnapshot(table, "v1")
 
 :::
 
-Not offered: Spark's `cherrypick_snapshot`, write-audit-publish (`write.wap.enabled`, `spark.wap.id`), and compaction or expiry of one branch alone.
+Not offered: compaction or expiry of one branch alone.
+
+### Write-audit-publish & cherry-picks
+
+A write can be **staged** instead of committed: given a `wapId` (Spark's `spark.wap.id`), its snapshot is added to the table with the id in its summary (`wap.id`), made on `main`'s snapshot (or the `branch`'s), and no branch moves to it, so no reader, Spark included, sees its rows. Audit them by the snapshot's id (`Iceberg.Snapshots` lists it, `ReadIceberg(table, snapshotId: …)` reads it), then publish them with `Iceberg.PublishChanges(table, wapId)` (Spark's `publish_changes`), or leave them: expiry removes a snapshot no branch reaches once it is old enough. `Iceberg.CherryPick(table, snapshotId)` (Spark's `cherrypick_snapshot`) applies any snapshot to `main` the same way, a staged one or another branch's.
+
+* Every write takes a `wapId`: `WriteIceberg`, `SinkIceberg`, `Iceberg.Delete`, `Iceberg.Update`, `MergeIceberg`, `Iceberg.Table<TRow>`, and a REST catalog's. Unlike Spark, the table's `write.wap.enabled` is not needed (each write asks for it), and a delete of whole files is staged too (Spark commits that one to `main`). An id is used once: a write under an id a snapshot of the table has, staged or published, is refused before a row is written. A staged write that evolves the schema (`canEvolve`) changes it for every reader at once, as Spark's does; only its rows wait. Not offered: Spark's `spark.wap.branch` (writes to a branch made on the fly); write to a branch made first instead.
+* A snapshot whose parent is `main`'s snapshot is published by a fast-forward: `main` moves to it, and nothing is written. Once `main` has moved on, only an append and a partition overwrite (`OverwritePartitions`) are applied, as a new snapshot that adds the same data files (with new sequence numbers and, in format version 3, new row ids) and, for the overwrite, removes those it replaced; its summary names its source (`source-snapshot-id`) and the id (`published-wap-id`). A delete, update, merge or other overwrite is refused then: make it again on `main` as it is.
+* Refused too: a snapshot already in `main`'s history or cherry-picked into it, an id published already, an id under which no snapshot (or more than one) is staged, and an overwrite of partitions that `main` added files to after the overwrite's parent (publishing it would drop their rows). The rules are checked again when a commit another writer beat is made again.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+
+string table = "./lake/readings";
+
+// Staged: no reader sees these rows yet.
+using DataFrame batch = DataFrame.From<Reading>([new(43, "us", 12.0), new(44, "eu", 9.5)]);
+batch.WriteIceberg(table, wapId: "batch-0412");
+
+// Audited: the staged snapshot (the newest), read by its id.
+using DataFrame snapshots = Iceberg.Snapshots(table);
+long staged = snapshots["snapshot_id"].ToArray<long>()[^1];
+using DataFrame audit = DataFrame.ReadIceberg(table, snapshotId: staged);
+
+// Published: main's rows now.
+Iceberg.PublishChanges(table, "batch-0412");
+
+record Reading(long Id, string Region, double Value);
+```
+
+```fsharp [F# (Pipeline)]
+open Polars.FSharp
+
+type Reading = { Id: int64; Region: string; Value: float }
+
+let table = "./lake/readings"
+
+// Staged: no reader sees these rows yet.
+let batch = DataFrame.ofRecords [ { Id = 43L; Region = "us"; Value = 12.0 }; { Id = 44L; Region = "eu"; Value = 9.5 } ]
+batch.WriteIceberg(table, wapId = "batch-0412")
+
+// Audited: the staged snapshot (the newest), read by its id.
+let snapshots = Iceberg.Snapshots table
+let staged = snapshots.["snapshot_id"].ToArray<int64>() |> Array.last
+let audit = DataFrame.ReadIceberg(table, snapshotId = staged)
+
+// Published: main's rows now.
+Iceberg.PublishChanges(table, "batch-0412")
+```
+
+:::
 
 ---
 

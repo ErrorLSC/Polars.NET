@@ -36,11 +36,12 @@ internal static class IcebergRowLevel
 
     /// <inheritdoc cref="Delete"/>
     /// <param name="branch">The branch whose rows are deleted (its snapshot read, the snapshot committed to it).</param>
+    /// <param name="wapId">The write-audit-publish id the snapshot is staged under (no ref moved to it; Iceberg.PublishChanges publishes it); null: committed to the branch.</param>
     public static ValueTask<Snapshot?> DeleteAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, bool async,
-        CancellationToken cancellationToken, string branch = "main") =>
+        CancellationToken cancellationToken, string branch = "main", string? wapId = null) =>
         MergeOnRead(target.Metadata, t.Location, "delete")
-            ? IcebergMergeOnRead.DeleteAsync(t, target, predicate, async, cancellationToken, branch)
-            : IcebergCopyOnWrite.ReplaceRowsAsync(t, target, predicate, [], overwrite: false, async, cancellationToken, branch: branch);
+            ? IcebergMergeOnRead.DeleteAsync(t, target, predicate, async, cancellationToken, branch, wapId)
+            : IcebergCopyOnWrite.ReplaceRowsAsync(t, target, predicate, [], overwrite: false, async, cancellationToken, branch: branch, wapId: wapId);
 
     /// <summary>
     /// Whether the table's row-level <paramref name="operation"/>s (<c>delete</c>, <c>update</c>, <c>merge</c>) are

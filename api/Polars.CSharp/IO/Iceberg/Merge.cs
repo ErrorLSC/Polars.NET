@@ -114,6 +114,8 @@ public partial class LazyFrame
     /// passes over the columns the table lacks.</param>
     /// <param name="branch">The branch whose rows are merged into (null: <c>main</c>): its snapshot read and the new one committed to
     /// it, the table's current snapshot left as it is. Refused for a missing branch and for a tag.</param>
+    /// <param name="wapId">The write-audit-publish id the snapshot is staged under instead of being committed to the branch
+    /// (null: committed), as <see cref="LazyFrame.SinkIceberg"/>'s.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <example>
     /// <code>
@@ -124,16 +126,16 @@ public partial class LazyFrame
     ///     .Execute();
     /// </code>
     /// </example>
-    public IcebergMergeBuilder MergeIceberg(string location, string[] mergeKeys, bool canEvolve = false, string? branch = null, CloudOptions? cloudOptions = null) =>
+    public IcebergMergeBuilder MergeIceberg(string location, string[] mergeKeys, bool canEvolve = false, string? branch = null, string? wapId = null, CloudOptions? cloudOptions = null) =>
         new(this, mergeKeys, () => ScanIceberg(location, reference: branch, cloudOptions: cloudOptions),
             (source, keys, clauses, async, cancellationToken) =>
                 IcebergKernelWrite.MergeAsync(location, source.CloneHandle(), keys, clauses, canEvolve, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken,
-                    branch));
+                    branch, wapId));
 }
 
 public partial class DataFrame
 {
     /// <inheritdoc cref="LazyFrame.MergeIceberg"/>
-    public IcebergMergeBuilder MergeIceberg(string location, string[] mergeKeys, bool canEvolve = false, string? branch = null, CloudOptions? cloudOptions = null) =>
-        Lazy().MergeIceberg(location, mergeKeys, canEvolve, branch, cloudOptions);
+    public IcebergMergeBuilder MergeIceberg(string location, string[] mergeKeys, bool canEvolve = false, string? branch = null, string? wapId = null, CloudOptions? cloudOptions = null) =>
+        Lazy().MergeIceberg(location, mergeKeys, canEvolve, branch, wapId, cloudOptions);
 }

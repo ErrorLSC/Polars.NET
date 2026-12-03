@@ -27,6 +27,8 @@ internal static class SnapshotSummary
             : removed.Count == 0 && deletes.Count == 0 && removedDeletes.Count == 0 ? "append" : "overwrite");
         var summary = new Dictionary<string, string>(StringComparer.Ordinal) { ["operation"] = operation };
         if (change.ReplacePartitions) summary["replace-partitions"] = "true";
+        if (change.WapId is { } wapId) summary["wap.id"] = wapId;
+        foreach ((string key, string value) in change.SummaryProperties) summary[key] = value;
         if (files.Count > 0)
         {
             summary["added-data-files"] = Text(files.Count);

@@ -224,14 +224,16 @@ public static partial class Iceberg
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="branch">The branch whose rows are merged into (null: <c>main</c>): its snapshot read and the new one committed to
     /// it, the table's current snapshot left as it is. Refused for a missing branch and for a tag.</param>
+    /// <param name="wapId">The write-audit-publish id the snapshot is staged under instead of being committed to the branch
+    /// (null: committed), as <see cref="LazyFrame.SinkIceberg"/>'s.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
-    public static IcebergTable<TRow> Table<TRow>(string location, string? branch = null, CloudOptions? cloudOptions = null)
+    public static IcebergTable<TRow> Table<TRow>(string location, string? branch = null, string? wapId = null, CloudOptions? cloudOptions = null)
     {
         ArgumentNullException.ThrowIfNull(location);
         return new(new TypedTableTarget(() => LazyFrame.ScanIceberg(location, reference: branch, cloudOptions: cloudOptions), IcebergMerge.SourceSuffix,
             (source, keys, clauses, async, cancellationToken) =>
                 IcebergKernelWrite.MergeAsync(location, source.CloneHandle(), keys, clauses, false, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken,
-                    branch)));
+                    branch, wapId)));
     }
 
     /// <summary>What the table's current metadata tells about it (no data file is read).</summary>
@@ -329,30 +331,34 @@ public static partial class Iceberg
     /// <param name="predicate">The rows to delete, over the table's columns.</param>
     /// <param name="branch">The branch whose rows are deleted (null: <c>main</c>): its snapshot read and the new one committed to
     /// it, the table's current snapshot left as it is. Refused for a missing branch and for a tag.</param>
+    /// <param name="wapId">The write-audit-publish id the snapshot is staged under instead of being committed to the branch
+    /// (null: committed), as <see cref="LazyFrame.SinkIceberg"/>'s.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is not one this writer writes
     /// (format version 1, a catalog's table), or the commit failed.</exception>
-    public static void Delete(string location, Expr predicate, string? branch = null, CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(DeleteCore(location, predicate, branch, cloudOptions, async: false, default));
+    public static void Delete(string location, Expr predicate, string? branch = null, string? wapId = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(DeleteCore(location, predicate, branch, wapId, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="Delete(string, Expr, string?, CloudOptions?)"/>
+    /// <inheritdoc cref="Delete(string, Expr, string?, string?, CloudOptions?)"/>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="predicate">The rows to delete, over the table's columns.</param>
     /// <param name="branch">The branch whose rows are deleted (null: <c>main</c>): its snapshot read and the new one committed to
     /// it, the table's current snapshot left as it is. Refused for a missing branch and for a tag.</param>
+    /// <param name="wapId">The write-audit-publish id the snapshot is staged under instead of being committed to the branch
+    /// (null: committed), as <see cref="LazyFrame.SinkIceberg"/>'s.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
-    public static Task DeleteAsync(string location, Expr predicate, string? branch = null, CloudOptions? cloudOptions = null,
+    public static Task DeleteAsync(string location, Expr predicate, string? branch = null, string? wapId = null, CloudOptions? cloudOptions = null,
         CancellationToken cancellationToken = default) =>
-        DeleteCore(location, predicate, branch, cloudOptions, async: true, cancellationToken).AsTask();
+        DeleteCore(location, predicate, branch, wapId, cloudOptions, async: true, cancellationToken).AsTask();
 
-    internal static async ValueTask DeleteCore(string location, Expr predicate, string? branch, CloudOptions? cloudOptions, bool async,
+    internal static async ValueTask DeleteCore(string location, Expr predicate, string? branch, string? wapId, CloudOptions? cloudOptions, bool async,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(predicate);
         await IcebergKernelWrite.DeleteAsync(location, predicate.CloneHandle(), CloudOptions.ToCloudArgs(cloudOptions), async,
-            cancellationToken, branch).ConfigureAwait(false);
+            cancellationToken, branch, wapId).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -371,6 +377,8 @@ public static partial class Iceberg
     /// <param name="set">Column names mapped to the expressions of their new values.</param>
     /// <param name="branch">The branch whose rows are updated (null: <c>main</c>): its snapshot read and the new one committed to
     /// it, the table's current snapshot left as it is. Refused for a missing branch and for a tag.</param>
+    /// <param name="wapId">The write-audit-publish id the snapshot is staged under instead of being committed to the branch
+    /// (null: committed), as <see cref="LazyFrame.SinkIceberg"/>'s.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergTableNotFoundException">No Iceberg table is there.</exception>
     /// <exception cref="Kaminari.Seseragi.Lakehouse.Iceberg.IcebergException">The table is not one this writer writes, a
@@ -380,28 +388,30 @@ public static partial class Iceberg
     /// Iceberg.Update(location, Polars.Col("Id") == 3, new Dictionary&lt;string, Expr&gt; { ["Price"] = Polars.Col("Price") * 2 });
     /// </code>
     /// </example>
-    public static void Update(string location, Expr? predicate, IReadOnlyDictionary<string, Expr> set, string? branch = null, CloudOptions? cloudOptions = null) =>
-        DualMode.Sync(UpdateCore(location, predicate, set, branch, cloudOptions, async: false, default));
+    public static void Update(string location, Expr? predicate, IReadOnlyDictionary<string, Expr> set, string? branch = null, string? wapId = null, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(UpdateCore(location, predicate, set, branch, wapId, cloudOptions, async: false, default));
 
-    /// <inheritdoc cref="Update(string, Expr?, IReadOnlyDictionary{string, Expr}, string?, CloudOptions?)"/>
+    /// <inheritdoc cref="Update(string, Expr?, IReadOnlyDictionary{string, Expr}, string?, string?, CloudOptions?)"/>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="predicate">The rows to update, over the table's columns; null for every row.</param>
     /// <param name="set">Column names mapped to the expressions of their new values.</param>
     /// <param name="branch">The branch whose rows are updated (null: <c>main</c>): its snapshot read and the new one committed to
     /// it, the table's current snapshot left as it is. Refused for a missing branch and for a tag.</param>
+    /// <param name="wapId">The write-audit-publish id the snapshot is staged under instead of being committed to the branch
+    /// (null: committed), as <see cref="LazyFrame.SinkIceberg"/>'s.</param>
     /// <param name="cloudOptions">Options for cloud storage authentication.</param>
     /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
-    public static Task UpdateAsync(string location, Expr? predicate, IReadOnlyDictionary<string, Expr> set, string? branch = null,
+    public static Task UpdateAsync(string location, Expr? predicate, IReadOnlyDictionary<string, Expr> set, string? branch = null, string? wapId = null,
         CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
-        UpdateCore(location, predicate, set, branch, cloudOptions, async: true, cancellationToken).AsTask();
+        UpdateCore(location, predicate, set, branch, wapId, cloudOptions, async: true, cancellationToken).AsTask();
 
-    internal static async ValueTask UpdateCore(string location, Expr? predicate, IReadOnlyDictionary<string, Expr> set, string? branch, CloudOptions? cloudOptions,
+    internal static async ValueTask UpdateCore(string location, Expr? predicate, IReadOnlyDictionary<string, Expr> set, string? branch, string? wapId, CloudOptions? cloudOptions,
         bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(set);
         if (set.Count == 0) throw new ArgumentException("An update sets at least one column.", nameof(set));
         await IcebergKernelWrite.UpdateAsync(location, predicate?.CloneHandle(), [.. set.Keys], [.. set.Values.Select(static v => v.CloneHandle())],
-            CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken, branch).ConfigureAwait(false);
+            CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken, branch, wapId).ConfigureAwait(false);
     }
 
     /// <summary>

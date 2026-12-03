@@ -47,6 +47,9 @@ internal abstract class SnapshotOperation
     /// <summary>The branch the snapshot is committed to (<see cref="SnapshotChange.Branch"/>).</summary>
     public string Branch { get; init; } = "main";
 
+    /// <summary>The id of write-audit-publish the snapshot is staged under (<see cref="SnapshotChange.WapId"/>); null: committed to <see cref="Branch"/>.</summary>
+    public string? WapId { get; init; }
+
     /// <summary>Commits the operation to <paramref name="target"/>; see <see cref="SnapshotProducer.Commit(ICommitTarget, IWritableFileSystem, TableLocations, SnapshotChange)"/>.</summary>
     /// <param name="target">The table, as the operation was made on.</param>
     /// <param name="files">The storage of the table's files, rooted at <see cref="TableLocations.Root"/>.</param>
@@ -54,12 +57,12 @@ internal abstract class SnapshotOperation
     /// <exception cref="IcebergCommitConflictException">Another writer's commit conflicts with the operation: it is to be
     /// made again on the table as it is now.</exception>
     public Snapshot Commit(ICommitTarget target, IWritableFileSystem files, TableLocations locations) =>
-        SnapshotProducer.Commit(target, files, locations, Change(target.Metadata) with { SchemaChange = SchemaChange, Branch = Branch });
+        SnapshotProducer.Commit(target, files, locations, Change(target.Metadata) with { SchemaChange = SchemaChange, Branch = Branch, WapId = WapId });
 
     /// <inheritdoc cref="Commit"/>
     public ValueTask<Snapshot> CommitAsync(ICommitTarget target, IWritableFileSystem files, TableLocations locations, bool async,
         CancellationToken cancellationToken) =>
-        SnapshotProducer.CommitAsync(target, files, locations, Change(target.Metadata) with { SchemaChange = SchemaChange, Branch = Branch }, async, cancellationToken);
+        SnapshotProducer.CommitAsync(target, files, locations, Change(target.Metadata) with { SchemaChange = SchemaChange, Branch = Branch, WapId = WapId }, async, cancellationToken);
 
     /// <summary>
     /// With serializable isolation, whether a data file another writer added may hold a row the operation is for, by the

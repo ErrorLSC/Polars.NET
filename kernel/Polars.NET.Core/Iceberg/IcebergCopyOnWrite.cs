@@ -90,8 +90,9 @@ internal static class IcebergCopyOnWrite
     /// <param name="schemaChange">A schema change to commit with the snapshot (the files of <paramref name="added"/> were written by
     /// the schema it makes current); null: none.</param>
     /// <param name="branch">The branch whose rows are replaced (its snapshot read, the snapshot committed to it).</param>
+    /// <param name="wapId">The write-audit-publish id the snapshot is staged under (no ref moved to it; Iceberg.PublishChanges publishes it); null: committed to the branch.</param>
     public static async ValueTask<Snapshot?> ReplaceRowsAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate,
-        IReadOnlyList<ContentFile> added, bool overwrite, bool async, CancellationToken cancellationToken, TableChange? schemaChange = null, string branch = "main")
+        IReadOnlyList<ContentFile> added, bool overwrite, bool async, CancellationToken cancellationToken, TableChange? schemaChange = null, string branch = "main", string? wapId = null)
     {
         for (int attempt = 1; ; attempt++)
         {
@@ -131,7 +132,7 @@ internal static class IcebergCopyOnWrite
                     ? new OverwriteFiles
                     {
                         Added = [.. added, .. rewritten], Removed = removed, BaseSnapshotId = scans?.Snapshot?.SnapshotId, ConflictDetectionFilter = found.Pushed,
-                        Isolation = isolation, SchemaChange = schemaChange, Branch = branch,
+                        Isolation = isolation, SchemaChange = schemaChange, Branch = branch, WapId = wapId,
                         // An overwrite by a predicate takes the delete files of the partitions it takes whole, as Java's by a row
                         // filter; a delete that writes files again keeps them (Java's copy-on-write delete names its files).
                         RowFilter = overwrite ? RowFilter.Of(m, found.KeptPushed) : null,
@@ -139,7 +140,7 @@ internal static class IcebergCopyOnWrite
                     : new DeleteFiles
                     {
                         Removed = removed, RowFilter = RowFilter.Of(m, found.KeptPushed), BaseSnapshotId = scans?.Snapshot?.SnapshotId,
-                        ConflictDetectionFilter = found.Pushed, Isolation = isolation, Branch = branch,
+                        ConflictDetectionFilter = found.Pushed, Isolation = isolation, Branch = branch, WapId = wapId,
                     };
             }
         }

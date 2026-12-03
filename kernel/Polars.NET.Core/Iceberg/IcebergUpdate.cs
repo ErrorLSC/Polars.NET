@@ -33,8 +33,9 @@ internal static class IcebergUpdate
     /// <inheritdoc cref="Update"/>
     /// <remarks>The engine's part (rows found, files written) runs as <see cref="EngineWork"/>; the commit is awaited.</remarks>
     /// <param name="branch">The branch whose rows are updated.</param>
+    /// <param name="wapId">The write-audit-publish id the snapshot is staged under (no ref moved to it; Iceberg.PublishChanges publishes it); null: committed to the branch.</param>
     public static async ValueTask<Snapshot?> UpdateAsync(IcebergTableFiles t, ICommitTarget target, ExprHandle predicate, IReadOnlyList<MergeAssignment> set,
-        bool async, CancellationToken cancellationToken, string branch = "main")
+        bool async, CancellationToken cancellationToken, string branch = "main", string? wapId = null)
     {
         for (int attempt = 1; ; attempt++)
         {
@@ -87,7 +88,7 @@ internal static class IcebergUpdate
                     return new OverwriteFiles
                     {
                         Added = written, Removed = files, BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = found.Pushed, Isolation = isolation,
-                        Branch = branch,
+                        Branch = branch, WapId = wapId,
                     };
                 }
 
@@ -115,7 +116,7 @@ internal static class IcebergUpdate
                 {
                     AddedRows = updated, AddedDeletes = deletes, RemovedDeletes = merged,
                     ReferencedDataFiles = positions.Keys.ToHashSet(StringComparer.Ordinal), Command = RowLevelCommand.Update,
-                    BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation, Branch = branch,
+                    BaseSnapshotId = snapshot.SnapshotId, ConflictDetectionFilter = candidates.Pushed, Isolation = isolation, Branch = branch, WapId = wapId,
                 };
             }
         }

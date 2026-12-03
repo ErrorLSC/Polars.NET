@@ -249,6 +249,41 @@ internal static class IcebergMaintenance
     internal static ValueTask<Snapshot?> RewriteManifestsAsync(IcebergTableFiles t, ICommitTarget target, bool async, CancellationToken cancellationToken) =>
         Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance.RewriteManifests.RunAsync(target, t.Files(TableLocations.Of(target.Metadata)), async, cancellationToken);
 
+    /// <summary>
+    /// Applies a snapshot of the table at a path to its <c>main</c> branch (see <see cref="Kaminari.Seseragi.Lakehouse.Iceberg.Writing.CherryPick"/>):
+    /// the snapshot <paramref name="snapshotId"/> names, or the one staged under <paramref name="wapId"/> (write-audit-publish).
+    /// </summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="snapshotId">The snapshot; null to name it by <paramref name="wapId"/>.</param>
+    /// <param name="wapId">The write-audit-publish id of a staged snapshot; null with <paramref name="snapshotId"/>.</param>
+    /// <param name="cloud">Cloud settings for a cloud URL; null for a local table.</param>
+    /// <param name="async">Whether to run asynchronously.</param>
+    /// <param name="cancellationToken">Cancels until the commit is sent (the manifests written are then deleted).</param>
+    /// <exception cref="IcebergTableNotFoundException">No Iceberg table is there.</exception>
+    /// <exception cref="IcebergException">The snapshot is not one that goes onto <c>main</c>, or the commit failed.</exception>
+    public static async ValueTask CherryPickAsync(string location, long? snapshotId, string? wapId, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken) =>
+        await CherryPickedAsync(location, snapshotId, wapId, cloud, async, cancellationToken).ConfigureAwait(false);
+
+    /// <inheritdoc cref="CherryPickAsync(string, long?, string?, CloudArgs?, bool, CancellationToken)"/>
+    /// <returns><c>main</c>'s snapshot after the commit (for tests).</returns>
+    internal static async ValueTask<Snapshot> CherryPickedAsync(string location, long? snapshotId, string? wapId, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(location);
+        if (wapId is not null) ArgumentException.ThrowIfNullOrWhiteSpace(wapId, nameof(wapId));
+        using IcebergTableFiles t = IcebergKernelWrite.Open(location, cloud);
+        using PathTable table = await PathTables.LoadAsync(t.Store, t.Root, anyFormatVersion: true, async, cancellationToken).ConfigureAwait(false)
+                                ?? throw new IcebergTableNotFoundException($"No Iceberg table is at {location}.");
+        using var target = new PathTarget(t.Store, table, t.Root) { AnyFormatVersion = true };
+        return await CherryPickAsync(t, target, snapshotId, wapId, async, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Applies a snapshot of the table <paramref name="target"/> holds to its <c>main</c> branch, its files reached through <paramref name="t"/>.</summary>
+    internal static ValueTask<Snapshot> CherryPickAsync(IcebergTableFiles t, ICommitTarget target, long? snapshotId, string? wapId, bool async,
+        CancellationToken cancellationToken) =>
+        Kaminari.Seseragi.Lakehouse.Iceberg.Writing.CherryPick.RunAsync(target, t.Files(TableLocations.Of(target.Metadata)), snapshotId, wapId, async, cancellationToken);
+
     /// <summary>Expires the snapshots of the table <paramref name="target"/> holds, its files reached through <paramref name="t"/>.</summary>
     internal static ValueTask<ExpiredSnapshots> ExpireAsync(IcebergTableFiles t, ICommitTarget target, TimeSpan? olderThan, int? retainLast, bool async,
         CancellationToken cancellationToken) =>
