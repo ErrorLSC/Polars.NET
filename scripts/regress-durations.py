@@ -94,8 +94,8 @@ def report(store, configuration, status_dir, trx_dir):
     groups, tests = {}, {}
     for name in sorted(os.listdir(status_dir)):
         with open(os.path.join(status_dir, name)) as f:
-            fields = f.readline().rstrip("\n").split("|")
-        # title|seconds|rc|result|project|group|limit|cpu
+            fields = f.readline().rstrip("\n").split("\t")
+        # title, seconds, rc, result, project, group, limit, cpu: tab-separated (a filter may hold '|')
         if len(fields) < 8:
             continue
         key = f"{fields[5]}@{fields[7]}"

@@ -118,7 +118,8 @@ add() { [ -n "${seen[$1]:-}" ] || { seen[$1]=1; selected+=("$1"); }; }
 for a in "${args[@]}"; do
     if [ -n "${P[$a]:-}" ]; then for g in ${P[$a]}; do add "$g"; done
     elif [ -n "${G[$a]:-}" ]; then add "$a"
-    elif [[ "$a" == int:* ]]; then G[$a]="int|$integration|${a#int:}|integration: ${a#int:}"; add "$a"
+    # The title shows the filter with its '|' as ", ": fields are '|'-separated, and the title is the last one.
+    elif [[ "$a" == int:* ]]; then t=${a#int:}; G[$a]="int|$integration|${a#int:}|integration: ${t//|/, }"; add "$a"
     else echo "unknown group or preset: $a" >&2; exit 2
     fi
 done
@@ -153,7 +154,13 @@ for p in "${!projects[@]}"; do
 done
 [ $build_failed -eq 0 ] || { echo "Build failed; no tests run. Logs: $logs"; exit 1; }
 
-safe() { echo "$1" | tr ' /=~|:#()' '_________'; }
+# A group's file name: its name with path and shell characters replaced; a long one (an int:<filter> of many terms) cut,
+# with a hash of the whole to tell it apart (a name past NAME_MAX cannot be created: nothing would run).
+safe() {
+    local s; s=$(echo "$1" | tr ' /=~|:#()' '_________')
+    [ ${#s} -gt 120 ] && s="${s:0:80}_$(printf '%s' "$1" | md5sum | cut -c1-12)"
+    echo "$s"
+}
 
 # run GROUP: one test run under the lane's limits; writes the log, the leak files and a status line.
 run() {
@@ -183,7 +190,8 @@ run() {
     [ $rc -eq 124 ] && result="TIMEOUT after $limit (look into it: far beyond its usual time)"
     [ -z "$result" ] && result="exit $rc"
     grep -qx "$(basename "$project")" "$logs/checked_$name.txt" 2>/dev/null || result="$result; NATIVE LEAK CHECK DID NOT RUN"
-    printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$title" $((SECONDS - start)) "$rc" "$result" "$project" "$g" "$limit" "$cpu" >"$logs/status/$name"
+    # Tab-separated: a filter (in the title and the group) may hold '|'.
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$title" $((SECONDS - start)) "$rc" "$result" "$project" "$g" "$limit" "$cpu" >"$logs/status/$name"
     echo "== done  $title ($((SECONDS - start)) s): $result"
 }
 
@@ -206,7 +214,7 @@ wait
 declare -A flaky=() failed_alone=()
 status() { # status GROUP: reads the run's status line (a run killed before it wrote one: failed)
     local f="$logs/status/$(safe "$1")"
-    if [ -f "$f" ]; then IFS='|' read -r title secs rc result project _ limit _ <"$f"
+    if [ -f "$f" ]; then IFS=$'\t' read -r title secs rc result project _ limit _ <"$f"
     else title=$(field "$1" title); secs=0; rc=1; result="no result (killed?)"; project=$(field "$1" project); limit=5m; fi
 }
 for g in "${selected[@]}"; do
