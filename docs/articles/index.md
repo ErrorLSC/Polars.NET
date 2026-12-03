@@ -15,7 +15,7 @@ Welcome to the Polars.NET documentation and user guides. Here you will find quic
 - [Delta Lake & ACID Storage](/articles/delta) - ACID transactions, Time Travel, metadata audit logs, Z-Order file compaction, CDC streaming, and ordered SQL MERGE.
 - [Delta Lake: Advanced Table Features](/articles/delta-advanced) - Identity columns, row tracking, liquid clustering, and renaming, dropping and widening columns.
 - [Delta Lake: Compatibility & Known Limitations](/articles/delta-limitations) - Supported table features, what cannot be written yet, and deliberate differences from Spark.
-- [Apache Iceberg Tables](/articles/iceberg) - Managed Iceberg reads (v1 to v3, deletes, pruning) and writes (v2 and v3: appends, overwrites, deletes, updates and merges, copy-on-write or merge-on-read with deletion vectors; row lineage), schema and partition evolution, branches and tags (writes to a branch, fast-forwards, rollbacks), table maintenance (snapshot expiry, orphan files, compaction, manifest rewrites), time travel, snapshots, and REST catalogs.
+- [Apache Iceberg Tables](/articles/iceberg) - Managed Iceberg reads (v1 to v3, deletes, pruning) and writes (v2 and v3: appends, overwrites, deletes, updates and merges, copy-on-write or merge-on-read with deletion vectors; row lineage), schema and partition evolution, branches and tags (writes to a branch, fast-forwards, rollbacks), write-audit-publish and cherry-picks, table maintenance (snapshot expiry, orphan files, compaction, manifest rewrites), time travel, snapshots, and REST catalogs.
 
 ## Language Guides & Idioms
 - [C# Idioms & Best Practices](/articles/csharp-idioms) - Fluent method chaining, collection expressions, schema mapping, and memory safety.
