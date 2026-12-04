@@ -3,8 +3,8 @@
 Managed file-format readers and writers. It holds **Avro** (object container files, specification 1.12, streaming
 Apache Arrow record batches), **Excel** (xlsx, xlsb, xls and OpenDocument workbooks read, xlsx written, streaming Arrow record batches) and
 **Parquet** (files and their full footer metadata read and written), **Arrow IPC** (the file format, Feather v2, and
-the stream format, read and written), **JSON** (newline-delimited and documents, read and written) and **CSV**
-(delimited text, read). Pieces shared by formats, such as the compression codecs, live at the package root, each format in its own
+the stream format, read and written), **JSON** (newline-delimited and documents, read and written), **CSV**
+(delimited text, read) and **ORC** (files read). Pieces shared by formats, such as the compression codecs, live at the package root, each format in its own
 folder.
 
 Polars.NET's `ReadAvro`, `ScanAvro` (Avro datasets), `WriteAvro*`, `SinkAvro`, and `ReadExcel`, `ScanExcel`, `WriteExcel` and
@@ -537,6 +537,37 @@ run ends increasing, dictionary indices within their dictionary, map keys not nu
 variadic counts the schema takes, decompressed sizes as declared (and declared sizes within what the codec can expand
 to, so a forged length allocates nothing). Values themselves (decimal precision, date64 whole days) are not checked.
 Damaged or invalid data fails with `IpcFormatException`.
+
+## ORC
+
+**Files** (`OrcFile`): opened from a path, memory, a stream (one that cannot seek is copied into native memory first)
+or any `IRandomAccess` source, synchronously or asynchronously. The tail (postscript, footer) is read with one ranged
+read for most files and checked: the type tree must be a tree, every stripe must lie within the file and their rows
+must add up to the footer's. File format versions 0.11 and 0.12 (Hive 0.11 files without a version or a postscript
+magic too); others (the experimental 1.9999, later ones) are refused by version. `FileVersion`, `Compression`,
+`CompressionBlockSize`, `Writer` (ORC Java, ORC C++, Presto, Trino, …), `SoftwareVersion`, `RowCount`, `StripeCount`,
+`StripeRows`, `RowIndexStride`, `UserMetadata`. Damaged files fail with `OrcFormatException`, naming the column, the
+stripe and the stream.
+
+**Reading** (`OrcFile.OpenReader`, `OrcReader`, `OrcReadOptions`): a batch per stripe, sync or async, in native
+memory; every codec (ZLIB, Snappy, LZO, LZ4, Zstandard, through Sazanami's codecs: LZO1X and raw DEFLATE among them),
+run-length encodings versions 1 and 2 (short repeats, direct, patched bases, deltas), direct and dictionary strings.
+`Columns` (by name; a stripe's bytes are read from the first stream of the columns read to the last, the others' streams in between are not decompressed or decoded), `MaxRows` (the last stripe decoded only as far as
+needed), `RowIndexColumn`, and `Filter` with `FilterRows` (an IR predicate evaluated on each stripe's rows, as the
+other readers evaluate it; `FiltersExactly` tells whether every conjunct was).
+
+**Schema** (`OrcFile.Schema`): columns map as pyarrow reads them. Integers of their width, floats, strings (CHAR and
+VARCHAR as stored), binaries, Date32; TIMESTAMP as zone-less nanoseconds holding the writer's wall clock (the stripe's
+writer zone, its rules from the system's time zone database, local mean time included; UTC where a stripe names none),
+TIMESTAMP_INSTANT as nanoseconds in UTC; values beyond the nanosecond range are refused, and read in a coarser unit
+when one is asked for (values finer than it are refused, not cut); negative nanoseconds (ORC C++'s values before
+1970) read as its reader reads them. DECIMAL as Decimal128 of its precision and scale, each value brought to the scale
+exactly or refused (Hive 0.11's decimals without a precision as decimal(38, 6)). LIST, MAP (null keys refused) and
+STRUCT as their Arrow types; UNION as a struct of its tag (Int8) and a field per member (`field0`, `field1`, …), only
+the chosen member set; a struct without fields as nulls (Arrow has no struct without fields). A root type that is not
+a struct reads as one column, `value`; no column selected gives batches of rows without columns. Type attributes become field
+metadata, an `iceberg.id` also the field id (`PARQUET:field_id`). Encrypted columns (ORC column encryption) are refused,
+naming the key and the mask: there are no keys here, and the masked copy is not the data; the other columns read.
 
 ## JSON
 

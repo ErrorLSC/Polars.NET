@@ -1,0 +1,249 @@
+using System.Runtime.CompilerServices;
+using Kaminari.Sazanami.Encodings;
+
+namespace Kaminari.Seseragi.Files.Orc;
+
+/// <summary>
+/// ORC's run-length encodings, each decoding a stream's leading values in one call (the rest of the stream is left
+/// unread): byte runs, booleans (bits most significant first, as byte runs), and integers in version 1 (runs with a
+/// delta, varint literals) and version 2 (short repeats, direct bit-packed runs, patched bases, deltas). Damaged input
+/// throws <see cref="InvalidDataException"/>, which the column reading it names.
+/// </summary>
+internal static class OrcRle
+{
+    /// <summary>The bit widths a 5-bit width code of version 2 stands for.</summary>
+    private static ReadOnlySpan<byte> Widths => [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 28, 30, 32, 40, 48, 56, 64];
+
+    /// <summary>Decodes <paramref name="values"/>.Length bytes of a byte run-length stream.</summary>
+    public static void Bytes(ReadOnlySpan<byte> stream, Span<byte> values)
+    {
+        int pos = 0, n = 0;
+        while (n < values.Length)
+        {
+            if (pos >= stream.Length) throw Ended(n, values.Length);
+            int control = (sbyte)stream[pos++];
+            if (control >= 0)
+            {
+                // A run of control + 3 copies of the next byte.
+                if (pos >= stream.Length) throw Ended(n, values.Length);
+                int run = Math.Min(control + 3, values.Length - n);
+                values.Slice(n, run).Fill(stream[pos++]);
+                n += run;
+            }
+            else
+            {
+                int literals = -control;
+                int take = Math.Min(literals, values.Length - n);
+                if (stream.Length - pos < take) throw Ended(n, values.Length);
+                stream.Slice(pos, take).CopyTo(values[n..]);
+                pos += literals;
+                n += take;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Decodes <paramref name="values"/>.Length booleans (bits most significant first, stored as byte runs) as one byte each,
+    /// 1 for true and 0 for false, into <paramref name="values"/>; <paramref name="scratch"/> holds the packed bytes.
+    /// </summary>
+    public static void Booleans(ReadOnlySpan<byte> stream, Span<byte> values, Span<byte> scratch)
+    {
+        int bytes = (values.Length + 7) >> 3;
+        Span<byte> packed = scratch[..bytes];
+        Bytes(stream, packed);
+        int whole = values.Length >> 3;
+        for (int i = 0; i < whole; i++) Unsafe.WriteUnaligned(ref values[i << 3], SpreadMsbFirst[packed[i]]);
+        for (int i = whole << 3; i < values.Length; i++) values[i] = (byte)((packed[i >> 3] >> (7 - (i & 7))) & 1);
+    }
+
+    /// <summary>Decodes <paramref name="values"/>.Length integers of a version 1 stream (zigzag varints where <paramref name="signed"/>).</summary>
+    public static void IntegersV1(ReadOnlySpan<byte> stream, Span<long> values, bool signed)
+    {
+        int pos = 0, n = 0;
+        while (n < values.Length)
+        {
+            if (pos >= stream.Length) throw Ended(n, values.Length);
+            int control = (sbyte)stream[pos++];
+            if (control >= 0)
+            {
+                // A run of control + 3 values from a base, a delta of -128..127 apart.
+                if (pos >= stream.Length) throw Ended(n, values.Length);
+                long delta = (sbyte)stream[pos++];
+                long value = ReadVarint(stream, ref pos, signed);
+                int run = Math.Min(control + 3, values.Length - n);
+                for (int i = 0; i < run; i++, value += delta) values[n + i] = value;
+                n += run;
+            }
+            else
+            {
+                int take = Math.Min(-control, values.Length - n);
+                for (int i = 0; i < take; i++) values[n + i] = ReadVarint(stream, ref pos, signed);
+                n += take;
+            }
+        }
+    }
+
+    /// <summary>Decodes <paramref name="values"/>.Length integers of a version 2 stream (zigzag-encoded where <paramref name="signed"/>).</summary>
+    public static void IntegersV2(ReadOnlySpan<byte> stream, Span<long> values, bool signed)
+    {
+        // A run is decoded straight into the values when it fits, else (the last one, partly needed) into this.
+        Span<long> run = stackalloc long[512];
+        int pos = 0, n = 0;
+        while (n < values.Length)
+        {
+            if (pos >= stream.Length) throw Ended(n, values.Length);
+            int header = stream[pos];
+            int length;
+            if (header >> 6 == 0)
+            {
+                // Short repeat: 3–10 copies of a 1–8-byte big-endian value.
+                int width = ((header >> 3) & 7) + 1;
+                length = (header & 7) + 3;
+                if (stream.Length - pos - 1 < width) throw Ended(n, values.Length);
+                ulong raw = 0;
+                for (int i = 1; i <= width; i++) raw = raw << 8 | stream[pos + i];
+                pos += 1 + width;
+                long value = signed ? Varint.ZigZag(raw) : (long)raw;
+                int take = Math.Min(length, values.Length - n);
+                values.Slice(n, take).Fill(value);
+                n += take;
+                continue;
+            }
+            if (stream.Length - pos < 2) throw Ended(n, values.Length);
+            length = ((header & 1) << 8 | stream[pos + 1]) + 1;
+            bool partial = length > values.Length - n;
+            Span<long> target = partial ? run[..length] : values.Slice(n, length);
+            switch (header >> 6)
+            {
+                case 1:
+                    pos = Direct(stream, pos + 2, Widths[(header >> 1) & 31], target, signed);
+                    break;
+                case 2:
+                    pos = PatchedBase(stream, pos, Widths[(header >> 1) & 31], target);
+                    break;
+                default:
+                    pos = Delta(stream, pos + 2, (header >> 1) & 31, target, signed);
+                    break;
+            }
+            if (partial)
+            {
+                int take = values.Length - n;
+                target[..take].CopyTo(values[n..]);
+                n += take;
+            }
+            else n += length;
+        }
+    }
+
+    /// <summary>Direct: the values bit-packed at a width; returns the position after them.</summary>
+    private static int Direct(ReadOnlySpan<byte> stream, int pos, int width, Span<long> target, bool signed)
+    {
+        int bytes = (int)BitUnpackingMsb.PackedBytes(target.Length, width);
+        if (stream.Length - pos < bytes) throw new InvalidDataException("A direct run of the integer stream runs past its end.");
+        BitUnpackingMsb.Unpack(stream.Slice(pos, bytes), 0, width, target);
+        if (signed)
+        {
+            foreach (ref long v in target) v = Varint.ZigZag((ulong)v);
+        }
+        return pos + bytes;
+    }
+
+    /// <summary>
+    /// Patched base: values above a sign-magnitude base, bit-packed at a width most fit, the few wider ones patched with
+    /// their high bits from a list of (gap, patch) entries; returns the position after the run.
+    /// </summary>
+    private static int PatchedBase(ReadOnlySpan<byte> stream, int pos, int width, Span<long> target)
+    {
+        if (stream.Length - pos < 4) throw new InvalidDataException("A patched-base header of the integer stream runs past its end.");
+        int baseBytes = ((stream[pos + 2] >> 5) & 7) + 1;
+        int patchWidth = Widths[stream[pos + 2] & 31];
+        int gapWidth = ((stream[pos + 3] >> 5) & 7) + 1;
+        int patches = stream[pos + 3] & 31;
+        pos += 4;
+        if (stream.Length - pos < baseBytes) throw new InvalidDataException("A patched-base run of the integer stream runs past its end.");
+        ulong raw = 0;
+        for (int i = 0; i < baseBytes; i++) raw = raw << 8 | stream[pos + i];
+        pos += baseBytes;
+        // The base's top bit is its sign.
+        ulong signBit = 1UL << (baseBytes * 8 - 1);
+        long @base = (raw & signBit) != 0 ? -(long)(raw & ~signBit) : (long)raw;
+        pos = Direct(stream, pos, width, target, signed: false);
+        if (patchWidth + width > 64) throw new InvalidDataException($"A patched-base run patches {patchWidth} bits above {width}-bit values.");
+        int entryWidth = ClosestFixedBits(gapWidth + patchWidth);
+        if (entryWidth > 64) throw new InvalidDataException("A patched-base run's patch entries are wider than 64 bits.");
+        int entryBytes = (int)BitUnpackingMsb.PackedBytes(patches, entryWidth);
+        if (stream.Length - pos < entryBytes) throw new InvalidDataException("A patched-base patch list runs past the end of the integer stream.");
+        Span<ulong> entries = stackalloc ulong[32];
+        entries = entries[..patches];
+        BitUnpackingMsb.Unpack(stream.Slice(pos, entryBytes), 0, entryWidth, entries);
+        pos += entryBytes;
+        ulong patchMask = patchWidth == 64 ? ulong.MaxValue : (1UL << patchWidth) - 1;
+        long index = 0;
+        for (int p = 0; p < patches; p++)
+        {
+            ulong gap = entries[p] >> patchWidth, patch = entries[p] & patchMask;
+            index += (long)gap;
+            // A gap of 255 with no patch only moves on.
+            if (gap == 255 && patch == 0) continue;
+            if (index >= target.Length) throw new InvalidDataException("A patched-base patch lies past the end of its run.");
+            target[(int)index] = (long)((ulong)target[(int)index] | patch << width);
+        }
+        foreach (ref long v in target) v = @base + v;
+        return pos;
+    }
+
+    /// <summary>Delta: a base, a first delta, then the other deltas' magnitudes bit-packed (or all equal); returns the position after the run.</summary>
+    private static int Delta(ReadOnlySpan<byte> stream, int pos, int widthCode, Span<long> target, bool signed)
+    {
+        long value = ReadVarint(stream, ref pos, signed);
+        long delta = ReadVarint(stream, ref pos, signed: true);
+        target[0] = value;
+        if (target.Length == 1) return pos;
+        target[1] = value = unchecked(value + delta);
+        if (widthCode == 0)
+        {
+            for (int i = 2; i < target.Length; i++) target[i] = value = unchecked(value + delta);
+            return pos;
+        }
+        int width = Widths[widthCode];
+        Span<long> rest = target[2..];
+        int bytes = (int)BitUnpackingMsb.PackedBytes(rest.Length, width);
+        if (stream.Length - pos < bytes) throw new InvalidDataException("A delta run of the integer stream runs past its end.");
+        BitUnpackingMsb.Unpack(stream.Slice(pos, bytes), 0, width, rest);
+        // The first delta's sign is every delta's sign.
+        if (delta < 0)
+        {
+            foreach (ref long v in rest) v = value = unchecked(value - v);
+        }
+        else
+        {
+            foreach (ref long v in rest) v = value = unchecked(value + v);
+        }
+        return pos + bytes;
+    }
+
+    private static int ClosestFixedBits(int bits)
+    {
+        foreach (byte width in Widths)
+        {
+            if (width >= bits) return width;
+        }
+        return bits;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long ReadVarint(ReadOnlySpan<byte> stream, ref int pos, bool signed) =>
+        Varint.TryRead(stream, ref pos, out ulong raw)
+            ? signed ? Varint.ZigZag(raw) : (long)raw
+            : throw new InvalidDataException("A varint of the integer stream is damaged or runs past its end.");
+
+    private static InvalidDataException Ended(int read, int wanted) => new($"The stream ends after {read} of its {wanted} values.");
+
+    /// <summary>Per byte, its bits most significant first spread over 8 bytes of 0 or 1 (little-endian words).</summary>
+    private static readonly ulong[] SpreadMsbFirst = [.. Enumerable.Range(0, 256).Select(static b =>
+    {
+        ulong word = 0;
+        for (int i = 0; i < 8; i++) word |= (ulong)((b >> (7 - i)) & 1) << (i * 8);
+        return word;
+    })];
+}

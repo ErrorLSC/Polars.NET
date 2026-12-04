@@ -163,6 +163,7 @@ internal static class Parent
     /// <summary>The cases of the corpus's format.</summary>
     public static IFuzzCases CasesFor(string dir) =>
         IsIpc(dir) ? new IpcCases(CorpusFilesOf(dir))
+        : IsOrc(dir) ? new OrcCases([.. Directory.EnumerateFiles(dir, "*.orc", SearchOption.AllDirectories).Order(StringComparer.Ordinal)])
         : IsCsvDataset(dir) ? new CsvDatasetCases()
         : IsCsvWrite(dir) ? new CsvWriteCases([.. Directory.EnumerateFiles(dir, "*.arrow", SearchOption.AllDirectories).Order(StringComparer.Ordinal)])
         : IsCsv(dir) ? new CsvCases([.. Directory.EnumerateFiles(dir, "*.*sv", SearchOption.AllDirectories).Order(StringComparer.Ordinal)])
@@ -181,6 +182,9 @@ internal static class Parent
     public static bool IsCsv(string dir) => Path.GetFileName(dir.TrimEnd(Path.DirectorySeparatorChar)) == "csv";
 
     public static bool IsJson(string dir) => Path.GetFileName(dir.TrimEnd(Path.DirectorySeparatorChar)) == "json";
+
+    /// <summary>The ORC files (TestData/orc).</summary>
+    public static bool IsOrc(string dir) => Path.GetFileName(dir.TrimEnd(Path.DirectorySeparatorChar)) == "orc";
 
     /// <summary>
     /// The corpus files: Arrow IPC files and streams of an ipc directory; else Parquet files, and those of the

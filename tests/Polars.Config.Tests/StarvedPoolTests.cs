@@ -6,6 +6,7 @@ using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.Csv;
 using Kaminari.Seseragi.Files.Ipc;
 using Kaminari.Seseragi.Files.Json;
+using Kaminari.Seseragi.Files.Orc;
 using Kaminari.Seseragi.Files.Parquet;
 using Xunit.Abstractions;
 using static Polars.CSharp.Polars;
@@ -37,7 +38,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     [
         "nothing queued (control)", "iceberg append", "iceberg append partitioned", "delta append", "delta read from a checkpoint",
         "parquet writer, caller's batches", "parquet dataset writer partitioned", "ipc dataset writer", "avro dataset writer",
-        "ipc reader", "csv reader", "json reader", "parquet reader",
+        "ipc reader", "csv reader", "json reader", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
         "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
         "avro dataset reader", "parquet dataset united", "csv dataset united", "json dataset united", "ipc dataset united", "avro dataset united",
         "dataset readers, one request at a time", "iceberg read", "iceberg delete merge-on-read", "iceberg delete copy-on-write", "iceberg merge",
@@ -219,6 +220,30 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
 
     private string At(string name) => Path.Combine(_dir, name);
 
+    /// <summary>An ORC file of 25 stripes (ORC Java's, kept in the Files tests' data).</summary>
+    private static string OrcFixture => Path.Combine(AppContext.BaseDirectory, "TestData", "orc", "TestOrcFile.testMemoryManagementV11.orc");
+
+    /// <summary>A stream that cannot seek (a socket, a pipe).</summary>
+    private sealed class ForwardOnly(Stream inner) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
     private static Row[] Make(int count, int from = 0) =>
         [.. Enumerable.Range(from, count).Select(i => new Row(i, $"p{i % 4}", i * 0.5, $"row {i}"))];
 
@@ -343,6 +368,16 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "ipc reader":
                 Written("w.arrow", path => { using var writer = IpcWriter<Row>.Create(File.Create(path)); writer.WriteRows(Make(Rows)); writer.Complete(); });
                 return () => { using IpcFile file = IpcFile.Open(At("w.arrow")); using IpcReader reader = file.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "orc reader":
+                return () => { using OrcFile file = OrcFile.Open(OrcFixture); using OrcReader reader = file.OpenReader(); Assert.Equal(2500, Count(reader.ReadBatches())); };
+            case "orc reader, stream that cannot seek":
+                // Copied into native memory first (NativeCopy), then read at offsets.
+                return () =>
+                {
+                    using OrcFile file = OrcFile.Open(new ForwardOnly(File.OpenRead(OrcFixture)));
+                    using OrcReader reader = file.OpenReader();
+                    Assert.Equal(2500, Count(reader.ReadBatches()));
+                };
             case "csv reader":
                 Written("w.csv", path => { using var writer = CsvWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
                 return () => { using CsvReader reader = CsvReader.Open(At("w.csv"), new CsvReadOptions { UnitBytes = 64 << 10 }); Assert.Equal(Rows, Count(reader.ReadBatches())); };

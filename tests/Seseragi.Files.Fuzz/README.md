@@ -53,6 +53,17 @@ budget that holds next to nothing, codecs, JSON layouts, piece sizes) and reads 
 a JSON dataset's objects (its lines, or its documents' elements), decompressed, must be those one `JsonWriter` writes
 for the rows. Saved files end in `.arrow`.
 
+## ORC cases
+
+Passing `tests/Seseragi.Files.Tests/TestData/orc` as the corpus directory runs the ORC cases (`OrcCases.cs`); the
+contract is the same with `OrcFormatException`. Three in four take a corpus file (pyarrow's and Apache ORC's examples:
+ORC Java and C++ writers, every codec and encoding, refused versions, encrypted and damaged files), mutate it as above
+(aimed in part at stripes' data and footers and at the file's tail) and read it with random options: columns, row
+limits, the row index, row filters, timestamp units, a stream that cannot seek, consumers that stop early. The fourth
+feeds random bytes to the kernels under the reader: the run-length decoders (bytes, booleans, integers of versions 1
+and 2), the LZO1X decoder and the Protocol Buffers reader (refused with `InvalidDataException`). Saved files end in
+`.orc`.
+
 ## Running
 
 Run it inside a memory- and CPU-capped scope, so that nothing it does reaches the rest of the machine:

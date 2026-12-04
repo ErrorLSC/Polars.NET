@@ -1,0 +1,293 @@
+using Apache.Arrow;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
+using Kaminari.Seseragi.Files.IO;
+
+namespace Kaminari.Seseragi.Files.Orc;
+
+/// <summary>
+/// An open ORC file: its tail (postscript, footer) is read and checked on open; stripes are read at offsets, so a file
+/// can be shared by several readers. File format versions 0.11 and 0.12 (Hive 0.11 and later, ORC Java and C++,
+/// pyarrow), every codec (ZLIB, Snappy, LZO, LZ4, Zstandard), every encoding (run-length versions 1 and 2, direct and
+/// dictionary). The columns are typed as <see cref="Schema"/> says (see <see cref="OrcReader"/>).
+/// </summary>
+public sealed class OrcFile : IDisposable, IAsyncDisposable
+{
+    /// <summary>The bytes read from the end of a file when it opens (as ORC's Java reader): the footer most often comes with them.</summary>
+    internal const int TailGuess = 16 * 1024;
+
+    /// <summary>A compression block larger than this is taken for damage.</summary>
+    private const ulong MaxBlockSize = 1 << 30;
+
+    private readonly IDisposable? _owned;
+
+    private OrcFile(IRandomAccess source, IDisposable? owned, OrcPostScript postScript, OrcFooter footer, OrcSchema schema)
+    {
+        Source = source;
+        _owned = owned;
+        PostScript = postScript;
+        Footer = footer;
+        OrcSchema = schema;
+    }
+
+    internal IRandomAccess Source { get; }
+
+    internal OrcPostScript PostScript { get; }
+
+    internal OrcFooter Footer { get; }
+
+    internal OrcSchema OrcSchema { get; }
+
+    /// <summary>The columns as Arrow fields (see <see cref="OrcReader"/> for the mapping).</summary>
+    public Schema Schema => OrcSchema.Schema;
+
+    /// <summary>The rows of the file.</summary>
+    public long RowCount => (long)(Footer.Rows ?? (ulong)Footer.Stripes.Sum(s => (long)s.Rows));
+
+    /// <summary>The number of stripes.</summary>
+    public int StripeCount => Footer.Stripes.Length;
+
+    /// <summary>The rows of stripe <paramref name="index"/>.</summary>
+    public long StripeRows(int index) => (long)Footer.Stripes[index].Rows;
+
+    /// <summary>The file format version, as <c>0.12</c> (files without one are version 0.11).</summary>
+    public string FileVersion => PostScript.Version.Length >= 2 ? $"{PostScript.Version[0]}.{PostScript.Version[1]}" : "0.11";
+
+    /// <summary>The codec the file is compressed with.</summary>
+    public OrcCompression Compression => PostScript.Compression;
+
+    /// <summary>The size of the file's compression blocks (the most a chunk decompresses to).</summary>
+    public int CompressionBlockSize => (int)PostScript.CompressionBlockSize;
+
+    /// <summary>The writer, by name: <c>ORC Java</c>, <c>ORC C++</c>, <c>Presto</c>, <c>Trino</c>, … (files without one are ORC Java's).</summary>
+    public string Writer => Footer.Writer switch
+    {
+        null or 0 => "ORC Java",
+        1 => "ORC C++",
+        2 => "Presto",
+        3 => "Scritchley Go",
+        4 => "Trino",
+        5 => "CUDF",
+        uint id => $"writer {id}",
+    };
+
+    /// <summary>The writer's software version, when it wrote one.</summary>
+    public string? SoftwareVersion => Footer.SoftwareVersion;
+
+    /// <summary>The rows between entries of the row index (0: the file has none).</summary>
+    public long RowIndexStride => (long)(Footer.RowIndexStride ?? 0);
+
+    /// <summary>The user metadata of the file (a repeated name keeps its last value).</summary>
+    public IReadOnlyDictionary<string, ReadOnlyMemory<byte>> UserMetadata
+    {
+        get
+        {
+            Dictionary<string, ReadOnlyMemory<byte>> map = [];
+            foreach (var (name, value) in Footer.UserMetadata) map[name] = value;
+            return map;
+        }
+    }
+
+    /// <summary>Opens a reader of the rows (see <see cref="OrcReader"/>).</summary>
+    /// <exception cref="ArgumentException">A column named in the options is not in the file.</exception>
+    /// <exception cref="OrcFormatException">A column to read is encrypted.</exception>
+    public OrcReader OpenReader(OrcReadOptions? options = null) => new(this, options ?? new OrcReadOptions());
+
+    /// <summary>Opens a file.</summary>
+    /// <exception cref="OrcFormatException">The file is not an ORC file this reader reads, or its tail is damaged.</exception>
+    public static OrcFile Open(string path) => DualMode.Sync(OpenCoreAsync(path, useAsync: false, default));
+
+    /// <summary>
+    /// Opens a stream from its current position, read at offsets (a stream that cannot seek is first copied into native
+    /// memory, up to 2 GB). Unless <paramref name="leaveOpen"/>, the stream is disposed with the file, or when opening fails.
+    /// </summary>
+    /// <exception cref="OrcFormatException">The data is not an ORC file this reader reads, or its tail is damaged.</exception>
+    public static OrcFile Open(Stream stream, bool leaveOpen = false) => DualMode.Sync(OpenCoreAsync(stream, leaveOpen, useAsync: false, default));
+
+    /// <summary>Opens a file held in memory (batches are copied out of it: they never point into it).</summary>
+    /// <exception cref="OrcFormatException">The data is not an ORC file this reader reads, or its tail is damaged.</exception>
+    public static OrcFile Open(ReadOnlyMemory<byte> bytes) => DualMode.Sync(OpenCoreAsync(new MemoryRandomAccess(bytes), null, useAsync: false, default));
+
+    /// <summary>Opens data read at offsets (say, an object in a store); the caller keeps ownership of the source.</summary>
+    /// <exception cref="OrcFormatException">The data is not an ORC file this reader reads, or its tail is damaged.</exception>
+    public static OrcFile Open(IRandomAccess source) => DualMode.Sync(OpenCoreAsync(source, null, useAsync: false, default));
+
+    /// <inheritdoc cref="Open(string)"/>
+    public static ValueTask<OrcFile> OpenAsync(string path, CancellationToken cancellationToken = default) => OpenCoreAsync(path, useAsync: true, cancellationToken);
+
+    /// <inheritdoc cref="Open(Stream, bool)"/>
+    public static ValueTask<OrcFile> OpenAsync(Stream stream, bool leaveOpen = false, CancellationToken cancellationToken = default) =>
+        OpenCoreAsync(stream, leaveOpen, useAsync: true, cancellationToken);
+
+    /// <inheritdoc cref="Open(IRandomAccess)"/>
+    public static ValueTask<OrcFile> OpenAsync(IRandomAccess source, CancellationToken cancellationToken = default) =>
+        OpenCoreAsync(source, null, useAsync: true, cancellationToken);
+
+    /// <inheritdoc/>
+    public void Dispose() => _owned?.Dispose();
+
+    /// <inheritdoc/>
+    public ValueTask DisposeAsync()
+    {
+        Dispose();
+        return ValueTask.CompletedTask;
+    }
+
+    /// <summary>
+    /// Reads stripe <paramref name="index"/>: its footer, then the bytes of the streams of the columns
+    /// <paramref name="needed"/> says are read (one range from the first to the last).
+    /// </summary>
+    internal async ValueTask<OrcStripe> ReadStripeAsync(int index, Func<int, bool> needed, bool useAsync, CancellationToken ct)
+    {
+        OrcStripeInfo info = Footer.Stripes[index];
+        long footerStart = (long)(info.Offset + info.IndexLength + info.DataLength);
+        OrcStripeFooter footer;
+        var scratch = new NativeByteBuffer(0, pooled: true);
+        try
+        {
+            await ReadAsync(Source, footerStart, scratch, (int)info.FooterLength, useAsync, ct).ConfigureAwait(false);
+            using var decompressed = new NativeByteBuffer(0, pooled: true);
+            footer = OrcProto.StripeFooter(OrcCodec.Decompress(PostScript.Compression, CompressionBlockSize, scratch.Span[..(int)info.FooterLength],
+                decompressed, $"stripe {index}'s footer"));
+        }
+        catch
+        {
+            scratch.Release();
+            throw;
+        }
+        try
+        {
+            if (OrcStripe.Range(index, info, footer, OrcSchema.Types.Length, needed) is var (start, end))
+            {
+                if (end - start > int.MaxValue) throw new OrcFormatException($"ORC stripe {index}'s streams to read take more than 2 GB.");
+                await ReadAsync(Source, start, scratch, (int)(end - start), useAsync, ct).ConfigureAwait(false);
+                return new OrcStripe(index, info, footer, scratch, start, OrcSchema.Types, PostScript.Compression, CompressionBlockSize);
+            }
+            return new OrcStripe(index, info, footer, scratch, (long)info.Offset, OrcSchema.Types, PostScript.Compression, CompressionBlockSize);
+        }
+        catch
+        {
+            scratch.Release();
+            throw;
+        }
+    }
+
+    private static ValueTask<OrcFile> OpenCoreAsync(string path, bool useAsync, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1,
+            useAsync ? FileOptions.RandomAccess | FileOptions.Asynchronous : FileOptions.RandomAccess);
+        return OpenCoreAsync(stream, leaveOpen: false, useAsync, ct);
+    }
+
+    private static async ValueTask<OrcFile> OpenCoreAsync(Stream stream, bool leaveOpen, bool useAsync, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        RandomAccessSource source;
+        try
+        {
+            if (stream.CanSeek) source = new RandomAccessSource(stream, leaveOpen, null);
+            else
+            {
+                var (memory, copy) = await NativeCopy.CopyAsync(stream, leaveOpen, useAsync, ct).ConfigureAwait(false);
+                source = new RandomAccessSource(memory, false, copy);
+            }
+        }
+        catch when (!leaveOpen)
+        {
+            await stream.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+        try
+        {
+            return await OpenCoreAsync(source, source, useAsync, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            source.Dispose();
+            throw;
+        }
+    }
+
+    private static async ValueTask<OrcFile> OpenCoreAsync(IRandomAccess source, IDisposable? owned, bool useAsync, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        long length = source.Length;
+        if (length == 0) throw new OrcFormatException("The data is empty (0 bytes): it is not an ORC file.");
+        if (length < 4) throw new OrcFormatException($"The data ({length} bytes) is too short to be an ORC file.");
+        using var tail = new NativeByteBuffer(0, pooled: true);
+        int guess = (int)Math.Min(length, TailGuess);
+        await ReadAsync(source, length - guess, tail, guess, useAsync, ct).ConfigureAwait(false);
+        int postScriptLength = tail.Span[guess - 1];
+        if (postScriptLength == 0 || postScriptLength + 1 > length)
+            throw new OrcFormatException($"The data ({length} bytes) is not an ORC file: its last byte gives a {postScriptLength}-byte postscript.");
+        OrcPostScript postScript = OrcProto.PostScript(tail.Span.Slice(guess - 1 - postScriptLength, postScriptLength));
+        await CheckMagicAsync(source, postScript, useAsync, ct).ConfigureAwait(false);
+        CheckVersion(postScript);
+        if (postScript.CompressionBlockSize == 0 || postScript.CompressionBlockSize > MaxBlockSize)
+            throw new OrcFormatException($"The ORC postscript gives a compression block size of {postScript.CompressionBlockSize} bytes.");
+        if (!Enum.IsDefined(postScript.Compression))
+            throw new OrcFormatException($"The ORC file is compressed with codec {(int)postScript.Compression}, which this reader does not know.");
+        ulong tailLength = 1 + (ulong)postScriptLength + postScript.FooterLength + postScript.MetadataLength;
+        if (postScript.FooterLength == 0 || tailLength > (ulong)length)
+            throw new OrcFormatException($"The ORC postscript's footer ({postScript.FooterLength} bytes) and metadata ({postScript.MetadataLength} bytes) do not fit the {length}-byte file.");
+        long footerStart = length - 1 - postScriptLength - (long)postScript.FooterLength;
+        int footerLength = (int)postScript.FooterLength;
+        ReadOnlySpan<byte> footerBytes;
+        if (footerStart >= length - guess) footerBytes = tail.Span.Slice((int)(footerStart - (length - guess)), footerLength);
+        else
+        {
+            await ReadAsync(source, footerStart, tail, footerLength, useAsync, ct).ConfigureAwait(false);
+            footerBytes = tail.Span[..footerLength];
+        }
+        using var decompressed = new NativeByteBuffer(0, pooled: true);
+        OrcFooter footer = OrcProto.Footer(OrcCodec.Decompress(postScript.Compression, (int)postScript.CompressionBlockSize, footerBytes, decompressed, "footer"));
+        OrcSchema schema = OrcSchema.Of(footer.Types);
+        CheckStripes(footer, (ulong)length - tailLength);
+        return new OrcFile(source, owned, postScript, footer, schema);
+    }
+
+    /// <summary>The postscript ends with <c>ORC</c>; files of Hive 0.11 without it begin with it.</summary>
+    private static async ValueTask CheckMagicAsync(IRandomAccess source, OrcPostScript postScript, bool useAsync, CancellationToken ct)
+    {
+        if (postScript.Magic == "ORC") return;
+        if (postScript.Magic is not null) throw new OrcFormatException($"The data is not an ORC file: its postscript's magic is '{postScript.Magic}'.");
+        using var head = new NativeByteBuffer(0, pooled: true);
+        await ReadAsync(source, 0, head, 3, useAsync, ct).ConfigureAwait(false);
+        if (!head.Span[..3].SequenceEqual("ORC"u8)) throw new OrcFormatException("The data is not an ORC file: neither its postscript nor its start says ORC.");
+    }
+
+    private static void CheckVersion(OrcPostScript postScript)
+    {
+        uint[] v = postScript.Version;
+        if (v.Length == 0 || v is [0, 11] or [0, 12] || v.Length > 2 && v[0] == 0 && v[1] is 11 or 12) return;
+        string shown = string.Join('.', v);
+        string what = v is [1, 9999] ? " (UNSTABLE-PRE-2.0, an experimental format)" : "";
+        throw new OrcFormatException($"The ORC file format version is {shown}{what}, which this reader does not read: it reads versions 0.11 and 0.12, "
+            + "as every released ORC writer writes them. Write the file again with a released writer.");
+    }
+
+    private static void CheckStripes(OrcFooter footer, ulong stripesEnd)
+    {
+        ulong rows = 0;
+        for (int i = 0; i < footer.Stripes.Length; i++)
+        {
+            OrcStripeInfo s = footer.Stripes[i];
+            ulong end = s.Offset + s.IndexLength + s.DataLength + s.FooterLength;
+            if (s.Offset < 3 || end < s.Offset || end > stripesEnd || s.FooterLength == 0 || s.FooterLength > int.MaxValue)
+                throw new OrcFormatException($"ORC stripe {i} ({s.Offset}, index {s.IndexLength}, data {s.DataLength}, footer {s.FooterLength} bytes) lies outside the file's stripes.");
+            if (s.Rows > int.MaxValue) throw new OrcFormatException($"ORC stripe {i} holds {s.Rows} rows: more than 2^31 in one stripe.");
+            rows += s.Rows;
+        }
+        if (footer.Rows is { } total && total != rows)
+            throw new OrcFormatException($"The ORC footer gives {total} rows but its stripes hold {rows}.");
+    }
+
+    /// <summary>Reads exactly <paramref name="length"/> bytes at <paramref name="offset"/> into the start of <paramref name="into"/>.</summary>
+    internal static async ValueTask ReadAsync(IRandomAccess source, long offset, NativeByteBuffer into, int length, bool useAsync, CancellationToken ct)
+    {
+        into.EnsureCapacity(length);
+        int read = useAsync ? await source.ReadAtAsync(offset, into.Memory[..length], ct).ConfigureAwait(false) : source.ReadAt(offset, into.Span[..length]);
+        if (read != length) throw new OrcFormatException($"The ORC data ended early: {read} of {length} bytes at offset {offset}.");
+    }
+}
