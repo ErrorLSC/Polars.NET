@@ -31,11 +31,15 @@ public class IcebergCompatTests
     };
 
     [Fact]
-    public void ACatalogManagedTable_WithUniformIceberg_IsNotWritten()
+    public void ACatalogManagedTable_WithUniformIcebergV2_IsNotWritten_ButV3Is()
     {
         var e = Assert.Throws<DeltaException>(() =>
             TableFeatures.EnsureWritable(Protocol("icebergCompatV2", "catalogManaged"), Metadata(UniformV2)));
         Assert.Contains("managed by its catalog", e.Message);
+        Assert.Contains("IcebergCompatV3 only", e.Message);
+        // V3: the kernel converts its Iceberg metadata with each catalog commit.
+        TableFeatures.EnsureWritable(Protocol("icebergCompatV3", "catalogManaged"),
+            Metadata(new() { ["delta.enableIcebergCompatV3"] = "true", ["delta.universalFormat.enabledFormats"] = "iceberg" }));
         // Without UniForm Iceberg (compat alone) it is written, and so is a table no catalog manages.
         TableFeatures.EnsureWritable(Protocol("icebergCompatV2", "catalogManaged"), Metadata(new() { ["delta.enableIcebergCompatV2"] = "true" }));
         TableFeatures.EnsureWritable(Protocol("icebergCompatV2"), Metadata(UniformV2));

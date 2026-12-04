@@ -4,6 +4,8 @@ using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Engine;
 
+using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
+
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
 /// <summary>
@@ -262,11 +264,11 @@ public sealed class Transaction
             };
             if (_protocol is not null) actions.Add(_protocol);
             if (_metadata is not null) actions.Add(_metadata);
+            long? mark = _rowIdHighWaterMark;
             if (rowTracking)
             {
                 // Row ids and default commit versions depend on the version this attempt commits and on the ids
                 // concurrent commits assigned: given afresh each attempt.
-                long? mark = _rowIdHighWaterMark;
                 var (tracked, assigned) = RowTracking.AssignFresh(_actions, ref mark, version);
                 actions.AddRange(tracked);
                 if (assigned && mark is long newMark) actions.Add(RowTracking.DomainFor(newMark));
@@ -277,11 +279,29 @@ public sealed class Transaction
             }
 
             byte[] content = ActionWriter.WriteCommit(actions);
-            cancellationToken.ThrowIfCancellationRequested();
-            // From here an attempt runs uncancelled: a commit whose request is on its way either lands or does not.
-            if (catalog is null
+            // A table with UniForm Iceberg whose catalog keeps its Iceberg metadata: this attempt converted first, as
+            // Delta Spark does (the catalog takes no commit of such a table without it).
+            UniformConversion.Result? uniform = catalog is not null && IcebergCompat.UniformIceberg(metadata.Configuration)
+                ? await ConvertForCatalogAsync(version, actions, metadata, mark, inCommitTimestamp!.Value, async, cancellationToken).ConfigureAwait(false)
+                : null;
+            bool committed;
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                // From here an attempt runs uncancelled: a commit whose request is on its way either lands or does not.
+                committed = catalog is null
                     ? await _fileSystem.TryCreateAsync(LogFile.CommitPath(version), content, async, CancellationToken.None).ConfigureAwait(false)
-                    : await TryCommitThroughCatalogAsync(catalog, version, content, inCommitTimestamp!.Value, async).ConfigureAwait(false))
+                    : await TryCommitThroughCatalogAsync(catalog, version, content, inCommitTimestamp!.Value, uniform?.Metadata, async).ConfigureAwait(false);
+            }
+            catch (Exception e) when (uniform is not null && e is not CatalogCommitOutcomeUnknownException)
+            {
+                // The commit did not happen: its Iceberg metadata is nobody's. (When whether it happened is not known,
+                // the catalog may point at it: it stays.)
+                await UniformConversion.DeleteAsync(_fileSystem, uniform, async).ConfigureAwait(false);
+                throw;
+            }
+            if (!committed && uniform is not null) await UniformConversion.DeleteAsync(_fileSystem, uniform, async).ConfigureAwait(false);
+            if (committed)
             {
                 // As Delta Spark lays out a new catalog-managed table: writers whose storage needs the directory to
                 // exist (Hadoop's local file system) stage their commits there.
@@ -331,7 +351,8 @@ public sealed class Transaction
     /// the catalog ratify it, then publishes it. False when another writer's commit took the version. Not cancelled:
     /// it is the commit itself.
     /// </summary>
-    private async ValueTask<bool> TryCommitThroughCatalogAsync(ICatalogCommitter catalog, long version, byte[] content, long inCommitTimestamp, bool async)
+    private async ValueTask<bool> TryCommitThroughCatalogAsync(ICatalogCommitter catalog, long version, byte[] content, long inCommitTimestamp,
+        UniformIcebergMetadata? uniform, bool async)
     {
         CancellationToken none = CancellationToken.None;
         long published = await PublishRatifiedBeforeAsync(version, async).ConfigureAwait(false);
@@ -343,12 +364,55 @@ public sealed class Transaction
             .Where(f => f.Path == staged).Select(f => f.LastModified).DefaultIfEmpty(DateTimeOffset.UtcNow).First();
         var commit = new CatalogCommit(
             version, name, content.Length, written, inCommitTimestamp, published, _read!.Protocol, _read.Metadata,
-            _protocol, _metadata, [.. _actions.OfType<DomainMetadataAction>()]);
+            _protocol, _metadata, [.. _actions.OfType<DomainMetadataAction>()], uniform);
         if (await catalog.RatifyAsync(commit, async, none).ConfigureAwait(false) == CatalogCommitOutcome.Conflict) return false;
 
         // Ratified: the version is this commit's whatever happens next. A later writer publishes it if this one cannot.
         await TryPublishAsync(version, content, async).ConfigureAwait(false);
         return true;
+    }
+
+    /// <summary>
+    /// The Iceberg metadata of this attempt's commit (of <paramref name="version"/>), converted onto the metadata the
+    /// catalog last recorded, as Delta Spark converts a commit of a table with UniForm Iceberg before its catalog commit.
+    /// </summary>
+    private async ValueTask<UniformConversion.Result> ConvertForCatalogAsync(long version, List<DeltaAction> actions, MetadataAction metadata,
+        long? highWaterMark, long timestamp, bool async, CancellationToken cancellationToken)
+    {
+        string location = _catalogLog?.Location ?? throw new DeltaException(
+            "The table has UniForm Iceberg on, but its catalog does not give the table's location, which the Iceberg metadata names.");
+        return await UniformConversion.ConvertAsync(
+            _fileSystem, location, _catalogLog.Uniform, new UniformConversion.Commit(version, actions), metadata, highWaterMark, timestamp,
+            ReadCommitAsync, (a, ct) => LiveFilesAsync(version, actions, a, ct), async, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The table's live files with this attempt's commit (of <paramref name="version"/>): those read, then the commits
+    /// of other writers since, then this one's; null when one of those commits cannot be read.
+    /// </summary>
+    private async ValueTask<IReadOnlyList<AddAction>?> LiveFilesAsync(long version, List<DeltaAction> actions, bool async, CancellationToken cancellationToken)
+    {
+        Dictionary<string, AddAction> live = new(StringComparer.Ordinal);
+        foreach (AddAction file in _read?.Files ?? []) live[file.DecodedPath] = file;
+        for (long v = ReadVersion + 1; v < version; v++)
+        {
+            if (await ReadCommitAsync(v, async, cancellationToken).ConfigureAwait(false) is not { } winner) return null;
+            Apply(winner);
+        }
+        Apply(actions);
+        return [.. live.Values];
+
+        void Apply(List<DeltaAction> commit)
+        {
+            foreach (DeltaAction action in commit)
+            {
+                switch (action)
+                {
+                    case AddAction add: live[add.DecodedPath] = add; break;
+                    case RemoveAction remove: live.Remove(Uri.UnescapeDataString(remove.Path)); break;
+                }
+            }
+        }
     }
 
     /// <summary>

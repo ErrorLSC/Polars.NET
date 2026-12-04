@@ -1,0 +1,98 @@
+using System.Buffers.Binary;
+using Kaminari.Seseragi.Lakehouse.Delta.Actions;
+using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+
+namespace Seseragi.Lakehouse.Tests;
+
+/// <summary>
+/// Pieces of the Delta-to-Iceberg conversion (UniForm) against what Delta Spark 4.4's converter writes: the name
+/// mapping text and Hadoop's path forms. The expected texts are copied from Spark's own metadata (probe, 2026-12-04).
+/// </summary>
+public class UniformTests
+{
+    [Fact]
+    public void TheNameMapping_IsTheTextDeltaSparksConverterStores()
+    {
+        // Spark's table: id INT, s STRING, d DATE, arr ARRAY<INT>, m MAP<STRING, INT>, p STRING, n (added) BIGINT.
+        var schema = new IcebergSchema(0, new IcebergStruct(
+        [
+            new IcebergField(1, "id", false, IcebergPrimitive.Int),
+            new IcebergField(2, "s", false, IcebergPrimitive.String),
+            new IcebergField(3, "d", false, IcebergPrimitive.Date),
+            new IcebergField(4, "arr", false, new IcebergList(7, false, IcebergPrimitive.Int)),
+            new IcebergField(5, "m", false, new IcebergMap(8, IcebergPrimitive.String, 9, false, IcebergPrimitive.Int)),
+            new IcebergField(6, "p", false, IcebergPrimitive.String),
+            new IcebergField(10, "n", false, IcebergPrimitive.Long),
+        ]), []);
+        const string Spark =
+            "[ {\n  \"field-id\" : 1,\n  \"names\" : [ \"id\" ]\n}, {\n  \"field-id\" : 2,\n  \"names\" : [ \"s\" ]\n}, {\n  \"field-id\" : 3,\n" +
+            "  \"names\" : [ \"d\" ]\n}, {\n  \"field-id\" : 4,\n  \"names\" : [ \"arr\" ],\n  \"fields\" : [ {\n    \"field-id\" : 7,\n" +
+            "    \"names\" : [ \"element\" ]\n  } ]\n}, {\n  \"field-id\" : 5,\n  \"names\" : [ \"m\" ],\n  \"fields\" : [ {\n    \"field-id\" : 8,\n" +
+            "    \"names\" : [ \"key\" ]\n  }, {\n    \"field-id\" : 9,\n    \"names\" : [ \"value\" ]\n  } ]\n}, {\n  \"field-id\" : 6,\n" +
+            "  \"names\" : [ \"p\" ]\n}, {\n  \"field-id\" : 10,\n  \"names\" : [ \"n\" ]\n} ]";
+        Assert.Equal(Spark, UniformSchema.NameMapping(schema));
+    }
+
+    private static string Column(int id, string name, string type) =>
+        $$$"""{"name":"{{{name}}}","type":"{{{type}}}","nullable":true,"metadata":{"delta.columnMapping.id":{{{id}}},"delta.columnMapping.physicalName":"col-{{{id}}}"}}""";
+
+    [Fact]
+    public void Metrics_AreIcebergSingleValues_FromDeltaStatistics()
+    {
+        var metadata = new MetadataAction
+        {
+            Id = "t",
+            SchemaString = $$"""{"type":"struct","fields":[{{Column(1, "i", "integer")}},{{Column(2, "l", "long")}},{{Column(3, "d", "double")}},{{
+                Column(4, "ts", "timestamp")}},{{Column(5, "day", "date")}},{{Column(6, "s", "string")}},{{Column(7, "price", "decimal(10,2)")}}]}""",
+        };
+        var files = new UniformFiles("file:///tmp/t", metadata, new PartitionSpec(0, []));
+        var (nulls, lower, upper) = files.Metrics("""
+            {"numRecords":3,
+             "minValues":{"col-1":-2,"col-2":-5000000000,"col-3":"NaN","col-4":"2024-01-02T03:04:05.123Z","col-5":"2024-01-02","col-6":"ab","col-7":-1.5},
+             "maxValues":{"col-1":7,"col-2":6000000000,"col-3":2.5,"col-4":"2024-01-02T03:04:05.124Z","col-5":"2024-01-03","col-6":"b","col-7":12.25},
+             "nullCount":{"col-1":0,"col-2":1,"col-3":0,"col-4":0,"col-5":0,"col-6":2,"col-7":0}}
+            """);
+        Assert.Equal([(1, 0L), (2, 1L), (3, 0L), (4, 0L), (5, 0L), (6, 2L), (7, 0L)], nulls);
+        long micros = new DateTimeOffset(2024, 1, 2, 3, 4, 5, 123, TimeSpan.Zero).ToUnixTimeMilliseconds() * 1000;
+        int days = new DateOnly(2024, 1, 2).DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
+        // The spec's single-value binaries: little-endian numbers, days, microseconds; UTF-8; big-endian two's complement unscaled decimals.
+        // No NaN bound; a timestamp's upper bound the last microsecond of its millisecond.
+        Assert.Equal(
+            [(1, Le4(-2)), (2, Le8(-5_000_000_000L)), (4, Le8(micros)), (5, Le4(days)), (6, "6162"), (7, "FF6A")],
+            lower.Select(static b => (b.Id, Convert.ToHexString(b.Value))));
+        Assert.Equal(
+            [(1, Le4(7)), (2, Le8(6_000_000_000L)), (3, Le8(BitConverter.DoubleToInt64Bits(2.5))), (4, Le8(micros + 1000 + 999)), (5, Le4(days + 1)),
+             (6, "62"), (7, "04C9")],
+            upper.Select(static b => (b.Id, Convert.ToHexString(b.Value))));
+
+        static string Le4(int v)
+        {
+            Span<byte> b = stackalloc byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(b, v);
+            return Convert.ToHexString(b);
+        }
+
+        static string Le8(long v)
+        {
+            Span<byte> b = stackalloc byte[8];
+            BinaryPrimitives.WriteInt64LittleEndian(b, v);
+            return Convert.ToHexString(b);
+        }
+    }
+
+    [Theory]
+    [InlineData("file:///tmp/t", "file:/tmp/t")]
+    [InlineData("file:/tmp/t/", "file:/tmp/t")]
+    [InlineData("/tmp/a b", "file:/tmp/a b")]
+    [InlineData("s3://bucket/k%20x//y", "s3://bucket/k x/y")]
+    [InlineData("abfss://c@acct.dfs.core.windows.net/t", "abfss://c@acct.dfs.core.windows.net/t")]
+    public void Locations_AreWrittenAsHadoopWritesThem(string location, string hadoop) => Assert.Equal(hadoop, HadoopPaths.Of(location));
+
+    [Theory]
+    [InlineData("file:///tmp/t", "p=y%20z%25/part-0.parquet", "file:/tmp/t/p=y z%/part-0.parquet")]
+    [InlineData("s3://b/t/", "p=a%3Ab/x.parquet", "s3://b/t/p=a:b/x.parquet")]
+    [InlineData("file:///tmp/t", "s3://other/x.parquet", "s3://other/x.parquet")]
+    public void DataFiles_ResolveUnderTheTable_Decoded(string table, string logPath, string hadoop) =>
+        Assert.Equal(hadoop, HadoopPaths.Resolve(table, logPath));
+}

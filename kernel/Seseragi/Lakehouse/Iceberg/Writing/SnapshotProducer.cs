@@ -116,7 +116,7 @@ internal static class SnapshotProducer
                 string location = locations.MetadataFile($"{commitId}-m{ours.Count}.avro");
                 ours.Add(locations.Relative(location));
                 long manifestLength = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), schema, spec,
-                    [.. data.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, change.AddedDataSequenceNumber, null, f))], ManifestContent.Data, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
+                    [.. data.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, change.AddedDataSequenceNumber, null, f, change.KeepsFirstRowIds))], ManifestContent.Data, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
                 // Its sequence numbers are the snapshot's, set at each attempt (its files' data sequence number the change's, when it gives one).
                 addedManifests.Add(new ManifestFile(location, manifestLength, spec.SpecId, ManifestContent.Data, 0, 0, snapshotId,
                     data.Count, 0, 0, data.Sum(static f => f.RecordCount), 0, 0, PartitionSummaries.Of(spec, schema, data), null));
@@ -142,7 +142,9 @@ internal static class SnapshotProducer
                     throw new IcebergException($"The table {name} changed its schema or partitioning while this write ran; write again.");
                 if (now.FormatVersion != m.FormatVersion)
                     throw new IcebergException($"The table {name} was upgraded to format version {now.FormatVersion} while this write ran; write again.");
-                long sequence = now.LastSequenceNumber + 1;
+                long sequence = change.SequenceNumber ?? now.LastSequenceNumber + 1;
+                if (sequence <= now.LastSequenceNumber)
+                    throw new IcebergException($"The snapshot's sequence number {sequence} is not above the table {name}'s last one ({now.LastSequenceNumber}).");
                 Snapshot? parent = Head(now, change.Branch, name);
                 if (parent is not null && parent.ManifestList is null)
                     throw new IcebergException($"The current snapshot of the table {name} lists its manifests inline (format version 1); it cannot be written to.");
@@ -212,6 +214,7 @@ internal static class SnapshotProducer
                     ? new TableChange([.. evolve.Updates, new TableUpdate.AddSnapshot(snapshot), .. change.WapId is null ? [TableChange.Moved(now, change.Branch, snapshotId)] : (TableUpdate[])[]],
                         [.. evolve.Requirements, .. TableChange.RefsAsSeen(now, change.Branch)])
                     : change.WapId is null ? TableChange.Snapshot(snapshot, now, change.Branch) : TableChange.Staged(snapshot, now, change.Branch);
+                if (change.MinNextRowId is long minNextRowId) commit = commit with { Updates = [.. commit.Updates, new TableUpdate.RaiseNextRowId(minNextRowId)] };
                 if (await target.TryCommitAsync(commit, async).ConfigureAwait(false)) return snapshot;
                 // Another writer committed first: this attempt's list and rewritten manifests are not the table's.
                 foreach (string file in attemptFiles) await files.DeleteAsync(file, async, CancellationToken.None).ConfigureAwait(false);
@@ -384,6 +387,22 @@ internal sealed record SnapshotChange
     /// published). Null: the snapshot is committed to <see cref="Branch"/>.
     /// </summary>
     public string? WapId { get; init; }
+
+    /// <summary>
+    /// The snapshot's sequence number (above the table's last one): a Delta table's Iceberg metadata takes the Delta
+    /// version, as Delta's converter does. Null: the table's last one plus one.
+    /// </summary>
+    public long? SequenceNumber { get; init; }
+
+    /// <summary>
+    /// Whether the data files added keep their own first row ids (<see cref="ContentFile.FirstRowId"/>, written in their
+    /// entries) instead of inheriting the manifest's: a Delta table's files keep their Delta row ids. The manifest still
+    /// takes a range of row ids from the snapshot's, as Java's library assigns them.
+    /// </summary>
+    public bool KeepsFirstRowIds { get; init; }
+
+    /// <summary>The least next row id the commit leaves the table (format version 3; a Delta table's row id high water mark plus one). Null: none.</summary>
+    public long? MinNextRowId { get; init; }
 
     /// <summary>Further members of the summary, after its operation (a cherry-pick's <c>source-snapshot-id</c>, <c>published-wap-id</c>).</summary>
     public IReadOnlyList<KeyValuePair<string, string>> SummaryProperties { get; init; } = [];

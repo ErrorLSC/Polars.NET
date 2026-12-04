@@ -138,7 +138,10 @@ internal static class MetadataJson
         }
         // A format version raised (never lowered), and the row ids the snapshot added assigned (v3).
         int? upgrade = updates.OfType<TableUpdate.UpgradeFormatVersion>().Select(static u => (int?)u.FormatVersion).Max();
-        bool lineage = upgrade >= 3 || added?.AddedRows is not null;
+        long? raiseRowId = updates.OfType<TableUpdate.RaiseNextRowId>().Select(static u => (long?)u.NextRowId).Max();
+        long? setSequence = updates.OfType<TableUpdate.SetLastSequenceNumber>().Select(static u => (long?)u.SequenceNumber).Max();
+        bool lineage = upgrade >= 3 || added?.AddedRows is not null || raiseRowId is not null;
+        bool sequence = added is not null || setSequence is not null;
         IReadOnlyList<(string Name, SnapshotRef? Ref)> refChanges = commit.Change.RefChanges;
         SnapshotRef? main = null;
         foreach (var (refName, r) in refChanges)
@@ -178,7 +181,7 @@ internal static class MetadataJson
             string[] orders = addedOrders.Count > 0 ? ["sort-orders", "default-sort-order-id"] : defaultOrder is not null ? ["default-sort-order-id"] : [];
             string[] needed =
             [
-                .. added is null ? (string[])[] : ["last-sequence-number"], "last-updated-ms", .. main is null ? (string[])[] : ["current-snapshot-id"],
+                .. sequence ? (string[])["last-sequence-number"] : [], "last-updated-ms", .. main is null ? (string[])[] : ["current-snapshot-id"],
                 .. lineage ? (string[])["next-row-id"] : [],
                 .. refChanges.Count == 0 ? (string[])[] : ["refs"], .. added is null ? (string[])[] : ["snapshots"],
                 .. main is null ? (string[])[] : ["snapshot-log"], "metadata-log", .. properties.Count > 0 ? (string[])["properties"] : [], .. orders,
@@ -207,11 +210,16 @@ internal static class MetadataJson
                     w.WriteNumber(name, version);
                     return true;
                 case "next-row-id" when lineage:
-                    // Kept when there (an upgrade of a table that has it changes nothing), 0 when the upgrade starts it.
-                    w.WriteNumber(name, (value.HasValue ? JsonFields.Int64(source, value, name) ?? 0 : 0) + (added?.AddedRows ?? 0));
+                    // Kept when there (an upgrade of a table that has it changes nothing), 0 when the upgrade starts it;
+                    // the row ids a snapshot added assigned after it, raised to what the change asks for.
+                    long next = (value.HasValue ? JsonFields.Int64(source, value, name) ?? 0 : 0) + (added?.AddedRows ?? 0);
+                    w.WriteNumber(name, Math.Max(next, raiseRowId ?? next));
                     return true;
-                case "last-sequence-number" when added is not null:
-                    w.WriteNumber(name, added.SequenceNumber);
+                case "last-sequence-number" when sequence:
+                    long last = value.HasValue ? JsonFields.Int64(source, value, name) ?? 0 : 0;
+                    long set = Math.Max(added?.SequenceNumber ?? last, setSequence ?? last);
+                    if (set < last) throw new ArgumentException($"A table's last sequence number is never lowered ({last} to {set}).", nameof(commit));
+                    w.WriteNumber(name, set);
                     return true;
                 case "last-updated-ms":
                     w.WriteNumber(name, commit.UpdatedMs);

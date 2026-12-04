@@ -6,6 +6,7 @@ using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Catalog.Http;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
+using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
 using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Catalog.Unity;
@@ -14,7 +15,10 @@ namespace Kaminari.Seseragi.Lakehouse.Catalog.Unity;
 /// <param name="TableUuid">The table's id in the catalog (also its <c>io.unitycatalog.tableId</c> property).</param>
 /// <param name="LatestVersion">The table's latest version.</param>
 /// <param name="Commits">The ratified commits the catalog holds.</param>
-public sealed record UnityDeltaTable(string TableUuid, long LatestVersion, IReadOnlyList<RatifiedCommit> Commits);
+/// <param name="Location">The table's location (a URI, <c>file:///…</c> for a local one).</param>
+/// <param name="Uniform">The Iceberg metadata the catalog recorded with the table's last converted commit (UniForm Iceberg); null for none.</param>
+public sealed record UnityDeltaTable(string TableUuid, long LatestVersion, IReadOnlyList<RatifiedCommit> Commits, string? Location = null,
+    UniformIcebergMetadata? Uniform = null);
 
 public sealed partial class UnityCatalogClient
 {
@@ -46,9 +50,14 @@ public sealed partial class UnityCatalogClient
     private static string DeltaTablePath(string catalogName, string schemaName, string tableName) =>
         $"/delta/v1/catalogs/{Escape(catalogName)}/schemas/{Escape(schemaName)}/tables/{Escape(tableName)}";
 
-    private static readonly byte[][] DeltaTableNames = JsonFields.Names("metadata", "latest-table-version", "commits");
+    private static readonly byte[][] DeltaTableNames = JsonFields.Names("metadata", "latest-table-version", "commits", "uniform");
 
-    private static readonly byte[][] DeltaMetadataNames = JsonFields.Names("table-uuid");
+    private static readonly byte[][] DeltaMetadataNames = JsonFields.Names("table-uuid", "location");
+
+    private static readonly byte[][] UniformNames = JsonFields.Names("iceberg");
+
+    private static readonly byte[][] UniformIcebergNames = JsonFields.Names(
+        "metadata-location", "converted-delta-version", "converted-delta-timestamp", "base-converted-delta-version");
 
     private static readonly byte[][] CommitNames = JsonFields.Names("version", "file-name", "file-size", "file-modification-timestamp");
 
@@ -67,12 +76,26 @@ public sealed partial class UnityCatalogClient
                 Long(s, c[0], "version"), CatalogJson.Required(s, c[1], "file-name"), Long(s, c[2], "file-size"),
                 DateTimeOffset.FromUnixTimeMilliseconds(Long(s, c[3], "file-modification-timestamp"))));
         }
-        Span<JsonSlot> m = stackalloc JsonSlot[1];
+        Span<JsonSlot> m = stackalloc JsonSlot[DeltaMetadataNames.Length];
         CatalogJson.Fields(s, f[0], DeltaMetadataNames, m);
-        return new UnityDeltaTable(CatalogJson.Required(s, m[0], "table-uuid"), latest, commits);
+        return new UnityDeltaTable(CatalogJson.Required(s, m[0], "table-uuid"), latest, commits, CatalogJson.Str(s, m[1]), Uniform(s, f[3]));
 
         static long Long(ReadOnlySpan<byte> s, JsonSlot slot, string name) =>
             CatalogJson.Long(s, slot) ?? throw new CatalogException($"The catalog response has no '{name}' number.");
+
+        // "uniform": {"iceberg": {"metadata-location", "converted-delta-version", "converted-delta-timestamp", "base-converted-delta-version"}}
+        static UniformIcebergMetadata? Uniform(ReadOnlySpan<byte> s, JsonSlot uniform)
+        {
+            if (!CatalogJson.IsObject(uniform)) return null;
+            Span<JsonSlot> u = stackalloc JsonSlot[UniformNames.Length];
+            CatalogJson.Fields(s, uniform, UniformNames, u);
+            if (!CatalogJson.IsObject(u[0])) return null;
+            Span<JsonSlot> i = stackalloc JsonSlot[UniformIcebergNames.Length];
+            CatalogJson.Fields(s, u[0], UniformIcebergNames, i);
+            return CatalogJson.Str(s, i[0]) is { } location
+                ? new UniformIcebergMetadata(location, Long(s, i[1], "converted-delta-version"), CatalogJson.Long(s, i[2]) ?? 0, CatalogJson.Long(s, i[3]))
+                : null;
+        }
     }
 }
 
@@ -95,7 +118,7 @@ public sealed class UnityCatalogCommitter(UnityCatalogClient client, string cata
     public async ValueTask<CatalogLog> GetLogAsync(bool async, CancellationToken cancellationToken)
     {
         UnityDeltaTable table = await LoadAsync(async, cancellationToken).ConfigureAwait(false);
-        return new CatalogLog(table.LatestVersion, table.Commits);
+        return new CatalogLog(table.LatestVersion, table.Commits, table.Location, table.Uniform);
     }
 
     private async ValueTask<UnityDeltaTable> LoadAsync(bool async, CancellationToken cancellationToken)
@@ -170,6 +193,13 @@ public sealed class UnityCatalogCommitter(UnityCatalogClient client, string cata
             w.WriteNumber("file-size", commit.Size);
             w.WriteNumber("file-modification-timestamp", commit.ModificationTime.ToUnixTimeMilliseconds());
             w.WriteEndObject();
+            if (commit.Uniform is { } uniform)
+            {
+                // As Delta Spark sends it: the catalog requires it of every commit of a table with UniForm Iceberg.
+                w.WriteStartObject("uniform");
+                WriteUniform(w, uniform);
+                w.WriteEndObject();
+            }
             w.WriteEndObject();
 
             if (commit.LatestPublishedVersion >= 0)
@@ -184,6 +214,17 @@ public sealed class UnityCatalogCommitter(UnityCatalogClient client, string cata
             WriteDomainChanges(w, commit.Domains);
             w.WriteEndArray();
         });
+
+    /// <summary>The <c>iceberg</c> member of a <c>uniform</c> object, as Delta Spark writes it.</summary>
+    internal static void WriteUniform(Utf8JsonWriter w, UniformIcebergMetadata uniform)
+    {
+        w.WriteStartObject("iceberg");
+        w.WriteString("metadata-location", uniform.MetadataLocation);
+        w.WriteNumber("converted-delta-version", uniform.ConvertedDeltaVersion);
+        w.WriteNumber("converted-delta-timestamp", uniform.ConvertedDeltaTimestamp);
+        if (uniform.BaseConvertedDeltaVersion is long baseVersion) w.WriteNumber("base-converted-delta-version", baseVersion);
+        w.WriteEndObject();
+    }
 
     private static void WriteMetadataChanges(Utf8JsonWriter w, MetadataAction before, MetadataAction after)
     {

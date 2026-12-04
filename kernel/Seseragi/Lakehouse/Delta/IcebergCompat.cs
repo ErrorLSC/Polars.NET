@@ -255,10 +255,12 @@ public static class IcebergCompat
             throw new DeltaException(
                 "The table uses IcebergCompatV1, which this kernel does not write. Upgrade it to IcebergCompatV2 first " +
                 "(Delta.UpgradeUniform with version 2, as Spark's REORG TABLE … APPLY (UPGRADE UNIFORM(ICEBERG_COMPAT_VERSION = 2))).");
-        if (UniformIceberg(metadata.Configuration) && CatalogManaged.IsCatalogManaged(protocol))
+        // A catalog-managed table's Iceberg metadata is converted with each commit (as Delta Spark does for Unity
+        // Catalog), for IcebergCompatV3 tables: Unity Catalog's managed tables keep deletion vectors, which V2 forbids.
+        if (UniformIceberg(metadata.Configuration) && CatalogManaged.IsCatalogManaged(protocol) && EnabledVersion(metadata.Configuration) < 3)
             throw new DeltaException(
-                "The table is managed by its catalog and has UniForm Iceberg on: this kernel does not write the Iceberg metadata " +
-                "the catalog keeps with each commit yet, so it does not write to such a table. Write it with Spark.");
+                "The table is managed by its catalog and has UniForm Iceberg on with IcebergCompatV2: this kernel converts the " +
+                "Iceberg metadata of catalog-managed tables with IcebergCompatV3 only (create the table with it); write this one with Spark.");
     }
 
     /// <summary>The operation name of the commit that turns a compat version on in an upgrade, as Spark records <c>REORG … UPGRADE UNIFORM</c>'s.</summary>

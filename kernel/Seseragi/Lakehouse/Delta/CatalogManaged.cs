@@ -2,6 +2,7 @@ using System.Buffers;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
+using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Files.IO;
 
@@ -17,7 +18,9 @@ public sealed record RatifiedCommit(long Version, string FileName, long Size, Da
 /// <summary>What the managing catalog says about a table's log.</summary>
 /// <param name="LatestVersion">The table's latest version: published commit files after it are not (yet) the table's.</param>
 /// <param name="Commits">Ratified commits the catalog still holds, published or not, in any order.</param>
-public sealed record CatalogLog(long LatestVersion, IReadOnlyList<RatifiedCommit> Commits);
+/// <param name="Location">The table's location as the catalog gives it (a URI); null when it gives none.</param>
+/// <param name="Uniform">The Iceberg metadata the catalog last recorded for the table (UniForm Iceberg); null for none.</param>
+public sealed record CatalogLog(long LatestVersion, IReadOnlyList<RatifiedCommit> Commits, string? Location = null, UniformIcebergMetadata? Uniform = null);
 
 /// <summary>A commit offered to the managing catalog: written as a staged file, waiting to be ratified.</summary>
 /// <param name="Version">The version it is to become.</param>
@@ -31,10 +34,11 @@ public sealed record CatalogLog(long LatestVersion, IReadOnlyList<RatifiedCommit
 /// <param name="Protocol">The protocol the commit sets; null when it keeps the old one.</param>
 /// <param name="Metadata">The metadata the commit sets; null when it keeps the old one.</param>
 /// <param name="Domains">The domain metadata the commit sets or removes.</param>
+/// <param name="Uniform">The Iceberg metadata converted from the commit (UniForm Iceberg), for the catalog to record with it; null for none.</param>
 public sealed record CatalogCommit(
     long Version, string FileName, long Size, DateTimeOffset ModificationTime, long Timestamp, long LatestPublishedVersion,
     ProtocolAction ReadProtocol, MetadataAction ReadMetadata, ProtocolAction? Protocol, MetadataAction? Metadata,
-    IReadOnlyList<DomainMetadataAction> Domains);
+    IReadOnlyList<DomainMetadataAction> Domains, UniformIcebergMetadata? Uniform = null);
 
 /// <summary>What became of a commit offered to the catalog, when that is known.</summary>
 public enum CatalogCommitOutcome

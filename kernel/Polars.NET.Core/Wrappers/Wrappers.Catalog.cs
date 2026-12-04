@@ -1,5 +1,6 @@
 using Kaminari.Seseragi.Lakehouse.Catalog;
 using Kaminari.Seseragi.Lakehouse.Catalog.Unity;
+using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
@@ -273,6 +274,10 @@ public readonly partial struct PolarsWrapper
             {
                 throw e.Explained($"The catalog table {catalogName}.{schemaName}.{tableName} does not exist, and it could not be created: {e.Message}");
             }
+            if (Kaminari.Seseragi.Lakehouse.Delta.IcebergCompat.UniformIceberg(staged.Configuration))
+                throw new Kaminari.Seseragi.Lakehouse.Delta.DeltaException(
+                    $"The catalog table {catalogName}.{schemaName}.{tableName} would get UniForm Iceberg, which a table gets created without rows " +
+                    "(as Delta Spark's converter takes it): create it (CreateTable), then write to it.");
             await Sink(staged.Staging.Location, staged.Cloud.Keys, staged.Cloud.Values, staged.Configuration, staged.Features).ConfigureAwait(false);
             await RegisterManagedTableAsync(handle, catalogName, schemaName, tableName, staged, async).ConfigureAwait(false);
             return;
@@ -870,7 +875,8 @@ public readonly partial struct PolarsWrapper
     }
 
     /// <summary>
-    /// Registers a staged table with what its version 0 (written at the staged location) holds; not cancelled (version 0
+    /// Registers a staged table with what its version 0 (written at the staged location) holds, and for a table with
+    /// UniForm Iceberg the Iceberg metadata converted from it (as Delta Spark registers one); not cancelled (version 0
     /// is written: the table is the catalog's once registered).
     /// </summary>
     private static async ValueTask RegisterManagedTableAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
@@ -879,14 +885,18 @@ public readonly partial struct PolarsWrapper
         string location = staged.Staging.Location;
         Delta.DeltaKernelCreate.CreatedTable created = await Delta.DeltaKernelCreate.Version0Async(location, staged.Cloud, async, CancellationToken.None)
             .ConfigureAwait(false);
+        Kaminari.Seseragi.Lakehouse.Engine.IWritableFileSystem store = Delta.TableStorage.Open(location, staged.Cloud).Store;
+        UniformConversion.Result? uniform = await UniformConversion.ConvertVersion0Async(store, location, async, CancellationToken.None).ConfigureAwait(false);
         try
         {
             using var request = UnityManagedTables.CreateRequest(
-                tableName, location, created.Metadata, created.Protocol, created.Domains, created.Timestamp);
+                tableName, location, created.Metadata, created.Protocol, created.Domains, created.Timestamp, uniform?.Metadata);
             await handle.Client.CreateDeltaTableCore(catalogName, schemaName, request.WrittenMemory, async, CancellationToken.None).ConfigureAwait(false);
         }
         catch (CatalogException e)
         {
+            // Refused: the Iceberg metadata is nobody's. (Without an answer the catalog may hold it: it stays.)
+            if (uniform is not null && e.StatusCode is not null) await UniformConversion.DeleteAsync(store, uniform, async).ConfigureAwait(false);
             string name = $"{catalogName}.{schemaName}.{tableName}";
             throw e.Explained(e.StatusCode is null
                 ? $"Version 0 of {name} was written at {location}, but whether the catalog registered the table is not known (no answer): {e.Message}"

@@ -15,8 +15,12 @@ using S = Kaminari.Seseragi.Files.Avro.AvroSchema;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
-/// <summary>An entry a manifest is written with: its status, the snapshot that set it, its sequence numbers (null: inherited from the manifest), the file.</summary>
-internal sealed record ManifestEntry(EntryStatus Status, long SnapshotId, long? SequenceNumber, long? FileSequenceNumber, ContentFile File);
+/// <summary>
+/// An entry a manifest is written with: its status, the snapshot that set it, its sequence numbers (null: inherited from
+/// the manifest), the file; <paramref name="ExplicitFirstRowId"/>: a data file added writes its own first row id (a
+/// Delta table's files in its Iceberg metadata keep their Delta row ids) instead of inheriting the manifest's.
+/// </summary>
+internal sealed record ManifestEntry(EntryStatus Status, long SnapshotId, long? SequenceNumber, long? FileSequenceNumber, ContentFile File, bool ExplicitFirstRowId = false);
 
 /// <summary>
 /// Writes manifests and manifest lists of format version 2 or 3 as Iceberg's Java library writes them: the same Avro
@@ -244,8 +248,9 @@ internal static class ManifestWriter
             Int(d[15], file.SortOrderId);
             if (v3)
             {
-                // A data file added inherits its first row id from the manifest (null); one carried on writes its own.
-                Long(d[16], file.Content == FileContent.Data && e.Status != EntryStatus.Added ? file.FirstRowId : null);
+                // A data file added inherits its first row id from the manifest (null), unless it keeps its own; one carried
+                // on writes its own.
+                Long(d[16], file.Content == FileContent.Data && (e.Status != EntryStatus.Added || e.ExplicitFirstRowId) ? file.FirstRowId : null);
                 Text(d[17], file.ReferencedDataFile);
                 Long(d[18], file.ContentOffset);
                 Long(d[19], file.ContentSizeInBytes);

@@ -57,6 +57,20 @@ internal abstract record TableUpdate
     /// </summary>
     public sealed record UpgradeFormatVersion(int FormatVersion) : TableUpdate;
 
+    /// <summary>
+    /// Sets the table's last sequence number without a snapshot (never lowers it): a Delta table's Iceberg metadata takes
+    /// each Delta version as a sequence number, those of Delta commits that add no snapshot too, as Delta's converter does.
+    /// Not a REST update: only for metadata files this kernel writes itself.
+    /// </summary>
+    public sealed record SetLastSequenceNumber(long SequenceNumber) : TableUpdate;
+
+    /// <summary>
+    /// Raises the table's next row id (format version 3) to at least <paramref name="NextRowId"/>, after the row ids a
+    /// snapshot of the same change assigns: a Delta table's Iceberg metadata keeps it above Delta's row id high water
+    /// mark. Not a REST update: only for metadata files this kernel writes itself.
+    /// </summary>
+    public sealed record RaiseNextRowId(long NextRowId) : TableUpdate;
+
     /// <summary>The id that names the schema, spec or sort order added by the same change (the REST spec's <c>-1</c>).</summary>
     public const int LastAdded = -1;
 }

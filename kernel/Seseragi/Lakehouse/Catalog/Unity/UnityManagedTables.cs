@@ -7,6 +7,7 @@ using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Catalog.Http;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
+using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
 
 namespace Kaminari.Seseragi.Lakehouse.Catalog.Unity;
 
@@ -285,11 +286,12 @@ public static class UnityManagedTables
     /// <summary>
     /// The request that creates a table from the version 0 written at <paramref name="location"/>, as Delta Spark sends
     /// it: the columns, partitioning, protocol and properties of that version, the configuration of its clustering and
-    /// row tracking domains, and its in-commit timestamp. In native memory: the caller disposes it.
+    /// row tracking domains, its in-commit timestamp, and (UniForm Iceberg) the Iceberg metadata converted from it. In
+    /// native memory: the caller disposes it.
     /// </summary>
     internal static NativeBufferWriter CreateRequest(
         string tableName, string location, MetadataAction metadata, ProtocolAction protocol,
-        IEnumerable<DomainMetadataAction> domains, long lastCommitTimestamp)
+        IEnumerable<DomainMetadataAction> domains, long lastCommitTimestamp, UniformIcebergMetadata? uniform = null)
     {
         ArgumentNullException.ThrowIfNull(metadata);
         ArgumentNullException.ThrowIfNull(protocol);
@@ -332,6 +334,12 @@ public static class UnityManagedTables
                 w.WriteEndObject();
             }
             w.WriteNumber("last-commit-timestamp-ms", lastCommitTimestamp);
+            if (uniform is not null)
+            {
+                w.WriteStartObject("uniform");
+                UnityCatalogCommitter.WriteUniform(w, uniform);
+                w.WriteEndObject();
+            }
         });
     }
 }
