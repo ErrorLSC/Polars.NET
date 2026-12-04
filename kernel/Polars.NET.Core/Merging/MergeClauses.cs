@@ -40,3 +40,27 @@ internal readonly record struct MergeClause(MergeClauseKind Kind, ExprHandle Con
         foreach (MergeAssignment assignment in Set ?? []) assignment.Value.Dispose();
     }
 }
+
+/// <summary>The source columns a merge's schema evolution takes, as Spark's <c>MERGE WITH SCHEMA EVOLUTION</c> takes them.</summary>
+internal static class MergeEvolution
+{
+    /// <summary>
+    /// Every source column when a clause takes whole rows (an update or insert without assignments); else the source
+    /// columns a matched update's or an insert's assignments name (a clause of rows no source row matches evolves nothing).
+    /// </summary>
+    public static HashSet<string> Columns(IReadOnlyList<MergeClause> clauses, IEnumerable<string> sourceColumns)
+    {
+        HashSet<string> source = new(sourceColumns, StringComparer.Ordinal);
+        if (clauses.Any(static c => c.Set is null && c.Kind is MergeClauseKind.MatchedUpdate or MergeClauseKind.NotMatchedInsert)) return source;
+        HashSet<string> named = new(StringComparer.Ordinal);
+        foreach (MergeClause clause in clauses)
+        {
+            if (clause.Kind is not (MergeClauseKind.MatchedUpdate or MergeClauseKind.NotMatchedInsert)) continue;
+            foreach (MergeAssignment a in clause.Set ?? [])
+            {
+                if (source.Contains(a.Column)) named.Add(a.Column);
+            }
+        }
+        return named;
+    }
+}

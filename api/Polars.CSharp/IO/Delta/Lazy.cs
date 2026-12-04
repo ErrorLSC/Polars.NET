@@ -257,7 +257,7 @@ public partial class LazyFrame : IDisposable
     /// </summary>
     /// <param name="path">The URI to the target Delta Lake table (local or cloud).</param>
     /// <param name="mergeKeys">The column names to join on (must exist in both the Source DataFrame and Target Delta table).</param>
-    /// <param name="canEvolve">If set to true, allows schema evolution (e.g., adding new columns from the Source to the Target). Default is false.</param>
+    /// <param name="canEvolve">Whether the merge evolves the table's schema as Spark's <c>MERGE WITH SCHEMA EVOLUTION</c>: the source's columns a clause takes (every one for a clause of whole rows, an update or insert without assignments; else those a matched update's or an insert's assignments name) are added where the table lacks them, their struct fields merged, and assigned structs may lack fields (written null). Default is false: source columns the table lacks are passed over.</param>
     /// <param name="cloudOptions">Cloud storage credentials and configuration (e.g., AWS S3, Azure Blob).</param>
     /// <returns>A <see cref="DeltaMergeBuilder"/> instance used to chain match conditions, culminating in a call to <c>.Execute()</c>.</returns>
     /// <example>

@@ -108,10 +108,12 @@ public partial class LazyFrame
     /// </summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>
     /// <param name="mergeKeys">The columns that identify a row, present in both this frame and the table.</param>
-    /// <param name="canEvolve">Whether a clause of whole rows (<see cref="IcebergMergeBuilder.WhenMatchedUpdate"/> or
-    /// <see cref="IcebergMergeBuilder.WhenNotMatchedInsert"/> without assignments) adds this frame's columns the table lacks and
-    /// widens those it holds wider values of, in the merge's commit (as Spark's <c>MERGE WITH SCHEMA EVOLUTION</c>); false
-    /// passes over the columns the table lacks.</param>
+    /// <param name="canEvolve">Whether the merge evolves the table's schema (as Spark's <c>MERGE WITH SCHEMA EVOLUTION</c>):
+    /// this frame's columns a clause takes (every one for a clause of whole rows, <see cref="IcebergMergeBuilder.WhenMatchedUpdate"/>
+    /// or <see cref="IcebergMergeBuilder.WhenNotMatchedInsert"/> without assignments; else those a matched update's or an
+    /// insert's assignments name) are added where the table lacks them and widened where they hold wider values, in the
+    /// merge's commit, and assigned structs may lack fields (written with the field's write default, or null); false passes
+    /// over the columns the table lacks.</param>
     /// <param name="branch">The branch whose rows are merged into (null: <c>main</c>): its snapshot read and the new one committed to
     /// it, the table's current snapshot left as it is. Refused for a missing branch and for a tag.</param>
     /// <param name="wapId">The write-audit-publish id the snapshot is staged under instead of being committed to the branch

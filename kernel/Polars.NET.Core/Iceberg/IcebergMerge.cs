@@ -54,9 +54,10 @@ internal static class IcebergMerge
 
     /// <inheritdoc cref="Merge"/>
     /// <remarks>The engine's part (files planned, rows joined, files written) runs as <see cref="EngineWork"/>; the commit is awaited.</remarks>
-    /// <param name="canEvolve">Whether a clause of whole rows (an update or insert without assignments) adds the source's
-    /// columns the table lacks and widens those the source holds wider values of, in the merge's commit (as Spark's
-    /// <c>MERGE WITH SCHEMA EVOLUTION</c>).</param>
+    /// <param name="canEvolve">Whether the source's columns a clause takes (every one for a clause of whole rows, an update
+    /// or insert without assignments; else those a matched update's or an insert's assignments name) are added where the
+    /// table lacks them and widened where the source holds wider values, in the merge's commit, and assigned structs may
+    /// lack fields (as Spark's <c>MERGE WITH SCHEMA EVOLUTION</c>).</param>
     /// <param name="branch">The branch merged into (its snapshot read, the snapshot committed to it).</param>
     /// <param name="wapId">The write-audit-publish id the snapshot is staged under (no ref moved to it; Iceberg.PublishChanges publishes it); null: committed to the branch.</param>
     public static async ValueTask<Snapshot?> MergeAsync(IcebergTableFiles t, ICommitTarget target, DataFrameHandle source, string[] keys,
@@ -66,16 +67,18 @@ internal static class IcebergMerge
         if (clauses.Count == 0) throw new ArgumentException("A merge needs at least one clause.", nameof(clauses));
         string[] sourceColumns = ColumnNames(source);
         bool bySource = clauses.Any(static c => c.Kind is MergeClauseKind.NotMatchedBySourceDelete or MergeClauseKind.NotMatchedBySourceUpdate);
-        bool evolves = canEvolve && clauses.Any(static c => c.Set is null && c.Kind is MergeClauseKind.MatchedUpdate or MergeClauseKind.NotMatchedInsert);
+        // The source columns that evolve the schema (as Spark's MERGE WITH SCHEMA EVOLUTION takes them).
+        HashSet<string> evolving = canEvolve ? MergeEvolution.Columns(clauses, sourceColumns) : [];
         for (int attempt = 1; ; attempt++)
         {
             TableMetadata m = target.Metadata;
             // The schema evolved first (committed with the merge): the table read and the files written by the new one.
             TableChange? evolution = null;
-            if (evolves)
+            if (evolving.Count > 0)
             {
                 IcebergStruct columns;
                 using (SchemaHandle sourceSchema = PolarsWrapper.GetDataFrameSchema(source)) columns = IcebergWriteColumns.Columns(sourceSchema);
+                columns = new IcebergStruct([.. columns.Fields.Where(f => evolving.Contains(f.Name))]);
                 List<TableEdit> edits = WriteEvolution.Edits(m.CurrentSchema, columns, target.Name);
                 evolution = edits.Count == 0 ? null : TableEditor.Apply(m, edits, target.Name);
                 m = evolution?.WithSchema(m) ?? m;
@@ -370,11 +373,12 @@ internal static class IcebergMerge
                 value = PolarsWrapper.IfElse(PolarsWrapper.Eq(PolarsWrapper.Col(ClauseColumn), PolarsWrapper.Lit(i)), own, value);
 
                 // A value of a column holding structs, brought to its fields: with evolution, a whole row's struct lacking
-                // a field keeps an updated row's value of it and gives an inserted row its write default (or null); inside
-                // a list or map (no value of the table row's to keep) its write default (or null) in either.
+                // a field keeps an updated row's value of it and gives an inserted row its write default (or null); an
+                // assigned struct, or one inside a list or map (no value of the table row's to keep), its write default (or
+                // null) in either.
                 ExprHandle Fit(ExprHandle given, MergeStructs.Shape type, string what, bool wholeRows, bool inserted) =>
                     MergeStructs.Fit(given, type, shape!, field.Name, what, wholeRows, canEvolve,
-                        (path, inCollection) => inserted || inCollection ? NestedDefault(field, path, location) : MergeStructs.FieldOf(field.Name, path),
+                        (path, inCollection) => inserted || inCollection || !wholeRows ? NestedDefault(field, path, location) : MergeStructs.FieldOf(field.Name, path),
                         static message => new IcebergException(message));
             }
             columns[f] = PolarsWrapper.Alias(IcebergWriteColumns.CastTo(value, field.Type, field.Name), field.Name);

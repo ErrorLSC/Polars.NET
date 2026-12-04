@@ -6,10 +6,11 @@ namespace Polars.NET.Core.Merging;
 /// <summary>
 /// Struct values a merge writes (a source column, an assignment, a target column read by an older schema) brought to
 /// the table's struct type by field name, as Spark resolves them: the same fields in another order are reordered; a
-/// field the value lacks is refused, unless the merge evolves the schema and takes whole rows, where (as Delta's
-/// <c>MERGE WITH SCHEMA EVOLUTION</c>) an updated row keeps its value of the field and an inserted row gets its
-/// default (or null); a field the table lacks is refused. Structs inside lists and maps alike, but there a field the
-/// value lacks gets its default (or null) in updated rows too: their elements do not correspond to the table row's.
+/// field the value lacks is refused, unless the merge evolves the schema (as Delta's <c>MERGE WITH SCHEMA EVOLUTION</c>):
+/// then a whole row's struct keeps an updated row's value of the field and gives an inserted row its default (or null),
+/// and an assigned struct, or one inside a list or map (whose elements do not correspond to the table row's), gets its
+/// default (or null) in either; a field the table lacks is refused (the evolved schema has those of the source's column
+/// of the column's name).
 /// </summary>
 internal static class MergeStructs
 {
@@ -136,9 +137,9 @@ internal static class MergeStructs
     /// <param name="column">The column, as messages name it.</param>
     /// <param name="what">What the value is, as messages name it ("source column", "assignment").</param>
     /// <param name="wholeRows">Whether the value is the source's column of a clause taking whole rows.</param>
-    /// <param name="evolves">Whether the merge evolves the schema (a whole-row value may then lack fields).</param>
+    /// <param name="evolves">Whether the merge evolves the schema (a value may then lack fields).</param>
     /// <param name="missing">
-    /// The value of a field the value lacks (evolving whole rows only), by its path below the column (the steps
+    /// The value of a field the value lacks (with evolution only), by its path below the column (the steps
     /// <see cref="ElementStep"/>, <see cref="KeyStep"/>, <see cref="ValueStep"/> through lists and maps) and whether it
     /// is inside a list or map (there, a value of the element's own: no column of the table row).
     /// </param>
@@ -154,13 +155,16 @@ internal static class MergeStructs
             {
                 case Difference.Extra:
                     throw error($"The merge's {what} for the column '{column}' has the struct field '{found.Path}', which the table lacks: "
-                                + (wholeRows && !evolves ? "merge with canEvolve to add it, or leave the field out." : "leave the field out."));
-                case Difference.Missing when !(wholeRows && evolves):
+                                + (!evolves
+                                    ? "merge with canEvolve to add it, or leave the field out."
+                                    : $"a merge adds struct fields from the source's column '{column}' only; leave the field out."));
+                case Difference.Missing when !evolves:
                     throw error($"The merge's {what} for the column '{column}' lacks the struct field '{found.Path}' of the table: give the field (null "
-                                + "where it has no value)" + (!wholeRows ? "."
-                                    : found.InCollection
-                                        ? ", or merge with canEvolve, which writes the field's default (or null) inside lists and maps, in updated rows too."
-                                        : ", or merge with canEvolve, which keeps an updated row's value of the field and writes an inserted row's default (or null)."));
+                                + "where it has no value)" + (found.InCollection
+                                    ? ", or merge with canEvolve, which writes the field's default (or null) inside lists and maps, in updated rows too."
+                                    : wholeRows
+                                        ? ", or merge with canEvolve, which keeps an updated row's value of the field and writes an inserted row's default (or null)."
+                                        : ", or merge with canEvolve, which writes the field's default (or null)."));
             }
             return Align(value, given, target, [], inCollection: false, missing);
         }

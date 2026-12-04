@@ -228,6 +228,65 @@ public class SparkMergeClauseTests
         });
     }
 
+    private sealed record Plain(int a, string b);
+
+    private sealed record Other(int a, string b, int c);
+
+    private sealed record SourceRow(long id, Plain st, Other other, int x, string z);
+
+    private sealed record WiderRow(long id, Other st, Other other);
+
+    [SparkFact]
+    [Trait("DeltaKernel", "Spark")]
+    public void Assignments_with_schema_evolution_evolve_and_fill_as_Spark_does()
+    {
+        InRoot(root =>
+        {
+            (string spark, string ours) = Twins(root,
+                "CREATE TABLE {table} (id BIGINT, st STRUCT<a: INT, b: STRING>, v INT) USING delta",
+                "INSERT INTO {table} VALUES (1, named_struct('a', 1, 'b', 'x'), 7), (3, named_struct('a', 3, 'b', 'w'), 9)");
+            const string Using = "MERGE WITH SCHEMA EVOLUTION INTO {table} t USING (SELECT * FROM VALUES (1L, named_struct('a', 10, 'b', 'S'), "
+                                 + "named_struct('a', 11, 'b', 'O', 'c', 12), 100, 'z1'), (2L, named_struct('a', 20, 'b', 'T'), named_struct('a', 21, 'b', 'P', 'c', 22), "
+                                 + "200, 'z2') AS v(id, st, other, x, z)) s ON t.id = s.id ";
+            DataFrame Source() => DataFrame.From<SourceRow>([new(1, new(10, "S"), new(11, "O", 12), 100, "z1"), new(2, new(20, "T"), new(21, "P", 22), 200, "z2")]);
+
+            // Only assignments: no source column they do not name is added.
+            LocalSpark.Run("sql", spark, Using + "WHEN MATCHED THEN UPDATE SET v = s.x");
+            using (DataFrame source = Source()) source.MergeDeltaOrdered(ours, ["id"], canEvolve: true).WhenMatchedUpdate(set: s => s.Set("v", m => m.Source("x"))).Execute();
+            Same("assignments add no other column", spark, ours);
+
+            // An assigned struct lacking a field: null, in every clause.
+            LocalSpark.Run("sql", spark, Using + "WHEN MATCHED THEN UPDATE SET st = named_struct('a', s.x) WHEN NOT MATCHED THEN INSERT (id, st) VALUES (s.id, "
+                                         + "named_struct('a', 5)) WHEN NOT MATCHED BY SOURCE THEN UPDATE SET st = named_struct('a', 99)");
+            using (DataFrame source = Source())
+                source.MergeDeltaOrdered(ours, ["id"], canEvolve: true)
+                    .WhenMatchedUpdate(set: s => s.Set("st", m => Struct(m.Source("x").Alias("a"))))
+                    .WhenNotMatchedInsert(set: s => s.Set("id", m => m.Source("id")).Set("st", Struct(Lit(5).Alias("a"))))
+                    .WhenNotMatchedBySourceUpdate(s => s.Set("st", Struct(Lit(99).Alias("a"))))
+                    .Execute();
+            Same("assigned structs lacking a field", spark, ours);
+
+            // A column the assignment names: added in the source column's type, the value cast to it.
+            LocalSpark.Run("sql", spark, Using + "WHEN MATCHED THEN UPDATE SET z = s.x");
+            using (DataFrame source = Source()) source.MergeDeltaOrdered(ours, ["id"], canEvolve: true).WhenMatchedUpdate(set: s => s.Set("z", m => m.Source("x"))).Execute();
+            Same("a named source column added", spark, ours);
+
+            // A struct of another source column adds none of its fields: refused by both; with INSERT * evolving st (the
+            // source's st has the field), taken.
+            Assert.Contains("DELTA_UPDATE_SCHEMA_MISMATCH_EXPRESSION", Assert.ThrowsAny<Exception>(() =>
+                LocalSpark.Run("sql", spark, Using + "WHEN MATCHED THEN UPDATE SET st = s.other")).Message);
+            using (DataFrame source = Source())
+                Assert.Contains("adds struct fields from the source's column 'st' only", Assert.Throws<DeltaException>(() =>
+                    source.MergeDeltaOrdered(ours, ["id"], canEvolve: true).WhenMatchedUpdate(set: s => s.Set("st", m => m.Source("other"))).Execute()).Message);
+            LocalSpark.Run("sql", spark, "MERGE WITH SCHEMA EVOLUTION INTO {table} t USING (SELECT * FROM VALUES (1L, named_struct('a', 13, 'b', 'Q', 'c', 14), "
+                                         + "named_struct('a', 11, 'b', 'O', 'c', 12)), (4L, named_struct('a', 40, 'b', 'R', 'c', 41), named_struct('a', 42, 'b', 'U', 'c', 43)) "
+                                         + "AS v(id, st, other)) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET st = s.other WHEN NOT MATCHED THEN INSERT *");
+            using (DataFrame source = DataFrame.From<WiderRow>([new(1, new(13, "Q", 14), new(11, "O", 12)), new(4, new(40, "R", 41), new(42, "U", 43))]))
+                source.MergeDeltaOrdered(ours, ["id"], canEvolve: true).WhenMatchedUpdate(set: s => s.Set("st", m => m.Source("other"))).WhenNotMatchedInsert().Execute();
+            Same("a struct of another column with INSERT *", spark, ours);
+        });
+    }
+
     [SparkFact]
     [Trait("DeltaKernel", "Spark")]
     public void Generated_columns_are_computed_and_checked_as_Spark_does()

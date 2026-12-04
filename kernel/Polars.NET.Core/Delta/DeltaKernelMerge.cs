@@ -49,7 +49,11 @@ internal static class DeltaKernelMerge
     /// <param name="source">The source rows; consumed.</param>
     /// <param name="keys">The merge keys: columns of both, equal for a match.</param>
     /// <param name="clauses">The clauses in order; consumed. None: update matched rows and insert the others.</param>
-    /// <param name="canEvolve">Add source columns the table lacks to its schema, instead of failing.</param>
+    /// <param name="canEvolve">
+    /// Evolve the schema by the source's columns a clause takes (every one for a clause of whole rows; else those a matched
+    /// update's or an insert's assignments name): add those the table lacks, merge their struct fields, widen types; and
+    /// let assigned structs lack fields (null), as Spark's <c>MERGE WITH SCHEMA EVOLUTION</c>.
+    /// </param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
     public static DeltaMergeResult Merge(
         string tablePath, LazyFrameHandle source, string[] keys, IReadOnlyList<MergeClause> clauses, bool canEvolve = false,
@@ -108,8 +112,21 @@ internal static class DeltaKernelMerge
                 using DataFrameHandle sourceRows = PolarsWrapper.LazyCollect(source, PlEngine.Auto);
                 source = null!;
                 StructType sourceSchema = DeltaKernelWrite.WithTableMaps(DeltaKernelWrite.SchemaOf(sourceRows), snapshot.Schema);
-                // Without evolution, source columns the table lacks are only read (Spark passes them over too).
-                StructType written = canEvolve ? sourceSchema : new StructType([.. sourceSchema.Fields.Where(f => snapshot.Schema.Field(f.Name) is not null)]);
+                // Without evolution, source columns the table lacks are only read (Spark passes them over too). With it, the
+                // source columns a clause takes (every one for a clause of whole rows, else those its assignments name: as
+                // Spark's MERGE WITH SCHEMA EVOLUTION) evolve the schema; the table's other columns are written in its types.
+                StructType written;
+                if (canEvolve)
+                {
+                    HashSet<string> evolving = MergeEvolution.Columns(clauses, sourceSchema.Fields.Select(static f => f.Name));
+                    written = new StructType([.. sourceSchema.Fields
+                        .Where(f => evolving.Contains(f.Name) || snapshot.Schema.Field(f.Name) is not null)
+                        .Select(f => evolving.Contains(f.Name) ? f : new StructField { Name = f.Name, Type = snapshot.Schema.Field(f.Name)!.Type, Nullable = true })]);
+                }
+                else
+                {
+                    written = new StructType([.. sourceSchema.Fields.Where(f => snapshot.Schema.Field(f.Name) is not null)]);
+                }
                 StructType schema = Evolve(snapshot, written, keys, canEvolve, out MetadataAction? newMetadata);
                 Check(schema, clauses);
 
@@ -692,11 +709,11 @@ internal static class DeltaKernelMerge
                 value = PolarsWrapper.IfElse(PolarsWrapper.Eq(PolarsWrapper.Col(ClauseColumn), PolarsWrapper.Lit(i)), own, value);
 
                 // A value of a column holding structs, brought to its fields: with evolution, a whole row's struct lacking a
-                // field keeps an updated row's value of it and gives an inserted row null; inside a list or map null in either
-                // (Delta's MERGE WITH SCHEMA EVOLUTION).
+                // field keeps an updated row's value of it and gives an inserted row null; an assigned struct, or one inside a
+                // list or map, null in either (Delta's MERGE WITH SCHEMA EVOLUTION).
                 ExprHandle Fit(ExprHandle given, MergeStructs.Shape type, string what, bool wholeRows, bool inserted) =>
                     MergeStructs.Fit(given, type, shape!, field.Name, what, wholeRows, canEvolve,
-                        (path, inCollection) => inserted || inCollection ? PolarsWrapper.LitNull() : MergeStructs.FieldOf(field.Name, path),
+                        (path, inCollection) => inserted || inCollection || !wholeRows ? PolarsWrapper.LitNull() : MergeStructs.FieldOf(field.Name, path),
                         static message => new DeltaException(message));
             }
             using DataTypeHandle type = DeltaKernelScan.EngineType(field.Type);

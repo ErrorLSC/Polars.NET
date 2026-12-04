@@ -100,6 +100,19 @@ public class MergeStructFieldTests
         }
 
         public abstract void Merge(string table, DataFrame source, bool canEvolve, bool assign = false, string column = "st");
+
+        /// <summary>A merge of the given clauses' assignments: matched rows updated, others inserted, target rows no source row matches updated.</summary>
+        public abstract void MergeSets(string table, DataFrame source, bool canEvolve, Action<MergeSetterBuilder> update = null, Action<MergeSetterBuilder> insert = null,
+            Action<MergeSetterBuilder> bySource = null);
+
+        /// <summary>A merge that only deletes the matched rows.</summary>
+        public abstract void MergeDelete(string table, DataFrame source, bool canEvolve);
+
+        public string[] Columns(string table)
+        {
+            using DataFrame read = Read(table);
+            return [.. read.Columns];
+        }
         public abstract Type Refusal { get; }
         public abstract string InsertedB { get; }
 
@@ -150,6 +163,19 @@ public class MergeStructFieldTests
             (assign ? merge.WhenMatchedUpdate(set: s => s.Set(column, m => m.Source(column))) : merge.WhenMatchedUpdate().WhenNotMatchedInsert()).Execute();
         }
 
+        public override void MergeSets(string table, DataFrame source, bool canEvolve, Action<MergeSetterBuilder> update = null, Action<MergeSetterBuilder> insert = null,
+            Action<MergeSetterBuilder> bySource = null)
+        {
+            var merge = source.MergeIceberg(table, ["id"], canEvolve: canEvolve);
+            if (update is not null) merge = merge.WhenMatchedUpdate(set: update);
+            if (insert is not null) merge = merge.WhenNotMatchedInsert(set: insert);
+            if (bySource is not null) merge = merge.WhenNotMatchedBySourceUpdate(bySource);
+            merge.Execute();
+        }
+
+        public override void MergeDelete(string table, DataFrame source, bool canEvolve) =>
+            source.MergeIceberg(table, ["id"], canEvolve: canEvolve).WhenMatchedDelete().Execute();
+
         public override Type Refusal => typeof(IcebergException);
         public override string InsertedB => "\"dd\"";
         public override string MissingQ => "7";
@@ -179,6 +205,19 @@ public class MergeStructFieldTests
             (assign ? merge.WhenMatchedUpdate(set: s => s.Set(column, m => m.Source(column))) : merge.WhenMatchedUpdate().WhenNotMatchedInsert()).Execute();
         }
 
+        public override void MergeSets(string table, DataFrame source, bool canEvolve, Action<MergeSetterBuilder> update = null, Action<MergeSetterBuilder> insert = null,
+            Action<MergeSetterBuilder> bySource = null)
+        {
+            var merge = source.MergeDeltaOrdered(table, ["id"], canEvolve: canEvolve);
+            if (update is not null) merge = merge.WhenMatchedUpdate(set: update);
+            if (insert is not null) merge = merge.WhenNotMatchedInsert(set: insert);
+            if (bySource is not null) merge = merge.WhenNotMatchedBySourceUpdate(bySource);
+            merge.Execute();
+        }
+
+        public override void MergeDelete(string table, DataFrame source, bool canEvolve) =>
+            source.MergeDeltaOrdered(table, ["id"], canEvolve: canEvolve).WhenMatchedDelete().Execute();
+
         public override Type Refusal => typeof(DeltaException);
         public override string InsertedB => "null";
         public override string MissingQ => "null";
@@ -207,8 +246,9 @@ public class MergeStructFieldTests
         Exception lacking = Assert.Throws(format.Refusal, () => format.Merge(table, [new SourceA(1, new(10))], canEvolve: false));
         Assert.Equal("The merge's source column for the column 'st' lacks the struct field 'st.b' of the table: give the field (null where it has no value), "
                      + "or merge with canEvolve, which keeps an updated row's value of the field and writes an inserted row's default (or null).", lacking.Message);
-        Exception assigned = Assert.Throws(format.Refusal, () => format.Merge(table, [new SourceA(1, new(10))], canEvolve: true, assign: true));
-        Assert.Equal("The merge's assignment for the column 'st' lacks the struct field 'st.b' of the table: give the field (null where it has no value).", assigned.Message);
+        Exception assigned = Assert.Throws(format.Refusal, () => format.Merge(table, [new SourceA(1, new(10))], canEvolve: false, assign: true));
+        Assert.Equal("The merge's assignment for the column 'st' lacks the struct field 'st.b' of the table: give the field (null where it has no value), "
+                     + "or merge with canEvolve, which writes the field's default (or null).", assigned.Message);
         Exception wider = Assert.Throws(format.Refusal, () => format.Merge(table, [new SourceWider(1, new(10, "y", "w"))], canEvolve: false));
         // Delta refuses it by its schema check (as its writes do), naming the field too.
         Assert.Equal(format is DeltaFormat
@@ -272,9 +312,9 @@ public class MergeStructFieldTests
         Exception inMap = Assert.Throws(format.Refusal, () => format.Merge<SourceMap>(map, [new(1, new() { ["k"] = new(5) })], canEvolve: false, column: "m"));
         Assert.Equal("The merge's source column for the column 'm' lacks the struct field 'm.value.q' of the table: give the field (null where it has no value), "
                      + "or merge with canEvolve, which writes the field's default (or null) inside lists and maps, in updated rows too.", inMap.Message);
-        Exception assigned = Assert.Throws(format.Refusal, () => format.Merge<SourceList>(list, [new(1, [new(5)])], canEvolve: true, assign: true, column: "l"));
-        Assert.Equal("The merge's assignment for the column 'l' lacks the struct field 'l[].q' of the table: give the field (null where it has no value).",
-            assigned.Message);
+        Exception assigned = Assert.Throws(format.Refusal, () => format.Merge<SourceList>(list, [new(1, [new(5)])], canEvolve: false, assign: true, column: "l"));
+        Assert.Equal("The merge's assignment for the column 'l' lacks the struct field 'l[].q' of the table: give the field (null where it has no value), "
+                     + "or merge with canEvolve, which writes the field's default (or null) inside lists and maps, in updated rows too.", assigned.Message);
         Exception wider = Assert.Throws(format.Refusal, () => format.Merge<SourceListWider>(list, [new(1, [new(5, 6, 7)])], canEvolve: false, column: "l"));
         Assert.Equal(format is DeltaFormat
                 ? "Schema mismatch: the source has columns the table does not: l.element.r. Allow schema evolution to add them."
@@ -386,22 +426,85 @@ public class MergeStructFieldTests
         Assert.Equal("""{"id":3,"m":[{"key":{"x":50,"y":null},"value":10}]}""", lacking[2]);
     }
 
+    private sealed record SourceRow(long id, Inner st, Wider other, long x, string z);
+
     [Theory]
     [MemberData(nameof(Formats))]
-    public void With_evolution_an_assignment_of_a_struct_with_a_field_the_table_lacks_adds_it_on_Delta_and_is_refused_on_Iceberg(Format format)
+    public void With_evolution_an_assigned_struct_lacking_a_field_gets_its_default_in_every_clause(Format format)
     {
-        // Delta evolves by the whole source (as Delta Spark's MERGE WITH SCHEMA EVOLUTION adds it); Iceberg by clauses of whole rows only.
+        // As Delta Spark's MERGE WITH SCHEMA EVOLUTION: an assignment gives the whole struct, so an updated row keeps nothing of its own.
+        using var dir = new TempDirectory("merge-struct-");
+        string table = Path.Combine(dir.Path, "t");
+        format.Create<Row>(table, [new(1, new(1, "x")), new(3, new(3, "w"))]);
+        format.SetDefault(table, "st.b", "dd");
+        using DataFrame source = DataFrame.From<SourceA>([new(1, new(10)), new(2, new(20))]);
+        format.MergeSets(table, source, canEvolve: true,
+            update: static s => s.Set("st", m => m.Source("st")),
+            insert: static s => s.Set("id", m => m.Source("id")).Set("st", m => m.Source("st")),
+            bySource: static s => s.Set("st", Struct(Lit(99).Alias("a"))));
+        string b = format.InsertedB;
+        Assert.Equal(
+            [$$$"""{"id":1,"st":{"a":10,"b":{{{b}}}}}""", $$$"""{"id":2,"st":{"a":20,"b":{{{b}}}}}""", $$$"""{"id":3,"st":{"a":99,"b":{{{b}}}}}"""],
+            format.Rows(table));
+    }
+
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void With_evolution_the_source_columns_assignments_name_evolve_the_schema_and_no_others(Format format)
+    {
+        // As Delta Spark's MERGE WITH SCHEMA EVOLUTION: without a clause of whole rows only the source columns an update's or
+        // an insert's assignments name are added (or their struct fields merged).
         using var dir = new TempDirectory("merge-struct-");
         string table = format.Make(dir.Path);
-        if (format is IcebergFormat)
-        {
-            Exception refused = Assert.Throws(format.Refusal, () => format.Merge(table, [new SourceWider(1, new(10, "y", "w"))], canEvolve: true, assign: true));
-            Assert.Equal("The merge's assignment for the column 'st' has the struct field 'st.c', which the table lacks: leave the field out.", refused.Message);
-            Assert.Equal(["""{"id":1,"st":{"a":1,"b":"x"}}"""], format.Rows(table));
-            return;
-        }
-        format.Merge(table, [new SourceWider(1, new(10, "y", "w"))], canEvolve: true, assign: true);
-        Assert.Equal(["""{"id":1,"st":{"a":10,"b":"y","c":"w"}}"""], format.Rows(table));
+        using DataFrame source = DataFrame.From<SourceRow>([new(1, new(10, "S"), new(11, "O", "c1"), 100, "z1"), new(2, new(20, "T"), new(21, "P", "c2"), 200, "z2")]);
+        format.MergeSets(table, source, canEvolve: true, update: static s => s.Set("st", m => m.Source("st")));
+        Assert.Equal(["id", "st"], format.Columns(table));
+
+        format.MergeSets(table, source, canEvolve: true, update: static s => s.Set("z", m => m.Source("z")));
+        Assert.Equal(["id", "st", "z"], format.Columns(table));
+        Assert.Equal(["""{"id":1,"st":{"a":10,"b":"S"},"z":"z1"}"""], format.Rows(table));
+
+        // A value of another column is cast to the type of the source's column of the column's name.
+        format.MergeSets(table, source, canEvolve: true, update: static s => s.Set("z", m => m.Source("x")));
+        Assert.Equal(["""{"id":1,"st":{"a":10,"b":"S"},"z":"100"}"""], format.Rows(table));
+
+        // Rows no source row matches add no column; a struct of another source column adds none of its fields.
+        Exception bySource = Assert.Throws(format.Refusal, () => format.MergeSets(table, source, canEvolve: true, bySource: static s => s.Set("x", Lit(5L))));
+        Assert.Contains("has no column 'x' to set", bySource.Message);
+        Exception other = Assert.Throws(format.Refusal, () => format.MergeSets(table, source, canEvolve: true, update: static s => s.Set("st", m => m.Source("other"))));
+        Assert.Equal("The merge's assignment for the column 'st' has the struct field 'st.c', which the table lacks: a merge adds struct fields from the source's "
+                     + "column 'st' only; leave the field out.", other.Message);
+
+        // The source's column of the column's name: its fields are added (null in the other rows).
+        using DataFrame wider = DataFrame.From<SourceWider>([new(1, new(12, "U", "c3")), new(2, new(22, "V", "c4"))]);
+        format.MergeSets(table, wider, canEvolve: true, insert: static s => s.Set("id", m => m.Source("id")).Set("st", m => m.Source("st")));
+        Assert.Equal(["""{"id":1,"st":{"a":10,"b":"S","c":null},"z":"100"}""", """{"id":2,"st":{"a":22,"b":"V","c":"c4"},"z":null}"""], format.Rows(table));
+    }
+
+    private sealed record SourceWiderZ(long id, Wider st, string z);
+
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void With_evolution_a_merge_that_only_deletes_adds_no_column(Format format)
+    {
+        // As Spark's MERGE WITH SCHEMA EVOLUTION: only clauses of whole rows and assignments evolve the schema.
+        using var dir = new TempDirectory("merge-struct-");
+        string table = format.Make(dir.Path);
+        using DataFrame source = DataFrame.From<SourceWiderZ>([new(1, new(13, "Q", "c0"), "z0")]);
+        format.MergeDelete(table, source, canEvolve: true);
+        Assert.Equal(["id", "st"], format.Columns(table));
+        Assert.Empty(format.Rows(table));
+    }
+
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void With_evolution_a_source_column_no_clause_takes_does_not_evolve_even_when_its_struct_has_more_fields(Format format)
+    {
+        using var dir = new TempDirectory("merge-struct-");
+        string table = format.Make(dir.Path);
+        using DataFrame source = DataFrame.From<SourceWiderZ>([new(1, new(13, "Q", "c0"), "z0")]);
+        format.MergeSets(table, source, canEvolve: true, update: static s => s.Set("z", m => m.Source("z")));
+        Assert.Equal(["""{"id":1,"st":{"a":1,"b":"x"},"z":"z0"}"""], format.Rows(table));
     }
 
     /// <summary>An Iceberg table at <c>dir/name</c> (format version 2, no rows) of the columns <c>id</c> (long) and <paramref name="column"/> (field id 2).</summary>

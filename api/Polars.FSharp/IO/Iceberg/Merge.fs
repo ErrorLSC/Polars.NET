@@ -94,8 +94,10 @@ module IcebergMergeExtensions =
         /// </summary>
         /// <param name="location">The table's directory (a local path or a cloud URL).</param>
         /// <param name="mergeKeys">The columns that identify a row, present in both these rows and the table.</param>
-        /// <param name="canEvolve">Whether a clause of whole rows (an update or insert without assignments) adds the source's columns the
-        /// table lacks and widens those it holds wider values of, in the merge's commit (as Spark's MERGE WITH SCHEMA EVOLUTION).</param>
+        /// <param name="canEvolve">Whether the merge evolves the table's schema (as Spark's MERGE WITH SCHEMA EVOLUTION): the source's
+        /// columns a clause takes (every one for a clause of whole rows, an update or insert without assignments; else those a matched
+        /// update's or an insert's assignments name) are added where the table lacks them and widened where they hold wider values,
+        /// in the merge's commit, and assigned structs may lack fields (written with the field's write default, or null).</param>
         /// <param name="branch">The branch merged into (main when omitted): its snapshot read and the new one committed to it.</param>
         /// <param name="wapId">Stages the snapshot under this write-audit-publish id instead of committing it to the branch (Spark's spark.wap.id):
         /// no branch moves to it until Iceberg.PublishChanges publishes it; an id is used once. Omitted: committed to the branch.</param>

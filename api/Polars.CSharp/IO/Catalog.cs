@@ -961,7 +961,7 @@ public class UnityCatalog(string workspaceUrl, string bearerToken) : IDisposable
     /// <param name="tableName">The target Delta table name registered in the catalog.</param>
     /// <param name="sourceData">A <see cref="LazyFrame"/> containing the data to be merged into the target table.</param>
     /// <param name="mergeKeys">An array of column names used as join keys to match source rows with target rows.</param>
-    /// <param name="canEvolve">If true, enables Schema Evolution, allowing the target table's schema to be updated if the source contains new columns.</param>
+    /// <param name="canEvolve">Whether the merge evolves the table's schema as Spark's <c>MERGE WITH SCHEMA EVOLUTION</c>: the source's columns a clause takes (every one for a clause of whole rows, an update or insert without assignments; else those a matched update's or an insert's assignments name) are added where the table lacks them, their struct fields merged, and assigned structs may lack fields (written null). Default is false: source columns the table lacks are passed over.</param>
     /// <param name="cloudOptions">Cloud-specific configurations (S3/Azure/GCS) including dynamic credentials resolved via Unity Catalog.</param>
     /// <returns>A <see cref="DeltaMergeBuilder"/> used to configure "WhenMatched" and "WhenNotMatched" clauses.</returns>
     public DeltaMergeBuilder MergeCatalogRecords(
@@ -996,7 +996,7 @@ public class UnityCatalog(string workspaceUrl, string bearerToken) : IDisposable
     /// <param name="tableName">The target Delta table name registered in the catalog.</param>
     /// <param name="sourceData">A <see cref="DataFrame"/> containing the data to be merged.</param>
     /// <param name="mergeKeys">An array of column names used as join keys to match source rows with target rows.</param>
-    /// <param name="canEvolve">If true, enables Schema Evolution to handle new columns in the source data.</param>
+    /// <param name="canEvolve">Whether the merge evolves the table's schema as Spark's <c>MERGE WITH SCHEMA EVOLUTION</c>: the source's columns a clause takes (every one for a clause of whole rows, an update or insert without assignments; else those a matched update's or an insert's assignments name) are added where the table lacks them, their struct fields merged, and assigned structs may lack fields (written null). Default is false: source columns the table lacks are passed over.</param>
     /// <param name="cloudOptions">Cloud-specific configurations and credentials.</param>
     /// <returns>A <see cref="DeltaMergeBuilder"/> used to configure "WhenMatched" and "WhenNotMatched" clauses.</returns>
     public DeltaMergeBuilder MergeCatalogRecords(
