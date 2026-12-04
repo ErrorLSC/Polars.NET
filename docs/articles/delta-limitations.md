@@ -43,6 +43,7 @@ A table that needs a feature not listed here is refused with an error naming the
 * **Turning column mapping off:** column mapping is turned on with `delta.columnMapping.mode` (`none` to `name`) and off with `Delta.DropFeature`, not by setting the mode.
 * **Statistics of arrays and maps:** data files get no statistics for array and map columns (their null counts cannot be read from a Parquet footer), so filters on them do not skip files.
 * **Version checksum files (`<version>.crc`) are not written.** They are optional in the Delta protocol: Spark and Databricks compute what they would hold when a table has none, so tables written here are read and written by them as usual, only without that shortcut when they load a version.
+* **Merges of structs inside arrays and maps:** a merge's source structs are matched to the table's by field name, but structs inside an array's elements or a map's values must have the table's fields, in its order; others are refused, naming the field.
 * **Legacy deletion vectors:** deletion vectors written by Polars.NET before 1.2.0 did not follow the protocol and are refused with a hint: run `Delta.Optimize` with the earlier version first.
 
 ---
