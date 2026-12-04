@@ -140,6 +140,8 @@ public static class TableFeatures
         TypeWidening, TypeWideningPreview, RowTracking.Feature, Clustering.Feature, CheckpointProtection,
         // Committed through the managing catalog only (see Transaction.Commit).
         CatalogManaged,
+        // IcebergCompat: versions 2 and 3 written by their rules, version 1 only while it is off (IcebergCompat.Check).
+        IcebergCompat.V1Feature, IcebergCompat.V2Feature, IcebergCompat.V3Feature,
     };
 
     /// <summary>The writer features a protocol puts in force: listed for version 7, implied by the older versions.</summary>
@@ -182,6 +184,7 @@ public static class TableFeatures
         Kaminari.Seseragi.Lakehouse.Delta.IdentityColumns.Of(schema); // malformed identity metadata is refused here
         if (RowTracking.IsEnabled(protocol, metadata) && RowTracking.MaterializedColumns(metadata) is null)
             throw new DeltaProtocolException("The table has row tracking on but names no materialized row id columns.");
+        IcebergCompat.EnsureWritable(protocol, metadata);
     }
 
     /// <summary>The features that are reader and writer features; every other known feature is a writer feature only.</summary>

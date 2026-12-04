@@ -1573,6 +1573,45 @@ type Delta =
         }
 
     /// <summary>
+    /// Upgrades the table to IcebergCompat version 2, the writer side of UniForm (Iceberg), as Spark's REORG TABLE …
+    /// APPLY (UPGRADE UNIFORM(ICEBERG_COMPAT_VERSION = 2)): one commit turns the version on (with column mapping by
+    /// name and deletion vectors off), the files written before are rewritten as the version writes them (their live
+    /// rows, the partition columns in the files, field ids on every field, the version's tag), and
+    /// delta.universalFormat.enabledFormats is set to iceberg. A new table gets a version from its properties instead
+    /// (delta.enableIcebergCompatV2 or delta.enableIcebergCompatV3 in CreateTable). The Iceberg metadata itself is
+    /// written by a catalog that keeps it (Spark converts a commit to a table in a catalog).
+    /// </summary>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="icebergCompatVersion">The version: 2 (as in Delta, version 3 is set when the table is created). Default 2.</param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <returns>The number of files rewritten.</returns>
+    static member UpgradeUniform(path: string, ?icebergCompatVersion: int, ?cloudOptions: CloudOptions) =
+        Delta.UpgradeUniformCore(false, CancellationToken.None, path, defaultArg icebergCompatVersion 2, ?cloudOptions = cloudOptions)
+            .GetAwaiter().GetResult()
+
+    /// <summary>
+    /// Upgrades the table to IcebergCompat version 2, the writer side of UniForm (Iceberg), as Spark's REORG TABLE …
+    /// APPLY (UPGRADE UNIFORM(ICEBERG_COMPAT_VERSION = 2)); see UpgradeUniform.
+    /// </summary>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="icebergCompatVersion">The version: 2 (as in Delta, version 3 is set when the table is created). Default 2.</param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    /// <returns>The number of files rewritten.</returns>
+    static member UpgradeUniformAsync(path: string, ?icebergCompatVersion: int, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Delta.UpgradeUniformCore(true, defaultArg cancellationToken CancellationToken.None, path, defaultArg icebergCompatVersion 2,
+            ?cloudOptions = cloudOptions)
+
+    static member internal UpgradeUniformCore(async: bool, cancellationToken: CancellationToken, path: string, icebergCompatVersion: int,
+        ?cloudOptions: CloudOptions) : Task<int64> =
+        task {
+            let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
+            let! rewritten = PolarsWrapper.DeltaUpgradeUniformAsync(path, icebergCompatVersion, cKeys, cVals, async = async,
+                                                                    cancellationToken = cancellationToken)
+            return int64 rewritten
+        }
+
+    /// <summary>
     /// Enables a specific feature on the Delta Table.
     /// <para>
     /// WARNING: Enabling features may upgrade the Delta Protocol version (e.g., to Reader v3 / Writer v7).

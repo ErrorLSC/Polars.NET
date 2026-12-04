@@ -82,6 +82,18 @@ public static class JsonText
         }
     }
 
+    /// <summary>A JSON object of numbers, in the order given.</summary>
+    public static string NumberObject(IEnumerable<KeyValuePair<string, long>> properties)
+    {
+        ArgumentNullException.ThrowIfNull(properties);
+        return Write(json =>
+        {
+            json.WriteStartObject();
+            foreach (var (name, value) in properties) json.WriteNumber(name, value);
+            json.WriteEndObject();
+        });
+    }
+
     private static string Write(Action<Utf8JsonWriter> body)
     {
         var buffer = new System.Buffers.ArrayBufferWriter<byte>();

@@ -1425,6 +1425,39 @@ public static class Delta
             async, cancellationToken).ConfigureAwait(false);
     }
     /// <summary>
+    /// Upgrades the table to IcebergCompat version 2, the writer side of UniForm (Iceberg), as Spark's
+    /// <c>REORG TABLE … APPLY (UPGRADE UNIFORM(ICEBERG_COMPAT_VERSION = 2))</c>: one commit turns the version on (with
+    /// column mapping by name and deletion vectors off), the files written before are rewritten as the version writes
+    /// them (their live rows, the partition columns in the files, field ids on every field, the version's tag), and
+    /// <c>delta.universalFormat.enabledFormats</c> is set to <c>iceberg</c>. A new table gets a version from its
+    /// properties instead (<c>delta.enableIcebergCompatV2</c> or <c>delta.enableIcebergCompatV3</c> in
+    /// <see cref="CreateTable(string, IntoSchema, string[], IEnumerable{string}, Dictionary{string, string}, IEnumerable{DeltaIdentityColumn}, IEnumerable{DeltaGeneratedColumn}, IEnumerable{DeltaColumnDefault}, CloudOptions?)"/>).
+    /// The Iceberg metadata itself is written by a catalog that keeps it (Spark converts a commit to a table in a catalog).
+    /// </summary>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="icebergCompatVersion">The version: 2 (as in Delta, version 3 is set when the table is created).</param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <returns>The number of files rewritten.</returns>
+    public static long UpgradeUniform(string path, int icebergCompatVersion = 2, CloudOptions? cloudOptions = null) =>
+        DualMode.Sync(UpgradeUniformCore(path, icebergCompatVersion, cloudOptions, async: false, default));
+
+    /// <inheritdoc cref="UpgradeUniform(string, int, CloudOptions?)"/>
+    /// <param name="path">The root URI of the Delta table.</param>
+    /// <param name="icebergCompatVersion">The version: 2 (as in Delta, version 3 is set when the table is created).</param>
+    /// <param name="cloudOptions">Cloud storage credentials.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task<long> UpgradeUniformAsync(string path, int icebergCompatVersion = 2, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        UpgradeUniformCore(path, icebergCompatVersion, cloudOptions, async: true, cancellationToken).AsTask();
+
+    internal static async ValueTask<long> UpgradeUniformCore(string path, int icebergCompatVersion, CloudOptions? cloudOptions, bool async,
+        CancellationToken cancellationToken)
+    {
+        var (_, _, _, _, _, _, keys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
+        return (long)await PolarsWrapper.DeltaUpgradeUniformAsync(path, icebergCompatVersion, keys, values, async, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Sets or updates properties on the Delta Table.
     /// </summary>
     /// <param name="path">The root URI of the Delta table.</param>

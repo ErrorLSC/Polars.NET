@@ -242,6 +242,7 @@ public sealed class Transaction
         MetadataAction metadata = _metadata ?? _read?.Metadata ?? throw new DeltaProtocolException("A new table needs a metaData action.");
         TableFeatures.EnsureWritable(protocol, metadata);
         Validate(metadata);
+        IcebergCompat.Check(protocol, metadata, _read, _actions, Operation);
         long timestamp = (now ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds();
         ICatalogCommitter? catalog = await ManagingCatalogAsync(protocol, metadata, async, cancellationToken).ConfigureAwait(false);
 

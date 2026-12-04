@@ -90,7 +90,8 @@ public static class SchemaEvolution
         maxId = context.MaxId;
         if (schemaChanged) EnsureSupported(protocol, merged);
         changed = schemaChanged ? WithSchema(metadata, merged, mapping == ColumnMappingMode.None ? null : maxId) : null;
-        return merged;
+        // The schema as committed: under IcebergCompat, new list and map fields got their nested ids there.
+        return changed is null ? merged : StructType.Parse(changed.SchemaString);
     }
 
 
@@ -354,6 +355,8 @@ public static class SchemaEvolution
                         {
                             metadata[StructField.ColumnIdKey] = before.Metadata[StructField.ColumnIdKey];
                             metadata[StructField.PhysicalNameKey] = before.Metadata[StructField.PhysicalNameKey];
+                            // Its list elements and map entries keep their ids too (as Spark carries them over).
+                            if (before.Metadata.TryGetValue(IcebergCompat.NestedIdsKey, out string? nested)) metadata[IcebergCompat.NestedIdsKey] = nested;
                         }
                         else
                         {
@@ -363,7 +366,10 @@ public static class SchemaEvolution
                         fields.Add(new StructField
                         {
                             Name = field.Name, Type = Remapped(field.Type, at, kept, ref maxId), Nullable = field.Nullable,
-                            Metadata = metadata, JsonMetadataKeys = field.JsonMetadataKeys,
+                            Metadata = metadata,
+                            JsonMetadataKeys = metadata.ContainsKey(IcebergCompat.NestedIdsKey)
+                                ? new HashSet<string>(field.JsonMetadataKeys) { IcebergCompat.NestedIdsKey }
+                                : field.JsonMetadataKeys,
                         });
                     }
                     return new StructType(fields);
@@ -522,7 +528,7 @@ public static class SchemaEvolution
 
     private static StructField Unmapped(StructField field)
     {
-        var metadata = field.Metadata.Where(kv => kv.Key is not (StructField.ColumnIdKey or StructField.PhysicalNameKey)).ToDictionary(kv => kv.Key, kv => kv.Value);
+        var metadata = field.Metadata.Where(kv => kv.Key is not (StructField.ColumnIdKey or StructField.PhysicalNameKey or IcebergCompat.NestedIdsKey)).ToDictionary(kv => kv.Key, kv => kv.Value);
         return new StructField { Name = field.Name, Type = UnmappedType(field.Type), Nullable = field.Nullable, Metadata = metadata, JsonMetadataKeys = field.JsonMetadataKeys };
     }
 
@@ -541,15 +547,93 @@ public static class SchemaEvolution
 
         static int MaxIdIn(DeltaType type) => type switch
         {
-            StructType s => s.Fields.Select(f => Math.Max(f.FieldId ?? 0, MaxIdIn(f.Type))).DefaultIfEmpty(0).Max(),
+            StructType s => s.Fields.Select(f => Math.Max(Math.Max(f.FieldId ?? 0, IcebergCompat.NestedIds(f).Values.DefaultIfEmpty(0).Max()), MaxIdIn(f.Type)))
+                .DefaultIfEmpty(0).Max(),
             ArrayType a => MaxIdIn(a.ElementType),
             MapType m => Math.Max(MaxIdIn(m.KeyType), MaxIdIn(m.ValueType)),
             _ => 0,
         };
     }
 
+    /// <summary>
+    /// The metadata with every list element and map key and value given its id in <see cref="IcebergCompat.NestedIdsKey"/>,
+    /// when the table follows IcebergCompat 2 or 3 under column mapping (as Delta keeps them then); the ids a field has
+    /// stay. The metadata as it is otherwise, or when nothing lacks an id.
+    /// </summary>
+    public static MetadataAction WithIcebergNestedIds(MetadataAction metadata)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        if (!IcebergCompat.WritesIcebergFiles(metadata.Configuration) || TableFeatures.ColumnMappingModeOf(metadata) == ColumnMappingMode.None)
+            return metadata;
+        StructType schema = StructType.Parse(metadata.SchemaString);
+        int maxId = MaxColumnId(metadata, schema);
+        int before = maxId;
+        var withIds = (StructType)NestedIds(schema, null, null, ref maxId);
+        string json = withIds.ToJson();
+        return json == metadata.SchemaString && maxId == before ? metadata : WithSchema(metadata, withIds, maxId);
+    }
+
+    /// <summary>
+    /// The type with nested ids on every struct field (an empty object when it has no list or map), each list element
+    /// and map key and value inside a field numbered after <paramref name="maxId"/> in pre-order unless the field has
+    /// its id already, as Delta's <c>rewriteFieldIdsForIceberg</c> numbers them. Ids go on the nearest struct field
+    /// (<paramref name="owner"/>), keyed by the path from its physical name (<paramref name="path"/>).
+    /// </summary>
+    private static DeltaType NestedIds(DeltaType type, Dictionary<string, int>? owner, string? path, ref int maxId)
+    {
+        switch (type)
+        {
+            case StructType s:
+                var fields = new List<StructField>(s.Fields.Count);
+                foreach (StructField field in s.Fields)
+                {
+                    IReadOnlyDictionary<string, int> had = IcebergCompat.NestedIds(field);
+                    var ids = new Dictionary<string, int>(had, StringComparer.Ordinal);
+                    var order = new List<string>(had.Keys);
+                    DeltaType inner = NestedIds(field.Type, ids, field.PhysicalName, ref maxId);
+                    order.AddRange(ids.Keys.Where(k => !had.ContainsKey(k)));
+                    string text = JsonText.NumberObject([.. order.Select(k => new KeyValuePair<string, long>(k, ids[k]))]);
+                    var metadata = new Dictionary<string, string>(field.Metadata) { [IcebergCompat.NestedIdsKey] = text };
+                    fields.Add(new StructField
+                    {
+                        Name = field.Name, Type = inner, Nullable = field.Nullable, Metadata = metadata,
+                        JsonMetadataKeys = new HashSet<string>(field.JsonMetadataKeys) { IcebergCompat.NestedIdsKey },
+                    });
+                }
+                return new StructType(fields);
+            case ArrayType a:
+            {
+                string element = path + ".element";
+                Number(element, ref maxId);
+                return new ArrayType(NestedIds(a.ElementType, owner, element, ref maxId), a.ContainsNull);
+            }
+            case MapType m:
+            {
+                string key = path + ".key", value = path + ".value";
+                Number(key, ref maxId);
+                DeltaType keyType = NestedIds(m.KeyType, owner, key, ref maxId);
+                Number(value, ref maxId);
+                return new MapType(keyType, NestedIds(m.ValueType, owner, value, ref maxId), m.ValueContainsNull);
+            }
+            default:
+                return type;
+        }
+
+        void Number(string at, ref int max)
+        {
+            if (owner is not null && !owner.ContainsKey(at)) owner[at] = ++max;
+        }
+    }
+
     private static MetadataAction WithSchema(MetadataAction metadata, StructType schema, int? maxColumnId)
     {
+        if (maxColumnId is int mapped && IcebergCompat.WritesIcebergFiles(metadata.Configuration))
+        {
+            // IcebergCompat 2 and 3: the list elements and map entries of new fields get their ids too.
+            int max = Math.Max(mapped, MaxColumnId(metadata, StructType.Parse(metadata.SchemaString)));
+            schema = (StructType)NestedIds(schema, null, null, ref max);
+            maxColumnId = max;
+        }
         var configuration = new Dictionary<string, string>(metadata.Configuration);
         if (maxColumnId is int id) configuration[MaxColumnIdKey] = id.ToString(CultureInfo.InvariantCulture);
         return new MetadataAction

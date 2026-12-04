@@ -320,8 +320,9 @@ internal static class DeltaKernelWrite
         bool inCommitTimestamps = On(Kaminari.Seseragi.Lakehouse.Delta.Log.CommitTimeline.InCommitTimestampsKey);
         bool v2Checkpoint = configuration.TryGetValue("delta.checkpointPolicy", out string? policy) && policy == "v2";
         bool rowTracking = On(RowTracking.EnableKey);
+        string[] compat = [.. IcebergCompat.RequiredFeatures(configuration)];
 
-        if (!ntz && !vectors && !widening && !inCommitTimestamps && !v2Checkpoint && !rowTracking)
+        if (!ntz && !vectors && !widening && !inCommitTimestamps && !v2Checkpoint && !rowTracking && compat.Length == 0)
             return mapping
                 ? new ProtocolAction { MinReaderVersion = 2, MinWriterVersion = 5 } // column mapping implies the change data feed's writer 4
                 : new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = changeFeed ? 4 : 2 };
@@ -337,6 +338,10 @@ internal static class DeltaKernelWrite
         if (inCommitTimestamps) features.Add(TableFeatures.InCommitTimestamp);
         if (v2Checkpoint) features.Add(TableFeatures.V2Checkpoint);
         if (rowTracking) features.Add(RowTracking.Feature);
+        foreach (string feature in compat)
+        {
+            if (!features.Contains(feature)) features.Add(feature);
+        }
         return TableFeatures.WithFeatures(new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 2 }, features);
     }
 
@@ -356,6 +361,8 @@ internal static class DeltaKernelWrite
         MetadataAction? replaced = null, string? id = null)
     {
         if (replaced is null) RefuseConstraintProperties(configuration);
+        // IcebergCompat brings what it needs and was not given (column mapping by name, row tracking for version 3).
+        configuration = IcebergCompat.ForNewTable(configuration ?? new Dictionary<string, string>(), replaced?.Configuration);
         foreach (string column in partitions)
         {
             StructField field = schema.Field(column) ?? throw new DeltaException($"The partition column '{column}' is not in the data.");
@@ -615,7 +622,7 @@ internal static class DeltaKernelWrite
         List<SunkFile> files = SinkFiles(
             table.FileSystem, table.Root, NormalizeLazy(rows, schema, [.. table.RowIdColumns, DeltaKernelScan.ChangeTypeColumn]), schema, partitions,
             changeData: true, KernelWriteOptions.Default, TargetFileSize(properties), FilePrefixes.ForDataFiles(properties),
-            table.MaterializedRowColumns, table.Cloud, cancellationToken: cancellationToken);
+            table.MaterializedRowColumns, table.Cloud, tableProperties: properties, cancellationToken: cancellationToken);
         try
         {
             return [.. files.Select(f => new CdcAction { Path = EncodeLogPath(f.Relative), PartitionValues = Logged(f.Values, schema, partitions), Size = f.Size })];
@@ -650,7 +657,7 @@ internal static class DeltaKernelWrite
         int prefixLength = tableProperties is null ? 0 : FilePrefixes.ForDataFiles(tableProperties);
         List<SunkFile> files = SinkFiles(
             fileSystem, root, rows, schema, partitions, changeData: false, options, approxBytesPerFile, prefixLength, materialized, cloud,
-            bucketColumn, cancellationToken);
+            bucketColumn, tableProperties, cancellationToken);
 
         var adds = new List<AddAction>(files.Count);
         try
@@ -661,6 +668,7 @@ internal static class DeltaKernelWrite
                 ? [.. dataFields.Where(f => !f.Nullable && f.Type is not (StructType or ArrayType or MapType))]
                 : [];
             var indexed = new StatisticsLeaves(FileStatistics.IndexedLeaves(dataFields, tableProperties)); // prepared once for the files
+            IReadOnlyDictionary<string, string?>? tags = tableProperties is null ? null : IcebergCompat.TagsFor(tableProperties);
             foreach (SunkFile file in files)
             {
                 if (notNullLeaves.Length > 0)
@@ -678,6 +686,7 @@ internal static class DeltaKernelWrite
                     ModificationTime = now,
                     DataChange = true,
                     Stats = FileStatistics.FromFooter(file.Footer, indexed),
+                    Tags = tags,
                 });
             }
         }
@@ -701,17 +710,31 @@ internal static class DeltaKernelWrite
     private static List<SunkFile> SinkFiles(
         TrackingFileSystem fileSystem, string root, LazyFrameHandle rows, StructType schema, string[] partitions, bool changeData,
         KernelWriteOptions options, ulong approxBytesPerFile, int prefixLength, (string RowId, string CommitVersion)? materialized,
-        CloudArgs? cloud, string? bucketColumn = null, CancellationToken cancellationToken = default)
+        CloudArgs? cloud, string? bucketColumn = null, IReadOnlyDictionary<string, string>? tableProperties = null,
+        CancellationToken cancellationToken = default)
     {
         StructField[] dataFields = [.. schema.Fields.Where(f => !partitions.Contains(f.Name))];
-        // Partition columns under their names (the sink keys on them and leaves them out of the files), data
-        // columns under their physical names, then the materialized row tracking columns, then the change type.
+        // IcebergCompat 2 and 3 (as Delta writes them): the partition columns are in the files too, after the data
+        // columns, and materialized row tracking columns carry Iceberg's row lineage field ids.
+        bool icebergFiles = tableProperties is not null && IcebergCompat.WritesIcebergFiles(tableProperties);
+        StructField[] partitionFields = icebergFiles ? [.. partitions.Select(p => schema.Field(p)!)] : [];
+        // The sink keys: the partition columns under their names, or, when they are also written, under names of
+        // their own (a physical name may be the logical one).
+        string[] keyColumns = icebergFiles ? [.. partitions.Select((_, i) => $"\u0001partition{i}")] : partitions;
+        StructField[] lineage = icebergFiles && materialized is var (idColumn, versionColumn)
+            ? [IdField(idColumn, IcebergCompat.RowIdFieldId), IdField(versionColumn, IcebergCompat.RowCommitVersionFieldId)]
+            : [];
+        StructField[] fileFields = [.. dataFields, .. partitionFields, .. lineage];
+        // Partition columns under their key names (the sink keys on them and leaves them out of the files), data
+        // columns under their physical names (then the partition columns written too), then the materialized row
+        // tracking columns, then the change type.
         ExprHandle[] columns =
         [
-            .. partitions.Select(PolarsWrapper.Col),
+            .. partitions.Select((p, i) => icebergFiles ? PolarsWrapper.Alias(PolarsWrapper.Col(p), keyColumns[i]) : PolarsWrapper.Col(p)),
             // A bucket column is a sink key like the partition columns: it splits files and is left out of them.
             .. bucketColumn is null ? Array.Empty<ExprHandle>() : [PolarsWrapper.Col(bucketColumn)],
             .. dataFields.Select(f => PolarsWrapper.Alias(DeltaKernelScan.Renamed(PolarsWrapper.Col(f.Name), f.Type, toPhysical: true), f.PhysicalName)),
+            .. partitionFields.Select(f => PolarsWrapper.Alias(DeltaKernelScan.Renamed(PolarsWrapper.Col(f.Name), f.Type, toPhysical: true), f.PhysicalName)),
             .. materialized is var (rowId, commitVersion)
                 ? [PolarsWrapper.Alias(PolarsWrapper.Col(DeltaKernelScan.RowIdColumn), rowId),
                    PolarsWrapper.Alias(PolarsWrapper.Col(DeltaKernelScan.RowCommitVersionColumn), commitVersion)]
@@ -723,11 +746,11 @@ internal static class DeltaKernelWrite
         var written = new List<(string Relative, Dictionary<string, string?> Values)>();
         string suffix = CodecSuffix(options.Compression);
         string[] notNullPartitions = [.. partitions.Where(p => !schema.Field(p)!.Nullable)];
-        string[] sinkKeys = bucketColumn is null ? partitions : [.. partitions, bucketColumn];
+        string[] sinkKeys = bucketColumn is null ? keyColumns : [.. keyColumns, bucketColumn];
         // The managed writer, into any store (one that cannot stream holds each file in native memory until it is
         // published, counted against the sink's memory budget): files paired with their partition values by path.
         ManagedSink.SinkResult sunk = ManagedSink.Sink(
-            fileSystem, shaped, sinkKeys, options.KeysPreGrouped, dataFields, Describe, PathFor, options, approxBytesPerFile, cancellationToken);
+            fileSystem, shaped, sinkKeys, options.KeysPreGrouped, fileFields, Describe, PathFor, options, approxBytesPerFile, cancellationToken);
         if (sunk.ClosedForMemory > 0)
             System.Diagnostics.Trace.TraceInformation($"{sunk.ClosedForMemory} data files were closed before their target size to hold the memory the open files take.");
         Dictionary<string, Dictionary<string, string?>> valuesOf = written.ToDictionary(w => w.Relative, w => w.Values, StringComparer.Ordinal);
@@ -745,7 +768,7 @@ internal static class DeltaKernelWrite
         // checked against the table's NOT NULL partition columns.
         Dictionary<string, string?> Describe(DataFrameHandle? keys)
         {
-            Dictionary<string, string?> values = PartitionValues(keys, schema, partitions);
+            Dictionary<string, string?> values = PartitionValues(keys, schema, partitions, keyColumns);
             foreach (string p in notNullPartitions)
             {
                 if (values[p] is null)
@@ -772,6 +795,13 @@ internal static class DeltaKernelWrite
             return relative;
         }
     }
+
+    /// <summary>A long column of the files with a Parquet field id of its own (a materialized row tracking column).</summary>
+    private static StructField IdField(string name, int id) => new()
+    {
+        Name = name, Type = new PrimitiveType(PrimitiveType.Long), Nullable = true,
+        Metadata = new Dictionary<string, string> { [StructField.ColumnIdKey] = id.ToString(System.Globalization.CultureInfo.InvariantCulture) },
+    };
 
     /// <summary>
     /// The data's schema with maps where the table has them: where the table has a map (at any depth) and the data a
@@ -934,16 +964,19 @@ internal static class DeltaKernelWrite
         string.Join('/', relative.Split('/').Select(segment => Uri.EscapeDataString(segment).Replace("%3D", "=")));
 
     /// <summary>The partition values of one group in the text form of the log; null for a null value.</summary>
-    private static Dictionary<string, string?> PartitionValues(DataFrameHandle? group, StructType schema, string[] partitions)
+    private static Dictionary<string, string?> PartitionValues(DataFrameHandle? group, StructType schema, string[] partitions, string[]? columns = null)
     {
         var values = new Dictionary<string, string?>(StringComparer.Ordinal);
         if (partitions.Length == 0 || group is null) return values;
 
+        // The frame's column of each partition column: under its own name, or the one given.
+        columns ??= partitions;
+        string ColumnOf(string p) => columns[Array.IndexOf(partitions, p)];
         string[] floating = [.. partitions.Where(p => schema.Field(p)!.Type is PrimitiveType { Name: PrimitiveType.Float or PrimitiveType.Double })];
         ExprHandle[] exprs =
         [
-            .. partitions.Select(p => PolarsWrapper.Alias(PolarsWrapper.First(Comparable(p, schema.Field(p)!.Type), ignoreNulls: false), p)),
-            .. floating.Select(p => PolarsWrapper.Alias(PolarsWrapper.First(NonFinite(p), ignoreNulls: false), NonFiniteKey(p))),
+            .. partitions.Select(p => PolarsWrapper.Alias(PolarsWrapper.First(Comparable(ColumnOf(p), schema.Field(p)!.Type), ignoreNulls: false), p)),
+            .. floating.Select(p => PolarsWrapper.Alias(PolarsWrapper.First(NonFinite(ColumnOf(p)), ignoreNulls: false), NonFiniteKey(p))),
         ];
         using JsonDocument row = OneRow(group, exprs);
         foreach (string p in partitions)

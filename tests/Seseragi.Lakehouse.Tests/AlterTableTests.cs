@@ -268,7 +268,8 @@ public class AlterTableTests
     {
         MemoryFileSystem fs = Table();
         Snapshot table = Snapshot.Load(fs);
-        Assert.Throws<DeltaException>(() => AlterTable.AddFeatures(fs, table, ["IcebergCompatV1"]));
+        Assert.Contains("IcebergCompatV1", Assert.Throws<DeltaException>(() => AlterTable.AddFeatures(fs, table, ["IcebergCompatV1"])).Message);
+        Assert.Throws<DeltaException>(() => AlterTable.SetProperties(fs, table, new Dictionary<string, string> { ["delta.feature.icebergCompatV1"] = "supported" }));
         Assert.Throws<DeltaException>(() => AlterTable.AddFeatures(fs, table, ["noSuchFeature"]));
         Assert.Throws<DeltaException>(() => AlterTable.AddFeatures(fs, table, [TableFeatures.DeletionVectors], allowProtocolIncrease: false));
         Assert.Equal(0, Snapshot.Load(fs).Version);

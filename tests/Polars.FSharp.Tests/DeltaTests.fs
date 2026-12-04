@@ -455,6 +455,27 @@ let ``Purge rewrites the files that hold a dropped column`` () =
         if Directory.Exists path then Directory.Delete(path, true)
 
 [<Fact>]
+let ``UpgradeUniform turns IcebergCompatV2 and UniForm Iceberg on and rewrites the files`` () =
+    let path = Path.Combine(Path.GetTempPath(), $"delta_uniform_{Guid.NewGuid()}")
+    try
+        DataFrame.create [| Series.create("id", [ 1; 2 ]); Series.create("note", [ "x"; "y" ]) |]
+        |> fun df -> df.WriteDelta(path, mode = DeltaSaveMode.Append, mkdir = true)
+
+        Assert.Equal(1L, Delta.UpgradeUniform(path))
+        Assert.Equal(0L, Delta.UpgradeUniform(path, icebergCompatVersion = 2)) // every file has the tag: no commit
+        Assert.ThrowsAny<exn>(fun () -> Delta.UpgradeUniform(path, icebergCompatVersion = 3) |> ignore) |> ignore
+
+        let detail = Delta.Detail(path)
+        Assert.Equal("true", detail.Properties.["delta.enableIcebergCompatV2"])
+        Assert.Equal("iceberg", detail.Properties.["delta.universalFormat.enabledFormats"])
+        let operations = Delta.History(path).["operation"].ToArray<string>() |> List.ofArray
+        Assert.Equal<string list>([ "SET TBLPROPERTIES"; "REORG"; "REORG TABLE UPGRADE UNIFORM"; "WRITE" ], operations)
+        let read = DataFrame.ReadDelta(path).Sort("id")
+        Assert.Equal<int list>([ 1; 2 ], read.["id"].ToArray<int>() |> List.ofArray)
+    finally
+        if Directory.Exists path then Directory.Delete(path, true)
+
+[<Fact>]
 let ``Liquid clustering: CreateTable clusterBy, Optimize clusters, ClusterBy changes the columns`` () =
     let path = Path.Combine(Path.GetTempPath(), $"delta_clustered_{Guid.NewGuid()}")
     try

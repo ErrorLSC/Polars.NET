@@ -33,6 +33,34 @@ internal static partial class DeltaKernelAlter
     }
 
     /// <summary>
+    /// Upgrades a table to an IcebergCompat version, as Spark's <c>REORG TABLE … APPLY (UPGRADE UNIFORM(
+    /// ICEBERG_COMPAT_VERSION = n))</c>: the properties first (<see cref="AlterTable.UpgradeUniformProperties"/>), then
+    /// the files without the version's tag rewritten (a REORG commit: their live rows, the partition columns and field
+    /// ids as the version writes them), then UniForm Iceberg turned on. Returns the number of files rewritten.
+    /// </summary>
+    /// <param name="tablePath">The table location: a local directory or a cloud URL.</param>
+    /// <param name="version">The version: 2 (Delta upgrades to 2 only).</param>
+    /// <param name="cloud">Cloud settings for a cloud URL.</param>
+    public static long UpgradeUniform(string tablePath, int version, CloudArgs? cloud = null) =>
+        DualMode.Sync(UpgradeUniformAsync(tablePath, version, cloud, async: false, default));
+
+    /// <inheritdoc cref="UpgradeUniform"/>
+    public static async ValueTask<long> UpgradeUniformAsync(string tablePath, int version, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+    {
+        await RunAsync(tablePath, cloud, (table, a, ct) => AlterTable.UpgradeUniformPropertiesAsync(table.FileSystem, table.Snapshot, version, null, a, ct),
+            async, cancellationToken).ConfigureAwait(false);
+        string tag = version.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        DeltaOptimizeResult? rewritten = await DeltaKernelOptimize.ReorgAsync(
+            tablePath, cloud, table => [.. table.Snapshot.Files.Where(f => f.Tags?.GetValueOrDefault(IcebergCompat.VersionTag) != tag)],
+            128L * 1024 * 1024, "[]", async, cancellationToken).ConfigureAwait(false);
+        await RunAsync(tablePath, cloud, (table, a, ct) => IcebergCompat.UniformIceberg(table.Snapshot.Metadata.Configuration)
+            ? ValueTask.FromResult<long?>(null)
+            : AlterTable.SetPropertiesAsync(table.FileSystem, table.Snapshot, new Dictionary<string, string> { [IcebergCompat.EnabledFormatsKey] = "iceberg" },
+                refuseUnknown: true, null, a, ct), async, cancellationToken).ConfigureAwait(false);
+        return rewritten?.RemovedFiles ?? 0;
+    }
+
+    /// <summary>
     /// Adds a table feature (deletion vectors, the change data feed and append-only are turned on too); returns the
     /// version committed, or null when the table has it already.
     /// </summary>

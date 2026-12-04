@@ -36,7 +36,7 @@ public static partial class AlterTable
         "delta.tuneFileSizesForRewrites", "delta.dataSkippingNumIndexedCols", "delta.dataSkippingStatsColumns",
         "delta.isolationLevel", FilePrefixes.RandomizeKey, FilePrefixes.LengthKey, "delta.setTransactionRetentionDuration",
         "delta.compatibility.symlinkFormatManifest.enabled", "delta.autoOptimize.optimizeWrite", "delta.autoOptimize.autoCompact",
-        "delta.enableRowTracking", RowTracking.SuspendedKey, TableFeatures.RequireCheckpointProtectionBeforeVersionKey, "delta.enableIcebergCompatV1", "delta.enableIcebergCompatV2", "delta.universalFormat.enabledFormats",
+        "delta.enableRowTracking", RowTracking.SuspendedKey, TableFeatures.RequireCheckpointProtectionBeforeVersionKey, IcebergCompat.EnableV1Key, IcebergCompat.EnableV2Key, IcebergCompat.EnableV3Key, IcebergCompat.EnabledFormatsKey, IcebergCompat.AtomicConversionKey,
     ];
 
     /// <summary>Properties that turn a feature on: true brings the feature into the protocol.</summary>
@@ -48,8 +48,9 @@ public static partial class AlterTable
         [SchemaEvolution.EnableTypeWideningKey] = TableFeatures.TypeWidening,
         [CommitTimeline.InCommitTimestampsKey] = TableFeatures.InCommitTimestamp,
         [RowTracking.EnableKey] = RowTracking.Feature,
-        ["delta.enableIcebergCompatV1"] = "icebergCompatV1",
-        ["delta.enableIcebergCompatV2"] = "icebergCompatV2",
+        [IcebergCompat.EnableV1Key] = IcebergCompat.V1Feature,
+        [IcebergCompat.EnableV2Key] = IcebergCompat.V2Feature,
+        [IcebergCompat.EnableV3Key] = IcebergCompat.V3Feature,
     };
 
     /// <summary>
@@ -97,6 +98,19 @@ public static partial class AlterTable
     }
 
     /// <summary>
+    /// The feature a name given to add stands for. Refused: one this kernel does not know, and IcebergCompatV1, which it
+    /// reads and keeps on tables upgraded from it but does not write.
+    /// </summary>
+    private static string FeatureToAdd(string name)
+    {
+        string feature = TableFeatures.SupportedFeatureNamed(name)
+                         ?? throw new DeltaException($"The table feature '{name}' is unknown or not supported by this kernel.");
+        return feature == IcebergCompat.V1Feature
+            ? throw new DeltaException($"The table feature '{name}' (IcebergCompatV1) is not written by this kernel: use {IcebergCompat.V2Feature} or {IcebergCompat.V3Feature}.")
+            : feature;
+    }
+
+    /// <summary>
     /// Adds table features to the protocol. Deletion vectors, the change data feed and append-only are also turned
     /// on (their property set to true) unless the table sets the property already. Returns the version committed,
     /// or null when the table has the features already.
@@ -123,8 +137,7 @@ public static partial class AlterTable
         var recorded = new List<KeyValuePair<string, string>>();
         foreach (string name in features)
         {
-            string feature = TableFeatures.SupportedFeatureNamed(name)
-                ?? throw new DeltaException($"The table feature '{name}' is unknown or not supported by this kernel.");
+            string feature = FeatureToAdd(name);
             recorded.Add(new(FeaturePrefix + feature.ToLowerInvariant(), "supported"));
             change.Features.Add(feature);
             if (TurnedOnWhenAdded.TryGetValue(feature, out string? key) && !table.Metadata.Configuration.ContainsKey(key))
@@ -139,6 +152,52 @@ public static partial class AlterTable
                 $"Adding the feature needs protocol version {protocol.MinReaderVersion}/{protocol.MinWriterVersion} (reader/writer); " +
                 $"the table is at {table.Protocol.MinReaderVersion}/{table.Protocol.MinWriterVersion} and raising it is not allowed.");
         return await change.CommitAsync(fileSystem, recorded, now, async, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The first commit of an upgrade to an IcebergCompat version, as Spark's <c>REORG TABLE … APPLY (UPGRADE
+    /// UNIFORM(ICEBERG_COMPAT_VERSION = n))</c> makes it: the version on (the one before off), column mapping by name,
+    /// deletion vectors off for version 2, the protocol at reader 3 / writer 7, and
+    /// <see cref="IcebergCompat.AtomicConversionKey"/> as on a new table, recorded as
+    /// <see cref="IcebergCompat.UpgradeOperation"/>. The files are rewritten after it (they get the version's tag);
+    /// UniForm Iceberg is turned on last. Returns the version committed, or null when the table has the version on already.
+    /// </summary>
+    /// <exception cref="DeltaException">The version is not 2 (Delta upgrades to 2 only), or the table cannot take it.</exception>
+    public static long? UpgradeUniformProperties(IWritableFileSystem fileSystem, Snapshot table, int version, DateTimeOffset? now = null) =>
+        DualMode.Sync(UpgradeUniformPropertiesAsync(fileSystem, table, version, now, async: false, default));
+
+    /// <inheritdoc cref="UpgradeUniformProperties"/>
+    public static async ValueTask<long?> UpgradeUniformPropertiesAsync(IWritableFileSystem fileSystem, Snapshot table, int version, DateTimeOffset? now, bool async,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(fileSystem);
+        ArgumentNullException.ThrowIfNull(table);
+        if (version != 2)
+            throw new DeltaException(version >= 3
+                ? $"An upgrade reaches IcebergCompatV2 only (as Delta's REORG … UPGRADE UNIFORM); IcebergCompatV{version} is set when a table is created " +
+                  $"(the property delta.enableIcebergCompatV{version})."
+                : $"An upgrade reaches IcebergCompatV2 only, not version {version}.");
+        if (CatalogManaged.IsCatalogManaged(table.Protocol))
+            throw new DeltaException(
+                "The table is managed by its catalog: this kernel does not write UniForm Iceberg to such a table yet (the catalog keeps the " +
+                "Iceberg metadata with each commit). Upgrade it with Spark.");
+        int? current = IcebergCompat.EnabledVersion(table.Metadata.Configuration);
+        if (current == version) return null;
+
+        List<KeyValuePair<string, string>> properties = [new(IcebergCompat.EnableV2Key, "true")];
+        // Column mapping by name (a table mapping by id keeps it: IcebergCompat takes either).
+        if (table.ColumnMappingMode == ColumnMappingMode.None) properties.Add(new(TableFeatures.ColumnMappingModeKey, "name"));
+        if (current is int old) properties.Add(new($"delta.enableIcebergCompatV{old}", "false"));
+        properties.Add(new(TableFeatures.EnableDeletionVectorsKey, "false"));
+        if (table.Protocol.MinWriterVersion < 7) properties.Add(new(MinWriterVersionKey, "7"));
+        if (table.Protocol.MinReaderVersion < 3) properties.Add(new(MinReaderVersionKey, "3"));
+
+        var change = new Change(table);
+        var recorded = new List<KeyValuePair<string, string>>();
+        foreach (var (key, value) in properties) recorded.Add(new(change.Apply(key, value, refuseUnknown: true), value));
+        // As on CREATE: the atomic conversion property, the table's own value kept.
+        change.SetIfAbsent(IcebergCompat.AtomicConversionKey, "true");
+        return await change.CommitAsync(fileSystem, recorded, now, async, cancellationToken, IcebergCompat.UpgradeOperation).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -193,8 +252,7 @@ public static partial class AlterTable
                 string name = key[FeaturePrefix.Length..];
                 if (!value.Equals("supported", StringComparison.OrdinalIgnoreCase) && !value.Equals("enabled", StringComparison.OrdinalIgnoreCase))
                     throw new DeltaException($"The property {key} takes 'supported', not '{value}'.");
-                Features.Add(TableFeatures.SupportedFeatureNamed(name)
-                    ?? throw new DeltaException($"The table feature '{name}' is unknown or not supported by this kernel."));
+                Features.Add(FeatureToAdd(name));
                 return key.ToLowerInvariant(); // as Spark records it
             }
             if (key.StartsWith(ConstraintPrefix, StringComparison.OrdinalIgnoreCase))
@@ -251,10 +309,6 @@ public static partial class AlterTable
                 if (value == "v2") Features.Add(TableFeatures.V2Checkpoint);
                 else if (value != "classic") throw new DeltaException($"The property {known} takes 'classic' or 'v2', not '{value}'.");
             }
-            else if (known == "delta.universalFormat.enabledFormats" && value.Length > 0)
-            {
-                throw new DeltaException($"The property {known} turns on UniForm, which this kernel does not support.");
-            }
             _configuration[known] = value;
             return known;
         }
@@ -298,9 +352,13 @@ public static partial class AlterTable
         }
 
         /// <summary>Commits the change; null when there is none.</summary>
+        /// <summary>Sets a property the change does not set and the table does not have.</summary>
+        public void SetIfAbsent(string key, string value) => _configuration.TryAdd(key, value);
+
         public async ValueTask<long?> CommitAsync(IWritableFileSystem fileSystem, List<KeyValuePair<string, string>> recorded, DateTimeOffset? now, bool async,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, string operation = Operation)
         {
+            IcebergCompatChanges();
             ProtocolAction protocol = Protocol();
             MetadataAction current = table.Metadata;
             DateTimeOffset clock = now ?? DateTimeOffset.UtcNow;
@@ -335,17 +393,37 @@ public static partial class AlterTable
                 Configuration = _configuration, CreatedTime = current.CreatedTime,
             };
             if (_nameMapping) metadata = SchemaEvolution.WithNameMapping(metadata);
+            metadata = SchemaEvolution.WithIcebergNestedIds(metadata); // IcebergCompat 2 and 3 turned on: list and map ids
 
             bool protocolChanges = !ReferenceEquals(protocol, table.Protocol);
             bool metadataChanges = metadata.SchemaString != current.SchemaString || !SameConfiguration(metadata.Configuration, current.Configuration);
             if (!protocolChanges && !metadataChanges) return null;
 
-            var transaction = Transaction.Start(fileSystem, table, Operation)
+            var transaction = Transaction.Start(fileSystem, table, operation)
                 .WithParameter("properties", JsonText.Object(recorded));
             if (protocolChanges) transaction.SetProtocol(protocol);
             if (metadataChanges) transaction.SetMetadata(metadata);
             foreach (AddAction add in backfill) transaction.Add(add);
             return await transaction.CommitAsync(clock, async, cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// What IcebergCompat does on its own when the properties change, as Delta: turning version 3 on turns row
+        /// tracking on unless the properties set it; turning compat off takes iceberg out of the UniForm formats.
+        /// </summary>
+        private void IcebergCompatChanges()
+        {
+            int? before = IcebergCompat.EnabledVersion(table.Metadata.Configuration);
+            int? after = IcebergCompat.EnabledVersion(_configuration);
+            if (after >= 3 && !(before >= 3) && !_configuration.ContainsKey(RowTracking.EnableKey))
+                Apply(RowTracking.EnableKey, "true", refuseUnknown: true);
+            if (before is not null && after is null && IcebergCompat.UniformIceberg(_configuration))
+            {
+                string[] rest = [.. _configuration[IcebergCompat.EnabledFormatsKey].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Where(f => !f.Equals("iceberg", StringComparison.OrdinalIgnoreCase))];
+                if (rest.Length == 0) _configuration.Remove(IcebergCompat.EnabledFormatsKey);
+                else _configuration[IcebergCompat.EnabledFormatsKey] = string.Join(',', rest);
+            }
         }
 
         /// <summary>A file added again as it is, to get row ids; no data changes.</summary>

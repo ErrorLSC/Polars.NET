@@ -57,6 +57,7 @@
     <None Include="Python/parquet_schema.py" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures/Java/PlanningServer.java" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Spark/iceberg_path.py" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Spark/delta_uniform.py" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

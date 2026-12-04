@@ -393,7 +393,8 @@ internal static class DeltaKernelOptimize
         ModificationTime = add.ModificationTime,
         DataChange = false,
         Stats = add.Stats,
-        Tags = tags ?? add.Tags,
+        // The file's own tags (the IcebergCompat version) stay beside the clustering ones.
+        Tags = tags is null ? add.Tags : add.Tags is null ? tags : new Dictionary<string, string?>(add.Tags.Concat(tags), StringComparer.Ordinal),
         ClusteringProvider = clusteringProvider ?? add.ClusteringProvider,
     };
 

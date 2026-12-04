@@ -146,6 +146,19 @@ public readonly partial struct PolarsWrapper
         (ulong)((await Delta.DeltaKernelOptimize.PurgeAsync(path, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), Filters(filterColumns, filterValues),
             async, cancellationToken).ConfigureAwait(false))?.RemovedFiles ?? 0);
 
+    /// <summary>
+    /// Upgrades a table to an IcebergCompat version (Spark's REORG … APPLY (UPGRADE UNIFORM(ICEBERG_COMPAT_VERSION = n)));
+    /// returns the number of files rewritten.
+    /// </summary>
+    public static ulong DeltaUpgradeUniform(string path, int icebergCompatVersion, string[]? cloudKeys, string[]? cloudValues) =>
+        DualMode.Sync(DeltaUpgradeUniformAsync(path, icebergCompatVersion, cloudKeys, cloudValues, async: false, default));
+
+    /// <inheritdoc cref="DeltaUpgradeUniform"/>
+    public static async ValueTask<ulong> DeltaUpgradeUniformAsync(
+        string path, int icebergCompatVersion, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
+        (ulong)await Delta.DeltaKernelAlter.UpgradeUniformAsync(path, icebergCompatVersion, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues),
+            async, cancellationToken).ConfigureAwait(false);
+
     /// <summary>Partition filters as columns and values side by side (a null value: the column is null); null when none.</summary>
     internal static Dictionary<string, string?>? Filters(string[]? columns, string?[]? values)
     {
