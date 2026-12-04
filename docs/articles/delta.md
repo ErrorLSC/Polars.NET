@@ -298,7 +298,7 @@ let changes = cdcStream.Collect()
 
 In complex ETL pipelines, out-of-order evaluations of matched and non-matched conditions can cause unexpected data overwrites.
 
-Polars.NET provides `MergeDeltaOrdered`, ensuring strict evaluation matching ANSI SQL MERGE semantics. As in Spark with Delta: a source row with a null key matches nothing; a target row that several source rows match fails the merge, unless the merge only inserts or its one clause of matched rows is an unconditional delete; source values are cast to the table's column types, and source columns the table lacks are passed over unless `canEvolve` adds them:
+Polars.NET provides `MergeDeltaOrdered`, ensuring strict evaluation matching ANSI SQL MERGE semantics. As in Spark with Delta: a source row with a null key matches nothing; a target row that several source rows match fails the merge, unless the merge only inserts or its one clause of matched rows is an unconditional delete; source values are cast to the table's column types, struct values matched to the table's fields by name, and source columns the table lacks are passed over unless `canEvolve` adds them. A source struct lacking a field of the table's is refused, unless the merge has `canEvolve` and the clause takes whole rows: then, as Spark's `MERGE WITH SCHEMA EVOLUTION`, an updated row keeps its value of the field and an inserted row has null (structs inside lists and maps are taken only with the table's fields):
 
 ::: code-group
 
