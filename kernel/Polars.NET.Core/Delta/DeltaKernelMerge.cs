@@ -692,10 +692,12 @@ internal static class DeltaKernelMerge
                 value = PolarsWrapper.IfElse(PolarsWrapper.Eq(PolarsWrapper.Col(ClauseColumn), PolarsWrapper.Lit(i)), own, value);
 
                 // A value of a column holding structs, brought to its fields: with evolution, a whole row's struct lacking a
-                // field keeps an updated row's value of it and gives an inserted row null (Delta's MERGE WITH SCHEMA EVOLUTION).
+                // field keeps an updated row's value of it and gives an inserted row null; inside a list or map null in either
+                // (Delta's MERGE WITH SCHEMA EVOLUTION).
                 ExprHandle Fit(ExprHandle given, MergeStructs.Shape type, string what, bool wholeRows, bool inserted) =>
                     MergeStructs.Fit(given, type, shape!, field.Name, what, wholeRows, canEvolve,
-                        path => inserted ? PolarsWrapper.LitNull() : MergeStructs.FieldOf(field.Name, path), static message => new DeltaException(message));
+                        (path, inCollection) => inserted || inCollection ? PolarsWrapper.LitNull() : MergeStructs.FieldOf(field.Name, path),
+                        static message => new DeltaException(message));
             }
             using DataTypeHandle type = DeltaKernelScan.EngineType(field.Type);
             yield return PolarsWrapper.Alias(

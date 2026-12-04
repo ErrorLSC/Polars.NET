@@ -11,7 +11,8 @@ namespace Polars.CSharp.Tests;
 /// more: reordered by name; refused without schema evolution (as Spark refuses them: CANNOT_FIND_DATA,
 /// DELTA_UPDATE_SCHEMA_MISMATCH_EXPRESSION); with <c>canEvolve</c> and whole rows, as Delta's <c>MERGE WITH SCHEMA
 /// EVOLUTION</c>: an updated row keeps its value of a field the source lacks, an inserted row gets its write default
-/// (Iceberg) or null; a source's extra field is added. (Against Spark: the integration tests.)
+/// (Iceberg) or null; a source's extra field is added. Structs inside lists and maps alike, but there a field the source
+/// lacks gets its write default (Iceberg) or null in updated rows too. (Against Spark: the integration tests.)
 /// </summary>
 public class MergeStructFieldTests
 {
@@ -43,20 +44,86 @@ public class MergeStructFieldTests
 
     private sealed record SourceList(long id, List<ElementP> l);
 
+    private sealed record ElementQP(int q, int p);
+
+    private sealed record ElementPQR(int p, int q, int r);
+
+    private sealed record SourceListReordered(long id, List<ElementQP> l);
+
+    private sealed record SourceListWider(long id, List<ElementPQR> l);
+
+    private sealed record WithMap(long id, Dictionary<string, Element> m);
+
+    private sealed record SourceMapReordered(long id, Dictionary<string, ElementQP> m);
+
+    private sealed record SourceMap(long id, Dictionary<string, ElementP> m);
+
+    private sealed record SourceMapWider(long id, Dictionary<string, ElementPQR> m);
+
+    private sealed record Outer(int a, string b, List<Element> l);
+
+    private sealed record WithOuter(long id, Outer st);
+
+    private sealed record OuterLacking(int a, List<ElementP> l);
+
+    private sealed record SourceOuter(long id, OuterLacking st);
+
+    private sealed record Key(int x, int y);
+
+    private sealed record KeyYX(int y, int x);
+
+    private sealed record KeyX(int x);
+
+    private sealed record Entry<K>(K key, int value);
+
+    private sealed record WithEntries<K>(long id, List<Entry<K>> e);
+
     /// <summary>A format's table at a path: made with (1, {1, x}), merged into, read.</summary>
     public abstract class Format
     {
         public abstract string Make(string dir);
-        public abstract void Merge<T>(string table, IEnumerable<T> rows, bool canEvolve, bool assign = false);
+        public void Create<T>(string table, IEnumerable<T> rows)
+        {
+            using DataFrame frame = DataFrame.From(rows);
+            Create(table, frame);
+        }
+
+        public abstract void Create(string table, DataFrame frame);
+
+        /// <summary>Sets a field's write default (Iceberg; Delta has none).</summary>
+        public abstract void SetDefault(string table, string field, object value);
+
+        public void Merge<T>(string table, IEnumerable<T> rows, bool canEvolve, bool assign = false, string column = "st")
+        {
+            using DataFrame source = DataFrame.From(rows);
+            Merge(table, source, canEvolve, assign, column);
+        }
+
+        public abstract void Merge(string table, DataFrame source, bool canEvolve, bool assign = false, string column = "st");
         public abstract Type Refusal { get; }
         public abstract string InsertedB { get; }
+
+        /// <summary>A field the source's structs inside a list or map lack, with evolution: its write default 7 (Iceberg), else null.</summary>
+        public abstract string MissingQ { get; }
 
         public string[] Rows(string table)
         {
             using DataFrame read = Read(table);
             using DataFrame sorted = read.Sort(Col("id"));
-            return Encoding.UTF8.GetString(sorted.WriteJsonMemory(JsonFormat.JsonLines)).Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            return Lines(sorted);
         }
+
+        /// <summary>The rows of a table of a map column <c>m</c>, as its entries (JSON objects cannot hold maps of struct keys).</summary>
+        public string[] EntryRows(string table)
+        {
+            using DataFrame read = Read(table);
+            using DataFrame sorted = read.Sort(Col("id"));
+            using DataFrame entries = sorted.Select(Col("id"), Col("m").MapOps.Entries().Alias("m"));
+            return Lines(entries);
+        }
+
+        private static string[] Lines(DataFrame frame) =>
+            Encoding.UTF8.GetString(frame.WriteJsonMemory(JsonFormat.JsonLines)).Split('\n', StringSplitOptions.RemoveEmptyEntries);
 
         protected abstract DataFrame Read(string table);
     }
@@ -72,15 +139,20 @@ public class MergeStructFieldTests
             return table;
         }
 
-        public override void Merge<T>(string table, IEnumerable<T> rows, bool canEvolve, bool assign = false)
+        public override void Create(string table, DataFrame frame) =>
+            frame.WriteIceberg(table, properties: new Dictionary<string, string> { ["format-version"] = "3" });
+
+        public override void SetDefault(string table, string field, object value) => Iceberg.SetColumnDefault(table, field, value);
+
+        public override void Merge(string table, DataFrame source, bool canEvolve, bool assign = false, string column = "st")
         {
-            using DataFrame source = DataFrame.From(rows);
             var merge = source.MergeIceberg(table, ["id"], canEvolve: canEvolve);
-            (assign ? merge.WhenMatchedUpdate(set: static s => s.Set("st", m => m.Source("st"))) : merge.WhenMatchedUpdate().WhenNotMatchedInsert()).Execute();
+            (assign ? merge.WhenMatchedUpdate(set: s => s.Set(column, m => m.Source(column))) : merge.WhenMatchedUpdate().WhenNotMatchedInsert()).Execute();
         }
 
         public override Type Refusal => typeof(IcebergException);
         public override string InsertedB => "\"dd\"";
+        public override string MissingQ => "7";
         protected override DataFrame Read(string table) => DataFrame.ReadIceberg(table);
         public override string ToString() => "iceberg";
     }
@@ -95,15 +167,21 @@ public class MergeStructFieldTests
             return table;
         }
 
-        public override void Merge<T>(string table, IEnumerable<T> rows, bool canEvolve, bool assign = false)
+        public override void Create(string table, DataFrame frame) => frame.WriteDelta(table);
+
+        public override void SetDefault(string table, string field, object value)
         {
-            using DataFrame source = DataFrame.From(rows);
+        }
+
+        public override void Merge(string table, DataFrame source, bool canEvolve, bool assign = false, string column = "st")
+        {
             var merge = source.MergeDeltaOrdered(table, ["id"], canEvolve: canEvolve);
-            (assign ? merge.WhenMatchedUpdate(set: static s => s.Set("st", m => m.Source("st"))) : merge.WhenMatchedUpdate().WhenNotMatchedInsert()).Execute();
+            (assign ? merge.WhenMatchedUpdate(set: s => s.Set(column, m => m.Source(column))) : merge.WhenMatchedUpdate().WhenNotMatchedInsert()).Execute();
         }
 
         public override Type Refusal => typeof(DeltaException);
         public override string InsertedB => "null";
+        public override string MissingQ => "null";
         protected override DataFrame Read(string table) => DataFrame.ReadDelta(table);
         public override string ToString() => "delta";
     }
@@ -159,17 +237,218 @@ public class MergeStructFieldTests
 
     [Theory]
     [MemberData(nameof(Formats))]
-    public void Structs_inside_lists_are_taken_only_as_the_table_has_them(Format format)
+    public void Structs_inside_lists_and_maps_in_another_order_are_taken_by_name(Format format)
     {
         using var dir = new TempDirectory("merge-struct-");
-        string table = Path.Combine(dir.Path, "l");
-        using (DataFrame rows = DataFrame.From<WithList>([new(1, [new(1, 2)])]))
+        string list = Path.Combine(dir.Path, "l"), map = Path.Combine(dir.Path, "m");
+        format.Create<WithList>(list, [new(1, [new(1, 2), new(3, 4)]), new(5, [new(5, 6)])]);
+        format.Merge<SourceListReordered>(list,
+            [new(1, [new(20, 10), null]), new(2, [new(40, 30)]), new(3, null), new(4, []), new(5, null)], canEvolve: false, column: "l");
+        Assert.Equal(
+        [
+            """{"id":1,"l":[{"p":10,"q":20},null]}""", """{"id":2,"l":[{"p":30,"q":40}]}""", """{"id":3,"l":null}""", """{"id":4,"l":[]}""",
+            """{"id":5,"l":null}""",
+        ], format.Rows(list));
+        // Explicit assignments alike.
+        format.Merge<SourceListReordered>(list, [new(4, [new(80, 70)])], canEvolve: false, assign: true, column: "l");
+        Assert.Equal("""{"id":4,"l":[{"p":70,"q":80}]}""", format.Rows(list)[3]);
+
+        format.Create<WithMap>(map, [new(1, new() { ["k"] = new(1, 2) })]);
+        format.Merge<SourceMapReordered>(map, [new(1, new() { ["k"] = new(20, 10), ["j"] = null }), new(2, null), new(3, [])], canEvolve: false, column: "m");
+        Assert.Equal(["""{"id":1,"m":{"k":{"p":10,"q":20},"j":null}}""", """{"id":2,"m":null}""", """{"id":3,"m":{}}"""], format.Rows(map));
+    }
+
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void Structs_inside_lists_and_maps_lacking_a_field_or_having_more_are_refused_without_evolution(Format format)
+    {
+        using var dir = new TempDirectory("merge-struct-");
+        string list = Path.Combine(dir.Path, "l"), map = Path.Combine(dir.Path, "m");
+        format.Create<WithList>(list, [new(1, [new(1, 2)])]);
+        format.Create<WithMap>(map, [new(1, new() { ["k"] = new(1, 2) })]);
+        Exception lacking = Assert.Throws(format.Refusal, () => format.Merge<SourceList>(list, [new(1, [new(5)])], canEvolve: false, column: "l"));
+        Assert.Equal("The merge's source column for the column 'l' lacks the struct field 'l[].q' of the table: give the field (null where it has no value), "
+                     + "or merge with canEvolve, which writes the field's default (or null) inside lists and maps, in updated rows too.", lacking.Message);
+        Exception inMap = Assert.Throws(format.Refusal, () => format.Merge<SourceMap>(map, [new(1, new() { ["k"] = new(5) })], canEvolve: false, column: "m"));
+        Assert.Equal("The merge's source column for the column 'm' lacks the struct field 'm.value.q' of the table: give the field (null where it has no value), "
+                     + "or merge with canEvolve, which writes the field's default (or null) inside lists and maps, in updated rows too.", inMap.Message);
+        Exception assigned = Assert.Throws(format.Refusal, () => format.Merge<SourceList>(list, [new(1, [new(5)])], canEvolve: true, assign: true, column: "l"));
+        Assert.Equal("The merge's assignment for the column 'l' lacks the struct field 'l[].q' of the table: give the field (null where it has no value).",
+            assigned.Message);
+        Exception wider = Assert.Throws(format.Refusal, () => format.Merge<SourceListWider>(list, [new(1, [new(5, 6, 7)])], canEvolve: false, column: "l"));
+        Assert.Equal(format is DeltaFormat
+                ? "Schema mismatch: the source has columns the table does not: l.element.r. Allow schema evolution to add them."
+                : "The merge's source column for the column 'l' has the struct field 'l[].r', which the table lacks: merge with canEvolve to add it, or leave the field out.",
+            wider.Message);
+        Assert.Equal(["""{"id":1,"l":[{"p":1,"q":2}]}"""], format.Rows(list));
+    }
+
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void With_evolution_structs_inside_lists_get_the_default_of_a_field_they_lack_and_add_the_fields_they_have_more(Format format)
+    {
+        using var dir = new TempDirectory("merge-struct-");
+        string list = Path.Combine(dir.Path, "l");
+        format.Create<WithList>(list, [new(1, [new(1, 2)]), new(2, [new(3, 4)])]);
+        format.SetDefault(list, "l.element.q", 7);
+        // No element of the table row corresponds to the source's: an updated row's elements get the default too.
+        format.Merge<SourceList>(list, [new(1, [new(10), null]), new(3, [new(30)]), new(4, null)], canEvolve: true, column: "l");
+        string q = format.MissingQ;
+        Assert.Equal(
+        [
+            $$$"""{"id":1,"l":[{"p":10,"q":{{{q}}}},null]}""", """{"id":2,"l":[{"p":3,"q":4}]}""", $$$"""{"id":3,"l":[{"p":30,"q":{{{q}}}}]}""",
+            """{"id":4,"l":null}""",
+        ], format.Rows(list));
+        // A field the elements have more is added: the table's other elements get null.
+        format.Merge<SourceListWider>(list, [new(2, [new(5, 6, 7)]), new(5, [new(50, 51, 52)])], canEvolve: true, column: "l");
+        Assert.Equal(
+        [
+            $$$"""{"id":1,"l":[{"p":10,"q":{{{q}}},"r":null},null]}""", """{"id":2,"l":[{"p":5,"q":6,"r":7}]}""",
+            $$$"""{"id":3,"l":[{"p":30,"q":{{{q}}},"r":null}]}""", """{"id":4,"l":null}""", """{"id":5,"l":[{"p":50,"q":51,"r":52}]}""",
+        ], format.Rows(list));
+    }
+
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void With_evolution_structs_inside_maps_get_the_default_of_a_field_they_lack_and_add_the_fields_they_have_more(Format format)
+    {
+        using var dir = new TempDirectory("merge-struct-");
+        string map = Path.Combine(dir.Path, "m");
+        format.Create<WithMap>(map, [new(1, new() { ["k"] = new(1, 2) }), new(2, new() { ["k"] = new(3, 4) })]);
+        format.SetDefault(map, "m.value.q", 7);
+        format.Merge<SourceMap>(map, [new(1, new() { ["k"] = new(10), ["j"] = null }), new(3, null)], canEvolve: true, column: "m");
+        string q = format.MissingQ;
+        Assert.Equal(
+            [$$$"""{"id":1,"m":{"k":{"p":10,"q":{{{q}}}},"j":null}}""", """{"id":2,"m":{"k":{"p":3,"q":4}}}""", """{"id":3,"m":null}"""],
+            format.Rows(map));
+        format.Merge<SourceMapWider>(map, [new(2, new() { ["k"] = new(5, 6, 7) })], canEvolve: true, column: "m");
+        Assert.Equal(
+            [$$$"""{"id":1,"m":{"k":{"p":10,"q":{{{q}}},"r":null},"j":null}}""", """{"id":2,"m":{"k":{"p":5,"q":6,"r":7}}}""", """{"id":3,"m":null}"""],
+            format.Rows(map));
+    }
+
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void With_evolution_a_struct_keeps_the_updated_rows_field_but_a_list_inside_it_gets_the_default(Format format)
+    {
+        // As Delta's Spark: per level, the struct's own field kept, its list's elements' field the default (or null).
+        using var dir = new TempDirectory("merge-struct-");
+        string table = Path.Combine(dir.Path, "t");
+        format.Create<WithOuter>(table, [new(1, new(1, "x", [new(1, 2)]))]);
+        format.SetDefault(table, "st.b", "dd");
+        format.SetDefault(table, "st.l.element.q", 7);
+        format.Merge<SourceOuter>(table, [new(1, new(10, [new(5)])), new(2, new(20, [new(6)]))], canEvolve: true);
+        string q = format.MissingQ;
+        Assert.Equal(
+        [
+            $$$"""{"id":1,"st":{"a":10,"b":"x","l":[{"p":5,"q":{{{q}}}}]}}""",
+            $$$"""{"id":2,"st":{"a":20,"b":{{{format.InsertedB}}},"l":[{"p":6,"q":{{{q}}}}]}}""",
+        ], format.Rows(table));
+    }
+
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void A_fixed_size_list_of_structs_in_another_order_is_taken_by_name(Format format)
+    {
+        using var dir = new TempDirectory("merge-struct-");
+        string list = Path.Combine(dir.Path, "l");
+        format.Create<WithList>(list, [new(1, [new(1, 2)])]);
+        using DataFrame rows = DataFrame.From<SourceListReordered>([new(1, [new(20, 10)]), new(2, [new(40, 30)])]);
+        using DataFrame source = rows.WithColumns(Col("l").List.ToArray(1).Alias("l"));
+        format.Merge(list, source, canEvolve: false, column: "l");
+        Assert.Equal(["""{"id":1,"l":[{"p":10,"q":20}]}""", """{"id":2,"l":[{"p":30,"q":40}]}"""], format.Rows(list));
+    }
+
+    /// <summary>A frame of maps with struct keys, from lists of entries.</summary>
+    private static DataFrame Maps<K>(IEnumerable<WithEntries<K>> rows)
+    {
+        using DataFrame entries = DataFrame.From(rows);
+        return entries.Select(Col("id"), Col("e").List.ToMap().Alias("m"));
+    }
+
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void Struct_keys_of_maps_are_taken_by_name_and_with_evolution_a_field_they_lack_is_null(Format format)
+    {
+        using var dir = new TempDirectory("merge-struct-");
+        string map = Path.Combine(dir.Path, "m");
+        using (DataFrame table = Maps<Key>([new(1, [new(new(1, 2), 5)]), new(3, [new(new(5, 6), 9)])])) format.Create(map, table);
+        using (DataFrame source = Maps<KeyYX>([new(1, [new(new(20, 10), 6)]), new(2, [new(new(40, 30), 7)])])) format.Merge(map, source, canEvolve: false, column: "m");
+        string[] reordered = format.EntryRows(map);
+        // A map key's fields take no default (Java's UpdateSchema: "Cannot alter map keys"): a field a key lacks is null.
+        if (format is IcebergFormat)
+            Assert.EndsWith("'m.key.y' is a field of a map's key: keys do not change, so it takes no default value.",
+                Assert.Throws<IcebergException>(() => format.SetDefault(map, "m.key.y", 8)).Message);
+        using (DataFrame source = Maps<KeyX>([new(3, [new(new(50), 10)])])) format.Merge(map, source, canEvolve: true, column: "m");
+        string[] lacking = format.EntryRows(map);
+        Assert.Equal(["""{"id":1,"m":[{"key":{"x":10,"y":20},"value":6}]}""", """{"id":2,"m":[{"key":{"x":30,"y":40},"value":7}]}""",
+                      """{"id":3,"m":[{"key":{"x":5,"y":6},"value":9}]}"""], reordered);
+        Assert.Equal("""{"id":3,"m":[{"key":{"x":50,"y":null},"value":10}]}""", lacking[2]);
+    }
+
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void With_evolution_an_assignment_of_a_struct_with_a_field_the_table_lacks_adds_it_on_Delta_and_is_refused_on_Iceberg(Format format)
+    {
+        // Delta evolves by the whole source (as Delta Spark's MERGE WITH SCHEMA EVOLUTION adds it); Iceberg by clauses of whole rows only.
+        using var dir = new TempDirectory("merge-struct-");
+        string table = format.Make(dir.Path);
+        if (format is IcebergFormat)
         {
-            if (format is IcebergFormat) rows.WriteIceberg(table);
-            else rows.WriteDelta(table);
+            Exception refused = Assert.Throws(format.Refusal, () => format.Merge(table, [new SourceWider(1, new(10, "y", "w"))], canEvolve: true, assign: true));
+            Assert.Equal("The merge's assignment for the column 'st' has the struct field 'st.c', which the table lacks: leave the field out.", refused.Message);
+            Assert.Equal(["""{"id":1,"st":{"a":1,"b":"x"}}"""], format.Rows(table));
+            return;
         }
-        Exception refused = Assert.Throws(format.Refusal, () => format.Merge(table, [new SourceList(1, [new(5)])], canEvolve: true));
-        Assert.Equal("The merge's source column for the column 'l' holds structs inside a list or map whose fields differ from the table's ('l[].q'): "
-                     + "a merge takes such structs only with the table's fields, in its order.", refused.Message);
+        format.Merge(table, [new SourceWider(1, new(10, "y", "w"))], canEvolve: true, assign: true);
+        Assert.Equal(["""{"id":1,"st":{"a":10,"b":"y","c":"w"}}"""], format.Rows(table));
+    }
+
+    /// <summary>An Iceberg table at <c>dir/name</c> (format version 2, no rows) of the columns <c>id</c> (long) and <paramref name="column"/> (field id 2).</summary>
+    private static string IcebergTable(TempDirectory dir, string name, string column, int lastColumnId)
+    {
+        string table = Path.Combine(dir.Path, name);
+        Directory.CreateDirectory(Path.Combine(table, "metadata"));
+        File.WriteAllText(Path.Combine(table, "metadata", "v1.metadata.json"), $$"""
+            {"format-version": 2, "table-uuid": "4f1d7a52-7f1e-4d0e-9a51-6b8e3d1f2c10", "location": "{{table}}", "last-sequence-number": 0,
+             "last-updated-ms": 1, "last-column-id": {{lastColumnId}}, "current-schema-id": 0,
+             "schemas": [{"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "id", "required": false, "type": "long"}, {{column}}]}],
+             "default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}], "last-partition-id": 999,
+             "default-sort-order-id": 0, "sort-orders": [{"order-id": 0, "fields": []}], "properties": {},
+             "current-snapshot-id": -1, "refs": {}, "snapshots": [], "snapshot-log": [], "metadata-log": []}
+            """);
+        File.WriteAllText(Path.Combine(table, "metadata", "version-hint.text"), "1");
+        return table;
+    }
+
+    [Fact]
+    public void With_evolution_structs_inside_lists_and_map_keys_lacking_a_field_the_table_requires_are_refused()
+    {
+        using var dir = new TempDirectory("merge-struct-");
+        string list = IcebergTable(dir, "l", """
+            {"id": 2, "name": "l", "required": false, "type": {"type": "list", "element-id": 3, "element-required": false, "element": {"type": "struct", "fields": [
+              {"id": 4, "name": "p", "required": false, "type": "int"}, {"id": 5, "name": "q", "required": true, "type": "int"}]}}}
+            """, lastColumnId: 5);
+        using (DataFrame rows = DataFrame.From<WithList>([new(1, [new(1, 2)])])) rows.WriteIceberg(list);
+        using (DataFrame source = DataFrame.From<SourceList>([new(1, [new(10)]), new(2, [new(20)])]))
+        {
+            Exception refused = Assert.Throws<IcebergException>(() => source.MergeIceberg(list, ["id"], canEvolve: true).WhenMatchedUpdate().WhenNotMatchedInsert().Execute());
+            Assert.Equal("The merge's source for the column 'l' lacks the struct field 'l[].q', which the table requires and has no write default to fill in: "
+                         + "give the field.", refused.Message);
+        }
+        Assert.Equal(["""{"id":1,"l":[{"p":1,"q":2}]}"""], new IcebergFormat().Rows(list));
+
+        string map = IcebergTable(dir, "m", """
+            {"id": 2, "name": "m", "required": false, "type": {"type": "map", "key-id": 3, "key": {"type": "struct", "fields": [
+              {"id": 5, "name": "x", "required": false, "type": "int"}, {"id": 6, "name": "y", "required": true, "type": "int"}]},
+              "value-id": 4, "value-required": false, "value": "int"}}
+            """, lastColumnId: 6);
+        using (DataFrame rows = Maps<Key>([new(1, [new(new(1, 2), 5)])])) rows.WriteIceberg(map);
+        using (DataFrame source = Maps<KeyX>([new(2, [new(new(50), 10)])]))
+        {
+            Exception refused = Assert.Throws<IcebergException>(() => source.MergeIceberg(map, ["id"], canEvolve: true).WhenMatchedUpdate().WhenNotMatchedInsert().Execute());
+            Assert.Equal("The merge's source for the column 'm' lacks the struct field 'm.key.y', which the table requires and has no write default to fill in: "
+                         + "give the field.", refused.Message);
+        }
     }
 }

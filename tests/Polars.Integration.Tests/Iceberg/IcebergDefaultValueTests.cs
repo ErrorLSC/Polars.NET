@@ -233,6 +233,40 @@ public class IcebergDefaultValueTests
         Assert.Equal(SparkRows(wh, "m_spark"), SparkRows(wh, "m_ours"));
     }
 
+    private sealed record ElementP(int p);
+
+    private sealed record ElementQP(int q, int p);
+
+    private sealed record SourceCollectionsP(long id, List<ElementP> l, Dictionary<string, ElementP> m);
+
+    private sealed record SourceCollectionsQP(long id, List<ElementQP?>? l, Dictionary<string, ElementQP?> m);
+
+    [IcebergSparkFact]
+    public void Merges_of_structs_inside_lists_and_maps_are_refused_lacking_a_field_and_taken_by_name_in_another_order_as_Spark_takes_them()
+    {
+        using var wh = new Warehouse();
+        wh.Spark([.. Twins("c",
+            "CREATE TABLE {t} (id bigint, l array<struct<p:int,q:int>>, m map<string,struct<p:int,q:int>>) USING iceberg TBLPROPERTIES ('format-version'='3')",
+            "INSERT INTO {t} VALUES (1, array(named_struct('p', 1, 'q', 2)), map('k', named_struct('p', 1, 'q', 2))), "
+            + "(5, array(named_struct('p', 5, 'q', 6)), map('k', named_struct('p', 5, 'q', 6)))")]);
+        const string Upsert = "ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *";
+        string t = wh.Table("c_ours");
+        // Elements lacking a field: refused by both (Spark's MERGE WITH SCHEMA EVOLUTION fails on Iceberg: nothing to compare with evolution).
+        Assert.Contains("CANNOT_FIND_DATA", wh.Spark("E:MERGE INTO local.db.c_spark t USING (SELECT 1L AS id, array(named_struct('p', 10)) AS l, "
+                                                     + $"map('k', named_struct('p', 10)) AS m) s {Upsert}")[0][0]);
+        using (DataFrame source = DataFrame.From<SourceCollectionsP>([new(1, [new(10)], new() { ["k"] = new(10) })]))
+            Assert.Contains("lacks the struct field 'l[].q'", Assert.Throws<IcebergException>(() => source.MergeIceberg(t, ["id"]).WhenMatchedUpdate().WhenNotMatchedInsert().Execute()).Message);
+        // Their fields in another order: taken by name.
+        List<string[]> reordered = wh.Spark("E:MERGE INTO local.db.c_spark t USING (SELECT * FROM VALUES (5L, array(named_struct('q', 60, 'p', 50), null), "
+                                            + "map('k', named_struct('q', 60, 'p', 50), 'j', null)), (6L, null, map('k', named_struct('q', 80, 'p', 70))) "
+                                            + $"AS v(id, l, m)) s {Upsert}");
+        using (DataFrame source = DataFrame.From<SourceCollectionsQP>(
+                   [new(5, [new(60, 50), null], new() { ["k"] = new(60, 50), ["j"] = null }), new(6, null, new() { ["k"] = new(80, 70) })]))
+            source.MergeIceberg(t, ["id"]).WhenMatchedUpdate().WhenNotMatchedInsert().Execute();
+        Assert.Equal(["OK"], reordered[0]);
+        Assert.Equal(SparkRows(wh, "c_spark"), SparkRows(wh, "c_ours"));
+    }
+
     private sealed record Inner(int a);
 
     private sealed record WithStruct(long id, Inner? st);

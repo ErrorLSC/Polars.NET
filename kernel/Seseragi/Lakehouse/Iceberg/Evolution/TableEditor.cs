@@ -213,6 +213,8 @@ internal static partial class TableEditor
         {
             List<Step> steps = Field(path);
             if (steps[^1].Kind != StepKind.Field) throw Error($"'{path}' is a list's element or a map's key or value: those take no default value.");
+            // As Java's UpdateSchema ("Cannot alter map keys").
+            if (steps.Any(static s => s.Kind == StepKind.Key)) throw Error($"'{path}' is a field of a map's key: keys do not change, so it takes no default value.");
             IcebergField field = FieldAt(steps);
             string? json = value is null ? null : DefaultJson(value, field.Type, path);
             if (field.WriteDefault == json) return;

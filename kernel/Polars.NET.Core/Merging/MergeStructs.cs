@@ -8,8 +8,8 @@ namespace Polars.NET.Core.Merging;
 /// the table's struct type by field name, as Spark resolves them: the same fields in another order are reordered; a
 /// field the value lacks is refused, unless the merge evolves the schema and takes whole rows, where (as Delta's
 /// <c>MERGE WITH SCHEMA EVOLUTION</c>) an updated row keeps its value of the field and an inserted row gets its
-/// default (or null); a field the table lacks is refused. Structs inside lists and maps are taken only as the table
-/// has them.
+/// default (or null); a field the table lacks is refused. Structs inside lists and maps alike, but there a field the
+/// value lacks gets its default (or null) in updated rows too: their elements do not correspond to the table row's.
 /// </summary>
 internal static class MergeStructs
 {
@@ -44,6 +44,9 @@ internal static class MergeStructs
 
     /// <summary>A difference, at the field's dotted path (a list's element as <c>[]</c>), and whether it is inside a list or map.</summary>
     internal readonly record struct Found(Difference Kind, string Path, bool InCollection);
+
+    /// <summary>The steps of a path below a column (<see cref="Fit"/>'s <c>missing</c>) into a list's element, a map's key and value; others are struct fields' names.</summary>
+    public const string ElementStep = "[]", KeyStep = "{key}", ValueStep = "{value}";
 
     /// <summary>The engine type as a <see cref="Shape"/> (not consumed).</summary>
     public static Shape Of(DataTypeHandle type)
@@ -134,18 +137,19 @@ internal static class MergeStructs
     /// <param name="what">What the value is, as messages name it ("source column", "assignment").</param>
     /// <param name="wholeRows">Whether the value is the source's column of a clause taking whole rows.</param>
     /// <param name="evolves">Whether the merge evolves the schema (a whole-row value may then lack fields).</param>
-    /// <param name="missing">The value of a field the value lacks, by its path below the column (evolving whole rows only).</param>
+    /// <param name="missing">
+    /// The value of a field the value lacks (evolving whole rows only), by its path below the column (the steps
+    /// <see cref="ElementStep"/>, <see cref="KeyStep"/>, <see cref="ValueStep"/> through lists and maps) and whether it
+    /// is inside a list or map (there, a value of the element's own: no column of the table row).
+    /// </param>
     /// <param name="error">The exception of a refusal.</param>
     public static ExprHandle Fit(ExprHandle value, Shape given, Shape target, string column, string what, bool wholeRows, bool evolves,
-        Func<IReadOnlyList<string>, ExprHandle> missing, Func<string, Exception> error)
+        Func<IReadOnlyList<string>, bool, ExprHandle> missing, Func<string, Exception> error)
     {
         Found found = Compare(given, target, column);
         if (found.Kind == Difference.None) return value;
         try
         {
-            if (found.InCollection)
-                throw error($"The merge's {what} for the column '{column}' holds structs inside a list or map whose fields differ from the table's "
-                            + $"('{found.Path}'): a merge takes such structs only with the table's fields, in its order.");
             switch (found.Kind)
             {
                 case Difference.Extra:
@@ -153,47 +157,81 @@ internal static class MergeStructs
                                 + (wholeRows && !evolves ? "merge with canEvolve to add it, or leave the field out." : "leave the field out."));
                 case Difference.Missing when !(wholeRows && evolves):
                     throw error($"The merge's {what} for the column '{column}' lacks the struct field '{found.Path}' of the table: give the field (null "
-                                + "where it has no value)" + (wholeRows
-                                    ? ", or merge with canEvolve, which keeps an updated row's value of the field and writes an inserted row's default (or null)."
-                                    : "."));
+                                + "where it has no value)" + (!wholeRows ? "."
+                                    : found.InCollection
+                                        ? ", or merge with canEvolve, which writes the field's default (or null) inside lists and maps, in updated rows too."
+                                        : ", or merge with canEvolve, which keeps an updated row's value of the field and writes an inserted row's default (or null)."));
             }
+            return Align(value, given, target, [], inCollection: false, missing);
         }
         catch
         {
             value.Dispose();
             throw;
         }
-        return Align(value, given, target, [], missing);
     }
 
-    /// <summary>A struct value as the target's fields by name (consumed); nested structs alike; a null struct stays null.</summary>
-    private static ExprHandle Align(ExprHandle value, Shape given, Shape target, string[] path, Func<IReadOnlyList<string>, ExprHandle> missing)
-    {
-        if (given.Kind != PlDataType.Struct || target.Kind != PlDataType.Struct || Compare(given, target, "", inCollection: false).Kind == Difference.None)
-            return value;
-        var fields = new ExprHandle[target.Fields.Count];
-        for (int i = 0; i < fields.Length; i++)
+    /// <summary>A path below a column (<see cref="Fit"/>'s <c>missing</c>) as messages name it: <c>l[].q</c>, <c>m.value.q</c>.</summary>
+    public static string PathText(string column, IReadOnlyList<string> path) =>
+        column + string.Concat(path.Select(static step => step switch
         {
-            (string name, Shape type) = target.Fields[i];
-            string[] here = [.. path, name];
-            int at = given.IndexOf(name);
-            ExprHandle field = at < 0
-                ? missing(here)
-                : Align(PolarsWrapper.StructFieldByName(PolarsWrapper.CloneExpr(value), [name]), given.Fields[at].Type, type, here, missing);
-            fields[i] = PolarsWrapper.Alias(field, name);
+            ElementStep => "[]",
+            KeyStep => ".key",
+            ValueStep => ".value",
+            _ => "." + step,
+        }));
+
+    /// <summary>
+    /// A value as the target's struct fields by name (consumed), at any depth: struct fields, list elements (a fixed-size
+    /// list's taken as a list), map keys and values; a null value (struct, list, map, element) stays null.
+    /// </summary>
+    private static ExprHandle Align(ExprHandle value, Shape given, Shape target, string[] path, bool inCollection,
+        Func<IReadOnlyList<string>, bool, ExprHandle> missing)
+    {
+        if (Compare(given, target, "", inCollection: false).Kind == Difference.None) return value;
+        switch (given, target)
+        {
+            case ({ Kind: PlDataType.Struct }, { Kind: PlDataType.Struct }):
+            {
+                var fields = new ExprHandle[target.Fields.Count];
+                for (int i = 0; i < fields.Length; i++)
+                {
+                    (string name, Shape type) = target.Fields[i];
+                    string[] here = [.. path, name];
+                    int at = given.IndexOf(name);
+                    ExprHandle field = at < 0
+                        ? missing(here, inCollection)
+                        : Align(PolarsWrapper.StructFieldByName(PolarsWrapper.CloneExpr(value), [name]), given.Fields[at].Type, type, here, inCollection, missing);
+                    fields[i] = PolarsWrapper.Alias(field, name);
+                }
+                // Rebuilt field by field, so a null struct is put back explicitly.
+                return PolarsWrapper.IfElse(PolarsWrapper.IsNull(value), PolarsWrapper.LitNull(), PolarsWrapper.AsStruct(fields));
+            }
+            case ({ Element: { } element }, { Element: { } targetElement }):
+            {
+                ExprHandle list = given.Kind == PlDataType.Array ? PolarsWrapper.ArrayToList(value) : value;
+                return PolarsWrapper.ListEval(list, Align(PolarsWrapper.Col(""), element, targetElement, [.. path, ElementStep], inCollection: true, missing));
+            }
+            case ({ Key: { } key, Value: { } entry }, { Key: { } targetKey, Value: { } targetEntry }):
+            {
+                // Rebuilt through its entries (a list of key / value structs).
+                ExprHandle k = PolarsWrapper.Alias(Align(PolarsWrapper.StructFieldByName(PolarsWrapper.Col(""), ["key"]), key, targetKey, [.. path, KeyStep],
+                    inCollection: true, missing), "key");
+                ExprHandle v = PolarsWrapper.Alias(Align(PolarsWrapper.StructFieldByName(PolarsWrapper.Col(""), ["value"]), entry, targetEntry, [.. path, ValueStep],
+                    inCollection: true, missing), "value");
+                return PolarsWrapper.ListToMap(PolarsWrapper.ListEval(PolarsWrapper.MapEntries(value), PolarsWrapper.AsStruct([k, v])));
+            }
+            default:
+                return value;
         }
-        return PolarsWrapper.IfElse(PolarsWrapper.IsNull(value), PolarsWrapper.LitNull(), PolarsWrapper.AsStruct(fields));
     }
 
     /// <summary>
     /// A table's value read by its schema as the struct fields of a schema the merge evolved (consumed): fields added
-    /// null (structs inside lists and maps as they are).
+    /// null, at any depth (inside lists and maps too).
     /// </summary>
-    public static ExprHandle Conform(ExprHandle value, Shape given, Shape target)
-    {
-        Found found = Compare(given, target, "");
-        return found.Kind == Difference.None || found.InCollection ? value : Align(value, given, target, [], static _ => PolarsWrapper.LitNull());
-    }
+    public static ExprHandle Conform(ExprHandle value, Shape given, Shape target) =>
+        Compare(given, target, "").Kind == Difference.None ? value : Align(value, given, target, [], inCollection: false, static (_, _) => PolarsWrapper.LitNull());
 
     /// <summary>A field below a column (a struct's, by name at each step).</summary>
     public static ExprHandle FieldOf(string column, IReadOnlyList<string> path)

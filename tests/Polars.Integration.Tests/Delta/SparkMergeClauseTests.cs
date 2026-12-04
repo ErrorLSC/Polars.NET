@@ -172,6 +172,62 @@ public class SparkMergeClauseTests
         });
     }
 
+    private sealed record ElementP(int p);
+
+    private sealed record ElementQP(int q, int p);
+
+    private sealed record ElementPQR(int p, int q, int r);
+
+    private sealed record SourceCollectionsP(long id, List<ElementP> l, Dictionary<string, ElementP> m);
+
+    private sealed record SourceCollectionsQP(long id, List<ElementQP?>? l, Dictionary<string, ElementQP?> m);
+
+    private sealed record SourceCollectionsPQR(long id, List<ElementPQR> l, Dictionary<string, ElementPQR> m);
+
+    [SparkFact]
+    [Trait("DeltaKernel", "Spark")]
+    public void Source_structs_inside_arrays_and_maps_merge_as_Spark_merges_them()
+    {
+        InRoot(root =>
+        {
+            (string spark, string ours) = Twins(root,
+                "CREATE TABLE {table} (id BIGINT, l ARRAY<STRUCT<p: INT, q: INT>>, m MAP<STRING, STRUCT<p: INT, q: INT>>) USING delta",
+                "INSERT INTO {table} VALUES (1, array(named_struct('p', 1, 'q', 2)), map('k', named_struct('p', 1, 'q', 2))), "
+                + "(5, array(named_struct('p', 5, 'q', 6)), map('k', named_struct('p', 5, 'q', 6)))");
+            const string Upsert = "ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *";
+
+            // Without evolution elements lacking a field are refused by both.
+            Assert.Contains("DELTA_UPDATE_SCHEMA_MISMATCH_EXPRESSION", Assert.ThrowsAny<Exception>(() => LocalSpark.Run("sql", spark,
+                $"MERGE INTO {{table}} t USING (SELECT 1L AS id, array(named_struct('p', 10)) AS l, map('k', named_struct('p', 10)) AS m) s {Upsert}")).Message);
+            using (DataFrame source = DataFrame.From<SourceCollectionsP>([new(1, [new(10)], new() { ["k"] = new(10) })]))
+                Assert.Contains("lacks the struct field 'l[].q'", Assert.Throws<DeltaException>(() => source.MergeDeltaOrdered(ours, ["id"]).Execute()).Message);
+
+            // Their fields in another order: taken by name (null elements, lists and map values kept).
+            LocalSpark.Run("sql", spark, "MERGE INTO {table} t USING (SELECT * FROM VALUES (5L, array(named_struct('q', 60, 'p', 50), null), "
+                                         + "map('k', named_struct('q', 60, 'p', 50), 'j', null)), (6L, null, map('k', named_struct('q', 80, 'p', 70))) "
+                                         + $"AS v(id, l, m)) s {Upsert}");
+            using (DataFrame source = DataFrame.From<SourceCollectionsQP>(
+                       [new(5, [new(60, 50), null], new() { ["k"] = new(60, 50), ["j"] = null }), new(6, null, new() { ["k"] = new(80, 70) })]))
+                source.MergeDeltaOrdered(ours, ["id"]).Execute();
+            Same("struct fields in another order inside arrays and maps", spark, ours);
+
+            // With evolution: a field the elements lack is null, in updated rows too; one they add is added (null in the others).
+            LocalSpark.Run("sql", spark, "MERGE WITH SCHEMA EVOLUTION INTO {table} t USING (SELECT * FROM VALUES (1L, array(named_struct('p', 10)), "
+                                         + "map('k', named_struct('p', 10))), (2L, array(named_struct('p', 20)), map('k', named_struct('p', 20))) "
+                                         + $"AS v(id, l, m)) s {Upsert}");
+            using (DataFrame source = DataFrame.From<SourceCollectionsP>([new(1, [new(10)], new() { ["k"] = new(10) }), new(2, [new(20)], new() { ["k"] = new(20) })]))
+                source.MergeDeltaOrdered(ours, ["id"], canEvolve: true).Execute();
+            Same("evolution: a field the elements lack", spark, ours);
+            LocalSpark.Run("sql", spark, "MERGE WITH SCHEMA EVOLUTION INTO {table} t USING (SELECT * FROM VALUES (2L, array(named_struct('p', 21, 'q', 22, 'r', 23)), "
+                                         + "map('k', named_struct('p', 21, 'q', 22, 'r', 23))), (3L, array(named_struct('p', 30, 'q', 31, 'r', 32)), "
+                                         + $"map('k', named_struct('p', 30, 'q', 31, 'r', 32))) AS v(id, l, m)) s {Upsert}");
+            using (DataFrame source = DataFrame.From<SourceCollectionsPQR>(
+                       [new(2, [new(21, 22, 23)], new() { ["k"] = new(21, 22, 23) }), new(3, [new(30, 31, 32)], new() { ["k"] = new(30, 31, 32) })]))
+                source.MergeDeltaOrdered(ours, ["id"], canEvolve: true).Execute();
+            Same("evolution: a field the elements add", spark, ours);
+        });
+    }
+
     [SparkFact]
     [Trait("DeltaKernel", "Spark")]
     public void Generated_columns_are_computed_and_checked_as_Spark_does()

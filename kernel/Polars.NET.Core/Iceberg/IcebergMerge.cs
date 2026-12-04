@@ -370,10 +370,11 @@ internal static class IcebergMerge
                 value = PolarsWrapper.IfElse(PolarsWrapper.Eq(PolarsWrapper.Col(ClauseColumn), PolarsWrapper.Lit(i)), own, value);
 
                 // A value of a column holding structs, brought to its fields: with evolution, a whole row's struct lacking
-                // a field keeps an updated row's value of it and gives an inserted row its write default (or null).
+                // a field keeps an updated row's value of it and gives an inserted row its write default (or null); inside
+                // a list or map (no value of the table row's to keep) its write default (or null) in either.
                 ExprHandle Fit(ExprHandle given, MergeStructs.Shape type, string what, bool wholeRows, bool inserted) =>
                     MergeStructs.Fit(given, type, shape!, field.Name, what, wholeRows, canEvolve,
-                        path => inserted ? NestedDefault(field, path, location) ?? PolarsWrapper.LitNull() : MergeStructs.FieldOf(field.Name, path),
+                        (path, inCollection) => inserted || inCollection ? NestedDefault(field, path, location) : MergeStructs.FieldOf(field.Name, path),
                         static message => new IcebergException(message));
             }
             columns[f] = PolarsWrapper.Alias(IcebergWriteColumns.CastTo(value, field.Type, field.Name), field.Name);
@@ -403,17 +404,41 @@ internal static class IcebergMerge
         return shapes;
     }
 
-    /// <summary>The write default of the struct field at <paramref name="path"/> below a column (through structs), as a literal; null when none.</summary>
-    private static ExprHandle? NestedDefault(IcebergField column, IReadOnlyList<string> path, string location)
+    /// <summary>
+    /// The write default of the struct field at <paramref name="path"/> below a column (through structs, list elements,
+    /// map keys and values: <see cref="MergeStructs.ElementStep"/>…), as a literal; a null literal when none, refused
+    /// when the table requires the field.
+    /// </summary>
+    private static ExprHandle NestedDefault(IcebergField column, IReadOnlyList<string> path, string location)
     {
-        IcebergField field = column;
-        foreach (string name in path)
-        {
-            if (field.Type is not IcebergStruct s || s.Fields.FirstOrDefault(f => f.Name == name) is not { } below) return null;
-            field = below;
-        }
-        return IcebergWriteColumns.WriteDefault(field, location);
+        IcebergField? field = FieldAt(column, path);
+        if (field is not null && IcebergWriteColumns.WriteDefault(field, location) is { } value) return value;
+        if (field is { Required: true })
+            throw new IcebergException($"The merge's source for the column '{column.Name}' lacks the struct field '{MergeStructs.PathText(column.Name, path)}', "
+                                       + "which the table requires and has no write default to fill in: give the field.");
+        return PolarsWrapper.LitNull();
     }
+
+    /// <summary>The struct field at <paramref name="path"/> below a column (as <see cref="NestedDefault"/> walks it); null when there is none.</summary>
+    private static IcebergField? FieldAt(IcebergField column, IReadOnlyList<string> path)
+    {
+        IcebergField? field = column;
+        IcebergType? type = column.Type;
+        foreach (string step in path)
+        {
+            (field, type) = (type, step) switch
+            {
+                (IcebergList l, MergeStructs.ElementStep) => (null, l.Element),
+                (IcebergMap m, MergeStructs.KeyStep) => (null, m.Key),
+                (IcebergMap m, MergeStructs.ValueStep) => (null, m.Value),
+                (IcebergStruct s, _) when s.Fields.FirstOrDefault(f => f.Name == step) is { } below => (below, below.Type),
+                _ => (null, null),
+            };
+            if (type is null) return null;
+        }
+        return field;
+    }
+
 
     /// <summary>
     /// Refuses a merge whose matched rows include a table row matched by more than one source row (consumed: the joined
