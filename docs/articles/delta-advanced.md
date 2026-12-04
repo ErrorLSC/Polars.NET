@@ -1,6 +1,6 @@
 # Delta Lake: Advanced Table Features
 
-The table features beyond reading, writing and maintaining a table (see [Delta Lake & Modern Lakehouse Storage](/articles/delta)): identity columns and row tracking, liquid clustering, column changes, check constraints, generated columns and column defaults, table details, replacing, cloning and converting tables, dropping table features, and variant columns. Each follows delta-spark 4.4 (Spark 4.2), and tables Spark or Databricks created with these features are read and written as Spark reads and writes them (variant tables are read only). What is not supported yet is listed in [Compatibility & Known Limitations](/articles/delta-limitations).
+The table features beyond reading, writing and maintaining a table (see [Delta Lake & Modern Lakehouse Storage](/articles/delta)): identity columns and row tracking, liquid clustering, column changes, check constraints, generated columns and column defaults, table details, replacing, cloning and converting tables, dropping table features, variant columns, catalog-managed tables and Iceberg compatibility (UniForm). Each follows delta-spark 4.4 (Spark 4.2), and tables Spark or Databricks created with these features are read and written as Spark reads and writes them (variant tables are read only). What is not supported yet is listed in [Compatibility & Known Limitations](/articles/delta-limitations).
 
 ---
 
@@ -378,3 +378,56 @@ uc.ReplaceCatalogTable("main", "sales", "events", schema, partitionBy = [ "kind"
 :::
 
 Whatever the operation, a commit that would set a property the catalog requires of a managed table to another value, or remove it, is refused before the catalog sees it (Unity Catalog 0.7 requires `delta.enableDeletionVectors`, `delta.enableInCommitTimestamps`, `delta.checkpointPolicy` = `v2`, `delta.checkpoint.writeStatsAsJson`, `delta.checkpoint.writeStatsAsStruct`, and `io.unitycatalog.tableId` never changes).
+
+## 9. Iceberg Compatibility (UniForm)
+
+UniForm lets Iceberg readers read a Delta table: its data files are written so that Iceberg can take them as they are, and Iceberg metadata pointing at them is generated beside the Delta log. Polars.NET writes the files as Delta Spark 4.4 writes them for `delta.enableIcebergCompatV2` or `delta.enableIcebergCompatV3` (set one, with `CreateTable`, a write that creates the table, or `SetTableProperties`):
+
+* Every Parquet field has a field id, list elements and map keys and values included (their ids are kept in the schema, as `delta.columnMapping.nested.ids`).
+* The partition columns are also written into the files, after the other columns.
+* Every file has its row count in its statistics and is tagged with the compat version (`ICEBERG_COMPAT_VERSION`).
+* Version 3 needs row tracking, and the files it rewrites carry their row ids and row commit versions under Iceberg's field ids.
+
+A new table gets what the version needs: column mapping by name (`delta.columnMapping.mode`) and, for version 3, row tracking. An existing table needs column mapping first; turning version 3 on turns row tracking on too, unless row tracking was already on (Delta refuses that). Each commit is checked as Delta checks it:
+
+* Only one version is on at a time, and version 3 cannot be turned off.
+* Version 2 keeps deletion vectors off.
+* Column types must be ones Iceberg has. Decimal partition columns are refused.
+* The partition columns cannot change, and a column type can only change to a type Iceberg can also change it to (`int` to `long`, `float` to `double`, a wider decimal).
+* With version 3, column defaults must be literals.
+
+Turning the compat version off takes `iceberg` out of `delta.universalFormat.enabledFormats`.
+
+`Delta.UpgradeUniform` turns an existing table into a UniForm table, as Spark's `REORG TABLE … APPLY (UPGRADE UNIFORM(ICEBERG_COMPAT_VERSION = 2))` does. In one commit it turns version 2 on (and an older version off), turns column mapping on by name if the table has none, turns deletion vectors off and raises the protocol. It then rewrites the files that are not tagged with version 2, leaving the deleted rows out, and finally sets `delta.universalFormat.enabledFormats` to `iceberg`. It returns the number of files rewritten. Run again, it commits nothing. Like Spark, it only upgrades to version 2.
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using var schema = PolarsSchema.From<Order>();
+Delta.CreateTable("./lake/orders", schema, partitionBy: ["region"], properties: new()
+{
+    ["delta.enableIcebergCompatV2"] = "true",
+    ["delta.universalFormat.enabledFormats"] = "iceberg",
+});
+
+using var orders = DataFrame.From<Order>([new(1, "east", 9.5), new(2, "west", 3.0)]);
+orders.WriteDelta("./lake/orders", mode: DeltaSaveMode.Append);
+
+// An existing table: version 2 on, deleted rows purged, its files rewritten for Iceberg.
+long rewritten = Delta.UpgradeUniform("./lake/events");
+
+record Order(long id, string region, double amount);
+```
+
+```fsharp [F# (Pipeline)]
+use schema = new PolarsSchema([ "id", DataType.Int64; "region", DataType.String; "amount", DataType.Float64 ])
+Delta.CreateTable("./lake/orders", schema, partitionBy = [ "region" ],
+                  properties = [ ("delta.enableIcebergCompatV2", "true"); ("delta.universalFormat.enabledFormats", "iceberg") ])
+
+// An existing table: version 2 on, deleted rows purged, its files rewritten for Iceberg.
+let rewritten = Delta.UpgradeUniform("./lake/events")
+```
+
+:::
+
+The Iceberg metadata itself is not written here. Delta Spark 4.4 writes it only for tables registered in a catalog, at each commit, and keeps the pointer to it in the catalog. A table at a path keeps `delta.universalFormat.enabledFormats` as a property and gets Iceberg-ready files, but no Iceberg metadata. Once the table is registered in a catalog whose Spark has Delta's Iceberg converter (`delta-iceberg`), the converter takes these files at the table's next commit, and Iceberg readers (Polars.NET's `ScanIceberg` among them) read the rows. Writes to a catalog-managed table with UniForm Iceberg on are refused, since the catalog would have to convert them. Tables with `delta.enableIcebergCompatV1` on are refused too: upgrade them first, with Spark or `Delta.UpgradeUniform`.
