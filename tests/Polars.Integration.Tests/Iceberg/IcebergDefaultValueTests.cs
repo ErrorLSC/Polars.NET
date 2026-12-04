@@ -204,6 +204,35 @@ public class IcebergDefaultValueTests
         Assert.Equal(Partitions(wh, "w_spark"), Partitions(wh, "w_ours"));
     }
 
+    private sealed record OnlyA(int a);
+
+    private sealed record SourceA(long id, OnlyA st);
+
+    private sealed record Reordered(string b, int a);
+
+    private sealed record SourceReordered(long id, Reordered st);
+
+    [IcebergSparkFact]
+    public void Merges_of_source_structs_lacking_a_field_are_refused_as_Spark_refuses_them_and_other_orders_taken_by_name()
+    {
+        using var wh = new Warehouse();
+        wh.Spark([.. Twins("m",
+            "CREATE TABLE {t} (id bigint, st struct<a:int,b:string>) USING iceberg TBLPROPERTIES ('format-version'='3')",
+            "INSERT INTO {t} VALUES (1, named_struct('a', 1, 'b', 'x')), (5, named_struct('a', 5, 'b', 'y'))",
+            Java("""{"set": "st.b", "type": "string", "default": "dd"}"""))]);
+        const string Upsert = "ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *";
+        string t = wh.Table("m_ours");
+        // Lacking a field (with a write default too): refused by both.
+        Assert.Contains("CANNOT_FIND_DATA", wh.Spark($"E:MERGE INTO local.db.m_spark t USING (SELECT 1L AS id, named_struct('a', 10) AS st) s {Upsert}")[0][0]);
+        using (DataFrame source = DataFrame.From<SourceA>([new(1, new(10))]))
+            Assert.Contains("lacks the struct field 'st.b'", Assert.Throws<IcebergException>(() => source.MergeIceberg(t, ["id"]).WhenMatchedUpdate().WhenNotMatchedInsert().Execute()).Message);
+        // Its fields in another order: taken by name.
+        List<string[]> reordered = wh.Spark($"E:MERGE INTO local.db.m_spark t USING (SELECT 5L AS id, named_struct('b', 'z', 'a', 50) AS st) s {Upsert}");
+        using (DataFrame source = DataFrame.From<SourceReordered>([new(5, new("z", 50))])) source.MergeIceberg(t, ["id"]).WhenMatchedUpdate().WhenNotMatchedInsert().Execute();
+        Assert.Equal(["OK"], reordered[0]);
+        Assert.Equal(SparkRows(wh, "m_spark"), SparkRows(wh, "m_ours"));
+    }
+
     private sealed record Inner(int a);
 
     private sealed record WithStruct(long id, Inner? st);

@@ -123,6 +123,55 @@ public class SparkMergeClauseTests
         });
     }
 
+    private sealed record OnlyA(int a);
+
+    private sealed record SourceA(long id, OnlyA st);
+
+    private sealed record WithC(int a, string c);
+
+    private sealed record SourceC(long id, WithC st);
+
+    private sealed record Reordered(string b, int a);
+
+    private sealed record SourceReordered(long id, Reordered st);
+
+    [SparkFact]
+    [Trait("DeltaKernel", "Spark")]
+    public void Source_structs_of_other_fields_merge_as_Spark_merges_them()
+    {
+        InRoot(root =>
+        {
+            (string spark, string ours) = Twins(root,
+                "CREATE TABLE {table} (id BIGINT, st STRUCT<a: INT, b: STRING>) USING delta",
+                "INSERT INTO {table} VALUES (1, named_struct('a', 1, 'b', 'x')), (5, named_struct('a', 5, 'b', 'y'))");
+            const string Upsert = "ON t.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *";
+
+            // Without evolution a source struct lacking a field is refused by both.
+            Assert.Contains("DELTA_UPDATE_SCHEMA_MISMATCH_EXPRESSION", Assert.ThrowsAny<Exception>(() => LocalSpark.Run("sql", spark,
+                $"MERGE INTO {{table}} t USING (SELECT 1L AS id, named_struct('a', 10) AS st) s {Upsert}")).Message);
+            using (DataFrame source = DataFrame.From<SourceA>([new(1, new(10))]))
+                Assert.Contains("lacks the struct field 'st.b'", Assert.Throws<DeltaException>(() => source.MergeDeltaOrdered(ours, ["id"]).Execute()).Message);
+
+            // Its fields in another order: taken by name.
+            LocalSpark.Run("sql", spark, $"MERGE INTO {{table}} t USING (SELECT 5L AS id, named_struct('b', 'z', 'a', 50) AS st) s {Upsert}");
+            using (DataFrame source = DataFrame.From<SourceReordered>([new(5, new("z", 50))])) source.MergeDeltaOrdered(ours, ["id"]).Execute();
+            Same("struct fields in another order", spark, ours);
+
+            // With evolution: an updated row keeps its value of the field the source lacks, an inserted one has null; a field
+            // the source adds is added.
+            LocalSpark.Run("sql", spark, "MERGE WITH SCHEMA EVOLUTION INTO {table} t USING (SELECT * FROM VALUES (1L, named_struct('a', 10)), "
+                                         + $"(2L, named_struct('a', 20)) AS v(id, st)) s {Upsert}");
+            using (DataFrame source = DataFrame.From<SourceA>([new(1, new(10)), new(2, new(20))]))
+                source.MergeDeltaOrdered(ours, ["id"], canEvolve: true).Execute();
+            Same("evolution: a field lacking", spark, ours);
+            LocalSpark.Run("sql", spark, "MERGE WITH SCHEMA EVOLUTION INTO {table} t USING (SELECT * FROM VALUES (1L, named_struct('a', 11, 'c', 'c1')), "
+                                         + $"(3L, named_struct('a', 30, 'c', 'c3')) AS v(id, st)) s {Upsert}");
+            using (DataFrame source = DataFrame.From<SourceC>([new(1, new(11, "c1")), new(3, new(30, "c3"))]))
+                source.MergeDeltaOrdered(ours, ["id"], canEvolve: true).Execute();
+            Same("evolution: a field added, one lacking", spark, ours);
+        });
+    }
+
     [SparkFact]
     [Trait("DeltaKernel", "Spark")]
     public void Generated_columns_are_computed_and_checked_as_Spark_does()

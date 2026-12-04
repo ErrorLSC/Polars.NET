@@ -125,7 +125,17 @@ internal static class IcebergMerge
                     foreach (ScanTask task in tasks) candidates.TryAdd(task.File.FilePath, task);
                 }
                 HashSet<string> files = candidates.Keys.ToHashSet(StringComparer.Ordinal);
-                LazyFrameHandle Joined() => Join(scans, files, source, schema, sourceColumns, keys, clauses);
+                Dictionary<string, MergeStructs.Shape> sourceShapes = Shapes(source);
+                LazyFrameHandle Joined() => Join(scans, files, source, schema, sourceColumns, sourceShapes, keys, clauses);
+
+                // The type of an assignment's value over the joined rows (for columns holding structs).
+                MergeStructs.Shape TypeOf(ExprHandle value)
+                {
+                    using LazyFrameHandle typed = PolarsWrapper.LazySelect(Joined(), [PolarsWrapper.Alias(value, "value")]);
+                    using SchemaHandle typedSchema = PolarsWrapper.GetLazySchema(typed);
+                    PolarsWrapper.GetSchemaFieldAt(typedSchema, 0, out _, out DataTypeHandle type);
+                    using (type) return MergeStructs.Of(type);
+                }
 
                 if (clauses.Any(static c => c.Kind == MergeClauseKind.MatchedUpdate)) CheckCardinality(Joined(), keys, t.Location);
                 token.ThrowIfCancellationRequested();
@@ -144,7 +154,7 @@ internal static class IcebergMerge
                 bool lineage = IcebergRowLineage.Kept(m);
                 LazyFrameHandle newRows = PolarsWrapper.LazySelect(PolarsWrapper.LazySelect(
                         PolarsWrapper.LazyFilter(Joined(), Taking(clauses, MergeClauseKind.MatchedUpdate, MergeClauseKind.NotMatchedBySourceUpdate, MergeClauseKind.NotMatchedInsert)),
-                        [.. NewColumns(schema, sourceColumns, clauses, t.Location), .. IcebergRowLineage.Updated(m), PolarsWrapper.Col(ClauseColumn)]),
+                        [.. NewColumns(schema, sourceColumns, clauses, t.Location, sourceShapes, TypeOf, canEvolve), .. IcebergRowLineage.Updated(m), PolarsWrapper.Col(ClauseColumn)]),
                     [.. schema.Fields.Select(f => PolarsWrapper.Col(f.Name)), .. IcebergRowLineage.Names(m)]);
                 IsolationLevel isolation = Isolation.Of(m.Properties, "merge");
                 if (touched.Count == 0)
@@ -258,7 +268,7 @@ internal static class IcebergMerge
     /// nothing), with the index of the clause each row takes (-1: none).
     /// </summary>
     private static LazyFrameHandle Join(PlannedScans scans, IReadOnlySet<string> files, DataFrameHandle source, IcebergSchema schema, string[] sourceColumns,
-        string[] keys, IReadOnlyList<MergeClause> clauses)
+        IReadOnlyDictionary<string, MergeStructs.Shape> sourceShapes, string[] keys, IReadOnlyList<MergeClause> clauses)
     {
         LazyFrameHandle table = PolarsWrapper.LazyWithColumns(scans.Rows(files, paths: true, positions: true, lineage: IcebergRowLineage.Kept(scans.Metadata)),
             [PolarsWrapper.Alias(PolarsWrapper.Lit(true), InTarget)]);
@@ -266,9 +276,11 @@ internal static class IcebergMerge
         foreach (string column in sourceColumns)
         {
             ExprHandle value = PolarsWrapper.Col(column);
-            if (schema.Fields.FirstOrDefault(f => f.Name == column) is { } field)
+            if (schema.Fields.FirstOrDefault(f => f.Name == column) is { } field
+                && !(StructShape(field) is { } shape && MergeStructs.Compare(sourceShapes[column], shape, column).Kind != MergeStructs.Difference.None))
             {
-                // A source column of the table's takes its type (a value that does not fit fails).
+                // A source column of the table's takes its type (a value that does not fit fails); one whose struct fields
+                // differ from the table's is brought to them as the rows are written (NewColumns).
                 value = IcebergWriteColumns.CastTo(value, field.Type, column);
             }
             columns.Add(PolarsWrapper.Alias(value, column + SourceSuffix));
@@ -332,13 +344,15 @@ internal static class IcebergMerge
     /// table row (whole: the source's columns, the table's where the source lacks one); an insert's assignments (whole:
     /// the source row), columns they leave out their write defaults (null where none).
     /// </summary>
-    private static ExprHandle[] NewColumns(IcebergSchema schema, string[] sourceColumns, IReadOnlyList<MergeClause> clauses, string location)
+    private static ExprHandle[] NewColumns(IcebergSchema schema, string[] sourceColumns, IReadOnlyList<MergeClause> clauses, string location,
+        IReadOnlyDictionary<string, MergeStructs.Shape> sourceShapes, Func<ExprHandle, MergeStructs.Shape> typeOf, bool canEvolve)
     {
         var columns = new ExprHandle[schema.Fields.Count];
         for (int f = 0; f < columns.Length; f++)
         {
             IcebergField field = schema.Fields[f];
             bool inSource = sourceColumns.Contains(field.Name);
+            MergeStructs.Shape? shape = StructShape(field);
             ExprHandle value = PolarsWrapper.LitNull();
             for (int i = clauses.Count - 1; i >= 0; i--)
             {
@@ -347,15 +361,58 @@ internal static class IcebergMerge
                 bool insert = clause.Kind == MergeClauseKind.NotMatchedInsert;
                 // An insert leaving a column out writes its write default (format version 3), else null.
                 ExprHandle own = clause.Set is { } set
-                    ? set.FirstOrDefault(a => a.Column == field.Name) is { Value: not null } a ? PolarsWrapper.CloneExpr(a.Value)
-                    : insert ? IcebergWriteColumns.WriteDefault(field, location) ?? PolarsWrapper.LitNull() : PolarsWrapper.Col(field.Name)
-                    : inSource ? PolarsWrapper.Col(field.Name + SourceSuffix)
-                    : insert ? IcebergWriteColumns.WriteDefault(field, location) ?? PolarsWrapper.LitNull() : PolarsWrapper.Col(field.Name);
+                    ? set.FirstOrDefault(a => a.Column == field.Name) is { Value: not null } a
+                        ? shape is null ? PolarsWrapper.CloneExpr(a.Value) : Fit(PolarsWrapper.CloneExpr(a.Value), typeOf(PolarsWrapper.CloneExpr(a.Value)), "assignment", false, insert)
+                        : insert ? IcebergWriteColumns.WriteDefault(field, location) ?? PolarsWrapper.LitNull() : PolarsWrapper.Col(field.Name)
+                    : inSource
+                        ? shape is null ? PolarsWrapper.Col(field.Name + SourceSuffix) : Fit(PolarsWrapper.Col(field.Name + SourceSuffix), sourceShapes[field.Name], "source column", true, insert)
+                        : insert ? IcebergWriteColumns.WriteDefault(field, location) ?? PolarsWrapper.LitNull() : PolarsWrapper.Col(field.Name);
                 value = PolarsWrapper.IfElse(PolarsWrapper.Eq(PolarsWrapper.Col(ClauseColumn), PolarsWrapper.Lit(i)), own, value);
+
+                // A value of a column holding structs, brought to its fields: with evolution, a whole row's struct lacking
+                // a field keeps an updated row's value of it and gives an inserted row its write default (or null).
+                ExprHandle Fit(ExprHandle given, MergeStructs.Shape type, string what, bool wholeRows, bool inserted) =>
+                    MergeStructs.Fit(given, type, shape!, field.Name, what, wholeRows, canEvolve,
+                        path => inserted ? NestedDefault(field, path, location) ?? PolarsWrapper.LitNull() : MergeStructs.FieldOf(field.Name, path),
+                        static message => new IcebergException(message));
             }
             columns[f] = PolarsWrapper.Alias(IcebergWriteColumns.CastTo(value, field.Type, field.Name), field.Name);
         }
         return columns;
+    }
+
+    /// <summary>The engine type of a column holding structs (not a variant or geospatial one); null for others.</summary>
+    private static MergeStructs.Shape? StructShape(IcebergField field)
+    {
+        if (IcebergWriteColumns.Tagged(field.Type)) return null;
+        using DataTypeHandle engine = IcebergWriteColumns.EngineType(field.Type, field.Name);
+        MergeStructs.Shape shape = MergeStructs.Of(engine);
+        return MergeStructs.HoldsStruct(shape) ? shape : null;
+    }
+
+    /// <summary>The source's columns' types.</summary>
+    private static Dictionary<string, MergeStructs.Shape> Shapes(DataFrameHandle source)
+    {
+        Dictionary<string, MergeStructs.Shape> shapes = new(StringComparer.Ordinal);
+        using SchemaHandle schema = PolarsWrapper.GetDataFrameSchema(source);
+        for (ulong i = 0; i < PolarsWrapper.GetSchemaLen(schema); i++)
+        {
+            PolarsWrapper.GetSchemaFieldAt(schema, i, out string? name, out DataTypeHandle type);
+            using (type) shapes[name!] = MergeStructs.Of(type);
+        }
+        return shapes;
+    }
+
+    /// <summary>The write default of the struct field at <paramref name="path"/> below a column (through structs), as a literal; null when none.</summary>
+    private static ExprHandle? NestedDefault(IcebergField column, IReadOnlyList<string> path, string location)
+    {
+        IcebergField field = column;
+        foreach (string name in path)
+        {
+            if (field.Type is not IcebergStruct s || s.Fields.FirstOrDefault(f => f.Name == name) is not { } below) return null;
+            field = below;
+        }
+        return IcebergWriteColumns.WriteDefault(field, location);
     }
 
     /// <summary>

@@ -127,7 +127,8 @@ internal static class DeltaKernelMerge
                 // The rows the clauses change, with their action. Planned in two passes, as Spark does: the first
                 // collects only which target rows change and how; the second runs the join again and streams the new
                 // rows (and change data) into files, so changed rows are never held whole.
-                LazyFrameHandle joined = Join(table, candidates, sourceRows, snapshot.Schema, sourceSchema, schema, keys);
+                Dictionary<string, MergeStructs.Shape> sourceShapes = Shapes(sourceRows);
+                LazyFrameHandle joined = Join(table, candidates, sourceRows, snapshot.Schema, sourceSchema, schema, sourceShapes, keys);
                 // Only a source whose keys repeat can match a target row more than once.
                 if (CardinalityChecked(clauses) && KeysRepeat(sourceRows, keys)) CheckCardinality(PolarsWrapper.LazyClone(joined), keys);
                 (ExprHandle clause, ExprHandle action) = ClauseOf(clauses);
@@ -140,7 +141,7 @@ internal static class DeltaKernelMerge
                     PlEngine.Auto);
 
                 var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                Counts counts = Apply(table, candidates, actions, changed, schema, sourceSchema, clauses, generate, plan, token);
+                Counts counts = Apply(table, candidates, actions, changed, schema, sourceSchema, clauses, generate, plan, sourceShapes, canEvolve, token);
                 // The metadata goes in once the rows are planned: inserted rows move identity high water marks.
                 newMetadata = DeltaKernelIdentity.WithMarks(newMetadata, snapshot.Metadata, DeltaKernelIdentity.Marks(generate, counts.Inserted));
                 if (newMetadata is not null) transaction.SetMetadata(newMetadata);
@@ -265,7 +266,7 @@ internal static class DeltaKernelMerge
     /// </summary>
     private static LazyFrameHandle Join(
         DmlTable table, IReadOnlyList<AddAction> candidates, DataFrameHandle sourceRows, StructType tableSchema, StructType sourceSchema,
-        StructType writtenSchema, string[] keys)
+        StructType writtenSchema, IReadOnlyDictionary<string, MergeStructs.Shape> sourceShapes, string[] keys)
     {
         var frames = new List<LazyFrameHandle>(candidates.Count);
         for (int i = 0; i < candidates.Count; i++)
@@ -280,8 +281,10 @@ internal static class DeltaKernelMerge
         foreach (StructField field in sourceSchema.Fields)
         {
             // A source column written takes the type it is written as (a value that does not fit fails); others are only read.
+            // One whose struct fields differ from the table's is brought to them as the rows are written (NewRowColumns).
             ExprHandle value = PolarsWrapper.Col(field.Name);
-            if (writtenSchema.Field(field.Name) is { } written)
+            if (writtenSchema.Field(field.Name) is { } written
+                && !(StructShape(written.Type) is { } shape && MergeStructs.Compare(sourceShapes[field.Name], shape, field.Name).Kind != MergeStructs.Difference.None))
             {
                 using DataTypeHandle engineType = DeltaKernelScan.EngineType(written.Type);
                 value = PolarsWrapper.ExprCast(value, PolarsWrapper.DataTypeExprFromDataType(engineType), strict: true, wrapNumerical: false);
@@ -457,11 +460,20 @@ internal static class DeltaKernelMerge
     private static Counts Apply(
         DmlTable table, IReadOnlyList<AddAction> candidates, DataFrameHandle actions, LazyFrameHandle changed, StructType schema,
         StructType sourceSchema, IReadOnlyList<MergeClause> clauses, IReadOnlyList<IdentityColumn> generate, DmlPlan plan,
-        CancellationToken cancellationToken)
+        IReadOnlyDictionary<string, MergeStructs.Shape> sourceShapes, bool canEvolve, CancellationToken cancellationToken)
     {
         if (PolarsWrapper.DataFrameHeight(actions) == 0) return default;
         Snapshot snapshot = table.Snapshot;
         LazyFrameHandle Rows() => PolarsWrapper.LazyClone(changed);
+
+        // The type of an assignment's value over the changed rows (for columns holding structs).
+        MergeStructs.Shape TypeOf(ExprHandle value)
+        {
+            using LazyFrameHandle typed = PolarsWrapper.LazySelect(Rows(), [PolarsWrapper.Alias(value, "value")]);
+            using SchemaHandle typedSchema = PolarsWrapper.GetLazySchema(typed);
+            PolarsWrapper.GetSchemaFieldAt(typedSchema, 0, out _, out DataTypeHandle type);
+            using (type) return MergeStructs.Of(type);
+        }
         ExprHandle Is(params int[] kinds) => PolarsWrapper.IsIn(PolarsWrapper.Col(ActionColumn), Ints(kinds), nullsEqual: false);
 
         // Target rows replaced or deleted, per candidate file.
@@ -487,7 +499,7 @@ internal static class DeltaKernelMerge
             string[] rowIds = table.RowIdColumns;
             LazyFrameHandle newRows = table.Changed(PolarsWrapper.LazySelect(PolarsWrapper.LazyFilter(Rows(), Is(Insert, Update)),
             [
-                .. NewRowColumns(schema, snapshot.Schema, sourceSchema, clauses, generate), .. rowIds.Select(PolarsWrapper.Col),
+                .. NewRowColumns(schema, snapshot.Schema, sourceSchema, clauses, generate, sourceShapes, TypeOf, canEvolve), .. rowIds.Select(PolarsWrapper.Col),
                 PolarsWrapper.Col(ActionColumn), PolarsWrapper.Col(ClauseColumn),
             ]));
             // An inserted row takes the defaults of the columns its clause gives no value (Spark refuses a source that
@@ -654,29 +666,68 @@ internal static class DeltaKernelMerge
     /// insert has none (or a generated identity: those in <paramref name="generate"/> get consecutive values).
     /// </summary>
     private static IEnumerable<ExprHandle> NewRowColumns(StructType schema, StructType tableSchema, StructType sourceSchema, IReadOnlyList<MergeClause> clauses,
-        IReadOnlyList<IdentityColumn> generate)
+        IReadOnlyList<IdentityColumn> generate, IReadOnlyDictionary<string, MergeStructs.Shape> sourceShapes, Func<ExprHandle, MergeStructs.Shape> typeOf,
+        bool canEvolve)
     {
         foreach (StructField field in schema.Fields)
         {
             bool inTable = tableSchema.Field(field.Name) is not null;
+            MergeStructs.Shape? shape = StructShape(field.Type);
             IdentityColumn? identity = generate.FirstOrDefault(c => c.Name == field.Name);
             ExprHandle value = PolarsWrapper.LitNull();
             for (int i = clauses.Count - 1; i >= 0; i--)
             {
                 MergeClause clause = clauses[i];
                 if (clause.Kind is MergeClauseKind.MatchedDelete or MergeClauseKind.NotMatchedBySourceDelete) continue;
+                bool insert = clause.Kind == MergeClauseKind.NotMatchedInsert;
                 ExprHandle own = !Gives(clause, sourceSchema, field.Name)
-                    ? clause.Kind == MergeClauseKind.NotMatchedInsert
+                    ? insert
                         ? identity is null ? PolarsWrapper.LitNull() : DeltaKernelIdentity.Value(identity, InsertOrdinal())
-                        : inTable ? PolarsWrapper.Col(field.Name) : PolarsWrapper.LitNull()
-                    : clause.Set is { } set ? PolarsWrapper.CloneExpr(set.First(a => a.Column == field.Name).Value)
-                    : PolarsWrapper.Col(field.Name + SourceSuffix);
+                        : inTable ? TargetValue(field, tableSchema) : PolarsWrapper.LitNull()
+                    : clause.Set is { } set
+                        ? shape is null
+                            ? PolarsWrapper.CloneExpr(set.First(a => a.Column == field.Name).Value)
+                            : Fit(PolarsWrapper.CloneExpr(set.First(a => a.Column == field.Name).Value), typeOf(PolarsWrapper.CloneExpr(set.First(a => a.Column == field.Name).Value)), "assignment", false, insert)
+                    : shape is null ? PolarsWrapper.Col(field.Name + SourceSuffix) : Fit(PolarsWrapper.Col(field.Name + SourceSuffix), sourceShapes[field.Name], "source column", true, insert);
                 value = PolarsWrapper.IfElse(PolarsWrapper.Eq(PolarsWrapper.Col(ClauseColumn), PolarsWrapper.Lit(i)), own, value);
+
+                // A value of a column holding structs, brought to its fields: with evolution, a whole row's struct lacking a
+                // field keeps an updated row's value of it and gives an inserted row null (Delta's MERGE WITH SCHEMA EVOLUTION).
+                ExprHandle Fit(ExprHandle given, MergeStructs.Shape type, string what, bool wholeRows, bool inserted) =>
+                    MergeStructs.Fit(given, type, shape!, field.Name, what, wholeRows, canEvolve,
+                        path => inserted ? PolarsWrapper.LitNull() : MergeStructs.FieldOf(field.Name, path), static message => new DeltaException(message));
             }
             using DataTypeHandle type = DeltaKernelScan.EngineType(field.Type);
             yield return PolarsWrapper.Alias(
                 PolarsWrapper.ExprCast(value, PolarsWrapper.DataTypeExprFromDataType(type), strict: true, wrapNumerical: false), field.Name);
         }
+    }
+
+    /// <summary>A table column's value (read by the table's schema) with the struct fields of the schema written (fields an evolution added null).</summary>
+    private static ExprHandle TargetValue(StructField written, StructType tableSchema) =>
+        StructShape(written.Type) is { } shape && StructShape(tableSchema.Field(written.Name)!.Type) is { } read
+            ? MergeStructs.Conform(PolarsWrapper.Col(written.Name), read, shape)
+            : PolarsWrapper.Col(written.Name);
+
+    /// <summary>The engine type of a column holding structs; null for others.</summary>
+    private static MergeStructs.Shape? StructShape(DeltaType type)
+    {
+        using DataTypeHandle engine = DeltaKernelScan.EngineType(type);
+        MergeStructs.Shape shape = MergeStructs.Of(engine);
+        return MergeStructs.HoldsStruct(shape) ? shape : null;
+    }
+
+    /// <summary>The source's columns' types.</summary>
+    private static Dictionary<string, MergeStructs.Shape> Shapes(DataFrameHandle source)
+    {
+        Dictionary<string, MergeStructs.Shape> shapes = new(StringComparer.Ordinal);
+        using SchemaHandle schema = PolarsWrapper.GetDataFrameSchema(source);
+        for (ulong i = 0; i < PolarsWrapper.GetSchemaLen(schema); i++)
+        {
+            PolarsWrapper.GetSchemaFieldAt(schema, i, out string? name, out DataTypeHandle type);
+            using (type) shapes[name!] = MergeStructs.Of(type);
+        }
+        return shapes;
     }
 
     /// <summary>The position (0, 1, …) of an inserted row among the inserted rows.</summary>
@@ -699,9 +750,9 @@ internal static class DeltaKernelMerge
     private static LazyFrameHandle Conform(LazyFrameHandle rows, StructType schema, StructType tableSchema, string[] rowIds) =>
         PolarsWrapper.LazySelect(rows, [.. schema.Fields.Select(field =>
         {
-            // Columns of the table in the type written (it may have been widened); added ones null.
+            // Columns of the table in the type written (it may have been widened, its structs given fields); added ones null.
             using DataTypeHandle type = DeltaKernelScan.EngineType(field.Type);
-            ExprHandle value = tableSchema.Field(field.Name) is not null ? PolarsWrapper.Col(field.Name) : PolarsWrapper.LitNull();
+            ExprHandle value = tableSchema.Field(field.Name) is not null ? TargetValue(field, tableSchema) : PolarsWrapper.LitNull();
             return PolarsWrapper.Alias(
                 PolarsWrapper.ExprCast(value, PolarsWrapper.DataTypeExprFromDataType(type), strict: true, wrapNumerical: false), field.Name);
         }), .. rowIds.Select(PolarsWrapper.Col)]);
