@@ -6,7 +6,7 @@ ORC test files.
   table pyarrow reads back from `X.orc` (zstd-compressed Arrow IPC): the expected result. `ts_far.source.arrow` is the
   table written to `ts_far.orc`, whose timestamps (years 1 to 9999) pyarrow cannot read back.
   Without `--small` the script writes the full corpus the opt-in `OrcCorpusTests` read (`SESERAGI_ORC_CORPUS`).
-- `apache/`: files of the Apache ORC repository's `examples/` (Apache License 2.0), written by ORC Java and C++ since
+- `apache/`: files of the Apache ORC repository's `examples/` (Apache License 2.0, noted in the repository's `THIRD_PARTY_LICENSES.html`), written by ORC Java and C++ since
   Hive 0.11. `X.arrow` is pyarrow's reading of `X.orc` (`oracle_examples.py EXAMPLES_DIR OUT_DIR`, then zstd-compressed); `X.jsn.gz` is ORC Java's own (the repository's
   `examples/expected/`), for the files pyarrow cannot read (a root that is not a struct, LZO). `corrupt_*`,
   `encrypted_*`, `version1999`, `decimal64_v2` and `zero` are files this reader refuses.

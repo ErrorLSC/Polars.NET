@@ -1011,6 +1011,14 @@ written synchronously on completion.
 | `Parquet/Encodings/DeltaEncoders.cs` | DELTA_BINARY_PACKED written (blocks of 128 in four miniblocks, INT32 deltas wrapped to 32 bits), DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY (prefixes shared with the value before). |
 | `Parquet/MinimalParquetWriter.cs` | A small, dependency-free Parquet writer for fixed schemas (the `ParquetNode` model): optional and required fields, structs, maps, three-level lists, plain encoding, one row group, no compression. Internal; tests write fixtures with it. |
 | `Parquet/ParquetNodeArrow.cs` | `ParquetNode`s as the Arrow schema (and rows as a batch) `ParquetWriter` writes back to the same Parquet types (the Delta checkpoint schema; test fixtures): annotated leaves (strings, int8/int16, dates, decimals as numbers or big-endian bytes, UTC and local microsecond timestamps), structs, lists, string maps. |
+| `Orc/OrcProto.cs` | The protobuf messages of the file tail, stripe footers and row indexes (postscript, footer, metadata, types, stripes, streams, encodings, statistics, encryption), read with Sazanami's `ProtobufReader`; unknown fields skipped. |
+| `Orc/OrcCodec.cs` | Compressed streams: 3-byte chunk headers (length, original flag), each chunk decompressed with Sazanami's codecs (raw DEFLATE, Snappy, LZO1X, LZ4, Zstandard) into native scratch. |
+| `Orc/OrcRle.cs` | Integer run-length versions 1 and 2 (short repeat, direct, patched base, delta; MSB-first bit unpacking), byte runs and boolean runs (PRESENT, booleans). |
+| `Orc/OrcSchema.cs` | The type tree (column ids in preorder) to an Arrow schema: unions as structs of a tag and members, a non-struct root as `value`, a struct without fields as nulls, attributes as field metadata; versions read and refused. |
+| `Orc/OrcFile.cs` | Opening: the postscript and footer (any source: path, memory, seekable or not), the stripes' byte ranges for the columns read (one range per stripe, decompressed only for those columns). |
+| `Orc/OrcStripe.cs` | A stripe's streams by (column, kind), checked against the stripe and the file's columns; encodings checked (unknown ones and dictionaries of non-strings refused). |
+| `Orc/OrcColumns.cs` | Column decoders appending to native builders: integers, floats, booleans, strings (direct and dictionary; each length checked against the bytes left), binary, decimals (64- and 128-bit, refused when they do not fit), dates, timestamps (writer zone, nanoseconds, any unit asked), lists, maps, structs, unions. |
+| `Orc/OrcReader.cs`, `OrcReadOptions.cs` | Batches per stripe: column selection, row limit, row index column, row filter (Sazanami's `RowFilter`), timestamp units by name; synchronous and asynchronous (`DualMode`). |
 
 In Sazanami (generic, reusable by other formats):
 
@@ -1054,6 +1062,10 @@ In Sazanami (generic, reusable by other formats):
 | `Arrow/Builders/ArrowBatchAppender.cs` | Rows of many record batches appended as ranges, copied once into growable native buffers, taken as one batch (flat layouts, views with their long values copied, structs, lists, maps, fixed-size lists, dictionaries while they stay the same): the IPC dataset writer's gathering of short runs. |
 | `Concurrency/OrderedUnits.cs` | The datasets' read window, for any format: groups (files) planned ahead in order, their units (row groups, record batches) run ahead of a consumer taking the results in order within unit, byte and group bounds; units of a group found as it is read join as they are found; failures in order; a group freed when its last unit is taken (or kept for a result that still needs it). |
 | `Compression/Lz4Block.cs`, `Lz4Frame.cs`, `ZstdBlock.cs`, `SnappyBlock.cs` | Block codecs shared by Parquet, Arrow IPC and Avro. LZ4: the decoder copies 16 bytes at a time where the output leaves room (each sequence checked whole first, exact copies near the end, runs and short periods expanded); the encoder is LZ4's fast compressor (8192-entry table reused across calls without clearing, the step growing over data without matches, matches extended backward and compared 8 bytes at a time), its output depending on the input alone; frames of independent 64 KiB blocks, which writers compress side by side. |
+| `Encodings/Varint.cs` | Base-128 varints of 64 and 128 bits (one byte inline, an 8-byte load where the data leaves room; overlong and overflowing ones refused) and zigzag both ways. |
+| `Encodings/ProtobufReader.cs` | A protobuf wire-format reader over a span (fields, varints, fixed widths, length-delimited bytes, skipping; damage as `InvalidDataException`). |
+| `Encodings/BitUnpackingMsb.cs` | MSB-first bit unpacking of 1–64-bit values (ORC's run-length version 2), fast paths for 8, 16, 32 and 64 bits. |
+| `Compression/LzoBlock.cs`, `DeflateBlock.cs` | LZO1X decompression (ported from aircompressor's, Apache-2.0: one block or several end to end, every read, write and match checked) and raw DEFLATE (no zlib header, as ORC's ZLIB codec stores it). |
 | `Arrow/RowViews/ArrowRows.cs`, `ArrowRow.cs`, `ArrowList.cs`, `ArrowRowNode.cs` | Row view over a `RecordBatch` or `StructArray`: typed getters by ordinal, name or field id, nested structs, lists and maps, no allocation per row. |
 
 In Polars.NET (the engine integration):
@@ -1205,6 +1217,13 @@ what its predicate cannot match, and gives the rows of one thread on several). S
 `DataFrame.Rows<T>()` and the LINQ provider), `tests/Polars.CSharp.Tests/IO/ParquetManagedPipelineTests.cs` (managed read imported into Polars against Polars'
   own read). Through the Delta kernel: `tests/Seseragi.Lakehouse.Tests` (`ParquetFootersTests`,
   `CheckpointStatisticsTests`, `FileTypesTests`) and the F# `SeseragiFooterStatisticsTests`.
+* ORC (`tests/Seseragi.Files.Tests/Orc`): every corpus file against pyarrow's reading (`OrcOracle`; `TestData/orc`:
+  `gen_corpus.py` for pyarrow-written files, `oracle_examples.py` for the Apache ORC examples), LZO files and a
+  non-struct root against ORC Java's JSON dump, refusals (versions, encryption, damage), timestamp units, options;
+  `OrcDamageTests` builds files by hand (`HandBuiltOrc`) for damage no writer produces; fuzz findings kept under
+  `TestData/orc/fuzz`. The whole examples corpus is opt-in (`SESERAGI_ORC_CORPUS`). Shared pieces:
+  `tests/Sazanami.Tests` (`VarintTests`, `ProtobufReaderTests`, `BitUnpackingMsbTests`, `LzoBlockTests` against
+  liblzo2's blocks).
 * Fuzzing (by hand): `tests/Seseragi.Files.Fuzz` (`README.md` there: contract, guard pages, how to run it capped).
 * Engine level: `tests/Polars.CSharp.Tests/IO/AvroManagedTests.cs`, F# `AvroManagedTests.fs`.
 * Excel (`tests/Seseragi.Files.Tests`): `ExcelReadTests` (fixtures from openpyxl, xlsxwriter and a hand-written

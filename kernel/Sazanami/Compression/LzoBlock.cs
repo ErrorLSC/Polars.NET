@@ -1,144 +1,152 @@
+// Ported from aircompressor's LzoRawDecompressor (io.airlift.compress.lzo, https://github.com/airlift/aircompressor),
+// the LZO decoder ORC Java reads ORC's LZO chunks with. Licensed under the Apache License, Version 2.0
+// (http://www.apache.org/licenses/LICENSE-2.0); see THIRD_PARTY_LICENSES.html. Changes: spans in place of Unsafe
+// addresses (every read and write checked against its buffer), plain copies in place of the 8-byte over-copying, a
+// first literal run only from first bytes above 17 (an empty input's block, 0x11 0x00 0x00, is its end marker), and
+// InvalidDataException in place of MalformedInputException.
+
 namespace Kaminari.Sazanami.Compression;
 
 /// <summary>
-/// Decompression of an LZO1X block (the format of liblzo2's <c>lzo1x_*_compress</c>, as ORC's LZO codec and Hadoop's
-/// LZO streams store it): instructions that copy literals from the input or a match from the output already written,
-/// ending with the end-of-stream marker (<c>0x11 0x00 0x00</c>). Every read and write is checked against its buffer and
-/// every match against the output written so far; matches may overlap the bytes they produce (runs), so they copy
+/// Decompression of LZO1X data (as ORC's LZO codec and Hadoop's LZO streams store it): one block or several end to
+/// end, each made of commands that copy literals from the input or a match from the output already written, and
+/// ending with the end-of-block marker (a far match at distance 0). Every read and write is checked against its buffer
+/// and every match against the output written so far; matches may overlap the bytes they produce (runs), so they copy
 /// forward.
 /// </summary>
 internal static class LzoBlock
 {
-    // The longest count of zero bytes extending a length (as liblzo2 bounds it): longer is damage.
-    private const int MaxZeroBytes = int.MaxValue / 255 - 2;
-
     /// <summary>Decompresses <paramref name="source"/> into <paramref name="destination"/>; returns the bytes written.</summary>
-    /// <exception cref="InvalidDataException">The block is damaged, does not end where the input ends, or does not fit.</exception>
+    /// <exception cref="InvalidDataException">The data is damaged, ends inside a block, or does not fit.</exception>
     public static int Decompress(ReadOnlySpan<byte> source, Span<byte> destination)
     {
-        int ip = 0, op = 0;
-        if (source.Length < 3) throw Damaged("shorter than its end marker");
-        int t;
-        // After a match, the 0–3 literals that follow it (its low two bits); after a literal run, 4.
-        int state = 0;
-        if (source[0] > 17)
+        int input = 0, output = 0;
+        // Blocks may follow one another: decode until the input is used up.
+        while (input < source.Length)
         {
-            t = source[ip++] - 17;
-            if (t < 4)
+            bool firstCommand = true;
+            int lastLiteralLength = 0;
+            while (true)
             {
-                CopyLiterals(source, ref ip, destination, ref op, t);
-                state = t;
-            }
-            else
-            {
-                CopyLiterals(source, ref ip, destination, ref op, t);
-                state = 4;
-            }
-        }
-        while (true)
-        {
-            t = Byte(source, ref ip);
-            int matchFrom, length, next;
-            if (t < 16)
-            {
-                if (state == 0)
+                int command = Byte(source, ref input);
+                int matchLength, matchOffset, literalLength;
+                if (firstCommand && command > 17)
                 {
-                    // A literal run.
-                    if (t == 0) t = 15 + ExtendedLength(source, ref ip);
-                    CopyLiterals(source, ref ip, destination, ref op, t + 3);
-                    state = 4;
-                    continue;
+                    // A first command above 17: command - 17 literals only.
+                    matchLength = 0;
+                    matchOffset = 0;
+                    literalLength = command - 17;
                 }
-                next = t & 3;
-                if (state != 4)
+                else if ((command & 0b1111_0000) == 0)
                 {
-                    // A 2-byte match within 1 KiB, right after a match's literals.
-                    matchFrom = op - 1 - (t >> 2) - (Byte(source, ref ip) << 2);
-                    length = 2;
+                    if (lastLiteralLength == 0)
+                    {
+                        // 0b0000_LLLL (0b0000_0000)* 0bLLLL_LLLL: 4 or more literals only.
+                        matchLength = 0;
+                        matchOffset = 0;
+                        literalLength = command & 0b1111;
+                        if (literalLength == 0) literalLength = 0b1111 + VariableLength(source, ref input);
+                        literalLength += 3;
+                    }
+                    else if (lastLiteralLength <= 3)
+                    {
+                        // 0b0000_DDLL 0bHHHH_HHHH after 1–3 literals: 2 bytes from at most 1 KiB back.
+                        matchLength = 2;
+                        matchOffset = (command & 0b1100) >> 2 | Byte(source, ref input) << 2;
+                        literalLength = command & 0b11;
+                    }
+                    else
+                    {
+                        // 0b0000_DDLL 0bHHHH_HHHH after 4 or more literals: 3 bytes from 2–3 KiB back.
+                        matchLength = 3;
+                        matchOffset = ((command & 0b1100) >> 2 | Byte(source, ref input) << 2) | 0b1000_0000_0000;
+                        literalLength = command & 0b11;
+                    }
+                }
+                else if ((command & 0b1111_0000) == 0b0001_0000)
+                {
+                    // 0b0001_HMMM (0b0000_0000)* 0bMMMM_MMMM 0bDDDD_DDDD_DDDD_DDLL: 16–48 KiB back, or the end marker.
+                    matchLength = command & 0b111;
+                    if (matchLength == 0) matchLength = 0b111 + VariableLength(source, ref input);
+                    matchLength += 2;
+                    int trailer = Short(source, ref input);
+                    matchOffset = (command & 0b1000) << 11;
+                    matchOffset += trailer >> 2;
+                    // Distance 0: the end of the block.
+                    if (matchOffset == 0) break;
+                    matchOffset += 0b11_1111_1111_1111;
+                    literalLength = trailer & 0b11;
+                }
+                else if ((command & 0b1110_0000) == 0b0010_0000)
+                {
+                    // 0b001M_MMMM (0b0000_0000)* 0bMMMM_MMMM 0bDDDD_DDDD_DDDD_DDLL: within 16 KiB.
+                    matchLength = command & 0b1_1111;
+                    if (matchLength == 0) matchLength = 0b1_1111 + VariableLength(source, ref input);
+                    matchLength += 2;
+                    int trailer = Short(source, ref input);
+                    matchOffset = trailer >> 2;
+                    literalLength = trailer & 0b11;
                 }
                 else
                 {
-                    // A 3-byte match 2 KiB further back, right after a literal run.
-                    matchFrom = op - 1 - 0x800 - (t >> 2) - (Byte(source, ref ip) << 2);
-                    length = 3;
+                    // 0bMMMD_DDLL 0bHHHH_HHHH (commands 64 and up): 3–8 bytes within 2 KiB.
+                    matchLength = ((command & 0b1110_0000) >> 5) + 1;
+                    matchOffset = (command & 0b0001_1100) >> 2 | Byte(source, ref input) << 3;
+                    literalLength = command & 0b11;
                 }
-            }
-            else if (t >= 64)
-            {
-                // A 3–8-byte match within 2 KiB.
-                next = t & 3;
-                matchFrom = op - 1 - ((t >> 2) & 7) - (Byte(source, ref ip) << 3);
-                length = (t >> 5) + 1;
-            }
-            else if (t >= 32)
-            {
-                // A match within 16 KiB.
-                length = (t & 31) + 2;
-                if (length == 2) length = 33 + ExtendedLength(source, ref ip);
-                int word = Word(source, ref ip);
-                matchFrom = op - 1 - (word >> 2);
-                next = word & 3;
-            }
-            else
-            {
-                // A match 16–48 KiB back, or the end of the stream.
-                int far = (t & 8) << 11;
-                length = (t & 7) + 2;
-                if (length == 2) length = 9 + ExtendedLength(source, ref ip);
-                int word = Word(source, ref ip);
-                next = word & 3;
-                if (far == 0 && word >> 2 == 0)
+                firstCommand = false;
+
+                if (matchLength != 0)
                 {
-                    if (length != 3) throw Damaged("end marker of the wrong length");
-                    if (ip != source.Length) throw Damaged($"{source.Length - ip} bytes after its end marker");
-                    return op;
+                    // Offsets are stored minus one.
+                    int distance = matchOffset + 1;
+                    if (distance > output) throw Damaged($"a match {distance} bytes back, before the start of the output");
+                    if (matchLength > destination.Length - output) throw TooSmall(destination.Length);
+                    int from = output - distance;
+                    // Forward, byte by byte where the match overlaps what it writes (a run).
+                    if (distance >= matchLength) destination.Slice(from, matchLength).CopyTo(destination[output..]);
+                    else for (int i = 0; i < matchLength; i++) destination[output + i] = destination[from + i];
+                    output += matchLength;
                 }
-                matchFrom = op - far - (word >> 2) - 0x4000;
+
+                if (literalLength != 0)
+                {
+                    if (literalLength > source.Length - input) throw Damaged("literals past the end of the input");
+                    if (literalLength > destination.Length - output) throw TooSmall(destination.Length);
+                    source.Slice(input, literalLength).CopyTo(destination[output..]);
+                    input += literalLength;
+                    output += literalLength;
+                }
+                lastLiteralLength = literalLength;
             }
-            if (matchFrom < 0) throw Damaged($"a match {op - matchFrom} bytes back, before the start of the output");
-            if (length > destination.Length - op) throw TooSmall(destination.Length);
-            // Forward, byte by byte where the match overlaps what it writes.
-            if (op - matchFrom >= length) destination.Slice(matchFrom, length).CopyTo(destination[op..]);
-            else for (int i = 0; i < length; i++) destination[op + i] = destination[matchFrom + i];
-            op += length;
-            CopyLiterals(source, ref ip, destination, ref op, next);
-            state = next;
         }
+        return output;
     }
 
-    /// <summary>A length beyond its instruction's bits: zero bytes adding 255 each, then a byte added.</summary>
-    private static int ExtendedLength(ReadOnlySpan<byte> source, ref int ip)
+    /// <summary>A length beyond its command's bits: zero bytes adding 255 each, then a byte added.</summary>
+    private static int VariableLength(ReadOnlySpan<byte> source, ref int input)
     {
-        int zeros = 0;
-        while (Byte(source, ref ip) == 0)
+        int length = 0, next;
+        while ((next = Byte(source, ref input)) == 0)
         {
-            if (++zeros > MaxZeroBytes) throw Damaged("length too long");
+            length += 0b1111_1111;
+            if (length > int.MaxValue / 2) throw Damaged("a length too long");
         }
-        return zeros * 255 + source[ip - 1];
+        return length + next;
     }
 
-    private static void CopyLiterals(ReadOnlySpan<byte> source, ref int ip, Span<byte> destination, ref int op, int count)
+    private static int Byte(ReadOnlySpan<byte> source, ref int input) =>
+        input < source.Length ? source[input++] : throw Damaged("ends inside a block (no end marker)");
+
+    private static int Short(ReadOnlySpan<byte> source, ref int input)
     {
-        if (count == 0) return;
-        if (count > source.Length - ip) throw Damaged("literals past the end of the input");
-        if (count > destination.Length - op) throw TooSmall(destination.Length);
-        source.Slice(ip, count).CopyTo(destination[op..]);
-        ip += count;
-        op += count;
+        if (source.Length - input < 2) throw Damaged("ends inside a block (no end marker)");
+        int value = source[input] | source[input + 1] << 8;
+        input += 2;
+        return value;
     }
 
-    private static int Byte(ReadOnlySpan<byte> source, ref int ip) =>
-        ip < source.Length ? source[ip++] : throw Damaged("ends without its end marker");
+    private static InvalidDataException Damaged(string what) => new($"Damaged LZO data: {what}.");
 
-    private static int Word(ReadOnlySpan<byte> source, ref int ip)
-    {
-        if (source.Length - ip < 2) throw Damaged("ends without its end marker");
-        int word = source[ip] | source[ip + 1] << 8;
-        ip += 2;
-        return word;
-    }
-
-    private static InvalidDataException Damaged(string what) => new($"Damaged LZO block: {what}.");
-
-    private static InvalidDataException TooSmall(int length) => new($"An LZO block decompresses to more than the {length} bytes expected.");
+    private static InvalidDataException TooSmall(int length) => new($"LZO data decompresses to more than the {length} bytes expected.");
 }
