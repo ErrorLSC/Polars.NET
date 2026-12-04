@@ -535,7 +535,7 @@ Iceberg.Delete("./lake/readings", pl.col "Value" .< pl.lit 12.0)
 | `WhenNotMatchedBySourceUpdate` | table rows no source row matches | sets the columns named, from the table's columns only |
 | `WhenNotMatchedBySourceDelete` | table rows no source row matches | deletes them |
 
-With no clause, a merge updates the matched rows and inserts the others (an upsert). A key that is null matches nothing. With an update of matched rows, a table row that more than one source row matches fails the merge (as Spark's cardinality check). A clause that takes whole source rows passes over source columns the table lacks (as Spark; writes do not add columns); a table column the source lacks keeps its value in an update and is null in an insert (Spark refuses such a source). The clauses of rows no source row matches read the whole table; the others read only the files whose key range the source's keys fall into.
+With no clause, a merge updates the matched rows and inserts the others (an upsert). A key that is null matches nothing. With an update of matched rows, a table row that more than one source row matches fails the merge (as Spark's cardinality check). A clause that takes whole source rows passes over source columns the table lacks (as Spark; writes do not add columns); a table column the source lacks is refused, as Spark refuses it, unless the merge has `canEvolve`: then it keeps its value in an update and takes its write default (else null) in an insert. A source column no clause takes is not looked at. The clauses of rows no source row matches read the whole table; the others read only the files whose key range the source's keys fall into.
 
 The table's `write.update.mode` and `write.merge.mode` say how rows are changed, as Spark changes them: copy-on-write (the default) writes again the data files holding changed rows; merge-on-read writes the new rows to new data files and the rows they replace to position delete files. A merge that only inserts appends. When an update or a merge changes nothing, nothing is committed.
 
@@ -591,7 +591,7 @@ corrections
 
 :::
 
-In C#, `Iceberg.Table<T>(location)` (and `IcebergRestCatalog.Table<T>(ns, table)`) names a table by the type of its rows; its `Merge` takes a source of any rows (a list, an array, a LINQ query over a frame) and key selectors, and the clauses are lambdas over those types, compiled to the engine as LINQ queries are. Keys may have different names on the two sides; the rules above apply:
+In C#, `Iceberg.Table<T>(location)` (and `IcebergRestCatalog.Table<T>(ns, table)`) names a table by the type of its rows; its `Merge` takes a source of any rows (a list, an array, a LINQ query over a frame) and key selectors, and the clauses are lambdas over those types, compiled to the engine as LINQ queries are. Keys may have different names on the two sides. A clause of whole rows (`m.Update()`, `n.Insert()`, or no clause) sets the table's columns the source's type has: the others keep their values in an update and take their write defaults in an insert. The rules above apply:
 
 ```csharp
 var corrections = new List<Correction> { new(1, "north", new DateTime(2026, 3, 1, 8, 0, 0), 12.75, false), new(2, "north", new DateTime(2026, 3, 2, 9, 30, 0), 0, true) };
