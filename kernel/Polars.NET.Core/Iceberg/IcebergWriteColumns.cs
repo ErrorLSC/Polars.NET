@@ -84,7 +84,8 @@ internal static class IcebergWriteColumns
             {
                 IcebergField field = written.Fields[i];
                 ExprHandle value;
-                if (given.TryGetValue(field.Name, out IcebergType? data) && data is IcebergPrimitive { Kind: PrimitiveKind.Unknown } && field.Required)
+                bool present = given.TryGetValue(field.Name, out IcebergType? data);
+                if (present && data is IcebergPrimitive { Kind: PrimitiveKind.Unknown } && field.Required)
                     throw new IcebergException($"The rows' column '{field.Name}' holds nulls only (the null type); the table at {location} requires its values.");
                 if (data is not null and not IcebergPrimitive { Kind: PrimitiveKind.Unknown })
                 {
@@ -97,15 +98,15 @@ internal static class IcebergWriteColumns
                     }
                     value = PolarsWrapper.Col(field.Name);
                 }
+                else if (!present && WriteDefault(field, location) is { } filled)
+                {
+                    // Format version 3's write default: the value of a column the rows lack (a column of nulls given stays null).
+                    value = filled;
+                    reshaped[i] = HoldsFixedBytes(field.Type);
+                }
                 else if (field.Required)
                 {
-                    throw new IcebergException($"The rows lack the column '{field.Name}', which the table at {location} requires.");
-                }
-                else if (field.WriteDefault is { } writeDefault)
-                {
-                    // Format version 3's write-default: a writer must write it where rows give no value. Not applied yet.
-                    throw new IcebergException($"The rows lack the column '{field.Name}', whose write default ({writeDefault}) the table at {location} asks "
-                                               + "writers to fill in, which this writer does not do yet: give the column's values.");
+                    throw new IcebergException($"The rows lack the column '{field.Name}', which the table at {location} requires (and has no write default to fill in).");
                 }
                 else
                 {
@@ -167,8 +168,9 @@ internal static class IcebergWriteColumns
                 foreach (IcebergField tf in t.Fields)
                 {
                     if (d.Fields.FirstOrDefault(df => df.Name == tf.Name) is { } df) CheckFits(df.Type, tf.Type, $"{column}.{tf.Name}");
-                    else if (tf.Required)
-                        throw new IcebergException($"The struct column '{column}' lacks the field '{tf.Name}', which the table requires (its fields: {string.Join(", ", t.Fields.Select(f => f.Name))}).");
+                    else if (tf.Required && tf.WriteDefault is null or "null")
+                        throw new IcebergException($"The struct column '{column}' lacks the field '{tf.Name}', which the table requires and has no write default "
+                                                   + $"to fill in (its fields: {string.Join(", ", t.Fields.Select(f => f.Name))}).");
                 }
                 return;
             case (IcebergList d, IcebergList t):
@@ -456,7 +458,10 @@ internal static class IcebergWriteColumns
             HashSet<string> uuids = new(StringComparer.Ordinal);
             Uuids(field.Type, field.Name, uuids);
             var rules = new Kaminari.Sazanami.Arrow.Compute.ArrowConversionRules(InsertMissingFields: true, FixedBytes: true, UuidPaths: uuids);
-            if (Kaminari.Sazanami.Arrow.Compute.ArrowWidening.TryCompile(from, Target(field.Type, from), rules, field.Name, out var conversion, out var error))
+            IArrowType target = Target(field.Type, from);
+            // Struct fields the rows lack take their write defaults (nulls where none).
+            if (Kaminari.Sazanami.Arrow.Compute.ArrowWidening.TryCompile(from, target, rules, field.Name, out var conversion, out var error,
+                    Defaults(field, target, location)?.Field(field.Name)))
                 return conversion;
             throw new IcebergException($"The column '{error.Path}' cannot be written to the table at {location}: {error.Message} (cast it to the table's type first).");
         }
@@ -534,6 +539,49 @@ internal static class IcebergWriteColumns
                 throw new IcebergException($"The table's type {table} is not one this writer writes.");
         }
     }
+
+    // ------------------------------------------------------------------ write defaults
+
+    /// <summary>
+    /// A column's write default (format version 3: the value writers fill in where rows lack the column) as a literal of
+    /// the engine type it is written from (fixed and uuid values as binaries); null when it has none, or a null one.
+    /// </summary>
+    /// <exception cref="IcebergException">The default is not a value of the column's type, or of a type this writer fills in.</exception>
+    internal static ExprHandle? WriteDefault(IcebergField field, string location)
+    {
+        if (field.WriteDefault is null or "null") return null;
+        IArrowType type = LiteralType(field.Type, field.Name);
+        if (Defaults(field, type, location)?.Field(field.Name)?.ScalarFor(type) is not { } scalar) return null;
+        using IArrowArray array = Kaminari.Sazanami.Arrow.Builders.ConstantArrays.Of(scalar, 1);
+        return PolarsWrapper.First(PolarsWrapper.Lit(Polars.NET.Core.Arrow.ArrowFfiBridge.ImportSeries(field.Name, array)), ignoreNulls: false);
+    }
+
+    /// <summary>The write defaults of a column and the fields below it, as values of the Arrow type it is written as; null when it has none.</summary>
+    private static Kaminari.Sazanami.Arrow.Compute.ArrowDefaults? Defaults(IcebergField field, IArrowType type, string location)
+    {
+        List<ColumnDefault> defaults = Kaminari.Seseragi.Lakehouse.Iceberg.Scan.IcebergDefaults.Write(new IcebergStruct([field]));
+        if (defaults.Count == 0) return null;
+        try
+        {
+            return ColumnDefaults.Build(defaults, new Apache.Arrow.Schema([new Apache.Arrow.Field(field.Name, type, true)], null), static _ => null,
+                $"The write defaults of the table at {location}");
+        }
+        catch (ArgumentException e)
+        {
+            throw new IcebergException(e.Message, e);
+        }
+    }
+
+    /// <summary>The Arrow type of the engine's values of a column (<see cref="EngineType"/>): what a literal of its write default is made as.</summary>
+    private static IArrowType LiteralType(IcebergType type, string column) => type switch
+    {
+        IcebergStruct s => new StructType([.. s.Fields.Select(f => new Apache.Arrow.Field(f.Name, LiteralType(f.Type, $"{column}.{f.Name}"), nullable: true))]),
+        IcebergPrimitive { Kind: PrimitiveKind.Binary or PrimitiveKind.Fixed or PrimitiveKind.Uuid } => BinaryType.Default,
+        IcebergPrimitive { Kind: PrimitiveKind.Time } => new Time64Type(Apache.Arrow.Types.TimeUnit.Nanosecond),
+        IcebergPrimitive { Kind: PrimitiveKind.Variant or PrimitiveKind.Geometry or PrimitiveKind.Geography or PrimitiveKind.Unknown } p =>
+            throw new IcebergException($"The table's column '{column}' of type {p} has a write default, which a column of the type cannot have: its default is null."),
+        _ => Target(type, null),
+    };
 
     // ------------------------------------------------------------------ types
 

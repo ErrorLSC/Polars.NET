@@ -643,6 +643,23 @@ public sealed partial class IcebergRestCatalog(string uri, IcebergRestCredential
     public Task SetColumnCommentAsync(string[] ns, string table, string column, string comment, CancellationToken cancellationToken = default) =>
         AlterTableAsync(ns, table, [IcebergChange.SetColumnComment(column, comment)], cancellationToken);
 
+    /// <summary>Sets a column's write default (<see cref="IcebergChange.SetColumnDefault"/>; null removes it) of a table of the catalog; see <see cref="AlterTable"/>.</summary>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="column">The column's dotted path.</param>
+    /// <param name="value">The value, or null to remove it.</param>
+    public void SetColumnDefault(string[] ns, string table, string column, object? value) =>
+        AlterTable(ns, table, [IcebergChange.SetColumnDefault(column, value)]);
+
+    /// <inheritdoc cref="SetColumnDefault(string[], string, string, object?)"/>
+    /// <param name="ns">The table's namespace.</param>
+    /// <param name="table">The table's name.</param>
+    /// <param name="column">The column's dotted path.</param>
+    /// <param name="value">The value, or null to remove it.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public Task SetColumnDefaultAsync(string[] ns, string table, string column, object? value, CancellationToken cancellationToken = default) =>
+        AlterTableAsync(ns, table, [IcebergChange.SetColumnDefault(column, value)], cancellationToken);
+
     /// <summary>Moves a column within its struct (<see cref="IcebergChange.MoveColumn"/>) to a table of the catalog; see <see cref="AlterTable"/>.</summary>
     /// <param name="ns">The table's namespace.</param>
     /// <param name="table">The table's name.</param>

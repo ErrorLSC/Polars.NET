@@ -88,6 +88,20 @@ public class IcebergFixedUuidStructTests
         }
     }
 
+    [Theory]
+    [InlineData("parquet")]
+    [InlineData("avro")]
+    public void Fixed_and_uuid_columns_write_their_write_defaults_where_rows_lack_them(string format)
+    {
+        // Write defaults as Java writes them (a version 2 table takes them): hexadecimal bytes, a uuid's text.
+        using var dir = new TempDirectory("iceberg-fixed-uuid-");
+        string table = Table(dir, FixedUuid.Replace("\"type\": \"fixed[4]\"}", "\"type\": \"fixed[4]\", \"write-default\": \"0A0B0C0D\"}")
+                .Replace("\"type\": \"uuid\"}", $"\"type\": \"uuid\", \"write-default\": \"{Uuid1}\"}}"),
+            properties: $"\"write.format.default\": \"{format}\"");
+        using (DataFrame rows = DataFrame.From<OnlyId>([new(1)])) rows.WriteIceberg(table);
+        Assert.Equal(["1:0A0B0C0D:" + Convert.ToHexString(UuidBytes(Uuid1))], Rows(table));
+    }
+
     [Fact]
     public void Values_that_do_not_fit_are_refused_naming_the_column_and_the_value()
     {
@@ -178,7 +192,7 @@ public class IcebergFixedUuidStructTests
         using (DataFrame extra = DataFrame.From<Extra>([new(3, new(1, "z"))]))
             Assert.Equal($"The struct column 's' has a field 'd' the table's lacks (its fields: a, b, c).", Assert.Throws<IcebergException>(() => extra.WriteIceberg(table)).Message);
         using (DataFrame missing = DataFrame.From<Missing>([new(3, new("z"))]))
-            Assert.Equal("The struct column 's' lacks the field 'a', which the table requires (its fields: a, b, c).",
+            Assert.Equal("The struct column 's' lacks the field 'a', which the table requires and has no write default to fill in (its fields: a, b, c).",
                 Assert.Throws<IcebergException>(() => missing.WriteIceberg(table)).Message);
     }
 }

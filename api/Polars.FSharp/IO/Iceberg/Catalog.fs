@@ -183,14 +183,16 @@ type IcebergSortField =
         let partition = IcebergPartitionField.Of(IcebergPartitionInfo(info.Column, info.Transform, info.Parameter, ""))
         { Column = info.Column; Transform = partition.Transform; Descending = info.Descending; NullsFirst = info.NullsFirst }
 
-/// <summary>A column Iceberg.AddColumns adds (optional: Iceberg adds no required column).</summary>
+/// <summary>A column Iceberg.AddColumns adds (see IcebergChange.AddColumn).</summary>
 /// <param name="column">Its name; dotted to add it to a struct column (address.zip), through a list's element as element and a
 /// map's value as value (items.element.price).</param>
 /// <param name="dataType">Its type (nested fields inside it are optional too).</param>
 /// <param name="comment">Its comment.</param>
 /// <param name="after">The column of the same struct it comes after (its name only); omitted for the end (or first, with first).</param>
 /// <param name="first">Whether it comes first in its struct.</param>
-type IcebergNewColumn(column: string, dataType: DataType, ?comment: string, ?after: string, ?first: bool) =
+/// <param name="defaultValue">Its default value (see IcebergChange.AddColumn).</param>
+/// <param name="required">Whether it is required (only with a default).</param>
+type IcebergNewColumn(column: string, dataType: DataType, ?comment: string, ?after: string, ?first: bool, ?defaultValue: obj, ?required: bool) =
     /// <summary>The column.</summary>
     member _.Column = column
     /// <summary>Its type.</summary>
@@ -201,6 +203,10 @@ type IcebergNewColumn(column: string, dataType: DataType, ?comment: string, ?aft
     member _.After = Option.toObj after
     /// <summary>Whether it comes first.</summary>
     member _.First = defaultArg first false
+    /// <summary>Its default value, or null.</summary>
+    member _.Default = Option.toObj defaultValue
+    /// <summary>Whether it is required.</summary>
+    member _.Required = defaultArg required false
 
 /// <summary>
 /// A change to an Iceberg table's schema, partitioning, sort order, properties or branches and tags, for Iceberg.AlterTable: made by the
@@ -225,10 +231,32 @@ type IcebergChange private (alteration: IcebergAlteration, text: string) =
             | _ -> ""
         IcebergAlter.FieldName(field.Name, field.Column + suffix)
 
-    /// <summary>Adds an optional column (ADD COLUMN); rows already written read null for it. Refused when its struct has a column of the name, or one differing only by case.</summary>
-    static member AddColumn(column: string, dataType: DataType, ?comment: string, ?after: string, ?first: bool) =
+    /// <summary>
+    /// Adds a column (ADD COLUMN); rows already written read null for it, or its default. Refused when its struct has a column of the name, or one
+    /// differing only by case. A default (format version 3) is both the value the rows already written read (its initial default) and the one
+    /// writes of rows without the column write (its write default; SetColumnDefault changes that one), as Iceberg's Java library adds a column
+    /// with a default; of a primitive column only, as a value of its type: bool; an integer; float32 or float (finite); decimal (of the column's
+    /// scale or fewer digits after the point); string; DateOnly; TimeOnly; DateTime for a timestamp without a time zone, DateTimeOffset for one
+    /// with; byte[] for binaries and fixed values; Guid for uuids. A required column (NOT NULL) needs a default.
+    /// </summary>
+    static member AddColumn(column: string, dataType: DataType, ?comment: string, ?after: string, ?first: bool, ?defaultValue: obj, ?required: bool) =
         use handle = dataType.CreateHandle()
-        IcebergChange(IcebergAlter.AddColumn(column, handle, Option.toObj comment, Option.toObj after, defaultArg first false), $"ADD COLUMN {column}")
+        let required = defaultArg required false
+        let shown = match defaultValue with Some v -> $" DEFAULT {v}" | None -> ""
+        IcebergChange(IcebergAlter.AddColumn(column, handle, Option.toObj comment, Option.toObj after, defaultArg first false, Option.toObj defaultValue, required),
+                      $"""ADD COLUMN {column}{(if required then " NOT NULL" else "")}{shown}""")
+
+    static member internal Of(column: IcebergNewColumn) =
+        IcebergChange.AddColumn(column.Column, column.DataType, ?comment = Option.ofObj column.Comment, ?after = Option.ofObj column.After, first = column.First,
+                                ?defaultValue = Option.ofObj column.Default, required = column.Required)
+
+    /// <summary>
+    /// Sets a column's write default (format version 3; Spark's ALTER COLUMN … SET DEFAULT, which Spark itself does not run on Iceberg tables): the
+    /// value writes of rows without the column write (a column of nulls given stays null); null removes it. The rows already written keep reading
+    /// what they did (its initial default stays), as Java's updateColumnDefault leaves it. A table of format version 2 takes write defaults too.
+    /// </summary>
+    static member SetColumnDefault(column: string, value: obj) =
+        IcebergChange(IcebergAlter.SetColumnDefault(column, value), (if isNull value then $"ALTER COLUMN {column} DROP DEFAULT" else $"ALTER COLUMN {column} SET DEFAULT {value}"))
 
     /// <summary>Renames a column (RENAME COLUMN); its data keeps its field id, nothing is rewritten.</summary>
     static member RenameColumn(column: string, newName: string) =
@@ -634,11 +662,11 @@ type Iceberg =
 
     /// <summary>Adds columns (IcebergChange.AddColumn, each) in one commit; see AlterTable.</summary>
     static member AddColumns(location: string, columns: IcebergNewColumn seq, ?cloudOptions: CloudOptions) : unit =
-        Iceberg.AlterTable(location, columns |> Seq.map (fun c -> IcebergChange.AddColumn(c.Column, c.DataType, ?comment = Option.ofObj c.Comment, ?after = Option.ofObj c.After, first = c.First)), ?cloudOptions = cloudOptions)
+        Iceberg.AlterTable(location, columns |> Seq.map IcebergChange.Of, ?cloudOptions = cloudOptions)
 
     /// <summary>Adds columns (IcebergChange.AddColumn, each) in one commit; see AlterTable.</summary>
     static member AddColumnsAsync(location: string, columns: IcebergNewColumn seq, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
-        Iceberg.AlterTableAsync(location, columns |> Seq.map (fun c -> IcebergChange.AddColumn(c.Column, c.DataType, ?comment = Option.ofObj c.Comment, ?after = Option.ofObj c.After, first = c.First)), ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+        Iceberg.AlterTableAsync(location, columns |> Seq.map IcebergChange.Of, ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
 
     /// <summary>Renames a column (IcebergChange.RenameColumn); see AlterTable.</summary>
     static member RenameColumn(location: string, column: string, newName: string, ?cloudOptions: CloudOptions) : unit =
@@ -671,6 +699,14 @@ type Iceberg =
     /// <summary>Makes a required column optional (IcebergChange.DropColumnNotNull); see AlterTable.</summary>
     static member DropColumnNotNullAsync(location: string, column: string, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
         Iceberg.AlterTableAsync(location, [ IcebergChange.DropColumnNotNull column ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
+
+    /// <summary>Sets a column's write default (IcebergChange.SetColumnDefault; null removes it); see AlterTable.</summary>
+    static member SetColumnDefault(location: string, column: string, value: obj, ?cloudOptions: CloudOptions) : unit =
+        Iceberg.AlterTable(location, [ IcebergChange.SetColumnDefault(column, value) ], ?cloudOptions = cloudOptions)
+
+    /// <summary>Sets a column's write default (IcebergChange.SetColumnDefault; null removes it); see AlterTable.</summary>
+    static member SetColumnDefaultAsync(location: string, column: string, value: obj, ?cloudOptions: CloudOptions, ?cancellationToken: CancellationToken) =
+        Iceberg.AlterTableAsync(location, [ IcebergChange.SetColumnDefault(column, value) ], ?cloudOptions = cloudOptions, ?cancellationToken = cancellationToken)
 
     /// <summary>Sets a column's comment (IcebergChange.SetColumnComment); see AlterTable.</summary>
     static member SetColumnComment(location: string, column: string, comment: string, ?cloudOptions: CloudOptions) : unit =
@@ -1596,11 +1632,11 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
 
     /// <summary>Adds columns (IcebergChange.AddColumn, each) in one commit; of a table of the catalog; see AlterTable.</summary>
     member this.AddColumns(ns: string array, table: string, columns: IcebergNewColumn seq) : unit =
-        this.AlterTable(ns, table, columns |> Seq.map (fun c -> IcebergChange.AddColumn(c.Column, c.DataType, ?comment = Option.ofObj c.Comment, ?after = Option.ofObj c.After, first = c.First)))
+        this.AlterTable(ns, table, columns |> Seq.map IcebergChange.Of)
 
     /// <summary>Adds columns (IcebergChange.AddColumn, each) in one commit; of a table of the catalog; see AlterTable.</summary>
     member this.AddColumnsAsync(ns: string array, table: string, columns: IcebergNewColumn seq, ?cancellationToken: CancellationToken) =
-        this.AlterTableAsync(ns, table, columns |> Seq.map (fun c -> IcebergChange.AddColumn(c.Column, c.DataType, ?comment = Option.ofObj c.Comment, ?after = Option.ofObj c.After, first = c.First)), ?cancellationToken = cancellationToken)
+        this.AlterTableAsync(ns, table, columns |> Seq.map IcebergChange.Of, ?cancellationToken = cancellationToken)
 
     /// <summary>Renames a column (IcebergChange.RenameColumn); of a table of the catalog; see AlterTable.</summary>
     member this.RenameColumn(ns: string array, table: string, column: string, newName: string) : unit =
@@ -1633,6 +1669,14 @@ type IcebergRestCatalog(uri: string, ?credentials: IcebergRestCredentials, ?ware
     /// <summary>Makes a required column optional (IcebergChange.DropColumnNotNull); of a table of the catalog; see AlterTable.</summary>
     member this.DropColumnNotNullAsync(ns: string array, table: string, column: string, ?cancellationToken: CancellationToken) =
         this.AlterTableAsync(ns, table, [ IcebergChange.DropColumnNotNull column ], ?cancellationToken = cancellationToken)
+
+    /// <summary>Sets a column's write default (IcebergChange.SetColumnDefault; null removes it); of a table of the catalog; see AlterTable.</summary>
+    member this.SetColumnDefault(ns: string array, table: string, column: string, value: obj) : unit =
+        this.AlterTable(ns, table, [ IcebergChange.SetColumnDefault(column, value) ])
+
+    /// <summary>Sets a column's write default (IcebergChange.SetColumnDefault; null removes it); of a table of the catalog; see AlterTable.</summary>
+    member this.SetColumnDefaultAsync(ns: string array, table: string, column: string, value: obj, ?cancellationToken: CancellationToken) =
+        this.AlterTableAsync(ns, table, [ IcebergChange.SetColumnDefault(column, value) ], ?cancellationToken = cancellationToken)
 
     /// <summary>Sets a column's comment (IcebergChange.SetColumnComment); of a table of the catalog; see AlterTable.</summary>
     member this.SetColumnComment(ns: string array, table: string, column: string, comment: string) : unit =

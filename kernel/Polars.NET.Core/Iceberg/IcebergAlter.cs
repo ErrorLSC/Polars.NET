@@ -38,17 +38,27 @@ internal sealed class IcebergAlteration
 /// </summary>
 internal static class IcebergAlter
 {
-    /// <summary>Adds an optional column (its parent a struct: <c>s.f</c>, <c>l.element.f</c>, <c>m.value.f</c>).</summary>
+    /// <summary>Adds a column (its parent a struct: <c>s.f</c>, <c>l.element.f</c>, <c>m.value.f</c>).</summary>
     /// <param name="column">The new column's dotted path.</param>
     /// <param name="type">Its type (not consumed).</param>
     /// <param name="comment">Its comment, or null.</param>
     /// <param name="after">The sibling it comes after, or null (the end of its struct, or first).</param>
     /// <param name="first">Whether it comes first.</param>
-    public static IcebergAlteration AddColumn(string column, DataTypeHandle type, string? comment, string? after, bool first)
+    /// <param name="defaultValue">Its default value (initial and write default, format version 3), or null.</param>
+    /// <param name="required">Whether it is required (only with a default).</param>
+    public static IcebergAlteration AddColumn(string column, DataTypeHandle type, string? comment, string? after, bool first, object? defaultValue = null,
+        bool required = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(column);
         ArgumentNullException.ThrowIfNull(type);
-        return new(new TableEdit.AddColumn(column, IcebergWriteColumns.IcebergTypeOf(type, column), comment, after, first));
+        return new(new TableEdit.AddColumn(column, IcebergWriteColumns.IcebergTypeOf(type, column), comment, after, first, defaultValue, required));
+    }
+
+    /// <summary>Sets a column's write default (null removes it); its initial default stays.</summary>
+    public static IcebergAlteration SetColumnDefault(string column, object? value)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(column);
+        return new(new TableEdit.SetColumnDefault(column, value));
     }
 
     public static IcebergAlteration RenameColumn(string column, string newName)

@@ -666,3 +666,27 @@ let ``Format version 3 types: nanosecond timestamps, and JSON texts written as v
     texts.WriteIceberg variants
     use read = DataFrame.ReadIceberg variants
     Assert.Equal(2L, read.Height)
+
+type WithNote = { Id: int64; Region: string; Day: DateOnly; Ts: DateTime; Note: string option; Level: int }
+
+[<Fact>]
+let ``Column defaults: added with a column, changed and removed; rows lacking the column write the write default`` () =
+    use dir = new TempDirectory("iceberg-fs-defaults-")
+    let table = dir.Path
+    use first = frame [ reading 1L "eu" ]
+    first.WriteIceberg(table, properties = Map [ "format-version", "3" ])
+    Iceberg.AddColumns(table, [ IcebergNewColumn("Note", DataType.String, defaultValue = box "n0")
+                                IcebergNewColumn("Level", DataType.Int32, defaultValue = box 1, required = true) ])
+    Iceberg.SetColumnDefault(table, "Note", box "n1")
+    use second = frame [ reading 2L "us" ]
+    second.WriteIceberg table
+    Iceberg.AlterTable(table, [ IcebergChange.SetColumnDefault("Note", null) ])
+    use third = frame [ reading 3L "eu" ]
+    third.WriteIceberg table
+    use read = DataFrame.ReadIceberg table
+    let rows = read.ToRecords<WithNote>() |> Seq.sortBy _.Id |> Seq.map (fun r -> r.Id, r.Note, r.Level) |> List.ofSeq
+    Assert.Equal<(int64 * string option * int) list>([ 1L, Some "n0", 1; 2L, Some "n1", 1; 3L, None, 1 ], rows)
+    Assert.Equal("ALTER COLUMN Note SET DEFAULT n1", IcebergChange.SetColumnDefault("Note", box "n1").ToString())
+    // A required column needs a default.
+    let refused = Assert.Throws<IcebergException>(fun () -> Iceberg.AddColumns(table, [ IcebergNewColumn("Other", DataType.Int32, required = true) ]))
+    Assert.Contains("is to be required, and has no default value", refused.Message)

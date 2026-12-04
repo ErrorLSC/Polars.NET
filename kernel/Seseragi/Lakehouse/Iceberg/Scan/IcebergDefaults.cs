@@ -16,10 +16,19 @@ internal static class IcebergDefaults
 {
     /// <summary>The <c>initial-default</c>s of <paramref name="schema"/>'s fields at any depth, as dataset defaults.</summary>
     /// <exception cref="IcebergException">A default is not a value of its field's type, or one a dataset cannot take (a list's or map's).</exception>
-    public static List<ColumnDefault> Initial(IcebergSchema schema)
+    public static List<ColumnDefault> Initial(IcebergSchema schema) => Of(schema.Struct, write: false);
+
+    /// <summary>
+    /// The <c>write-default</c>s of <paramref name="fields"/> and the fields at any depth below them, as defaults of
+    /// values (the values writers fill in where rows lack a field).
+    /// </summary>
+    /// <exception cref="IcebergException">A default is not a value of its field's type, or one a dataset cannot take (a list's or map's).</exception>
+    public static List<ColumnDefault> Write(IcebergStruct fields) => Of(fields, write: true);
+
+    private static List<ColumnDefault> Of(IcebergStruct root, bool write)
     {
         List<ColumnDefault> defaults = [];
-        Walk(schema.Struct, []);
+        Walk(root, []);
         return defaults;
 
         void Walk(IcebergType type, string[] path)
@@ -30,7 +39,7 @@ internal static class IcebergDefaults
                     foreach (IcebergField f in s.Fields)
                     {
                         string[] here = [.. path, f.Name];
-                        if (f.InitialDefault is { } json && Value(json, f.Type, string.Join('.', here)) is var (has, value) && has)
+                        if ((write ? f.WriteDefault : f.InitialDefault) is { } json && Value(json, f.Type, string.Join('.', here), write) is var (has, value) && has)
                             defaults.Add(new ColumnDefault(here, value));
                         Walk(f.Type, here);
                     }
@@ -113,8 +122,9 @@ internal static class IcebergDefaults
     /// them exactly); binaries and fixed values are hex; uuids their 16 bytes; a struct's default is an object (its
     /// fields take their own defaults).
     /// </summary>
-    internal static (bool Has, object? Value) Value(string json, IcebergType type, string field)
+    internal static (bool Has, object? Value) Value(string json, IcebergType type, string field, bool write = false)
     {
+        string kind = write ? "write default" : "initial default";
         ReadOnlySpan<byte> s = System.Text.Encoding.UTF8.GetBytes(json);
         JsonSlot slot;
         try
@@ -123,7 +133,7 @@ internal static class IcebergDefaults
         }
         catch (JsonSyntaxException e)
         {
-            throw Invalid(field, json, e.Message);
+            throw Invalid(field, json, e.Message, kind);
         }
         if (slot.Type == JsonTokenType.Null) return (false, null);
         try
@@ -132,7 +142,7 @@ internal static class IcebergDefaults
             {
                 (IcebergStruct, JsonTokenType.StartObject) => ColumnDefault.Struct,
                 (IcebergList or IcebergMap, _) => throw new IcebergException(
-                    $"The field '{field}' has a non-null initial default ({json}): defaults of lists and maps are not read by this kernel."),
+                    $"The field '{field}' has a non-null {kind} ({json}): defaults of lists and maps are not read by this kernel."),
                 (IcebergPrimitive { Kind: PrimitiveKind.Boolean }, JsonTokenType.True or JsonTokenType.False) => slot.Type == JsonTokenType.True,
                 (IcebergPrimitive { Kind: PrimitiveKind.Int or PrimitiveKind.Long or PrimitiveKind.Float or PrimitiveKind.Double }, JsonTokenType.Number) =>
                     System.Text.Encoding.UTF8.GetString(JsonFields.Text(s, slot)),
@@ -140,15 +150,15 @@ internal static class IcebergDefaults
                 (IcebergPrimitive { Kind: PrimitiveKind.Uuid }, JsonTokenType.String) => Convert.FromHexString(JsonFields.String(s, slot, field)!.Replace("-", "")),
                 (IcebergPrimitive { Kind: PrimitiveKind.String or PrimitiveKind.Decimal or PrimitiveKind.Date or PrimitiveKind.Time or PrimitiveKind.Timestamp
                     or PrimitiveKind.TimestampTz or PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs }, JsonTokenType.String) => JsonFields.String(s, slot, field)!,
-                _ => throw Invalid(field, json, $"not a value of {type}"),
+                _ => throw Invalid(field, json, $"not a value of {type}", kind),
             });
         }
         catch (FormatException e)
         {
-            throw Invalid(field, json, e.Message);
+            throw Invalid(field, json, e.Message, kind);
         }
     }
 
-    private static IcebergException Invalid(string field, string json, string why) =>
-        new($"The initial default of '{field}' ({json}) is not valid: {why}.");
+    private static IcebergException Invalid(string field, string json, string why, string kind) =>
+        new($"The {kind} of '{field}' ({json}) is not valid: {why}.");
 }

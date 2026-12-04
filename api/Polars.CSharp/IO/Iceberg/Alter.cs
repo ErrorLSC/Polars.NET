@@ -10,7 +10,10 @@ namespace Polars.CSharp;
 /// <param name="Comment">Its comment, or null.</param>
 /// <param name="After">The column of the same struct it comes after (its name only), or null for the end.</param>
 /// <param name="First">Whether it comes first in its struct.</param>
-public sealed record IcebergNewColumn(string Column, DataType Type, string? Comment = null, string? After = null, bool First = false);
+/// <param name="Default">Its default value, or null (see <see cref="IcebergChange.AddColumn"/>).</param>
+/// <param name="Required">Whether it is required (only with a default).</param>
+public sealed record IcebergNewColumn(string Column, DataType Type, string? Comment = null, string? After = null, bool First = false, object? Default = null,
+    bool Required = false);
 
 /// <summary>
 /// A change to an Iceberg table's schema, partitioning, sort order, properties or branches and tags, for
@@ -35,19 +38,53 @@ public sealed partial class IcebergChange
     public override string ToString() => _text;
 
     /// <summary>
-    /// Adds an optional column (<c>ADD COLUMN</c>): the rows already written read null for it. Refused when its struct has
-    /// a column of the name, or one differing only by case.
+    /// Adds a column (<c>ADD COLUMN</c>): the rows already written read null for it, or its default. Refused when its
+    /// struct has a column of the name, or one differing only by case.
     /// </summary>
     /// <param name="column">The new column's dotted path (see <see cref="IcebergNewColumn.Column"/>).</param>
     /// <param name="type">Its type.</param>
     /// <param name="comment">Its comment, or null.</param>
     /// <param name="after">The column of the same struct it comes after (its name only), or null for the end.</param>
     /// <param name="first">Whether it comes first in its struct.</param>
-    public static IcebergChange AddColumn(string column, DataType type, string? comment = null, string? after = null, bool first = false)
+    /// <param name="defaultValue">
+    /// Its default value (format version 3), or null for none: the rows already written read it (its initial default), and
+    /// writes of rows without the column write it (its write default; <see cref="SetColumnDefault"/> changes that one), as
+    /// Iceberg's Java library adds a column with a default. Of a primitive column only, as a value of its type:
+    /// <see cref="bool"/>; an integer; <see cref="float"/> or <see cref="double"/> (finite); <see cref="decimal"/> (of the
+    /// column's scale or fewer digits after the point); <see cref="string"/>; <see cref="DateOnly"/>;
+    /// <see cref="TimeOnly"/>; <see cref="DateTime"/> for a timestamp without a time zone, <see cref="DateTimeOffset"/>
+    /// for one with; <see cref="byte"/>[] for binaries and fixed values; <see cref="Guid"/> for uuids.
+    /// </param>
+    /// <param name="required">
+    /// Whether it is required (<c>NOT NULL</c>); only with a default, which every row already written then holds.
+    /// </param>
+    public static IcebergChange AddColumn(string column, DataType type, string? comment = null, string? after = null, bool first = false,
+        object? defaultValue = null, bool required = false)
     {
         ArgumentNullException.ThrowIfNull(type);
-        return new(IcebergAlter.AddColumn(column, type.Handle, comment, after, first), $"ADD COLUMN {column} {type}");
+        return new(IcebergAlter.AddColumn(column, type.Handle, comment, after, first, defaultValue, required),
+            $"ADD COLUMN {column} {type}{(required ? " NOT NULL" : "")}{(defaultValue is null ? "" : $" DEFAULT {Shown(defaultValue)}")}");
     }
+
+    /// <summary>
+    /// Sets a column's write default (format version 3; Spark's <c>ALTER COLUMN … SET DEFAULT</c>, which Spark itself
+    /// does not run on Iceberg tables): the value writes of rows without the column write (inserts, appends, merges'
+    /// inserts; a column of nulls given stays null); null removes it (then those rows write null, or are refused for a
+    /// required column). The rows already written keep reading what they did (the column's initial default stays), as
+    /// Java's <c>updateColumnDefault</c> leaves it. A table of format version 2 takes write defaults too.
+    /// </summary>
+    /// <param name="column">The column's dotted path (a struct's field; not a list's element nor a map's key or value).</param>
+    /// <param name="value">The value, of the column's type (see <see cref="AddColumn"/>), or null to remove it.</param>
+    public static IcebergChange SetColumnDefault(string column, object? value) =>
+        new(IcebergAlter.SetColumnDefault(column, value), value is null ? $"ALTER COLUMN {column} DROP DEFAULT" : $"ALTER COLUMN {column} SET DEFAULT {Shown(value)}");
+
+    private static string Shown(object value) => value switch
+    {
+        string s => $"'{s}'",
+        byte[] b => $"X'{Convert.ToHexString(b)}'",
+        IFormattable f => f.ToString(null, System.Globalization.CultureInfo.InvariantCulture),
+        _ => value.ToString() ?? "",
+    };
 
     /// <summary>Renames a column (<c>RENAME COLUMN</c>); the data keeps its field id, so nothing is rewritten.</summary>
     /// <param name="column">The column's dotted path.</param>
@@ -249,7 +286,7 @@ public static partial class Iceberg
     internal static IcebergChange[] NewColumns(IEnumerable<IcebergNewColumn> columns)
     {
         ArgumentNullException.ThrowIfNull(columns);
-        return [.. columns.Select(static c => IcebergChange.AddColumn(c.Column, c.Type, c.Comment, c.After, c.First))];
+        return [.. columns.Select(static c => IcebergChange.AddColumn(c.Column, c.Type, c.Comment, c.After, c.First, c.Default, c.Required))];
     }
 
     /// <summary>Renames a column (<see cref="IcebergChange.RenameColumn"/>); see <see cref="AlterTable"/>.</summary>
@@ -344,6 +381,24 @@ public static partial class Iceberg
     public static Task SetColumnCommentAsync(string location, string column, string comment, CloudOptions? cloudOptions = null,
         CancellationToken cancellationToken = default) =>
         AlterTableAsync(location, [IcebergChange.SetColumnComment(column, comment)], cloudOptions, cancellationToken);
+
+    /// <summary>Sets a column's write default (<see cref="IcebergChange.SetColumnDefault"/>; null removes it); see <see cref="AlterTable"/>.</summary>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="column">The column's dotted path.</param>
+    /// <param name="value">The value, or null to remove it.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    public static void SetColumnDefault(string location, string column, object? value, CloudOptions? cloudOptions = null) =>
+        AlterTable(location, [IcebergChange.SetColumnDefault(column, value)], cloudOptions);
+
+    /// <inheritdoc cref="SetColumnDefault(string, string, object?, CloudOptions?)"/>
+    /// <param name="location">The table's directory (a local path or a cloud URL).</param>
+    /// <param name="column">The column's dotted path.</param>
+    /// <param name="value">The value, or null to remove it.</param>
+    /// <param name="cloudOptions">Options for cloud storage authentication.</param>
+    /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
+    public static Task SetColumnDefaultAsync(string location, string column, object? value, CloudOptions? cloudOptions = null,
+        CancellationToken cancellationToken = default) =>
+        AlterTableAsync(location, [IcebergChange.SetColumnDefault(column, value)], cloudOptions, cancellationToken);
 
     /// <summary>Moves a column within its struct (<see cref="IcebergChange.MoveColumn"/>); see <see cref="AlterTable"/>.</summary>
     /// <param name="location">The table's directory (a local path or a cloud URL).</param>

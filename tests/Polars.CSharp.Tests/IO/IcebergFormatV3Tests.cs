@@ -228,28 +228,6 @@ public class IcebergFormatV3Tests
         Assert.Equal(["id", "part", "_row_id", "_last_updated_sequence_number"], raw.Columns);
     }
 
-    [Fact]
-    public void Rows_without_a_column_that_has_a_write_default_are_refused()
-    {
-        // Format version 3's write-default (written by Iceberg's Java API; Spark 4.1 has no column defaults): not applied yet.
-        using var dir = new TempDirectory("iceberg-v3-");
-        string table = Table(dir);
-        string metadata = Path.Combine(table, "metadata", "v1.metadata.json");
-        string json = File.ReadAllText(metadata);
-        File.WriteAllText(metadata, json.Replace("\"name\":\"part\",\"required\":false,\"type\":\"string\"", "\"name\":\"part\",\"required\":false,\"type\":\"string\",\"write-default\":\"z\""));
-        Assert.Contains("write-default", File.ReadAllText(metadata));
-        using DataFrame rows = DataFrame.From<IdOnly>([new(7)]);
-        var error = Assert.Throws<IcebergException>(() => rows.WriteIceberg(table));
-        Assert.Contains("lack the column 'part', whose write default (\"z\")", error.Message);
-        error = Assert.Throws<IcebergException>(() => rows.MergeIceberg(table, ["id"]).WhenNotMatchedInsert().Execute());
-        Assert.Contains("without the column 'part', whose write default", error.Message);
-        // Rows that give the column are written.
-        using DataFrame full = DataFrame.From<Row>([new(8, "a")]);
-        full.WriteIceberg(table);
-    }
-
-    private sealed record IdOnly(long id);
-
     [Theory]
     [InlineData("file", "1")]
     [InlineData("partition", null)]

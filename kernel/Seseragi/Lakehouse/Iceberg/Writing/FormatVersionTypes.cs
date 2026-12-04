@@ -54,4 +54,38 @@ internal static class FormatVersionTypes
             }
         }
     }
+
+    /// <summary>
+    /// Refuses a schema with a field of a non-null initial default (rows written before it read it) below format version
+    /// 3, as Java's library does ("non-null default is not supported until v3"); write defaults alone it allows.
+    /// </summary>
+    /// <exception cref="IcebergException">A field with an initial default in a table of version 1 or 2.</exception>
+    public static void CheckInitialDefaults(IcebergStruct schema, int formatVersion, string table)
+    {
+        if (formatVersion >= 3 || First(schema, "") is not var (column, value)) return;
+        throw new IcebergException($"The column '{column}' has an initial default ({value}), which tables of format version 3 have; the table {table} is of "
+                                   + $"version {formatVersion}: upgrade it with IcebergChange.UpgradeFormatVersion(3) first, or add the column without a default "
+                                   + "and set its write default (IcebergChange.SetColumnDefault), which version 2 allows.");
+
+        static (string, string)? First(IcebergType type, string path)
+        {
+            switch (type)
+            {
+                case IcebergStruct s:
+                    foreach (IcebergField f in s.Fields)
+                    {
+                        string at = path.Length == 0 ? f.Name : $"{path}.{f.Name}";
+                        if (f.InitialDefault is { } json && json != "null") return (at, json);
+                        if (First(f.Type, at) is { } found) return found;
+                    }
+                    return null;
+                case IcebergList l:
+                    return First(l.Element, path + ".element");
+                case IcebergMap m:
+                    return First(m.Key, path + ".key") ?? First(m.Value, path + ".value");
+                default:
+                    return null;
+            }
+        }
+    }
 }

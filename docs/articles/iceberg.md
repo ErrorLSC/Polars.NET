@@ -615,23 +615,24 @@ record Correction(long ReadingId, string Site, DateTime At, double Value, bool R
 
 | Change | Spark statement |
 | --- | --- |
-| `AddColumn(column, type, comment, after, first)` | `ADD COLUMN` (optional; also `s.f`, `l.element.f`, `m.value.f`) |
+| `AddColumn(column, type, comment, after, first, defaultValue, required)` | `ADD COLUMN` (also `s.f`, `l.element.f`, `m.value.f`; a default and `NOT NULL`: see [Column defaults](#column-defaults)) |
 | `RenameColumn(column, newName)` | `RENAME COLUMN` |
 | `DropColumn(column, ifExists)` | `DROP COLUMN` |
 | `ChangeColumnType(column, type)` | `ALTER COLUMN … TYPE`: `int` to `long`, `float` to `double`, a decimal's precision (its scale kept) |
 | `DropColumnNotNull(column)` | `ALTER COLUMN … DROP NOT NULL` |
 | `SetColumnComment(column, comment)` | `ALTER COLUMN … COMMENT` |
+| `SetColumnDefault(column, value)` | `ALTER COLUMN … SET` / `DROP DEFAULT` (see [Column defaults](#column-defaults)) |
 | `MoveColumn(column, after)` | `ALTER COLUMN … FIRST` / `AFTER` |
 | `AddPartitionField(field)`, `DropPartitionField(name)`, `ReplacePartitionField(name, field)` | `ADD` / `DROP` / `REPLACE PARTITION FIELD` |
 | `SetTableProperties(properties)`, `UnsetTableProperties(keys, ifExists)` | `SET` / `UNSET TBLPROPERTIES` |
 | `SetSortOrder(fields)`, `RemoveSortOrder()` | `WRITE ORDERED BY` / `WRITE UNORDERED` (see [Sorting tables](#sorting-tables)) |
 
-Each has a single-change form too: `Iceberg.AddColumns`, `Iceberg.RenameColumn`, `Iceberg.DropColumns`, `Iceberg.ChangeColumnType`, `Iceberg.DropColumnNotNull`, `Iceberg.SetColumnComment`, `Iceberg.MoveColumn`, `Iceberg.AddPartitionField`, `Iceberg.DropPartitionField`, `Iceberg.ReplacePartitionField`, `Iceberg.SetTableProperties`, `Iceberg.UnsetTableProperties`, `Iceberg.SetSortOrder`, `Iceberg.RemoveSortOrder` (and `catalog.AlterTable(ns, table, changes)` with the same forms for a REST catalog's tables).
+Each has a single-change form too: `Iceberg.AddColumns`, `Iceberg.RenameColumn`, `Iceberg.DropColumns`, `Iceberg.ChangeColumnType`, `Iceberg.DropColumnNotNull`, `Iceberg.SetColumnComment`, `Iceberg.SetColumnDefault`, `Iceberg.MoveColumn`, `Iceberg.AddPartitionField`, `Iceberg.DropPartitionField`, `Iceberg.ReplacePartitionField`, `Iceberg.SetTableProperties`, `Iceberg.UnsetTableProperties`, `Iceberg.SetSortOrder`, `Iceberg.RemoveSortOrder` (and `catalog.AlterTable(ns, table, changes)` with the same forms for a REST catalog's tables).
 
 * A column is named by its dotted path (`address.zip`; a list's element as `element`, a map's key and value as `key` and `value`), as written: names compare with regard to case, and a new name that differs from another column of its struct only by case is refused (readers that ignore case, as Spark, would take one for the other).
 * Readers find columns by field id, so no data is rewritten: a renamed column keeps its data, a dropped one is no longer read, and a column added later under a dropped column's name is a new column (field ids are never reused). The rows written before a column was added read null for it.
 * A changed schema gets the next schema id; one equal to a schema the table had (a rename undone) is made current again. Likewise a changed partition spec, and a transform of a column some earlier spec had keeps that partition field's id. The data written from then on is partitioned by the new spec; files written before keep theirs (`RewriteDataFiles` rewrites them into the current one).
-* Refused as Spark refuses them, naming the column and why: a column that is a source of the current partition spec (drop the partition field first), an identifier field, a narrowing or other type change, a required column added, a partition field the spec has, `format-version` and the properties Iceberg keeps itself. Nothing is committed then, nor when the changes change nothing.
+* Refused as Spark refuses them, naming the column and why: a column that is a source of the current partition spec (drop the partition field first), an identifier field, a narrowing or other type change, a required column added without a default, a partition field the spec has, `format-version` and the properties Iceberg keeps itself. Nothing is committed then, nor when the changes change nothing.
 * Added partition fields are named as Spark names them (`id_bucket_16`, `name_trunc_4`, `ts_day`) unless the field is named.
 
 ::: code-group
@@ -661,7 +662,7 @@ Iceberg.SetTableProperties("./lake/orders", Map [ "write.target-file-size-bytes"
 
 :::
 
-**Writes and merges that evolve the schema.** With `canEvolve: true`, a write (`WriteIceberg`, `SinkIceberg`, `catalog.WriteTable`, `catalog.SinkTable`, any save mode) takes rows of another shape as Spark's `merge-schema` writes do: a column the rows have and the table lacks is added (optional, at the end of the table or of its struct, in lists and map values too), and a column the rows hold wider values of (`long` in an `int` column, `double` in a `float` one, a decimal of more precision) is widened. Columns the rows lack are written null, as always; a column that differs from the table's only by case is refused. The schema change is committed **with the rows**, in one commit (Spark commits it first, by itself); a write of no rows commits the schema change alone. A merge started with `canEvolve: true` (`MergeIceberg(location, keys, canEvolve: true)`) does the same for the source's columns when a clause takes whole rows (`WhenMatchedUpdate()` or `WhenNotMatchedInsert()` without assignments), as Spark's `MERGE WITH SCHEMA EVOLUTION`.
+**Writes and merges that evolve the schema.** With `canEvolve: true`, a write (`WriteIceberg`, `SinkIceberg`, `catalog.WriteTable`, `catalog.SinkTable`, any save mode) takes rows of another shape as Spark's `merge-schema` writes do: a column the rows have and the table lacks is added (optional, at the end of the table or of its struct, in lists and map values too), and a column the rows hold wider values of (`long` in an `int` column, `double` in a `float` one, a decimal of more precision) is widened. Columns the rows lack are written null (or their [write default](#column-defaults)), as always; a column that differs from the table's only by case is refused. The schema change is committed **with the rows**, in one commit (Spark commits it first, by itself); a write of no rows commits the schema change alone. A merge started with `canEvolve: true` (`MergeIceberg(location, keys, canEvolve: true)`) does the same for the source's columns when a clause takes whole rows (`WhenMatchedUpdate()` or `WhenNotMatchedInsert()` without assignments), as Spark's `MERGE WITH SCHEMA EVOLUTION`.
 
 ::: code-group
 
@@ -680,6 +681,49 @@ rows.WriteIceberg("./lake/orders", canEvolve = true) // adds the column channel
 :::
 
 Changes, writes and merges read and change a table by its current schema: an update or merge after a rename uses the new name. A change another writer's commit beat is made again on the table as it is then (each change checked again). Tables of format version 2.
+
+### Column defaults
+
+A column of a table of format version 3 may have a default: `AddColumn(..., defaultValue: v)` gives the new column both of Iceberg's defaults, as Iceberg's Java library adds one: its **initial default**, the value the rows written before read for it, and its **write default**, the value written where rows lack the column. `SetColumnDefault(column, value)` changes the write default alone (the rows already written keep reading what they did); `null` removes it. A column added with a default may be required (`required: true`): every row then holds a value. Spark SQL sets no defaults on Iceberg tables (`DEFAULT` clauses are refused there); Spark writes and reads the defaults set here, or by Java's `UpdateSchema`.
+
+* Writes fill a column's write default in where the rows lack the column: `WriteIceberg`, `SinkIceberg` and the catalog's writes (any save mode), and a merge's inserts whose assignments (or source) leave the column out, as Spark's `INSERT INTO t (id, s)` and `MERGE … INSERT (id, s)` do. A column given stays as given, nulls too. A partition column filled so is partitioned by its default.
+* A struct field the rows' struct lacks takes its write default too, as the spec has writers do (Spark refuses such rows).
+* A required column without a write default (removed) must be given, as Spark requires it.
+* Defaults are values of primitive columns, given as .NET values of the column's type: `bool`, integers, `float` and `double` (finite: Java's library writes NaN and infinities as text it cannot read back), `decimal` (of the column's scale or fewer digits after the point), `string`, `DateOnly`, `TimeOnly`, `DateTime` (a timestamp without a time zone), `DateTimeOffset` (one with), `byte[]` (binaries, fixed values), `Guid` (uuids). The schema holds them as Java writes them (`1.0E20`, `"12.30"`, `"2024-01-02T03:04:05.1+00:00"`). A float column widened to double keeps its defaults' values.
+* A table of format version 2 takes write defaults (`SetColumnDefault`) but no initial default, as Java's library: add the column without one, or upgrade the table first (`IcebergChange.UpgradeFormatVersion(3)`, in the same `AlterTable` if you like).
+
+::: code-group
+
+```csharp [C# (Fluent)]
+using Polars.CSharp;
+
+Iceberg.AlterTable("./lake/orders", [
+    IcebergChange.AddColumn("channel", DataType.String, defaultValue: "web"),            // the rows before read "web"
+    IcebergChange.AddColumn("priority", DataType.Int32, defaultValue: 3, required: true),
+]);
+Iceberg.SetColumnDefault("./lake/orders", "channel", "store");                           // rows written from now on
+
+using DataFrame rows = DataFrame.From<Order>([new(8, 5.5)]);
+rows.WriteIceberg("./lake/orders"); // written with channel "store" and priority 3
+
+record Order(long id, double price);
+```
+
+```fsharp [F# (Pipeline)]
+open Polars.FSharp
+
+type Order = { id: int64; price: float }
+
+Iceberg.AlterTable("./lake/orders",
+    [ IcebergChange.AddColumn("channel", DataType.String, defaultValue = box "web")      // the rows before read "web"
+      IcebergChange.AddColumn("priority", DataType.Int32, defaultValue = box 3, required = true) ])
+Iceberg.SetColumnDefault("./lake/orders", "channel", box "store")                        // rows written from now on
+
+let rows = DataFrame.ofRecords [ { id = 8L; price = 5.5 } ]
+rows.WriteIceberg "./lake/orders" // written with channel "store" and priority 3
+```
+
+:::
 
 ### Sorting tables
 

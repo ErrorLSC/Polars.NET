@@ -63,6 +63,7 @@ internal static partial class TableEditor
                 case TableEdit.ChangeColumnType type: ChangeType(type.Path, type.Type); break;
                 case TableEdit.DropNotNull optional: DropNotNull(optional.Path); break;
                 case TableEdit.SetComment comment: SetComment(comment.Path, comment.Doc); break;
+                case TableEdit.SetColumnDefault value: SetDefault(value.Path, value.Value); break;
                 case TableEdit.MoveColumn move: MoveColumn(move.Path, move.After); break;
                 case TableEdit.AddPartitionField add: AddPartitionField(add.Column, add.Transform, add.Name); break;
                 case TableEdit.DropPartitionField drop: DropPartitionField(drop.Name); break;
@@ -103,9 +104,14 @@ internal static partial class TableEditor
                 if (after < 0) throw Error($"There is no column '{add.After}' {Where(parent)} to add '{name}' after.");
                 at = after + 1;
             }
+            IcebergType type = IcebergGeo.WithDefaults(add.Type);
+            string? value = add.Default is null ? null : DefaultJson(add.Default, type, add.Path);
+            if (add.Required && value is null)
+                throw Error($"The column '{add.Path}' is to be required, and has no default value for the rows written before to read: give it a default "
+                            + "(it is then the value of every row the table has), or add it optional.");
             // Java's ids: the column's, then those inside its type (a struct's fields before their types).
             int id = ++_lastColumnId;
-            var field = new IcebergField(id, name, false, Fresh(IcebergGeo.WithDefaults(add.Type)), add.Doc);
+            var field = new IcebergField(id, name, add.Required, Fresh(type), add.Doc, value, value);
             List<IcebergField> fields = [.. container.Fields];
             fields.Insert(at, field);
             SetContainer(parent, new IcebergStruct(fields));
@@ -179,7 +185,10 @@ internal static partial class TableEditor
             if (!WriteEvolution.Widens(from, type))
                 throw Error($"The column '{path}' cannot change from {from} to {type}: Iceberg widens int to long, float to double, and a "
                             + "decimal's precision (its scale kept); other changes need a new column.");
-            SetField(steps, field with { Type = type });
+            // A float's default widened to double keeps its value (Java's library converts the literal).
+            SetField(steps, from.Kind == PrimitiveKind.Float && type.Kind == PrimitiveKind.Double
+                ? field with { Type = type, InitialDefault = DefaultValues.FloatToDouble(field.InitialDefault, path), WriteDefault = DefaultValues.FloatToDouble(field.WriteDefault, path) }
+                : field with { Type = type });
         }
 
         private void DropNotNull(string path)
@@ -198,6 +207,28 @@ internal static partial class TableEditor
             IcebergField field = FieldAt(steps);
             if (field.Doc == doc) return;
             SetField(steps, field with { Doc = doc });
+        }
+
+        private void SetDefault(string path, object? value)
+        {
+            List<Step> steps = Field(path);
+            if (steps[^1].Kind != StepKind.Field) throw Error($"'{path}' is a list's element or a map's key or value: those take no default value.");
+            IcebergField field = FieldAt(steps);
+            string? json = value is null ? null : DefaultJson(value, field.Type, path);
+            if (field.WriteDefault == json) return;
+            SetField(steps, field with { WriteDefault = json });
+        }
+
+        private string DefaultJson(object value, IcebergType type, string path)
+        {
+            try
+            {
+                return DefaultValues.Json(value, type, path);
+            }
+            catch (ArgumentException e)
+            {
+                throw Error(e.Message);
+            }
         }
 
         private void MoveColumn(string path, string? after)
@@ -315,6 +346,7 @@ internal static partial class TableEditor
             if (!SameStruct(_schema, current.Struct))
             {
                 FormatVersionTypes.Check(_schema, _upgrade ?? m.FormatVersion, table);
+                FormatVersionTypes.CheckInitialDefaults(_schema, _upgrade ?? m.FormatVersion, table);
                 requirements.Add(new CurrentSchemaRequirement(m.CurrentSchemaId));
                 if (m.Schemas.FirstOrDefault(s => SameStruct(s.Struct, _schema) && s.IdentifierFieldIds.SequenceEqual(current.IdentifierFieldIds)) is { } earlier)
                     updates.Add(new TableUpdate.SetCurrentSchema(earlier.SchemaId));

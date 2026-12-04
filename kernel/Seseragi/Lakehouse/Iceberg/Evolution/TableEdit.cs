@@ -14,13 +14,26 @@ internal abstract record TableEdit
     {
     }
 
-    /// <summary>Adds an optional column at <paramref name="Path"/> (its parent a struct), at the end of its struct, first, or after a sibling.</summary>
+    /// <summary>Adds a column at <paramref name="Path"/> (its parent a struct), at the end of its struct, first, or after a sibling.</summary>
     /// <param name="Path">The new column's path: its parent's, then its name.</param>
     /// <param name="Type">Its type (field ids inside it are assigned anew; nested fields optional).</param>
     /// <param name="Doc">Its comment, or null.</param>
     /// <param name="After">The sibling it comes after, or null.</param>
     /// <param name="First">Whether it comes first in its struct.</param>
-    public sealed record AddColumn(string Path, IcebergType Type, string? Doc = null, string? After = null, bool First = false) : TableEdit;
+    /// <param name="Default">
+    /// Its default value (<see cref="DefaultValues.Json"/>), or null: both its initial default (the rows written before read
+    /// it) and its write default (writers fill it in where rows lack the column), as Java's <c>addColumn</c> with a default
+    /// sets them; format version 3.
+    /// </param>
+    /// <param name="Required">Whether it is required (only with a default, which the rows written before read).</param>
+    public sealed record AddColumn(string Path, IcebergType Type, string? Doc = null, string? After = null, bool First = false, object? Default = null,
+        bool Required = false) : TableEdit;
+
+    /// <summary>
+    /// Sets a column's write default (<see cref="DefaultValues.Json"/>; null removes it), the value writers fill in where
+    /// rows lack the column; its initial default stays (Java's <c>updateColumnDefault</c>).
+    /// </summary>
+    public sealed record SetColumnDefault(string Path, object? Value) : TableEdit;
 
     /// <summary>Renames a column (a struct's field).</summary>
     public sealed record RenameColumn(string Path, string NewName) : TableEdit;

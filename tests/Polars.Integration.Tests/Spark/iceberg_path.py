@@ -14,7 +14,11 @@ those rows. "MERGESCHEMA:" + JSON {"name", "sql"} appends the query's rows with 
 "JREAD:" + name prints the rows of Iceberg's generic reader, each as its fields joined by tabs (binaries in hex, nanosecond
 timestamps as their nanoseconds, variants as Java renders them), sorted; "JKEYS:" + JSON {"name", "rows" (objects by
 column: nanoseconds for nanosecond timestamps)} prints the partition path Java's PartitionKey gives each row. Geospatial
-types are enabled (spark.sql.geospatial.enabled).
+types are enabled (spark.sql.geospatial.enabled). "JDEFAULT:" + JSON {"name", "changes": [...]} commits one schema
+update of column defaults through Java's UpdateSchema (Spark SQL sets none): {"add": name, "parent": struct path or
+absent, "type": primitive type text, "default": its JSON single value, "required": bool, "doc": text} adds a column with
+a default (addColumn / addRequiredColumn), {"set": dotted path, "type": its type text, "default": JSON value or null}
+changes a write default (updateColumnDefault; null removes it); "E:" before "JDEFAULT:" prints the error line (or "OK").
 """
 import json
 import os
@@ -108,6 +112,35 @@ def java_eq_delete(c):
     tbl.newRowDelta().addDeletes(w.toDeleteFile()).commit()
 
 
+def java_literal(t, v):
+    ty = jvm.org.apache.iceberg.types.Types.fromPrimitiveString(t)
+    lit = jvm.org.apache.iceberg.expressions.Literal
+    if v is None:
+        return ty, None
+    if t.startswith("decimal"):
+        return ty, lit.of(jvm.java.math.BigDecimal(v)).to(ty)
+    if t == "binary" or t.startswith("fixed"):
+        return ty, lit.of(jvm.java.nio.ByteBuffer.wrap(bytearray(bytes.fromhex(v)))).to(ty)
+    if t in ("float", "double"):
+        return ty, lit.of(float(v)).to(ty)
+    return ty, lit.of(v).to(ty)  # booleans, integers, strings; dates, times, timestamps and uuids from their text
+
+
+def java_defaults(c):
+    update = catalog().loadTable(ident(c["name"])).updateSchema()
+    for change in c["changes"]:
+        ty, value = java_literal(change["type"], change.get("default"))
+        if "set" in change:
+            update = update.updateColumnDefault(change["set"], value)
+        elif change.get("required"):
+            update = (update.addRequiredColumn(change["parent"], change["add"], ty, change.get("doc"), value) if change.get("parent")
+                      else update.addRequiredColumn(change["add"], ty, change.get("doc"), value))
+        else:
+            update = (update.addColumn(change["parent"], change["add"], ty, change.get("doc"), value) if change.get("parent")
+                      else update.addColumn(change["add"], ty, change.get("doc"), value))
+    update.commit()
+
+
 def java_value(v):
     if v is None:
         return ""
@@ -161,6 +194,18 @@ for statement in statements:
         continue
     if statement.startswith("JCREATE:"):
         java_create(json.loads(statement[len("JCREATE:"):]))
+        continue
+    if statement.startswith("JDEFAULT:") or statement.startswith("E:JDEFAULT:"):
+        expected = statement.startswith("E:")
+        try:
+            java_defaults(json.loads(statement[len("E:JDEFAULT:" if expected else "JDEFAULT:"):]))
+            rows = ["OK"]
+        except Exception as e:
+            if not expected:
+                raise
+            rows = [next((l for l in str(e).split("\n") if "Exception" in l or "Cannot" in l or "Invalid" in l), str(e).split("\n")[0])[:500]]
+        if expected:
+            print(json.dumps({"rows": rows}), flush=True)
         continue
     if statement.startswith("JEQDELETE:"):
         java_eq_delete(json.loads(statement[len("JEQDELETE:"):]))

@@ -144,7 +144,7 @@ internal static class IcebergMerge
                 bool lineage = IcebergRowLineage.Kept(m);
                 LazyFrameHandle newRows = PolarsWrapper.LazySelect(PolarsWrapper.LazySelect(
                         PolarsWrapper.LazyFilter(Joined(), Taking(clauses, MergeClauseKind.MatchedUpdate, MergeClauseKind.NotMatchedBySourceUpdate, MergeClauseKind.NotMatchedInsert)),
-                        [.. NewColumns(schema, sourceColumns, clauses), .. IcebergRowLineage.Updated(m), PolarsWrapper.Col(ClauseColumn)]),
+                        [.. NewColumns(schema, sourceColumns, clauses, t.Location), .. IcebergRowLineage.Updated(m), PolarsWrapper.Col(ClauseColumn)]),
                     [.. schema.Fields.Select(f => PolarsWrapper.Col(f.Name)), .. IcebergRowLineage.Names(m)]);
                 IsolationLevel isolation = Isolation.Of(m.Properties, "merge");
                 if (touched.Count == 0)
@@ -330,9 +330,9 @@ internal static class IcebergMerge
     /// <summary>
     /// The table's columns of the rows a clause writes, cast to the columns' types: an update's assignments over the
     /// table row (whole: the source's columns, the table's where the source lacks one); an insert's assignments (whole:
-    /// the source row), columns they leave out null.
+    /// the source row), columns they leave out their write defaults (null where none).
     /// </summary>
-    private static ExprHandle[] NewColumns(IcebergSchema schema, string[] sourceColumns, IReadOnlyList<MergeClause> clauses)
+    private static ExprHandle[] NewColumns(IcebergSchema schema, string[] sourceColumns, IReadOnlyList<MergeClause> clauses, string location)
     {
         var columns = new ExprHandle[schema.Fields.Count];
         for (int f = 0; f < columns.Length; f++)
@@ -345,15 +345,12 @@ internal static class IcebergMerge
                 MergeClause clause = clauses[i];
                 if (clause.Kind is MergeClauseKind.MatchedDelete or MergeClauseKind.NotMatchedBySourceDelete) continue;
                 bool insert = clause.Kind == MergeClauseKind.NotMatchedInsert;
-                if (insert && field.WriteDefault is { } writeDefault
-                    && !(clause.Set is { } given ? given.Any(a => a.Column == field.Name && a.Value is not null) : inSource))
-                    throw new IcebergException($"A merge clause inserts rows without the column '{field.Name}', whose write default ({writeDefault}) the table asks "
-                                               + "writers to fill in, which this writer does not do yet: give the column's values.");
+                // An insert leaving a column out writes its write default (format version 3), else null.
                 ExprHandle own = clause.Set is { } set
                     ? set.FirstOrDefault(a => a.Column == field.Name) is { Value: not null } a ? PolarsWrapper.CloneExpr(a.Value)
-                    : insert ? PolarsWrapper.LitNull() : PolarsWrapper.Col(field.Name)
+                    : insert ? IcebergWriteColumns.WriteDefault(field, location) ?? PolarsWrapper.LitNull() : PolarsWrapper.Col(field.Name)
                     : inSource ? PolarsWrapper.Col(field.Name + SourceSuffix)
-                    : insert ? PolarsWrapper.LitNull() : PolarsWrapper.Col(field.Name);
+                    : insert ? IcebergWriteColumns.WriteDefault(field, location) ?? PolarsWrapper.LitNull() : PolarsWrapper.Col(field.Name);
                 value = PolarsWrapper.IfElse(PolarsWrapper.Eq(PolarsWrapper.Col(ClauseColumn), PolarsWrapper.Lit(i)), own, value);
             }
             columns[f] = PolarsWrapper.Alias(IcebergWriteColumns.CastTo(value, field.Type, field.Name), field.Name);
