@@ -1626,7 +1626,9 @@ public static class Delta
 /// <para>
 /// A source row whose key is null matches nothing. A target row matched by more than one source row fails the merge,
 /// unless the merge only inserts or its one clause of matched rows is an unconditional delete (as Delta's check).
-/// Clauses of whole rows pass over source columns the table lacks, unless the schema may evolve; a column a clause
+/// Clauses of whole rows pass over source columns the table lacks, unless the schema may evolve, and refuse a source
+/// lacking a table column (identity and generated ones excepted), as Spark's <c>UPDATE SET *</c> / <c>INSERT *</c>,
+/// unless the schema may evolve (then as a column the clause gives no value); a column a clause
 /// gives no value keeps the target's value in an update and takes its default (else null; an identity column its
 /// next value) in an insert; generated columns are computed from the new row, and checked where a clause sets them.
 /// </para>
@@ -1693,7 +1695,8 @@ public class DeltaMergeBuilder
 
     /// <summary>
     /// Updates the matched target rows (that meet <paramref name="condition"/>): the columns <paramref name="set"/>
-    /// names, or (none) every table column the source has, to the source's values.
+    /// names, or (none) every table column, to the source's values (a source lacking one is refused unless the schema
+    /// may evolve: then it keeps its value).
     /// </summary>
     public DeltaMergeBuilder WhenMatchedUpdate(Func<MergeContext, Expr>? condition = null, Action<MergeSetterBuilder>? set = null) =>
         Add(MergeClauseKind.MatchedUpdate, condition?.Invoke(_ctx), set);
@@ -1705,6 +1708,19 @@ public class DeltaMergeBuilder
     [EditorBrowsable(EditorBrowsableState.Never)]
     public DeltaMergeBuilder WhenMatchedUpdate(Func<MergeContext, Expr> conditionBuilder) => Add(MergeClauseKind.MatchedUpdate, conditionBuilder(_ctx), null);
 
+    /// <summary>
+    /// Updates the matched target rows (that meet <paramref name="condition"/>; null: all) at the table's columns the
+    /// source has, to the source's values (the others keep theirs): an update by some columns, as <c>UpdateDelta</c> makes.
+    /// </summary>
+    internal DeltaMergeBuilder WhenMatchedUpdateOfSourceColumns(Expr? condition) => Add(MergeClauseKind.MatchedUpdate, condition, set =>
+    {
+        using PolarsSchema source = _sourceLf.CollectSchema(), table = _tableRows!.CollectSchema();
+        foreach (string column in table.Names.Where(source.ContainsKey)) set.Set(column, m => m.Source(column));
+    });
+
+    /// <inheritdoc cref="WhenMatchedUpdateOfSourceColumns(Expr?)"/>
+    internal DeltaMergeBuilder WhenMatchedUpdateOfSourceColumns(Func<MergeContext, Expr> condition) => WhenMatchedUpdateOfSourceColumns(condition(_ctx));
+
     /// <summary>Deletes the matched target rows (that meet <paramref name="condition"/>; null: all).</summary>
     public DeltaMergeBuilder WhenMatchedDelete(Expr? condition = null) => Add(MergeClauseKind.MatchedDelete, condition, null);
 
@@ -1713,7 +1729,8 @@ public class DeltaMergeBuilder
 
     /// <summary>
     /// Inserts the source rows no target row matches (that meet <paramref name="condition"/>): the columns
-    /// <paramref name="set"/> names (the others take their defaults, else null), or (none) the source row.
+    /// <paramref name="set"/> names (the others take their defaults, else null), or (none) the source row (a source lacking
+    /// a table column is refused unless the schema may evolve: then the column takes its default, else null).
     /// </summary>
     public DeltaMergeBuilder WhenNotMatchedInsert(Func<MergeContext, Expr>? condition = null, Action<MergeSetterBuilder>? set = null) =>
         Add(MergeClauseKind.NotMatchedInsert, condition?.Invoke(_ctx), set);

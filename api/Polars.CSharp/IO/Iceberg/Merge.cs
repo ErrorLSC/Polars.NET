@@ -39,7 +39,8 @@ public sealed class IcebergMergeBuilder
 
     /// <summary>
     /// Updates the matched table rows (that meet <paramref name="condition"/>): the columns <paramref name="set"/> names,
-    /// or (none) every table column the source has, to the source's values (source columns the table lacks are passed over).
+    /// or (none) every table column, to the source's values (source columns the table lacks are passed over; a source lacking
+    /// a table column is refused, as Spark's <c>UPDATE SET *</c>, unless the merge has <c>canEvolve</c>: then it keeps its value).
     /// </summary>
     public IcebergMergeBuilder WhenMatchedUpdate(Func<MergeContext, Expr>? condition = null, Action<MergeSetterBuilder>? set = null) =>
         Add(MergeClauseKind.MatchedUpdate, condition, set);
@@ -49,8 +50,9 @@ public sealed class IcebergMergeBuilder
 
     /// <summary>
     /// Inserts the source rows no table row matches (that meet <paramref name="condition"/>): the columns
-    /// <paramref name="set"/> names (the others null), or (none) the source row (its columns the table lacks passed over,
-    /// table columns it lacks null).
+    /// <paramref name="set"/> names (the others their write defaults, else null), or (none) the source row (its columns the
+    /// table lacks passed over; a source lacking a table column is refused, as Spark's <c>INSERT *</c>, unless the merge has
+    /// <c>canEvolve</c>: then the column takes its write default, else null).
     /// </summary>
     public IcebergMergeBuilder WhenNotMatchedInsert(Func<MergeContext, Expr>? condition = null, Action<MergeSetterBuilder>? set = null) =>
         Add(MergeClauseKind.NotMatchedInsert, condition, set);

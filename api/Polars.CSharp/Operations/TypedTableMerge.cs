@@ -104,9 +104,14 @@ internal sealed class TypedTableTarget(Func<LazyFrame> scan, string sourceSuffix
         }
 
         LogicalSchema schema;
+        string[] shared;
         using (LazyFrame table = scan())
+        {
             schema = PolarsExprCompiler.MergeSchema(PolarsExprCompiler.SchemaOf(table.Handle), PolarsExprCompiler.SchemaOf(rows.Handle), sourceSuffix);
-        return new TypedTableMergeBuilder<TTarget, TSource>(rows, keys, schema, sourceSuffix, merge);
+            using PolarsSchema tableColumns = table.CollectSchema(), sourceColumns = rows.CollectSchema();
+            shared = [.. tableColumns.Names.Where(sourceColumns.ContainsKey)];
+        }
+        return new TypedTableMergeBuilder<TTarget, TSource>(rows, keys, schema, sourceSuffix, shared, merge);
     }
 }
 
@@ -115,7 +120,9 @@ internal sealed class TypedTableTarget(Func<LazyFrame> scan, string sourceSuffix
 /// each row takes the first whose state and condition hold; a row no clause takes stays as it is. With no clause,
 /// matched rows are updated to the source's and the others inserted (an upsert). The table's rules apply, as in Spark:
 /// a source row whose key is null matches nothing, a target row matched by more than one source row fails the merge
-/// as the format's check says, source properties the table lacks are passed over by clauses of whole rows.
+/// as the format's check says, source properties the table lacks are passed over by clauses of whole rows, and a clause of
+/// whole rows sets the table's columns the source has (the others keep their value in an update, take their default in
+/// an insert).
 /// </summary>
 /// <typeparam name="TTarget">The type of the table's rows.</typeparam>
 /// <typeparam name="TSource">The type of the source's rows.</typeparam>
@@ -125,15 +132,18 @@ public sealed class TypedTableMergeBuilder<TTarget, TSource>
     private readonly string[] _keys;
     private readonly LogicalSchema _schema;
     private readonly string _suffix;
+    private readonly string[] _shared;
     private readonly TableMerge _merge;
     private readonly List<(MergeClauseKind Kind, Expr Condition, Dictionary<string, IntoExprColumn>? Set)> _clauses = [];
 
-    internal TypedTableMergeBuilder(LazyFrame source, string[] keys, LogicalSchema schema, string suffix, TableMerge merge)
+    // shared: the table's columns the source has (those a clause of whole rows sets).
+    internal TypedTableMergeBuilder(LazyFrame source, string[] keys, LogicalSchema schema, string suffix, string[] shared, TableMerge merge)
     {
         _source = source;
         _keys = keys;
         _schema = schema;
         _suffix = suffix;
+        _shared = shared;
         _merge = merge;
     }
 
@@ -172,8 +182,17 @@ public sealed class TypedTableMergeBuilder<TTarget, TSource>
 
     private async ValueTask ExecuteCore(bool async, CancellationToken cancellationToken)
     {
-        List<MergeClause> clauses = [.. _clauses.Select(c => new MergeClause(c.Kind, c.Condition.CloneHandle(),
-            c.Set is null ? null : [.. c.Set.Select(static s => new MergeAssignment(s.Key, s.Value.Consume().CloneHandle()))]))];
+        // A clause of whole rows sets the table's columns the source has (its type's properties may be fewer than the
+        // table's): the others keep their value in an update and take their default in an insert, as named columns do.
+        // No clause: an upsert of whole rows.
+        IEnumerable<(MergeClauseKind Kind, Expr Condition, Dictionary<string, IntoExprColumn>? Set)> given = _clauses.Count > 0
+            ? _clauses
+            : [(MergeClauseKind.MatchedUpdate, Pl.Lit(true), null), (MergeClauseKind.NotMatchedInsert, Pl.Lit(true), null)];
+        List<MergeClause> clauses = [.. given.Select(c => new MergeClause(c.Kind, c.Condition.CloneHandle(), c.Set is { } set
+            ? [.. set.Select(static s => new MergeAssignment(s.Key, s.Value.Consume().CloneHandle()))]
+            : c.Kind is MergeClauseKind.MatchedUpdate or MergeClauseKind.NotMatchedInsert
+                ? [.. _shared.Select(column => new MergeAssignment(column, Pl.Col(column + _suffix).CloneHandle()))]
+                : null))];
         await _merge(_source, _keys, clauses, async, cancellationToken).ConfigureAwait(false);
     }
 

@@ -66,7 +66,7 @@ module UnityCatalogExtensions =
             ?cloudOptions: CloudOptions) =
 
             catalog.MergeCatalogRecords(catalogName, schemaName, tableName, this, mergeKeys, ?cloudOptions = cloudOptions)
-                .WhenMatchedUpdate(?condition = condition).Execute()
+                .WhenMatchedUpdateOfSourceColumns(?condition = condition).Execute()
 
     type DataFrame with
         /// <summary>

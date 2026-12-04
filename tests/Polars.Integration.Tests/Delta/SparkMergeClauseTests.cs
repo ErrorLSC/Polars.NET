@@ -287,6 +287,42 @@ public class SparkMergeClauseTests
         });
     }
 
+    private sealed record WiderUnused(long id, Other st, int x);
+
+    private sealed record LackingV(long id, Plain st);
+
+    [SparkFact]
+    [Trait("DeltaKernel", "Spark")]
+    public void Without_evolution_unused_source_columns_are_passed_over_and_whole_rows_need_every_column_as_in_Spark()
+    {
+        InRoot(root =>
+        {
+            (string spark, string ours) = Twins(root,
+                "CREATE TABLE {table} (id BIGINT, st STRUCT<a: INT, b: STRING>, v INT) USING delta",
+                "INSERT INTO {table} VALUES (1, named_struct('a', 1, 'b', 'x'), 7), (3, named_struct('a', 3, 'b', 'w'), 9)");
+            const string Wider = "MERGE INTO {table} t USING (SELECT * FROM VALUES (1L, named_struct('a', 10, 'b', 'S', 'c', 13), 100), "
+                                 + "(2L, named_struct('a', 20, 'b', 'T', 'c', 23), 200) AS v(id, st, x)) s ON t.id = s.id ";
+            DataFrame Source() => DataFrame.From<WiderUnused>([new(1, new(10, "S", 13), 100), new(2, new(20, "T", 23), 200)]);
+
+            // A source struct no clause takes may have fields the table lacks.
+            LocalSpark.Run("sql", spark, Wider + "WHEN MATCHED THEN UPDATE SET v = s.x WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.x)");
+            using (DataFrame source = Source())
+                source.MergeDeltaOrdered(ours, ["id"])
+                    .WhenMatchedUpdate(set: s => s.Set("v", m => m.Source("x")))
+                    .WhenNotMatchedInsert(set: s => s.Set("id", m => m.Source("id")).Set("v", m => m.Source("x")))
+                    .Execute();
+            Same("an unused wider struct passed over", spark, ours);
+
+            // Whole rows from a source lacking v: refused by both.
+            Assert.Contains("DELTA_MERGE_UNRESOLVED_EXPRESSION", Assert.ThrowsAny<Exception>(() => LocalSpark.Run("sql", spark,
+                "MERGE INTO {table} t USING (SELECT 1L AS id, named_struct('a', 5, 'b', 'q') AS st) s ON t.id = s.id "
+                + "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *")).Message);
+            using (DataFrame source = DataFrame.From<LackingV>([new(1, new(5, "q"))]))
+                Assert.Contains("lacks the table's column 'v'", Assert.Throws<DeltaException>(() => source.MergeDeltaOrdered(ours, ["id"]).Execute()).Message);
+            Same("nothing committed", spark, ours);
+        });
+    }
+
     [SparkFact]
     [Trait("DeltaKernel", "Spark")]
     public void Generated_columns_are_computed_and_checked_as_Spark_does()

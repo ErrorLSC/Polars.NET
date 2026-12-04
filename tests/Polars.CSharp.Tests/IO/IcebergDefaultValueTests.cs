@@ -56,7 +56,13 @@ public class IcebergDefaultValueTests
         using (DataFrame rows = DataFrame.From<IdOnly>([new(7)])) rows.WriteIceberg(table);
         // A column given stays as given, nulls too.
         using (DataFrame nulls = DataFrame.From<Row>([new(8, null)])) nulls.WriteIceberg(table);
-        using (DataFrame source = DataFrame.From<IdOnly>([new(9), new(1)])) source.MergeIceberg(table, ["id"]).WhenNotMatchedInsert().Execute();
+        using (DataFrame source = DataFrame.From<IdOnly>([new(9), new(1)]))
+        {
+            // An insert of whole rows from a source lacking the column: refused without evolution (as Spark), its write default with it.
+            Assert.Contains("lacks the table's column 'part'", Assert.Throws<IcebergException>(() =>
+                source.MergeIceberg(table, ["id"]).WhenNotMatchedInsert().Execute()).Message);
+            source.MergeIceberg(table, ["id"], canEvolve: true).WhenNotMatchedInsert().Execute();
+        }
         using (DataFrame source = DataFrame.From<Row>([new(10, "q")]))
             source.MergeIceberg(table, ["id"]).WhenNotMatchedInsert(set: static s => s.Set("id", m => m.Source("id"))).Execute();
         Assert.Equal(

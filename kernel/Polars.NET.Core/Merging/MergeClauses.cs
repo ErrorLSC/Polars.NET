@@ -5,7 +5,7 @@ internal enum MergeClauseKind
 {
     /// <summary>
     /// A target row with a matching source row is updated: by the clause's assignments, or (none) to the source row
-    /// (columns the source lacks keep their value).
+    /// (a source lacking a table column is refused, unless the merge evolves the schema: then the column keeps its value).
     /// </summary>
     MatchedUpdate,
     /// <summary>A target row with a matching source row is deleted.</summary>
@@ -51,7 +51,7 @@ internal static class MergeEvolution
     public static HashSet<string> Columns(IReadOnlyList<MergeClause> clauses, IEnumerable<string> sourceColumns)
     {
         HashSet<string> source = new(sourceColumns, StringComparer.Ordinal);
-        if (clauses.Any(static c => c.Set is null && c.Kind is MergeClauseKind.MatchedUpdate or MergeClauseKind.NotMatchedInsert)) return source;
+        if (TakesWholeRows(clauses)) return source;
         HashSet<string> named = new(StringComparer.Ordinal);
         foreach (MergeClause clause in clauses)
         {
@@ -62,5 +62,25 @@ internal static class MergeEvolution
             }
         }
         return named;
+    }
+
+    /// <summary>Whether a clause takes whole source rows (an update or insert without assignments: Spark's <c>UPDATE SET *</c>, <c>INSERT *</c>).</summary>
+    public static bool TakesWholeRows(IReadOnlyList<MergeClause> clauses) =>
+        clauses.Any(static c => c.Set is null && c.Kind is MergeClauseKind.MatchedUpdate or MergeClauseKind.NotMatchedInsert);
+
+    /// <summary>
+    /// The refusal of a merge without schema evolution whose clause of whole rows the source lacks table columns for (Spark's
+    /// <c>UPDATE SET *</c> and <c>INSERT *</c> refuse it).
+    /// </summary>
+    public static string Lacking(IReadOnlyList<string> columns)
+    {
+        string named = string.Join(", ", columns.Select(static c => $"'{c}'"));
+        return columns.Count == 1
+            ? $"The merge's source lacks the table's column {named}, which a clause of whole rows (an update or insert without assignments) takes "
+              + "from the source, as Spark's UPDATE SET * and INSERT * do: give it, name the columns the clause sets, or merge with canEvolve, which keeps "
+              + "an updated row's value and writes an inserted row's default (or null)."
+            : $"The merge's source lacks the table's columns {named}, which a clause of whole rows (an update or insert without assignments) takes "
+              + "from the source, as Spark's UPDATE SET * and INSERT * do: give them, name the columns the clause sets, or merge with canEvolve, which "
+              + "keeps an updated row's values and writes an inserted row's defaults (or nulls).";
     }
 }

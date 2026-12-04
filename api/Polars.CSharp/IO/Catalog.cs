@@ -1818,7 +1818,7 @@ public static class UnityCatalogExtensions
         this LazyFrame sourceData, UnityCatalog catalog, string catalogName, string schemaName, string tableName,
         string[] mergeKeys, Expr? condition = null, CloudOptions? cloudOptions = null) =>
         catalog.MergeCatalogRecords(catalogName, schemaName, tableName, sourceData, mergeKeys, false, cloudOptions)
-            .WhenMatchedUpdate(condition).Execute();
+            .WhenMatchedUpdateOfSourceColumns(condition).Execute();
 
     /// <summary>
     /// <see cref="UpdateCatalogRecords(LazyFrame, UnityCatalog, string, string, string, string[], Expr?, CloudOptions?)"/>
@@ -1838,7 +1838,7 @@ public static class UnityCatalogExtensions
     {
         ArgumentNullException.ThrowIfNull(condition);
         catalog.MergeCatalogRecords(catalogName, schemaName, tableName, sourceData, mergeKeys, false, cloudOptions)
-            .WhenMatchedUpdate(condition).Execute();
+            .WhenMatchedUpdateOfSourceColumns(condition).Execute();
     }
 
     /// <inheritdoc cref="UpdateCatalogRecords(LazyFrame, UnityCatalog, string, string, string, string[], Expr?, CloudOptions?)"/>
@@ -1867,7 +1867,7 @@ public static class UnityCatalogExtensions
         this LazyFrame sourceData, UnityCatalog catalog, string catalogName, string schemaName, string tableName,
         string[] mergeKeys, Expr? condition = null, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
         catalog.MergeCatalogRecords(catalogName, schemaName, tableName, sourceData, mergeKeys, false, cloudOptions)
-            .WhenMatchedUpdate(condition).ExecuteAsync(cancellationToken);
+            .WhenMatchedUpdateOfSourceColumns(condition).ExecuteAsync(cancellationToken);
 
     /// <inheritdoc cref="UpdateCatalogRecords(LazyFrame, UnityCatalog, string, string, string, string[], Func{MergeContext, Expr}, CloudOptions?)"/>
     /// <param name="sourceData">The rows with the new values.</param>
@@ -1885,7 +1885,7 @@ public static class UnityCatalogExtensions
     {
         ArgumentNullException.ThrowIfNull(condition);
         return catalog.MergeCatalogRecords(catalogName, schemaName, tableName, sourceData, mergeKeys, false, cloudOptions)
-            .WhenMatchedUpdate(condition).ExecuteAsync(cancellationToken);
+            .WhenMatchedUpdateOfSourceColumns(condition).ExecuteAsync(cancellationToken);
     }
 
     /// <inheritdoc cref="UpdateCatalogRecordsAsync(LazyFrame, UnityCatalog, string, string, string, string[], Expr?, CloudOptions?, CancellationToken)"/>

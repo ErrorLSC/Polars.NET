@@ -29,7 +29,8 @@ type IcebergMergeBuilder internal (source: LazyFrame, keys: string array, table:
 
     /// <summary>
     /// Updates the matched table rows (that meet the condition): the columns the setters name, or (none) every table
-    /// column the source has, to the source's values (source columns the table lacks are passed over).
+    /// column, to the source's values (source columns the table lacks are passed over; a source lacking a table column is
+    /// refused, as Spark's UPDATE SET *, unless the merge evolves: then it keeps its value).
     /// </summary>
     member this.WhenMatchedUpdate(?condition: MergeContext -> Expr, ?set: SetterSpec) = add MergeClauseKind.MatchedUpdate condition set this
 
@@ -38,7 +39,9 @@ type IcebergMergeBuilder internal (source: LazyFrame, keys: string array, table:
 
     /// <summary>
     /// Inserts the source rows no table row matches (that meet the condition): the columns the setters name (the
-    /// others null), or (none) the source row (its columns the table lacks passed over, table columns it lacks null).
+    /// others their write defaults, else null), or (none) the source row (its columns the table lacks passed over; a source
+    /// lacking a table column is refused, as Spark's INSERT *, unless the merge evolves: then the column takes its write
+    /// default, else null).
     /// </summary>
     member this.WhenNotMatchedInsert(?condition: MergeContext -> Expr, ?set: SetterSpec) = add MergeClauseKind.NotMatchedInsert condition set this
 

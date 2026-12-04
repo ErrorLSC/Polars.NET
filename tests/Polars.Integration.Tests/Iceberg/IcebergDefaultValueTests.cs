@@ -189,7 +189,8 @@ public class IcebergDefaultValueTests
         using (DataFrame rows = DataFrame.From<WithC>([new(3, "c", null)])) rows.WriteIceberg(t);
         using (DataFrame source = DataFrame.From<Source>([new(4, "d"), new(1, "x")]))
             source.MergeIceberg(t, ["id"]).WhenNotMatchedInsert(set: static s => s.Set("id", m => m.Source("id")).Set("s", m => m.Source("s"))).Execute();
-        using (DataFrame source = DataFrame.From<Source>([new(5, "e")])) source.MergeIceberg(t, ["id"]).WhenNotMatchedInsert().Execute();
+        using (DataFrame source = DataFrame.From<Source>([new(5, "e")]))
+            source.MergeIceberg(t, ["id"]).WhenNotMatchedInsert(set: static s => s.Set("id", m => m.Source("id")).Set("s", m => m.Source("s"))).Execute();
         Polars.CSharp.Iceberg.Update(t, Col("id") == 1, new Dictionary<string, Expr> { ["s"] = Lit("A") });
 
         string[] spark = SparkRows(wh, "w_spark");

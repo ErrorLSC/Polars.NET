@@ -268,6 +268,35 @@ public class DeltaMergeClauseTests
         });
     }
 
+    private sealed record KeyedText(long k, string s, string t);
+
+    private sealed record KeyedOnly(long k, string s);
+
+    [Fact]
+    public void Without_evolution_whole_rows_need_every_column_of_the_table_but_identity_and_generated_ones()
+    {
+        // As Spark's UPDATE SET * / INSERT * (DELTA_MERGE_UNRESOLVED_EXPRESSION), but identity and generated columns, whose values
+        // the table gives, are not looked for (Spark asks for them too, so its merges of whole rows into such tables need evolution).
+        InTable(path =>
+        {
+            Delta.CreateTable(path, new PolarsSchema().Add("id", DataType.Int64).Add("k", DataType.Int64).Add("s", DataType.String).Add("g", DataType.Int64)
+                    .Add("t", DataType.String),
+                identityColumns: [new DeltaIdentityColumn("id", Start: 100, Step: 10)], generatedColumns: [new DeltaGeneratedColumn("g", "k * 10")]);
+            using (DataFrame source = DataFrame.From<KeyedText>([new(1, "a", "x"), new(2, "b", "y")])) source.MergeDeltaOrdered(path, ["k"]).Execute();
+            using (DataFrame read = DataFrame.ReadDelta(path).Sort("k"))
+            {
+                Assert.Equal([100L, 110L], read["id"].ToArray<long>().Order());
+                Assert.Equal([10L, 20L], read["g"].ToArray<long>());
+            }
+
+            using DataFrame lacking = DataFrame.From<KeyedOnly>([new(1, "A")]);
+            Assert.Equal("The merge's source lacks the table's column 't', which a clause of whole rows (an update or insert without assignments) takes from "
+                         + "the source, as Spark's UPDATE SET * and INSERT * do: give it, name the columns the clause sets, or merge with canEvolve, which keeps an "
+                         + "updated row's value and writes an inserted row's default (or null).",
+                Assert.Throws<DeltaException>(() => lacking.MergeDeltaOrdered(path, ["k"]).Execute()).Message);
+        });
+    }
+
     [Fact]
     public void An_update_of_rows_no_source_row_matches_records_their_changes_and_keeps_their_row_ids()
     {

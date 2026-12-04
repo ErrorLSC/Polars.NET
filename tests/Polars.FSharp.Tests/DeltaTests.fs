@@ -557,15 +557,17 @@ let ``Delta Update changes only the rows matching the predicate and commits an U
 let ``DataFrame UpdateDelta updates matched rows by key and inserts nothing`` () =
     let path = Path.Combine(Path.GetTempPath(), $"delta_update_merge_{Guid.NewGuid()}")
     try
-        let df = DataFrame.create [| Series.create("Id", [ 1L; 2L; 3L ]); Series.create("Price", [ 10.0; 20.0; 30.0 ]) |]
+        let df = DataFrame.create [| Series.create("Id", [ 1L; 2L; 3L ]); Series.create("Price", [ 10.0; 20.0; 30.0 ]); Series.create("Name", [ "a"; "b"; "c" ]) |]
         df.WriteDelta(path, mode = DeltaSaveMode.Overwrite, mkdir = true)
 
+        // The source has no Name: the update sets the columns it has, Name keeps its value.
         let source = DataFrame.create [| Series.create("Id", [ 2L; 9L ]); Series.create("Price", [ 200.0; 900.0 ]) |]
         source.UpdateDelta(path, [ "Id" ])
 
         let read = DataFrame.ReadDelta(path).Sort("Id")
         Assert.Equal(3L, read.Height)
         Assert.Equal<float list>([ 10.0; 200.0; 30.0 ], read.["Price"].ToArray<float>() |> List.ofArray)
+        Assert.Equal<string list>([ "a"; "b"; "c" ], read.["Name"].ToArray<string>() |> List.ofArray)
     finally
         if Directory.Exists path then Directory.Delete(path, true)
 

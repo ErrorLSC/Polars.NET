@@ -112,23 +112,21 @@ internal static class DeltaKernelMerge
                 using DataFrameHandle sourceRows = PolarsWrapper.LazyCollect(source, PlEngine.Auto);
                 source = null!;
                 StructType sourceSchema = DeltaKernelWrite.WithTableMaps(DeltaKernelWrite.SchemaOf(sourceRows), snapshot.Schema);
-                // Without evolution, source columns the table lacks are only read (Spark passes them over too). With it, the
-                // source columns a clause takes (every one for a clause of whole rows, else those its assignments name: as
-                // Spark's MERGE WITH SCHEMA EVOLUTION) evolve the schema; the table's other columns are written in its types.
-                StructType written;
-                if (canEvolve)
-                {
-                    HashSet<string> evolving = MergeEvolution.Columns(clauses, sourceSchema.Fields.Select(static f => f.Name));
-                    written = new StructType([.. sourceSchema.Fields
-                        .Where(f => evolving.Contains(f.Name) || snapshot.Schema.Field(f.Name) is not null)
-                        .Select(f => evolving.Contains(f.Name) ? f : new StructField { Name = f.Name, Type = snapshot.Schema.Field(f.Name)!.Type, Nullable = true })]);
-                }
-                else
-                {
-                    written = new StructType([.. sourceSchema.Fields.Where(f => snapshot.Schema.Field(f.Name) is not null)]);
-                }
+                // The source columns a clause takes (every one for a clause of whole rows, else those its assignments name: as
+                // Spark's MERGE WITH SCHEMA EVOLUTION) are checked against the table and, with evolution, evolve it; source
+                // columns the table lacks are only read without evolution (Spark passes them over too), and the table's
+                // columns no clause takes are written in its types (a source column of them is not looked at, as Spark).
+                // Without evolution only a clause of whole rows takes source columns as they are: an assignment's value is
+                // brought to its column as the rows are merged, whatever the source's column of that name holds.
+                HashSet<string> taken = canEvolve || MergeEvolution.TakesWholeRows(clauses)
+                    ? MergeEvolution.Columns(clauses, sourceSchema.Fields.Select(static f => f.Name))
+                    : [];
+                StructType written = new([.. sourceSchema.Fields
+                    .Where(f => snapshot.Schema.Field(f.Name) is not null || canEvolve && taken.Contains(f.Name))
+                    .Select(f => taken.Contains(f.Name) ? f : new StructField { Name = f.Name, Type = snapshot.Schema.Field(f.Name)!.Type, Nullable = true })]);
                 StructType schema = Evolve(snapshot, written, keys, canEvolve, out MetadataAction? newMetadata);
                 Check(schema, clauses);
+                if (!canEvolve) CheckWholeRows(schema, sourceSchema, clauses);
 
                 // Files that can hold a matching key; all of them when rows without a source match may be changed.
                 bool bySource = clauses.Any(c => c.Kind is MergeClauseKind.NotMatchedBySourceDelete or MergeClauseKind.NotMatchedBySourceUpdate);
@@ -459,6 +457,20 @@ internal static class DeltaKernelMerge
                                              + "those rows have no source row; read the target's columns only.");
             }
         }
+    }
+
+    /// <summary>
+    /// Refuses a clause of whole rows (without evolution) whose source lacks a column of the table, as Spark's UPDATE SET *
+    /// and INSERT * refuse it; identity and generated columns, whose values the table gives, are not looked for.
+    /// </summary>
+    private static void CheckWholeRows(StructType schema, StructType sourceSchema, IReadOnlyList<MergeClause> clauses)
+    {
+        if (!MergeEvolution.TakesWholeRows(clauses)) return;
+        HashSet<string> given = [.. IdentityColumns.Of(schema).Select(static c => c.Name)];
+        string[] lacking = [.. schema.Fields
+            .Where(f => sourceSchema.Field(f.Name) is null && !given.Contains(f.Name) && !f.Metadata.ContainsKey(Constraints.GenerationExpressionKey))
+            .Select(static f => f.Name)];
+        if (lacking.Length > 0) throw new DeltaException(MergeEvolution.Lacking(lacking));
     }
 
     // ------------------------------------------------------------------

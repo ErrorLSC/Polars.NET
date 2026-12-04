@@ -119,7 +119,10 @@ public class DeltaColumnDefaultTests
     {
         DefaultsTable(path);
         using DataFrame source = DataFrame.From([new Partial(0, 5), new Partial(9, 6)]);
-        DeltaKernelMerge.Merge(path, PolarsWrapper.LazyClone(source.Lazy().Handle), ["Id"], []);
+        // The source lacks the columns with defaults: a merge of whole rows takes it with evolution (refused without, as Spark).
+        Assert.Contains("lacks the table's columns", Assert.Throws<DeltaException>(() =>
+            DeltaKernelMerge.Merge(path, PolarsWrapper.LazyClone(source.Lazy().Handle), ["Id"], [])).Message);
+        DeltaKernelMerge.Merge(path, PolarsWrapper.LazyClone(source.Lazy().Handle), ["Id"], [], canEvolve: true);
         List<Full> rows = Rows(path);
         Assert.Equal((5L, "a", new DateOnly(2000, 1, 1)), (rows[0].B!.Value, rows[0].S, rows[0].D!.Value));
         Assert.Equal((6L, "xy", new DateOnly(2020, 2, 2)), (rows[1].B!.Value, rows[1].S, rows[1].D!.Value));

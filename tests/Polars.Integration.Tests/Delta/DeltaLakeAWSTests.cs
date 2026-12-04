@@ -1,4 +1,5 @@
 using System.Text;
+using Kaminari.Seseragi.Lakehouse.Delta;
 using Minio;
 using Minio.DataModel.Args;
 using Polars.CSharp;
@@ -936,9 +937,13 @@ public class DeltaLakeTests(MinioFixture minio) : IClassFixture<MinioFixture>
             Val = new[] { "Late_Arrival_V1" }
         }))
         {
+            // A source lacking NewCol: whole rows refused without evolution (as Spark's UPDATE SET * / INSERT *); with it, NewCol null.
+            Assert.Contains("lacks the table's column 'NewCol'", Assert.Throws<DeltaException>(() =>
+                dfV1_Late.MergeDeltaOrdered(rootUrl, mergeKeys: ["Id"], cloudOptions: options).Execute()).Message);
             dfV1_Late.MergeDeltaOrdered(
                 rootUrl,
                 mergeKeys: ["Id"],
+                canEvolve: true,
                 cloudOptions: options
             ).Execute();
         }
@@ -1260,7 +1265,7 @@ public class DeltaLakeTests(MinioFixture minio) : IClassFixture<MinioFixture>
    
     [Fact]
     [Trait("DeltaLake", "MergePartialUpdate")]
-    public void Test_Merge_Delta_Partial_Update_Allowed()
+    public void Test_Merge_Delta_Partial_Update_Names_Its_Columns()
     {
         var tableName = $"delta_merge_partial_{Guid.NewGuid()}";
         var rootUrl = $"s3://{minio.BucketName}/{tableName}";
@@ -1295,7 +1300,12 @@ public class DeltaLakeTests(MinioFixture minio) : IClassFixture<MinioFixture>
             ColA = new[] { 99 }
         });
 
-        sourceDf.MergeDeltaOrdered(rootUrl, mergeKeys: ["Id"], cloudOptions: options).Execute();
+        // Whole rows from a source lacking ColB: refused (as Spark's UPDATE SET *); an update naming its columns keeps ColB.
+        Assert.Contains("lacks the table's column 'ColB'", Assert.Throws<DeltaException>(() =>
+            sourceDf.MergeDeltaOrdered(rootUrl, mergeKeys: ["Id"], cloudOptions: options).Execute()).Message);
+        sourceDf.MergeDeltaOrdered(rootUrl, mergeKeys: ["Id"], cloudOptions: options)
+            .WhenMatchedUpdate(set: s => s.Set("ColA", m => m.Source("ColA")))
+            .Execute();
         using var res = LazyFrame.ScanDelta(rootUrl, cloudOptions: options).Collect();
 
         // ColA (10 -> 99)

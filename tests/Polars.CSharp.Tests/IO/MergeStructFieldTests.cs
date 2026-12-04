@@ -507,6 +507,32 @@ public class MergeStructFieldTests
         Assert.Equal(["""{"id":1,"st":{"a":1,"b":"x"},"z":"z0"}"""], format.Rows(table));
     }
 
+    private sealed record RowV(long id, Inner st, int v);
+
+    private sealed record SourceWiderX(long id, Wider st, int x);
+
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void Without_evolution_a_source_struct_no_clause_takes_may_have_fields_the_table_lacks(Format format)
+    {
+        // As Spark: a source column no clause takes is not looked at.
+        using var dir = new TempDirectory("merge-struct-");
+        string table = Path.Combine(dir.Path, "t");
+        format.Create<RowV>(table, [new(1, new(1, "x"), 7), new(3, new(3, "w"), 9)]);
+        using DataFrame source = DataFrame.From<SourceWiderX>([new(1, new(10, "S", "c1"), 100), new(2, new(20, "T", "c2"), 200)]);
+        format.MergeSets(table, source, canEvolve: false, update: static s => s.Set("v", m => m.Source("x")));
+        format.MergeSets(table, source, canEvolve: false, insert: static s => s.Set("id", m => m.Source("id")).Set("v", m => m.Source("x")));
+        format.MergeSets(table, source, canEvolve: false, bySource: static s => s.Set("v", Lit(0)));
+        // A column assigned other values than the source's of its name: that source column is not looked at either.
+        format.MergeSets(table, source, canEvolve: false, update: static s => s.Set("st", m => m.Target("st")));
+        format.MergeSets(table, source, canEvolve: false, insert: static s => s.Set("id", m => m.Source("id")).Set("st", Struct(Lit(5).Alias("a"), Lit("q").Alias("b"))));
+        Assert.Equal(["""{"id":1,"st":{"a":1,"b":"x"},"v":100}""", """{"id":2,"st":null,"v":200}""", """{"id":3,"st":{"a":3,"b":"w"},"v":0}"""],
+            format.Rows(table));
+        format.MergeDelete(table, source, canEvolve: false);
+        Assert.Equal(["""{"id":3,"st":{"a":3,"b":"w"},"v":0}"""], format.Rows(table));
+        Assert.Equal(["id", "st", "v"], format.Columns(table));
+    }
+
     /// <summary>An Iceberg table at <c>dir/name</c> (format version 2, no rows) of the columns <c>id</c> (long) and <paramref name="column"/> (field id 2).</summary>
     private static string IcebergTable(TempDirectory dir, string name, string column, int lastColumnId)
     {

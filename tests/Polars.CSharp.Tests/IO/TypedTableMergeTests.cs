@@ -123,7 +123,9 @@ public class TypedTableMergeTests
                 source.MergeDeltaOrdered(untyped, ["Id"])
                     .WhenMatchedDelete(m => m.Source("Deleted"))
                     .WhenMatchedUpdate(m => m.Source("Price") > m.Target("Price"), s => s.Set("Price", m => m.Source("Price")))
-                    .WhenNotMatchedInsert(m => m.Source("Price") > 0.0)
+                    // The source has no Discontinued: its insert names the columns (Spark's INSERT * refuses such a source).
+                    .WhenNotMatchedInsert(m => m.Source("Price") > 0.0, s => s.Set("Id", m => m.Source("Id")).Set("Name", m => m.Source("Name"))
+                        .Set("Category", m => m.Source("Category")).Set("Price", m => m.Source("Price")))
                     .WhenNotMatchedBySourceUpdate(s => s.Set("Discontinued", Lit(true)), m => m.Target("Category") == "seasonal")
                     .Execute();
 
@@ -151,7 +153,9 @@ public class TypedTableMergeTests
                 source.MergeIceberg(untyped, ["Id"])
                     .WhenMatchedDelete(m => m.Source("Deleted"))
                     .WhenMatchedUpdate(m => m.Source("Price") > m.Target("Price"), s => s.Set("Price", m => m.Source("Price")))
-                    .WhenNotMatchedInsert(m => m.Source("Price") > 0.0)
+                    // The source has no Discontinued: its insert names the columns (Spark's INSERT * refuses such a source).
+                    .WhenNotMatchedInsert(m => m.Source("Price") > 0.0, s => s.Set("Id", m => m.Source("Id")).Set("Name", m => m.Source("Name"))
+                        .Set("Category", m => m.Source("Category")).Set("Price", m => m.Source("Price")))
                     .WhenNotMatchedBySourceUpdate(s => s.Set("Discontinued", Lit(true)), m => m.Target("Category") == "seasonal")
                     .Execute();
 

@@ -313,8 +313,9 @@ public class IcebergV3TypesTests
         Iceberg.Update(table, Col("id") == Lit(5), new Dictionary<string, Expr> { ["v"] = Lit("""{"set":true}""") });
         using (DataFrame source = DataFrame.From<Text>([new(3, """{"merged":[1]}"""), new(6, "null")]))
             source.Lazy().MergeIceberg(table, ["id"]).WhenMatchedUpdate().WhenNotMatchedInsert().Execute();
-        // A source without the variant column inserts nulls.
-        using (DataFrame ids = DataFrame.From<Id>([new(8)])) ids.Lazy().MergeIceberg(table, ["id"]).WhenNotMatchedInsert().Execute();
+        // An insert naming the columns of a source without the variant column: the variant null.
+        using (DataFrame ids = DataFrame.From<Id>([new(8)]))
+            ids.Lazy().MergeIceberg(table, ["id"]).WhenNotMatchedInsert(set: static s => s.Set("id", m => m.Source("id"))).Execute();
         // A variant read, merged into another row.
         using (DataFrame source = DataFrame.ReadIceberg(table).Lazy().Filter(Col("id") == Lit(20)).WithColumns(Lit(7).Alias("id")).Collect())
             source.Lazy().MergeIceberg(table, ["id"]).WhenNotMatchedInsert().Execute();

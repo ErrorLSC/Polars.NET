@@ -446,8 +446,9 @@ let ``Merge evolves the schema, and keeps target values of columns the source la
                 Series.create("price", [ 25.0; 30.0 ])
                 Series.create("stock", [ 5L; 6L ])
             |]
-        // Without evolution stock is passed over (as Spark's); with it, added.
-        merge path source [ "id" ] [] false |> ignore
+        // Without evolution a source lacking category is refused (as Spark's UPDATE SET * / INSERT *); with it, stock is added.
+        let refused = Assert.Throws<DeltaException>(fun () -> merge path source [ "id" ] [] false |> ignore)
+        Assert.Contains("lacks the table's column 'category'", refused.Message)
         Assert.Equal<string list>([ "id"; "price"; "category" ], Snapshot.Load(LocalFileSystem path).Schema.Fields |> Seq.map (fun f -> f.Name) |> List.ofSeq)
         let r = merge path source [ "id" ] [] true
 

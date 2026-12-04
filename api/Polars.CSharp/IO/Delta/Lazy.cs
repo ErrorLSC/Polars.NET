@@ -297,7 +297,7 @@ public partial class LazyFrame : IDisposable
         CloudOptions? cloudOptions = null)
     {
         var builder = MergeDeltaOrdered(path, mergeKeys, false, cloudOptions);
-        (condition is null ? builder.WhenMatchedUpdate() : builder.WhenMatchedUpdate(condition)).Execute();
+        builder.WhenMatchedUpdateOfSourceColumns(condition).Execute();
     }
 
     /// <inheritdoc cref="UpdateDelta(string, string[], Expr?, CloudOptions?)"/>
@@ -314,7 +314,7 @@ public partial class LazyFrame : IDisposable
         CancellationToken cancellationToken = default)
     {
         var builder = MergeDeltaOrdered(path, mergeKeys, false, cloudOptions);
-        return (condition is null ? builder.WhenMatchedUpdate() : builder.WhenMatchedUpdate(condition)).ExecuteAsync(cancellationToken);
+        return builder.WhenMatchedUpdateOfSourceColumns(condition).ExecuteAsync(cancellationToken);
     }
 
     /// <summary>
@@ -332,7 +332,7 @@ public partial class LazyFrame : IDisposable
         CloudOptions? cloudOptions = null)
     {
         ArgumentNullException.ThrowIfNull(condition);
-        MergeDeltaOrdered(path, mergeKeys, false, cloudOptions).WhenMatchedUpdate(condition).Execute();
+        MergeDeltaOrdered(path, mergeKeys, false, cloudOptions).WhenMatchedUpdateOfSourceColumns(condition).Execute();
     }
 
     /// <inheritdoc cref="UpdateDelta(string, string[], Func{MergeContext, Expr}, CloudOptions?)"/>
@@ -349,6 +349,6 @@ public partial class LazyFrame : IDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(condition);
-        return MergeDeltaOrdered(path, mergeKeys, false, cloudOptions).WhenMatchedUpdate(condition).ExecuteAsync(cancellationToken);
+        return MergeDeltaOrdered(path, mergeKeys, false, cloudOptions).WhenMatchedUpdateOfSourceColumns(condition).ExecuteAsync(cancellationToken);
     }
 }

@@ -257,7 +257,7 @@ public class IcebergUpdateMergeTests
     [Theory]
     [InlineData("copy-on-write")]
     [InlineData("merge-on-read")]
-    public void Whole_rows_pass_over_source_columns_the_table_lacks_and_keep_or_null_those_the_source_lacks(string mode)
+    public void Whole_rows_pass_over_source_columns_the_table_lacks_and_take_a_source_lacking_one_only_with_evolution(string mode)
     {
         using var dir = new TempDirectory("iceberg-merge-");
         string table = Table(dir, new() { ["write.merge.mode"] = mode });
@@ -266,8 +266,16 @@ public class IcebergUpdateMergeTests
         using (DataFrame source = Sources(new Source(2, "a", 20, "u"), new Source(9, "c", 90, "i"))) source.MergeIceberg(table, ["id"]).Execute();
         Assert.Equal(["1:a:1.5", "2:a:20", "3:a:7", "4:b:-1", "9:c:90"], Rows(table));
 
-        // A source without x (Spark refuses it): the updated row keeps its x, the inserted one has none.
-        using (DataFrame source = DataFrame.From<Keyed>([new(3, "b"), new(10, "c")])) source.MergeIceberg(table, ["id"]).Execute();
+        // A source without x: refused, as Spark refuses it; with evolution the updated row keeps its x, the inserted one has none.
+        using (DataFrame source = DataFrame.From<Keyed>([new(3, "b"), new(10, "c")]))
+        {
+            Assert.Equal("The merge's source lacks the table's column 'x', which a clause of whole rows (an update or insert without assignments) takes from "
+                         + "the source, as Spark's UPDATE SET * and INSERT * do: give it, name the columns the clause sets, or merge with canEvolve, which keeps an "
+                         + "updated row's value and writes an inserted row's default (or null).",
+                Assert.Throws<IcebergException>(() => source.MergeIceberg(table, ["id"]).Execute()).Message);
+            Assert.Equal(["1:a:1.5", "2:a:20", "3:a:7", "4:b:-1", "9:c:90"], Rows(table));
+            source.MergeIceberg(table, ["id"], canEvolve: true).Execute();
+        }
         Assert.Equal(["1:a:1.5", "2:a:20", "3:b:7", "4:b:-1", "9:c:90", "10:c:null"], Rows(table));
 
         // The same with clauses of whole rows.

@@ -3700,7 +3700,8 @@ and DeltaMergeBuilder private (
         new DeltaMergeBuilder(sourceLf, mergeKeys, canEvolve, cloudOptions, None, Some catalog, Some catalogName, Some schemaName, Some tableName)
 
     /// <summary>
-    /// Update the matched target row with source data.
+    /// Updates the matched target rows to the source's rows (a source lacking a table column is refused unless the merge
+    /// evolves: then it keeps its value; identity and generated columns are not looked for).
     /// </summary>
     member this.WhenMatchedUpdate(?condition: Expr) =
         let c = defaultArg condition (pl.lit true)
@@ -3714,6 +3715,20 @@ and DeltaMergeBuilder private (
         add Polars.NET.Core.Merging.MergeClauseKind.MatchedUpdate (defaultArg condition always) (Some set) this
 
     /// <summary>
+    /// Updates the matched target rows (that meet the condition) at the table's columns the source has, to the source's
+    /// values (the others keep theirs): an update by some columns, as UpdateDelta makes.
+    /// </summary>
+    member internal this.WhenMatchedUpdateOfSourceColumns(?condition: Expr) =
+        let c = defaultArg condition (pl.lit true)
+        let set =
+            SetterSpec.Dynamic(fun ctx ->
+                use source = sourceLf.Schema
+                use table = ctx.TargetFrame.Schema
+                let given = Set.ofSeq source.Names
+                table.Names |> Seq.filter given.Contains |> Seq.map (fun name -> name, ctx.SourceCol name) |> Map.ofSeq)
+        add Polars.NET.Core.Merging.MergeClauseKind.MatchedUpdate (fun _ -> c) (Some set) this
+
+    /// <summary>
     /// Delete the matched target row.
     /// </summary>
     member this.WhenMatchedDelete(?condition: Expr) =
@@ -3721,7 +3736,8 @@ and DeltaMergeBuilder private (
         add Polars.NET.Core.Merging.MergeClauseKind.MatchedDelete (fun _ -> c) None this
 
     /// <summary>
-    /// Insert a new row from the source data when it does not match any target row.
+    /// Inserts the source rows no target row matches (a source lacking a table column is refused unless the merge evolves:
+    /// then the column takes its default, else null; identity and generated columns are not looked for).
     /// </summary>
     member this.WhenNotMatchedInsert(?condition: Expr) =
         let c = defaultArg condition (pl.lit true)

@@ -84,7 +84,7 @@ internal static class IcebergMerge
                 m = evolution?.WithSchema(m) ?? m;
             }
             IcebergSchema schema = m.CurrentSchema;
-            Check(schema, keys, sourceColumns, clauses, t.Location);
+            Check(schema, keys, sourceColumns, clauses, canEvolve, t.Location);
             CheckTagged(schema, source);
             TableLocations locations = TableLocations.Of(m);
             IWritableFileSystem store = t.Files(locations);
@@ -197,11 +197,18 @@ internal static class IcebergMerge
     /// <summary>
     /// Refuses what Spark refuses: a key that is not a column of both; a column set that is not the table's (or set twice
     /// by a clause); a clause of rows not matched by the source that reads source columns, or that updates without
-    /// assignments. Source columns the table lacks are only read: a clause of whole rows passes them over, as Spark's.
+    /// assignments; without evolution, a clause of whole rows whose source lacks a table column. Source columns the table
+    /// lacks are only read: a clause of whole rows passes them over, as Spark's.
     /// </summary>
-    private static void Check(IcebergSchema schema, string[] keys, string[] sourceColumns, IReadOnlyList<MergeClause> clauses, string location)
+    private static void Check(IcebergSchema schema, string[] keys, string[] sourceColumns, IReadOnlyList<MergeClause> clauses, bool canEvolve, string location)
     {
         HashSet<string> table = [.. schema.Fields.Select(static f => f.Name)];
+        // A clause of whole rows takes every column from the source: without evolution, one it lacks is refused (as Spark's
+        // UPDATE SET * / INSERT *); an unknown column, always null, is not looked for.
+        if (!canEvolve && MergeEvolution.TakesWholeRows(clauses)
+            && schema.Fields.Where(f => !sourceColumns.Contains(f.Name) && f.Type is not IcebergPrimitive { Kind: PrimitiveKind.Unknown }).Select(static f => f.Name).ToArray()
+                is { Length: > 0 } lacking)
+            throw new IcebergException(MergeEvolution.Lacking(lacking));
         foreach (string key in keys)
         {
             if (!table.Contains(key)) throw new IcebergException($"The merge key '{key}' is not a column of the table at {location}.");
