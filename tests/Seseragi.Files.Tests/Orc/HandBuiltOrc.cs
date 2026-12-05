@@ -116,13 +116,13 @@ internal static class HandBuiltOrc
         return [.. bytes];
     }
 
-    /// <summary>Zigzag varints (a DECIMAL column's DATA stream).</summary>
-    public static byte[] Varints(params long[] values)
+    /// <summary>Zigzag varints of up to 128 bits (a DECIMAL column's DATA stream).</summary>
+    public static byte[] Varints(params Int128[] values)
     {
         List<byte> bytes = [];
-        foreach (long v in values)
+        foreach (Int128 v in values)
         {
-            ulong raw = (ulong)((v << 1) ^ (v >> 63));
+            UInt128 raw = (UInt128)((v << 1) ^ (v >> 127));
             do
             {
                 byte b = (byte)(raw & 0x7F);

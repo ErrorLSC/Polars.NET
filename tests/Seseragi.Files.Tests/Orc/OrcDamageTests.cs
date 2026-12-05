@@ -60,6 +60,48 @@ public class OrcDamageTests
     }
 
     [Fact]
+    public void Decimals_read_to_the_bounds_of_their_precision_beyond_64_bits_too()
+    {
+        Int128 most18 = 999_999_999_999_999_999, past18 = 1_000_000_000_000_000_000;
+        Node[] eighteen = [new(Struct, [1], ["d"]), new(Dec, Precision: 18, Scale: 0)];
+        RecordBatch batch = Assert.Single(Read(File(eighteen, 2, [new(1, Data, Varints(most18, -most18)), new(1, Secondary, Integers(true, 0, 0))])));
+        Assert.Equal([most18, -most18], Unscaled(batch.Column(0)));
+        batch.Dispose();
+        Assert.Contains("value 1 (1000000000000000000 × 10^-0) does not fit decimal(18, 0)",
+            Refused(File(eighteen, 2, [new(1, Data, Varints(1, past18)), new(1, Secondary, Integers(true, 0, 0))])));
+        Assert.Contains("value 0 (-1000000000000000000 × 10^-0) does not fit decimal(18, 0)",
+            Refused(File(eighteen, 1, [new(1, Data, Varints(-past18)), new(1, Secondary, Integers(true, 0))])));
+        // 38 digits: the 64-bit bounds (10-byte varints) and values beyond them (more bytes), of the column's scale or not.
+        Node[] wide = [new(Struct, [1], ["d"]), new(Dec, Precision: 38, Scale: 2)];
+        Int128 beyond = (Int128)long.MaxValue * 1000 + 7, most38 = Int128.Parse("99999999999999999999999999999999999999");
+        batch = Assert.Single(Read(File(wide, 6,
+        [
+            new(1, Data, Varints(long.MaxValue, long.MinValue, beyond, -beyond, most38, beyond * 10)),
+            new(1, Secondary, Integers(true, 2, 2, 2, 2, 2, 3)),
+        ])));
+        Assert.Equal([long.MaxValue, long.MinValue, beyond, -beyond, most38, beyond], Unscaled(batch.Column(0)));
+        batch.Dispose();
+        Assert.Contains("does not fit decimal(38, 2)", Refused(File(wide, 1, [new(1, Data, Varints(most38 + 1)), new(1, Secondary, Integers(true, 2))])));
+    }
+
+    [Fact]
+    public void Decimals_of_other_scales_are_brought_to_the_columns_exactly_else_refused()
+    {
+        // decimal(10, 2): 0.5 (scale 1), 1.230 (scale 3), 7 (scale 0), 4.25 (its own scale).
+        Node[] types = [new(Struct, [1], ["d"]), new(Dec, Precision: 10, Scale: 2)];
+        RecordBatch batch = Assert.Single(Read(File(types, 4, [new(1, Data, Varints(5, 1230, 7, 425)), new(1, Secondary, Integers(true, 1, 3, 0, 2))])));
+        var d = (Decimal128Array)batch.Column(0);
+        Assert.Equal(["0.50", "1.23", "7.00", "4.25"], Enumerable.Range(0, 4).Select(i => d.GetString(i)));
+        batch.Dispose();
+        Assert.Contains("value 1 (1231 × 10^-3) does not fit decimal(10, 2) exactly",
+            Refused(File(types, 2, [new(1, Data, Varints(5, 1231)), new(1, Secondary, Integers(true, 1, 3))])));
+    }
+
+    /// <summary>The unscaled values of a decimal column.</summary>
+    private static Int128[] Unscaled(IArrowArray column) =>
+        System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Int128>(((Decimal128Array)column).ValueBuffer.Span)[..column.Length].ToArray();
+
+    [Fact]
     public void Null_map_keys_are_refused()
     {
         byte[] file = File([new(Struct, [1], ["m"]), new(Map, [2, 3]), new(Int), new(Int)], 1,

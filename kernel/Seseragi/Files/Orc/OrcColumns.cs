@@ -507,12 +507,23 @@ internal sealed class DecimalColumn(int column, string path, Decimal128Type type
         Span<long> scales = decoding.Longs(this, 0, valid);
         Integers(decoding, OrcStreamKind.Secondary, scales, signed: true);
         Int128 limit = Powers[type.Precision];
+        // Most values are of the column's scale and fit 64 bits: read and checked as longs (from 19 digits every long fits).
+        bool longsChecked = type.Precision <= 18;
+        long most = longsChecked ? (long)limit : long.MaxValue;
         int pos = 0;
         for (int i = 0; i < valid; i++)
         {
+            long scale = scales[i];
+            if (scale == type.Scale && Varint.TryRead(data, ref pos, out ulong small))
+            {
+                long unscaled = Varint.ZigZag(small);
+                if (longsChecked && (unscaled >= most || unscaled <= -most)) throw Unfit(decoding, i, unscaled, type.Scale);
+                slots[i] = unscaled;
+                continue;
+            }
+            // Another scale, or a value beyond 64 bits (the 64-bit read leaves the position where it was).
             if (!Varint.TryRead128(data, ref pos, out UInt128 raw)) throw Invalid(decoding, $"value {i}'s varint is damaged or runs past the DATA stream");
             Int128 value = Varint.ZigZag(raw);
-            long scale = scales[i];
             if (scale != type.Scale)
             {
                 if (scale < 0 || scale > 38) throw Invalid(decoding, $"value {i} has scale {scale}");
