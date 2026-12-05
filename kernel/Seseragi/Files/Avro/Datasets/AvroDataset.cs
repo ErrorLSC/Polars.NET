@@ -234,7 +234,7 @@ public sealed class AvroDataset : IDisposable, IAsyncDisposable
     private static async ValueTask<Schema> FileSchemaAsync(IFileStore store, AvroDatasetFile file, FileVersions versions, int index, AvroReadCache? cache,
         bool useAsync, CancellationToken ct)
     {
-        IRandomAccess source = await OpenSourceAsync(store, file, versions, index, ct).ConfigureAwait(false);
+        IRandomAccess source = await DatasetFiles.OpenAsync(store, file, versions, index, ct).ConfigureAwait(false);
         try
         {
             AvroFileHead head = await Named(file.Path, AvroFileHead.ReadAsync(source, useAsync, ct)).ConfigureAwait(false);
@@ -243,7 +243,7 @@ public sealed class AvroDataset : IDisposable, IAsyncDisposable
         }
         finally
         {
-            await Close(source).ConfigureAwait(false);
+            await DatasetFiles.CloseAsync(source).ConfigureAwait(false);
         }
     }
 
@@ -275,28 +275,6 @@ public sealed class AvroDataset : IDisposable, IAsyncDisposable
     /// <summary>The Arrow fields of a writer schema's top-level fields (a non-record schema: one column <c>value</c>), ids kept.</summary>
     internal static Schema ArrowOf(AvroSchema writer) =>
         new([.. AvroReadSchema.TopLevelFields(writer).Select(f => AvroReadSchema.ToField(f.Name, f.Schema, f.FieldId))], null);
-
-    /// <summary>Opens file <paramref name="index"/> of the store (at the version read before, when one was); errors name the file.</summary>
-    internal static async ValueTask<IRandomAccess> OpenSourceAsync(IFileStore store, AvroDatasetFile file, FileVersions versions, int index, CancellationToken ct)
-    {
-        try
-        {
-            return versions.Get(index) is { } version ? await store.OpenAsync(version with { Path = file.Path }, ct).ConfigureAwait(false)
-                : file.Size is long size ? await store.OpenAsync(new StoredFile(file.Path, size), ct).ConfigureAwait(false)
-                : await store.OpenAsync(file.Path, ct).ConfigureAwait(false) ?? throw new FileNotFoundException($"'{file.Path}' does not exist.", file.Path);
-        }
-        catch (IOException e) when (DatasetFiles.Unnamed(e, file.Path))
-        {
-            throw DatasetFiles.InFile(file.Path, e);
-        }
-    }
-
-    /// <summary>Closes a source a store opened (when it holds something).</summary>
-    internal static async ValueTask Close(IRandomAccess source)
-    {
-        if (source is IAsyncDisposable asyncDisposable) await asyncDisposable.DisposeAsync().ConfigureAwait(false);
-        else (source as IDisposable)?.Dispose();
-    }
 
     /// <summary>Awaits a file's operation; its errors name the file.</summary>
     internal static async ValueTask<T> Named<T>(string path, ValueTask<T> operation)

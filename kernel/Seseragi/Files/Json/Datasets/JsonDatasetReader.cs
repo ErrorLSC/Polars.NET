@@ -505,7 +505,7 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable
             }
             input.Dispose();
             owner._dataset.Versions.Note(Index, source); // the version read (a store learns it reading)
-            JsonDataset.Close(source).AsTask().GetAwaiter().GetResult();
+            DatasetFiles.CloseAsync(source).AsTask().GetAwaiter().GetResult();
         }
     }
 
@@ -555,7 +555,7 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable
                 FilePlan plan = owner.Plan(index);
                 using (RequestGate.Lease lease = await entering.ConfigureAwait(false))
                 {
-                    source = await JsonDataset.OpenSourceAsync(owner._dataset.Store, file, owner._dataset.Versions, index, token).ConfigureAwait(false);
+                    source = await DatasetFiles.OpenAsync(owner._dataset.Store, file, owner._dataset.Versions, index, token).ConfigureAwait(false);
                     input = await JsonReader.InputAsync(source, owner._dataset.Options.Format, owner._options.MemoryMap == JsonMemoryMap.Auto,
                         owner._options.UnitBytes, owner._options.MaxDegreeOfParallelism, async, token).ConfigureAwait(false);
                 }
@@ -564,7 +564,7 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable
             catch (Exception e)
             {
                 input?.Dispose();
-                if (source is not null) await JsonDataset.Close(source).ConfigureAwait(false);
+                if (source is not null) await DatasetFiles.CloseAsync(source).ConfigureAwait(false);
                 if (owner.InFile(index, e) is var named && !ReferenceEquals(named, e)) throw named;
                 throw;
             }

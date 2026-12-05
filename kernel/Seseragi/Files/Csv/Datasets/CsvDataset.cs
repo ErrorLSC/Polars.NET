@@ -287,7 +287,7 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
         bool useAsync, CancellationToken ct)
     {
         CsvDatasetFile file = files[index];
-        IRandomAccess source = await OpenSourceAsync(store, file, versions, index, ct).ConfigureAwait(false);
+        IRandomAccess source = await DatasetFiles.OpenAsync(store, file, versions, index, ct).ConfigureAwait(false);
         try
         {
             return await CsvReader.HeadAsync(source, options.Format, mappable: true, useAsync, ct).ConfigureAwait(false);
@@ -299,7 +299,7 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
         finally
         {
             versions.Note(index, source); // the version read (a store learns it reading)
-            await Close(source).ConfigureAwait(false);
+            await DatasetFiles.CloseAsync(source).ConfigureAwait(false);
         }
     }
 
@@ -397,31 +397,6 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
         int[] matched = ArrowNames.Match(names, columns,
             (first, second, target) => new CsvFormatException(DatasetFiles.TwiceMessage(path, "", first, second, target)));
         return [.. names.Select((n, c) => matched[c] >= 0 ? columns[matched[c]] : n)];
-    }
-
-    /// <summary>
-    /// Opens file <paramref name="index"/> of the store: at the version it was first read at (<paramref name="versions"/>,
-    /// noted by the caller once read), else at its size from the listing when known; errors name the file.
-    /// </summary>
-    internal static async ValueTask<IRandomAccess> OpenSourceAsync(IFileStore store, CsvDatasetFile file, FileVersions versions, int index, CancellationToken ct)
-    {
-        try
-        {
-            return versions.Get(index) is { } version ? await store.OpenAsync(version with { Path = file.Path }, ct).ConfigureAwait(false)
-                : file.Size is long size ? await store.OpenAsync(new StoredFile(file.Path, size), ct).ConfigureAwait(false)
-                : await store.OpenAsync(file.Path, ct).ConfigureAwait(false) ?? throw new FileNotFoundException($"'{file.Path}' does not exist.", file.Path);
-        }
-        catch (IOException e) when (DatasetFiles.Unnamed(e, file.Path))
-        {
-            throw DatasetFiles.InFile(file.Path, e);
-        }
-    }
-
-    /// <summary>Closes a source a store opened (when it holds something).</summary>
-    internal static async ValueTask Close(IRandomAccess source)
-    {
-        if (source is IAsyncDisposable asyncDisposable) await asyncDisposable.DisposeAsync().ConfigureAwait(false);
-        else (source as IDisposable)?.Dispose();
     }
 
     /// <summary>The error with the file it is about (null when it is not one to name: it names it already, or is another kind).</summary>

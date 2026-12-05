@@ -143,7 +143,11 @@ internal static class DatasetFiles
         };
     }
 
-    /// <summary>Opens file <paramref name="index"/> of the store (at the version read before, when one was); errors name the file.</summary>
+    /// <summary>
+    /// Opens file <paramref name="index"/> of a dataset's store: at the version it was first read at
+    /// (<paramref name="versions"/>, noted by the caller once read), else at its size from the listing when known; errors
+    /// name the file. Datasets whose files carry no footer cache (Avro, CSV, JSON, ORC) open their files with it.
+    /// </summary>
     /// <exception cref="FileNotFoundException">The file does not exist.</exception>
     internal static async ValueTask<IRandomAccess> OpenAsync(IFileStore store, DatasetFile file, FileVersions versions, int index, CancellationToken ct)
     {

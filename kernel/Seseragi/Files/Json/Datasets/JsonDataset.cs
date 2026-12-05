@@ -306,7 +306,7 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
         bool useAsync, CancellationToken ct)
     {
         JsonDatasetFile file = files[index];
-        IRandomAccess source = await OpenSourceAsync(store, file, versions, index, ct).ConfigureAwait(false);
+        IRandomAccess source = await DatasetFiles.OpenAsync(store, file, versions, index, ct).ConfigureAwait(false);
         try
         {
             using TextUnits input = await JsonReader.InputAsync(source, options.Format, map: true, TextUnits.DefaultUnitBytes, threads: 1, useAsync, ct).ConfigureAwait(false);
@@ -319,34 +319,8 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
         finally
         {
             versions.Note(index, source); // the version read (a store learns it reading)
-            await Close(source).ConfigureAwait(false);
+            await DatasetFiles.CloseAsync(source).ConfigureAwait(false);
         }
-    }
-
-    /// <summary>
-    /// Opens file <paramref name="index"/> of the store: at the version it was first read at (<paramref name="versions"/>,
-    /// noted by the caller once read), else at its size from the listing when known; errors name the file.
-    /// </summary>
-    internal static async ValueTask<IRandomAccess> OpenSourceAsync(IFileStore store, JsonDatasetFile file, FileVersions versions, int index, CancellationToken ct)
-    {
-        try
-        {
-            IRandomAccess source = versions.Get(index) is { } version ? await store.OpenAsync(version with { Path = file.Path }, ct).ConfigureAwait(false)
-                : file.Size is long size ? await store.OpenAsync(new StoredFile(file.Path, size), ct).ConfigureAwait(false)
-                : await store.OpenAsync(file.Path, ct).ConfigureAwait(false) ?? throw new FileNotFoundException($"'{file.Path}' does not exist.", file.Path);
-            return source;
-        }
-        catch (IOException e) when (DatasetFiles.Unnamed(e, file.Path))
-        {
-            throw DatasetFiles.InFile(file.Path, e);
-        }
-    }
-
-    /// <summary>Closes a source a store opened (when it holds something).</summary>
-    internal static async ValueTask Close(IRandomAccess source)
-    {
-        if (source is IAsyncDisposable asyncDisposable) await asyncDisposable.DisposeAsync().ConfigureAwait(false);
-        else (source as IDisposable)?.Dispose();
     }
 
     /// <summary>The error with the file it is about (null when it is not one to name: it names it already, or is another kind).</summary>

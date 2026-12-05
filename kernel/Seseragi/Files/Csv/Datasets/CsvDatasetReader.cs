@@ -417,7 +417,7 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
             }
             reader.Dispose();
             owner._dataset.Versions.Note(Index, source); // the version read (a store learns it reading)
-            CsvDataset.Close(source).AsTask().GetAwaiter().GetResult();
+            DatasetFiles.CloseAsync(source).AsTask().GetAwaiter().GetResult();
         }
     }
 
@@ -468,7 +468,7 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
                 bool mappable = owner._options.MemoryMap == CsvMemoryMap.Auto;
                 using (RequestGate.Lease lease = await entering.ConfigureAwait(false))
                 {
-                    source = await CsvDataset.OpenSourceAsync(owner._dataset.Store, file, owner._dataset.Versions, index, token).ConfigureAwait(false);
+                    source = await DatasetFiles.OpenAsync(owner._dataset.Store, file, owner._dataset.Versions, index, token).ConfigureAwait(false);
                     reader = await CsvReader.OpenFileAsync(source, owner.FileOptions(index, state, forceAfter: false), mappable, async, token).ConfigureAwait(false);
                     if (!state.CountOnly && owner.FiltersExactly && owner._shape.FiltersAfter && !state.After && !reader.FiltersExactly)
                     {
@@ -488,7 +488,7 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
             catch (Exception e)
             {
                 reader?.Dispose();
-                if (source is not null) await CsvDataset.Close(source).ConfigureAwait(false);
+                if (source is not null) await DatasetFiles.CloseAsync(source).ConfigureAwait(false);
                 if (owner.InFile(index, e) is var named && !ReferenceEquals(named, e)) throw named;
                 throw;
             }

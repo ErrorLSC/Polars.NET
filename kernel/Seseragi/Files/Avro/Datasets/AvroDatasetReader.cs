@@ -494,7 +494,7 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable
             if (source is not null)
             {
                 owner._dataset.Versions.Note(Index, source); // the version read (a store learns it reading)
-                AvroDataset.Close(source).AsTask().GetAwaiter().GetResult();
+                DatasetFiles.CloseAsync(source).AsTask().GetAwaiter().GetResult();
             }
         }
     }
@@ -544,7 +544,7 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable
                 AvroFileHead head;
                 using (RequestGate.Lease lease = await entering.ConfigureAwait(false))
                 {
-                    source = await AvroDataset.OpenSourceAsync(owner._dataset.Store, file, owner._dataset.Versions, index, token).ConfigureAwait(false);
+                    source = await DatasetFiles.OpenAsync(owner._dataset.Store, file, owner._dataset.Versions, index, token).ConfigureAwait(false);
                     head = await AvroDataset.Named(file.Path, AvroFileHead.ReadAsync(source, async, token)).ConfigureAwait(false);
                 }
                 var units = new AvroBlockUnits(source, head, owner._options.UnitBytes);
@@ -555,7 +555,7 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable
                     using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(index, async, token).ConfigureAwait(false))
                         rows = await AvroDataset.Named(file.Path, units.CountAsync(async, token)).ConfigureAwait(false);
                     owner._dataset.Versions.Note(index, source);
-                    await AvroDataset.Close(source).ConfigureAwait(false);
+                    await DatasetFiles.CloseAsync(source).ConfigureAwait(false);
                     return new FileSlot(owner, index, null, null, null, false, null, rows, gate);
                 }
                 var (plan, keep, own) = owner.Plan(head, index);
@@ -563,7 +563,7 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable
             }
             catch
             {
-                if (source is not null) await AvroDataset.Close(source).ConfigureAwait(false);
+                if (source is not null) await DatasetFiles.CloseAsync(source).ConfigureAwait(false);
                 throw;
             }
         }

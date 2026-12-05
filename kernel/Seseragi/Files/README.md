@@ -408,7 +408,7 @@ cloud file systems through the lakehouse's `FileSystemStore`; an internal memory
 at its commit or not at all (locally a hidden temporary file renamed into place; create-only commits atomic against
 other writers). `Datasets/` holds what datasets of every format share: their options and files
 (`DatasetOptions`, `DatasetFile`, `HivePartitioning`, `DatasetSchemaMode`), path expansion, stores, partitions and
-schemas united by name (`DatasetFiles`), partition values (`Partitions`: Hive paths or given values as a typed table of
+schemas united by name, files opened at the version first read (`DatasetFiles`), partition values (`Partitions`: Hive paths or given values as a typed table of
 one row per file), the columns, filter split and batch conversion around each file's reader (`DatasetShape`), footers
 kept between reads (`KeptFooters`) and how far readers read ahead (`DatasetLimits`); for writing, the options and
 results (`DatasetWriteOptions`), the sink every format's dataset writer writes through (`DatasetSink`: rows split by their keys' values, files cut, written side by side within a memory budget and
