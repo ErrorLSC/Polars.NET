@@ -1,9 +1,11 @@
 using System.Buffers.Binary;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Kernels;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 
 namespace Kaminari.Seseragi.Files.Parquet.Reading;
@@ -56,26 +58,65 @@ internal readonly struct IntegerDecimal : IValueConverter<Int128>
 
     public static void Convert(ReadOnlySpan<byte> plain, Span<Int128> destination, LeafType type)
     {
-        Int128 bound = Decimals.Bound(type.Precision);
-        bool wide = type.Kind == ValueKind.DecimalFromInt64;
-        for (int i = 0; i < destination.Length; i++)
+        Decimals.LongBound bound = new(type);
+        if (type.Kind == ValueKind.DecimalFromInt64)
         {
-            Int128 v = wide ? BinaryPrimitives.ReadInt64LittleEndian(plain[(i * 8)..]) : BinaryPrimitives.ReadInt32LittleEndian(plain[(i * 4)..]);
-            if (v >= bound || v <= -bound) throw Decimals.TooWide(v.ToString(System.Globalization.CultureInfo.InvariantCulture), type);
-            destination[i] = v;
+            ReadOnlySpan<long> values = MemoryMarshal.Cast<byte, long>(plain[..(destination.Length * 8)]);
+            for (int i = 0; i < values.Length; i++) destination[i] = bound.Checked(values[i]);
+        }
+        else
+        {
+            ReadOnlySpan<int> values = MemoryMarshal.Cast<byte, int>(plain[..(destination.Length * 4)]);
+            for (int i = 0; i < values.Length; i++) destination[i] = bound.Checked(values[i]);
         }
     }
 }
 
-/// <summary>DECIMAL in a FIXED_LEN_BYTE_ARRAY (big-endian two's complement) to Decimal128.</summary>
+/// <summary>
+/// DECIMAL in a FIXED_LEN_BYTE_ARRAY (big-endian two's complement) to Decimal128: a value of up to 8 bytes is one
+/// big-endian 64-bit load (shifted down, its sign kept) where 8 bytes follow its start, else read byte by byte; one of
+/// 9 to 16 bytes is two loads; a wider one (sign bytes ahead) goes through <see cref="Decimals.ToInt128"/>.
+/// </summary>
 internal readonly struct FixedBytesDecimal128 : IValueConverter<Int128>
 {
     public static int Width(LeafType type) => type.TypeLength;
 
     public static void Convert(ReadOnlySpan<byte> plain, Span<Int128> destination, LeafType type)
     {
-        int width = type.TypeLength;
-        for (int i = 0; i < destination.Length; i++) destination[i] = Decimals.ToInt128(plain.Slice(i * width, width), type);
+        int width = type.TypeLength, n = destination.Length;
+        plain = plain[..(n * width)];
+        ref byte start = ref MemoryMarshal.GetReference(plain);
+        if (width is >= 1 and <= 8)
+        {
+            Decimals.LongBound bound = new(type);
+            int shift = 64 - 8 * width;
+            // The values a load of 8 bytes stays inside the page for.
+            int loads = plain.Length < 8 ? 0 : Math.Min(n, (plain.Length - 8) / width + 1);
+            for (int i = 0; i < loads; i++)
+            {
+                long v = (long)BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref start, i * width))) >> shift;
+                destination[i] = bound.Checked(v);
+            }
+            for (int i = loads; i < n; i++) destination[i] = bound.Checked(Decimals.Long(plain.Slice(i * width, width)));
+        }
+        else if (width is > 8 and <= 16)
+        {
+            Int128 bound = Decimals.Bound(type.Precision);
+            int shift = 8 * (16 - width);
+            for (int i = 0; i < n; i++)
+            {
+                ref byte at = ref Unsafe.Add(ref start, i * width);
+                long high = (long)BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ulong>(ref at)) >> shift;
+                ulong low = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref at, width - 8)));
+                Int128 v = new((ulong)high, low);
+                if (v >= bound || v <= -bound) throw Decimals.TooWide(v.ToString(System.Globalization.CultureInfo.InvariantCulture), type);
+                destination[i] = v;
+            }
+        }
+        else
+        {
+            for (int i = 0; i < n; i++) destination[i] = Decimals.ToInt128(plain.Slice(i * width, width), type);
+        }
     }
 }
 
@@ -169,25 +210,55 @@ internal readonly struct IntervalValue : IValueConverter<MonthDayNanos>
 /// <summary>Decimal helpers: precision bounds and big-endian two's complement bytes.</summary>
 internal static class Decimals
 {
-    private static readonly Int128[] Powers = [.. Enumerable.Range(0, 39).Select(p => (Int128)BigInteger.Pow(10, p))];
-
     /// <summary>10^precision: values must lie strictly between its negation and it.</summary>
-    public static Int128 Bound(int precision) => Powers[precision];
+    public static Int128 Bound(int precision) => PowersOfTen.Int128s[precision];
 
     public static ParquetFormatException TooWide(string value, LeafType type) =>
         new($"The decimal value {value} (unscaled) has more digits than the column's precision {type.Precision}.");
+
+    /// <summary>
+    /// The precision of a column as a check on 64-bit values: one unsigned compare, none at a precision of 19 digits or
+    /// more (that no 64-bit value exceeds).
+    /// </summary>
+    public readonly struct LongBound(LeafType type)
+    {
+        private readonly long _offset = type.Precision <= 18 ? PowersOfTen.Longs[type.Precision] - 1 : long.MaxValue;
+        private readonly ulong _span = type.Precision <= 18 ? 2 * (ulong)(PowersOfTen.Longs[type.Precision] - 1) : ulong.MaxValue;
+        private readonly LeafType _type = type;
+
+        /// <summary><paramref name="value"/>, if it lies strictly between -10^precision and 10^precision.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Int128 Checked(long value) => (ulong)(value + _offset) <= _span ? value : Refuse(value);
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private Int128 Refuse(long value) => throw TooWide(value.ToString(System.Globalization.CultureInfo.InvariantCulture), _type);
+    }
+
+    /// <summary>Big-endian two's complement of 1 to 8 bytes, byte by byte.</summary>
+    public static long Long(ReadOnlySpan<byte> bigEndian)
+    {
+        long value = (sbyte)bigEndian[0];
+        for (int i = 1; i < bigEndian.Length; i++) value = value << 8 | bigEndian[i];
+        return value;
+    }
 
     /// <summary>Big-endian two's complement (any length) to Int128, checked against the precision.</summary>
     public static Int128 ToInt128(ReadOnlySpan<byte> bigEndian, LeafType type)
     {
         if (bigEndian.IsEmpty) return 0;
-        Int128 value = (sbyte)bigEndian[0] < 0 ? -1 : 0;
-        for (int i = 0; i < bigEndian.Length; i++)
+        Int128 value;
+        if (bigEndian.Length <= 8) value = Long(bigEndian);
+        else if (bigEndian.Length <= 16) value = new Int128((ulong)Long(bigEndian[..^8]), BinaryPrimitives.ReadUInt64BigEndian(bigEndian[^8..]));
+        else
         {
-            if (i < bigEndian.Length - 16 && bigEndian[i] != ((sbyte)bigEndian[0] < 0 ? 0xFF : 0)) throw TooWide(new BigInteger(bigEndian, isBigEndian: true).ToString(System.Globalization.CultureInfo.InvariantCulture), type);
-            value = (value << 8) | bigEndian[i];
+            value = (sbyte)bigEndian[0] < 0 ? -1 : 0;
+            for (int i = 0; i < bigEndian.Length; i++)
+            {
+                if (i < bigEndian.Length - 16 && bigEndian[i] != ((sbyte)bigEndian[0] < 0 ? 0xFF : 0)) throw TooWide(new BigInteger(bigEndian, isBigEndian: true).ToString(System.Globalization.CultureInfo.InvariantCulture), type);
+                value = (value << 8) | bigEndian[i];
+            }
+            if (((sbyte)bigEndian[^16] < 0) != ((sbyte)bigEndian[0] < 0)) throw TooWide(new BigInteger(bigEndian, isBigEndian: true).ToString(System.Globalization.CultureInfo.InvariantCulture), type);
         }
-        if (bigEndian.Length > 16 && ((sbyte)bigEndian[^16] < 0) != ((sbyte)bigEndian[0] < 0)) throw TooWide(new BigInteger(bigEndian, isBigEndian: true).ToString(System.Globalization.CultureInfo.InvariantCulture), type);
         Int128 bound = Bound(type.Precision);
         if (value >= bound || value <= -bound) throw TooWide(value.ToString(System.Globalization.CultureInfo.InvariantCulture), type);
         return value;
