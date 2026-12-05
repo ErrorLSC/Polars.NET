@@ -86,6 +86,24 @@ public class ParquetNestedTests
     }
 
     [Fact]
+    public void AnItem_OfAnInnerListThatNeverStarted_IsRefused()
+    {
+        // l (1) → list (2, repeated) → element (3) → list (4, repeated) → element (5): a list of lists of ints.
+        SchemaElement[] schema =
+        [
+            Group("schema", 1, null), Group("l", 1, FieldRepetition.Optional, ConvertedType.List), Group("list", 1, FieldRepetition.Repeated),
+            Group("element", 1, FieldRepetition.Optional, ConvertedType.List), Group("list", 1, FieldRepetition.Repeated),
+            Leaf("element", ParquetType.Int32, FieldRepetition.Optional),
+        ];
+        string[] path = ["l", "list", "element", "list", "element"];
+        byte[] good = Build(schema, 2, new HandBuiltParquet.Column(path, ParquetType.Int32, 5, 2, [1, 5, 5, 3], [0, 0, 2, 1], Int32s(1, 2)));
+        Assert.Equal(["[]", "[[1,2],[]]"], Rows(good));
+        // An empty outer list, then an item of an inner list (repetition level 2) that no entry started.
+        byte[] bad = Build(schema, 1, new HandBuiltParquet.Column(path, ParquetType.Int32, 5, 2, [1, 5], [0, 2], Int32s(1)));
+        Assert.Contains("an element continues a list that never started", Assert.Throws<ParquetFormatException>(() => Rows(bad)).Message);
+    }
+
+    [Fact]
     public void FixedSizeLists_HoldPlaceholders_AndRefuseOtherLengths()
     {
         var list = new ParquetList("v", Repetition.Optional, new ParquetLeaf("element", Repetition.Optional, PhysicalType.Int32));

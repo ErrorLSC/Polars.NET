@@ -2,6 +2,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
@@ -75,6 +76,48 @@ public sealed class ParquetNestedWriterTests : IDisposable
                     int row = want.Zip(read[c]).TakeWhile(p => p.First == p.Second).Count();
                     Assert.Fail($"seed {s}: column {batch.Schema.FieldsList[c].Name} ({batch.Schema.FieldsList[c].DataType.Name}) row {row}: " +
                         $"expected {want.ElementAtOrDefault(row)}, read {read[c].ElementAtOrDefault(row)}");
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Nested columns read back in batches of a few records and through row selections: records cut by batches, pages
+    /// and skips anywhere among a page's levels (record starts counted a word of levels at a time) come out whole.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(5)]
+    [InlineData(64)]
+    [InlineData(100)]
+    public void NestedColumns_ComeBack_InSmallBatches_AndSelections(int batchSize)
+    {
+        for (int seed = 0; seed < 6; seed++)
+        {
+            var (batch, expected) = ParquetNestedData.Batch(1000 * batchSize + seed, 700);
+            string path = Path($"small{batchSize}-{seed}.parquet");
+            ParquetWriter.Write(path, batch.Schema, [batch], new ParquetWriteOptions { DataPageRows = 1 + seed * 40, RowGroupRows = 300 });
+            batch.Dispose();
+            var random = new Random(seed);
+            long[] picked = [.. Enumerable.Range(0, 700).Where(_ => random.Next(3) == 0).Select(i => (long)i)];
+            foreach (RowRanges? rows in (RowRanges?[])[null, RowRanges.FromIndices(picked), RowRanges.Of([(3, 250), (290, 20), (420, 279)])])
+            {
+                using var file = ParquetFile.Open(path);
+                using var reader = file.OpenReader(new ParquetReadOptions { BatchSize = batchSize, Rows = rows, MaxDegreeOfParallelism = 1 });
+                List<RecordBatch> batches = [.. reader.ReadBatches()];
+                try
+                {
+                    long[] numbers = rows is null ? [.. Enumerable.Range(0, 700).Select(i => (long)i)] : [.. rows.SelectMany(r => Enumerable.Range((int)r.Start, (int)r.Count).Select(i => (long)i))];
+                    Assert.All(batches, b => Assert.InRange(b.Length, 1, batchSize));
+                    for (int c = 0; c < expected.Length; c++)
+                    {
+                        string[] read = [.. batches.SelectMany(b => ParquetNestedData.Canonical(b.Column(c)))];
+                        Assert.Equal(numbers.Select(n => expected[c][n]), read);
+                    }
+                }
+                finally
+                {
+                    foreach (RecordBatch b in batches) b.Dispose();
                 }
             }
         }

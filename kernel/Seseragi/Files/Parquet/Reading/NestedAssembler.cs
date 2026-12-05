@@ -1,7 +1,8 @@
-using System.Buffers;
+using System.Runtime.CompilerServices;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Interop;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 
 namespace Kaminari.Seseragi.Files.Parquet.Reading;
@@ -31,39 +32,25 @@ internal static class NestedAssembler
         if (node.Kind == ReadKind.Leaf) return;
         LeafReader source = readers[node.FirstLeaf];
         ReadOnlySpan<byte> def = source.BatchDefinitions, rep = source.BatchRepetitions;
-        byte[] mask = ArrayPool<byte>.Shared.Rent(Math.Max(1, def.Length));
-        int[] lengths = ArrayPool<int>.Shared.Rent(Math.Max(1, def.Length));
+        NativeScratch<byte> maskScratch = default;
+        NativeScratch<int> lengthScratch = default;
         try
         {
-            int slots = 0, nulls = 0;
+            maskScratch.Reserve(Math.Max(1, def.Length));
+            Span<byte> mask = maskScratch.AsSpan(0, Math.Max(1, def.Length));
             switch (node.Kind)
             {
                 case ReadKind.Struct or ReadKind.Variant:
-                    for (int i = 0; i < def.Length; i++)
-                    {
-                        if (rep[i] > node.SlotRep || def[i] < node.SlotDef) continue;
-                        bool valid = def[i] >= node.NullDef;
-                        mask[slots++] = valid ? (byte)1 : (byte)0;
-                        if (!valid) nulls++;
-                    }
-                    ((NativeStructBuilder)builder).EndStructs(mask.AsSpan(0, slots));
+                {
+                    int slots = Structs(def, rep, mask, node);
+                    ((NativeStructBuilder)builder).EndStructs(mask[..slots]);
                     break;
+                }
                 default: // lists, maps, fixed-size lists
-                    for (int i = 0; i < def.Length; i++)
-                    {
-                        if (rep[i] <= node.SlotRep && def[i] >= node.SlotDef)
-                        {
-                            bool valid = def[i] >= node.NullDef;
-                            mask[slots] = valid ? (byte)1 : (byte)0;
-                            if (!valid) nulls++;
-                            lengths[slots++] = def[i] >= node.ElementDef ? 1 : 0;
-                        }
-                        else if (rep[i] == node.ElementRep)
-                        {
-                            if (slots == 0) throw new ParquetFormatException("an element continues a list that never started.");
-                            lengths[slots - 1]++;
-                        }
-                    }
+                {
+                    lengthScratch.Reserve(Math.Max(1, def.Length));
+                    Span<int> lengths = lengthScratch.AsSpan(0, Math.Max(1, def.Length));
+                    var (slots, nulls) = Lists(def, rep, mask, lengths, node);
                     if (node.Kind == ReadKind.FixedSizeList)
                     {
                         for (int k = 0; k < slots; k++)
@@ -71,16 +58,17 @@ internal static class NestedAssembler
                             if (mask[k] != 0 && lengths[k] != node.ListSize)
                                 throw new ParquetFormatException($"'{where}' is a fixed-size list of {node.ListSize}, but an entry holds {lengths[k]} items.");
                         }
-                        ((NativeFixedSizeListBuilder)builder).AppendSlots(slots, nulls == 0 ? default : mask.AsSpan(0, slots));
+                        ((NativeFixedSizeListBuilder)builder).AppendSlots(slots, nulls == 0 ? default : mask[..slots]);
                     }
-                    else ((NativeListBuilder)builder).AppendLists(lengths.AsSpan(0, slots), nulls == 0 ? default : mask.AsSpan(0, slots));
+                    else ((NativeListBuilder)builder).AppendLists(lengths[..slots], nulls == 0 ? default : mask[..slots]);
                     break;
+                }
             }
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(mask);
-            ArrayPool<int>.Shared.Return(lengths);
+            maskScratch.Dispose();
+            lengthScratch.Dispose();
         }
 
         for (int c = 0; c < node.Children.Length; c++)
@@ -104,5 +92,59 @@ internal static class NestedAssembler
             if (childBuilder.Length != expected)
                 throw new ParquetFormatException($"The columns under '{where}' disagree: '{child.Field.Name}' holds {childBuilder.Length} entries where {expected} are expected.");
         }
+
+        // The loops below are branch-free (an entry's kind is data: a list's items and its empty or null lists come
+        // mixed) and apart from the try above, whose locals would live on the stack. The mask byte (and length) written
+        // for an entry that starts no slot is overwritten by the next slot's.
+
+        // A struct's slots and their validity; returns the slots.
+        static int Structs(ReadOnlySpan<byte> def, ReadOnlySpan<byte> rep, Span<byte> mask, ReadNode node)
+        {
+            int slots = 0, slotRep = node.SlotRep, slotDef = node.SlotDef, nullDef = node.NullDef;
+            for (int i = 0; i < def.Length; i++)
+            {
+                int d = def[i];
+                mask[slots] = (byte)Bit(d >= nullDef);
+                slots += Bit(rep[i] <= slotRep) & Bit(d >= slotDef);
+            }
+            return slots;
+        }
+
+        // A list's slots, their validity and lengths: an entry starts a slot, adds an item to the last one, or neither
+        // (deeper, or empty above the slots). Up to the first slot apart (an item there continues no list); then the
+        // last slot's length is kept in a register and stored every entry (no load of what was just stored).
+        static (int Slots, int Nulls) Lists(ReadOnlySpan<byte> def, ReadOnlySpan<byte> rep, Span<byte> mask, Span<int> lengths, ReadNode node)
+        {
+            int slots = 0, nulls = 0, slotRep = node.SlotRep, slotDef = node.SlotDef, nullDef = node.NullDef;
+            int elementRep = node.ElementRep, elementDef = node.ElementDef;
+            int i = 0;
+            for (; i < def.Length && slots == 0; i++)
+            {
+                if (rep[i] <= slotRep && def[i] >= slotDef)
+                {
+                    mask[0] = (byte)Bit(def[i] >= nullDef);
+                    nulls += mask[0] ^ 1;
+                    lengths[slots++] = Bit(def[i] >= elementDef);
+                }
+                else if (rep[i] == elementRep) throw new ParquetFormatException("an element continues a list that never started.");
+            }
+            int length = slots > 0 ? lengths[0] : 0;
+            for (; i < def.Length; i++)
+            {
+                int r = rep[i], d = def[i];
+                int slot = Bit(r <= slotRep) & Bit(d >= slotDef), valid = Bit(d >= nullDef);
+                lengths[slots - 1] = length;
+                mask[slots] = (byte)valid;
+                nulls += slot & (valid ^ 1);
+                // A new slot's length is 0 or 1; else the last one's grows by an item.
+                length = ((length + Bit(r == elementRep)) & (slot - 1)) | (Bit(d >= elementDef) & -slot);
+                slots += slot;
+            }
+            if (slots > 0) lengths[slots - 1] = length;
+            return (slots, nulls);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static int Bit(bool value) => value ? 1 : 0;
     }
 }

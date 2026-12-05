@@ -26,20 +26,21 @@ internal sealed unsafe class NativeListBuilder : NativeColumnBuilder
     public long ItemCount => _end;
 
     /// <summary>
-    /// Appends one list per entry of <paramref name="lengths"/> (their items appended to <see cref="Values"/> by the
-    /// caller); with a <paramref name="mask"/> of the same length, lists whose mask byte is zero are null.
+    /// Appends one list per entry of <paramref name="lengths"/> (counts, never negative: their items appended to
+    /// <see cref="Values"/> by the caller); with a <paramref name="mask"/> of the same length, lists whose mask byte is zero are null.
     /// </summary>
     public void AppendLists(ReadOnlySpan<int> lengths, ReadOnlySpan<byte> mask = default)
     {
         long end = _end;
         byte* at = _offsets.Reserve((long)lengths.Length * sizeof(int));
         var offsets = new Span<int>(at, lengths.Length);
+        // Checked once at the end: lengths are counts (never negative), so an offset past 2^31 - 1 makes the last one so.
         for (int i = 0; i < lengths.Length; i++)
         {
             end += lengths[i];
-            if (end > int.MaxValue) throw new InvalidOperationException("A list column holds more than 2^31 items in one batch; use a smaller batch size.");
             offsets[i] = (int)end;
         }
+        if (end > int.MaxValue) throw new InvalidOperationException("A list column holds more than 2^31 items in one batch; use a smaller batch size.");
         _end = end;
         if (mask.IsEmpty) MarkValid(lengths.Length);
         else MarkMask(mask);

@@ -246,12 +246,10 @@ internal abstract class LeafReader : IDisposable
                 {
                     ReadOnlySpan<byte> rep = _rep.AsSpan(0, _pageValues);
                     if (first && rep[a] != 0) throw new ParquetFormatException($"a record starts with repetition level {rep[a]}, not 0.");
-                    for (; b < _pageValues; b++)
-                    {
-                        if (rep[b] != 0) continue;
-                        if (starts == records) break;
-                        starts++;
-                    }
+                    // Up to the start of the record after the last one wanted (a level 0), or the page's end.
+                    int end = VectorKernels.IndexOfNthZero(rep[a..], records - starts, out int started);
+                    b = end < 0 ? _pageValues : a + end;
+                    starts += started;
                 }
                 first = false;
                 if (read) Consume(a, b);
@@ -369,6 +367,16 @@ internal abstract class LeafReader : IDisposable
             }
             if (_rejectNulls && valid != slots) throw new ParquetFormatException("a map key is null.");
         }
+        else if (_fixedSlotDef < 0)
+        {
+            // Entries at the slot level or deeper are slots, those at the maximum valid: branch-free (a list's items
+            // and its empty or null lists come mixed). The mask byte of an entry that is no slot is overwritten.
+            Ensure(ref _mask, n);
+            Span<byte> bytes = _mask.AsSpan(0, n);
+            (slots, valid) = Slots(def, bytes, _maxDefinition, _slotDef);
+            mask = valid == slots ? default : bytes[..slots];
+            if (_rejectNulls && valid != slots) throw new ParquetFormatException("a map key is null.");
+        }
         else
         {
             byte max = (byte)_maxDefinition;
@@ -396,6 +404,21 @@ internal abstract class LeafReader : IDisposable
             if (_rejectNulls && valid != slots) throw new ParquetFormatException("a map key is null.");
         }
         Append(slots, mask, valid);
+
+        // The slots among entries (levels at slotDef or deeper) and the valid ones (at max): their mask bytes, branch-free
+        // (a list's items and its empty or null lists come mixed); the byte of an entry that is no slot is overwritten.
+        static (int Slots, int Valid) Slots(ReadOnlySpan<byte> def, Span<byte> mask, int max, int slotDef)
+        {
+            int slots = 0, valid = 0;
+            for (int i = 0; i < def.Length; i++)
+            {
+                int d = def[i], present = d == max ? 1 : 0;
+                mask[slots] = (byte)present;
+                valid += present;
+                slots += d >= slotDef ? 1 : 0;
+            }
+            return (slots, valid);
+        }
     }
 
     /// <summary>
