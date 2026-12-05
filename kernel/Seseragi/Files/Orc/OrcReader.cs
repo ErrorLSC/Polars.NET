@@ -150,7 +150,8 @@ public sealed class OrcReader : IDisposable
     {
         if (!Reads(index)) return null;
         using OrcStripe stripe = await FetchStripeAsync(index, useAsync, ct).ConfigureAwait(false);
-        return Deliver(stripe, wanted, decoding, threads: null, parallel: false);
+        int sideBySide = 0;
+        return Deliver(stripe, wanted, decoding, threads: null, parallel: false, ref sideBySide);
     }
 
     /// <summary>Reads the bytes of stripe <paramref name="index"/> that the columns decoded need (the I/O of a stripe).</summary>
@@ -159,9 +160,10 @@ public sealed class OrcReader : IDisposable
     /// <summary>
     /// The rows of a stripe read the reader delivers (see <see cref="ReadStripeAsync"/>; the decoding of a stripe): its
     /// decode counted among the read's <paramref name="threads"/> (none: not counted), its columns side by side when
-    /// <paramref name="parallel"/> (decodes of <paramref name="threads"/>' group).
+    /// <paramref name="parallel"/> (decodes of <paramref name="threads"/>' group; counted in <paramref name="sideBySide"/>
+    /// when they are, more than one column decoded).
     /// </summary>
-    internal RecordBatch? Deliver(OrcStripe stripe, long wanted, OrcDecoding decoding, DecodeThreads? threads, bool parallel)
+    internal RecordBatch? Deliver(OrcStripe stripe, long wanted, OrcDecoding decoding, DecodeThreads? threads, bool parallel, ref int sideBySide)
     {
         long first = _starts[stripe.Index], stripeRows = _file.StripeRows(stripe.Index);
         RowRanges? selected = _options.Rows?.Slice(first, stripeRows);
@@ -169,7 +171,7 @@ public sealed class OrcReader : IDisposable
         if (_filter is null && selected is not null) selected = selected.Take(wanted);
         // Decoded up to the last row selected; without a filter, no further than the rows still wanted.
         long rows = selected?.End ?? (_filter is null ? Math.Min(stripeRows, wanted) : stripeRows);
-        RecordBatch batch = Decode(stripe, decoding, (int)rows, first, threads, parallel);
+        RecordBatch batch = Decode(stripe, decoding, (int)rows, first, threads, parallel, ref sideBySide);
         if (selected is null) return _filter is null ? batch : _filter.Apply(batch);
         ulong[] mask = new ulong[Masks.Words((int)rows)];
         foreach (var (start, count) in selected) Masks.SetRange(mask, (int)start, (int)count);
@@ -177,7 +179,7 @@ public sealed class OrcReader : IDisposable
     }
 
     /// <summary>The first <paramref name="rows"/> rows of a stripe, of the decoded columns (and the row index, numbering from <paramref name="first"/>).</summary>
-    private RecordBatch Decode(OrcStripe stripe, OrcDecoding decoding, int rows, long first, DecodeThreads? threads, bool parallel)
+    private RecordBatch Decode(OrcStripe stripe, OrcDecoding decoding, int rows, long first, DecodeThreads? threads, bool parallel, ref int sideBySide)
     {
         decoding.Begin(stripe);
         string? index = _options.RowIndexColumn;
@@ -202,7 +204,11 @@ public sealed class OrcReader : IDisposable
             _root?.Check(decoding, rows);
             // This thread works for the read while it decodes (a slot held already when it runs the stripe for the read's window).
             using WorkBudget.Holding holding = threads?.Work.Hold() ?? default;
-            if (parallel && threads is not null && _columns.Length > 1) DecodeSideBySide(decoding, rows, root, at, threads);
+            if (parallel && threads is not null && _columns.Length > 1)
+            {
+                Interlocked.Increment(ref sideBySide);
+                DecodeSideBySide(decoding, rows, root, at, threads);
+            }
             else
             {
                 threads?.DecodeStarts();

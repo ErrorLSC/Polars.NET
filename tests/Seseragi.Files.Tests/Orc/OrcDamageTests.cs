@@ -31,6 +31,25 @@ public class OrcDamageTests
     }
 
     [Fact]
+    public void Narrow_integers_beyond_their_type_and_doubles_short_of_their_values_are_refused()
+    {
+        Assert.Contains("value 1099511627776 does not fit its Int32 type",
+            Refused(File([new(Struct, [1], ["i"]), new(Int)], 1, [new(1, Data, Integers(true, 1L << 40))])));
+        // (ORC kind 6: DOUBLE)
+        Assert.Contains("its DATA stream holds 8 bytes for 2 values", Refused(File([new(Struct, [1], ["f"]), new(6)], 2, [new(1, Data, new byte[8])])));
+    }
+
+    [Fact]
+    public void Decimals_of_19_digits_read_past_what_longs_check()
+    {
+        Node[] types = [new(Struct, [1], ["d"]), new(Dec, Precision: 19, Scale: 2)];
+        RecordBatch batch = Assert.Single(Read(File(types, 2, [new(1, Data, Varints(123, -4567)), new(1, Secondary, Integers(true, 2, 2))])));
+        var d = (Decimal128Array)batch.Column(0);
+        Assert.Equal(["1.23", "-45.67"], [d.GetString(0), d.GetString(1)]);
+        batch.Dispose();
+    }
+
+    [Fact]
     public void List_lengths_beyond_two_to_the_31_items_are_refused()
     {
         byte[] file = File([new(Struct, [1], ["l"]), new(List, [2]), new(Int)], 2,

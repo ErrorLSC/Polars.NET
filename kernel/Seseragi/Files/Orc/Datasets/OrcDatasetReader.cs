@@ -483,9 +483,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
                 // With threads to share, every stripe's columns side by side, stripes side by side too. Measured (stripes of
                 // 0.09 to 64 MB, 4 to 16 threads, the cores used equal): never slower than one column after another, 3–17%
                 // faster on 8 and 16 threads, 2–3.5 times on a file of fewer stripes than threads.
-                bool parallel = threads.Threads > 1;
-                if (parallel) Interlocked.Increment(ref owner._stripesSideBySide);
-                using (stripe) delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel);
+                using (stripe) delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel: threads.Threads > 1, ref owner._stripesSideBySide);
                 plan.Return(decoding);
                 decoding = null;
                 if (delivered is not null && owner._shape.Convert(delivered, plan.Converted, plan.FilterAfter, slot.Index) is { } converted) batches.Add(converted);

@@ -9,7 +9,9 @@ namespace Seseragi.Files.Tests.Orc;
 /// <summary>
 /// A stripe of more rows than the reader decodes at a time (blocks of 4096 rows), every column with nulls: values,
 /// nulls and offsets come out whole across the blocks (integers, direct and dictionary strings plain and as views,
-/// lists, decimals of two scales, timestamps, doubles), and a refused value is numbered across them.
+/// lists, decimals of two scales, timestamps, doubles), stored or in chunks of a compressed file that the reading
+/// crosses (runs, values and strings straddling them), and a refused value is numbered across them. A column without
+/// values is read without its value streams decompressed (a damaged one too).
 /// </summary>
 public class OrcBlockTests
 {
@@ -37,7 +39,10 @@ public class OrcBlockTests
 
     private static double Double(int row) => row * 0.25 - 100;
 
-    private static byte[] File()
+    /// <summary>A chunk whose header gives more bytes than follow it: damaged.</summary>
+    private static readonly byte[] DamagedChunk = [101, 0, 0, 1, 2];
+
+    private static byte[] File(int chunk = 0)
     {
         int[] rows = [.. Enumerable.Range(0, Rows)];
         int[] withList = [.. rows.Where(r => Has(r, 13))];
@@ -45,8 +50,8 @@ public class OrcBlockTests
         int[] decimals = [.. rows.Where(r => Has(r, 9))];
         Node[] types =
         [
-            new(Struct, [1, 2, 3, 4, 6, 7, 8], ["i", "s", "w", "l", "d", "t", "f"]),
-            new(Int), new(Utf8), new(Utf8), new(List, [5]), new(Long), new(Dec, Precision: 12, Scale: 2), new(Timestamp), new(DoubleKind),
+            new(Struct, [1, 2, 3, 4, 6, 7, 8, 9], ["i", "s", "w", "l", "d", "t", "f", "z"]),
+            new(Int), new(Utf8), new(Utf8), new(List, [5]), new(Long), new(Dec, Precision: 12, Scale: 2), new(Timestamp), new(DoubleKind), new(Long),
         ];
         Part[] streams =
         [
@@ -71,8 +76,11 @@ public class OrcBlockTests
             new(7, Secondary, Integers(false, [.. rows.Where(r => Has(r, 6)).Select(r => Nanos(r) << 3)])),
             new(8, Present, Bits([.. rows.Select(r => Has(r, 4))])),
             new(8, Data, [.. rows.Where(r => Has(r, 4)).SelectMany(r => BitConverter.GetBytes(Double(r)))]),
+            // No values, and a DATA stream that does not decompress.
+            new(9, Present, Bits([.. rows.Select(_ => false)])),
+            new(9, Data, chunk > 0 ? DamagedChunk : Integers(true, 1), AsIs: true),
         ];
-        return HandBuiltOrc.File(types, Rows, streams, new() { [3] = (DictionaryV2, Entries.Length) });
+        return HandBuiltOrc.File(types, Rows, streams, new() { [3] = (DictionaryV2, Entries.Length) }, chunk);
     }
 
     private static RecordBatch ReadOne(byte[] file, OrcReadOptions? options = null)
@@ -83,14 +91,16 @@ public class OrcBlockTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void Columns_with_nulls_come_out_whole_across_blocks(bool views)
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(false, 97)]
+    [InlineData(true, 1000)]
+    public void Columns_with_nulls_come_out_whole_across_blocks(bool views, int chunk)
     {
         OrcReadOptions? options = views
             ? new OrcReadOptions { Types = new Dictionary<string, IArrowType> { ["s"] = StringViewType.Default, ["w"] = StringViewType.Default } }
             : null;
-        using RecordBatch batch = ReadOne(File(), options);
+        using RecordBatch batch = ReadOne(File(chunk), options);
         Assert.Equal(Rows, batch.Length);
         int[] rows = [.. Enumerable.Range(0, Rows)];
 
@@ -120,6 +130,7 @@ public class OrcBlockTests
             Assert.Equal(Has(r, 6) ? (Seconds(r) + Base2015) * 1_000_000_000 + Nanos(r) : null, t.GetValue(r));
             Assert.Equal(Has(r, 4) ? Double(r) : null, f.GetValue(r));
         }
+        Assert.Equal(Rows, batch.Column(7).NullCount);
     }
 
     [Fact]
@@ -137,6 +148,20 @@ public class OrcBlockTests
         message = Assert.Throws<OrcFormatException>(() => ReadOne(HandBuiltOrc.File(strings, Rows,
             [new(1, Length, Integers(false, lengths)), new(1, Data, new byte[6500])]))).Message;
         Assert.Contains("value 6000 has length 1000, beyond the 500 bytes left", message);
+
+        // The 5001st timestamp's nanoseconds are past a second; the 5001st string refers past its dictionary.
+        Node[] timestamps = [new(Struct, [1], ["t"]), new(Timestamp)];
+        long[] nanos = [.. Enumerable.Range(0, Rows).Select(r => r == 5000 ? 2_000_000_000L << 3 : 0)];
+        message = Assert.Throws<OrcFormatException>(() => ReadOne(HandBuiltOrc.File(timestamps, Rows,
+            [new(1, Data, Integers(true, new long[Rows])), new(1, Secondary, Integers(false, nanos))]))).Message;
+        Assert.Contains("value 5000 has 2000000000 nanoseconds", message);
+
+        Node[] dictionary = [new(Struct, [1], ["w"]), new(Utf8)];
+        long[] indices = [.. Enumerable.Range(0, Rows).Select(r => r == 5000 ? 3L : r % 3)];
+        message = Assert.Throws<OrcFormatException>(() => ReadOne(HandBuiltOrc.File(dictionary, Rows,
+            [new(1, Data, Integers(false, indices)), new(1, Length, Integers(false, 1, 1, 1)), new(1, DictionaryData, "abc"u8.ToArray())],
+            new() { [1] = (DictionaryV2, 3) }))).Message;
+        Assert.Contains("value 5000 refers to dictionary entry 3 of 3", message);
     }
 
     private static IEnumerable<string?> Strings(IArrowArray column) => column switch

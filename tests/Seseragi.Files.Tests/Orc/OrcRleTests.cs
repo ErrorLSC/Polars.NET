@@ -120,12 +120,24 @@ public class OrcRleTests
         }
     }
 
+    [Fact]
+    public void A_compressed_stream_holds_at_most_a_block_a_compressed_chunk()
+    {
+        byte[] zeros = new byte[3000];
+        using OrcStripe stripe = Chunked(new Random(3), zeros, out int blockSize, out int compressed, compressAll: true);
+        using var window = new OrcStreamWindow();
+        window.Begin(stripe, 0, OrcStreamKind.Data);
+        Assert.True(compressed > 0);
+        Assert.InRange(window.LengthAtMost(), zeros.Length, zeros.Length + (long)compressed * blockSize);
+        Assert.Equal(zeros, window.Take(zeros.Length).ToArray());
+    }
+
     /// <summary>
     /// A stripe of one LONG column whose DATA stream is <paramref name="stream"/> cut into chunks of 1 to
-    /// <paramref name="blockSize"/> bytes, each stored as it is or compressed (Zstandard) at random (counted in
-    /// <paramref name="compressedChunks"/>).
+    /// <paramref name="blockSize"/> bytes, each stored as it is or compressed (Zstandard) at random, or wherever that
+    /// makes it smaller with <paramref name="compressAll"/> (counted in <paramref name="compressedChunks"/>).
     /// </summary>
-    private static OrcStripe Chunked(Random random, byte[] stream, out int blockSize, out int compressedChunks)
+    private static OrcStripe Chunked(Random random, byte[] stream, out int blockSize, out int compressedChunks, bool compressAll = false)
     {
         blockSize = random.Next(1, 400);
         compressedChunks = 0;
@@ -135,7 +147,7 @@ public class OrcRleTests
             int n = Math.Min(stream.Length - at, random.Next(1, blockSize + 1));
             ReadOnlySpan<byte> chunk = stream.AsSpan(at, n);
             byte[] compressed = new byte[ZstdBlock.MaxCompressedLength(n)];
-            int length = random.Next(2) == 0 ? ZstdBlock.Compress(chunk, compressed) : int.MaxValue;
+            int length = compressAll || random.Next(2) == 0 ? ZstdBlock.Compress(chunk, compressed) : int.MaxValue;
             bool original = length >= n;
             if (!original) compressedChunks++;
             int header = (original ? n : length) << 1 | (original ? 1 : 0);
