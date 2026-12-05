@@ -140,11 +140,10 @@ internal static class OrcRle
     {
         int bytes = (int)BitUnpackingMsb.PackedBytes(target.Length, width);
         if (stream.Length - pos < bytes) throw new InvalidDataException("A direct run of the integer stream runs past its end.");
-        BitUnpackingMsb.Unpack(stream.Slice(pos, bytes), 0, width, target);
-        if (signed)
-        {
-            foreach (ref long v in target) v = Varint.ZigZag((ulong)v);
-        }
+        // The values' bytes, and (as far as the stream goes) the 8 after them that the unpacking kernels may read.
+        ReadOnlySpan<byte> packed = stream.Slice(pos, Math.Min(bytes + 8, stream.Length - pos));
+        if (signed) BitUnpackingMsb.UnpackZigZag(packed, 0, width, target);
+        else BitUnpackingMsb.Unpack(packed, 0, width, target);
         return pos + bytes;
     }
 
@@ -209,7 +208,7 @@ internal static class OrcRle
         Span<long> rest = target[2..];
         int bytes = (int)BitUnpackingMsb.PackedBytes(rest.Length, width);
         if (stream.Length - pos < bytes) throw new InvalidDataException("A delta run of the integer stream runs past its end.");
-        BitUnpackingMsb.Unpack(stream.Slice(pos, bytes), 0, width, rest);
+        BitUnpackingMsb.Unpack(stream.Slice(pos, Math.Min(bytes + 8, stream.Length - pos)), 0, width, rest);
         // The first delta's sign is every delta's sign.
         if (delta < 0)
         {

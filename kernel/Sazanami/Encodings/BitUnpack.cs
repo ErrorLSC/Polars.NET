@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using static Kaminari.Sazanami.Encodings.BitWidths;
 
 namespace Kaminari.Sazanami.Encodings;
 
@@ -12,76 +13,6 @@ namespace Kaminari.Sazanami.Encodings;
 /// </summary>
 internal static unsafe class BitUnpack
 {
-    private interface IBits
-    {
-        static abstract int Value { get; }
-    }
-
-    private readonly struct B1 : IBits { public static int Value => 1; }
-    private readonly struct B2 : IBits { public static int Value => 2; }
-    private readonly struct B3 : IBits { public static int Value => 3; }
-    private readonly struct B4 : IBits { public static int Value => 4; }
-    private readonly struct B5 : IBits { public static int Value => 5; }
-    private readonly struct B6 : IBits { public static int Value => 6; }
-    private readonly struct B7 : IBits { public static int Value => 7; }
-    private readonly struct B8 : IBits { public static int Value => 8; }
-    private readonly struct B9 : IBits { public static int Value => 9; }
-    private readonly struct B10 : IBits { public static int Value => 10; }
-    private readonly struct B11 : IBits { public static int Value => 11; }
-    private readonly struct B12 : IBits { public static int Value => 12; }
-    private readonly struct B13 : IBits { public static int Value => 13; }
-    private readonly struct B14 : IBits { public static int Value => 14; }
-    private readonly struct B15 : IBits { public static int Value => 15; }
-    private readonly struct B16 : IBits { public static int Value => 16; }
-    private readonly struct B17 : IBits { public static int Value => 17; }
-    private readonly struct B18 : IBits { public static int Value => 18; }
-    private readonly struct B19 : IBits { public static int Value => 19; }
-    private readonly struct B20 : IBits { public static int Value => 20; }
-    private readonly struct B21 : IBits { public static int Value => 21; }
-    private readonly struct B22 : IBits { public static int Value => 22; }
-    private readonly struct B23 : IBits { public static int Value => 23; }
-    private readonly struct B24 : IBits { public static int Value => 24; }
-    private readonly struct B25 : IBits { public static int Value => 25; }
-    private readonly struct B26 : IBits { public static int Value => 26; }
-    private readonly struct B27 : IBits { public static int Value => 27; }
-    private readonly struct B28 : IBits { public static int Value => 28; }
-    private readonly struct B29 : IBits { public static int Value => 29; }
-    private readonly struct B30 : IBits { public static int Value => 30; }
-    private readonly struct B31 : IBits { public static int Value => 31; }
-    private readonly struct B32 : IBits { public static int Value => 32; }
-    private readonly struct B33 : IBits { public static int Value => 33; }
-    private readonly struct B34 : IBits { public static int Value => 34; }
-    private readonly struct B35 : IBits { public static int Value => 35; }
-    private readonly struct B36 : IBits { public static int Value => 36; }
-    private readonly struct B37 : IBits { public static int Value => 37; }
-    private readonly struct B38 : IBits { public static int Value => 38; }
-    private readonly struct B39 : IBits { public static int Value => 39; }
-    private readonly struct B40 : IBits { public static int Value => 40; }
-    private readonly struct B41 : IBits { public static int Value => 41; }
-    private readonly struct B42 : IBits { public static int Value => 42; }
-    private readonly struct B43 : IBits { public static int Value => 43; }
-    private readonly struct B44 : IBits { public static int Value => 44; }
-    private readonly struct B45 : IBits { public static int Value => 45; }
-    private readonly struct B46 : IBits { public static int Value => 46; }
-    private readonly struct B47 : IBits { public static int Value => 47; }
-    private readonly struct B48 : IBits { public static int Value => 48; }
-    private readonly struct B49 : IBits { public static int Value => 49; }
-    private readonly struct B50 : IBits { public static int Value => 50; }
-    private readonly struct B51 : IBits { public static int Value => 51; }
-    private readonly struct B52 : IBits { public static int Value => 52; }
-    private readonly struct B53 : IBits { public static int Value => 53; }
-    private readonly struct B54 : IBits { public static int Value => 54; }
-    private readonly struct B55 : IBits { public static int Value => 55; }
-    private readonly struct B56 : IBits { public static int Value => 56; }
-    private readonly struct B57 : IBits { public static int Value => 57; }
-    private readonly struct B58 : IBits { public static int Value => 58; }
-    private readonly struct B59 : IBits { public static int Value => 59; }
-    private readonly struct B60 : IBits { public static int Value => 60; }
-    private readonly struct B61 : IBits { public static int Value => 61; }
-    private readonly struct B62 : IBits { public static int Value => 62; }
-    private readonly struct B63 : IBits { public static int Value => 63; }
-    private readonly struct B64 : IBits { public static int Value => 64; }
-
     /// <summary>
     /// How many whole groups of 8 values, starting at byte <paramref name="startByte"/>, the fast path may read from
     /// <paramref name="length"/> bytes (each needs <paramref name="bitWidth"/> bytes plus 8 readable after it).

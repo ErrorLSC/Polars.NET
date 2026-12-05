@@ -4,8 +4,9 @@ namespace Sazanami.Tests;
 
 /// <summary>
 /// <see cref="BitUnpackingMsb"/> against values packed most significant bit first by a plain bit writer: every width
-/// 1–64 into 64-bit integers, the widths that fit into narrower ones (the byte-swapping paths included), from every
-/// start offset, up to the very end of the input; too short an input is refused.
+/// 1–64 into 64-bit integers (by groups where bytes follow the values, whatever they hold), the widths that fit into
+/// narrower ones (the byte-swapping paths included), from every start offset, up to the very end of the input; zigzag
+/// decoding in the same pass; too short an input is refused.
 /// </summary>
 public class BitUnpackingMsbTests
 {
@@ -45,6 +46,63 @@ public class BitUnpackingMsbTests
                 Assert.Equal(read, general);
             }
         }
+    }
+
+    /// <summary>The packed values followed by <paramref name="slack"/> random bytes (a stream going on past them).</summary>
+    private static byte[] WithSlack(byte[] packed, int slack, Random random)
+    {
+        byte[] more = new byte[packed.Length + slack];
+        random.NextBytes(more);
+        packed.CopyTo(more, 0);
+        return more;
+    }
+
+    [Fact]
+    public void Groups_run_to_the_end_where_bytes_follow_the_values_whatever_those_bytes()
+    {
+        var random = new Random(13);
+        for (int width = 1; width <= 64; width++)
+        {
+            foreach (int count in (int[])[0, 1, 7, 8, 9, 15, 16, 17, 20, 512])
+            {
+                ulong[] values = Values(random, count, width);
+                byte[] packed = WithSlack(Pack(values, width), 8, random);
+                foreach (int first in (int[])[0, 8])
+                {
+                    if (first > count) continue;
+                    long[] read = new long[count - first];
+                    BitUnpackingMsb.Unpack<long>(packed, first, width, read);
+                    Assert.Equal(values[first..].Select(v => (long)v), read);
+                    ulong[] unsigned = new ulong[count - first];
+                    BitUnpackingMsb.Unpack<ulong>(packed, first, width, unsigned);
+                    Assert.Equal(values[first..], unsigned);
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void Zigzag_unpacking_is_unpacking_then_zigzag_decoding()
+    {
+        var random = new Random(14);
+        for (int width = 1; width <= 64; width++)
+        {
+            foreach (int count in (int[])[0, 5, 8, 23, 512])
+            {
+                ulong[] values = Values(random, count, width);
+                foreach (byte[] packed in (byte[][])[Pack(values, width), WithSlack(Pack(values, width), 8, random)])
+                {
+                    foreach (int first in (int[])[0, 3, 8])
+                    {
+                        if (first > count) continue;
+                        long[] read = new long[count - first];
+                        BitUnpackingMsb.UnpackZigZag(packed, first, width, read);
+                        Assert.Equal(values[first..].Select(Varint.ZigZag), read);
+                    }
+                }
+            }
+        }
+        Assert.Throws<ArgumentException>(() => BitUnpackingMsb.UnpackZigZag(Pack([1, 2, 3], 5), 0, 5, new long[4]));
     }
 
     [Fact]
