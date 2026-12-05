@@ -78,13 +78,13 @@ internal readonly struct DecimalToScaled : IArrowValueConverter<decimal, Int128>
         int scale = (bits[3] >> 16) & 0xFF;
         if (scale <= Scale)
         {
-            UInt128 factor = Pow10(Scale - scale);
+            UInt128 factor = (UInt128)Kernels.PowersOfTen.Int128s[Scale - scale];
             if (mantissa > (Limit - 1) / factor) throw Unfit(value);
             mantissa *= factor;
         }
         else
         {
-            UInt128 divisor = Pow10(scale - Scale);
+            UInt128 divisor = (UInt128)Kernels.PowersOfTen.Int128s[scale - Scale];
             if (mantissa % divisor != 0) throw Unfit(value);
             mantissa /= divisor;
         }
@@ -92,12 +92,6 @@ internal readonly struct DecimalToScaled : IArrowValueConverter<decimal, Int128>
         return bits[3] < 0 ? -scaled : scaled;
     }
 
-    private static UInt128 Pow10(int exponent)
-    {
-        UInt128 result = 1;
-        for (int i = 0; i < exponent; i++) result *= 10;
-        return result;
-    }
 
     private static OverflowException Unfit(decimal value) =>
         new($"The decimal {value} does not fit decimal(38, 18) exactly: at most 20 integer and 18 fractional digits (round it, e.g. Math.Round(value, 18)).");

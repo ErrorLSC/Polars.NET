@@ -72,7 +72,8 @@ internal static class VariantCast
                 break;
             case VariantKind.Decimal4 or VariantKind.Decimal8 or VariantKind.Decimal16:
                 Int128 unscaled = v.GetDecimal(out int scale);
-                value = unscaled / Pow10(scale); // toward zero
+                if ((uint)scale > 38) return false; // a damaged value's scale (a decimal's is at most 38)
+                value = unscaled / Kernels.PowersOfTen.Int128s[scale]; // toward zero
                 break;
             case VariantKind.String:
                 string text = Trimmed(v);
@@ -263,13 +264,6 @@ internal static class VariantCast
             scale = 0;
         }
         return true;
-    }
-
-    private static Int128 Pow10(int n)
-    {
-        Int128 p = 1;
-        for (int i = 0; i < n; i++) p *= 10;
-        return p;
     }
 
     /// <summary>A decimal's text: all digits, no exponent; with <paramref name="strip"/> no zeros at the end of the fraction.</summary>

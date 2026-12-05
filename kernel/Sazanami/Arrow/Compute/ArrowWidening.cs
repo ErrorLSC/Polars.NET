@@ -180,7 +180,7 @@ internal static class ArrowWidening
                 return rules.Lossy ? new DecimalToFloatConversion(from, to) : Refuse(ArrowConversionProblem.Lossy, ref error);
             }
             case (Date32Type, TimestampType t) when !Zoned(t):
-                return new ScaleConversion(to, sourceWidth: 4, targetWidth: 8, multiply: 86_400 * Pow10(3 * Rank(t.Unit)), divide: 1);
+                return new ScaleConversion(to, sourceWidth: 4, targetWidth: 8, multiply: 86_400 * Kernels.PowersOfTen.Longs[3 * Rank(t.Unit)], divide: 1);
             case (TimestampType f, TimestampType t) when Zoned(f) == Zoned(t):
                 return Units(Rank(f.Unit), Rank(t.Unit), 8, 8, ref error);
             case (Time32Type or Time64Type, Time32Type or Time64Type):
@@ -213,8 +213,8 @@ internal static class ArrowWidening
 
         ArrowConversion? Units(int fromRank, int toRank, int sourceWidth, int targetWidth, ref ArrowConversionError? error)
         {
-            if (toRank >= fromRank) return new ScaleConversion(to, sourceWidth, targetWidth, Pow10(3 * (toRank - fromRank)), 1);
-            return rules.Lossy ? new ScaleConversion(to, sourceWidth, targetWidth, 1, Pow10(3 * (fromRank - toRank))) : Refuse(ArrowConversionProblem.Lossy, ref error);
+            if (toRank >= fromRank) return new ScaleConversion(to, sourceWidth, targetWidth, Kernels.PowersOfTen.Longs[3 * (toRank - fromRank)], 1);
+            return rules.Lossy ? new ScaleConversion(to, sourceWidth, targetWidth, 1, Kernels.PowersOfTen.Longs[3 * (fromRank - toRank)]) : Refuse(ArrowConversionProblem.Lossy, ref error);
         }
 
         ArrowConversion? Refuse(ArrowConversionProblem problem, ref ArrowConversionError? error)
@@ -419,11 +419,4 @@ internal static class ArrowWidening
         TimeUnit.Microsecond => 2,
         _ => 3,
     };
-
-    private static long Pow10(int exponent)
-    {
-        long p = 1;
-        for (int i = 0; i < exponent; i++) p *= 10;
-        return p;
-    }
 }

@@ -66,7 +66,7 @@ internal static class DecimalText
             return true;
         }
         if (shift < 0) return false;
-        Int128 limit = Pow10(precision);
+        Int128 limit = Kernels.PowersOfTen.Int128s[precision];
         for (int k = 0; k < shift; k++)
         {
             digits *= 10;
@@ -75,12 +75,5 @@ internal static class DecimalText
         if (digits >= limit) return false;
         unscaled = negative ? -digits : digits;
         return true;
-    }
-
-    private static Int128 Pow10(int n)
-    {
-        Int128 r = 1;
-        for (int i = 0; i < n; i++) r *= 10;
-        return r;
     }
 }

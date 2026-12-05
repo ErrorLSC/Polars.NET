@@ -402,4 +402,15 @@ public class VariantValueTests
         b.Null();
         Assert.Throws<InvalidOperationException>(() => b.EndObject(obj, new VariantMetadata(metadata)));
     }
+
+    [Fact]
+    public void A_decimal_of_a_damaged_scale_does_not_cast_to_an_integer()
+    {
+        // Decimal4 (primitive type 8) of 1 at scale 39, past a decimal's 38: no integer (and no exception); at scale 2, 0.
+        byte[] metadata = [0x01, 0x00, 0x00], value = [8 << 2, 39, 1, 0, 0, 0];
+        Assert.False(VariantCast.TryInteger(new VariantValue(new VariantMetadata(metadata), value), long.MinValue, long.MaxValue, out _));
+        value[1] = 2;
+        Assert.True(VariantCast.TryInteger(new VariantValue(new VariantMetadata(metadata), value), long.MinValue, long.MaxValue, out long result));
+        Assert.Equal(0, result);
+    }
 }

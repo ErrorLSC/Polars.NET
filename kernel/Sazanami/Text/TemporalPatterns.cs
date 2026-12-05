@@ -269,7 +269,7 @@ internal static class TemporalPatterns
         int start = ++p, nanos = 0;
         while (p < s.Length && p - start < 9 && s[p] - (uint)'0' <= 9) nanos = nanos * 10 + s[p++] - '0';
         if (p == start || (p < s.Length && s[p] - (uint)'0' <= 9)) return false;
-        for (int digits = p - start; digits < 9; digits++) nanos *= 10;
+        nanos *= (int)Kernels.PowersOfTen.Longs[9 - (p - start)];
         f.Nanosecond = nanos;
         return true;
     }
@@ -470,7 +470,7 @@ internal static class TemporalPatterns
         int start = p, nanos = 0;
         while (p < text.Length && p - start < 9 && text[p] - (uint)'0' <= 9) nanos = nanos * 10 + text[p++] - '0';
         if (p == start) return false;
-        for (int digits = p - start; digits < 9; digits++) nanos *= 10;
+        nanos *= (int)Kernels.PowersOfTen.Longs[9 - (p - start)];
         f.Nanosecond = nanos;
         while (p < text.Length && text[p] - (uint)'0' <= 9) f.ExtraNonzero |= text[p++] != '0';
         return true;

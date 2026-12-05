@@ -327,7 +327,7 @@ internal static class FloatText
         if (mantissa == 0) return Copy("0"u8, digits);
         if (scale is >= 0 and <= 19 && e is < 0 and > -128)
         {
-            UInt128 scaled = (UInt128)mantissa * Pow10(scale);
+            UInt128 scaled = (UInt128)mantissa * (UInt128)Kernels.PowersOfTen.Int128s[scale];
             int shift = -e;
             UInt128 quotient = scaled >> shift, remainder = scaled - (quotient << shift), half = (UInt128)1 << (shift - 1);
             if (remainder > half || remainder == half && (quotient & 1) == 1) quotient++;
@@ -349,12 +349,6 @@ internal static class FloatText
         return written;
     }
 
-    private static UInt128 Pow10(int n)
-    {
-        UInt128 p = 1;
-        for (int i = 0; i < n; i++) p *= 10;
-        return p;
-    }
 
     private static int Copy(ReadOnlySpan<byte> text, Span<byte> destination)
     {

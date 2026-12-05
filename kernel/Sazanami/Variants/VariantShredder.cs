@@ -208,9 +208,7 @@ public static class VariantShredder
             var type = (Decimal128Type)_typedType!;
             Int128 unscaled = v.GetDecimal(out int scale);
             if (scale != type.Scale) return false;
-            Int128 limit = 1;
-            for (int i = 0; i < type.Precision; i++) limit *= 10;
-            return Int128.Abs(unscaled) < limit;
+            return Int128.Abs(unscaled) < Kernels.PowersOfTen.Int128s[type.Precision];
         }
 
         private void AppendTyped(in VariantValue v)

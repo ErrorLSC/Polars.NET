@@ -54,10 +54,7 @@ module LiteralConversion =
 
     let private pow10 (exponent: int) : Int128 =
         if exponent < 0 || exponent > 38 then raise (OverflowException())
-        let mutable p = Int128.One
-        for _ in 1..exponent do
-            p <- Int128.op_CheckedMultiply (p, i128 10L)
-        p
+        Kaminari.Sazanami.Kernels.PowersOfTen.Int128s[exponent]
 
     /// value / divisor, floored, and whether there was a remainder.
     let private floorDivide (value: Int128) (divisor: Int128) : StoredLiteral =

@@ -6,23 +6,11 @@ namespace Kaminari.Sazanami.Marshalling;
 public static unsafe class DecimalPacker
 {
     // C# decimal mem layout(Sequential): flags, hi, lo, mid (4 int)
-    internal static readonly Int128[] PowersOf10Int128 = InitializePowersOf10();
-
-    private static Int128[] InitializePowersOf10()
-    {
-        var powers = new Int128[30]; // decimal max scale is 28
-        powers[0] = 1;
-        for (int i = 1; i < powers.Length; i++)
-        {
-            powers[i] = powers[i - 1] * 10;
-        }
-        return powers;
-    }
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static (Int128[] values, int scale) Pack(ReadOnlySpan<decimal> data)
     {
         int len = data.Length;
-        if (len == 0) return (Array.Empty<Int128>(), 0);
+        if (len == 0) return ([], 0);
 
         byte maxScale = 0;
 
@@ -80,7 +68,7 @@ public static unsafe class DecimalPacker
                     {
                         checked
                         {
-                            mantissa *= PowersOf10Int128[diff];
+                            mantissa *= Kernels.PowersOfTen.Int128s[diff];
                         }
                     }
                     catch (OverflowException)
@@ -157,7 +145,7 @@ public static unsafe class DecimalPacker
                         {
                             checked
                             {
-                                mantissa *= PowersOf10Int128[diff];
+                                mantissa *= Kernels.PowersOfTen.Int128s[diff];
                             }
                         }
                         catch (OverflowException)
@@ -199,7 +187,7 @@ public static unsafe class DecimalPacker
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static (Int128[] values, int scale) Pack(decimal* pSrc, int len)
     {
-        if (len == 0) return (Array.Empty<Int128>(), 0);
+        if (len == 0) return ([], 0);
 
         byte maxScale = 0;
         int* pInt = (int*)pSrc; // Treat decimal as int[4]
@@ -239,7 +227,7 @@ public static unsafe class DecimalPacker
                     {
                         checked
                         {
-                            mantissa *= PowersOf10Int128[diff];
+                            mantissa *= Kernels.PowersOfTen.Int128s[diff];
                         }
                     }
                     catch (OverflowException)
