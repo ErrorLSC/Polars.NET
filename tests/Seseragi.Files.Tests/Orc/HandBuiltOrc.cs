@@ -31,7 +31,8 @@ internal static class HandBuiltOrc
             .. streams.SelectMany(s => Message(1, [.. Field(1, (ulong)s.Kind), .. Field(2, (ulong)s.Column), .. Field(3, (ulong)s.Bytes.Length)])),
             .. Enumerable.Range(0, types.Length).SelectMany(c =>
             {
-                var (kind, size) = encodings?.GetValueOrDefault(c) ?? (DirectV2, 0);
+                // (GetValueOrDefault would give the columns left out (0, 0): DIRECT, version 1)
+                var (kind, size) = encodings is not null && encodings.TryGetValue(c, out var given) ? given : (DirectV2, 0);
                 return Message(2, [.. Field(1, (ulong)kind), .. Field(2, (ulong)size)]);
             }),
             .. Message(3, [.. "UTC"u8]),

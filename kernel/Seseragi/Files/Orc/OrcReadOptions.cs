@@ -53,7 +53,8 @@ public sealed record OrcReadOptions
     /// or not; seconds, milliseconds and microseconds reach years 1 to 9999; a value with a finer fraction is refused),
     /// a decimal into one holding every value of its type (a decimal without a precision, Hive 0.11's, into any: values
     /// brought to it exactly, else refused), a BINARY into a fixed-size binary (a value of another length is refused), a
-    /// LONG into microseconds of the day (Iceberg's time: a value outside a day is refused). A dataset sets it from its schema.
+    /// LONG into microseconds of the day (Iceberg's time: a value outside a day is refused), a string or BINARY into its
+    /// view type (Utf8View, BinaryView). A dataset sets it from its schema.
     /// </summary>
     internal IReadOnlyDictionary<string, Apache.Arrow.Types.IArrowType>? Types { get; init; }
 

@@ -44,7 +44,7 @@ internal abstract class OrcColumn(int column, string path)
             OrcTypeKind.Float => new FloatColumn<float>(column, path),
             OrcTypeKind.Double => new FloatColumn<double>(column, path),
             OrcTypeKind.Binary when type is FixedSizeBinaryType f => new BytesColumn(column, path, f.ByteWidth),
-            OrcTypeKind.String or OrcTypeKind.Varchar or OrcTypeKind.Char or OrcTypeKind.Binary => new BytesColumn(column, path),
+            OrcTypeKind.String or OrcTypeKind.Varchar or OrcTypeKind.Char or OrcTypeKind.Binary => new BytesColumn(column, path, views: type is StringViewType or BinaryViewType),
             OrcTypeKind.Timestamp or OrcTypeKind.TimestampInstant => new TimestampColumn(column, path, orc.Kind == OrcTypeKind.TimestampInstant, (TimestampType)type),
             OrcTypeKind.Decimal => new DecimalColumn(column, path, (Decimal128Type)type),
             OrcTypeKind.List => new ListColumn(column, path, Create(schema, orc.Subtypes[0], path + ".item", ((ListType)type).ValueDataType)),
@@ -296,73 +296,110 @@ internal sealed class FloatColumn<T>(int column, string path) : OrcColumn(column
 /// <summary>
 /// STRING, VARCHAR, CHAR and BINARY: bytes with their lengths (DIRECT), or indices into a dictionary of them
 /// (DICTIONARY). With <paramref name="width"/>, a BINARY read as fixed-size binaries of that width (a value of another
-/// length is refused).
+/// length is refused); with <paramref name="views"/>, read as views (Utf8View, BinaryView): a dictionary's bytes added
+/// to the batch once and each value its entry's view, a DIRECT value of more than 12 bytes copied, a shorter one inline.
 /// </summary>
-internal sealed class BytesColumn(int column, string path, int width = 0) : OrcColumn(column, path)
+internal sealed class BytesColumn(int column, string path, int width = 0, bool views = false) : OrcColumn(column, path)
 {
     public override void Read(OrcDecoding decoding, int rows, ReadOnlySpan<byte> parent, NativeColumnBuilder builder)
     {
         ReadOnlySpan<byte> mask = Mask(decoding, rows, parent, out int valid);
-        Span<long> starts = decoding.Longs(this, 0, valid), lengths = decoding.Longs(this, 1, valid);
-        ReadOnlySpan<byte> blob;
-        long total = 0;
-        if (decoding.Stripe.Encoding(Column) is OrcEncodingKind.Dictionary or OrcEncodingKind.DictionaryV2)
-        {
-            uint declared = decoding.Stripe.DictionarySize(Column);
-            if (declared > int.MaxValue) throw Invalid(decoding, $"its dictionary declares {declared} entries");
-            int size = (int)declared;
-            Span<long> entryLengths = decoding.Longs(this, 2, size), entryStarts = decoding.Longs(this, 3, size);
-            Integers(decoding, OrcStreamKind.Length, entryLengths, signed: false);
-            blob = decoding.Stream(Column, OrcStreamKind.DictionaryData);
-            for (int i = 0; i < size; i++)
-            {
-                // Each length against the room left (a sum checked afterwards could wrap around).
-                if ((ulong)entryLengths[i] > (ulong)(blob.Length - total))
-                    throw Invalid(decoding, $"dictionary entry {i} has length {entryLengths[i]}, beyond the {blob.Length - total} bytes left of a {blob.Length}-byte DICTIONARY_DATA stream");
-                entryStarts[i] = total;
-                total += entryLengths[i];
-            }
-            Span<long> indices = starts;
-            Integers(decoding, OrcStreamKind.Data, indices, signed: false);
-            total = 0;
-            for (int i = 0; i < valid; i++)
-            {
-                long index = indices[i];
-                if ((ulong)index >= (ulong)size) throw Invalid(decoding, $"value {i} refers to dictionary entry {index} of {size}");
-                starts[i] = entryStarts[(int)index];
-                lengths[i] = entryLengths[(int)index];
-                total += lengths[i];
-            }
-        }
-        else
-        {
-            Integers(decoding, OrcStreamKind.Length, lengths, signed: false);
-            blob = decoding.Stream(Column, OrcStreamKind.Data);
-            for (int i = 0; i < valid; i++)
-            {
-                if ((ulong)lengths[i] > (ulong)(blob.Length - total))
-                    throw Invalid(decoding, $"value {i} has length {lengths[i]}, beyond the {blob.Length - total} bytes left of a {blob.Length}-byte DATA stream");
-                starts[i] = total;
-                total += lengths[i];
-            }
-        }
-        if (width > 0)
-        {
-            Fixed(decoding, rows, mask, blob, starts[..valid], lengths[..valid], (NativeFixedSizeBinaryBuilder)builder);
-            return;
-        }
-        if (total > int.MaxValue) throw Invalid(decoding, "its values in one stripe exceed 2 GB");
-        Span<int> intStarts = MemoryMarshal.Cast<byte, int>(decoding.Bytes(this, 4, valid * 4)), intLengths = MemoryMarshal.Cast<byte, int>(decoding.Bytes(this, 5, valid * 4));
+        if (decoding.Stripe.Encoding(Column) is OrcEncodingKind.Dictionary or OrcEncodingKind.DictionaryV2) Dictionary(decoding, rows, mask, valid, builder);
+        else Direct(decoding, rows, mask, valid, builder);
+    }
+
+    private void Direct(OrcDecoding decoding, int rows, ReadOnlySpan<byte> mask, int valid, NativeColumnBuilder builder)
+    {
+        Span<long> wide = decoding.Longs(this, 0, valid);
+        Integers(decoding, OrcStreamKind.Length, wide, signed: false);
+        ReadOnlySpan<byte> blob = decoding.Stream(Column, OrcStreamKind.Data);
+        Span<int> starts = Ints(decoding, 2, valid), lengths = Ints(decoding, 3, valid);
+        long longBytes = Lay(decoding, wide, blob.Length, starts, lengths, "value", "DATA");
+        Append(decoding, rows, mask, blob, starts, lengths, blob.Length, longBytes, builder);
+    }
+
+    private void Dictionary(OrcDecoding decoding, int rows, ReadOnlySpan<byte> mask, int valid, NativeColumnBuilder builder)
+    {
+        uint declared = decoding.Stripe.DictionarySize(Column);
+        // (its views take 16 bytes an entry)
+        if (declared > int.MaxValue / 16) throw Invalid(decoding, $"its dictionary declares {declared} entries");
+        int size = (int)declared;
+        Span<long> wide = decoding.Longs(this, 1, size);
+        Integers(decoding, OrcStreamKind.Length, wide, signed: false);
+        ReadOnlySpan<byte> blob = decoding.Stream(Column, OrcStreamKind.DictionaryData);
+        Span<int> entryStarts = Ints(decoding, 4, size), entryLengths = Ints(decoding, 5, size);
+        long longEntries = Lay(decoding, wide, blob.Length, entryStarts, entryLengths, "dictionary entry", "DICTIONARY_DATA");
+        Span<long> wideIndices = decoding.Longs(this, 0, valid);
+        Integers(decoding, OrcStreamKind.Data, wideIndices, signed: false);
+        Span<int> indices = Ints(decoding, 6, valid);
         for (int i = 0; i < valid; i++)
         {
-            intStarts[i] = (int)starts[i];
-            intLengths[i] = (int)lengths[i];
+            long index = wideIndices[i];
+            if ((ulong)index >= (ulong)size) throw Invalid(decoding, $"value {i} refers to dictionary entry {index} of {size}");
+            indices[i] = (int)index;
         }
-        ((NativeBinaryBuilder)builder).AppendValues(blob, intStarts[..valid], intLengths[..valid], mask, total);
+        if (views && width == 0)
+        {
+            // The entries' views once, over the dictionary's bytes added to the batch (when an entry is not inline);
+            // each value a 16-byte copy of its entry's.
+            var viewBuilder = (NativeBinaryViewBuilder)builder;
+            int buffer = longEntries > 0 ? viewBuilder.AddBuffer(blob) : 0;
+            Span<Int128> entries = MemoryMarshal.Cast<byte, Int128>(decoding.Bytes(this, 7, checked(size * 16)));
+            for (int e = 0; e < size; e++) entries[e] = NativeBinaryViewBuilder.View(blob.Slice(entryStarts[e], entryLengths[e]), buffer, entryStarts[e]);
+            if (mask.IsEmpty) NonTemporal.Gather<Int128>(entries, indices, viewBuilder.AppendViewSlots(rows));
+            else MaskExpand.Gather<Int128>(entries, indices, viewBuilder.AppendUninitializedViewSlots(SlotMask.FromBytes(mask)), SlotMask.FromBytes(mask));
+            return;
+        }
+        Span<int> starts = Ints(decoding, 2, valid), lengths = Ints(decoding, 3, valid);
+        long total = 0, longBytes = 0;
+        for (int i = 0; i < valid; i++)
+        {
+            int index = indices[i], length = entryLengths[index];
+            starts[i] = entryStarts[index];
+            lengths[i] = length;
+            total += length;
+            if (length > NativeBinaryViewBuilder.MaxInline) longBytes += length;
+        }
+        Append(decoding, rows, mask, blob, starts, lengths, total, longBytes, builder);
+    }
+
+    /// <summary>
+    /// The values' places in a stream of <paramref name="blobLength"/> bytes, one after another by their
+    /// <paramref name="wide"/> lengths, each checked against the bytes left; the bytes of those not inline in a view.
+    /// </summary>
+    private long Lay(OrcDecoding decoding, ReadOnlySpan<long> wide, int blobLength, Span<int> starts, Span<int> lengths, string what, string stream)
+    {
+        int at = 0;
+        long longBytes = 0;
+        for (int i = 0; i < wide.Length; i++)
+        {
+            // Each length against the room left (a sum checked afterwards could wrap around).
+            long length = wide[i];
+            if ((ulong)length > (ulong)(blobLength - at))
+                throw Invalid(decoding, $"{what} {i} has length {length}, beyond the {blobLength - at} bytes left of a {blobLength}-byte {stream} stream");
+            starts[i] = at;
+            lengths[i] = (int)length;
+            at += (int)length;
+            if (length > NativeBinaryViewBuilder.MaxInline) longBytes += length;
+        }
+        return longBytes;
+    }
+
+    /// <summary>The values (dense, one per set slot of <paramref name="mask"/>, <paramref name="total"/> bytes) appended as the builder's type.</summary>
+    private void Append(OrcDecoding decoding, int rows, ReadOnlySpan<byte> mask, ReadOnlySpan<byte> blob, ReadOnlySpan<int> starts, ReadOnlySpan<int> lengths,
+        long total, long longBytes, NativeColumnBuilder builder)
+    {
+        if (width > 0) Fixed(decoding, rows, mask, blob, starts, lengths, (NativeFixedSizeBinaryBuilder)builder);
+        else if (views) ((NativeBinaryViewBuilder)builder).AppendValues(blob, starts, lengths, SlotMask.FromBytes(mask), longBytes);
+        else
+        {
+            if (total > int.MaxValue) throw Invalid(decoding, "its values in one stripe exceed 2 GB");
+            ((NativeBinaryBuilder)builder).AppendValues(blob, starts, lengths, mask, total);
+        }
     }
 
     /// <summary>The values (dense, one per set slot of <paramref name="mask"/>) as fixed-size binaries, each of the width.</summary>
-    private void Fixed(OrcDecoding decoding, int rows, ReadOnlySpan<byte> mask, ReadOnlySpan<byte> blob, ReadOnlySpan<long> starts, ReadOnlySpan<long> lengths,
+    private void Fixed(OrcDecoding decoding, int rows, ReadOnlySpan<byte> mask, ReadOnlySpan<byte> blob, ReadOnlySpan<int> starts, ReadOnlySpan<int> lengths,
         NativeFixedSizeBinaryBuilder builder)
     {
         for (int i = 0; i < lengths.Length; i++)
@@ -374,9 +411,12 @@ internal sealed class BytesColumn(int column, string path, int width = 0) : OrcC
         for (int r = 0; r < rows; r++)
         {
             if (!mask.IsEmpty && mask[r] == 0) continue;
-            blob.Slice((int)starts[next++], width).CopyTo(slots.Slice(r * width, width));
+            blob.Slice(starts[next++], width).CopyTo(slots.Slice(r * width, width));
         }
     }
+
+    /// <summary>Scratch int buffer <paramref name="slot"/>, <paramref name="length"/> long.</summary>
+    private Span<int> Ints(OrcDecoding decoding, int slot, int length) => MemoryMarshal.Cast<byte, int>(decoding.Bytes(this, slot, checked(length * 4)));
 }
 
 /// <summary>

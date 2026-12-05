@@ -282,6 +282,8 @@ public sealed class OrcReader : IDisposable
                 new TimestampType(w.Unit, string.IsNullOrEmpty(o.Timezone) ? null : w.Timezone),
             (OrcTypeKind.Decimal, Decimal128Type o, Decimal128Type w) when orc.Precision is null or 0 || w.Scale >= o.Scale && w.Precision - w.Scale >= o.Precision - o.Scale => w,
             (OrcTypeKind.Binary, BinaryType, FixedSizeBinaryType w) => w,
+            (OrcTypeKind.String or OrcTypeKind.Varchar or OrcTypeKind.Char, StringType, StringViewType w) => w,
+            (OrcTypeKind.Binary, BinaryType, BinaryViewType w) => w,
             (OrcTypeKind.Long, Int64Type, Time64Type { Unit: TimeUnit.Microsecond } w) => w,
             (OrcTypeKind.List, ListType o, ListType w) => new ListType(Child(o.ValueField, orc.Subtypes[0], w.ValueDataType)),
             (OrcTypeKind.Map, MapType o, MapType w) =>

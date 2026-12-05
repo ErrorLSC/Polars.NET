@@ -25,7 +25,7 @@ namespace Kaminari.Seseragi.Files.Orc;
 /// name in its place, holding the path's value), then the other partition columns, then the file path.</item>
 /// <item>A file's column is read straight in the dataset's type where its values decode into it (see
 /// <see cref="OrcReader"/>: a timestamp's unit, a wider decimal, a BINARY as a fixed-size binary, a LONG as a time of
-/// day in microseconds); else it converts to the dataset's type by a lossless widening (integers into wider ones and
+/// day in microseconds, strings and binaries as views); else it converts to the dataset's type by a lossless widening (integers into wider ones and
 /// floats, floats into doubles, strings and binaries into views and the other, decimals of no fewer digits, struct
 /// fields matched by name — those the file has beyond the dataset's left out —, the elements of lists and maps); by
 /// an approximating conversion only with <see cref="DatasetOptions.AllowLossyCasts"/>; else the read fails naming the

@@ -245,4 +245,90 @@ public class OrcReadHookTests
         var values = (FixedSizeBinaryArray)((MapArray)batch.Column(0)).Values;
         Assert.Equal("1234"u8.ToArray(), values.GetBytes(0).ToArray());
     }
+
+    /// <summary>The type with every string and binary in it (struct fields, list items, map entries) a view.</summary>
+    private static IArrowType Viewed(IArrowType type) => type switch
+    {
+        StringType => StringViewType.Default,
+        BinaryType => BinaryViewType.Default,
+        ListType l => new ListType(Viewed(l.ValueField)),
+        MapType m => new MapType(Viewed(m.KeyField), Viewed(m.ValueField), m.KeySorted),
+        StructType t => new StructType([.. t.Fields.Select(Viewed)]),
+        _ => type,
+    };
+
+    private static Field Viewed(Field field) => new(field.Name, Viewed(field.DataType), field.IsNullable, field.Metadata);
+
+    private static OrcReadOptions AsViews(Schema schema) =>
+        new() { Types = schema.FieldsList.ToDictionary(f => f.Name, f => Viewed(f.DataType)) };
+
+    private static List<string> Rows(OrcFile file, OrcReadOptions? options = null)
+    {
+        using OrcReader reader = file.OpenReader(options);
+        return ArrowRender.Rows(reader.ReadBatches());
+    }
+
+    /// <summary>The checked-in files that read (those with pyarrow's reading beside them).</summary>
+    public static TheoryData<string> Readable() =>
+        [.. Directory.GetFiles(Path.Combine(Data, "pyarrow"), "*.orc").Concat(Directory.GetFiles(Path.Combine(Data, "apache"), "*.orc"))
+            .Where(f => System.IO.File.Exists(Path.ChangeExtension(f, ".arrow"))).Select(Path.GetFileName).OfType<string>().Order()];
+
+    [Theory]
+    [MemberData(nameof(Readable))]
+    public void Strings_and_binaries_decode_straight_into_views_as_they_read_as_strings(string name)
+    {
+        string path = System.IO.File.Exists(Path.Combine(Data, "pyarrow", name)) ? Path.Combine(Data, "pyarrow", name) : Apache(name);
+        using OrcFile file = OrcFile.Open(path);
+        OrcReadOptions views = AsViews(file.Schema);
+        using (OrcReader reader = file.OpenReader(views))
+            Assert.Equal([.. file.Schema.FieldsList.Select(f => Viewed(f.DataType).TypeId)], reader.Schema.FieldsList.Select(f => f.DataType.TypeId));
+        Assert.Equal(Rows(file), Rows(file, views));
+    }
+
+    [Theory]
+    [InlineData("corrupt_missing_blob_stream_in_string_dict.orc")]
+    [InlineData("corrupt_missing_length_stream_in_string_dict.orc")]
+    [InlineData("corrupt_negative_dict_entry_lengths.orc")]
+    public void Damaged_dictionaries_are_refused_alike_read_as_views(string name)
+    {
+        using OrcFile file = OrcFile.Open(Apache(name));
+        string asStrings = Assert.Throws<OrcFormatException>(() => Rows(file)).Message;
+        Assert.Equal(asStrings, Assert.Throws<OrcFormatException>(() => Rows(file, AsViews(file.Schema))).Message);
+    }
+
+    [Fact]
+    public void Dictionary_and_direct_strings_decode_into_views_inline_or_not_null_or_not_under_lists_and_null_structs()
+    {
+        // s STRING (dictionary: "", "short" and a long entry; a null), l LIST<STRING> (direct), t STRUCT<u STRING> (a null
+        // struct; u a dictionary of one long entry, null once).
+        byte[] longer = [.. "a value of more than twelve bytes"u8], item = [.. "an item longer than twelve"u8];
+        byte[] bytes = File(
+            [new(Struct, [1, 2, 4], ["s", "l", "t"]), new(Utf8), new(List, [3]), new(Utf8), new(Struct, [5], ["u"]), new(Utf8)], 4,
+            [
+                new(1, Present, Bits(true, true, false, true)), new(1, Length, Integers(false, 0, 5, longer.Length)),
+                new(1, DictionaryData, [.. "short"u8, .. longer]), new(1, HandBuiltOrc.Data, Integers(false, 2, 0, 1)),
+                new(2, Length, Integers(false, 2, 0, 1, 1)),
+                new(3, Length, Integers(false, 1, item.Length, 0, 2)), new(3, HandBuiltOrc.Data, [.. "x"u8, .. item, .. "yz"u8]),
+                new(4, Present, Bits(true, false, true, true)),
+                new(5, Present, Bits(true, true, false)), new(5, Length, Integers(false, longer.Length)),
+                new(5, DictionaryData, longer), new(5, HandBuiltOrc.Data, Integers(false, 0, 0)),
+            ],
+            new() { [1] = (DictionaryV2, 3), [5] = (DictionaryV2, 1) });
+        using OrcFile file = OrcFile.Open(bytes.AsMemory());
+        List<string> asStrings = Rows(file);
+        Assert.Equal(asStrings, Rows(file, AsViews(file.Schema)));
+        using OrcReader reader = file.OpenReader(AsViews(file.Schema));
+        Assert.Equal(["utf8view", "list<utf8view>", "struct<u: utf8view>"],
+            reader.Schema.FieldsList.Select(f => Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.Describe(f.DataType)));
+        using RecordBatch batch = Assert.Single(reader.ReadBatches());
+        var s = (StringViewArray)batch.Column(0);
+        Assert.Equal(["a value of more than twelve bytes", "", null, "short"], Enumerable.Range(0, 4).Select(i => s.IsNull(i) ? null : s.GetString(i)));
+        var items = (StringViewArray)((ListArray)batch.Column(1)).Values;
+        Assert.Equal(["x", "an item longer than twelve", "", "yz"], Enumerable.Range(0, 4).Select(i => items.GetString(i)));
+        var t = (StructArray)batch.Column(2);
+        var u = (StringViewArray)t.Fields[0];
+        Assert.True(t.IsNull(1));
+        Assert.Equal(["a value of more than twelve bytes", null, "a value of more than twelve bytes", null],
+            Enumerable.Range(0, 4).Select(i => u.IsNull(i) ? null : u.GetString(i)));
+    }
 }
