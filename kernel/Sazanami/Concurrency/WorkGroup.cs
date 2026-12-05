@@ -18,7 +18,8 @@ namespace Kaminari.Sazanami.Concurrency;
 /// </remarks>
 /// <param name="budget">The threads at work at once: a helper takes a slot while it runs items (never while it is
 /// queued; none free, it leaves them to the others), and a thread that joins counts itself while it runs an item (not
-/// while it waits). Null: no bound.</param>
+/// while it waits; not again when it holds a slot of the budget already, see <see cref="WorkBudget.Hold"/>). Null: no
+/// bound.</param>
 internal sealed class WorkGroup(WorkBudget? budget = null)
 {
     private readonly ConcurrentQueue<Work> _queued = new();
@@ -74,7 +75,8 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
     private void Help()
     {
         Interlocked.Decrement(ref _asked);
-        if (budget is not null && !budget.TryEnter()) return;
+        WorkBudget.Holding holding = default;
+        if (budget is not null && !budget.TryHold(out holding)) return;
         WorkGroup? outer = t_helping;
         t_helping = this;
         try
@@ -100,22 +102,16 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
         finally
         {
             t_helping = outer;
-            budget?.Exit();
+            holding.Dispose();
         }
     }
 
-    // A joiner's run of an item it claimed: counted among the threads at work while it runs.
+    // A joiner's run of an item it claimed: counted among the threads at work while it runs (not again when it holds a
+    // slot of the budget already: it works for it as it is, a unit of a read decoding its columns, say).
     private void RunCounted(Work work)
     {
-        budget?.Enter();
-        try
-        {
-            work.Run();
-        }
-        finally
-        {
-            budget?.Exit();
-        }
+        using WorkBudget.Holding holding = budget?.Hold() ?? default;
+        work.Run();
     }
 
     // A joiner's run of the oldest item no one has started, counted while it runs (false: none left).
@@ -189,7 +185,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
         }
         while (!work.IsDone)
         {
-            if (budget.TryEnter())
+            if (budget.TryHold(out WorkBudget.Holding holding))
             {
                 bool claimed = false;
                 try
@@ -199,7 +195,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
                 }
                 finally
                 {
-                    budget.Exit();
+                    holding.Dispose();
                 }
                 if (!claimed) work.WaitDone();
                 return;

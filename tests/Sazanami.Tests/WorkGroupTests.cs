@@ -5,8 +5,8 @@ namespace Sazanami.Tests;
 /// <summary>
 /// <see cref="WorkGroup"/>: whatever a thread joins, it can do itself — with no helper able to start (its budget full),
 /// the joiner runs every item on its own thread; helpers never run more items at once than their budget; a joiner
-/// whose item a helper is running runs the group's other items meanwhile; failures reach the joiner; dropped items
-/// never run.
+/// whose item a helper is running runs the group's other items meanwhile; a thread holding a slot of the budget runs
+/// items in it (counted once); failures reach the joiner; dropped items never run.
 /// </summary>
 public class WorkGroupTests
 {
@@ -188,6 +188,54 @@ public class WorkGroupTests
         joiner.Start();
         Assert.True(joiner.Join(Patience));
         Assert.InRange(peak, 1, threads);
+    });
+
+    [Fact]
+    public void A_thread_holds_one_slot_however_often_it_asks()
+    {
+        var budget = new WorkBudget(2);
+        using (WorkBudget.Holding outer = budget.Hold())
+        {
+            Assert.True(budget.HeldHere);
+            using (WorkBudget.Holding inner = budget.Hold())
+            {
+                Assert.True(budget.TryHold(out WorkBudget.Holding again));
+                again.Dispose();
+                Assert.Equal(1, budget.Peak);
+            }
+            Assert.True(budget.HeldHere); // the inner holding took nothing: the outer one still holds
+            Assert.True(budget.TryEnter()); // the second slot
+            Assert.False(budget.TryEnter());
+            budget.Exit();
+        }
+        Assert.False(budget.HeldHere);
+        Assert.True(budget.TryEnter() && budget.TryEnter()); // both slots free again
+        Assert.False(budget.TryHold(out _));
+    }
+
+    [Fact]
+    public Task A_thread_holding_a_slot_runs_items_in_it_and_helpers_take_only_the_slots_left() => OnOwnThread(() =>
+    {
+        // A budget of two threads, one held here (as a unit of a read holds its slot while its columns decode): the
+        // items run in it here, uncounted again, and on at most one helper; never three at once.
+        var budget = new WorkBudget(2);
+        var group = new WorkGroup(budget);
+        int running = 0, peak = 0, onHelpers = 0;
+        var gate = new Lock();
+        using WorkBudget.Holding holding = budget.Hold();
+        Work[] items = [.. Enumerable.Range(0, 24).Select(_ => group.Fork(() =>
+        {
+            int now = Interlocked.Increment(ref running);
+            lock (gate) peak = Math.Max(peak, now);
+            if (Thread.CurrentThread.IsThreadPoolThread) Interlocked.Increment(ref onHelpers);
+            Thread.Sleep(5);
+            Interlocked.Decrement(ref running);
+        }))];
+        // Drained once a helper is at work (on a busy pool it may start late; this thread would run every item alone).
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref onHelpers) > 0, Patience), "no helper started");
+        foreach (Work item in items) group.Drain(item);
+        Assert.InRange(peak, 1, 2);
+        Assert.Equal(2, budget.Peak); // this thread and one helper, each counted once
     });
 
     [Fact]

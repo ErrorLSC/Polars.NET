@@ -597,11 +597,11 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     private IEnumerable<RecordBatch> ReadParallel(ReadUnit[] units)
     {
         // Blocking: each row group decoded (blocking) by a helper of the pool, or by this thread when it needs the row
-        // group and no helper has started it; the decodes count themselves among the reader's threads.
+        // group and no helper has started it; one budget for the row groups and their columns (each thread counted once).
         using var window = new OrderedWindow<DecodedGroup>(units.Length,
             (i, token) => ValueTask.FromResult(new DecodedGroup(DecodeRowGroupAsync(units[i], useAsync: false, parallel: true, token).GetAwaiter().GetResult())),
             _options.MaxDegreeOfParallelism, i => Math.Max(0, _file.Thrift.RowGroups[units[i].Group].TotalByteSize), _options.InFlightBytes,
-            async: false, opened: true);
+            async: false, opened: true, helpers: _work);
         for (int i = 0; i < units.Length; i++)
         {
             using DecodedGroup group = window.Take(i);
@@ -1219,6 +1219,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
 
             if (parallel && set.Columns.Length > 1 && blocking)
             {
+                // This thread works for the read while its columns decode (a slot held already when it runs the row
+                // group for the read's window): the columns it runs are not counted again.
+                using WorkBudget.Holding holding = _work.Hold();
                 // Blocking: the columns as work of the reader's group, oldest row group first (as the scheduler ran its
                 // tasks), run by helpers of the pool while the reader's threads allow and by this thread, which does the
                 // oldest columns until its own are done (its own among them, so nothing waits for a worker of the pool
@@ -1261,14 +1264,13 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                         () =>
                         {
                             _shared?.DecodeStarts();
-                            _work.Enter();
+                            using WorkBudget.Holding holding = _work.Hold();
                             try
                             {
                                 return DecodeColumn(set, column, readers, builders[column], byNode, plan, rows, ranges is null, filtered[column] ? keeping : null, cancellationToken);
                             }
                             finally
                             {
-                                _work.Exit();
                                 _shared?.DecodeEnds();
                             }
                         },
@@ -1293,7 +1295,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             else
             {
                 _shared?.DecodeStarts();
-                _work.Enter();
+                using WorkBudget.Holding holding = _work.Hold();
                 try
                 {
                     for (int c = 0; c < set.Columns.Length; c++)
@@ -1301,7 +1303,6 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 }
                 finally
                 {
-                    _work.Exit();
                     _shared?.DecodeEnds();
                 }
             }

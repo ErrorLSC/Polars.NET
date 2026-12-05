@@ -154,6 +154,9 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
     /// <summary>The most of those decodes running on helpers at once (see <see cref="ReadBudget.PeakHelperDecoding"/>; for tests).</summary>
     internal int PeakHelperDecoding { get; private set; }
 
+    /// <summary>The most threads at work for the last windowed read at once (see <see cref="WorkBudget.Peak"/>; for tests).</summary>
+    internal int PeakThreads { get; private set; }
+
     /// <summary>The schema of the batches: the row index if asked, the columns read (nullable), the file path if asked.</summary>
     public Apache.Arrow.Schema Schema { get; }
 
@@ -309,6 +312,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
         PeakRequests = units.Budget.Requests?.PeakInside ?? 0;
         PeakDecoding = units.Budget.PeakDecoding;
         PeakHelperDecoding = units.Budget.PeakHelperDecoding;
+        PeakThreads = units.Budget.Work.Peak;
     }
 
     /// <inheritdoc cref="ReadWindowed"/>
@@ -760,14 +764,15 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
             // MaxRows bounds the planning only when no row is filtered (the consumer cuts in any case).
             _maxRows = (!owner._options.FilterRows || owner._options.Filter is null) && !owner._shape.HasExclusions ? owner._options.MaxRows : null;
             Limits = new OrderedUnitsLimits(owner.UnitsAhead, Budget.Bytes, owner.FilesInFlight, _maxRows, FewUnits: Budget.Threads);
-            if (!async) Helpers = new WorkBudget(threads);
+            // One budget for the window's items and the columns decoded side by side (each thread counted once).
+            if (!async) Helpers = Budget.Work;
         }
 
         public ReadBudget Budget { get; }
 
         public OrderedUnitsLimits Limits { get; }
 
-        /// <summary>Blocking: the helpers of the pool running the window's items at once (plans, units), as many as the threads.</summary>
+        /// <summary>Blocking: the helpers of the pool running the window's items (plans, units): the read's threads, shared with the column decodes.</summary>
         public WorkBudget? Helpers { get; }
 
         public bool GroupsLeft => _nextFile < _owner._dataset.Files.Count;

@@ -133,9 +133,9 @@ public sealed class ParquetDatasetRequestTests
 
     /// <summary>
     /// A local store, read blocking: units and their columns are work items any waiting thread may run — the reader's
-    /// threads as helpers of the pool, and the consumer's own thread when it needs a unit no helper has started. The
-    /// decode helpers hold the reader's threads (at most <c>threads</c>); the threads that join a decode are the units'
-    /// helpers (at most <c>threads</c>) and the consumer: at most 2 × threads + 1 decodes at once.
+    /// threads as helpers of the pool, and the consumer's own thread when it needs a unit no helper has started. Units
+    /// and column decodes share the reader's threads, each thread counted once (a unit's thread decodes its columns in
+    /// its own slot): at most <c>threads</c> at work, and the consumer — threads + 1 decodes at once.
     /// </summary>
     [Theory]
     [InlineData(2)]
@@ -145,16 +145,18 @@ public sealed class ParquetDatasetRequestTests
     {
         var store = new LocalStore(Files(16, 20_000, 2_000));
         using var dataset = ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = store });
-        int peak = 0, helpers = 0;
+        int peak = 0, helpers = 0, working = 0;
         for (int round = 0; round < 30; round++)
         {
             using var reader = dataset.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = threads });
             Assert.Equal(16 * 20_000, Ids(reader.ReadBatches()).Count);
             peak = Math.Max(peak, reader.PeakDecoding);
             helpers = Math.Max(helpers, reader.PeakHelperDecoding);
+            working = Math.Max(working, reader.PeakThreads);
         }
-        Assert.InRange(peak, 1, 2 * threads + 1);
+        Assert.InRange(peak, 1, threads + 1);
         Assert.InRange(helpers, 1, threads);
+        Assert.InRange(working, 1, threads + 1);
     }
 
     [Fact]
