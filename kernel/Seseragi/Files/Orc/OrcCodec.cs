@@ -34,38 +34,49 @@ internal static class OrcCodec
         for (int at = 0; at < stream.Length;)
         {
             var (length, original) = Header(stream, at, what);
-            ReadOnlySpan<byte> chunk = stream.Slice(at + 3, length);
+            written += Chunk(codec, blockSize, stream.Slice(at + 3, length), original, output[written..], what, at);
             at += 3 + length;
-            if (original)
-            {
-                chunk.CopyTo(output[written..]);
-                written += length;
-                continue;
-            }
-            Span<byte> target = output.Slice(written, Math.Min(blockSize, output.Length - written));
-            try
-            {
-                written += codec switch
-                {
-                    OrcCompression.Zlib => DeflateBlock.Decompress(chunk, target),
-                    OrcCompression.Snappy => SnappyBlock.UncompressedLength(chunk) is int n && n <= target.Length
-                        ? SnappyBlock.Decompress(chunk, target[..n])
-                        : throw new InvalidDataException($"a Snappy chunk declares more than the {blockSize}-byte block size"),
-                    OrcCompression.Lzo => LzoBlock.Decompress(chunk, target),
-                    OrcCompression.Lz4 => Lz4Block.Decompress(chunk, target),
-                    OrcCompression.Zstd => ZstdBlock.Decompress(chunk, target),
-                    _ => throw new OrcFormatException($"The ORC file is compressed with codec {(int)codec}, which this reader does not know."),
-                };
-            }
-            catch (InvalidDataException e)
-            {
-                throw new OrcFormatException($"The ORC {what} is damaged ({codec} chunk at byte {at - 3 - length}): {e.Message}", e);
-            }
         }
         return output[..written];
     }
 
-    private static (int Length, bool Original) Header(ReadOnlySpan<byte> stream, int at, string what)
+    /// <summary>
+    /// The chunk of a stream that starts at byte <paramref name="at"/> (header read: <paramref name="chunk"/> its bytes,
+    /// <paramref name="original"/> when stored as it is) decompressed into <paramref name="target"/>, of room for a
+    /// block at least (else as much as there is); the bytes written.
+    /// </summary>
+    /// <exception cref="OrcFormatException">The chunk is damaged, or decompresses to more than the block size.</exception>
+    public static int Chunk(OrcCompression codec, int blockSize, ReadOnlySpan<byte> chunk, bool original, Span<byte> target, string what, int at)
+    {
+        if (original)
+        {
+            chunk.CopyTo(target);
+            return chunk.Length;
+        }
+        target = target[..Math.Min(blockSize, target.Length)];
+        try
+        {
+            return codec switch
+            {
+                OrcCompression.Zlib => DeflateBlock.Decompress(chunk, target),
+                OrcCompression.Snappy => SnappyBlock.UncompressedLength(chunk) is int n && n <= target.Length
+                    ? SnappyBlock.Decompress(chunk, target[..n])
+                    : throw new InvalidDataException($"a Snappy chunk declares more than the {blockSize}-byte block size"),
+                OrcCompression.Lzo => LzoBlock.Decompress(chunk, target),
+                OrcCompression.Lz4 => Lz4Block.Decompress(chunk, target),
+                OrcCompression.Zstd => ZstdBlock.Decompress(chunk, target),
+                _ => throw new OrcFormatException($"The ORC file is compressed with codec {(int)codec}, which this reader does not know."),
+            };
+        }
+        catch (InvalidDataException e)
+        {
+            throw new OrcFormatException($"The ORC {what} is damaged ({codec} chunk at byte {at}): {e.Message}", e);
+        }
+    }
+
+    /// <summary>The chunk header at byte <paramref name="at"/> of a stream: the chunk's length, and whether it is stored as it is.</summary>
+    /// <exception cref="OrcFormatException">The header, or the chunk, runs past the stream's end.</exception>
+    public static (int Length, bool Original) Header(ReadOnlySpan<byte> stream, int at, string what)
     {
         if (stream.Length - at < 3) throw new OrcFormatException($"The ORC {what} ends inside a chunk header.");
         int header = stream[at] | stream[at + 1] << 8 | stream[at + 2] << 16;

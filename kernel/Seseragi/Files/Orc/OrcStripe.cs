@@ -74,16 +74,25 @@ internal sealed class OrcStripe : IDisposable
     /// The bytes of a stream, decompressed into <paramref name="scratch"/> where the file is compressed; empty when the
     /// stripe has no such stream (a column without nulls has no PRESENT stream; an empty one may have no DATA).
     /// </summary>
-    public unsafe ReadOnlySpan<byte> Stream(int column, OrcStreamKind kind, NativeByteBuffer scratch)
+    public ReadOnlySpan<byte> Stream(int column, OrcStreamKind kind, NativeByteBuffer scratch)
+    {
+        ReadOnlySpan<byte> raw = Raw(column, kind);
+        return raw.IsEmpty ? default : OrcCodec.Decompress(Codec, BlockSize, raw, scratch, What(column, kind));
+    }
+
+    /// <summary>The bytes of a stream as stored (compressed where the file is); empty when the stripe has no such stream.</summary>
+    public ReadOnlySpan<byte> Raw(int column, OrcStreamKind kind)
     {
         // A stream without bytes holds nothing (it need not lie in the range read).
         if (!_streams.TryGetValue((column, kind), out var where) || where.Length == 0) return default;
         long start = where.Start - _bytesStart;
         if (start < 0 || start + where.Length > _bytes.Capacity)
             throw new InvalidOperationException($"ORC stripe {Index}'s {kind} stream of column {column} was not read.");
-        ReadOnlySpan<byte> raw = _bytes.Span.Slice((int)start, where.Length);
-        return OrcCodec.Decompress(Codec, BlockSize, raw, scratch, $"stripe {Index}'s {kind} stream of column {column}");
+        return _bytes.Span.Slice((int)start, where.Length);
     }
+
+    /// <summary>A stream named in messages.</summary>
+    public string What(int column, OrcStreamKind kind) => $"stripe {Index}'s {kind} stream of column {column}";
 
     /// <summary>The range of the file (from the stripe's start) holding the streams of the columns in <paramref name="needed"/>, or null when there is none.</summary>
     public static (long Start, long End)? Range(int index, OrcStripeInfo info, OrcStripeFooter footer, int columns, Func<int, bool> needed)

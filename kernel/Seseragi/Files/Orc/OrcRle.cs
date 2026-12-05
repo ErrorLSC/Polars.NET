@@ -12,7 +12,7 @@ namespace Kaminari.Seseragi.Files.Orc;
 internal static class OrcRle
 {
     /// <summary>The bit widths a 5-bit width code of version 2 stands for.</summary>
-    private static ReadOnlySpan<byte> Widths => [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 28, 30, 32, 40, 48, 56, 64];
+    internal static ReadOnlySpan<byte> Widths => [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 28, 30, 32, 40, 48, 56, 64];
 
     /// <summary>Decodes <paramref name="values"/>.Length bytes of a byte run-length stream.</summary>
     public static void Bytes(ReadOnlySpan<byte> stream, Span<byte> values)
@@ -57,86 +57,14 @@ internal static class OrcRle
     }
 
     /// <summary>Decodes <paramref name="values"/>.Length integers of a version 1 stream (zigzag varints where <paramref name="signed"/>).</summary>
-    public static void IntegersV1(ReadOnlySpan<byte> stream, Span<long> values, bool signed)
-    {
-        int pos = 0, n = 0;
-        while (n < values.Length)
-        {
-            if (pos >= stream.Length) throw Ended(n, values.Length);
-            int control = (sbyte)stream[pos++];
-            if (control >= 0)
-            {
-                // A run of control + 3 values from a base, a delta of -128..127 apart.
-                if (pos >= stream.Length) throw Ended(n, values.Length);
-                long delta = (sbyte)stream[pos++];
-                long value = ReadVarint(stream, ref pos, signed);
-                int run = Math.Min(control + 3, values.Length - n);
-                for (int i = 0; i < run; i++, value += delta) values[n + i] = value;
-                n += run;
-            }
-            else
-            {
-                int take = Math.Min(-control, values.Length - n);
-                for (int i = 0; i < take; i++) values[n + i] = ReadVarint(stream, ref pos, signed);
-                n += take;
-            }
-        }
-    }
+    public static void IntegersV1(ReadOnlySpan<byte> stream, Span<long> values, bool signed) => new IntegerRuns(stream, v2: false, signed, default).Read(values);
 
     /// <summary>Decodes <paramref name="values"/>.Length integers of a version 2 stream (zigzag-encoded where <paramref name="signed"/>).</summary>
-    public static void IntegersV2(ReadOnlySpan<byte> stream, Span<long> values, bool signed)
-    {
-        // A run is decoded straight into the values when it fits, else (the last one, partly needed) into this.
-        Span<long> run = stackalloc long[512];
-        int pos = 0, n = 0;
-        while (n < values.Length)
-        {
-            if (pos >= stream.Length) throw Ended(n, values.Length);
-            int header = stream[pos];
-            int length;
-            if (header >> 6 == 0)
-            {
-                // Short repeat: 3–10 copies of a 1–8-byte big-endian value.
-                int width = ((header >> 3) & 7) + 1;
-                length = (header & 7) + 3;
-                if (stream.Length - pos - 1 < width) throw Ended(n, values.Length);
-                ulong raw = 0;
-                for (int i = 1; i <= width; i++) raw = raw << 8 | stream[pos + i];
-                pos += 1 + width;
-                long value = signed ? Varint.ZigZag(raw) : (long)raw;
-                int take = Math.Min(length, values.Length - n);
-                values.Slice(n, take).Fill(value);
-                n += take;
-                continue;
-            }
-            if (stream.Length - pos < 2) throw Ended(n, values.Length);
-            length = ((header & 1) << 8 | stream[pos + 1]) + 1;
-            bool partial = length > values.Length - n;
-            Span<long> target = partial ? run[..length] : values.Slice(n, length);
-            switch (header >> 6)
-            {
-                case 1:
-                    pos = Direct(stream, pos + 2, Widths[(header >> 1) & 31], target, signed);
-                    break;
-                case 2:
-                    pos = PatchedBase(stream, pos, Widths[(header >> 1) & 31], target);
-                    break;
-                default:
-                    pos = Delta(stream, pos + 2, (header >> 1) & 31, target, signed);
-                    break;
-            }
-            if (partial)
-            {
-                int take = values.Length - n;
-                target[..take].CopyTo(values[n..]);
-                n += take;
-            }
-            else n += length;
-        }
-    }
+    public static void IntegersV2(ReadOnlySpan<byte> stream, Span<long> values, bool signed) =>
+        new IntegerRuns(stream, v2: true, signed, stackalloc long[IntegerRuns.MaxRun]).Read(values);
 
     /// <summary>Direct: the values bit-packed at a width; returns the position after them.</summary>
-    private static int Direct(ReadOnlySpan<byte> stream, int pos, int width, Span<long> target, bool signed)
+    internal static int Direct(ReadOnlySpan<byte> stream, int pos, int width, Span<long> target, bool signed)
     {
         int bytes = (int)BitUnpackingMsb.PackedBytes(target.Length, width);
         if (stream.Length - pos < bytes) throw new InvalidDataException("A direct run of the integer stream runs past its end.");
@@ -151,7 +79,7 @@ internal static class OrcRle
     /// Patched base: values above a sign-magnitude base, bit-packed at a width most fit, the few wider ones patched with
     /// their high bits from a list of (gap, patch) entries; returns the position after the run.
     /// </summary>
-    private static int PatchedBase(ReadOnlySpan<byte> stream, int pos, int width, Span<long> target)
+    internal static int PatchedBase(ReadOnlySpan<byte> stream, int pos, int width, Span<long> target)
     {
         if (stream.Length - pos < 4) throw new InvalidDataException("A patched-base header of the integer stream runs past its end.");
         int baseBytes = ((stream[pos + 2] >> 5) & 7) + 1;
@@ -192,7 +120,7 @@ internal static class OrcRle
     }
 
     /// <summary>Delta: a base, a first delta, then the other deltas' magnitudes bit-packed (or all equal); returns the position after the run.</summary>
-    private static int Delta(ReadOnlySpan<byte> stream, int pos, int widthCode, Span<long> target, bool signed)
+    internal static int Delta(ReadOnlySpan<byte> stream, int pos, int widthCode, Span<long> target, bool signed)
     {
         long value = ReadVarint(stream, ref pos, signed);
         long delta = ReadVarint(stream, ref pos, signed: true);
@@ -231,12 +159,12 @@ internal static class OrcRle
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static long ReadVarint(ReadOnlySpan<byte> stream, ref int pos, bool signed) =>
+    internal static long ReadVarint(ReadOnlySpan<byte> stream, ref int pos, bool signed) =>
         Varint.TryRead(stream, ref pos, out ulong raw)
             ? signed ? Varint.ZigZag(raw) : (long)raw
             : throw new InvalidDataException("A varint of the integer stream is damaged or runs past its end.");
 
-    private static InvalidDataException Ended(int read, int wanted) => new($"The stream ends after {read} of its {wanted} values.");
+    internal static InvalidDataException Ended(long read, long wanted) => new($"The stream ends after {read} of its {wanted} values.");
 
     /// <summary>Per byte, its bits most significant first spread over 8 bytes of 0 or 1 (little-endian words).</summary>
     private static readonly ulong[] SpreadMsbFirst = [.. Enumerable.Range(0, 256).Select(static b =>
@@ -245,4 +173,170 @@ internal static class OrcRle
         for (int i = 0; i < 8; i++) word |= (ulong)((b >> (7 - i)) & 1) << (i * 8);
         return word;
     })];
+}
+
+/// <summary>
+/// An integer stream of version 1 or 2 read a block of values at a time, each call going on where the last stopped. A
+/// version 2 run that goes past the values asked for is decoded whole into the run buffer, its rest handed out first by
+/// the next call; a version 1 run is followed value by value (its literals read only as far as they are asked for).
+/// Read through a window (<see cref="OrcStreamWindow"/>), a run starts with all of its bytes at hand.
+/// </summary>
+internal ref struct IntegerRuns
+{
+    /// <summary>The most values a version 2 run holds: the size of the run buffer it needs.</summary>
+    public const int MaxRun = 512;
+
+    /// <summary>
+    /// More bytes than any run takes (version 2: 512 values of 64 bits and the patches of a patched base, about 4.4 KB;
+    /// version 1: 128 varints): a run starts with as many at hand, or the stream's end.
+    /// </summary>
+    private const int RunBytes = 8192;
+
+    private readonly OrcStreamWindow? _window;
+    private ReadOnlySpan<byte> _stream; // the bytes at hand (through a window: from its position on)
+    private readonly Span<long> _run;
+    private readonly bool _v2, _signed;
+    private int _pos;
+    private int _runAt, _runEnd; // version 2: the values of the run buffer not handed out yet
+    private int _left;           // version 1: the values left of the run under way
+    private bool _literals;      // version 1: whether that run is literals (else a base and a delta)
+    private long _value, _delta; // version 1: the next value of a run of deltas, and its delta
+    private long _read;          // the values handed out before (for messages)
+
+    /// <summary>
+    /// The integers of <paramref name="stream"/>, of version 2 (else 1), zigzag-encoded where <paramref name="signed"/>;
+    /// <paramref name="run"/> is the run buffer, of <see cref="MaxRun"/> values (version 2; version 1 needs none).
+    /// </summary>
+    public IntegerRuns(ReadOnlySpan<byte> stream, bool v2, bool signed, Span<long> run)
+    {
+        if (v2 && run.Length < MaxRun) throw new ArgumentException($"A version 2 stream needs a run buffer of {MaxRun} values.", nameof(run));
+        _stream = stream;
+        _run = run;
+        _v2 = v2;
+        _signed = signed;
+    }
+
+    /// <summary>The integers of the stream <paramref name="window"/> reads, as the other constructor takes them.</summary>
+    public IntegerRuns(OrcStreamWindow window, bool v2, bool signed, Span<long> run) : this(window.Ahead(RunBytes), v2, signed, run) => _window = window;
+
+    /// <summary>The bytes at hand once fewer than a run may take are: the window's from the position on (the position then 0).</summary>
+    private ReadOnlySpan<byte> AtHand(ReadOnlySpan<byte> stream, scoped ref int pos)
+    {
+        if (stream.Length - pos >= RunBytes || _window is null) return stream;
+        _window.Advance(pos);
+        pos = 0;
+        return _window.Ahead(RunBytes);
+    }
+
+    /// <summary>Decodes the next <paramref name="values"/>.Length values.</summary>
+    /// <exception cref="InvalidDataException">The stream is damaged, or ends before them.</exception>
+    public void Read(Span<long> values)
+    {
+        if (values.IsEmpty) return;
+        if (_v2) ReadV2(values);
+        else ReadV1(values);
+        _read += values.Length;
+    }
+
+    private void ReadV1(Span<long> values)
+    {
+        ReadOnlySpan<byte> stream = _stream;
+        int pos = _pos, n = 0;
+        while (n < values.Length)
+        {
+            if (_left == 0)
+            {
+                stream = AtHand(stream, ref pos);
+                if (pos >= stream.Length) throw OrcRle.Ended(_read + n, _read + values.Length);
+                int control = (sbyte)stream[pos++];
+                if (control >= 0)
+                {
+                    // A run of control + 3 values from a base, a delta of -128..127 apart.
+                    if (pos >= stream.Length) throw OrcRle.Ended(_read + n, _read + values.Length);
+                    _delta = (sbyte)stream[pos++];
+                    _value = OrcRle.ReadVarint(stream, ref pos, _signed);
+                    (_left, _literals) = (control + 3, false);
+                }
+                else (_left, _literals) = (-control, true);
+            }
+            int take = Math.Min(_left, values.Length - n);
+            if (_literals)
+            {
+                for (int i = 0; i < take; i++) values[n + i] = OrcRle.ReadVarint(stream, ref pos, _signed);
+            }
+            else
+            {
+                long value = _value, delta = _delta;
+                for (int i = 0; i < take; i++, value += delta) values[n + i] = value;
+                _value = value;
+            }
+            _left -= take;
+            n += take;
+        }
+        _stream = stream;
+        _pos = pos;
+    }
+
+    private void ReadV2(Span<long> values)
+    {
+        ReadOnlySpan<byte> stream = _stream;
+        int n = 0;
+        if (_runAt < _runEnd)
+        {
+            int rest = Math.Min(_runEnd - _runAt, values.Length);
+            _run.Slice(_runAt, rest).CopyTo(values);
+            _runAt += rest;
+            n = rest;
+        }
+        int pos = _pos;
+        bool signed = _signed;
+        while (n < values.Length)
+        {
+            stream = AtHand(stream, ref pos);
+            if (pos >= stream.Length) throw OrcRle.Ended(_read + n, _read + values.Length);
+            int header = stream[pos];
+            int length;
+            if (header >> 6 == 0)
+            {
+                // Short repeat: 3–10 copies of a 1–8-byte big-endian value.
+                int width = ((header >> 3) & 7) + 1;
+                length = (header & 7) + 3;
+                if (stream.Length - pos - 1 < width) throw OrcRle.Ended(_read + n, _read + values.Length);
+                ulong raw = 0;
+                for (int i = 1; i <= width; i++) raw = raw << 8 | stream[pos + i];
+                pos += 1 + width;
+                long value = signed ? Varint.ZigZag(raw) : (long)raw;
+                int take = Math.Min(length, values.Length - n);
+                values.Slice(n, take).Fill(value);
+                n += take;
+                if (take < length)
+                {
+                    _run[..(length - take)].Fill(value);
+                    (_runAt, _runEnd) = (0, length - take);
+                }
+                continue;
+            }
+            if (stream.Length - pos < 2) throw OrcRle.Ended(_read + n, _read + values.Length);
+            length = ((header & 1) << 8 | stream[pos + 1]) + 1;
+            // A run is decoded straight into the values when it fits, else (the last one, partly asked for) into the run buffer.
+            bool partial = length > values.Length - n;
+            Span<long> target = partial ? _run[..length] : values.Slice(n, length);
+            pos = (header >> 6) switch
+            {
+                1 => OrcRle.Direct(stream, pos + 2, OrcRle.Widths[(header >> 1) & 31], target, signed),
+                2 => OrcRle.PatchedBase(stream, pos, OrcRle.Widths[(header >> 1) & 31], target),
+                _ => OrcRle.Delta(stream, pos + 2, (header >> 1) & 31, target, signed),
+            };
+            if (partial)
+            {
+                int take = values.Length - n;
+                target[..take].CopyTo(values[n..]);
+                (_runAt, _runEnd) = (take, length);
+                n += take;
+            }
+            else n += length;
+        }
+        _stream = stream;
+        _pos = pos;
+    }
 }
