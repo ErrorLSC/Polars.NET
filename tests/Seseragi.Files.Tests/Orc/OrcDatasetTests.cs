@@ -300,6 +300,47 @@ public sealed class OrcDatasetTests : IDisposable
     }
 
     [Fact]
+    public void With_threads_to_share_stripes_decode_their_columns_side_by_side_within_the_threads_reading_the_same_rows()
+    {
+        using OrcDataset dataset = OrcDataset.Open(Wide, new OrcDatasetOptions { Schema = WideSchema() });
+        List<string> expected = [.. Source("wide_a"), .. Source("wide_b"), .. Source("wide_c")];
+        using (OrcDatasetReader one = dataset.OpenReader(new OrcReadOptions { MaxDegreeOfParallelism = 1 }))
+        {
+            Assert.Equal(expected, Rows(one));
+            Assert.Equal(0, one.StripesSideBySide);
+            Assert.Equal(1, one.PeakDecoding);
+        }
+        using OrcDatasetReader four = dataset.OpenReader(new OrcReadOptions { MaxDegreeOfParallelism = 4 });
+        Assert.Equal(expected, Rows(four));
+        Assert.Equal(12, four.StripesSideBySide);
+        // Stripes and their columns share the 4 threads, each counted once (and the consumer's own when it reads a stripe).
+        Assert.InRange(four.PeakDecoding, 1, 4 + 1);
+        Assert.InRange(four.PeakHelperDecoding, 0, 4);
+        Assert.InRange(four.PeakThreads, 1, 4 + 1);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void Of_several_damaged_columns_the_first_ones_error_is_reported_whether_they_decode_side_by_side_or_not(int threads)
+    {
+        Node[] types = [new(Struct, [1, 2], ["a", "b"]), new(Dec, Precision: 5, Scale: 2), new(Dec, Precision: 5, Scale: 2)];
+        byte[] file = File(types, 2,
+        [
+            new(1, HandBuiltOrc.Data, Varints(12345, -100000)), new(1, Secondary, Integers(true, 2, 2)),
+            new(2, HandBuiltOrc.Data, Varints(100000, 1)), new(2, Secondary, Integers(true, 2, 2)),
+        ]);
+        string path = Path.Combine(_root, "two.orc");
+        System.IO.File.WriteAllBytes(path, file);
+        using OrcDataset dataset = OrcDataset.Open([new OrcDatasetFile(path)]);
+        using OrcDatasetReader reader = dataset.OpenReader(new OrcReadOptions { MaxDegreeOfParallelism = threads });
+        var e = Assert.Throws<OrcFormatException>(() => Rows(reader));
+        Assert.Contains(path, e.Message);
+        Assert.Contains("ORC column 'a' of stripe 0: value 1 (-100000 × 10^-2) does not fit decimal(5, 2)", e.Message);
+        Assert.Equal(threads > 1 ? 1 : 0, reader.StripesSideBySide);
+    }
+
+    [Fact]
     public void A_damaged_file_fails_naming_it_after_the_rows_of_the_files_before()
     {
         byte[] bytes = System.IO.File.ReadAllBytes(Fixture("wide_b.orc"));

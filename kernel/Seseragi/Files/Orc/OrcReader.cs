@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
@@ -149,14 +150,18 @@ public sealed class OrcReader : IDisposable
     {
         if (!Reads(index)) return null;
         using OrcStripe stripe = await FetchStripeAsync(index, useAsync, ct).ConfigureAwait(false);
-        return Deliver(stripe, wanted, decoding);
+        return Deliver(stripe, wanted, decoding, threads: null, parallel: false);
     }
 
     /// <summary>Reads the bytes of stripe <paramref name="index"/> that the columns decoded need (the I/O of a stripe).</summary>
     internal ValueTask<OrcStripe> FetchStripeAsync(int index, bool useAsync, CancellationToken ct) => _file.ReadStripeAsync(index, c => _needed[c], useAsync, ct);
 
-    /// <summary>The rows of a stripe read the reader delivers (see <see cref="ReadStripeAsync"/>; the decoding of a stripe).</summary>
-    internal RecordBatch? Deliver(OrcStripe stripe, long wanted, OrcDecoding decoding)
+    /// <summary>
+    /// The rows of a stripe read the reader delivers (see <see cref="ReadStripeAsync"/>; the decoding of a stripe): its
+    /// decode counted among the read's <paramref name="threads"/> (none: not counted), its columns side by side when
+    /// <paramref name="parallel"/> (decodes of <paramref name="threads"/>' group).
+    /// </summary>
+    internal RecordBatch? Deliver(OrcStripe stripe, long wanted, OrcDecoding decoding, DecodeThreads? threads, bool parallel)
     {
         long first = _starts[stripe.Index], stripeRows = _file.StripeRows(stripe.Index);
         RowRanges? selected = _options.Rows?.Slice(first, stripeRows);
@@ -164,7 +169,7 @@ public sealed class OrcReader : IDisposable
         if (_filter is null && selected is not null) selected = selected.Take(wanted);
         // Decoded up to the last row selected; without a filter, no further than the rows still wanted.
         long rows = selected?.End ?? (_filter is null ? Math.Min(stripeRows, wanted) : stripeRows);
-        RecordBatch batch = Decode(stripe, decoding, (int)rows, first);
+        RecordBatch batch = Decode(stripe, decoding, (int)rows, first, threads, parallel);
         if (selected is null) return _filter is null ? batch : _filter.Apply(batch);
         ulong[] mask = new ulong[Masks.Words((int)rows)];
         foreach (var (start, count) in selected) Masks.SetRange(mask, (int)start, (int)count);
@@ -172,7 +177,7 @@ public sealed class OrcReader : IDisposable
     }
 
     /// <summary>The first <paramref name="rows"/> rows of a stripe, of the decoded columns (and the row index, numbering from <paramref name="first"/>).</summary>
-    private RecordBatch Decode(OrcStripe stripe, OrcDecoding decoding, int rows, long first)
+    private RecordBatch Decode(OrcStripe stripe, OrcDecoding decoding, int rows, long first, DecodeThreads? threads, bool parallel)
     {
         decoding.Begin(stripe);
         string? index = _options.RowIndexColumn;
@@ -195,7 +200,21 @@ public sealed class OrcReader : IDisposable
                 at = 1;
             }
             _root?.Check(decoding, rows);
-            for (int c = 0; c < _columns.Length; c++) _columns[c].Read(decoding, rows, default, root.Children[at + c]);
+            // This thread works for the read while it decodes (a slot held already when it runs the stripe for the read's window).
+            using WorkBudget.Holding holding = threads?.Work.Hold() ?? default;
+            if (parallel && threads is not null && _columns.Length > 1) DecodeSideBySide(decoding, rows, root, at, threads);
+            else
+            {
+                threads?.DecodeStarts();
+                try
+                {
+                    for (int c = 0; c < _columns.Length; c++) _columns[c].Read(decoding.For(c), rows, default, root.Children[at + c]);
+                }
+                finally
+                {
+                    threads?.DecodeEnds();
+                }
+            }
             root.EndStructs(rows);
             return root.ExportBatch(schema);
         }
@@ -203,6 +222,37 @@ public sealed class OrcReader : IDisposable
         {
             root.Dispose();
         }
+    }
+
+    /// <summary>
+    /// The columns as decodes of the read's group, each into its own builder with its own decoding: run by helpers of
+    /// the pool while the read's threads allow and by this thread (counted once, in its slot), which does the group's
+    /// oldest decodes until its own are done (so nothing waits for a worker of the pool to be free). Every column is done before a failure is
+    /// rethrown (the builders are then let go), the first column's of several, whatever the order they ran in.
+    /// </summary>
+    private void DecodeSideBySide(OrcDecoding decoding, int rows, NativeStructBuilder root, int at, DecodeThreads threads)
+    {
+        var work = new Work[_columns.Length];
+        for (int c = 0; c < work.Length; c++)
+        {
+            OrcColumn column = _columns[c];
+            OrcDecoding own = decoding.For(c);
+            NativeColumnBuilder builder = root.Children[at + c];
+            work[c] = threads.Decodes.Fork(() =>
+            {
+                threads.DecodeStarts();
+                try
+                {
+                    column.Read(own, rows, default, builder);
+                }
+                finally
+                {
+                    threads.DecodeEnds();
+                }
+            });
+        }
+        foreach (Work column in work) threads.Decodes.Drain(column); // the oldest stripes' columns first
+        if (System.Array.Find(work, static w => w.Failure is not null) is { } failed) ExceptionDispatchInfo.Throw(failed.Failure!);
     }
 
     private static Schema Prepend(string name, Schema schema) => new([new Field(name, Int64Type.Default, nullable: false), .. schema.FieldsList], schema.Metadata);

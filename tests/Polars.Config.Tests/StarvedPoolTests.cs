@@ -451,15 +451,21 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "avro dataset reader":
                 using (var writer = AvroDatasetWriter<Row>.Create(At("d"), new AvroDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = AvroDataset.Open(At("d") + "/**/*.avro"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
-            case "orc dataset reader": // stripes of several files decoded side by side
+            case "orc dataset reader": // stripes of several files decoded side by side, their columns side by side
             {
                 string glob = OrcCopies("o");
-                return () => { using var dataset = OrcDataset.Open(glob); using var reader = dataset.OpenReader(new OrcReadOptions { MaxDegreeOfParallelism = 4 }); Assert.Equal(7500, Count(reader.ReadBatches())); };
+                return () =>
+                {
+                    using var dataset = OrcDataset.Open(glob);
+                    using var reader = dataset.OpenReader(new OrcReadOptions { MaxDegreeOfParallelism = 4 });
+                    Assert.Equal(7500, Count(reader.ReadBatches()));
+                    Assert.Equal(75, reader.StripesSideBySide);
+                };
             }
             case "orc dataset reader, one thread":
             {
                 string glob = OrcCopies("o");
-                return () => { using var dataset = OrcDataset.Open(glob); using var reader = dataset.OpenReader(); Assert.Equal(7500, Count(reader.ReadBatches())); };
+                return () => { using var dataset = OrcDataset.Open(glob); using var reader = dataset.OpenReader(new OrcReadOptions { MaxDegreeOfParallelism = 1 }); Assert.Equal(7500, Count(reader.ReadBatches())); };
             }
             // Every file's footer or head read to unite their columns.
             case "parquet dataset united":

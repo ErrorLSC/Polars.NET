@@ -95,6 +95,20 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
 
     private int _stripesRead;
 
+    /// <summary>The stripes of the last read whose columns decoded side by side (for tests).</summary>
+    internal int StripesSideBySide => Volatile.Read(ref _stripesSideBySide);
+
+    private int _stripesSideBySide;
+
+    /// <summary>The most decodes running at once in the last read (stripes decoding their columns in turn, or columns side by side; for tests).</summary>
+    internal int PeakDecoding { get; private set; }
+
+    /// <summary>The most of those decodes running on helpers of the pool at once in the last read (for tests).</summary>
+    internal int PeakHelperDecoding { get; private set; }
+
+    /// <summary>The most threads at work for the last read at once (for tests).</summary>
+    internal int PeakThreads { get; private set; }
+
     /// <summary>The most requests to the store at once in the last read (0 when not bounded; for tests).</summary>
     internal int PeakRequests { get; private set; }
 
@@ -149,12 +163,17 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
     private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
     {
         Volatile.Write(ref _stripesRead, 0);
+        Volatile.Write(ref _stripesSideBySide, 0);
         RequestGate? gate = DatasetLimits.RequestsInFlight(_dataset.Options, Remote) is int requests ? new RequestGate(requests) : null;
         int ahead = DatasetLimits.UnitsAhead(_parallelism, Remote);
+        var threads = new DecodeThreads(_parallelism);
         // Blocking work items only over a store whose reads complete on the thread that makes them (local files, memory):
         // over a remote one a blocked item would hold a worker of the pool while its request's continuation waits for one.
-        var window = new OrderedUnits<FileSlot, Output>(new Units(this, gate),
-            new OrderedUnitsLimits(ahead, ahead * BytesPerUnitAhead, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead)), async: useAsync || Remote, ct);
+        // One budget for the window's items and the columns decoded side by side: a thread that reads a stripe holds its
+        // slot from the read to the batch, the columns it decodes meanwhile not counted again.
+        var window = new OrderedUnits<FileSlot, Output>(new Units(this, gate, threads),
+            new OrderedUnitsLimits(ahead, ahead * BytesPerUnitAhead, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead)),
+            async: useAsync || Remote, ct, helpers: threads.Work);
         try
         {
             long? left = _options.MaxRows;
@@ -192,6 +211,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
         {
             await window.DisposeAsync().ConfigureAwait(false);
             (PeakInFlight, PeakRequests) = (window.Peak, gate?.PeakInside ?? 0);
+            (PeakDecoding, PeakHelperDecoding, PeakThreads) = (threads.PeakDecoding, threads.PeakHelperDecoding, threads.Work.Peak);
         }
     }
 
@@ -368,10 +388,11 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// The dataset's files for the window: opened and planned on the thread pool, their stripes read and decoded there;
-    /// requests (opens, stripe reads) go through one gate, the lower files first.
+    /// The dataset's files for the window: opened and planned on the thread pool, their stripes read and decoded there
+    /// (within the read's <paramref name="threads"/>); requests (opens, stripe reads) go through one gate, the lower
+    /// files first.
     /// </summary>
-    private sealed class Units(OrcDatasetReader owner, RequestGate? gate) : IUnitSource<FileSlot, Output>
+    private sealed class Units(OrcDatasetReader owner, RequestGate? gate, DecodeThreads threads) : IUnitSource<FileSlot, Output>
     {
         private int _nextFile;
 
@@ -459,7 +480,12 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
                 Interlocked.Increment(ref owner._stripesRead);
                 RecordBatch? delivered;
                 decoding = plan.Rent();
-                using (stripe) delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding);
+                // With threads to share, every stripe's columns side by side, stripes side by side too. Measured (stripes of
+                // 0.09 to 64 MB, 4 to 16 threads, the cores used equal): never slower than one column after another, 3–17%
+                // faster on 8 and 16 threads, 2–3.5 times on a file of fewer stripes than threads.
+                bool parallel = threads.Threads > 1;
+                if (parallel) Interlocked.Increment(ref owner._stripesSideBySide);
+                using (stripe) delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel);
                 plan.Return(decoding);
                 decoding = null;
                 if (delivered is not null && owner._shape.Convert(delivered, plan.Converted, plan.FilterAfter, slot.Index) is { } converted) batches.Add(converted);

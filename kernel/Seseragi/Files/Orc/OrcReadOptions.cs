@@ -36,11 +36,12 @@ public sealed record OrcReadOptions
     public string? RowIndexColumn { get; init; }
 
     /// <summary>
-    /// How many stripes an <see cref="OrcDatasetReader"/> reads and decodes at once: 1 (the default) one after the other;
-    /// above 1 (or -1 for one per processor), stripes of the dataset's files side by side on the thread pool, delivered
-    /// in file order. An <see cref="OrcReader"/> (one file) reads one stripe at a time whatever it says.
+    /// How many threads an <see cref="OrcDatasetReader"/> reads and decodes with at once (by default one per processor;
+    /// -1 says the same): above 1, stripes of the dataset's files side by side on the thread pool, each stripe's
+    /// columns side by side too, delivered in file order; 1, one stripe after the other. An <see cref="OrcReader"/> (one
+    /// file) reads one stripe at a time, its columns one after another, whatever it says.
     /// </summary>
-    public int MaxDegreeOfParallelism { get; init; } = 1;
+    public int MaxDegreeOfParallelism { get; init; } = Environment.ProcessorCount;
 
     /// <summary>Added to the numbers in <see cref="RowIndexColumn"/> (a dataset numbers rows across its files).</summary>
     internal long RowIndexOffset { get; init; }

@@ -127,14 +127,16 @@ internal abstract class OrcColumn(int column, string path)
 }
 
 /// <summary>
-/// The state of decoding one stripe: the stripe, the scratch buffers of its columns (native, reused across stripes),
-/// and the zone rules of its timestamps.
+/// The state of decoding one stripe: the stripe, and the scratch buffers and decompressed streams of its columns
+/// (native, reused across stripes). Each column a reader decodes has a decoding of its own (<see cref="For"/>), so that
+/// columns may decode side by side.
 /// </summary>
 internal sealed class OrcDecoding : IDisposable
 {
     private readonly Dictionary<(OrcColumn, int), NativeArray<byte>> _bytes = [];
     private readonly Dictionary<(OrcColumn, int), NativeArray<long>> _longs = [];
     private readonly List<NativeByteBuffer> _streams = [];
+    private readonly List<OrcDecoding> _columns = [];
     private int _streamsUsed;
 
     public OrcStripe Stripe { get; private set; } = null!;
@@ -144,6 +146,18 @@ internal sealed class OrcDecoding : IDisposable
     {
         Stripe = stripe;
         _streamsUsed = 0;
+    }
+
+    /// <summary>
+    /// The decoding of the reader's decoded column <paramref name="column"/> (by its place among them), begun on this
+    /// decoding's stripe; called on the thread that began this one, before the columns' decodes start.
+    /// </summary>
+    public OrcDecoding For(int column)
+    {
+        while (_columns.Count <= column) _columns.Add(new OrcDecoding());
+        OrcDecoding decoding = _columns[column];
+        decoding.Begin(Stripe);
+        return decoding;
     }
 
     /// <summary>A stream of the stripe, decompressed; valid until the next <see cref="Begin"/>.</summary>
@@ -173,9 +187,11 @@ internal sealed class OrcDecoding : IDisposable
         foreach (var buffer in _bytes.Values) buffer.Dispose();
         foreach (var buffer in _longs.Values) buffer.Dispose();
         foreach (var buffer in _streams) buffer.Release();
+        foreach (OrcDecoding column in _columns) column.Dispose();
         _bytes.Clear();
         _longs.Clear();
         _streams.Clear();
+        _columns.Clear();
     }
 }
 
