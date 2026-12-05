@@ -21,8 +21,12 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
 
     private readonly IDisposable? _owned;
 
-    private OrcFile(IRandomAccess source, IDisposable? owned, OrcPostScript postScript, OrcFooter footer, OrcSchema schema)
+    private readonly long _metadataStart;
+    private OrcColumnStatistics[][]? _stripeStatistics;
+
+    private OrcFile(IRandomAccess source, IDisposable? owned, OrcPostScript postScript, OrcFooter footer, OrcSchema schema, long metadataStart)
     {
+        _metadataStart = metadataStart;
         Source = source;
         _owned = owned;
         PostScript = postScript;
@@ -122,6 +126,48 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
     /// <inheritdoc cref="Open(IRandomAccess)"/>
     public static ValueTask<OrcFile> OpenAsync(IRandomAccess source, CancellationToken cancellationToken = default) =>
         OpenCoreAsync(source, null, useAsync: true, cancellationToken);
+
+    /// <summary>Opens data read at offsets, blocking or not (a dataset's files); the caller keeps ownership of the source.</summary>
+    internal static ValueTask<OrcFile> OpenAsync(IRandomAccess source, bool useAsync, CancellationToken ct) => OpenCoreAsync(source, null, useAsync, ct);
+
+    /// <summary>The bytes stripe <paramref name="index"/> takes in the file (its index, data and footer).</summary>
+    internal long StripeBytes(int index)
+    {
+        OrcStripeInfo info = Footer.Stripes[index];
+        return (long)(info.IndexLength + info.DataLength + info.FooterLength);
+    }
+
+    /// <summary>The statistics of the file's columns, by column id (the footer's; empty when its writer wrote none).</summary>
+    internal OrcColumnStatistics[] FileStatistics => Footer.Statistics;
+
+    /// <summary>
+    /// The statistics of each stripe's columns (the metadata section), per stripe, by column id; empty when the writer
+    /// wrote none, or when they do not parse (as ORC Java takes them: the data may still read; nothing is known of the
+    /// stripes). Read when first asked for, then kept. A writer may have written them for fewer stripes or columns than
+    /// the file holds: a reader that uses them checks.
+    /// </summary>
+    internal async ValueTask<OrcColumnStatistics[][]> ReadStripeStatisticsAsync(bool useAsync, CancellationToken ct)
+    {
+        if (Volatile.Read(ref _stripeStatistics) is { } known) return known;
+        OrcColumnStatistics[][] read = [];
+        if (PostScript.MetadataLength > 0)
+        {
+            int length = (int)PostScript.MetadataLength;
+            using var bytes = new NativeByteBuffer(0, pooled: true);
+            await ReadAsync(Source, _metadataStart, bytes, length, useAsync, ct).ConfigureAwait(false);
+            using var decompressed = new NativeByteBuffer(0, pooled: true);
+            ReadOnlySpan<byte> metadata = OrcCodec.Decompress(PostScript.Compression, CompressionBlockSize, bytes.Span[..length], decompressed, "metadata");
+            try
+            {
+                read = OrcProto.StripeStatistics(metadata);
+            }
+            catch (OrcFormatException)
+            {
+                // Messages that do not parse: no statistics (ORC Java's reading), not a file that cannot be read.
+            }
+        }
+        return Interlocked.CompareExchange(ref _stripeStatistics, read, null) ?? read;
+    }
 
     /// <inheritdoc/>
     public void Dispose() => _owned?.Dispose();
@@ -244,7 +290,8 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
         OrcFooter footer = OrcProto.Footer(OrcCodec.Decompress(postScript.Compression, (int)postScript.CompressionBlockSize, footerBytes, decompressed, "footer"));
         OrcSchema schema = OrcSchema.Of(footer.Types);
         CheckStripes(footer, (ulong)length - tailLength);
-        return new OrcFile(source, owned, postScript, footer, schema);
+        if (postScript.MetadataLength > int.MaxValue) throw new OrcFormatException($"The ORC metadata takes {postScript.MetadataLength} bytes: more than 2 GB.");
+        return new OrcFile(source, owned, postScript, footer, schema, footerStart - (long)postScript.MetadataLength);
     }
 
     /// <summary>The postscript ends with <c>ORC</c>; files of Hive 0.11 without it begin with it.</summary>

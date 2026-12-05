@@ -59,7 +59,8 @@ Passing `tests/Seseragi.Files.Tests/TestData/orc` as the corpus directory runs t
 contract is the same with `OrcFormatException`. Three in four take a corpus file (pyarrow's and Apache ORC's examples:
 ORC Java and C++ writers, every codec and encoding, refused versions, encrypted and damaged files), mutate it as above
 (aimed in part at stripes' data and footers and at the file's tail) and read it with random options: columns, row
-limits, the row index, row filters, timestamp units, a stream that cannot seek, consumers that stop early. The fourth
+limits, the row index, row filters, rows selected by number, timestamp units, binaries read as fixed-size binaries and
+longs as times of day, a stream that cannot seek, consumers that stop early; and the stripes' statistics. The fourth
 feeds random bytes to the kernels under the reader: the run-length decoders (bytes, booleans, integers of versions 1
 and 2), the LZO1X decoder and the Protocol Buffers reader (refused with `InvalidDataException`). Saved files end in
 `.orc`.

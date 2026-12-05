@@ -143,6 +143,29 @@ internal static class DatasetFiles
         };
     }
 
+    /// <summary>Opens file <paramref name="index"/> of the store (at the version read before, when one was); errors name the file.</summary>
+    /// <exception cref="FileNotFoundException">The file does not exist.</exception>
+    internal static async ValueTask<IRandomAccess> OpenAsync(IFileStore store, DatasetFile file, FileVersions versions, int index, CancellationToken ct)
+    {
+        try
+        {
+            return versions.Get(index) is { } version ? await store.OpenAsync(version with { Path = file.Path }, ct).ConfigureAwait(false)
+                : file.Size is long size ? await store.OpenAsync(new StoredFile(file.Path, size), ct).ConfigureAwait(false)
+                : await store.OpenAsync(file.Path, ct).ConfigureAwait(false) ?? throw new FileNotFoundException($"'{file.Path}' does not exist.", file.Path);
+        }
+        catch (IOException e) when (Unnamed(e, file.Path))
+        {
+            throw InFile(file.Path, e);
+        }
+    }
+
+    /// <summary>Closes a source a store opened (when it holds something).</summary>
+    internal static async ValueTask CloseAsync(IRandomAccess source)
+    {
+        if (source is IAsyncDisposable asyncDisposable) await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+        else (source as IDisposable)?.Dispose();
+    }
+
     /// <summary>The version an opened source tells (its ETag, when it was written), or null when it tells none.</summary>
     internal static StoredFile? TellsVersion(IRandomAccess source) =>
         source is IStoredSource { Stored: var stored } && (stored.ETag is not null || stored.LastModified is not null) ? stored : null;

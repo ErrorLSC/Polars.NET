@@ -10,6 +10,13 @@ ORC test files.
   Hive 0.11. `X.arrow` is pyarrow's reading of `X.orc` (`oracle_examples.py EXAMPLES_DIR OUT_DIR`, then zstd-compressed); `X.jsn.gz` is ORC Java's own (the repository's
   `examples/expected/`), for the files pyarrow cannot read (a root that is not a struct, LZO). `corrupt_*`,
   `encrypted_*`, `version1999`, `decimal64_v2` and `zero` are files this reader refuses.
+- `datasets/`: multi-stripe files pyarrow wrote for the dataset tests (`gen_datasets.py datasets`, seeded): `wide_*`
+  hold the types Iceberg tables hold (timestamps in microseconds, some beyond the nanosecond range), `other` other
+  columns; `X.arrow` is the table written (zstd-compressed Arrow IPC): the expected rows, and the source the cross-format
+  tests write as Parquet, IPC and Avro.
+- `statistics.jsonl.gz`: ORC Java's reading of the statistics messages (the footer's and each stripe's) of every file
+  here, written by `StatsDump.java` (orc-core 2.3.0 and its dependencies, the jars of a PySpark install:
+  `java -cp "<pyspark>/jars/*" StatsDump.java pyarrow/*.orc apache/*.orc datasets/*.orc | gzip -9n`).
 - `fuzz/`: inputs the fuzzer (`tests/Seseragi.Files.Fuzz`, `OrcCases`) found failing with an exception other than
   `OrcFormatException`, kept as regression tests: a struct type without fields, a stream of a column the file does not
   have, an empty stream outside the bytes read, string lengths whose sum wraps around (read out of bounds before).

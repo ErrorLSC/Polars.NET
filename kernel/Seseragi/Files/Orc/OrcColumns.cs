@@ -38,10 +38,12 @@ internal abstract class OrcColumn(int column, string path)
             OrcTypeKind.Byte => new ByteColumn(column, path),
             OrcTypeKind.Short => new IntegerColumn<short>(column, path),
             OrcTypeKind.Int => new IntegerColumn<int>(column, path),
+            OrcTypeKind.Long when type is Time64Type => new TimeColumn(column, path),
             OrcTypeKind.Long => new IntegerColumn<long>(column, path),
             OrcTypeKind.Date => new IntegerColumn<int>(column, path),
             OrcTypeKind.Float => new FloatColumn<float>(column, path),
             OrcTypeKind.Double => new FloatColumn<double>(column, path),
+            OrcTypeKind.Binary when type is FixedSizeBinaryType f => new BytesColumn(column, path, f.ByteWidth),
             OrcTypeKind.String or OrcTypeKind.Varchar or OrcTypeKind.Char or OrcTypeKind.Binary => new BytesColumn(column, path),
             OrcTypeKind.Timestamp or OrcTypeKind.TimestampInstant => new TimestampColumn(column, path, orc.Kind == OrcTypeKind.TimestampInstant, (TimestampType)type),
             OrcTypeKind.Decimal => new DecimalColumn(column, path, (Decimal128Type)type),
@@ -238,6 +240,26 @@ internal sealed class IntegerColumn<T>(int column, string path) : OrcColumn(colu
     }
 }
 
+/// <summary>LONG read as microseconds of the day (Iceberg's time): each value within a day, else refused.</summary>
+internal sealed class TimeColumn(int column, string path) : OrcColumn(column, path)
+{
+    private const long MicrosPerDay = 86_400_000_000;
+
+    public override void Read(OrcDecoding decoding, int rows, ReadOnlySpan<byte> parent, NativeColumnBuilder builder)
+    {
+        ReadOnlySpan<byte> mask = Mask(decoding, rows, parent, out int valid);
+        var values = (NativeFixedWidthBuilder<long>)builder;
+        Span<long> slots = mask.IsEmpty ? values.AppendSlots(rows) : values.AppendUninitializedSlots(SlotMask.FromBytes(mask));
+        Integers(decoding, OrcStreamKind.Data, slots[..valid], signed: true);
+        for (int i = 0; i < valid; i++)
+        {
+            if ((ulong)slots[i] >= MicrosPerDay)
+                throw Invalid(decoding, $"value {i} ({slots[i]}) is not a time of day in microseconds (0 to 86399999999)");
+        }
+        if (!mask.IsEmpty) MaskExpand.InPlace(slots, valid, SlotMask.FromBytes(mask));
+    }
+}
+
 /// <summary>FLOAT and DOUBLE: IEEE 754 values, little-endian, one per value.</summary>
 internal sealed class FloatColumn<T>(int column, string path) : OrcColumn(column, path) where T : unmanaged
 {
@@ -255,8 +277,12 @@ internal sealed class FloatColumn<T>(int column, string path) : OrcColumn(column
     }
 }
 
-/// <summary>STRING, VARCHAR, CHAR and BINARY: bytes with their lengths (DIRECT), or indices into a dictionary of them (DICTIONARY).</summary>
-internal sealed class BytesColumn(int column, string path) : OrcColumn(column, path)
+/// <summary>
+/// STRING, VARCHAR, CHAR and BINARY: bytes with their lengths (DIRECT), or indices into a dictionary of them
+/// (DICTIONARY). With <paramref name="width"/>, a BINARY read as fixed-size binaries of that width (a value of another
+/// length is refused).
+/// </summary>
+internal sealed class BytesColumn(int column, string path, int width = 0) : OrcColumn(column, path)
 {
     public override void Read(OrcDecoding decoding, int rows, ReadOnlySpan<byte> parent, NativeColumnBuilder builder)
     {
@@ -304,6 +330,11 @@ internal sealed class BytesColumn(int column, string path) : OrcColumn(column, p
                 total += lengths[i];
             }
         }
+        if (width > 0)
+        {
+            Fixed(decoding, rows, mask, blob, starts[..valid], lengths[..valid], (NativeFixedSizeBinaryBuilder)builder);
+            return;
+        }
         if (total > int.MaxValue) throw Invalid(decoding, "its values in one stripe exceed 2 GB");
         Span<int> intStarts = MemoryMarshal.Cast<byte, int>(decoding.Bytes(this, 4, valid * 4)), intLengths = MemoryMarshal.Cast<byte, int>(decoding.Bytes(this, 5, valid * 4));
         for (int i = 0; i < valid; i++)
@@ -312,6 +343,23 @@ internal sealed class BytesColumn(int column, string path) : OrcColumn(column, p
             intLengths[i] = (int)lengths[i];
         }
         ((NativeBinaryBuilder)builder).AppendValues(blob, intStarts[..valid], intLengths[..valid], mask, total);
+    }
+
+    /// <summary>The values (dense, one per set slot of <paramref name="mask"/>) as fixed-size binaries, each of the width.</summary>
+    private void Fixed(OrcDecoding decoding, int rows, ReadOnlySpan<byte> mask, ReadOnlySpan<byte> blob, ReadOnlySpan<long> starts, ReadOnlySpan<long> lengths,
+        NativeFixedSizeBinaryBuilder builder)
+    {
+        for (int i = 0; i < lengths.Length; i++)
+        {
+            if (lengths[i] != width) throw Invalid(decoding, $"value {i} has {lengths[i]} bytes, not the {width} of the fixed-size binary it is read as");
+        }
+        Span<byte> slots = builder.AppendSlots(rows, mask);
+        int next = 0;
+        for (int r = 0; r < rows; r++)
+        {
+            if (!mask.IsEmpty && mask[r] == 0) continue;
+            blob.Slice((int)starts[next++], width).CopyTo(slots.Slice(r * width, width));
+        }
     }
 }
 

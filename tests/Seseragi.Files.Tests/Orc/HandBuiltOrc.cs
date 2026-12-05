@@ -8,12 +8,13 @@ namespace Seseragi.Files.Tests.Orc;
 internal static class HandBuiltOrc
 {
     /// <summary>A type of the tree (ORC <c>Type.Kind</c> numbers), in column id order (preorder).</summary>
-    public sealed record Node(int Kind, int[]? Subtypes = null, string[]? Names = null, int? Precision = null, int? Scale = null);
+    public sealed record Node(int Kind, int[]? Subtypes = null, string[]? Names = null, int? Precision = null, int? Scale = null,
+        (string Key, string Value)[]? Attributes = null);
 
     /// <summary>A stream of the stripe (ORC <c>Stream.Kind</c> numbers: 0 PRESENT, 1 DATA, 2 LENGTH, 3 DICTIONARY_DATA, 5 SECONDARY).</summary>
     public sealed record Part(int Column, int Kind, byte[] Bytes);
 
-    public const int Boolean = 0, Int = 3, Long = 4, Utf8 = 7, List = 10, Map = 11, Struct = 12, Dec = 14;
+    public const int Boolean = 0, Int = 3, Long = 4, Utf8 = 7, Binary = 8, Timestamp = 9, List = 10, Map = 11, Struct = 12, Dec = 14;
     public const int Present = 0, Data = 1, Length = 2, DictionaryData = 3, Secondary = 5;
     public const int DirectV2 = 2, DictionaryV2 = 3;
 
@@ -49,6 +50,8 @@ internal static class HandBuiltOrc
                 .. (t.Names ?? []).SelectMany(n => Message(3, [.. System.Text.Encoding.UTF8.GetBytes(n)])),
                 .. t.Precision is { } p ? Field(5, (ulong)p) : [],
                 .. t.Scale is { } sc ? Field(6, (ulong)sc) : [],
+                .. (t.Attributes ?? []).SelectMany(a => Message(7, [.. Message(1, [.. System.Text.Encoding.UTF8.GetBytes(a.Key)]),
+                    .. Message(2, [.. System.Text.Encoding.UTF8.GetBytes(a.Value)])])),
             ])),
             .. Field(6, (ulong)rows),
             .. Field(8, 0),

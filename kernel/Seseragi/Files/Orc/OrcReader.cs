@@ -3,6 +3,8 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files.IO;
 
 namespace Kaminari.Seseragi.Files.Orc;
@@ -32,6 +34,7 @@ public sealed class OrcReader : IDisposable
     private readonly bool[] _needed;
     private readonly RowFilter? _filter;
     private readonly RootColumn? _root;
+    private readonly long[] _starts; // per stripe, the number of its first row in the file
     private readonly OrcDecoding _decoding = new();
     private bool _disposed;
 
@@ -41,15 +44,21 @@ public sealed class OrcReader : IDisposable
         _file = file;
         _options = options;
         OrcSchema schema = file.OrcSchema;
+        Schema named = options.Names ?? schema.Schema;
+        if (named.FieldsList.Count != schema.Schema.FieldsList.Count)
+            throw new ArgumentException($"The names given hold {named.FieldsList.Count} columns, the ORC file {schema.Schema.FieldsList.Count}.", nameof(options));
         List<Field> fields = [];
         List<int> columns = [];
-        for (int i = 0; i < schema.Schema.FieldsList.Count; i++)
+        for (int i = 0; i < named.FieldsList.Count; i++)
         {
-            Field field = schema.Schema.FieldsList[i];
-            if (options.Types?.TryGetValue(field.Name, out IArrowType? type) == true) field = Retyped(field, type, schema.Types[schema.Columns[i]]);
+            Field field = named.FieldsList[i];
+            if (options.Types?.TryGetValue(field.Name, out IArrowType? type) == true)
+                field = new Field(field.Name, DecodedAs(schema, schema.Columns[i], field.DataType, type), field.IsNullable, field.Metadata);
             fields.Add(field);
             columns.Add(schema.Columns[i]);
         }
+        _starts = new long[file.StripeCount];
+        for (int s = 1; s < _starts.Length; s++) _starts[s] = _starts[s - 1] + file.StripeRows(s - 1);
         var full = new Schema(fields, null);
         Schema selected = options.Columns is null ? full : Select(full, options.Columns);
         string? rowIndex = options.RowIndexColumn;
@@ -117,20 +126,10 @@ public sealed class OrcReader : IDisposable
     private async IAsyncEnumerable<RecordBatch> ReadBatchesCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        long max = _options.MaxRows ?? long.MaxValue, delivered = 0, first = 0;
+        long max = _options.MaxRows ?? long.MaxValue, delivered = 0;
         for (int s = 0; s < _file.StripeCount && delivered < max; s++)
         {
-            long stripeRows = _file.StripeRows(s);
-            if (stripeRows == 0) continue;
-            // Without a filter only the rows still wanted are decoded.
-            int rows = (int)(_filter is null ? Math.Min(stripeRows, max - delivered) : stripeRows);
-            RecordBatch batch;
-            using (OrcStripe stripe = await _file.ReadStripeAsync(s, c => _needed[c], useAsync, ct).ConfigureAwait(false))
-            {
-                batch = Decode(stripe, rows, first);
-            }
-            first += stripeRows;
-            RecordBatch? kept = _filter is null ? batch : _filter.Apply(batch);
+            RecordBatch? kept = await ReadStripeAsync(s, max - delivered, _decoding, useAsync, ct).ConfigureAwait(false);
             if (kept is null) continue;
             if (kept.Length > max - delivered) kept = RowFilter.First(kept, (int)(max - delivered));
             delivered += kept.Length;
@@ -138,16 +137,50 @@ public sealed class OrcReader : IDisposable
         }
     }
 
-    /// <summary>The first <paramref name="rows"/> rows of a stripe, of the decoded columns (and the row index, numbering from <paramref name="first"/>).</summary>
-    private RecordBatch Decode(OrcStripe stripe, int rows, long first)
+    /// <summary>Whether stripe <paramref name="index"/> holds rows to read (rows at all, some of them selected).</summary>
+    internal bool Reads(int index) => _file.StripeRows(index) > 0 && _options.Rows?.Slice(_starts[index], _file.StripeRows(index)).IsEmpty != true;
+
+    /// <summary>
+    /// The rows of stripe <paramref name="index"/> the reader delivers (those selected and kept by the filter); null when
+    /// none. Without a filter, rows are decoded only as far as <paramref name="wanted"/> rows delivered need. Safe on
+    /// several threads at once, each with a <paramref name="decoding"/> of its own (a dataset decodes stripes side by side).
+    /// </summary>
+    internal async ValueTask<RecordBatch?> ReadStripeAsync(int index, long wanted, OrcDecoding decoding, bool useAsync, CancellationToken ct)
     {
-        _decoding.Begin(stripe);
+        if (!Reads(index)) return null;
+        using OrcStripe stripe = await FetchStripeAsync(index, useAsync, ct).ConfigureAwait(false);
+        return Deliver(stripe, wanted, decoding);
+    }
+
+    /// <summary>Reads the bytes of stripe <paramref name="index"/> that the columns decoded need (the I/O of a stripe).</summary>
+    internal ValueTask<OrcStripe> FetchStripeAsync(int index, bool useAsync, CancellationToken ct) => _file.ReadStripeAsync(index, c => _needed[c], useAsync, ct);
+
+    /// <summary>The rows of a stripe read the reader delivers (see <see cref="ReadStripeAsync"/>; the decoding of a stripe).</summary>
+    internal RecordBatch? Deliver(OrcStripe stripe, long wanted, OrcDecoding decoding)
+    {
+        long first = _starts[stripe.Index], stripeRows = _file.StripeRows(stripe.Index);
+        RowRanges? selected = _options.Rows?.Slice(first, stripeRows);
+        if (stripeRows == 0 || selected is { IsEmpty: true }) return null;
+        if (_filter is null && selected is not null) selected = selected.Take(wanted);
+        // Decoded up to the last row selected; without a filter, no further than the rows still wanted.
+        long rows = selected?.End ?? (_filter is null ? Math.Min(stripeRows, wanted) : stripeRows);
+        RecordBatch batch = Decode(stripe, decoding, (int)rows, first);
+        if (selected is null) return _filter is null ? batch : _filter.Apply(batch);
+        ulong[] mask = new ulong[Masks.Words((int)rows)];
+        foreach (var (start, count) in selected) Masks.SetRange(mask, (int)start, (int)count);
+        return _filter is null ? RowFilter.Keep(batch, mask, (int)selected.RowCount) : _filter.Apply(batch, mask, (int)selected.RowCount);
+    }
+
+    /// <summary>The first <paramref name="rows"/> rows of a stripe, of the decoded columns (and the row index, numbering from <paramref name="first"/>).</summary>
+    private RecordBatch Decode(OrcStripe stripe, OrcDecoding decoding, int rows, long first)
+    {
+        decoding.Begin(stripe);
         string? index = _options.RowIndexColumn;
         Schema schema = _batch;
         // No column at all (none selected, or a root without fields): batches of rows without columns.
         if (schema.FieldsList.Count == 0)
         {
-            _root?.Check(_decoding, rows);
+            _root?.Check(decoding, rows);
             return new RecordBatch(schema, [], rows);
         }
         var root = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(schema.FieldsList));
@@ -161,8 +194,8 @@ public sealed class OrcReader : IDisposable
                 for (int i = 0; i < rows; i++) numbers[i] = start + i;
                 at = 1;
             }
-            _root?.Check(_decoding, rows);
-            for (int c = 0; c < _columns.Length; c++) _columns[c].Read(_decoding, rows, default, root.Children[at + c]);
+            _root?.Check(decoding, rows);
+            for (int c = 0; c < _columns.Length; c++) _columns[c].Read(decoding, rows, default, root.Children[at + c]);
             root.EndStructs(rows);
             return root.ExportBatch(schema);
         }
@@ -186,18 +219,29 @@ public sealed class OrcReader : IDisposable
     }
 
     /// <summary>
-    /// A column read as another type: a timestamp in another unit, a decimal of another precision and scale (values
-    /// brought to it exactly, else refused).
+    /// The type column <paramref name="column"/> (of type <paramref name="own"/>) is decoded as, asked for
+    /// <paramref name="wanted"/>: where its values decode straight into that (see <see cref="OrcReadOptions.Types"/>),
+    /// gone through struct fields (by name), list items and map entries; else its own.
     /// </summary>
-    private static Field Retyped(Field field, IArrowType type, OrcType orc)
+    private static IArrowType DecodedAs(OrcSchema schema, int column, IArrowType own, IArrowType wanted)
     {
-        if (type is TimestampType wanted && field.DataType is TimestampType own && (wanted.Timezone is null) == (own.Timezone is null)
-            && orc.Kind is OrcTypeKind.Timestamp or OrcTypeKind.TimestampInstant)
-            return new Field(field.Name, new TimestampType(wanted.Unit, own.Timezone), field.IsNullable, field.Metadata);
-        if (type is Decimal128Type decimals && orc.Kind == OrcTypeKind.Decimal)
-            return new Field(field.Name, decimals, field.IsNullable, field.Metadata);
-        if (type.TypeId == field.DataType.TypeId && type.Equals(field.DataType)) return field;
-        throw new ArgumentException($"The ORC column '{field.Name}' ({orc.Kind}) cannot be read as {type}.");
+        OrcType orc = schema.Types[column];
+        return (orc.Kind, own, wanted) switch
+        {
+            (OrcTypeKind.Timestamp or OrcTypeKind.TimestampInstant, TimestampType o, TimestampType w) when string.IsNullOrEmpty(o.Timezone) == string.IsNullOrEmpty(w.Timezone) =>
+                new TimestampType(w.Unit, string.IsNullOrEmpty(o.Timezone) ? null : w.Timezone),
+            (OrcTypeKind.Decimal, Decimal128Type o, Decimal128Type w) when orc.Precision is null or 0 || w.Scale >= o.Scale && w.Precision - w.Scale >= o.Precision - o.Scale => w,
+            (OrcTypeKind.Binary, BinaryType, FixedSizeBinaryType w) => w,
+            (OrcTypeKind.Long, Int64Type, Time64Type { Unit: TimeUnit.Microsecond } w) => w,
+            (OrcTypeKind.List, ListType o, ListType w) => new ListType(Child(o.ValueField, orc.Subtypes[0], w.ValueDataType)),
+            (OrcTypeKind.Map, MapType o, MapType w) =>
+                new MapType(Child(o.KeyField, orc.Subtypes[0], w.KeyField.DataType), Child(o.ValueField, orc.Subtypes[1], w.ValueField.DataType), o.KeySorted),
+            (OrcTypeKind.Struct, StructType o, StructType w) =>
+                new StructType([.. o.Fields.Select((f, i) => w.GetFieldIndex(f.Name) is int k and >= 0 ? Child(f, orc.Subtypes[i], w.Fields[k].DataType) : f)]),
+            _ => own,
+        };
+
+        Field Child(Field field, int child, IArrowType type) => new(field.Name, DecodedAs(schema, child, field.DataType, type), field.IsNullable, field.Metadata);
     }
 
     /// <summary>Refuses a column whose subtree an encryption variant covers.</summary>

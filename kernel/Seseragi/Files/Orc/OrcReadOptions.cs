@@ -35,19 +35,45 @@ public sealed record OrcReadOptions
     /// </summary>
     public string? RowIndexColumn { get; init; }
 
+    /// <summary>
+    /// How many stripes an <see cref="OrcDatasetReader"/> reads and decodes at once: 1 (the default) one after the other;
+    /// above 1 (or -1 for one per processor), stripes of the dataset's files side by side on the thread pool, delivered
+    /// in file order. An <see cref="OrcReader"/> (one file) reads one stripe at a time whatever it says.
+    /// </summary>
+    public int MaxDegreeOfParallelism { get; init; } = 1;
+
     /// <summary>Added to the numbers in <see cref="RowIndexColumn"/> (a dataset numbers rows across its files).</summary>
     internal long RowIndexOffset { get; init; }
 
     /// <summary>
-    /// The Arrow types columns are read as, by top-level name, where they differ from the file's own mapping: the unit
-    /// of a timestamp (decoded straight into it: seconds, milliseconds and microseconds reach years 1 to 9999; a value
-    /// with a finer fraction is refused). A dataset sets it from its schema.
+    /// The Arrow types columns are read as, by top-level name (struct fields, list items and map entries matched below
+    /// it, struct fields by name): where a value decodes straight into the type, it is read so; elsewhere the file's
+    /// own type is kept (a dataset converts it). Decoded straight: a timestamp into another unit of the same kind (zoned
+    /// or not; seconds, milliseconds and microseconds reach years 1 to 9999; a value with a finer fraction is refused),
+    /// a decimal into one holding every value of its type (a decimal without a precision, Hive 0.11's, into any: values
+    /// brought to it exactly, else refused), a BINARY into a fixed-size binary (a value of another length is refused), a
+    /// LONG into microseconds of the day (Iceberg's time: a value outside a day is refused). A dataset sets it from its schema.
     /// </summary>
     internal IReadOnlyDictionary<string, Apache.Arrow.Types.IArrowType>? Types { get; init; }
+
+    /// <summary>
+    /// The file's columns under other names, as a dataset names them (matched by field id): the file's schema of the
+    /// same shape, its top-level columns and struct fields renamed. <see cref="Columns"/>, <see cref="Types"/> and
+    /// <see cref="Filter"/> then name them so.
+    /// </summary>
+    internal Apache.Arrow.Schema? Names { get; init; }
+
+    /// <summary>
+    /// The rows to read, by their numbers in the file (a dataset's selection of a file's rows); null reads every row.
+    /// Stripes holding none of them are not read.
+    /// </summary>
+    internal Sazanami.Rows.RowRanges? Rows { get; init; }
 
     internal void Validate()
     {
         if (MaxRows is < 0) throw new ArgumentOutOfRangeException(nameof(MaxRows), MaxRows, "The row limit is negative.");
         if (RowIndexColumn is "") throw new ArgumentException("The row index column needs a name.", nameof(RowIndexColumn));
+        if (MaxDegreeOfParallelism is 0 or < -1)
+            throw new ArgumentOutOfRangeException(nameof(MaxDegreeOfParallelism), MaxDegreeOfParallelism, "MaxDegreeOfParallelism must be positive or -1 (one per processor).");
     }
 }

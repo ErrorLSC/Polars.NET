@@ -569,6 +569,18 @@ a struct reads as one column, `value`; no column selected gives batches of rows 
 metadata, an `iceberg.id` also the field id (`PARQUET:field_id`). Encrypted columns (ORC column encryption) are refused,
 naming the key and the mask: there are no keys here, and the masked copy is not the data; the other columns read.
 
+**Datasets** (`OrcDataset`, `OrcDatasetOptions`, `OrcDatasetFile`, `OrcDatasetReader`): the reading Iceberg tables
+need, shaped like the other formats' datasets. Files named, directories, globs or a list of files known beforehand
+(each with its partition values, the rows it reads by number, the defaults of the columns it lacks, the rows it leaves
+out by key); the columns the first file's, every file's united by name, or given. Files' columns match the dataset's
+by name or by Iceberg field id (`iceberg.id`; files without ids through a name mapping) and are read straight in the
+dataset's types where their values decode into them (a timestamp's unit, a decimal of no fewer digits, a BINARY as a
+fixed-size binary, a LONG as a time of day in microseconds: a value that does not fit is refused, naming the file and
+the column), else converted by the datasets' lossless widenings. A stripe is the unit: stripes holding none of a
+file's selected rows are not read; with `MaxDegreeOfParallelism`, stripes of several files are read and decoded side
+by side, delivered in file order. Row index across files, file row index, file path and partition columns, filters
+(their conjuncts over partition columns decide the files read) as the other datasets give them.
+
 ## JSON
 
 **Reading** (`JsonReader`, `JsonReadOptions`): `Format` is `Lines` (the default: one JSON object per line, as Polars'
@@ -1015,10 +1027,11 @@ written synchronously on completion.
 | `Orc/OrcCodec.cs` | Compressed streams: 3-byte chunk headers (length, original flag), each chunk decompressed with Sazanami's codecs (raw DEFLATE, Snappy, LZO1X, LZ4, Zstandard) into native scratch. |
 | `Orc/OrcRle.cs` | Integer run-length versions 1 and 2 (short repeat, direct, patched base, delta; MSB-first bit unpacking), byte runs and boolean runs (PRESENT, booleans). |
 | `Orc/OrcSchema.cs` | The type tree (column ids in preorder) to an Arrow schema: unions as structs of a tag and members, a non-struct root as `value`, a struct without fields as nulls, attributes as field metadata; versions read and refused. |
-| `Orc/OrcFile.cs` | Opening: the postscript and footer (any source: path, memory, seekable or not), the stripes' byte ranges for the columns read (one range per stripe, decompressed only for those columns). |
+| `Orc/OrcFile.cs` | Opening: the postscript and footer (any source: path, memory, seekable or not), the stripes' byte ranges for the columns read (one range per stripe, decompressed only for those columns); the columns' statistics (the footer's, each stripe's from the metadata section when first asked for: messages that do not parse as none, as ORC Java takes them). |
 | `Orc/OrcStripe.cs` | A stripe's streams by (column, kind), checked against the stripe and the file's columns; encodings checked (unknown ones and dictionaries of non-strings refused). |
 | `Orc/OrcColumns.cs` | Column decoders appending to native builders: integers, floats, booleans, strings (direct and dictionary; each length checked against the bytes left), binary, decimals (64- and 128-bit, refused when they do not fit), dates, timestamps (writer zone, nanoseconds, any unit asked), lists, maps, structs, unions. |
-| `Orc/OrcReader.cs`, `OrcReadOptions.cs` | Batches per stripe: column selection, row limit, row index column, row filter (Sazanami's `RowFilter`), timestamp units by name; synchronous and asynchronous (`DualMode`). |
+| `Orc/OrcReader.cs`, `OrcReadOptions.cs` | Batches per stripe: column selection, row limit, row index column, row filter (Sazanami's `RowFilter`); synchronous and asynchronous (`DualMode`). For datasets: columns under the dataset's names, types decoded straight (nested ones too), rows selected by number, a stripe read and decoded apart on any thread. |
+| `Orc/Datasets/` | `OrcDataset` (files, columns, partitions), `OrcDatasetReader` (the window over files' stripes; a plan per file), `OrcDatasetOptions` (field matching, name mapping), `OrcDatasetFile`. |
 
 In Sazanami (generic, reusable by other formats):
 
@@ -1221,7 +1234,11 @@ what its predicate cannot match, and gives the rows of one thread on several). S
   `gen_corpus.py` for pyarrow-written files, `oracle_examples.py` for the Apache ORC examples), LZO files and a
   non-struct root against ORC Java's JSON dump, refusals (versions, encryption, damage), timestamp units, options;
   `OrcDamageTests` builds files by hand (`HandBuiltOrc`) for damage no writer produces; fuzz findings kept under
-  `TestData/orc/fuzz`. The whole examples corpus is opt-in (`SESERAGI_ORC_CORPUS`). Shared pieces:
+  `TestData/orc/fuzz`. Datasets: `OrcDatasetTests` (`TestData/orc/datasets`, `gen_datasets.py`: multi-stripe files
+  pyarrow wrote, and Apache ORC's Iceberg-written example), `OrcCrossFormatTests` (the same tables as Parquet, IPC and
+  Avro datasets: one schema, the same rows, filtered alike), `OrcReadHookTests`; statistics against ORC Java's
+  (`OrcStatisticsTests`, `TestData/orc/statistics.jsonl.gz` from `StatsDump.java`, orc-core 2.3.0) and against the
+  values the stripes hold. The whole examples corpus is opt-in (`SESERAGI_ORC_CORPUS`). Shared pieces:
   `tests/Sazanami.Tests` (`VarintTests`, `ProtobufReaderTests`, `BitUnpackingMsbTests`, `LzoBlockTests` against
   liblzo2's blocks).
 * Fuzzing (by hand): `tests/Seseragi.Files.Fuzz` (`README.md` there: contract, guard pages, how to run it capped).

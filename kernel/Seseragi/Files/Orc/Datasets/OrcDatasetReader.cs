@@ -1,0 +1,477 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Network;
+using Kaminari.Sazanami.Rows;
+using Kaminari.Seseragi.Files.IO;
+
+namespace Kaminari.Seseragi.Files.Orc;
+
+/// <summary>
+/// Reads a dataset's files in order, each as <see cref="OrcReader"/> reads a file, into batches of one schema (a batch
+/// per stripe: batches never span files): the stripes of several files read and decoded side by side ahead of the
+/// consumer (<see cref="OrcReadOptions.MaxDegreeOfParallelism"/> threads; -1: one per processor), files opened ahead
+/// (<see cref="DatasetOptions.MaxFilesInFlight"/>), requests to a remote store bounded apart
+/// (<see cref="DatasetOptions.MaxRequestsInFlight"/>, those of the files read first let in first).
+/// </summary>
+/// <remarks>
+/// <list type="bullet">
+/// <item><see cref="OrcReadOptions.Columns"/> names the dataset's columns (all of them when null): columns from files
+/// and partition columns. Batches hold the columns from files in the dataset's order (a partition column of the same
+/// name in its place, holding the path's value), then the other partition columns, then the file path.</item>
+/// <item>A file's column is read straight in the dataset's type where its values decode into it (see
+/// <see cref="OrcReader"/>: a timestamp's unit, a wider decimal, a BINARY as a fixed-size binary, a LONG as a time of
+/// day in microseconds); else it converts to the dataset's type by a lossless widening (integers into wider ones and
+/// floats, floats into doubles, strings and binaries into views and the other, decimals of no fewer digits, struct
+/// fields matched by name — those the file has beyond the dataset's left out —, the elements of lists and maps); by
+/// an approximating conversion only with <see cref="DatasetOptions.AllowLossyCasts"/>; else the read fails naming the
+/// file and the column. A column or struct field a file lacks is an error, or nulls with
+/// <see cref="DatasetOptions.AllowMissingColumns"/> (always when united by name), or its default
+/// (<see cref="DatasetOptions.Defaults"/>, <see cref="DatasetFile.Defaults"/>).</item>
+/// <item><see cref="OrcReadOptions.Filter"/>: its conjuncts over partition columns only decide which files are read
+/// (exactly, on the files' partition values: the others are not opened); with <see cref="OrcReadOptions.FilterRows"/>
+/// the others filter the rows of every file read as they are decoded, partition columns replaced by the file's values.</item>
+/// <item><see cref="OrcDatasetFile.Rows"/> selects a file's rows by number: stripes holding none of them are not read.</item>
+/// <item><see cref="OrcReadOptions.RowIndexColumn"/> numbers the rows across the files, in the order listed, as if they
+/// were one (the numbers of each file follow the previous files' rows, those of files left out included: their footers
+/// are read): the first column.</item>
+/// <item><see cref="OrcReadOptions.MaxRows"/> counts the rows delivered across the files.</item>
+/// <item><see cref="DatasetOptions.FileRowIndexColumn"/> numbers each file's rows from 0 (before filters): the last
+/// column; conjuncts over it alone select the rows decoded; files left out are not read for it.</item>
+/// </list>
+/// Errors in a file name it.
+/// </remarks>
+public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
+{
+    /// <summary>The stripe bytes in flight per unit ahead (a stripe's compressed size counts; one larger still starts when taken next).</summary>
+    internal const long BytesPerUnitAhead = 16L << 20;
+
+    private readonly OrcDataset _dataset;
+    private readonly OrcReadOptions _options;
+    private readonly int _parallelism;
+    private readonly DatasetShape _shape; // the columns, the filter's split, partition values, defaults and the file path added
+    private readonly bool[] _read;        // the files a filter over partition columns leaves
+    private readonly bool _indexed;       // a row index is asked: files left out are counted
+    private int _filteredAfter;
+
+    internal OrcDatasetReader(OrcDataset dataset, OrcReadOptions options)
+    {
+        options.Validate();
+        _parallelism = options.MaxDegreeOfParallelism == -1 ? Environment.ProcessorCount : options.MaxDegreeOfParallelism;
+        if (options.Filter is { } given) options = options with { Filter = FilterShapes.normalize(given) };
+        _dataset = dataset;
+        _options = options;
+        _indexed = options.RowIndexColumn is not null;
+        _shape = new DatasetShape(dataset.Options, dataset.Partitions, dataset.PartitionField, dataset.FileSchema, dataset.Files,
+            options.Columns, null, options.Filter, options.FilterRows, options.RowIndexColumn, views: true,
+            PathOf, static (message, inner) => new OrcFormatException(message, inner), exclusions: true);
+        _read = _shape.Read;
+        Schema = _shape.Output;
+        FiltersExactly = _shape.FiltersExactly;
+    }
+
+    /// <summary>The schema of the batches: the row index if asked, the columns read (nullable), the file path if asked.</summary>
+    public Schema Schema { get; }
+
+    /// <summary>
+    /// Whether, with <see cref="OrcReadOptions.FilterRows"/>, the batches hold exactly the rows the filter keeps: when the
+    /// filter lowers exactly over the dataset's types and its conjuncts over partition columns are decided exactly
+    /// (files whose own filtering is not exact are filtered again after their columns convert).
+    /// </summary>
+    public bool FiltersExactly { get; }
+
+    /// <summary>The files a filter over partition columns leaves (for tests).</summary>
+    internal IReadOnlyList<bool> FilesRead => _read;
+
+    /// <summary>The files whose rows the dataset filtered after converting them (for tests).</summary>
+    internal int FilesFilteredAfter => Volatile.Read(ref _filteredAfter);
+
+    /// <summary>The stripes read in the last read (for tests).</summary>
+    internal int StripesRead => Volatile.Read(ref _stripesRead);
+
+    private int _stripesRead;
+
+    /// <summary>The most requests to the store at once in the last read (0 when not bounded; for tests).</summary>
+    internal int PeakRequests { get; private set; }
+
+    /// <summary>The most bytes and units read ahead at once, and files open at once, in the last read (for tests).</summary>
+    internal (long Bytes, int Units, int Files) PeakInFlight { get; private set; }
+
+    /// <summary>Reads the batches, in file order.</summary>
+    /// <exception cref="OrcFormatException">
+    /// A file is damaged, is not an ORC file this reader reads, lacks a column read, holds a column of a type that does
+    /// not convert to the dataset's, or a value beyond the range of the dataset's type (the message names the file). It
+    /// surfaces after the rows of the files before it.
+    /// </exception>
+    /// <exception cref="FileNotFoundException">A file named does not exist.</exception>
+    public IEnumerable<RecordBatch> ReadBatches()
+    {
+        IAsyncEnumerator<RecordBatch> batches = ReadCoreAsync(useAsync: false, default).GetAsyncEnumerator();
+        try
+        {
+            while (DualMode.Sync(batches.MoveNextAsync())) yield return batches.Current;
+        }
+        finally
+        {
+            DualMode.Sync(Done(batches.DisposeAsync()));
+        }
+
+        static async ValueTask<bool> Done(ValueTask disposing)
+        {
+            await disposing.ConfigureAwait(false);
+            return true;
+        }
+    }
+
+    /// <inheritdoc cref="ReadBatches"/>
+    public IAsyncEnumerable<RecordBatch> ReadBatchesAsync(CancellationToken cancellationToken = default) => ReadCoreAsync(useAsync: true, cancellationToken);
+
+    /// <summary>Reads the batches as an Arrow stream (each batch disposed when the next is read).</summary>
+    public Apache.Arrow.Ipc.IArrowArrayStream ReadArrowStream() => new Ipc.IpcReader.OwningBatchStream(Schema, ReadBatches());
+
+    /// <summary>Nothing is held between reads.</summary>
+    public void Dispose() { }
+
+    /// <inheritdoc/>
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+    private string PathOf(int file) => _dataset.Files[file].Path;
+
+    private bool Remote => DatasetLimits.Remote(_dataset.Store);
+
+    /// <summary>Whether file <paramref name="index"/> is read: its rows delivered, or (a row index asked) its rows counted.</summary>
+    private bool Needed(int index) => _read[index] || _indexed;
+
+    private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
+    {
+        Volatile.Write(ref _stripesRead, 0);
+        RequestGate? gate = DatasetLimits.RequestsInFlight(_dataset.Options, Remote) is int requests ? new RequestGate(requests) : null;
+        int ahead = DatasetLimits.UnitsAhead(_parallelism, Remote);
+        // Blocking work items only over a store whose reads complete on the thread that makes them (local files, memory):
+        // over a remote one a blocked item would hold a worker of the pool while its request's continuation waits for one.
+        var window = new OrderedUnits<FileSlot, Output>(new Units(this, gate),
+            new OrderedUnitsLimits(ahead, ahead * BytesPerUnitAhead, DatasetLimits.FilesInFlight(_dataset.Options, Remote, ahead)), async: useAsync || Remote, ct);
+        try
+        {
+            long? left = _options.MaxRows;
+            int file = -1;
+            long fileRows = 0; // the rows of the file read
+            long before = 0;   // the rows of the files before it (row index)
+            while (left != 0 && await window.NextAsync().ConfigureAwait(false) is { } taken)
+            {
+                try
+                {
+                    if (taken.File != file)
+                    {
+                        before += fileRows;
+                        (file, fileRows) = (taken.File, taken.FileRows);
+                    }
+                    if (taken.Failure is { } failure) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+                    for (int k = 0; k < taken.Batches.Count && left != 0; k++)
+                    {
+                        RecordBatch? batch = taken.Batches[k];
+                        taken.Batches[k] = null;
+                        if (batch is null) continue;
+                        // Numbered by the file's own numbers; across the files, after the rows of the files before.
+                        batch = _shape.Number(batch, 0, before, taken.Plan!.FilterAfter);
+                        if (batch is null) continue;
+                        yield return _shape.Cut(batch, ref left, null);
+                    }
+                }
+                finally
+                {
+                    taken.Dispose();
+                }
+            }
+        }
+        finally
+        {
+            await window.DisposeAsync().ConfigureAwait(false);
+            (PeakInFlight, PeakRequests) = (window.Peak, gate?.PeakInside ?? 0);
+        }
+    }
+
+    // ---- one file -------------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// How a file is read: its reader (its columns under the dataset's names, the rows it selects, the file filter) and
+    /// how the reader's batches become the dataset's; decoding contexts pooled for the threads that decode its stripes.
+    /// </summary>
+    private sealed class FilePlan(OrcReader reader, DatasetShape.Converted converted, bool filterAfter) : IDisposable
+    {
+        private readonly ConcurrentBag<OrcDecoding> _decodings = [];
+
+        public OrcReader Reader => reader;
+
+        public DatasetShape.Converted Converted => converted;
+
+        /// <summary>Whether the dataset filters the file's rows after converting them.</summary>
+        public bool FilterAfter => filterAfter;
+
+        public OrcDecoding Rent() => _decodings.TryTake(out OrcDecoding? decoding) ? decoding : new OrcDecoding();
+
+        public void Return(OrcDecoding decoding) => _decodings.Add(decoding);
+
+        public void Dispose()
+        {
+            reader.Dispose();
+            while (_decodings.TryTake(out OrcDecoding? decoding)) decoding.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// The plan of file <paramref name="index"/>: the rows it reads (those it selects, <see cref="OrcDatasetFile.Rows"/>,
+    /// and those the conjuncts over the file row index keep), its columns read straight in the dataset's types where
+    /// their values decode into them.
+    /// </summary>
+    private FilePlan Plan(OrcFile file, int index)
+    {
+        string path = PathOf(index);
+        Schema named = Renamed(file.Schema, path);
+        Dictionary<string, Field> has = new(StringComparer.Ordinal);
+        foreach (Field field in named.FieldsList) has.TryAdd(field.Name, field);
+        Dictionary<string, IArrowType> types = new(StringComparer.Ordinal);
+        foreach (Field field in _dataset.FileSchema.FieldsList)
+        {
+            if (has.ContainsKey(field.Name)) types[field.Name] = field.DataType;
+        }
+
+        RowRanges? keep = _dataset.Files[index].Rows;
+        bool positionsSelected = false;
+        if (_shape.PositionRows(file.RowCount, out bool exact) is { } positions)
+        {
+            keep = keep is null ? positions : keep.Intersect(positions);
+            positionsSelected = exact;
+        }
+        DatasetShape.FileColumns columns = _shape.ColumnsOf(has, path, index);
+        var (fileFilter, complete) = _shape.FileFilter(index, columns.Missing, columns.Dropped, has, positionsSelected);
+        // Files leaving rows out by key are filtered after converting, their keys read with them.
+        bool after = FiltersExactly && _shape.FiltersAfter && !complete || _shape.Excludes(index);
+        OrcReader reader = Open(after);
+        if (FiltersExactly && _shape.FiltersAfter && !after && !reader.FiltersExactly)
+        {
+            // The file's filtering is not exact: decode what the dataset's filter needs, and filter after.
+            reader.Dispose();
+            after = true;
+            reader = Open(after);
+        }
+        try
+        {
+            DatasetShape.Converted converted = _shape.Conversions(reader.Schema, after, path, index);
+            if (after) Interlocked.Increment(ref _filteredAfter);
+            return new FilePlan(reader, converted, after);
+        }
+        catch
+        {
+            reader.Dispose();
+            throw;
+        }
+
+        OrcReader Open(bool after)
+        {
+            bool filtering = _options.FilterRows && fileFilter is not null;
+            try
+            {
+                return file.OpenReader(new OrcReadOptions
+                {
+                    Names = named,
+                    Types = types,
+                    Columns = [.. columns.Lists[after ? 1 : 0].Columns.Where(has.ContainsKey)],
+                    Rows = keep,
+                    RowIndexColumn = _shape.NumbersColumn,
+                    Filter = filtering ? fileFilter : null,
+                    FilterRows = filtering,
+                });
+            }
+            catch (ArgumentException e)
+            {
+                throw new OrcFormatException($"{path}: {e.Message}", e);
+            }
+        }
+    }
+
+    /// <summary>A file's columns under the dataset's names: matched by id, ignoring case, or as they are.</summary>
+    private Schema Renamed(Schema file, string path)
+    {
+        if (_dataset.Ids is { } ids)
+        {
+            return ids.Rename(file)
+                ?? throw new OrcFormatException($"{path}: the file has no field ids to match the schema's by: give the table's name mapping (OrcDatasetOptions.NameMapping).");
+        }
+        if (_dataset.Options.CaseInsensitiveNames)
+            return ArrowNames.Respell(file, _dataset.FileSchema.FieldsList,
+                (level, first, second, target) => new OrcFormatException(DatasetFiles.TwiceMessage(path, level, first, second, target)));
+        return file;
+    }
+
+    /// <summary>
+    /// What a unit (a stripe) gives the consumer: its batch (the dataset's, not yet numbered across the files), the rows
+    /// of its file, or its failure (delivered when the consumer reaches it).
+    /// </summary>
+    private sealed class Output(int file, FilePlan? plan, List<RecordBatch?> batches, long fileRows, Exception? failure = null) : IDisposable
+    {
+        public int File => file;
+
+        public FilePlan? Plan => plan;
+
+        public List<RecordBatch?> Batches => batches;
+
+        /// <summary>The rows of the file (the numbers of the files after it follow them).</summary>
+        public long FileRows => fileRows;
+
+        public Exception? Failure => failure;
+
+        public void Dispose()
+        {
+            foreach (RecordBatch? batch in batches) batch?.Dispose();
+            batches.Clear();
+        }
+    }
+
+    // ---- the window -----------------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// A file the window reads: its source, footer, plan, and the stripes it reads (all known from the footer). A file
+    /// only counted (left out while a row index is asked) has no stripe.
+    /// </summary>
+    private sealed class FileSlot(OrcDatasetReader owner, int index, IRandomAccess? source, OrcFile? file, FilePlan? plan, int[] stripes, long rows)
+        : UnitGroup(index)
+    {
+        public FilePlan? Plan => plan;
+
+        /// <summary>The stripes read, by their numbers in the file.</summary>
+        public int[] Stripes => stripes;
+
+        /// <summary>The rows of the file.</summary>
+        public long Rows => rows;
+
+        public override (int Found, bool Over) Progress => (stripes.Length, true);
+
+        public override long UnitBytes(int unit) => Math.Max(1, file!.StripeBytes(stripes[unit]));
+
+        public override long UnitRows(int unit) => file!.StripeRows(stripes[unit]);
+
+        protected override void Free()
+        {
+            plan?.Dispose();
+            file?.Dispose();
+            if (source is not null)
+            {
+                owner._dataset.Versions.Note(Index, source); // the version read (a store learns it reading)
+                DatasetFiles.CloseAsync(source).AsTask().GetAwaiter().GetResult();
+            }
+        }
+    }
+
+    /// <summary>
+    /// The dataset's files for the window: opened and planned on the thread pool, their stripes read and decoded there;
+    /// requests (opens, stripe reads) go through one gate, the lower files first.
+    /// </summary>
+    private sealed class Units(OrcDatasetReader owner, RequestGate? gate) : IUnitSource<FileSlot, Output>
+    {
+        private int _nextFile;
+
+        public bool GroupsLeft
+        {
+            get
+            {
+                while (_nextFile < owner._dataset.Files.Count && !owner.Needed(_nextFile)) _nextFile++;
+                return _nextFile < owner._dataset.Files.Count;
+            }
+        }
+
+        /// <summary>The next file to read, past those a filter over partition columns leaves out.</summary>
+        public int? NextGroup()
+        {
+            for (; _nextFile < owner._dataset.Files.Count; _nextFile++)
+            {
+                if (owner.Needed(_nextFile)) return _nextFile++;
+            }
+            return null;
+        }
+
+        public ValueTask<FileSlot> Plan(int index, bool async, CancellationToken token)
+        {
+            // Blocking, the open's place is asked for as it runs; asynchronously here, in file order (the gate lets
+            // waiting requests in by order).
+            if (!async) return OpenAsync(index, gate?.EnterAsync(index, async: false, token) ?? default, async: false, token);
+            ValueTask<RequestGate.Lease> entering = gate is null ? default : gate.EnterAsync(index, token);
+            return new ValueTask<FileSlot>(Task.Run(() => OpenAsync(index, entering, async: true, token).AsTask(), CancellationToken.None));
+        }
+
+        private async ValueTask<FileSlot> OpenAsync(int index, ValueTask<RequestGate.Lease> entering, bool async, CancellationToken token)
+        {
+            IRandomAccess? source = null;
+            OrcFile? file = null;
+            try
+            {
+                OrcDatasetFile listed = owner._dataset.Files[index];
+                using (RequestGate.Lease lease = await entering.ConfigureAwait(false))
+                {
+                    source = await DatasetFiles.OpenAsync(owner._dataset.Store, listed, owner._dataset.Versions, index, token).ConfigureAwait(false);
+                    file = await OrcDataset.Named(listed.Path, OrcFile.OpenAsync(source, async, token)).ConfigureAwait(false);
+                }
+                if (!owner._read[index])
+                {
+                    // Only counted, for the row index.
+                    long rows = file.RowCount;
+                    file.Dispose();
+                    owner._dataset.Versions.Note(index, source);
+                    await DatasetFiles.CloseAsync(source).ConfigureAwait(false);
+                    return new FileSlot(owner, index, null, null, null, [], rows);
+                }
+                FilePlan plan = owner.Plan(file, index);
+                int[] stripes = [.. Enumerable.Range(0, file.StripeCount).Where(plan.Reader.Reads)];
+                return new FileSlot(owner, index, source, file, plan, stripes, file.RowCount);
+            }
+            catch
+            {
+                file?.Dispose();
+                if (source is not null) await DatasetFiles.CloseAsync(source).ConfigureAwait(false);
+                throw;
+            }
+        }
+
+        public ValueTask<Output> Start(FileSlot slot, int unit, bool last, bool async, CancellationToken token) =>
+            async ? new ValueTask<Output>(Task.Run(() => ReadAsync(slot, unit, async: true, token).AsTask(), token))
+                : ValueTask.FromResult(DualMode.Sync(ReadAsync(slot, unit, async: false, token)));
+
+        public Output Empty(FileSlot slot) => new(slot.Index, slot.Plan, [], slot.Rows);
+
+        public bool Keeps(Output output) => false;
+
+        /// <summary>Reads and decodes a stripe into the dataset's batch; its errors name the file (and come as the unit's failure).</summary>
+        private async ValueTask<Output> ReadAsync(FileSlot slot, int unit, bool async, CancellationToken token)
+        {
+            FilePlan plan = slot.Plan!;
+            string path = owner.PathOf(slot.Index);
+            List<RecordBatch?> batches = [];
+            OrcDecoding? decoding = null;
+            try
+            {
+                OrcStripe stripe;
+                using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(slot.Index, async, token).ConfigureAwait(false))
+                    stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token)).ConfigureAwait(false);
+                Interlocked.Increment(ref owner._stripesRead);
+                RecordBatch? delivered;
+                decoding = plan.Rent();
+                using (stripe) delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding);
+                plan.Return(decoding);
+                decoding = null;
+                if (delivered is not null && owner._shape.Convert(delivered, plan.Converted, plan.FilterAfter, slot.Index) is { } converted) batches.Add(converted);
+                return new Output(slot.Index, plan, batches, slot.Rows);
+            }
+            catch (Exception e)
+            {
+                decoding?.Dispose(); // its scratch may be half written
+                foreach (RecordBatch? batch in batches) batch?.Dispose();
+                Exception named = e is OrcFormatException f ? OrcDataset.InFile(path, f) : e;
+                return new Output(slot.Index, plan, [], slot.Rows, named);
+            }
+        }
+    }
+}

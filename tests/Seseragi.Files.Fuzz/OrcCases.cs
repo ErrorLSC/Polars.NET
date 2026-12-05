@@ -80,10 +80,14 @@ internal sealed class OrcCases(IReadOnlyList<string> corpus) : IFuzzCases
                 _ => null,
             };
             using OrcFile file = stream is null ? OrcFile.Open(bytes) : OrcFile.Open(stream);
+            // The stripes' statistics (damaged ones read as none).
+            if (random.Next(3) == 0) _ = file.ReadStripeStatisticsAsync(useAsync: false, default).AsTask().GetAwaiter().GetResult();
             var options = new OrcReadOptions
             {
                 MaxRows = random.Next(6) == 0 ? random.Next(0, 3000) : null,
                 RowIndexColumn = random.Next(4) == 0 ? "__fuzz_row" : null,
+                // Rows selected by number (a dataset's selection): stripes holding none not read.
+                Rows = random.Next(4) == 0 ? Kaminari.Sazanami.Rows.RowRanges.Of([(random.Next(0, 3000), random.Next(0, 500)), (random.Next(3000, 6000), random.Next(0, 50))]) : null,
             };
             Schema schema = file.Schema;
             string[] names = [.. schema.FieldsList.Select(f => f.Name).Distinct()];
@@ -96,8 +100,16 @@ internal sealed class OrcCases(IReadOnlyList<string> corpus) : IFuzzCases
                 foreach (Field f in schema.FieldsList)
                 {
                     // Names a damaged file gives several columns are left alone (the hook goes by name).
-                    if (f.DataType is TimestampType t && schema.FieldsList.Count(g => g.Name == f.Name) == 1)
-                        types[f.Name] = new TimestampType((TimeUnit)random.Next(4), t.Timezone);
+                    if (schema.FieldsList.Count(g => g.Name == f.Name) != 1) continue;
+                    // Timestamps in another unit; binaries as fixed-size ones, longs as times of day (values that do not fit refused).
+                    IArrowType? type = f.DataType switch
+                    {
+                        TimestampType t => new TimestampType((TimeUnit)random.Next(4), t.Timezone),
+                        BinaryType => new FixedSizeBinaryType(random.Next(1, 20)),
+                        Int64Type => new Time64Type(TimeUnit.Microsecond),
+                        _ => null,
+                    };
+                    if (type is not null) types[f.Name] = type;
                 }
                 options = options with { Types = types };
             }

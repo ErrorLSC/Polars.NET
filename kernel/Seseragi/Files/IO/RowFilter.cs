@@ -101,6 +101,44 @@ internal sealed class RowFilter
         return Take(batch, mask!, count);
     }
 
+    /// <summary>
+    /// The rows of <paramref name="batch"/> (of the decoded columns, disposed here) that <paramref name="rows"/> holds
+    /// (<see cref="Masks"/> layout, <paramref name="count"/> of them) and the filter keeps, of the selected columns, in
+    /// one copy; null when none is kept.
+    /// </summary>
+    public RecordBatch? Apply(RecordBatch batch, ulong[] rows, int count)
+    {
+        int length = batch.Length;
+        if (count > 0 && _program is not null)
+        {
+            var mask = new ulong[Masks.Words(length)];
+            try
+            {
+                IArrowArray[] arguments = [.. _arguments.Select(a => Argument(batch.Column(a.Column), a.Fields))];
+                _program.Evaluate(arguments, length, mask);
+            }
+            catch
+            {
+                batch.Dispose();
+                throw;
+            }
+            Masks.And(mask, rows);
+            (rows, count) = (mask, Masks.Count(mask));
+        }
+        if (count == 0)
+        {
+            batch.Dispose();
+            return null;
+        }
+        return count == length ? Select(batch) : Take(batch, rows, count);
+    }
+
+    /// <summary>
+    /// The rows of <paramref name="batch"/> (disposed here) that <paramref name="rows"/> holds (<see cref="Masks"/>
+    /// layout, <paramref name="count"/> of them, at least one), every column.
+    /// </summary>
+    public static RecordBatch Keep(RecordBatch batch, ulong[] rows, int count) => count == batch.Length ? batch : Take(batch, rows, count, null);
+
     /// <summary>The first <paramref name="rows"/> rows of <paramref name="batch"/> (of the selected columns, disposed here).</summary>
     public static RecordBatch First(RecordBatch batch, int rows)
     {
