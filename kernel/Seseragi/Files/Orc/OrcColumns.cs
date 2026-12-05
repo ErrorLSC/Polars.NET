@@ -429,14 +429,6 @@ internal sealed class TimestampColumn(int column, string path, bool instant, Tim
 {
     private const long Base2015 = 1_420_070_400;
 
-    private readonly long _unitsPerSecond = type.Unit switch
-    {
-        TimeUnit.Second => 1,
-        TimeUnit.Millisecond => 1_000,
-        TimeUnit.Microsecond => 1_000_000,
-        _ => 1_000_000_000,
-    };
-
     public override void Read(OrcDecoding decoding, int rows, ReadOnlySpan<byte> parent, NativeColumnBuilder builder)
     {
         ReadOnlySpan<byte> mask = Mask(decoding, rows, parent, out int valid);
@@ -449,38 +441,75 @@ internal sealed class TimestampColumn(int column, string path, bool instant, Tim
         TimeZoneOffsets? offsets = zone is null or "UTC" or "GMT" or "Etc/UTC" or "Etc/GMT" or "Z" ? null
             : TimeZoneOffsets.For(zone) ?? throw Invalid(decoding, $"its writer's time zone '{zone}' is unknown to this system");
         long epoch = Base2015 - (offsets?.OffsetAt(Base2015) ?? 0);
-        long divisor = 1_000_000_000 / _unitsPerSecond;
-        for (int i = 0; i < valid; i++)
+        switch (type.Unit)
+        {
+            case TimeUnit.Second: Convert<Seconds>(decoding, seconds, nanos, epoch, offsets); break;
+            case TimeUnit.Millisecond: Convert<Milliseconds>(decoding, seconds, nanos, epoch, offsets); break;
+            case TimeUnit.Microsecond: Convert<Microseconds>(decoding, seconds, nanos, epoch, offsets); break;
+            default: Convert<Nanoseconds>(decoding, seconds, nanos, epoch, offsets); break;
+        }
+        if (!mask.IsEmpty) MaskExpand.InPlace(slots, valid, SlotMask.FromBytes(mask));
+    }
+
+    /// <summary>
+    /// The values (seconds in <paramref name="seconds"/>, encoded nanoseconds in <paramref name="nanos"/>) in the unit,
+    /// in place: a loop per unit, whose divisions by constants compile to multiplications.
+    /// </summary>
+    private void Convert<TUnit>(OrcDecoding decoding, Span<long> seconds, ReadOnlySpan<long> nanos, long epoch, TimeZoneOffsets? offsets)
+        where TUnit : struct, IUnit
+    {
+        long perSecond = TUnit.PerSecond, divisor = 1_000_000_000 / TUnit.PerSecond;
+        // Within these seconds a value in the unit cannot overflow (beyond them it is checked).
+        long safe = long.MaxValue / perSecond - 1;
+        ReadOnlySpan<long> powers = PowersOfTen.Longs;
+        for (int i = 0; i < seconds.Length; i++)
         {
             long encoded = nanos[i];
             int zeros = (int)(encoded & 7);
-            long nano = encoded >> 3;
-            if (zeros != 0)
-            {
-                for (int z = 0; z <= zeros; z++) nano *= 10;
-            }
+            // Trailing zeros counted in the low 3 bits: code z stands for z + 1 of them.
+            long nano = zeros == 0 ? encoded >> 3 : (encoded >> 3) * powers[zeros + 1];
             // ORC's C++ writer (pyarrow) splits values before 1970 by truncation: their nanoseconds are negative.
             if (nano is > 999_999_999 or < -999_999_999) throw Invalid(decoding, $"value {i} has {nano} nanoseconds");
             long utc = seconds[i] + epoch;
             long wall = offsets is null ? utc : utc + offsets.OffsetAt(utc);
             // Writers that truncated negative seconds toward zero: as ORC's readers correct them.
             if (wall < 0 && nano > 999_999) wall--;
-            if (nano % divisor != 0)
+            if (divisor != 1 && nano % divisor != 0)
                 throw Invalid(decoding, $"value {i} ({Shown(wall, nano)}) has a fraction finer than the {type.Unit} unit asked for");
-            long whole;
-            try
-            {
-                whole = checked(wall * _unitsPerSecond + nano / divisor);
-            }
-            catch (OverflowException)
-            {
-                throw Invalid(decoding, $"value {i} ({Shown(wall, nano)}) is out of the {type.Unit} range of Arrow timestamps; "
-                    + "read the column with a coarser unit (a given schema declaring it as microseconds, say)");
-            }
-            seconds[i] = whole;
+            seconds[i] = wall > -safe && wall < safe ? wall * perSecond + nano / divisor : Checked(decoding, i, wall, nano, perSecond, divisor);
         }
-        if (!mask.IsEmpty) MaskExpand.InPlace(slots, valid, SlotMask.FromBytes(mask));
     }
+
+    /// <summary>
+    /// A value near the ends of the unit's range, checked: one in the range's first second (a negative second and a
+    /// positive fraction) counted from the second after it, whose whole units do not pass the range's end.
+    /// </summary>
+    private long Checked(OrcDecoding decoding, int i, long wall, long nano, long perSecond, long divisor)
+    {
+        try
+        {
+            long fraction = nano / divisor;
+            return wall < 0 && fraction > 0 ? checked((wall + 1) * perSecond + (fraction - perSecond)) : checked(wall * perSecond + fraction);
+        }
+        catch (OverflowException)
+        {
+            throw Invalid(decoding, $"value {i} ({Shown(wall, nano)}) is out of the {type.Unit} range of Arrow timestamps; "
+                + "read the column with a coarser unit (a given schema declaring it as microseconds, say)");
+        }
+    }
+
+    private interface IUnit
+    {
+        static abstract long PerSecond { get; }
+    }
+
+    private readonly struct Seconds : IUnit { public static long PerSecond => 1; }
+
+    private readonly struct Milliseconds : IUnit { public static long PerSecond => 1_000; }
+
+    private readonly struct Microseconds : IUnit { public static long PerSecond => 1_000_000; }
+
+    private readonly struct Nanoseconds : IUnit { public static long PerSecond => 1_000_000_000; }
 
     private static string Shown(long seconds, long nanos) =>
         seconds is >= -62_135_596_800 and <= 253_402_300_799
@@ -491,13 +520,6 @@ internal sealed class TimestampColumn(int column, string path, bool instant, Tim
 /// <summary>DECIMAL: unscaled values as unbounded zigzag varints, and each value's scale (SECONDARY), brought to the column's scale exactly.</summary>
 internal sealed class DecimalColumn(int column, string path, Decimal128Type type) : OrcColumn(column, path)
 {
-    private static readonly Int128[] Powers = [.. Enumerable.Range(0, 39).Select(static p =>
-    {
-        Int128 v = 1;
-        for (int i = 0; i < p; i++) v *= 10;
-        return v;
-    })];
-
     public override void Read(OrcDecoding decoding, int rows, ReadOnlySpan<byte> parent, NativeColumnBuilder builder)
     {
         ReadOnlySpan<byte> mask = Mask(decoding, rows, parent, out int valid);
@@ -506,7 +528,8 @@ internal sealed class DecimalColumn(int column, string path, Decimal128Type type
         ReadOnlySpan<byte> data = decoding.Stream(Column, OrcStreamKind.Data);
         Span<long> scales = decoding.Longs(this, 0, valid);
         Integers(decoding, OrcStreamKind.Secondary, scales, signed: true);
-        Int128 limit = Powers[type.Precision];
+        ReadOnlySpan<Int128> powers = PowersOfTen.Int128s;
+        Int128 limit = powers[type.Precision];
         // Most values are of the column's scale and fit 64 bits: read and checked as longs (from 19 digits every long fits).
         bool longsChecked = type.Precision <= 18;
         long most = longsChecked ? (long)limit : long.MaxValue;
@@ -529,14 +552,14 @@ internal sealed class DecimalColumn(int column, string path, Decimal128Type type
                 if (scale < 0 || scale > 38) throw Invalid(decoding, $"value {i} has scale {scale}");
                 if (scale < type.Scale)
                 {
-                    Int128 factor = Powers[type.Scale - (int)scale];
+                    Int128 factor = powers[type.Scale - (int)scale];
                     // (no Abs: the most negative value has none)
                     if (value >= limit / factor || value <= -(limit / factor)) throw Unfit(decoding, i, value, (int)scale);
                     value *= factor;
                 }
                 else
                 {
-                    Int128 factor = Powers[(int)scale - type.Scale];
+                    Int128 factor = powers[(int)scale - type.Scale];
                     if (value % factor != 0) throw Unfit(decoding, i, value, (int)scale);
                     value /= factor;
                 }

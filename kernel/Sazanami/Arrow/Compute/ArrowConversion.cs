@@ -761,16 +761,7 @@ internal static unsafe class NullArrays
 /// <summary>Decimal values read and written as integers.</summary>
 internal static class Decimals
 {
-    private static readonly Int128[] Powers = [.. Enumerable.Range(0, 39).Select(Power)];
-
-    public static Int128 Pow10(int exponent) => Powers[exponent];
-
-    private static Int128 Power(int exponent)
-    {
-        Int128 p = 1;
-        for (int i = 0; i < exponent; i++) p *= 10;
-        return p;
-    }
+    public static Int128 Pow10(int exponent) => Kernels.PowersOfTen.Int128s[exponent];
 
     /// <summary>The unscaled value of slot <paramref name="i"/> of an integer or decimal array (a Decimal256 one narrowed).</summary>
     public static Int128 Read(IArrowType type, ArrayData data, int i) => type switch

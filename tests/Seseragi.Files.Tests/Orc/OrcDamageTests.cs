@@ -1,4 +1,5 @@
 using Apache.Arrow;
+using Apache.Arrow.Types;
 using Kaminari.Seseragi.Files.Orc;
 using static Seseragi.Files.Tests.Orc.HandBuiltOrc;
 
@@ -100,6 +101,53 @@ public class OrcDamageTests
     /// <summary>The unscaled values of a decimal column.</summary>
     private static Int128[] Unscaled(IArrowArray column) =>
         System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Int128>(((Decimal128Array)column).ValueBuffer.Span)[..column.Length].ToArray();
+
+    private const long Base2015 = 1_420_070_400;
+
+    /// <summary>A TIMESTAMP column (the writer in UTC) of values given as seconds from 1970 and encoded nanoseconds.</summary>
+    private static byte[] Timestamps(long[] seconds, long[] encodedNanos) =>
+        File([new(Struct, [1], ["ts"]), new(Timestamp)], seconds.Length,
+            [new(1, Data, Integers(true, [.. seconds.Select(s => s - Base2015)])), new(1, Secondary, Integers(false, encodedNanos))]);
+
+    private static List<RecordBatch> ReadAs(byte[] file, TimeUnit unit)
+    {
+        using OrcFile orc = OrcFile.Open(file.AsMemory());
+        using OrcReader reader = orc.OpenReader(new OrcReadOptions { Types = new Dictionary<string, IArrowType> { ["ts"] = new TimestampType(unit, (string?)null) } });
+        return [.. reader.ReadBatches()];
+    }
+
+    [Fact]
+    public void Timestamp_nanoseconds_read_with_every_count_of_trailing_zeros()
+    {
+        // Code 0: the nanoseconds as they are; code z: 3 followed by z + 1 zeros.
+        long[] nanos = [123_456_789, .. Enumerable.Range(1, 7).Select(z => 3 * (long)Math.Pow(10, z + 1))];
+        long[] encoded = [123_456_789L << 3, .. Enumerable.Range(1, 7).Select(z => 3L << 3 | (long)z)];
+        RecordBatch batch = Assert.Single(Read(Timestamps([.. nanos.Select(_ => Base2015)], encoded)));
+        Assert.Equal(nanos.Select(n => Base2015 * 1_000_000_000 + n), ((TimestampArray)batch.Column(0)).Values.ToArray());
+        batch.Dispose();
+    }
+
+    [Theory]
+    [InlineData(TimeUnit.Nanosecond)]
+    [InlineData(TimeUnit.Microsecond)]
+    public void Timestamps_read_to_the_ends_of_their_unit_and_are_refused_past_them(TimeUnit unit)
+    {
+        // The largest and smallest values of the unit (the smallest stored as writers truncate negative seconds: one
+        // second up, its nanoseconds counted back), and one step past each.
+        (long Seconds, long Nanos) most = unit == TimeUnit.Nanosecond ? (9_223_372_036, 854_775_807) : (9_223_372_036_854, 775_807_000);
+        (long Seconds, long Nanos) least = unit == TimeUnit.Nanosecond ? (-9_223_372_036, 145_224_192) : (-9_223_372_036_854, 224_192_000);
+        long step = unit == TimeUnit.Nanosecond ? 1 : 1_000;
+        List<RecordBatch> read = ReadAs(Timestamps([most.Seconds, least.Seconds], [most.Nanos << 3, least.Nanos << 3]), unit);
+        Assert.Equal([long.MaxValue, long.MinValue], ((TimestampArray)Assert.Single(read).Column(0)).Values.ToArray());
+        read[0].Dispose();
+        (long Seconds, long Nanos)[] past = [(most.Seconds, most.Nanos + step), (least.Seconds, least.Nanos - step)];
+        foreach ((long seconds, long nanos) in past)
+        {
+            var e = Assert.Throws<OrcFormatException>(() => ReadAs(Timestamps([seconds], [nanos << 3]), unit));
+            Assert.Contains("value 0 (", e.Message);
+            Assert.Contains($"is out of the {unit} range of Arrow timestamps", e.Message);
+        }
+    }
 
     [Fact]
     public void Null_map_keys_are_refused()
