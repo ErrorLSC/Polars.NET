@@ -12,13 +12,17 @@ public sealed record OrcReadOptions
     /// </summary>
     public IReadOnlyList<string>? Columns { get; init; }
 
-    /// <summary>The most rows to read, in order (with <see cref="FilterRows"/>, the rows delivered after filtering); null reads them all.</summary>
+    /// <summary>
+    /// The most rows to read, in order: the rows delivered (with <see cref="FilterRows"/>, after filtering; with a
+    /// <see cref="Filter"/>, of the stripes its statistics do not rule out); null reads them all.
+    /// </summary>
     public long? MaxRows { get; init; }
 
     /// <summary>
-    /// A row filter in the query compiler's IR, evaluated with <see cref="FilterRows"/>. Columns are the top-level names,
-    /// struct fields are reached with <c>StructFieldByName</c>; the semantics are the IR's (Kleene logic, NaN greater
-    /// than every number).
+    /// A row filter in the query compiler's IR: stripes whose statistics show that no row can pass it are not read
+    /// (what the statistics cannot decide keeps the stripe), and with <see cref="FilterRows"/> the rows are filtered.
+    /// Columns are the top-level names, struct fields are reached with <c>StructFieldByName</c>; the semantics are the
+    /// IR's (Kleene logic, NaN greater than every number).
     /// </summary>
     public ScalarExpr? Filter { get; init; }
 

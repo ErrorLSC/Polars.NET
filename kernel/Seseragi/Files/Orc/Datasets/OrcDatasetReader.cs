@@ -33,8 +33,9 @@ namespace Kaminari.Seseragi.Files.Orc;
 /// <see cref="DatasetOptions.AllowMissingColumns"/> (always when united by name), or its default
 /// (<see cref="DatasetOptions.Defaults"/>, <see cref="DatasetFile.Defaults"/>).</item>
 /// <item><see cref="OrcReadOptions.Filter"/>: its conjuncts over partition columns only decide which files are read
-/// (exactly, on the files' partition values: the others are not opened); with <see cref="OrcReadOptions.FilterRows"/>
-/// the others filter the rows of every file read as they are decoded, partition columns replaced by the file's values.</item>
+/// (exactly, on the files' partition values: the others are not opened); the others leave out the stripes whose
+/// statistics show no row passes them, and with <see cref="OrcReadOptions.FilterRows"/> filter the rows of every file
+/// read as they are decoded, partition columns replaced by the file's values.</item>
 /// <item><see cref="OrcDatasetFile.Rows"/> selects a file's rows by number: stripes holding none of them are not read.</item>
 /// <item><see cref="OrcReadOptions.RowIndexColumn"/> numbers the rows across the files, in the order listed, as if they
 /// were one (the numbers of each file follow the previous files' rows, those of files left out included: their footers
@@ -303,7 +304,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
                     Columns = [.. columns.Lists[after ? 1 : 0].Columns.Where(has.ContainsKey)],
                     Rows = keep,
                     RowIndexColumn = _shape.NumbersColumn,
-                    Filter = filtering ? fileFilter : null,
+                    Filter = fileFilter, // stripes ruled out by their statistics, filtering or not
                     FilterRows = filtering,
                 });
             }
@@ -446,6 +447,16 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
                     return new FileSlot(owner, index, null, null, null, [], rows);
                 }
                 FilePlan plan = owner.Plan(file, index);
+                try
+                {
+                    using RequestGate.Lease lease = owner._options.Filter is null || gate is null ? default : await gate.EnterAsync(index, async, token).ConfigureAwait(false);
+                    await OrcDataset.Named(listed.Path, plan.Reader.PruneAsync(async, token)).ConfigureAwait(false);
+                }
+                catch
+                {
+                    plan.Dispose();
+                    throw;
+                }
                 int[] stripes = [.. Enumerable.Range(0, file.StripeCount).Where(plan.Reader.Reads)];
                 return new FileSlot(owner, index, source, file, plan, stripes, file.RowCount);
             }

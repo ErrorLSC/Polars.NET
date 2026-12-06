@@ -34,6 +34,8 @@ public sealed class OrcReader : IDisposable
     private readonly OrcColumn[] _columns;
     private readonly bool[] _needed;
     private readonly RowFilter? _filter;
+    private readonly OrcStripePruning? _pruning;
+    private bool[]? _ruledOut; // the stripes the filter's statistics rule out (once pruned)
     private readonly RootColumn? _root;
     private readonly long[] _starts; // per stripe, the number of its first row in the file
     private readonly OrcDecoding _decoding = new();
@@ -58,6 +60,8 @@ public sealed class OrcReader : IDisposable
             fields.Add(field);
             columns.Add(schema.Columns[i]);
         }
+        // The filter rules stripes out by their statistics (with FilterRows or not), over the file's columns as decoded.
+        if (options.Filter is { } given) _pruning = OrcStripePruning.Create(file, [.. fields.Select((f, i) => (named.FieldsList[i], f, columns[i]))], given);
         _starts = new long[file.StripeCount];
         for (int s = 1; s < _starts.Length; s++) _starts[s] = _starts[s - 1] + file.StripeRows(s - 1);
         var full = new Schema(fields, null);
@@ -127,6 +131,7 @@ public sealed class OrcReader : IDisposable
     private async IAsyncEnumerable<RecordBatch> ReadBatchesCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        await PruneAsync(useAsync, ct).ConfigureAwait(false);
         long max = _options.MaxRows ?? long.MaxValue, delivered = 0;
         for (int s = 0; s < _file.StripeCount && delivered < max; s++)
         {
@@ -139,7 +144,35 @@ public sealed class OrcReader : IDisposable
     }
 
     /// <summary>Whether stripe <paramref name="index"/> holds rows to read (rows at all, some of them selected).</summary>
-    internal bool Reads(int index) => _file.StripeRows(index) > 0 && _options.Rows?.Slice(_starts[index], _file.StripeRows(index)).IsEmpty != true;
+    internal bool Reads(int index) => _file.StripeRows(index) > 0 && _options.Rows?.Slice(_starts[index], _file.StripeRows(index)).IsEmpty != true
+        && _ruledOut?[index] != true;
+
+    /// <summary>The stripes the filter's statistics ruled out (for tests).</summary>
+    internal int StripesPruned { get; private set; }
+
+    /// <summary>
+    /// Rules out, once, the stripes whose statistics show that no row passes the filter: by the file's statistics
+    /// first (all of them when the file holds none), then, when more than one stripe is left to read, by each stripe's
+    /// (read from the file's metadata, cached by the file). Statistics a stripe lacks keep it. Gives the stripes ruled out.
+    /// </summary>
+    internal async ValueTask<int> PruneAsync(bool useAsync, CancellationToken ct)
+    {
+        if (_pruning is null || _ruledOut is not null) return StripesPruned;
+        var ruledOut = new bool[_file.StripeCount];
+        if (!_pruning.MightMatch(_file.FileStatistics, _file.RowCount)) ruledOut.AsSpan().Fill(true);
+        else if (Enumerable.Range(0, _file.StripeCount).Count(Reads) > 1)
+        {
+            OrcColumnStatistics[][] stripes = await _file.ReadStripeStatisticsAsync(useAsync, ct).ConfigureAwait(false);
+            if (stripes.Length == _file.StripeCount)
+            {
+                for (int s = 0; s < stripes.Length; s++)
+                    ruledOut[s] = Reads(s) && !_pruning.MightMatch(stripes[s], _file.StripeRows(s));
+            }
+        }
+        StripesPruned = ruledOut.Count(r => r);
+        _ruledOut = ruledOut;
+        return StripesPruned;
+    }
 
     /// <summary>
     /// The rows of stripe <paramref name="index"/> the reader delivers (those selected and kept by the filter); null when

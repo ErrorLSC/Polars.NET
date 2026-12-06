@@ -170,6 +170,53 @@ public sealed class IcebergReadTests
         }
     }
 
+    /// <summary>
+    /// ORC stripes ruled out by their statistics, read as Iceberg reads them (matched by field id, decoded as the table
+    /// types them): metrics_v2 keeps no bounds of s in its manifests (truncate(2): "va") nor of x (counts), so only the
+    /// files' own statistics rule its files out. Each file holds the rows of one insert (s "value-k-i").
+    /// </summary>
+    [Fact]
+    public void OrcStripesTheFilterRulesOutAreNotRead()
+    {
+        const string table = "orc/metrics_v2";
+        TableMetadata m = MetadataFiles.Load(IcebergCorpus.Storage(table), IcebergCorpus.MetadataFile(table)).Metadata;
+        TableScan scan = TableScan.Plan(IcebergCorpus.Storage(table), m);
+        Kaminari.Seseragi.Files.Orc.OrcDatasetFile[] files = [.. scan.Tasks.Select(t => new Kaminari.Seseragi.Files.Orc.OrcDatasetFile(
+            IcebergCorpus.Map(t.File.FilePath), t.File.FileSizeInBytes, TableScan.FileValues(t.File, null, rowLineage: false)))];
+        Assert.All(scan.Tasks, t => Assert.True(TableScan.IsOrc(t.File)));
+        static ScalarExpr B(BinaryOp op, ScalarExpr a, ScalarExpr b) => ScalarExpr.NewBinary(op, a, b);
+
+        (int[] Ids, int Stripes) all = Read(null);
+        Assert.Equal(20, all.Ids.Length);
+        var text = Read(B(BinaryOp.Eq, ScalarExpr.NewColumn("s"), ScalarExpr.NewLiteral(LiteralValue.NewString("value-1-3"))));
+        Assert.Equal([13], text.Ids);
+        Assert.True(text.Stripes <= all.Stripes - 2, $"{text.Stripes} of {all.Stripes} stripes read: the first insert's files are not ruled out");
+        // Below the least x of two files (3.5 and 1.5). (Above the greatest would rule nothing out: ORC keeps no count
+        // of NaNs, which the IR orders above every number.)
+        var number = Read(B(BinaryOp.Lt, ScalarExpr.NewColumn("x"), ScalarExpr.NewLiteral(LiteralValue.NewFloat64(1.0))));
+        Assert.Equal([0, 10], number.Ids);
+        Assert.Equal(all.Stripes - 2, number.Stripes);
+        var greater = Read(B(BinaryOp.Gt, ScalarExpr.NewColumn("x"), ScalarExpr.NewLiteral(LiteralValue.NewFloat64(9.0))));
+        Assert.Equal([9, 19], greater.Ids);
+        Assert.Equal(all.Stripes, greater.Stripes);
+
+        (int[] Ids, int Stripes) Read(ScalarExpr? filter)
+        {
+            using var dataset = Kaminari.Seseragi.Files.Orc.OrcDataset.Open(files, scan.OrcDatasetOptions(new LocalFileStore()));
+            using var reader = dataset.OpenReader(new Kaminari.Seseragi.Files.Orc.OrcReadOptions { Columns = ["id"], Filter = filter, FilterRows = filter is not null });
+            List<int> ids = [];
+            foreach (Apache.Arrow.RecordBatch batch in reader.ReadBatches())
+            {
+                using (batch)
+                {
+                    var column = (Apache.Arrow.Int32Array)batch.Column(0);
+                    for (int r = 0; r < batch.Length; r++) ids.Add(column.GetValue(r)!.Value);
+                }
+            }
+            return ([.. ids.Order()], reader.StripesRead);
+        }
+    }
+
     [Fact]
     public void SnapshotsThatDoNotExistAreNamed()
     {
