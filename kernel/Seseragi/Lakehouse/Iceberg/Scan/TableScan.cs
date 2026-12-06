@@ -3,6 +3,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Seseragi.Files.Orc;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
@@ -374,8 +375,34 @@ internal sealed class TableScan
         };
     }
 
-    /// <summary>Whether a data or delete file is Avro (else, once checked, Parquet).</summary>
+    /// <summary>
+    /// The dataset options the ORC data files are read with: as <see cref="DatasetOptions"/>'s, for ORC datasets, the
+    /// strings and binaries in the layout the Parquet ones are read in (views), so that all give batches of one schema.
+    /// </summary>
+    /// <exception cref="IcebergException">The table has a column named <paramref name="pathColumn"/>.</exception>
+    public OrcDatasetOptions OrcDatasetOptions(IFileStore? store, string? pathColumn = null, string? rowIndexColumn = null, bool rowLineage = false)
+    {
+        ParquetDatasetOptions parquet = DatasetOptions(store, pathColumn, rowIndexColumn, rowLineage);
+        return new()
+        {
+            Store = parquet.Store,
+            // Strings and binaries as views, as the Parquet data files are read (one stream of one schema for all).
+            Schema = ParquetDataset.Layout(parquet.Schema!, views: true),
+            FieldMatching = OrcFieldMatching.ByFieldId,
+            NameMapping = parquet.NameMapping,
+            AllowMissingColumns = parquet.AllowMissingColumns,
+            Defaults = parquet.Defaults,
+            Partitioning = parquet.Partitioning,
+            PartitionSchema = parquet.PartitionSchema,
+            FileRowIndexColumn = parquet.FileRowIndexColumn,
+        };
+    }
+
+    /// <summary>Whether a data or delete file is Avro.</summary>
     public static bool IsAvro(ContentFile file) => file.FileFormat.Equals("AVRO", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Whether a data or delete file is ORC.</summary>
+    public static bool IsOrc(ContentFile file) => file.FileFormat.Equals("ORC", StringComparison.OrdinalIgnoreCase);
 
     private string CheckPathColumn(string pathColumn)
     {
@@ -384,13 +411,13 @@ internal sealed class TableScan
         return pathColumn;
     }
 
-    /// <summary>Checks that a data file is one this kernel reads (Parquet or Avro).</summary>
-    /// <exception cref="IcebergException">The data file is neither (ORC data files are not read).</exception>
+    /// <summary>Checks that a data file is one this kernel reads (Parquet, Avro or ORC).</summary>
+    /// <exception cref="IcebergException">The data file is none of them.</exception>
     public static void CheckDataFormat(ContentFile file)
     {
-        if (!file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase) && !IsAvro(file))
-            throw new IcebergException($"The data file '{file.FilePath}' is {file.FileFormat}: this kernel reads Iceberg tables whose data files are Parquet "
-                                       + "or Avro (rewrite the table's data as Parquet, or set write.format.default to parquet for new data).");
+        if (!file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase) && !IsAvro(file) && !IsOrc(file))
+            throw new IcebergException($"The data file '{file.FilePath}' is {file.FileFormat}: this kernel reads Iceberg tables whose data files are Parquet, "
+                                       + "Avro or ORC.");
     }
 
     /// <summary>
@@ -435,26 +462,31 @@ internal sealed class ScanFiles : IDisposable
     }
 
     /// <summary>Every data file of the scan.</summary>
-    /// <exception cref="IcebergException">A data file is neither Parquet nor Avro, or a delete file cannot be read.</exception>
+    /// <exception cref="IcebergException">A data file is not Parquet, Avro or ORC, or a delete file cannot be read.</exception>
     public ScanFileSet Files => For(_scan.Tasks);
 
     /// <summary>The data files of <paramref name="tasks"/> (tasks of this scan), in their order, by format.</summary>
-    /// <exception cref="IcebergException">A data file is neither Parquet nor Avro, or a delete file cannot be read.</exception>
+    /// <exception cref="IcebergException">A data file is not Parquet, Avro or ORC, or a delete file cannot be read.</exception>
     public ScanFileSet For(IReadOnlyList<ScanTask> tasks)
     {
         List<ParquetDatasetFile> parquet = [];
         List<AvroDatasetFile> avro = [];
+        List<OrcDatasetFile> orc = [];
         lock (_lock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             foreach (ScanTask task in tasks)
             {
                 if (!_files.TryGetValue(task.File, out DatasetFile? file)) _files[task.File] = file = Make(task);
-                if (file is AvroDatasetFile a) avro.Add(a);
-                else parquet.Add((ParquetDatasetFile)file);
+                switch (file)
+                {
+                    case AvroDatasetFile a: avro.Add(a); break;
+                    case OrcDatasetFile o: orc.Add(o); break;
+                    default: parquet.Add((ParquetDatasetFile)file); break;
+                }
             }
         }
-        return new ScanFileSet([.. parquet], [.. avro]);
+        return new ScanFileSet([.. parquet], [.. avro], [.. orc]);
     }
 
     private DatasetFile Make(ScanTask task)
@@ -465,9 +497,10 @@ internal sealed class ScanFiles : IDisposable
         Dictionary<string, object?>? path = TableScan.FileValues(file, _pathColumn, _rowLineage);
         Sazanami.Rows.RowRanges? kept = _positions.Kept(task);
         IReadOnlyList<ColumnDefault>? defaults = identity.Count > 0 ? identity : null;
-        return TableScan.IsAvro(file)
-            ? new AvroDatasetFile(_resolve(file.FilePath), file.FileSizeInBytes, path, Rows: kept, Defaults: defaults) { Exclude = _equality.For(task) }
-            : new ParquetDatasetFile(_resolve(file.FilePath), file.FileSizeInBytes, path, Rows: kept, Defaults: defaults) { Exclude = _equality.For(task) };
+        string at = _resolve(file.FilePath);
+        return TableScan.IsAvro(file) ? new AvroDatasetFile(at, file.FileSizeInBytes, path, Rows: kept, Defaults: defaults) { Exclude = _equality.For(task) }
+            : TableScan.IsOrc(file) ? new OrcDatasetFile(at, file.FileSizeInBytes, path, Rows: kept, Defaults: defaults) { Exclude = _equality.For(task) }
+            : new ParquetDatasetFile(at, file.FileSizeInBytes, path, Rows: kept, Defaults: defaults) { Exclude = _equality.For(task) };
     }
 
     public void Dispose()
@@ -482,8 +515,8 @@ internal sealed class ScanFiles : IDisposable
     }
 }
 
-/// <summary>A run's data files by format, each in the order of the tasks: Parquet ones, then Avro ones.</summary>
-internal sealed record ScanFileSet(ParquetDatasetFile[] Parquet, AvroDatasetFile[] Avro)
+/// <summary>A run's data files by format, each in the order of the tasks: Parquet ones, Avro ones, ORC ones.</summary>
+internal sealed record ScanFileSet(ParquetDatasetFile[] Parquet, AvroDatasetFile[] Avro, OrcDatasetFile[] Orc)
 {
-    public int Count => Parquet.Length + Avro.Length;
+    public int Count => Parquet.Length + Avro.Length + Orc.Length;
 }

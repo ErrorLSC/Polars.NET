@@ -4,12 +4,13 @@ Spark (session time zone UTC) as JSON lines.
 
 Run: JAVA_HOME=$HOME/.local/jdk-21 ~/.cache/seseragi/iceberg-spark41-venv/bin/python -I gen_read_corpus.py
 
-With ICE_FORMAT=avro the same tables are made with Avro data and delete files (write.format.default=avro, the Java API
-writing Avro too) under <root>/avro, with its own corpus.json; sections that only make sense for Parquet (pyiceberg's
-tables, the Avro/ORC variants) are left out, plain files for add_files are Avro (spark-avro), and three tables are added
-(mixed_v2: Parquet then Avro files; codecs_v2: every Avro codec; pqdel_avro_v2: Parquet delete files on Avro data). The
-Parquet corpus is not touched by such a run. ICE_ONLY=pqdel_avro_v2 (with ICE_FORMAT=avro) makes that table alone, its
-corpus.json holding only it: its entry is merged into the corpus's by hand.
+With ICE_FORMAT=avro (or orc) the same tables are made with Avro (ORC) data and delete files (write.format.default,
+the Java API writing that format too) under <root>/avro (<root>/orc), with its own corpus.json; sections that only make
+sense for Parquet (pyiceberg's tables, the Avro/ORC variants) are left out, plain files for add_files are in that format
+(spark-avro for Avro), and three tables are added (mixed_v2: Parquet then Avro files, and ORC ones in the ORC corpus;
+codecs_v2: every codec of the format; pqdel_<format>_v2: Parquet delete files on that format's data). The Parquet corpus
+is not touched by such a run. ICE_ONLY=pqdel_avro_v2 (with ICE_FORMAT=avro) makes that table alone, its corpus.json
+holding only it: its entry is merged into the corpus's by hand.
 
 Out: ~/.cache/seseragi/iceberg-ref/read-corpus/{warehouse/db/<table>, expected/<table>/<case>.jsonl, corpus.json,
 gen.log}. corpus.json: per table its format version, writer, notes and cases {name, read: {kind: current | snapshot |
@@ -22,8 +23,8 @@ from pyspark.sql import SparkSession
 HOME = os.path.expanduser("~")
 # A neutral root: the paths in the metadata are absolute, and the tests map this prefix to their TestData folder.
 FMT = os.environ.get("ICE_FORMAT", "parquet")
-assert FMT in ("parquet", "avro"), FMT
-OUT = os.environ.get("ICE_CORPUS_ROOT", "/tmp/iceberg-corpus") + ("/avro" if FMT == "avro" else "")
+assert FMT in ("parquet", "avro", "orc"), FMT
+OUT = os.environ.get("ICE_CORPUS_ROOT", "/tmp/iceberg-corpus") + ("" if FMT == "parquet" else "/" + FMT)
 WH = os.path.join(OUT, "warehouse")
 EXP = os.path.join(OUT, "expected")
 for sub in ("warehouse", "expected", "plain-parquet", "hive-parquet", "corpus.json"):  # pyiceberg/ is the other script's
@@ -204,12 +205,13 @@ def finish():
     spark.stop()
 
 
-def parquet_deletes_on_avro():
-    """Avro corpus: Avro data files with PARQUET delete files (write.delete.format.default=parquet): position deletes
-    from a merge-on-read DELETE and UPDATE, equality deletes (Java API) written as Parquet; the formats are checked."""
-    name = "pqdel_avro_v2"
-    table(name, 2, "write.format.default=avro, write.delete.format.default=parquet, merge-on-read, bucket(2, id): rows "
-                   "0-199 in Avro files; DELETE id % 10 = 3 and UPDATE id 150 (Parquet position deletes); equality "
+def parquet_deletes_on_other():
+    """Avro (ORC) corpus: Avro (ORC) data files with PARQUET delete files (write.delete.format.default=parquet):
+    position deletes from a merge-on-read DELETE and UPDATE, equality deletes (Java API) written as Parquet; the formats
+    are checked."""
+    name = f"pqdel_{FMT}_v2"
+    table(name, 2, f"write.format.default={FMT}, write.delete.format.default=parquet, merge-on-read, bucket(2, id): rows "
+                   f"0-199 in {FMT} files; DELETE id % 10 = 3 and UPDATE id 150 (Parquet position deletes); equality "
                    "deletes id = 77 and s = 's42' (Java API, Parquet)", writer="spark+java")
     def deletes():
         t = f"local.db.{name}"
@@ -223,10 +225,10 @@ def parquet_deletes_on_avro():
         parquet = jvm.org.apache.iceberg.FileFormat.PARQUET
         write_eq_delete(name, ["id"], [(0, (bucket(77, 2),), [{"id": 77}])], parquet)
         write_eq_delete(name, ["s"], [(0, (b,), [{"s": "s42"}]) for b in (0, 1)], parquet)
-        # The formats this table is for: Avro data, Parquet deletes (position and equality).
+        # The formats this table is for: Avro (ORC) data, Parquet deletes (position and equality).
         data = {r[0] for r in sql(f"SELECT DISTINCT file_format FROM {t}.data_files").collect()}
         dels = {(r[0], r[1]) for r in sql(f"SELECT DISTINCT content, file_format FROM {t}.delete_files").collect()}
-        assert data == {"AVRO"}, data
+        assert data == {FMT.upper()}, data
         assert dels == {(1, "PARQUET"), (2, "PARQUET")}, dels
     if step(f"{name} deletes", deletes):
         step(f"{name} dump", lambda: dump(name, "current"))
@@ -239,7 +241,7 @@ def parquet_deletes_on_avro():
 ONLY = os.environ.get("ICE_ONLY")
 if ONLY:
     assert FMT == "avro" and ONLY == "pqdel_avro_v2", (FMT, ONLY)
-    parquet_deletes_on_avro()
+    parquet_deletes_on_other()
     finish()
     raise SystemExit(0)
 
@@ -635,7 +637,7 @@ variants = {
                       "'write.metadata.metrics.column.s'='truncate(2)', 'write.metadata.metrics.column.x'='counts'",
                    "metrics modes: default none, id full, s truncate(2), x counts"),
     "avrodata_v2": (2, "'write.format.default'='avro'", "data files in Avro"),
-    "orcdata_v2": (2, "'write.format.default'='orc'", "data files in ORC (the kernel refuses them, friendly)"),
+    "orcdata_v2": (2, "'write.format.default'='orc'", "data files in ORC"),
     "manymanifests_v2": (2, "'commit.manifest-merge.enabled'='false'", "20 appends, manifest merge off: 20 manifests"),
 }
 if FMT != "parquet":
@@ -651,12 +653,14 @@ for name, (v, extra, notes) in variants.items():
         step(f"{name} dump", lambda: dump(name, "current"))
 
 # ----------------------------------------------------------------------------------------------------------------
-# 9. Avro corpus only: a table of Parquet and Avro data files, every Avro codec, Parquet deletes on Avro data.
+# 9. Avro and ORC corpora only: a table of Parquet and Avro (and ORC) data files, every codec of the format, Parquet
+# deletes on the format's data.
 # ----------------------------------------------------------------------------------------------------------------
-if FMT == "avro":
+if FMT != "parquet":
     name = "mixed_v2"
     table(name, 2, "merge-on-read, bucket(2, id): rows 0-99 in Parquet files, then write.format.default=avro and rows "
-                   "100-199 in Avro files; DELETE id % 10 = 3 across both (Avro position deletes); UPDATE id 150")
+                   "100-199 in Avro files" + (", then write.format.default=orc and rows 200-299 in ORC files" if FMT == "orc" else "")
+                   + f"; DELETE id % 10 = 3 across all ({FMT} position deletes); UPDATE id 150")
     def mixed():
         t = f"local.db.{name}"
         m = "'write.delete.mode'='merge-on-read', 'write.update.mode'='merge-on-read'"
@@ -665,25 +669,31 @@ if FMT == "avro":
         spark.range(0, 100).selectExpr("cast(id AS int) AS id", "concat('p', id) AS s", "cast(id AS double) / 4 AS x").coalesce(1).writeTo(t).append()
         sql(f"ALTER TABLE {t} SET TBLPROPERTIES ('write.format.default'='avro')")
         spark.range(100, 200).selectExpr("cast(id AS int) AS id", "concat('a', id) AS s", "cast(id AS double) / 4 AS x").coalesce(1).writeTo(t).append()
+        if FMT == "orc":
+            sql(f"ALTER TABLE {t} SET TBLPROPERTIES ('write.format.default'='orc')")
+            spark.range(200, 300).selectExpr("cast(id AS int) AS id", "concat('o', id) AS s", "cast(id AS double) / 4 AS x").coalesce(1).writeTo(t).append()
         sql(f"DELETE FROM {t} WHERE id % 10 = 3")
         sql(f"UPDATE {t} SET s = 'updated' WHERE id = 150")
+        data = {r[0] for r in sql(f"SELECT DISTINCT file_format FROM {t}.data_files").collect()}
+        assert data == ({"PARQUET", "AVRO", "ORC"} if FMT == "orc" else {"PARQUET", "AVRO"}), data
     if step(f"{name} mixed", mixed):
         step(f"{name} dump", lambda: dump(name, "current"))
         for i, (sid, _) in enumerate(snapshots(name)):
             step(f"{name} dump snapshot {i}", lambda: dump(name, f"snapshot_{i}", ("snapshot", sid)))
 
     name = "codecs_v2"
-    table(name, 2, "one insert per write.avro.compression-codec: uncompressed, snappy, zstd, gzip (deflate)")
+    CODECS = ("uncompressed", "snappy", "zstd", "gzip") if FMT == "avro" else ("none", "zlib", "snappy", "zstd", "lz4", "lzo")
+    table(name, 2, f"one insert per write.{FMT}.compression-codec: " + ", ".join(CODECS) + (" (gzip = deflate)" if FMT == "avro" else ""))
     def codecs():
         t = f"local.db.{name}"
         sql(f"CREATE TABLE {t} (id int, s string, x double) USING iceberg {props(2)}")
-        for k, codec in enumerate(("uncompressed", "snappy", "zstd", "gzip")):
-            sql(f"ALTER TABLE {t} SET TBLPROPERTIES ('write.avro.compression-codec'='{codec}')")
+        for k, codec in enumerate(CODECS):
+            sql(f"ALTER TABLE {t} SET TBLPROPERTIES ('write.{FMT}.compression-codec'='{codec}')")
             sql(f"INSERT INTO {t} VALUES " + ", ".join(f"({k * 100 + i}, '{codec}-{i}', {i}.25)" for i in range(50)))
     if step(f"{name} codecs", codecs):
         step(f"{name} dump", lambda: dump(name, "current"))
 
-    parquet_deletes_on_avro()
+    parquet_deletes_on_other()
 
 # ----------------------------------------------------------------------------------------------------------------
 finish()

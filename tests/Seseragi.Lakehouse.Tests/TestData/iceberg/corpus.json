@@ -1660,7 +1660,7 @@
   "orcdata_v2": {
    "format_version": 2,
    "writer": "spark",
-   "notes": "data files in ORC (the kernel refuses them, friendly)",
+   "notes": "data files in ORC",
    "cases": [
     {
      "name": "current",

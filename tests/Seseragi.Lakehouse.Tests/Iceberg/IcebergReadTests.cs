@@ -1,9 +1,11 @@
 using System.Globalization;
 using System.Text.Json;
 using Apache.Arrow;
+using Kaminari.Samidare.IR;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 
@@ -21,7 +23,7 @@ public sealed class IcebergReadTests
     /// <summary>The tables whose snapshots have delete files (read by the delete tests).</summary>
     internal static readonly HashSet<string> WithDeletes = ["del_mor_v2", "del_mor_v3", "del_evolved_v2", "eqdel_v2", "eqdel_part_v2"];
 
-    private static readonly HashSet<string> Elsewhere = ["big_v2", "orcdata_v2", "avrodata_v2"];
+    private static readonly HashSet<string> Elsewhere = ["big_v2", "orcdata_v2", "avrodata_v2"]; // read through the engine (IcebergScanTests)
 
     public static TheoryData<string, string> Cases()
     {
@@ -100,15 +102,72 @@ public sealed class IcebergReadTests
         }
     }
 
-    [Theory]
-    [InlineData("orcdata_v2", "ORC")]
-    public void DataFilesThatAreNeitherParquetNorAvroAreRefused(string table, string format)
+    [Fact]
+    public void DataFilesInAnotherFormatAreRefused()
     {
-        TableMetadata m = MetadataFiles.Load(IcebergCorpus.Storage(table)).Metadata;
-        TableScan scan = TableScan.Plan(IcebergCorpus.Storage(table), m);
-        using ScanFiles files = scan.DatasetFiles(new LocalFileStore(), IcebergCorpus.Map);
-        var error = Assert.Throws<IcebergException>(() => files.Files);
-        Assert.Contains($"is {format}: this kernel reads Iceberg tables whose data files are Parquet or Avro", error.Message);
+        TableMetadata m = MetadataFiles.Load(IcebergCorpus.Storage("orcdata_v2")).Metadata;
+        TableScan scan = TableScan.Plan(IcebergCorpus.Storage("orcdata_v2"), m);
+        ContentFile file = scan.Tasks[0].File;
+        TableScan.CheckDataFormat(file); // ORC: read
+        ContentFile lance = file with { FileFormat = "LANCE" };
+        var error = Assert.Throws<IcebergException>(() => { TableScan.CheckDataFormat(lance); });
+        Assert.Contains("is LANCE: this kernel reads Iceberg tables whose data files are Parquet, Avro or ORC", error.Message);
+    }
+
+    /// <summary>
+    /// The scan asks the first data file's dataset which filters it applies exactly (IcebergKernelScan.Exactly), for a
+    /// table whose files may come in all three formats: Parquet, Avro and ORC datasets of one table answer alike.
+    /// </summary>
+    [Fact]
+    public void ParquetAvroAndOrcDatasetsAgreeOnTheFiltersTheyApplyExactly()
+    {
+        ScalarExpr id = ScalarExpr.NewColumn("id"), s = ScalarExpr.NewColumn("s"), x = ScalarExpr.NewColumn("x"), file = ScalarExpr.NewColumn("__file");
+        static ScalarExpr B(BinaryOp op, ScalarExpr a, ScalarExpr b) => ScalarExpr.NewBinary(op, a, b);
+        static ScalarExpr L(LiteralValue v) => ScalarExpr.NewLiteral(v);
+        ScalarExpr[] filters =
+        [
+            B(BinaryOp.Lt, id, L(LiteralValue.NewInt32(5))),
+            B(BinaryOp.Eq, s, L(LiteralValue.NewString("value-0-1"))),
+            B(BinaryOp.Gt, x, L(LiteralValue.NewFloat64(1.0))),
+            B(BinaryOp.And, B(BinaryOp.Lt, id, L(LiteralValue.NewInt32(5))), B(BinaryOp.Gt, x, L(LiteralValue.NewFloat64(1.0)))),
+            B(BinaryOp.Or, B(BinaryOp.Eq, s, L(LiteralValue.NewString("value-1-2"))), B(BinaryOp.GtEq, id, L(LiteralValue.NewInt32(15)))),
+            B(BinaryOp.Gt, B(BinaryOp.Add, id, L(LiteralValue.NewInt32(1))), L(LiteralValue.NewInt32(3))),
+            B(BinaryOp.Eq, file, L(LiteralValue.NewString("elsewhere"))),
+            B(BinaryOp.Or, B(BinaryOp.Eq, file, L(LiteralValue.NewString("elsewhere"))), B(BinaryOp.Lt, id, L(LiteralValue.NewInt32(5)))),
+        ];
+        bool[] parquet = Answers("metrics_v2"), avro = Answers("avrodata_v2"), orc = Answers("orcdata_v2");
+        Assert.Equal(parquet, avro);
+        Assert.Equal(parquet, orc);
+
+        bool[] Answers(string table)
+        {
+            TableMetadata m = MetadataFiles.Load(IcebergCorpus.Storage(table), IcebergCorpus.MetadataFile(table)).Metadata;
+            TableScan scan = TableScan.Plan(IcebergCorpus.Storage(table), m);
+            ContentFile first = scan.Tasks[0].File;
+            var store = new LocalFileStore();
+            Dictionary<string, object?>? values = TableScan.FileValues(first, "__file", rowLineage: false);
+            string path = IcebergCorpus.Map(first.FilePath);
+            return [.. filters.Select(filter =>
+            {
+                if (TableScan.IsAvro(first))
+                {
+                    using var dataset = Kaminari.Seseragi.Files.Avro.AvroDataset.Open([new Kaminari.Seseragi.Files.Avro.AvroDatasetFile(path, first.FileSizeInBytes, values)],
+                        scan.AvroDatasetOptions(store, "__file"));
+                    using var reader = dataset.OpenReader(new Kaminari.Seseragi.Files.Avro.AvroReadOptions { Filter = filter, FilterRows = true });
+                    return reader.FiltersExactly;
+                }
+                if (TableScan.IsOrc(first))
+                {
+                    using var dataset = Kaminari.Seseragi.Files.Orc.OrcDataset.Open([new Kaminari.Seseragi.Files.Orc.OrcDatasetFile(path, first.FileSizeInBytes, values)],
+                        scan.OrcDatasetOptions(store, "__file"));
+                    using var reader = dataset.OpenReader(new Kaminari.Seseragi.Files.Orc.OrcReadOptions { Filter = filter, FilterRows = true });
+                    return reader.FiltersExactly;
+                }
+                using var parquetDataset = ParquetDataset.Open([new ParquetDatasetFile(path, first.FileSizeInBytes, values)], scan.DatasetOptions(store, "__file"));
+                using var parquetReader = parquetDataset.OpenReader(TableScan.ReadOptions(new ParquetReadOptions { Filter = filter, FilterRows = true }));
+                return parquetReader.FiltersExactly;
+            })];
+        }
     }
 
     [Fact]

@@ -25,9 +25,17 @@ internal static class IcebergCorpus
     /// </summary>
     public const string Avro = "avro/";
 
+    /// <summary>
+    /// The prefix of the tables of the ORC corpus (the same tables with ORC data and delete files, generated with
+    /// ICE_FORMAT=orc under <see cref="GeneratedRoot"/>/orc): <c>orc/types_v2</c>.
+    /// </summary>
+    public const string Orc = "orc/";
+
     private static readonly Lazy<JsonDocument> Index = new(() => JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Root, "corpus.json"))));
 
     private static readonly Lazy<JsonDocument> AvroIndex = new(() => JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Root, "avro", "corpus.json"))));
+
+    private static readonly Lazy<JsonDocument> OrcIndex = new(() => JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Root, "orc", "corpus.json"))));
 
     /// <summary>The corpus's description of the tables (corpus.json's <c>tables</c>).</summary>
     public static JsonElement Tables => Index.Value.RootElement.GetProperty("tables");
@@ -38,25 +46,39 @@ internal static class IcebergCorpus
     /// <summary>Every table's name of the Avro corpus, prefixed (<see cref="Avro"/>).</summary>
     public static IEnumerable<string> AvroTableNames => AvroIndex.Value.RootElement.GetProperty("tables").EnumerateObject().Select(t => Avro + t.Name);
 
+    /// <summary>Every table's name of the ORC corpus, prefixed (<see cref="Orc"/>).</summary>
+    public static IEnumerable<string> OrcTableNames => OrcIndex.Value.RootElement.GetProperty("tables").EnumerateObject().Select(t => Orc + t.Name);
+
     /// <summary>Whether a table is of the Avro corpus.</summary>
     public static bool IsAvro(string name) => name.StartsWith(Avro, StringComparison.Ordinal);
 
+    /// <summary>Whether a table is of the ORC corpus.</summary>
+    public static bool IsOrc(string name) => name.StartsWith(Orc, StringComparison.Ordinal);
+
+    // The corpus prefix of a table (null: the Parquet corpus).
+    private static string? PrefixOf(string name) => IsAvro(name) ? Avro : IsOrc(name) ? Orc : null;
+
     /// <summary>A table's name in its corpus (the prefix left out).</summary>
-    public static string Bare(string name) => IsAvro(name) ? name[Avro.Length..] : name;
+    public static string Bare(string name) => PrefixOf(name) is { } prefix ? name[prefix.Length..] : name;
 
     /// <summary>The corpus's entry for a table.</summary>
-    public static JsonElement Table(string name) =>
-        IsAvro(name) ? AvroIndex.Value.RootElement.GetProperty("tables").GetProperty(Bare(name)) : Tables.GetProperty(name);
+    public static JsonElement Table(string name) => PrefixOf(name) switch
+    {
+        Avro => AvroIndex.Value.RootElement.GetProperty("tables").GetProperty(Bare(name)),
+        Orc => OrcIndex.Value.RootElement.GetProperty("tables").GetProperty(Bare(name)),
+        _ => Tables.GetProperty(name),
+    };
 
     /// <summary>A case's expected rows file (its corpus's relative <c>file</c>), in the corpus copy.</summary>
-    public static string ExpectedFile(string table, string relative) => IsAvro(table) ? Path.Combine(Root, "avro", relative) : Path.Combine(Root, relative);
+    public static string ExpectedFile(string table, string relative) =>
+        PrefixOf(table) is { } prefix ? Path.Combine(Root, prefix.TrimEnd('/'), relative) : Path.Combine(Root, relative);
 
     /// <summary>Whether pyiceberg wrote the table (its directory and metadata file differ from Spark's).</summary>
     public static bool IsPyiceberg(string name) => Table(name).GetProperty("writer").GetString() == "pyiceberg";
 
     /// <summary>A table's directory, as the metadata names it (under <see cref="GeneratedRoot"/>).</summary>
     public static string TableLocation(string name) =>
-        IsAvro(name) ? $"{GeneratedRoot}/avro/warehouse/db/{Bare(name)}"
+        PrefixOf(name) is { } prefix ? $"{GeneratedRoot}/{prefix}warehouse/db/{Bare(name)}"
         : IsPyiceberg(name) ? $"{GeneratedRoot}/pyiceberg/warehouse/db/{name}" : $"{GeneratedRoot}/warehouse/db/{name}";
 
     /// <summary>A pyiceberg table's current metadata file (catalog-named: its directory alone does not tell it), else null.</summary>

@@ -22,15 +22,16 @@ namespace Polars.CSharp.Tests;
 /// </summary>
 public sealed class IcebergScanTests
 {
-    private static readonly HashSet<string> NotRead = ["big_v2", "orcdata_v2"];
+    private static readonly HashSet<string> NotRead = ["big_v2"];
 
     private static readonly HashSet<string> WithDeletes = ["del_mor_v2", "del_mor_v3", "del_evolved_v2", "eqdel_v2", "eqdel_part_v2"];
 
     public static TheoryData<string, string> Cases()
     {
         var data = new TheoryData<string, string>();
-        // Both corpora: the Parquet one, and the same tables with Avro data and delete files.
-        foreach (string table in IcebergCorpus.TableNames.Concat(IcebergCorpus.AvroTableNames).Where(t => !NotRead.Contains(IcebergCorpus.Bare(t))))
+        // The three corpora: the Parquet one, and the same tables with Avro, and with ORC, data and delete files.
+        foreach (string table in IcebergCorpus.TableNames.Concat(IcebergCorpus.AvroTableNames).Concat(IcebergCorpus.OrcTableNames)
+                     .Where(t => !NotRead.Contains(IcebergCorpus.Bare(t))))
         {
             foreach (JsonElement c in IcebergCorpus.Table(table).GetProperty("cases").EnumerateArray()) data.Add(table, c.GetProperty("name").GetString()!);
         }
@@ -62,8 +63,8 @@ public sealed class IcebergScanTests
     }
 
     /// <summary>
-    /// A table read from Parquet files and the same table read from Avro files give one stream schema (a table may
-    /// have both: its batches are one stream), whatever types it has.
+    /// A table read from Parquet files and the same table read from Avro files, and from ORC files, give one stream
+    /// schema (a table may have all: its batches are one stream), whatever types it has.
     /// </summary>
     [Theory]
     [InlineData("types_v2")]
@@ -71,18 +72,53 @@ public sealed class IcebergScanTests
     [InlineData("evolve_v2")]
     [InlineData("defaults_v3")]
     [InlineData("namemap_v2")]
-    public void ParquetAndAvroDataFilesReadWithOneSchema(string table)
+    public void ParquetAvroAndOrcDataFilesReadWithOneSchema(string table)
     {
         (LazyFrame parquet, _) = Open(table, "current", pathColumn: "_file");
         (LazyFrame avro, _) = Open(IcebergCorpus.Avro + table, "current", pathColumn: "_file");
+        // The ORC tables Spark could not read back have no cases (see OrcTablesIcebergsJavaReaderCannotRead).
+        (LazyFrame orc, _) = HasCases(IcebergCorpus.Orc + table) ? Open(IcebergCorpus.Orc + table, "current", pathColumn: "_file") : Open(table, "current", pathColumn: "_file");
         using (parquet)
         using (avro)
+        using (orc)
         using (DataFrame p = parquet.Collect())
         using (DataFrame a = avro.Collect())
+        using (DataFrame o = orc.Collect())
         {
             // The engine's types in full (nested fields, units, time zones).
             Assert.Equal(p.Columns.Select(c => $"{c}: {p.Schema[c]}"), a.Columns.Select(c => $"{c}: {a.Schema[c]}"));
+            Assert.Equal(p.Columns.Select(c => $"{c}: {p.Schema[c]}"), o.Columns.Select(c => $"{c}: {o.Schema[c]}"));
             Assert.Equal(p.Height, a.Height);
+            Assert.Equal(p.Height, o.Height);
+        }
+    }
+
+    private static bool HasCases(string table) => IcebergCorpus.Table(table).GetProperty("cases").GetArrayLength() > 0;
+
+    /// <summary>
+    /// The ORC tables Iceberg 1.12's Java reader (Spark) cannot read back: one whose struct field has an initial-default
+    /// ("ORC cannot read default value for field st.b") reads, as the spec says, the rows the same table gives in
+    /// Parquet; ones whose plain ORC files (added with add_files) hold local date-times (ORC TIMESTAMP) for a timestamptz
+    /// column are refused, naming the column, as the Java reader refuses them ("Can not promote TIMESTAMP type").
+    /// </summary>
+    [Fact]
+    public void OrcTablesIcebergsJavaReaderCannotRead()
+    {
+        Assert.False(HasCases(IcebergCorpus.Orc + "defaults_v3"));
+        using (var lf = new LazyFrame(IcebergKernelScan.Scan(IcebergCorpus.Storage(IcebergCorpus.Orc + "defaults_v3"), null, null, null, null, null,
+                   IcebergCorpus.Map, CloudArgs.Local, "defaults_v3")))
+        {
+            TableMetadata metadata = MetadataFiles.Load(IcebergCorpus.Storage("defaults_v3"), null).Metadata;
+            ArrowSchema schema = TableScan.Plan(IcebergCorpus.Storage("defaults_v3"), metadata).ArrowSchema;
+            Assert.Equal(Expected("defaults_v3", "current", schema).Order(StringComparer.Ordinal), Rows(lf).Order(StringComparer.Ordinal));
+        }
+        foreach (string table in (string[])["addfiles_part_v2", "namemap_v2"])
+        {
+            Assert.False(HasCases(IcebergCorpus.Orc + table));
+            using var lf = new LazyFrame(IcebergKernelScan.Scan(IcebergCorpus.Storage(IcebergCorpus.Orc + table), null, null, null, null, null,
+                IcebergCorpus.Map, CloudArgs.Local, table));
+            var error = Assert.ThrowsAny<Exception>(() => lf.Collect().Dispose());
+            Assert.Contains("'ts': timestamp[ns] cannot be read as timestamp[us, UTC]", error.Message);
         }
     }
 
@@ -589,14 +625,6 @@ public sealed class IcebergScanTests
         }
     }
 
-    [Theory]
-    [InlineData("orcdata_v2", "ORC")]
-    public void TablesWhoseDataFilesAreNeitherParquetNorAvroAreRefusedWhenScanned(string table, string format)
-    {
-        var error = Assert.Throws<IcebergException>(() => Open(table, "current"));
-        Assert.Contains($"is {format}: this kernel reads Iceberg tables whose data files are Parquet or Avro", error.Message);
-    }
-
     // ------------------------------------------------------------------ the public entry
 
     [Fact]
@@ -664,6 +692,7 @@ public sealed class IcebergScanTests
     [InlineData("del_mor_v2")]
     [InlineData("del_mor_v3")]
     [InlineData("avrodata_v2")]
+    [InlineData("orcdata_v2")]
     public void Each_rows_position_is_its_place_in_its_data_file_whatever_deletes_leave_out(string table)
     {
         // What merge-on-read deletes write: the scan's position column, with equality deletes, position deletes and
@@ -683,8 +712,8 @@ public sealed class IcebergScanTests
             Assert.True(fileIds[positions[i]] == ids[i], $"{table}: row {ids[i]} at {positions[i]} of {Path.GetFileName(files[i])}, which holds {fileIds[positions[i]]} there");
             if (i > 0 && files[i] == files[i - 1] && positions[i] > positions[i - 1] + 1) skipped++;
         }
-        // The deleted rows left gaps (the check is not of positions that happen to count 0, 1, 2 …), but for Avro without deletes.
-        if (table != "avrodata_v2") Assert.True(skipped > 0, $"{table}: no row of a file was left out");
+        // The deleted rows left gaps (the check is not of positions that happen to count 0, 1, 2 …), but for Avro and ORC without deletes.
+        if (table is not ("avrodata_v2" or "orcdata_v2")) Assert.True(skipped > 0, $"{table}: no row of a file was left out");
 
         static long[] RawIds(string path)
         {
@@ -693,6 +722,12 @@ public sealed class IcebergScanTests
             {
                 using var avro = Kaminari.Seseragi.Files.Avro.AvroReader.Open(path, new Kaminari.Seseragi.Files.Avro.AvroReadOptions { Columns = ["id"] });
                 Collect(avro.ReadBatches(), all);
+            }
+            else if (path.EndsWith(".orc", StringComparison.Ordinal))
+            {
+                using var orc = Kaminari.Seseragi.Files.Orc.OrcFile.Open(path);
+                using var reader = orc.OpenReader(new Kaminari.Seseragi.Files.Orc.OrcReadOptions { Columns = ["id"] });
+                Collect(reader.ReadBatches(), all);
             }
             else
             {

@@ -5,6 +5,7 @@ using Kaminari.Sazanami.Grouping;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Avro;
+using Kaminari.Seseragi.Files.Orc;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
@@ -102,14 +103,14 @@ internal sealed class EqualityDeletes(TableScan scan, IFileStore? store, Func<st
     /// <summary>The key values of a delete file's rows, added to <paramref name="keys"/>.</summary>
     private void Collect(ContentFile file, string[][] keyPaths, KeyGroups keys)
     {
-        bool avro = TableScan.IsAvro(file);
-        if (!avro && !file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
-            throw new IcebergException($"The equality delete file '{file.FilePath}' is {file.FileFormat}: this kernel reads Parquet and Avro delete files.");
+        bool avro = TableScan.IsAvro(file), orc = TableScan.IsOrc(file);
+        if (!avro && !orc && !file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
+            throw new IcebergException($"The equality delete file '{file.FilePath}' is {file.FileFormat}: this kernel reads Parquet, Avro and ORC delete files.");
         string[] roots = [.. keyPaths.Select(p => p[0]).Distinct()];
         try
         {
             using var ids = new NativeArray<int>(0);
-            foreach (RecordBatch batch in avro ? AvroRows() : ParquetRows())
+            foreach (RecordBatch batch in avro ? AvroRows() : orc ? OrcRows() : ParquetRows())
             {
                 using (batch)
                 {
@@ -131,7 +132,7 @@ internal sealed class EqualityDeletes(TableScan scan, IFileStore? store, Func<st
                 }
             }
         }
-        catch (Exception e) when (e is ParquetFormatException or AvroFormatException or ArgumentException or IOException)
+        catch (Exception e) when (e is ParquetFormatException or AvroFormatException or OrcFormatException or ArgumentException or IOException)
         {
             throw new IcebergException($"The equality delete file '{file.FilePath}' cannot be read: {e.Message}", e);
         }
@@ -148,6 +149,13 @@ internal sealed class EqualityDeletes(TableScan scan, IFileStore? store, Func<st
         {
             using AvroDataset dataset = AvroDataset.Open([new AvroDatasetFile(resolve(file.FilePath), file.FileSizeInBytes)], scan.AvroDatasetOptions(store));
             using AvroDatasetReader reader = dataset.OpenReader(new AvroReadOptions { Columns = roots });
+            foreach (RecordBatch batch in reader.ReadBatches()) yield return batch;
+        }
+
+        IEnumerable<RecordBatch> OrcRows()
+        {
+            using OrcDataset dataset = OrcDataset.Open([new OrcDatasetFile(resolve(file.FilePath), file.FileSizeInBytes)], scan.OrcDatasetOptions(store));
+            using OrcDatasetReader reader = dataset.OpenReader(new OrcReadOptions { Columns = roots, MaxDegreeOfParallelism = 1 });
             foreach (RecordBatch batch in reader.ReadBatches()) yield return batch;
         }
     }

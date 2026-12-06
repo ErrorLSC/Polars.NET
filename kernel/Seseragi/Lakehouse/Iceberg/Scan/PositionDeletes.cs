@@ -6,6 +6,7 @@ using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
+using Kaminari.Seseragi.Files.Orc;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
@@ -79,16 +80,16 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
     }
 
     /// <summary>A position delete file's positions by data file (in the file's order), read from <paramref name="source"/>.</summary>
-    /// <exception cref="IcebergException">The file is not Parquet or Avro, or cannot be read.</exception>
+    /// <exception cref="IcebergException">The file is not Parquet, Avro or ORC, or cannot be read.</exception>
     internal static Dictionary<string, List<long>> Read(IRandomAccess source, ContentFile file)
     {
-        bool avro = TableScan.IsAvro(file);
-        if (!avro && !file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
-            throw new IcebergException($"The position delete file '{file.FilePath}' is {file.FileFormat}: this kernel reads Parquet and Avro delete files.");
+        bool avro = TableScan.IsAvro(file), orc = TableScan.IsOrc(file);
+        if (!avro && !orc && !file.FileFormat.Equals("PARQUET", StringComparison.OrdinalIgnoreCase))
+            throw new IcebergException($"The position delete file '{file.FilePath}' is {file.FileFormat}: this kernel reads Parquet, Avro and ORC delete files.");
         Dictionary<string, List<long>> byFile = new(StringComparer.Ordinal);
         try
         {
-            foreach (RecordBatch batch in avro ? AvroRows(source) : ParquetRows(source))
+            foreach (RecordBatch batch in avro ? AvroRows(source) : orc ? OrcRows(source) : ParquetRows(source))
             {
                 using (batch)
                 {
@@ -103,7 +104,7 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
                 }
             }
         }
-        catch (Exception e) when (e is ParquetFormatException or AvroFormatException or ArgumentException or IOException)
+        catch (Exception e) when (e is ParquetFormatException or AvroFormatException or OrcFormatException or ArgumentException or IOException)
         {
             throw new IcebergException($"The position delete file '{file.FilePath}' cannot be read: {e.Message}", e);
         }
@@ -120,6 +121,13 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
         static IEnumerable<RecordBatch> AvroRows(IRandomAccess source)
         {
             using AvroReader reader = AvroReader.Open(new RandomAccessStream(source, 0), new AvroReadOptions { Columns = ["file_path", "pos"] });
+            foreach (RecordBatch batch in reader.ReadBatches()) yield return batch;
+        }
+
+        static IEnumerable<RecordBatch> OrcRows(IRandomAccess source)
+        {
+            using OrcFile orc = OrcFile.Open(source);
+            using OrcReader reader = orc.OpenReader(new OrcReadOptions { Columns = ["file_path", "pos"], MaxDegreeOfParallelism = 1 });
             foreach (RecordBatch batch in reader.ReadBatches()) yield return batch;
         }
     }

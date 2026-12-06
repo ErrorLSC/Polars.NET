@@ -1,6 +1,7 @@
 using Kaminari.Samidare.IR;
 using Apache.Arrow;
 using Kaminari.Seseragi.Files.Avro;
+using Kaminari.Seseragi.Files.Orc;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
@@ -128,6 +129,14 @@ public static class IcebergKernelScan
                         scan.AvroDatasetOptions(storage.Store, includePathColumn, rowIndex, lineage));
                     probe = avro;
                     using AvroDatasetReader reader = avro.OpenReader();
+                    streamSchema = reader.Schema;
+                }
+                else if (TableScan.IsOrc(first))
+                {
+                    var orc = OrcDataset.Open([new OrcDatasetFile(resolve(first.FilePath), first.FileSizeInBytes, TableScan.FileValues(first, includePathColumn, lineage))],
+                        scan.OrcDatasetOptions(storage.Store, includePathColumn, rowIndex, lineage));
+                    probe = orc;
+                    using OrcDatasetReader reader = orc.OpenReader();
                     streamSchema = reader.Schema;
                 }
                 else
@@ -263,7 +272,9 @@ public static class IcebergKernelScan
 
         /// <summary>
         /// Whether the reader, given the engine's filter, delivers exactly the rows it holds for: as a dataset of the first
-        /// data file tells (Parquet and Avro datasets lower a filter alike, over the columns as the dataset types them).
+        /// data file tells. Parquet, Avro and ORC datasets lower a filter alike (their shape is made of the columns as the
+        /// dataset types them, the same for all three, and of the files' path and constant values), so the first file's
+        /// format answers for a table of several.
         /// </summary>
         public bool Exactly(ScalarExpr filter)
         {
@@ -277,6 +288,11 @@ public static class IcebergKernelScan
                 case AvroDataset avro:
                 {
                     using AvroDatasetReader reader = avro.OpenReader(new AvroReadOptions { Filter = filter, FilterRows = true });
+                    return reader.FiltersExactly;
+                }
+                case OrcDataset orc:
+                {
+                    using OrcDatasetReader reader = orc.OpenReader(new OrcReadOptions { Filter = filter, FilterRows = true });
                     return reader.FiltersExactly;
                 }
                 default:
@@ -299,7 +315,7 @@ public static class IcebergKernelScan
             // Some column is read to count the rows (a column a file lacks still has its rows).
             if (columns is []) columns = [scan.ArrowSchema.FieldsList[0].Name];
             long? left = run.Limit;
-            // The Parquet data files, then the Avro ones (a table may have both: write.format.default changed).
+            // The Parquet data files, then the Avro ones, then the ORC ones (a table may have all: write.format.default changed).
             if (files.Parquet.Length > 0)
             {
                 using ParquetDataset dataset = ParquetDataset.Open(files.Parquet, options);
@@ -328,6 +344,24 @@ public static class IcebergKernelScan
                     MaxRows = left,
                     MaxDegreeOfParallelism = Environment.ProcessorCount,
                     // Avro has no statistics: the rows the reader can tell fail the engine's filter are left out.
+                    Filter = run.Filter,
+                    FilterRows = run.Filter is not null,
+                });
+                foreach (RecordBatch batch in reader.ReadBatches())
+                {
+                    left -= batch.Length;
+                    yield return batch;
+                }
+            }
+            if (files.Orc.Length > 0 && left is not <= 0)
+            {
+                using OrcDataset dataset = OrcDataset.Open(files.Orc, scan.OrcDatasetOptions(storage.Store, pathColumn, rowIndex, lineage));
+                using OrcDatasetReader reader = dataset.OpenReader(new OrcReadOptions
+                {
+                    Columns = columns,
+                    MaxRows = left,
+                    MaxDegreeOfParallelism = Environment.ProcessorCount,
+                    // The engine's filter: the rows the reader can tell fail it are left out.
                     Filter = run.Filter,
                     FilterRows = run.Filter is not null,
                 });
