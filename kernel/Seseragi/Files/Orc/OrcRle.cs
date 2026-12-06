@@ -95,7 +95,10 @@ internal static class OrcRle
         ulong signBit = 1UL << (baseBytes * 8 - 1);
         long @base = (raw & signBit) != 0 ? -(long)(raw & ~signBit) : (long)raw;
         pos = Direct(stream, pos, width, target, signed: false);
-        if (patchWidth + width > 64) throw new InvalidDataException($"A patched-base run patches {patchWidth} bits above {width}-bit values.");
+        // A patch's width is rounded up to the width codes, so with the values' it may pass 64 bits (ORC Java writes
+        // 56-bit patches above 10-bit values): its top bits are zero, shifted out as ORC's readers shift them. Above
+        // 64-bit values nothing can be patched.
+        if (width >= 64 && patches > 0) throw new InvalidDataException($"A patched-base run patches {patchWidth} bits above {width}-bit values.");
         int entryWidth = ClosestFixedBits(gapWidth + patchWidth);
         if (entryWidth > 64) throw new InvalidDataException("A patched-base run's patch entries are wider than 64 bits.");
         int entryBytes = (int)BitUnpackingMsb.PackedBytes(patches, entryWidth);
