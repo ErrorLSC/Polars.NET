@@ -92,6 +92,25 @@ internal abstract class ClaimedWork
         Volatile.Write(ref _state, 0);
     }
 
+    /// <summary>
+    /// Queues the work for a helper on the thread pool that runs it when, as it starts, no one has claimed it and
+    /// <paramref name="budget"/> has a thread left, which it holds while it runs; else it leaves the work to whoever
+    /// needs it. The thread is taken when the helper starts, never while it is queued.
+    /// </summary>
+    public void Offer(WorkBudget budget) =>
+        ThreadPool.UnsafeQueueUserWorkItem(static state =>
+        {
+            if (Volatile.Read(ref state.Work._state) != 0 || !state.Budget.TryEnter()) return;
+            try
+            {
+                if (state.Work.TryClaim()) state.Work.Run();
+            }
+            finally
+            {
+                state.Budget.Exit();
+            }
+        }, (Work: this, Budget: budget), preferLocal: false);
+
     /// <summary>Queues the work for a helper on the thread pool, which holds a thread of <paramref name="budget"/> (taken by the caller) while it runs.</summary>
     public void Help(WorkBudget budget) =>
         ThreadPool.UnsafeQueueUserWorkItem(static state =>

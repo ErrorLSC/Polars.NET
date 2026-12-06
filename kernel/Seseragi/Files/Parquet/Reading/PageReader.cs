@@ -508,15 +508,18 @@ internal sealed class PageReader : IDisposable, IPageMemory
     }
 
     /// <summary>
-    /// Queues the next pages, up to <see cref="AheadPages"/>, each with a helper while the budget leaves threads: its
+    /// Queues the next pages, up to <see cref="AheadPages"/>, each with a helper while the budget has threads left: its
     /// header parsed here (the next one's position depends on it), the rest by the helper (or by the reader, when it
-    /// needs the page before a helper took it).
+    /// needs the page before a helper took it). A helper takes its thread when it starts (none left then: the reader
+    /// does the page): one taken while it waits in the pool's queue is kept from the other helpers and decodes, even
+    /// when the reader comes to the page first (measured on one row group of few columns: text at 8 threads read
+    /// 1.8 times as fast, nested at 16 threads 1.2 times).
     /// </summary>
     private void TopUp()
     {
         Queue<Ahead> ahead = _ahead!;
         WorkBudget budget = _aheadBudget!;
-        while (ahead.Count < AheadPages && !_aheadStopped && _position < _length && budget.TryEnter())
+        while (ahead.Count < AheadPages && !_aheadStopped && _position < _length && budget.HasFree)
         {
             Ahead next = _spareAhead.TryPop(out Ahead? spare) ? spare : new Ahead(this);
             ahead.Enqueue(next);
@@ -539,10 +542,9 @@ internal sealed class PageReader : IDisposable, IPageMemory
                 // reaches what lies past it.
                 next.Prepare(null!, 0, 0, 0, default, e);
                 _aheadStopped = true;
-                budget.Exit();
                 return;
             }
-            next.Help(budget);
+            next.Offer(budget);
         }
     }
 

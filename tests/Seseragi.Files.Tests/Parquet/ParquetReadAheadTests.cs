@@ -226,6 +226,39 @@ public sealed class ParquetReadAheadTests : IDisposable
         Assert.Equal(inOrder, Walk(ahead: true));
     }
 
+    /// <summary>
+    /// With every thread of the budget at work, nothing is queued ahead (helpers would find no thread as they start):
+    /// the reader reads every page itself, the same pages, and the budget is left as it was.
+    /// </summary>
+    [Fact]
+    public void A_Budget_With_No_Thread_Left_Reads_Nothing_Ahead()
+    {
+        byte[] bytes = Write("zstd", ParquetPageVersion.V2, "plain");
+        using ParquetFile file = ParquetFile.Open(bytes);
+        var meta = file.Thrift.RowGroups[0].Columns[0].MetaData!;
+        long start = meta.DictionaryPageOffset ?? meta.DataPageOffset;
+        ReadOnlyMemory<byte> chunk = bytes.AsMemory((int)start, (int)meta.TotalCompressedSize);
+
+        (int Pages, int Ahead) Walk(Kaminari.Sazanami.Concurrency.WorkBudget? budget)
+        {
+            using var pages = new Kaminari.Seseragi.Files.Parquet.Reading.PageReader(chunk, meta.Codec, verifyChecksums: true);
+            if (budget is not null) pages.UseReadAhead(budget);
+            int read = 0;
+            while (pages.TryNext(out _)) read++;
+            return (read, pages.PagesReadAhead);
+        }
+
+        var busy = new Kaminari.Sazanami.Concurrency.WorkBudget(2);
+        Assert.True(busy.TryEnter() && busy.TryEnter());
+        var inOrder = Walk(null);
+        Assert.True(inOrder.Pages > 20, $"{inOrder.Pages} pages");
+        Assert.Equal((inOrder.Pages, 0), Walk(busy));
+        Assert.False(busy.HasFree);
+        busy.Exit();
+        Assert.True(Walk(busy).Ahead > 0); // a thread left: pages are queued ahead
+        Assert.True(SpinWait.SpinUntil(() => busy.HasFree, TimeSpan.FromSeconds(30))); // and the threads helpers took are given back
+    }
+
     /// <summary>A read stopped after its first batch lets the pages read ahead go (helpers still at work included).</summary>
     [Theory]
     [InlineData("zstd", "plain")]
