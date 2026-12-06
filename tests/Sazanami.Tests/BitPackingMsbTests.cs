@@ -59,6 +59,10 @@ public class BitPackingMsbTests
         Assert.Equal(0, BitPackingMsb.Pack([0, 0, 0], 0, []));
         Assert.Throws<ArgumentException>(() => BitPackingMsb.Pack([4], 2, new byte[1]));
         Assert.Throws<ArgumentException>(() => BitPackingMsb.Pack([1, 1, 1], 3, new byte[1]));
+        // whole-byte widths, the misfit after values that fit
+        Assert.Throws<ArgumentException>(() => BitPackingMsb.Pack([1, 256], 8, new byte[2]));
+        Assert.Throws<ArgumentException>(() => BitPackingMsb.Pack([1, 2, 1UL << 24], 24, new byte[9]));
+        Assert.Throws<ArgumentException>(() => BitPackingMsb.Pack([1, 1UL << 56], 56, new byte[14]));
         Assert.Throws<ArgumentOutOfRangeException>(() => BitPackingMsb.Pack([1], 65, new byte[9]));
     }
 }
