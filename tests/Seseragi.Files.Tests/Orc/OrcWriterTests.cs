@@ -66,7 +66,7 @@ public class OrcWriterTests
         Assert.Equal(404u, file.Footer.Writer);
         Assert.Equal(6u, file.PostScript.WriterVersion);
         Assert.Equal(1, file.Footer.Calendar);
-        Assert.Equal(0ul, file.Footer.RowIndexStride);
+        Assert.Equal(10_000ul, file.Footer.RowIndexStride);
         Assert.StartsWith("Kaminari.Seseragi ", file.SoftwareVersion);
         OrcColumnStatistics id = file.FileStatistics[1];
         long[] present = [.. values.Where(static v => v.HasValue).Select(static v => v!.Value)];

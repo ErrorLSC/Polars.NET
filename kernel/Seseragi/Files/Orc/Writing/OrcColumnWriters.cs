@@ -17,7 +17,9 @@ internal readonly record struct OrcStreamOut(OrcStreamKind Kind, int Column, Orc
 /// Writes one ORC column (a type of the tree) over the stripes of a file: the slots of an Arrow array it is given (the
 /// slots whose parents have a value: a child of a null struct or list is not written), each slot a bit of the PRESENT
 /// stream (kept only in stripes where a slot is null) and each value encoded into the column's streams, its statistics
-/// gathered for the stripe and, merged, the file. Children are written by their parent.
+/// gathered per row group, merged into the stripe's (as ORC Java merges them) and those into the file's. With a row
+/// index, each group's start (the streams' positions) and statistics go into the column's ROW_INDEX stream. Children
+/// are written by their parent, and begin and end their groups with it.
 /// </summary>
 internal abstract class OrcColumnWriter : IDisposable
 {
@@ -26,9 +28,13 @@ internal abstract class OrcColumnWriter : IDisposable
     private readonly NativeArray<int> _values = new(0);
     private readonly List<OrcOutStream> _streams = [];
     private readonly List<IntegerRleV2Writer> _integers = [];
+    private OrcRowIndex? _rowIndex;
+    private OrcOutStream? _rowIndexStream;
+    private NativeArray<long>? _presentMarks;
 
     // The stripe's PRESENT bits not written yet: all of them true, while no slot of the stripe was null (a stripe
-    // without nulls has no PRESENT stream, so they are only written when a null comes).
+    // without nulls has no PRESENT stream, so they are only written when a null comes). With a row index, the bits
+    // before each group (_presentMarks) are kept to give the groups' PRESENT positions when they are written.
     private long _ones;
     private bool _presentWritten;
 
@@ -42,6 +48,7 @@ internal abstract class OrcColumnWriter : IDisposable
         Compressor = compressor;
         _presentStream = Stream();
         _present = new BooleanRleWriter(_presentStream);
+        Group = new OrcStatisticsBuilder(node.Statistics);
         Stripe = new OrcStatisticsBuilder(node.Statistics);
         File = new OrcStatisticsBuilder(node.Statistics);
     }
@@ -53,7 +60,10 @@ internal abstract class OrcColumnWriter : IDisposable
 
     protected OrcCompressor Compressor { get; }
 
-    /// <summary>The column's statistics over the stripe being written.</summary>
+    /// <summary>The column's statistics over the row group being written (the stripe, without a row index).</summary>
+    public OrcStatisticsBuilder Group { get; }
+
+    /// <summary>The column's statistics over the stripe being written (its groups' merged, as each ends).</summary>
     public OrcStatisticsBuilder Stripe { get; }
 
     /// <summary>The column's statistics over the stripes written.</summary>
@@ -67,6 +77,65 @@ internal abstract class OrcColumnWriter : IDisposable
 
     /// <summary>The children's writers, in column order.</summary>
     public virtual IReadOnlyList<OrcColumnWriter> Children => [];
+
+    /// <summary>Whether the column writes a row index.</summary>
+    protected bool Indexed => _rowIndex is not null;
+
+    /// <summary>The position values of the column's own streams in the stripe's row index entries.</summary>
+    protected int OwnPositions { get; set; }
+
+    /// <summary>Makes the column (and its children) write a row index.</summary>
+    public void IndexRows()
+    {
+        _rowIndex = new OrcRowIndex();
+        _rowIndexStream = new OrcOutStream(Compressor);
+        _presentMarks = new NativeArray<long>(0);
+        foreach (OrcColumnWriter child in Children) child.IndexRows();
+    }
+
+    /// <summary>
+    /// Begins a row group (and the children's): with a row index, the streams' positions taken (the PRESENT stream's
+    /// later, where its bits are not written yet).
+    /// </summary>
+    public void BeginGroup()
+    {
+        if (_rowIndex is not null)
+        {
+            int group = _rowIndex.Begin();
+            if (_presentWritten) _present.Position(_rowIndex.Present(group));
+            else
+            {
+                if (_presentMarks!.Capacity <= group) _presentMarks.Grow(Math.Max(16, group + 1), group);
+                _presentMarks[group] = _ones;
+            }
+            OwnPositions = Position(_rowIndex.Own(group));
+        }
+        foreach (OrcColumnWriter child in Children) child.BeginGroup();
+    }
+
+    /// <summary>Ends the row group (and the children's): its statistics into the row index and merged into the stripe's.</summary>
+    public void EndGroup()
+    {
+        EndGroupStatistics();
+        foreach (OrcColumnWriter child in Children) child.EndGroup();
+    }
+
+    /// <summary>The group's statistics into the row index, merged into the stripe's, emptied for the next.</summary>
+    protected virtual void EndGroupStatistics() => CloseGroup();
+
+    /// <inheritdoc cref="EndGroupStatistics"/>
+    protected void CloseGroup()
+    {
+        _rowIndex?.AddStatistics(Group);
+        Stripe.Merge(Group);
+        Group.Reset();
+    }
+
+    /// <summary>Where group <paramref name="group"/>'s positions of the column's own streams go (with a row index).</summary>
+    protected Span<long> OwnPositionsOf(int group) => _rowIndex!.Own(group);
+
+    /// <summary>The positions of the column's own streams (as ORC Java records them, in its streams' order) into <paramref name="into"/>; returns the values written.</summary>
+    protected virtual int Position(Span<long> into) => 0;
 
     /// <summary>The bytes of the stripe's streams so far (a bound: chunks being gathered counted as they are).</summary>
     public virtual long PendingBytes
@@ -88,6 +157,7 @@ internal abstract class OrcColumnWriter : IDisposable
             long bytes = 4L * _values.Capacity;
             foreach (OrcOutStream stream in _streams) bytes += stream.HeldBytes;
             foreach (IntegerRleV2Writer integers in _integers) bytes += integers.HeldBytes;
+            if (_rowIndex is not null) bytes += _rowIndex.HeldBytes + _rowIndexStream!.HeldBytes + 8L * _presentMarks!.Capacity;
             return bytes;
         }
     }
@@ -149,16 +219,26 @@ internal abstract class OrcColumnWriter : IDisposable
                 values[n] = slot;
                 n += valid ? 1 : 0;
             }
-            if (n < slots.Length) Stripe.AddNull();
+            if (n < slots.Length) Group.AddNull();
         }
         WriteValues(array, values[..n]);
 
         static bool Valid(ReadOnlySpan<byte> bitmap, int bit) => (bitmap[bit >> 3] & (1 << (bit & 7))) != 0;
 
-        // The stripe's first null: the bits before it (all true) are written; from here on bits are written as they come.
+        // The stripe's first null: the bits before it (all true) are written, the PRESENT position of each group begun
+        // taken where its bits start; from here on bits are written as they come.
         void WriteOnes()
         {
-            for (long k = 0; k < _ones; k++) _present.Write(true);
+            long k = 0;
+            if (_rowIndex is not null)
+            {
+                for (int group = 0; group < _rowIndex.Groups; group++)
+                {
+                    for (long mark = _presentMarks![group]; k < mark; k++) _present.Write(true);
+                    _present.Position(_rowIndex.Present(group));
+                }
+            }
+            for (; k < _ones; k++) _present.Write(true);
             _ones = 0;
             _presentWritten = true;
         }
@@ -168,14 +248,15 @@ internal abstract class OrcColumnWriter : IDisposable
     protected abstract void WriteValues(IArrowArray array, ReadOnlySpan<int> positions);
 
     /// <summary>
-    /// Ends the stripe: encoders flushed, streams finished and added to <paramref name="streams"/> in the order of
-    /// their kinds (PRESENT only when a slot was null), their bytes counted in the statistics; then the children's.
+    /// Ends the stripe (its last group ended): encoders flushed, streams finished and added to <paramref name="streams"/>
+    /// in the order of their kinds (PRESENT only when a slot was null), their bytes counted in the statistics, the row
+    /// index (with one) added to <paramref name="indexes"/>; then the children's.
     /// </summary>
-    public void FinishStripe(List<OrcStreamOut> streams)
+    public void FinishStripe(List<OrcStreamOut> streams, List<OrcStreamOut> indexes)
     {
         _present.Flush();
         int first = streams.Count;
-        if (Stripe.HasNull) streams.Add(new(OrcStreamKind.Present, Column, _presentStream));
+        if (_presentWritten) streams.Add(new(OrcStreamKind.Present, Column, _presentStream));
         FinishStreams(streams);
         for (int i = first; i < streams.Count; i++)
         {
@@ -183,7 +264,16 @@ internal abstract class OrcColumnWriter : IDisposable
             stream.Finish();
             Stripe.AddBytesOnDisk(stream.Length);
         }
-        foreach (OrcColumnWriter child in Children) child.FinishStripe(streams);
+        if (_rowIndex is not null)
+        {
+            // (the PRESENT positions only where the stripe keeps the stream: a stream's 1 or 2 values, the runs', the bits')
+            int present = _presentWritten ? (Compressor.Codec == OrcCompression.None ? 3 : 4) : 0;
+            _rowIndexStream!.Reset();
+            _rowIndex.WriteTo(_rowIndexStream, present, OwnPositions);
+            _rowIndexStream.Finish();
+            indexes.Add(new(OrcStreamKind.RowIndex, Column, _rowIndexStream));
+        }
+        foreach (OrcColumnWriter child in Children) child.FinishStripe(streams, indexes);
     }
 
     /// <summary>Flushes the column's encoders and adds its streams (other than PRESENT) in the order of their kinds.</summary>
@@ -194,6 +284,8 @@ internal abstract class OrcColumnWriter : IDisposable
     {
         File.Merge(Stripe);
         Stripe.Reset();
+        Group.Reset();
+        _rowIndex?.Reset();
         _ones = 0;
         _presentWritten = false;
         foreach (OrcOutStream stream in _streams) stream.Reset();
@@ -214,6 +306,10 @@ internal abstract class OrcColumnWriter : IDisposable
         foreach (OrcOutStream stream in _streams) stream.Dispose();
         foreach (IntegerRleV2Writer integers in _integers) integers.Dispose();
         _values.Dispose();
+        _rowIndex?.Dispose();
+        _rowIndexStream?.Dispose();
+        _presentMarks?.Dispose();
+        Group.Dispose();
         Stripe.Dispose();
         File.Dispose();
         foreach (OrcColumnWriter child in Children) child.Dispose();
@@ -261,9 +357,11 @@ internal sealed class BooleanColumnWriter : OrcColumnWriter
         {
             bool value = booleans.GetValue(p)!.Value;
             _bits.Write(value);
-            Stripe.Add(value);
+            Group.Add(value);
         }
     }
+
+    protected override int Position(Span<long> into) => _bits.Position(into);
 
     protected override void FinishStreams(List<OrcStreamOut> streams)
     {
@@ -291,9 +389,11 @@ internal sealed class ByteColumnWriter : OrcColumnWriter
         foreach (int p in positions)
         {
             _bytes.Write((byte)values[p]);
-            Stripe.Add(values[p]);
+            Group.Add(values[p]);
         }
     }
+
+    protected override int Position(Span<long> into) => _bytes.Position(into);
 
     protected override void FinishStreams(List<OrcStreamOut> streams)
     {
@@ -357,7 +457,7 @@ internal sealed class IntegerColumnWriter : OrcColumnWriter
                 throw new ArgumentException($"ORC column '{Node.Path}' was given {array.Data.DataType.Name} values.");
         }
         foreach (long value in longs) _ints.Write(value);
-        Stripe.AddIntegers(longs);
+        Group.AddIntegers(longs);
 
         static void Gather<T>(ReadOnlySpan<T> values, ReadOnlySpan<int> positions, Span<long> longs) where T : unmanaged, IBinaryInteger<T>
         {
@@ -370,6 +470,8 @@ internal sealed class IntegerColumnWriter : OrcColumnWriter
         _longs.Dispose();
         base.Dispose();
     }
+
+    protected override int Position(Span<long> into) => _ints.Position(into);
 
     protected override void FinishStreams(List<OrcStreamOut> streams)
     {
@@ -398,7 +500,7 @@ internal sealed class FloatColumnWriter : OrcColumnWriter
             {
                 BinaryPrimitives.WriteSingleLittleEndian(_data.GetSpan(4), values[p]);
                 _data.Advance(4);
-                Stripe.Add(values[p]);
+                Group.Add(values[p]);
             }
         }
         else
@@ -408,10 +510,12 @@ internal sealed class FloatColumnWriter : OrcColumnWriter
             {
                 BinaryPrimitives.WriteDoubleLittleEndian(_data.GetSpan(8), values[p]);
                 _data.Advance(8);
-                Stripe.Add(values[p]);
+                Group.Add(values[p]);
             }
         }
     }
+
+    protected override int Position(Span<long> into) => _data.Position(into);
 
     protected override void FinishStreams(List<OrcStreamOut> streams) => streams.Add(new(OrcStreamKind.Data, Column, _data));
 }
@@ -464,8 +568,14 @@ internal sealed class BinaryColumnWriter : OrcColumnWriter
         {
             _data.Write(value);
             _lengths.Write(value.Length);
-            Stripe.AddBinary(value.Length);
+            Group.AddBinary(value.Length);
         }
+    }
+
+    protected override int Position(Span<long> into)
+    {
+        int n = _data.Position(into);
+        return n + _lengths.Position(into[n..]);
     }
 
     protected override void FinishStreams(List<OrcStreamOut> streams)
@@ -479,23 +589,27 @@ internal sealed class BinaryColumnWriter : OrcColumnWriter
 /// <summary>
 /// STRING: dictionary-encoded (DICTIONARY_V2: indices, the entries' lengths and bytes) where the stripe's distinct
 /// values are at most 0.8 of its values, else the values' bytes and lengths (DIRECT_V2), judged once per stripe as ORC
-/// Java judges: when 10000 values came, else when the stripe ends (a stripe without values keeps the dictionary).
-/// Values go into a dictionary until the stripe is judged; judged direct, the ones gathered are written out and the
-/// rest go straight to the streams.
+/// Java judges its first: with a row index when the stripe's first row group ends, without one when 10000 values came,
+/// else when the stripe ends (no values yet keeps the dictionary). Values go into a dictionary until the stripe is
+/// judged; judged direct, the ones gathered are written out and the rest go straight to the streams. Dictionary-encoded,
+/// the indices are written when the stripe ends, and the groups' positions in them and string bounds taken then.
 /// </summary>
 internal sealed class StringColumnWriter : OrcColumnWriter
 {
     /// <summary>The share of distinct values up to which a stripe's strings are dictionary-encoded (ORC Java's orc.dictionary.key.threshold).</summary>
-    public const float DictionaryKeyRatio = 0.8f;
+    public const double DictionaryKeyRatio = 0.8;
 
-    /// <summary>The values after which the stripe is judged early (ORC Java judges at its first row group, 10000 rows).</summary>
+    /// <summary>The values after which a stripe without a row index is judged early (ORC Java judges at its first row group, 10000 rows).</summary>
     public const int EarlyCheck = 10_000;
 
     private readonly OrcOutStream _data, _lengthStream, _dictionaryData;
     private readonly IntegerRleV2Writer _lengths, _indexWriter;
     private readonly ByteArrayDictionary _dictionary = new();
-    private readonly NativeArray<int> _indices = new(0);
-    private int _count;
+    private readonly NativeArray<int> _indices = new(0), _seen = new(0), _order = new(0);
+    // Per group ended while dictionary-encoded: its values, their bytes, whether it had a null (statistics completed
+    // with bounds when the stripe ends).
+    private readonly NativeArray<long> _groups = new(0);
+    private int _count, _groupCount;
     private bool _direct, _judged;
 
     public StringColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor) : base(node, column, compressor)
@@ -509,7 +623,7 @@ internal sealed class StringColumnWriter : OrcColumnWriter
 
     public override long PendingBytes => base.PendingBytes + (_direct ? 0 : _dictionary.ByteSize + 4L * _count);
 
-    public override long HeldBytes => base.HeldBytes + _dictionary.ScratchBytes + 4L * _indices.Capacity;
+    public override long HeldBytes => base.HeldBytes + _dictionary.ScratchBytes + 4L * (_indices.Capacity + _seen.Capacity + _order.Capacity) + 8L * _groups.Capacity;
 
     // Values and their bytes counted per batch; bounds per value while direct, else from the dictionary when it goes.
     protected override void WriteValues(IArrowArray array, ReadOnlySpan<int> positions)
@@ -524,20 +638,20 @@ internal sealed class StringColumnWriter : OrcColumnWriter
             var values = new ArrowByteValues(array);
             foreach (int p in positions) bytes += Add(values.Get(p));
         }
-        Stripe.AddStrings(positions.Length, bytes);
+        Group.AddStrings(positions.Length, bytes);
 
         int Add(ReadOnlySpan<byte> value)
         {
             if (_direct)
             {
-                Stripe.AddStringBound(value);
+                Group.AddStringBound(value);
                 _data.Write(value);
                 _lengths.Write(value.Length);
                 return value.Length;
             }
             if (_indices.Capacity <= _count) _indices.Grow(Math.Max(1024, _count * 2), _count);
             _indices[_count++] = _dictionary.GetOrAdd(value);
-            if (!_judged && _count >= EarlyCheck)
+            if (!_judged && !Indexed && _count >= EarlyCheck)
             {
                 _judged = true;
                 if (!KeepsDictionary()) GoDirect();
@@ -546,26 +660,58 @@ internal sealed class StringColumnWriter : OrcColumnWriter
         }
     }
 
+    // Direct: the data's position, then the lengths'. Dictionary-encoded: none yet (taken as the indices are written).
+    protected override int Position(Span<long> into)
+    {
+        if (!_direct) return 0;
+        int n = _data.Position(into);
+        return n + _lengths.Position(into[n..]);
+    }
+
+    // The stripe judged when its first group ends (without a row index: when it ends, unless judged early); a
+    // dictionary-encoded group's statistics wait for the stripe's end.
+    protected override void EndGroupStatistics()
+    {
+        if (!_direct && !_judged)
+        {
+            _judged = true;
+            if (!KeepsDictionary()) GoDirect();
+        }
+        if (_direct)
+        {
+            CloseGroup();
+            return;
+        }
+        if (_groups.Capacity < 3 * (_groupCount + 1)) _groups.Grow(3 * Math.Max(16, _groupCount + 1), 3 * _groupCount);
+        Span<long> group = _groups.AsSpan(3 * _groupCount++, 3);
+        (group[0], group[1], group[2]) = ((long)Group.Values, Group.StringBytes, Group.HasNull ? 1 : 0);
+        Group.Reset();
+    }
+
+    // As ORC Java compares: the share as a float against the threshold as a double (exactly 0.8 as a float lies above
+    // 0.8: 800 distinct of 1000 values go direct).
     private bool KeepsDictionary() => _count == 0 || (float)_dictionary.Count / _count <= DictionaryKeyRatio;
 
-    // The values gathered written out directly; the rest of the stripe goes straight to the streams.
+    // The values gathered written out directly (all of the stripe's first group's, with a row index); the rest of the
+    // stripe goes straight to the streams.
     private void GoDirect()
     {
         foreach (int index in _indices.AsSpan(0, _count))
         {
             ReadOnlySpan<byte> value = _dictionary[index];
-            Stripe.AddStringBound(value);
+            Group.AddStringBound(value);
             _data.Write(value);
             _lengths.Write(value.Length);
         }
         _dictionary.Clear();
         _count = 0;
         _direct = true;
+        // (the first group's positions: the streams' starts, all zero)
+        OwnPositions = Compressor.Codec == OrcCompression.None ? 3 : 5;
     }
 
     protected override void FinishStreams(List<OrcStreamOut> streams)
     {
-        if (!_direct && !_judged && !KeepsDictionary()) GoDirect();
         if (_direct)
         {
             _lengths.Flush();
@@ -575,11 +721,55 @@ internal sealed class StringColumnWriter : OrcColumnWriter
             streams.Add(new(OrcStreamKind.Length, Column, _lengthStream));
             return;
         }
-        foreach (int index in _indices.AsSpan(0, _count)) _indexWriter.Write(index);
+        // Group by group: the indices written (the group's position where they start) and the group's bounds.
+        int entries = _dictionary.Count;
+        ReadOnlySpan<int> indices = _indices.AsSpan(0, _count);
+        if (Ranked())
+        {
+            // No entry is cut (none past 1024 bytes): the bounds are the least and greatest entry, whatever their order,
+            // found by the entries' ranks (the dictionary sorted once).
+            ReadOnlySpan<int> rank = _seen.AsSpan(0, entries), order = _order.AsSpan(0, entries);
+            for (int g = 0, at = 0; g < _groupCount; at += (int)_groups[3 * g], g++)
+            {
+                int low = int.MaxValue, high = -1;
+                StartGroup(g);
+                foreach (int index in indices.Slice(at, (int)_groups[3 * g]))
+                {
+                    _indexWriter.Write(index);
+                    int r = rank[index];
+                    low = Math.Min(low, r);
+                    high = Math.Max(high, r);
+                }
+                if (high >= 0)
+                {
+                    Group.AddStringBound(_dictionary[order[low]]);
+                    Group.AddStringBound(_dictionary[order[high]]);
+                }
+                CloseGroup();
+            }
+        }
+        else
+        {
+            // The bounds over the entries in the order they first came in the group: what its values give in theirs (a
+            // value seen before in the group changes no bound: the minimum stays at or below it, the maximum at or
+            // above, cut bounds included).
+            _seen.Reserve(entries);
+            Span<int> seen = _seen.AsSpan(0, entries);
+            seen.Fill(-1);
+            for (int g = 0, at = 0; g < _groupCount; at += (int)_groups[3 * g], g++)
+            {
+                StartGroup(g);
+                foreach (int index in indices.Slice(at, (int)_groups[3 * g]))
+                {
+                    _indexWriter.Write(index);
+                    if (seen[index] == g) continue;
+                    seen[index] = g;
+                    Group.AddStringBound(_dictionary[index]);
+                }
+                CloseGroup();
+            }
+        }
         _indexWriter.Flush();
-        // The bounds over the entries, in the order they first came: what the values give in theirs (a value seen
-        // before changes no bound: the minimum stays at or below it, the maximum at or above, cut bounds included).
-        for (int i = 0; i < _dictionary.Count; i++) Stripe.AddStringBound(_dictionary[i]);
         for (int i = 0; i < _dictionary.Count; i++)
         {
             ReadOnlySpan<byte> entry = _dictionary[i];
@@ -592,13 +782,47 @@ internal sealed class StringColumnWriter : OrcColumnWriter
         streams.Add(new(OrcStreamKind.Data, Column, _data));
         streams.Add(new(OrcStreamKind.Length, Column, _lengthStream));
         streams.Add(new(OrcStreamKind.DictionaryData, Column, _dictionaryData));
+
+        // A group's statistics begun: its position in the indices, its counts.
+        void StartGroup(int g)
+        {
+            ReadOnlySpan<long> group = _groups.AsSpan(3 * g, 3);
+            if (Indexed) OwnPositions = _indexWriter.Position(OwnPositionsOf(g));
+            Group.AddStrings((int)group[0], group[1]);
+            if (group[2] != 0) Group.AddNull();
+        }
+
+        // Whether the groups' bounds are found by ranks: no entry past the bounds' 1024 bytes, and sorting the entries
+        // costs fewer comparisons than the values (else each group's distinct entries are compared, as they first came).
+        // Ranks in _seen, the entries in order in _order.
+        bool Ranked()
+        {
+            if (entries == 0 || (long)entries * (BitOperations.Log2((uint)entries) + 1) > _count) return false;
+            for (int i = 0; i < entries; i++)
+            {
+                if (_dictionary[i].Length > OrcStatisticsBuilder.MaxStringBytes) return false;
+            }
+            _order.Reserve(entries);
+            _seen.Reserve(entries);
+            Span<int> order = _order.AsSpan(0, entries), rank = _seen.AsSpan(0, entries);
+            for (int i = 0; i < entries; i++) order[i] = i;
+            order.Sort(new EntryOrder(_dictionary));
+            for (int i = 0; i < entries; i++) rank[order[i]] = i;
+            return true;
+        }
+    }
+
+    // Dictionary entries by their bytes (a struct: sorting allocates nothing).
+    private readonly struct EntryOrder(ByteArrayDictionary dictionary) : IComparer<int>
+    {
+        public int Compare(int a, int b) => dictionary[a].SequenceCompareTo(dictionary[b]);
     }
 
     public override void ResetStripe()
     {
         base.ResetStripe();
         _dictionary.Clear();
-        _count = 0;
+        _count = _groupCount = 0;
         _direct = _judged = false;
     }
 
@@ -606,6 +830,9 @@ internal sealed class StringColumnWriter : OrcColumnWriter
     {
         _dictionary.Dispose();
         _indices.Dispose();
+        _seen.Dispose();
+        _order.Dispose();
+        _groups.Dispose();
         base.Dispose();
     }
 }
@@ -660,7 +887,7 @@ internal sealed class TimestampColumnWriter : OrcColumnWriter
                 (long stored, long millis) = Split(seconds, nanos);
                 _seconds.Write(stored - Base2015);
                 _nanos.Write(FormatNanos(nanos));
-                Stripe.AddTimestamp(millis, nanos % 1_000_000);
+                Group.AddTimestamp(millis, nanos % 1_000_000);
             }
         }
     }
@@ -730,6 +957,12 @@ internal sealed class TimestampColumnWriter : OrcColumnWriter
         return (long)nanos << 3 | (long)zeros;
     }
 
+    protected override int Position(Span<long> into)
+    {
+        int n = _seconds.Position(into);
+        return n + _nanos.Position(into[n..]);
+    }
+
     protected override void FinishStreams(List<OrcStreamOut> streams)
     {
         _seconds.Flush();
@@ -763,8 +996,14 @@ internal sealed class DecimalColumnWriter : OrcColumnWriter
             Span<byte> span = _data.GetSpan(Varint.MaxLength128);
             _data.Advance(Varint.Write128(span, Varint.ToZigZag(unscaled)));
             _scales.Write(type.Scale);
-            Stripe.AddDecimal(unscaled, type.Scale);
+            Group.AddDecimal(unscaled, type.Scale);
         }
+    }
+
+    protected override int Position(Span<long> into)
+    {
+        int n = _data.Position(into);
+        return n + _scales.Position(into[n..]);
     }
 
     protected override void FinishStreams(List<OrcStreamOut> streams)
@@ -789,7 +1028,7 @@ internal sealed class StructColumnWriter(OrcWriteNode node, int column, OrcCompr
 
     protected override void WriteValues(IArrowArray array, ReadOnlySpan<int> positions)
     {
-        Stripe.AddValues(positions.Length);
+        Group.AddValues(positions.Length);
         // The children of the array's data, not offset by it: slot s of the struct is slot offset + s of each child.
         ArrayData data = array.Data;
         Span<int> slots = Scratch(_childSlots, positions.Length);
@@ -802,7 +1041,7 @@ internal sealed class StructColumnWriter(OrcWriteNode node, int column, OrcCompr
     {
         Span<int> slots = Scratch(_childSlots, count);
         for (int i = 0; i < count; i++) slots[i] = start + i;
-        Stripe.AddValues(count);
+        Group.AddValues(count);
         for (int f = 0; f < fields.Length; f++) fields[f].Write(batch.Column(f), slots);
     }
 
@@ -838,9 +1077,11 @@ internal sealed class ListColumnWriter : OrcColumnWriter
 
     protected override void WriteValues(IArrowArray array, ReadOnlySpan<int> positions)
     {
-        Span<int> slots = ListColumnWriters.Entries(array, positions, _childSlots, _lengths, Stripe, Node.Path, out IArrowArray items);
+        Span<int> slots = ListColumnWriters.Entries(array, positions, _childSlots, _lengths, Group, Node.Path, out IArrowArray items);
         _items.Write(items, slots);
     }
+
+    protected override int Position(Span<long> into) => _lengths.Position(into);
 
     protected override void FinishStreams(List<OrcStreamOut> streams)
     {
@@ -878,7 +1119,7 @@ internal sealed class MapColumnWriter : OrcColumnWriter
 
     protected override void WriteValues(IArrowArray array, ReadOnlySpan<int> positions)
     {
-        Span<int> slots = ListColumnWriters.Entries(array, positions, _childSlots, _lengths, Stripe, Node.Path, out IArrowArray entries);
+        Span<int> slots = ListColumnWriters.Entries(array, positions, _childSlots, _lengths, Group, Node.Path, out IArrowArray entries);
         // The entries' struct: its children offset by it, as a struct's fields are.
         ArrayData data = entries.Data;
         for (int i = 0; i < slots.Length; i++) slots[i] += data.Offset;
@@ -892,6 +1133,8 @@ internal sealed class MapColumnWriter : OrcColumnWriter
         _keys.Write(ArrowArrayFactory.BuildArray(data.Children[0]), slots);
         _values.Write(ArrowArrayFactory.BuildArray(data.Children[1]), slots);
     }
+
+    protected override int Position(Span<long> into) => _lengths.Position(into);
 
     protected override void FinishStreams(List<OrcStreamOut> streams)
     {

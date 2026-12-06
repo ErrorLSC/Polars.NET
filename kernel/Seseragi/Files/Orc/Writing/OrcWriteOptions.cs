@@ -15,6 +15,20 @@ internal sealed record OrcWriteOptions
     /// <summary>The bytes a stripe's streams take, about, before the stripe is written out (ORC Java's default: 64 MiB).</summary>
     public long StripeBytes { get; init; } = 64L * 1024 * 1024;
 
+    /// <summary>
+    /// The rows of a row group (ORC Java's default: 10000): each column's row index gives the groups' starts in its
+    /// streams and their statistics. 0 writes no row index.
+    /// </summary>
+    public int RowIndexStride
+    {
+        get;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            field = value;
+        }
+    } = 10_000;
+
     /// <summary>The file's user metadata (the footer's key-value pairs).</summary>
     public IReadOnlyList<KeyValuePair<string, byte[]>> UserMetadata { get; init; } = [];
 

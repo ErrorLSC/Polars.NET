@@ -70,6 +70,14 @@ internal sealed class ByteRleWriter(OrcOutStream output)
     /// <summary>Writes out the values gathered.</summary>
     public void Flush() => WriteValues();
 
+    /// <summary>The position for ORC's row index (as ORC Java records it): the stream's, then the values gathered (a run's length in a run); returns the values written.</summary>
+    public int Position(Span<long> into)
+    {
+        int n = output.Position(into);
+        into[n] = _count;
+        return n + 1;
+    }
+
     private void WriteValues()
     {
         if (_count == 0) return;
@@ -116,6 +124,14 @@ internal sealed class BooleanRleWriter(OrcOutStream output)
             _bytes.Write((byte)_current);
             _current = _bits = 0;
         }
+    }
+
+    /// <summary>The position for ORC's row index: the bytes' (<see cref="ByteRleWriter.Position"/>), then the bits of the byte being gathered; returns the values written.</summary>
+    public int Position(Span<long> into)
+    {
+        int n = _bytes.Position(into);
+        into[n] = _bits;
+        return n + 1;
     }
 
     /// <summary>Writes out the values gathered (a partial byte padded with zeros).</summary>
@@ -246,6 +262,14 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
             DetermineEncoding();
             WriteValues();
         }
+    }
+
+    /// <summary>The position for ORC's row index (as ORC Java records it): the stream's, then the values gathered; returns the values written.</summary>
+    public int Position(Span<long> into)
+    {
+        int n = _output.Position(into);
+        into[n] = _count;
+        return n + 1;
     }
 
     /// <summary>Writes out the values gathered.</summary>

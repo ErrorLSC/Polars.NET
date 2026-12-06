@@ -9,7 +9,9 @@ namespace Kaminari.Seseragi.Files.Orc;
 /// <see cref="OrcWriteOptions.StripeBytes"/> (each its columns' streams, then its footer), the stripes' statistics,
 /// the footer (types with their attributes, stripes, user metadata, the file's statistics, the calendar: Julian and
 /// Gregorian, as Iceberg declares its proleptic days), the postscript and its length. Run-length encoding version 2;
-/// strings dictionary-encoded where they repeat; no row index (stride 0), so every statistic is complete on its own.
+/// strings dictionary-encoded where they repeat. A row index (<see cref="OrcWriteOptions.RowIndexStride"/> rows to a
+/// group, ORC Java's 10000) gives each group's start in every stream and its statistics, so readers skip groups; the
+/// stripes' statistics are their groups' merged, as ORC Java merges them.
 /// The writer names itself with an id no other writer has (404) and version 6, its software "Kaminari.Seseragi".
 /// Batches are written synchronously on the caller's thread.
 /// </summary>
@@ -24,7 +26,7 @@ internal sealed class OrcWriter : IDisposable
     /// <summary>The calendar the footer declares: Julian before 1582-10-15, Gregorian after (dates written as proleptic days, as Iceberg's).</summary>
     public const int JulianGregorian = 1;
 
-    /// <summary>The rows written at a time: the stripe's size is checked between them.</summary>
+    /// <summary>The rows written at a time (at most: a row group ends between them): the stripe's size is checked between them.</summary>
     private const int SegmentRows = 8192;
 
     /// <summary>The software version the footer carries.</summary>
@@ -37,11 +39,12 @@ internal sealed class OrcWriter : IDisposable
     private readonly StructColumnWriter _root;
     private readonly List<OrcColumnWriter> _columns = [];
     private readonly List<OrcStripeInfo> _stripes = [];
-    private readonly List<OrcStreamOut> _stripeStreams = [];
+    private readonly List<OrcStreamOut> _stripeStreams = [], _indexStreams = [];
     private readonly NativeBufferWriter _stripeStatistics = new(), _message = new();
     private readonly OrcOutStream _compressed;
     private long _written, _rows, _stripeRows;
-    private bool _done;
+    private int _groupRows;
+    private bool _done, _groupOpen;
 
     private OrcWriter(Stream stream, Schema schema, OrcWriteOptions options)
     {
@@ -51,6 +54,7 @@ internal sealed class OrcWriter : IDisposable
         _compressor = new OrcCompressor(options.Compression, options.CompressionBlockSize, options.CompressionLevel);
         _compressed = new OrcOutStream(_compressor);
         _root = (StructColumnWriter)OrcColumnWriter.Create(_schema, 0, _compressor);
+        if (options.RowIndexStride > 0) _root.IndexRows();
         Flatten(_root);
 
         void Flatten(OrcColumnWriter writer)
@@ -82,12 +86,20 @@ internal sealed class OrcWriter : IDisposable
         ObjectDisposedException.ThrowIf(_done, this);
         if (batch.ColumnCount != _root.Children.Count)
             throw new ArgumentException($"The batch has {batch.ColumnCount} columns; the ORC file's schema has {_root.Children.Count}.", nameof(batch));
-        for (int start = 0; start < batch.Length; start += SegmentRows)
+        int stride = _options.RowIndexStride;
+        for (int start = 0, count; start < batch.Length; start += count)
         {
-            int count = Math.Min(SegmentRows, batch.Length - start);
+            count = Math.Min(SegmentRows, batch.Length - start);
+            if (stride > 0) count = Math.Min(count, stride - _groupRows);
+            if (!_groupOpen)
+            {
+                _root.BeginGroup();
+                _groupOpen = true;
+            }
             _root.WriteRoot(batch, start, count);
             _rows += count;
             _stripeRows += count;
+            if (stride > 0 && (_groupRows += count) == stride) EndGroup();
             if (_root.PendingBytes >= _options.StripeBytes) FlushStripe();
         }
     }
@@ -97,11 +109,18 @@ internal sealed class OrcWriter : IDisposable
     {
         ObjectDisposedException.ThrowIf(_done, this);
         if (_stripeRows == 0) return;
+        if (_groupOpen) EndGroup();
         Header();
-        List<OrcStreamOut> streams = _stripeStreams;
+        List<OrcStreamOut> streams = _stripeStreams, indexes = _indexStreams;
         streams.Clear();
-        _root.FinishStripe(streams);
-        long offset = _written, data = 0;
+        indexes.Clear();
+        _root.FinishStripe(streams, indexes);
+        long offset = _written, index = 0, data = 0;
+        foreach (OrcStreamOut s in indexes)
+        {
+            Put(s.Stream.Bytes);
+            index += s.Stream.Length;
+        }
         foreach (OrcStreamOut s in streams)
         {
             Put(s.Stream.Bytes);
@@ -109,14 +128,9 @@ internal sealed class OrcWriter : IDisposable
         }
         var proto = new ProtobufWriter(_message);
         _message.ResetWrittenCount();
-        foreach (OrcStreamOut s in streams)
-        {
-            int stream = proto.Begin(1);
-            proto.Varint(1, (ulong)s.Kind);
-            proto.Varint(2, (ulong)s.Column);
-            proto.Varint(3, (ulong)s.Stream.Length);
-            proto.End(stream);
-        }
+        // The streams in the file's order: the row indexes first.
+        foreach (OrcStreamOut s in indexes) Stream(proto, s);
+        foreach (OrcStreamOut s in streams) Stream(proto, s);
         foreach (OrcColumnWriter column in _columns)
         {
             int encoding = proto.Begin(2);
@@ -126,13 +140,22 @@ internal sealed class OrcWriter : IDisposable
         }
         if (_schema.HasWallClockTimestamps) proto.String(3, "UTC");
         long footer = PutCompressed(_message.WrittenSpan);
-        _stripes.Add(new OrcStripeInfo((ulong)offset, 0, (ulong)data, (ulong)footer, (ulong)_stripeRows));
+        _stripes.Add(new OrcStripeInfo((ulong)offset, (ulong)index, (ulong)data, (ulong)footer, (ulong)_stripeRows));
         var statistics = new ProtobufWriter(_stripeStatistics);
         int stripe = statistics.Begin(1);
         foreach (OrcColumnWriter column in _columns) column.Stripe.Write(statistics, 1);
         statistics.End(stripe);
         _root.ResetStripe();
         _stripeRows = 0;
+
+        static void Stream(ProtobufWriter proto, OrcStreamOut s)
+        {
+            int stream = proto.Begin(1);
+            proto.Varint(1, (ulong)s.Kind);
+            proto.Varint(2, (ulong)s.Column);
+            proto.Varint(3, (ulong)s.Stream.Length);
+            proto.End(stream);
+        }
     }
 
     /// <summary>Writes the last stripe, the metadata, footer and postscript: the file is complete.</summary>
@@ -167,7 +190,7 @@ internal sealed class OrcWriter : IDisposable
         }
         proto.Varint(6, (ulong)_rows);
         foreach (OrcColumnWriter column in _columns) column.File.Write(proto, 7);
-        proto.Varint(8, 0);
+        proto.Varint(8, (ulong)_options.RowIndexStride);
         proto.Varint(9, WriterId);
         proto.Varint(11, JulianGregorian);
         proto.String(12, SoftwareVersion);
@@ -219,6 +242,14 @@ internal sealed class OrcWriter : IDisposable
             proto.End(pair);
         }
         proto.End(type);
+    }
+
+    // The row group ends: its statistics into the row index, merged into the stripe's.
+    private void EndGroup()
+    {
+        _root.EndGroup();
+        _groupOpen = false;
+        _groupRows = 0;
     }
 
     private void Header()

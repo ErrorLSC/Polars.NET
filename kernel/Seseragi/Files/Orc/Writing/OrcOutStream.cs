@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Compression;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Compression;
@@ -7,9 +8,10 @@ namespace Kaminari.Seseragi.Files.Orc;
 
 /// <summary>
 /// The bytes of one ORC stream (or a metadata message) as they go into the file: without compression as written;
-/// with it, cut into chunks of the compression block size, each compressed as soon as it is full, behind a 3-byte
-/// header (its length and whether it is stored as it is: a chunk compression does not shrink is). The bytes of the
-/// chunk not yet full wait in an open buffer; <see cref="Finish"/> compresses them. Native memory only.
+/// with it, cut into chunks of the compression block size, each behind a 3-byte header (its length and whether it is
+/// stored as it is: a chunk compression does not shrink is). A chunk is compressed when bytes come after it, as ORC
+/// Java spills it: the bytes of the last chunk, full or not, wait in an open buffer (so a position at a chunk's end is
+/// that chunk's, as ORC Java's row index gives it); <see cref="Finish"/> compresses them. Native memory only.
 /// </summary>
 internal sealed class OrcOutStream(OrcCompressor compressor) : IDisposable
 {
@@ -40,18 +42,37 @@ internal sealed class OrcOutStream(OrcCompressor compressor) : IDisposable
             return;
         }
         _open.Advance(count);
-        if (_open.WrittenCount >= compressor.BlockSize) Cut(whole: false);
+        if (_open.WrittenCount > compressor.BlockSize) Cut(whole: false);
+    }
+
+    /// <summary>
+    /// Writes the stream's position into <paramref name="into"/> as ORC's row index keeps it, and returns the values
+    /// written: without compression the bytes so far (1 value); with it, where the open chunk starts among the
+    /// compressed bytes and the bytes in it so far (2 values).
+    /// </summary>
+    public int Position(Span<long> into)
+    {
+        into[0] = _done.WrittenCount;
+        if (_open is null) return 1;
+        into[1] = _open.WrittenCount;
+        return 2;
     }
 
     /// <summary>Appends <paramref name="bytes"/>.</summary>
     public void Write(ReadOnlySpan<byte> bytes)
     {
+        if (_open is null)
+        {
+            _done.Write(bytes);
+            return;
+        }
         while (!bytes.IsEmpty)
         {
-            // At most a block at a time: the open buffer never grows past one.
-            int take = _open is null ? bytes.Length : Math.Min(bytes.Length, compressor.BlockSize - _open.WrittenCount);
-            bytes[..take].CopyTo(GetSpan(take));
-            Advance(take);
+            // At most a block at a time: the open buffer never grows past one (a full one goes out as more comes).
+            if (_open.WrittenCount >= compressor.BlockSize) Cut(whole: true);
+            int take = Math.Min(bytes.Length, compressor.BlockSize - _open.WrittenCount);
+            bytes[..take].CopyTo(_open.GetSpan(take));
+            _open.Advance(take);
             bytes = bytes[take..];
         }
     }
@@ -76,12 +97,13 @@ internal sealed class OrcOutStream(OrcCompressor compressor) : IDisposable
         _open?.ResetWrittenCount();
     }
 
-    // Compresses the open bytes' whole blocks (with whole: the rest too), moving what is left to the buffer's start.
+    // Compresses the open bytes' blocks that have bytes after them (with whole: all of them), moving what is left to
+    // the buffer's start.
     private void Cut(bool whole)
     {
         Span<byte> open = _open!.Written;
         int at = 0, block = compressor.BlockSize;
-        while (open.Length - at >= block || (whole && at < open.Length))
+        while (open.Length - at > block || (whole && at < open.Length))
         {
             int length = Math.Min(block, open.Length - at);
             compressor.Chunk(open.Slice(at, length), _done);

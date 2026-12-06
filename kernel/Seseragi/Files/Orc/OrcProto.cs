@@ -127,9 +127,15 @@ internal sealed record OrcColumnStatistics
 
     public long? IntMax { get; init; }
 
+    /// <summary>The integers' sum (none once it overflowed).</summary>
+    public long? IntSum { get; init; }
+
     public double? DoubleMin { get; init; }
 
     public double? DoubleMax { get; init; }
+
+    /// <summary>The doubles' sum.</summary>
+    public double? DoubleSum { get; init; }
 
     public byte[]? StringMin { get; init; }
 
@@ -262,7 +268,7 @@ internal static class OrcProto
         return [.. stripes];
     });
 
-    private static OrcColumnStatistics ColumnStatistics(ReadOnlySpan<byte> bytes)
+    internal static OrcColumnStatistics ColumnStatistics(ReadOnlySpan<byte> bytes)
     {
         var statistics = new OrcColumnStatistics();
         var reader = new ProtobufReader(bytes);
@@ -297,6 +303,7 @@ internal static class OrcProto
             {
                 if (field == 1) s = s with { IntMin = reader.ReadSInt64() };
                 else if (field == 2) s = s with { IntMax = reader.ReadSInt64() };
+                else if (field == 3) s = s with { IntSum = reader.ReadSInt64() };
                 else reader.Skip(type);
             }
             return s;
@@ -309,6 +316,7 @@ internal static class OrcProto
             {
                 if (field == 1 && type == ProtobufWireType.Fixed64) s = s with { DoubleMin = reader.ReadDouble() };
                 else if (field == 2 && type == ProtobufWireType.Fixed64) s = s with { DoubleMax = reader.ReadDouble() };
+                else if (field == 3 && type == ProtobufWireType.Fixed64) s = s with { DoubleSum = reader.ReadDouble() };
                 else reader.Skip(type);
             }
             return s;

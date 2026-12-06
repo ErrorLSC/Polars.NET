@@ -108,6 +108,36 @@ public class IcebergOrcWriteTests
     }
 
     [IcebergSparkFact]
+    public void Spark_reads_the_row_groups_of_our_orc_files_a_filter_keeps()
+    {
+        // 25000 rows in an ORC file: row groups of 10000 rows, each with its statistics, which Spark (orc-core) skips by
+        // where a filter rules them out, then reads from where the row index says each stream of a kept group starts.
+        // The rows it reads, as from the same rows in a Parquet table.
+        using var wh = new Warehouse();
+        using (DataFrame rows = DataFrame.From<Typed>([.. Enumerable.Range(0, 25_000).Select(Many)]))
+        {
+            rows.WriteIceberg(wh.Table("orc"), properties: new Dictionary<string, string> { ["write.format.default"] = "orc" });
+            rows.WriteIceberg(wh.Table("parquet"));
+        }
+        string[] filters = ["id BETWEEN 12345 AND 12360", "id >= 24990", "id BETWEEN 20000 AND 20100 AND site = 'south'", "inner.x = 17777", "id = 9999 OR id = 10000"];
+        List<string[]> spark = wh.Spark([.. Queries("orc"), .. Queries("parquet")]);
+        int half = spark.Count / 2;
+        Assert.Contains(spark[half - 1], static count => long.Parse(count) > 20_000);
+        Assert.Equal([16, 10, 33, 1, 2], spark[..(half - 1)].Select(static r => r.Length));
+        Assert.Equal(spark[..(half - 1)].Select(static r => string.Join('|', r)), spark[half..^1].Select(static r => string.Join('|', r)));
+
+        string[] Queries(string t) =>
+            [.. filters.Select(f => Render.Replace("{t}", t).Replace(" ORDER BY id", $" WHERE {f} ORDER BY id")), $"Q:SELECT CAST(record_count AS STRING) FROM local.db.{t}.files"];
+
+        static Typed Many(int i) => new(i, (i % 3) switch { 0 => "north", 1 => "south", _ => "east" }, i % 7 == 0 ? null : i / 4m - 1000,
+            i % 5 == 0 ? null : new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero).AddSeconds((i - 12_000) * 100_003L).AddTicks(i % 10 * 10),
+            new DateTime(2000, 1, 1).AddMinutes(i * 13).AddTicks(i % 7 * 10), i % 9 == 0 ? null : new DateOnly(1900, 1, 1).AddDays(i),
+            i % 6 == 0 ? null : i * 0.5f, i % 4 == 0 ? null : BitConverter.GetBytes(i), i % 11 == 0 ? null : new Inner(i, i % 2 == 0 ? null : "y" + i % 50),
+            i % 13 == 0 ? null : [.. Enumerable.Range(0, i % 4).Select(k => k == 1 ? null : (int?)(i + k))],
+            i % 17 == 0 ? null : new() { ["k" + i % 5] = i % 3 == 0 ? null : i });
+    }
+
+    [IcebergSparkFact]
     public void Orc_position_delete_files_we_write_are_applied_by_Spark_and_Sparks_by_us()
     {
         using var wh = new Warehouse();

@@ -183,6 +183,9 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
         _sum += bytes;
     }
 
+    /// <summary>The bytes of the string values (their summed lengths).</summary>
+    public long StringBytes => _sum;
+
     /// <summary>
     /// A string value's bytes against the bounds, as ORC Java's StringStatisticsImpl takes them: a bound cut past 1024
     /// bytes is what later values compare with, so with such values the bounds depend on their order.
@@ -580,6 +583,9 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
     {
         bool any = Values > 0;
         var statistics = new OrcColumnStatistics { Values = Values, HasNull = HasNull };
+        // (sums as written: an integer's unless it overflowed, a double's always)
+        if (Kind == OrcStatisticsKind.Integer && !_sumOverflowed) statistics = statistics with { IntSum = _sum };
+        if (Kind == OrcStatisticsKind.Double) statistics = statistics with { DoubleSum = _dsum };
         return Kind switch
         {
             OrcStatisticsKind.Integer when any => statistics with { IntMin = _min, IntMax = _max },
