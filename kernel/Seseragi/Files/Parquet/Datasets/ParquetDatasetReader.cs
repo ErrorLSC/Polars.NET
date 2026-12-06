@@ -55,9 +55,9 @@ namespace Kaminari.Seseragi.Files.Parquet;
 public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
 {
     /// <summary>
-    /// How many units (row groups) beyond the one the consumer waits for are decoded at once, per thread. Measured
-    /// (16 threads; 2000 small files, 64 mid-sized, 4 large, 60 partitioned): 1, 2, 4 and 8 read as fast; 1 holds the
-    /// least memory.
+    /// How many units (row groups) beyond the one the consumer waits for are decoded at once, per thread. Measured at
+    /// equal cores (16 threads), 2 against 1: 32 files of one 27 MiB row group 2% faster, but 2000 small files and 60
+    /// partitioned ones 5% slower, 64 mid-sized and 4 large as fast; the same memory (the bytes in flight bound it).
     /// </summary>
     internal const int UnitsAheadPerThread = 1;
 
