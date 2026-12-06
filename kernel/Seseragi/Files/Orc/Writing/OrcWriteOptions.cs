@@ -29,6 +29,24 @@ internal sealed record OrcWriteOptions
         }
     } = 10_000;
 
+    /// <summary>
+    /// The columns given a Bloom filter per row group (BLOOM_FILTER_UTF8 streams), named as ORC Java's
+    /// <c>orc.bloom.filter.columns</c> names them (<see cref="OrcWriteSchema.ColumnsNamed"/>): comma-separated paths of
+    /// field names, or <c>*</c> for every column. Names matching no column are passed over. None without a row index.
+    /// </summary>
+    public string BloomFilterColumns { get; init; } = "";
+
+    /// <summary>The false positive probability the Bloom filters are sized for (ORC Java's default: 0.01), above 0 and below 1.</summary>
+    public double BloomFilterFpp
+    {
+        get;
+        init
+        {
+            if (!(value > 0 && value < 1)) throw new ArgumentOutOfRangeException(nameof(value), value, "A Bloom filter's false positive probability lies above 0 and below 1.");
+            field = value;
+        }
+    } = 0.01;
+
     /// <summary>The file's user metadata (the footer's key-value pairs).</summary>
     public IReadOnlyList<KeyValuePair<string, byte[]>> UserMetadata { get; init; } = [];
 

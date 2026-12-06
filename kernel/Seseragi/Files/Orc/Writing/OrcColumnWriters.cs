@@ -7,6 +7,9 @@ using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Encodings;
+using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Hashing;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Files.Orc;
 
@@ -18,7 +21,8 @@ internal readonly record struct OrcStreamOut(OrcStreamKind Kind, int Column, Orc
 /// slots whose parents have a value: a child of a null struct or list is not written), each slot a bit of the PRESENT
 /// stream (kept only in stripes where a slot is null) and each value encoded into the column's streams, its statistics
 /// gathered per row group, merged into the stripe's (as ORC Java merges them) and those into the file's. With a row
-/// index, each group's start (the streams' positions) and statistics go into the column's ROW_INDEX stream. Children
+/// index, each group's start (the streams' positions) and statistics go into the column's ROW_INDEX stream, and with a
+/// Bloom filter each group's filter of its values (as ORC Java hashes them) into its BLOOM_FILTER_UTF8 stream. Children
 /// are written by their parent, and begin and end their groups with it.
 /// </summary>
 internal abstract class OrcColumnWriter : IDisposable
@@ -29,7 +33,7 @@ internal abstract class OrcColumnWriter : IDisposable
     private readonly List<OrcOutStream> _streams = [];
     private readonly List<IntegerRleV2Writer> _integers = [];
     private OrcRowIndex? _rowIndex;
-    private OrcOutStream? _rowIndexStream;
+    private OrcOutStream? _rowIndexStream, _bloomStream;
     private NativeArray<long>? _presentMarks;
 
     // The stripe's PRESENT bits not written yet: all of them true, while no slot of the stripe was null (a stripe
@@ -81,16 +85,35 @@ internal abstract class OrcColumnWriter : IDisposable
     /// <summary>Whether the column writes a row index.</summary>
     protected bool Indexed => _rowIndex is not null;
 
+    /// <summary>
+    /// The Bloom filter of the row group being written (null: the column has none). Values go in as ORC Java hashes
+    /// them: integers and dates as longs, floats as doubles, strings and binaries by their bytes, timestamps by their
+    /// statistics' milliseconds, decimals by their text, lists and maps by their lengths; booleans and structs add none.
+    /// </summary>
+    protected HiveBloomFilter? Bloom { get; private set; }
+
+    /// <summary>Whether the column writes Bloom filters (its encoding then says they are UTF-8 ones).</summary>
+    public bool HasBloomFilter => Bloom is not null;
+
     /// <summary>The position values of the column's own streams in the stripe's row index entries.</summary>
     protected int OwnPositions { get; set; }
 
-    /// <summary>Makes the column (and its children) write a row index.</summary>
-    public void IndexRows()
+    /// <summary>
+    /// Makes the column (and its children) write a row index of groups of <paramref name="stride"/> rows, and Bloom
+    /// filters (sized for <paramref name="stride"/> entries at <paramref name="fpp"/>) where <paramref name="bloomColumns"/>
+    /// says so (by column id).
+    /// </summary>
+    public void IndexRows(int stride, ReadOnlySpan<bool> bloomColumns, double fpp)
     {
         _rowIndex = new OrcRowIndex();
         _rowIndexStream = new OrcOutStream(Compressor);
         _presentMarks = new NativeArray<long>(0);
-        foreach (OrcColumnWriter child in Children) child.IndexRows();
+        if (bloomColumns[Column])
+        {
+            Bloom = new HiveBloomFilter(stride, fpp);
+            _bloomStream = new OrcOutStream(Compressor);
+        }
+        foreach (OrcColumnWriter child in Children) child.IndexRows(stride, bloomColumns, fpp);
     }
 
     /// <summary>
@@ -113,11 +136,43 @@ internal abstract class OrcColumnWriter : IDisposable
         foreach (OrcColumnWriter child in Children) child.BeginGroup();
     }
 
-    /// <summary>Ends the row group (and the children's): its statistics into the row index and merged into the stripe's.</summary>
+    /// <summary>
+    /// Ends the row group (and the children's): its statistics into the row index and merged into the stripe's, its
+    /// Bloom filter (with one) into the stream of filters and cleared.
+    /// </summary>
     public void EndGroup()
     {
         EndGroupStatistics();
+        if (Bloom is not null) EndBloomFilter();
         foreach (OrcColumnWriter child in Children) child.EndGroup();
+    }
+
+    // The group's filter as the next BloomFilter of the stream's BloomFilterIndex message (field 1): its hash functions
+    // (field 1) and its words as little-endian bytes (utf8bitset, field 3).
+    private void EndBloomFilter()
+    {
+        HiveBloomFilter bloom = Bloom!;
+        int bytes = bloom.ByteCount;
+        Span<byte> head = stackalloc byte[3 * Varint.MaxLength + 3];
+        int body = 2 + Varint.Length((ulong)bloom.HashFunctions) + Varint.Length((ulong)bytes) + bytes, n = 0;
+        head[n++] = 1 << 3 | 2;
+        n += Varint.Write(head[n..], (ulong)body);
+        head[n++] = 1 << 3;
+        n += Varint.Write(head[n..], (ulong)bloom.HashFunctions);
+        head[n++] = 3 << 3 | 2;
+        n += Varint.Write(head[n..], (ulong)bytes);
+        _bloomStream!.Write(head[..n]);
+        if (BitConverter.IsLittleEndian) _bloomStream.Write(MemoryMarshal.AsBytes(bloom.Words));
+        else
+        {
+            Span<byte> word = stackalloc byte[8];
+            foreach (ulong w in bloom.Words)
+            {
+                BinaryPrimitives.WriteUInt64LittleEndian(word, w);
+                _bloomStream.Write(word);
+            }
+        }
+        bloom.Clear();
     }
 
     /// <summary>The group's statistics into the row index, merged into the stripe's, emptied for the next.</summary>
@@ -158,6 +213,7 @@ internal abstract class OrcColumnWriter : IDisposable
             foreach (OrcOutStream stream in _streams) bytes += stream.HeldBytes;
             foreach (IntegerRleV2Writer integers in _integers) bytes += integers.HeldBytes;
             if (_rowIndex is not null) bytes += _rowIndex.HeldBytes + _rowIndexStream!.HeldBytes + 8L * _presentMarks!.Capacity;
+            if (Bloom is not null) bytes += Bloom.ByteCount + _bloomStream!.HeldBytes;
             return bytes;
         }
     }
@@ -250,7 +306,7 @@ internal abstract class OrcColumnWriter : IDisposable
     /// <summary>
     /// Ends the stripe (its last group ended): encoders flushed, streams finished and added to <paramref name="streams"/>
     /// in the order of their kinds (PRESENT only when a slot was null), their bytes counted in the statistics, the row
-    /// index (with one) added to <paramref name="indexes"/>; then the children's.
+    /// index (with one) added to <paramref name="indexes"/>, followed by its Bloom filters (with them); then the children's.
     /// </summary>
     public void FinishStripe(List<OrcStreamOut> streams, List<OrcStreamOut> indexes)
     {
@@ -272,6 +328,11 @@ internal abstract class OrcColumnWriter : IDisposable
             _rowIndex.WriteTo(_rowIndexStream, present, OwnPositions);
             _rowIndexStream.Finish();
             indexes.Add(new(OrcStreamKind.RowIndex, Column, _rowIndexStream));
+            if (_bloomStream is not null)
+            {
+                _bloomStream.Finish();
+                indexes.Add(new(OrcStreamKind.BloomFilterUtf8, Column, _bloomStream));
+            }
         }
         foreach (OrcColumnWriter child in Children) child.FinishStripe(streams, indexes);
     }
@@ -286,6 +347,7 @@ internal abstract class OrcColumnWriter : IDisposable
         Stripe.Reset();
         Group.Reset();
         _rowIndex?.Reset();
+        _bloomStream?.Reset();
         _ones = 0;
         _presentWritten = false;
         foreach (OrcOutStream stream in _streams) stream.Reset();
@@ -308,6 +370,8 @@ internal abstract class OrcColumnWriter : IDisposable
         _values.Dispose();
         _rowIndex?.Dispose();
         _rowIndexStream?.Dispose();
+        _bloomStream?.Dispose();
+        Bloom?.Dispose();
         _presentMarks?.Dispose();
         Group.Dispose();
         Stripe.Dispose();
@@ -391,6 +455,10 @@ internal sealed class ByteColumnWriter : OrcColumnWriter
             _bytes.Write((byte)values[p]);
             Group.Add(values[p]);
         }
+        if (Bloom is { } bloom)
+        {
+            foreach (int p in positions) bloom.AddLong(values[p]);
+        }
     }
 
     protected override int Position(Span<long> into) => _bytes.Position(into);
@@ -458,6 +526,10 @@ internal sealed class IntegerColumnWriter : OrcColumnWriter
         }
         foreach (long value in longs) _ints.Write(value);
         Group.AddIntegers(longs);
+        if (Bloom is { } bloom)
+        {
+            foreach (long value in longs) bloom.AddLong(value);
+        }
 
         static void Gather<T>(ReadOnlySpan<T> values, ReadOnlySpan<int> positions, Span<long> longs) where T : unmanaged, IBinaryInteger<T>
         {
@@ -502,6 +574,10 @@ internal sealed class FloatColumnWriter : OrcColumnWriter
                 _data.Advance(4);
                 Group.Add(values[p]);
             }
+            if (Bloom is { } bloom)
+            {
+                foreach (int p in positions) bloom.AddDouble(values[p]);
+            }
         }
         else
         {
@@ -511,6 +587,10 @@ internal sealed class FloatColumnWriter : OrcColumnWriter
                 BinaryPrimitives.WriteDoubleLittleEndian(_data.GetSpan(8), values[p]);
                 _data.Advance(8);
                 Group.Add(values[p]);
+            }
+            if (Bloom is { } bloom)
+            {
+                foreach (int p in positions) bloom.AddDouble(values[p]);
             }
         }
     }
@@ -569,6 +649,7 @@ internal sealed class BinaryColumnWriter : OrcColumnWriter
             _data.Write(value);
             _lengths.Write(value.Length);
             Group.AddBinary(value.Length);
+            Bloom?.AddBytes(value);
         }
     }
 
@@ -606,6 +687,9 @@ internal sealed class StringColumnWriter : OrcColumnWriter
     private readonly IntegerRleV2Writer _lengths, _indexWriter;
     private readonly ByteArrayDictionary _dictionary = new();
     private readonly NativeArray<int> _indices = new(0), _seen = new(0), _order = new(0);
+    // The Bloom filter hashes of the dictionary's entries (with a filter): hashed once, as each entry comes.
+    private readonly NativeArray<long> _entryHashes = new(0);
+    private int _hashed;
     // Per group ended while dictionary-encoded: its values, their bytes, whether it had a null (statistics completed
     // with bounds when the stripe ends).
     private readonly NativeArray<long> _groups = new(0);
@@ -623,7 +707,7 @@ internal sealed class StringColumnWriter : OrcColumnWriter
 
     public override long PendingBytes => base.PendingBytes + (_direct ? 0 : _dictionary.ByteSize + 4L * _count);
 
-    public override long HeldBytes => base.HeldBytes + _dictionary.ScratchBytes + 4L * (_indices.Capacity + _seen.Capacity + _order.Capacity) + 8L * _groups.Capacity;
+    public override long HeldBytes => base.HeldBytes + _dictionary.ScratchBytes + 4L * (_indices.Capacity + _seen.Capacity + _order.Capacity) + 8L * (_groups.Capacity + _entryHashes.Capacity);
 
     // Values and their bytes counted per batch; bounds per value while direct, else from the dictionary when it goes.
     protected override void WriteValues(IArrowArray array, ReadOnlySpan<int> positions)
@@ -644,13 +728,16 @@ internal sealed class StringColumnWriter : OrcColumnWriter
         {
             if (_direct)
             {
+                Bloom?.AddBytes(value);
                 Group.AddStringBound(value);
                 _data.Write(value);
                 _lengths.Write(value.Length);
                 return value.Length;
             }
             if (_indices.Capacity <= _count) _indices.Grow(Math.Max(1024, _count * 2), _count);
-            _indices[_count++] = _dictionary.GetOrAdd(value);
+            int index = _dictionary.GetOrAdd(value);
+            _indices[_count++] = index;
+            if (Bloom is { } bloom) bloom.AddHash(EntryHash(index, value));
             if (!_judged && !Indexed && _count >= EarlyCheck)
             {
                 _judged = true;
@@ -658,6 +745,16 @@ internal sealed class StringColumnWriter : OrcColumnWriter
             }
             return value.Length;
         }
+    }
+
+    // The Bloom filter hash of dictionary entry `index` (the entries come in order: a new one is the next to hash).
+    private long EntryHash(int index, ReadOnlySpan<byte> value)
+    {
+        if (index < _hashed) return _entryHashes[index];
+        if (_entryHashes.Capacity <= index) _entryHashes.Grow(Math.Max(1024, 2 * index), _hashed);
+        long hash = Murmur3.Hash64(value);
+        _entryHashes[_hashed++] = hash;
+        return hash;
     }
 
     // Direct: the data's position, then the lengths'. Dictionary-encoded: none yet (taken as the indices are written).
@@ -704,7 +801,7 @@ internal sealed class StringColumnWriter : OrcColumnWriter
             _lengths.Write(value.Length);
         }
         _dictionary.Clear();
-        _count = 0;
+        _count = _hashed = 0;
         _direct = true;
         // (the first group's positions: the streams' starts, all zero)
         OwnPositions = Compressor.Codec == OrcCompression.None ? 3 : 5;
@@ -822,13 +919,14 @@ internal sealed class StringColumnWriter : OrcColumnWriter
     {
         base.ResetStripe();
         _dictionary.Clear();
-        _count = _groupCount = 0;
+        _count = _groupCount = _hashed = 0;
         _direct = _judged = false;
     }
 
     public override void Dispose()
     {
         _dictionary.Dispose();
+        _entryHashes.Dispose();
         _indices.Dispose();
         _seen.Dispose();
         _order.Dispose();
@@ -888,6 +986,7 @@ internal sealed class TimestampColumnWriter : OrcColumnWriter
                 _seconds.Write(stored - Base2015);
                 _nanos.Write(FormatNanos(nanos));
                 Group.AddTimestamp(millis, nanos % 1_000_000);
+                Bloom?.AddLong(millis);
             }
         }
     }
@@ -977,6 +1076,7 @@ internal sealed class DecimalColumnWriter : OrcColumnWriter
 {
     private readonly OrcOutStream _data, _scaleStream;
     private readonly IntegerRleV2Writer _scales;
+    private readonly NativeArray<byte> _text = new(DecimalText.MaxFormatBytes); // a value's text (HiveDecimal's), for its Bloom filter
 
     public DecimalColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor) : base(node, column, compressor)
     {
@@ -997,7 +1097,20 @@ internal sealed class DecimalColumnWriter : OrcColumnWriter
             _data.Advance(Varint.Write128(span, Varint.ToZigZag(unscaled)));
             _scales.Write(type.Scale);
             Group.AddDecimal(unscaled, type.Scale);
+            if (Bloom is { } bloom)
+            {
+                Span<byte> text = _text.AsSpan(0, DecimalText.MaxFormatBytes);
+                bloom.AddBytes(text[..DecimalText.Format(unscaled, type.Scale, strip: true, text)]);
+            }
         }
+    }
+
+    public override long HeldBytes => base.HeldBytes + _text.Capacity;
+
+    public override void Dispose()
+    {
+        _text.Dispose();
+        base.Dispose();
     }
 
     protected override int Position(Span<long> into)
@@ -1077,7 +1190,7 @@ internal sealed class ListColumnWriter : OrcColumnWriter
 
     protected override void WriteValues(IArrowArray array, ReadOnlySpan<int> positions)
     {
-        Span<int> slots = ListColumnWriters.Entries(array, positions, _childSlots, _lengths, Group, Node.Path, out IArrowArray items);
+        Span<int> slots = ListColumnWriters.Entries(array, positions, _childSlots, _lengths, Group, Bloom, Node.Path, out IArrowArray items);
         _items.Write(items, slots);
     }
 
@@ -1119,7 +1232,7 @@ internal sealed class MapColumnWriter : OrcColumnWriter
 
     protected override void WriteValues(IArrowArray array, ReadOnlySpan<int> positions)
     {
-        Span<int> slots = ListColumnWriters.Entries(array, positions, _childSlots, _lengths, Group, Node.Path, out IArrowArray entries);
+        Span<int> slots = ListColumnWriters.Entries(array, positions, _childSlots, _lengths, Group, Bloom, Node.Path, out IArrowArray entries);
         // The entries' struct: its children offset by it, as a struct's fields are.
         ArrayData data = entries.Data;
         for (int i = 0; i < slots.Length; i++) slots[i] += data.Offset;
@@ -1154,10 +1267,10 @@ internal static class ListColumnWriters
 {
     /// <summary>
     /// The slots of the entries (of <paramref name="entries"/>, the array's values) of the lists at
-    /// <paramref name="positions"/>, each list's length written to <paramref name="lengths"/> and counted.
+    /// <paramref name="positions"/>, each list's length written to <paramref name="lengths"/>, counted and recorded in <paramref name="bloom"/> (with one).
     /// </summary>
     public static Span<int> Entries(IArrowArray array, ReadOnlySpan<int> positions, NativeArray<int> scratch, IntegerRleV2Writer lengths,
-        OrcStatisticsBuilder statistics, string path, out IArrowArray entries)
+        OrcStatisticsBuilder statistics, HiveBloomFilter? bloom, string path, out IArrowArray entries)
     {
         long total = 0;
         switch (array)
@@ -1173,6 +1286,7 @@ internal static class ListColumnWriters
                         int from = offsets[p], length = offsets[p + 1] - from;
                         lengths.Write(length);
                         statistics.AddCollection(length);
+                        bloom?.AddLong(length);
                         for (int k = 0; k < length; k++) slots[n++] = from + k;
                     }
                     entries = list.Values;
@@ -1189,6 +1303,7 @@ internal static class ListColumnWriters
                         int from = checked((int)offsets[p]), length = (int)(offsets[p + 1] - offsets[p]);
                         lengths.Write(length);
                         statistics.AddCollection(length);
+                        bloom?.AddLong(length);
                         for (int k = 0; k < length; k++) slots[n++] = from + k;
                     }
                     entries = list.Values;

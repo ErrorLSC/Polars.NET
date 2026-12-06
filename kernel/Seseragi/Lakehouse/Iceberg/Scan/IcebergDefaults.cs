@@ -107,14 +107,10 @@ internal static class IcebergDefaults
         return zoned ? text + "+00:00" : text;
     }
 
-    private static string DecimalText(Int128 unscaled, int scale)
-    {
-        string digits = BigInteger.Abs((BigInteger)unscaled).ToString(CultureInfo.InvariantCulture);
-        string sign = unscaled < 0 ? "-" : "";
-        if (scale <= 0) return sign + digits + (scale < 0 ? $"E+{-scale}" : "");
-        digits = digits.PadLeft(scale + 1, '0');
-        return $"{sign}{digits[..^scale]}.{digits[^scale..]}";
-    }
+    // Plain text; a negative scale as Java's BigDecimal.toString writes it (an exponent).
+    private static string DecimalText(Int128 unscaled, int scale) => scale >= 0
+        ? Kaminari.Sazanami.Text.DecimalText.Format(unscaled, scale, strip: false)
+        : $"{Kaminari.Sazanami.Text.DecimalText.Format(unscaled, 0, strip: false)}E+{-scale}";
 
     /// <summary>
     /// A JSON single value (Appendix D) of type <paramref name="type"/> as a dataset default: (false, _) for a JSON null

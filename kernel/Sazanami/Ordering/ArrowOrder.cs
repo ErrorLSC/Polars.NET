@@ -615,12 +615,7 @@ public static class ArrowOrder
     };
 
     /// <summary>A decimal's text from its unscaled value: digits, the point <paramref name="scale"/> from the right (zeros added for a negative scale).</summary>
-    private static string FormatDecimal(BigInteger unscaled, int scale)
-    {
-        if (scale <= 0) return (unscaled * BigInteger.Pow(10, -scale)).ToString(System.Globalization.CultureInfo.InvariantCulture);
-        string digits = BigInteger.Abs(unscaled).ToString(System.Globalization.CultureInfo.InvariantCulture).PadLeft(scale + 1, '0');
-        return $"{(unscaled.Sign < 0 ? "-" : "")}{digits[..^scale]}.{digits[^scale..]}";
-    }
+    private static string FormatDecimal(BigInteger unscaled, int scale) => Text.DecimalText.Format(unscaled, scale, strip: false);
 
     private static int CompareFloats<T>(T x, T y) where T : IFloatingPoint<T>
     {

@@ -4,6 +4,7 @@ using System.Buffers.Text;
 using System.Globalization;
 using System.Text;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Variants;
 
@@ -161,13 +162,13 @@ public static class VariantJson
                     break;
                 }
                 case Decimal4:
-                    output.Advance(JavaNumbers.Decimal(BinaryPrimitives.ReadInt32LittleEndian(data[1..]), data[0], strip: true, output.GetSpan(JavaNumbers.MaxDecimalBytes)));
+                    output.Advance(DecimalText.Format(BinaryPrimitives.ReadInt32LittleEndian(data[1..]), data[0], strip: true, output.GetSpan(DecimalText.MaxFormatBytes)));
                     break;
                 case Decimal8:
-                    output.Advance(JavaNumbers.Decimal(BinaryPrimitives.ReadInt64LittleEndian(data[1..]), data[0], strip: true, output.GetSpan(JavaNumbers.MaxDecimalBytes)));
+                    output.Advance(DecimalText.Format(BinaryPrimitives.ReadInt64LittleEndian(data[1..]), data[0], strip: true, output.GetSpan(DecimalText.MaxFormatBytes)));
                     break;
                 case Decimal16:
-                    output.Advance(JavaNumbers.Decimal(BinaryPrimitives.ReadInt128LittleEndian(data[1..]), data[0], strip: true, output.GetSpan(JavaNumbers.MaxDecimalBytes)));
+                    output.Advance(DecimalText.Format(BinaryPrimitives.ReadInt128LittleEndian(data[1..]), data[0], strip: true, output.GetSpan(DecimalText.MaxFormatBytes)));
                     break;
                 case Date:
                     Temporal(output, temporal[..JavaTime.Date(BinaryPrimitives.ReadInt32LittleEndian(data), temporal)], offset: false);

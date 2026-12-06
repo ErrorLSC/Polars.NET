@@ -3,6 +3,7 @@ using System.Numerics;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Encodings;
 using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Files.Orc;
 
@@ -309,7 +310,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
         }
     }
 
-    private string DecimalSumText() => _bigSum is BigInteger big ? DecimalText(big, _bigScale) : DecimalText(_decSum, _scale);
+    private string DecimalSumText() => _bigSum is BigInteger big ? DecimalText.Format(big, _bigScale, strip: true) : DecimalText.Format(_decSum, _scale, strip: true);
 
     /// <summary>A timestamp: <paramref name="millis"/> from 1970 (floored) and the nanoseconds below them (0–999999).</summary>
     public void AddTimestamp(long millis, int nanos)
@@ -526,8 +527,8 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
                     int s = writer.Begin(6);
                     if (any)
                     {
-                        writer.String(1, DecimalText(_decMin, _scale));
-                        writer.String(2, DecimalText(_decMax, _scale));
+                        writer.String(1, DecimalText.Format(_decMin, _scale, strip: true));
+                        writer.String(2, DecimalText.Format(_decMax, _scale, strip: true));
                     }
                     if (!_sumOverflowed) writer.String(3, DecimalSumText());
                     writer.End(s);
@@ -598,7 +599,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
                 StringUpper = _upperCut ? StringMax.ToArray() : null,
             },
             OrcStatisticsKind.Boolean => statistics with { Buckets = [(ulong)_sum] },
-            OrcStatisticsKind.Decimal when any => statistics with { DecimalMin = DecimalText(_decMin, _scale), DecimalMax = DecimalText(_decMax, _scale) },
+            OrcStatisticsKind.Decimal when any => statistics with { DecimalMin = DecimalText.Format(_decMin, _scale, strip: true), DecimalMax = DecimalText.Format(_decMax, _scale, strip: true) },
             OrcStatisticsKind.Date when any => statistics with { DateMin = (int)_min, DateMax = (int)_max },
             OrcStatisticsKind.Timestamp when any => statistics with
             {
@@ -613,23 +614,6 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
 
     // 10^38: decimal sums must stay below it (HiveDecimal's 38 digits).
     private static readonly Int128 MaxDecimal = Int128.Parse("100000000000000000000000000000000000000", CultureInfo.InvariantCulture);
-
-    /// <summary>A decimal as HiveDecimal writes it: plain digits, the fraction's trailing zeros left out (and its point with them).</summary>
-    internal static string DecimalText(Int128 unscaled, int scale) => DecimalText(unscaled < 0, (unscaled < 0 ? -(UInt128)unscaled : (UInt128)unscaled).ToString(CultureInfo.InvariantCulture), scale);
-
-    /// <inheritdoc cref="DecimalText(Int128, int)"/>
-    internal static string DecimalText(BigInteger unscaled, int scale) => DecimalText(unscaled.Sign < 0, BigInteger.Abs(unscaled).ToString(CultureInfo.InvariantCulture), scale);
-
-    private static string DecimalText(bool negative, string digits, int scale)
-    {
-        if (scale > 0)
-        {
-            if (digits.Length <= scale) digits = new string('0', scale - digits.Length + 1) + digits;
-            string whole = digits[..^scale], fraction = digits[^scale..].TrimEnd('0');
-            digits = fraction.Length == 0 ? whole : $"{whole}.{fraction}";
-        }
-        return negative && digits != "0" ? "-" + digits : digits;
-    }
 
     /// <summary>
     /// A bound above <paramref name="value"/>: its longest prefix of at most 1024 bytes ending on a character's end, the

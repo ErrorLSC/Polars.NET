@@ -60,9 +60,12 @@ internal static class IcebergWriteSettings
     /// refused: no compressor), <c>write.orc.compression-strategy</c> (speed by default, or compression: zlib at its
     /// default level instead of its fastest) and <c>write.orc.stripe-size-bytes</c> (64 MiB); for delete files their
     /// <c>write.delete.orc.*</c> twins, each the data files' when not set. The block size (HDFS padding) and the batch
-    /// size have no effect on the files.
+    /// size have no effect on the files. Bloom filters per row group for <c>write.orc.bloom.filter.columns</c> (ORC's
+    /// column names: comma-separated, dotted paths into structs, <c>*</c> for all; names matching no column passed
+    /// over) at <c>write.orc.bloom.filter.fpp</c> (0.05), each falling back to ORC's own <c>orc.bloom.filter.columns</c>
+    /// and <c>orc.bloom.filter.fpp</c>; delete files take the data files' (Iceberg has no delete twins of them).
     /// </summary>
-    /// <exception cref="IcebergException">A codec, strategy or stripe size this writer does not write.</exception>
+    /// <exception cref="IcebergException">A codec, strategy, stripe size or Bloom filter probability this writer does not write.</exception>
     internal static OrcWriteOptions OrcOptions(IReadOnlyDictionary<string, string> p, bool deletes = false)
     {
         string codecKey = Key("compression-codec"), strategyKey = Key("compression-strategy"), stripeKey = Key("stripe-size-bytes");
@@ -92,12 +95,22 @@ internal static class IcebergWriteSettings
                 ? n
                 : throw new IcebergException($"The table's {stripeKey} is '{s}', which is not a positive number of bytes.");
         }
+        string fppKey = p.ContainsKey("write.orc.bloom.filter.fpp") || !p.ContainsKey("orc.bloom.filter.fpp") ? "write.orc.bloom.filter.fpp" : "orc.bloom.filter.fpp";
+        double fpp = 0.05;
+        if (p.TryGetValue(fppKey, out string? f))
+        {
+            fpp = double.TryParse(f.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double v) && v > 0 && v < 1
+                ? v
+                : throw new IcebergException($"The table's {fppKey} is '{f}', which is no Bloom filter false positive probability: give a number above 0 and below 1 (0.05 by default).");
+        }
         return new OrcWriteOptions
         {
             Compression = codec,
             // zlib's default level for the compression strategy, its fastest for speed (ORC Java's per-stream levels are not followed).
             CompressionLevel = compression && codec == OrcCompression.Zlib ? 6 : -1,
             StripeBytes = stripe,
+            BloomFilterColumns = p.GetValueOrDefault("write.orc.bloom.filter.columns") ?? p.GetValueOrDefault("orc.bloom.filter.columns") ?? "",
+            BloomFilterFpp = fpp,
         };
 
         string Key(string name) => deletes && p.ContainsKey($"write.delete.orc.{name}") ? $"write.delete.orc.{name}" : $"write.orc.{name}";

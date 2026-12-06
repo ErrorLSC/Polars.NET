@@ -47,6 +47,74 @@ internal sealed class OrcWriteSchema
     /// <summary>Whether a column holds wall-clock timestamps (stripe footers then name the zone they were written in).</summary>
     public bool HasWallClockTimestamps => Nodes.Any(static n => n.Kind == OrcTypeKind.Timestamp);
 
+    /// <summary>
+    /// The columns (by id) <paramref name="names"/> selects, as ORC Java's <c>orc.bloom.filter.columns</c> does
+    /// (<c>OrcUtils.includeColumns</c>): <c>*</c> alone selects every column; otherwise each comma-separated name, trimmed
+    /// (empty ones passed over), is a dot-separated path from the root (empty trailing parts dropped) in which each part
+    /// is a struct's first field of that name, letter case ignored; a list, map or other non-struct type ends the path (the
+    /// parts after it ignored). The column a name reaches is selected with every column below it; names that reach none
+    /// select nothing. Backquotes are characters of names, not quotes.
+    /// </summary>
+    public bool[] ColumnsNamed(string? names)
+    {
+        bool[] selected = new bool[Nodes.Count];
+        if (string.IsNullOrEmpty(names)) return selected;
+        if (names == "*")
+        {
+            System.Array.Fill(selected, true);
+            return selected;
+        }
+        foreach (string name in names.Split(','))
+        {
+            string trimmed = JavaTrim(name);
+            if (trimmed.Length == 0 || Find(trimmed) is not int column) continue;
+            for (int c = column, last = Last(column); c <= last; c++) selected[c] = true;
+        }
+        return selected;
+
+        int? Find(string path)
+        {
+            string[] parts = path.Split('.');
+            int count = parts.Length;
+            while (count > 0 && parts[count - 1].Length == 0) count--; // as Java's split drops them
+            int at = 0;
+            for (int i = 0; i < count && Nodes[at].Kind == OrcTypeKind.Struct; i++)
+            {
+                OrcWriteNode node = Nodes[at];
+                int field = System.Array.FindIndex(node.FieldNames, f => JavaEqualsIgnoreCase(f, parts[i]));
+                if (field < 0) return null;
+                at = node.Subtypes[field];
+            }
+            return at;
+        }
+
+        // The last column below (or at) a column: the ids of its subtree are consecutive (preorder).
+        int Last(int column) => Nodes[column].Subtypes.Length == 0 ? column : Last(Nodes[column].Subtypes[^1]);
+
+        // Java's String.trim: every char up to the space, from both ends.
+        static string JavaTrim(string s)
+        {
+            int start = 0, end = s.Length;
+            while (start < end && s[start] <= ' ') start++;
+            while (end > start && s[end - 1] <= ' ') end--;
+            return s[start..end];
+        }
+
+        // Java's String.equalsIgnoreCase: char by char, equal, equal upper case or equal lower case of the upper case.
+        static bool JavaEqualsIgnoreCase(string a, string b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++)
+            {
+                char x = a[i], y = b[i];
+                if (x == y) continue;
+                char ux = char.ToUpperInvariant(x), uy = char.ToUpperInvariant(y);
+                if (ux != uy && char.ToLowerInvariant(ux) != char.ToLowerInvariant(uy)) return false;
+            }
+            return true;
+        }
+    }
+
     /// <summary>The tree of <paramref name="schema"/>.</summary>
     /// <exception cref="NotSupportedException">A column's type is not written to ORC.</exception>
     public static OrcWriteSchema Of(Schema schema)

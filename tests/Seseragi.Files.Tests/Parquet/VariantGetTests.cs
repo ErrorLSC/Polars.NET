@@ -94,7 +94,7 @@ public sealed class VariantGetTests
             Int64Array a => a.Values[0].ToString(System.Globalization.CultureInfo.InvariantCulture),
             FloatArray f => JavaNumbers.Float(f.Values[0]),
             DoubleArray d => JavaNumbers.Double(d.Values[0]),
-            Decimal128Array d => VariantCast.DecimalText(System.Buffers.Binary.BinaryPrimitives.ReadInt128LittleEndian(d.ValueBuffer.Span[..16]), ((Decimal128Type)d.Data.DataType).Scale, strip: false),
+            Decimal128Array d => Kaminari.Sazanami.Text.DecimalText.Format(System.Buffers.Binary.BinaryPrimitives.ReadInt128LittleEndian(d.ValueBuffer.Span[..16]), ((Decimal128Type)d.Data.DataType).Scale, strip: false),
             StringArray s => s.GetString(0),
             BinaryArray b => Convert.ToHexString(b.GetBytes(0)),
             Date32Array d => JavaTime.Date(d.Values[0]),

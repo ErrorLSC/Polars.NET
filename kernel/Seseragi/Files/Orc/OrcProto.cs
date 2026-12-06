@@ -174,8 +174,11 @@ internal sealed record OrcColumnStatistics
 /// <summary>A stream of a stripe: its kind, column and length (<c>Stream</c>); streams lie one after another in the stripe.</summary>
 internal readonly record struct OrcStreamInfo(OrcStreamKind Kind, int Column, ulong Length);
 
-/// <summary>A column's encoding in a stripe and, for dictionaries, the dictionary's size (<c>ColumnEncoding</c>).</summary>
-internal readonly record struct OrcColumnEncoding(OrcEncodingKind Kind, uint DictionarySize);
+/// <summary>
+/// A column's encoding in a stripe and, for dictionaries, the dictionary's size; the encoding of its Bloom filters
+/// (0: the original's, 1: UTF-8 ones with UTC timestamps) (<c>ColumnEncoding</c>).
+/// </summary>
+internal readonly record struct OrcColumnEncoding(OrcEncodingKind Kind, uint DictionarySize, uint BloomEncoding = 0);
 
 /// <summary>A stripe's footer: its streams in order, each column's encoding, the zone its writer wrote timestamps in.</summary>
 internal sealed record OrcStripeFooter(OrcStreamInfo[] Streams, OrcColumnEncoding[] Encodings, string? WriterTimezone);
@@ -573,15 +576,16 @@ internal static class OrcProto
     private static OrcColumnEncoding ColumnEncoding(ReadOnlySpan<byte> bytes)
     {
         OrcEncodingKind kind = 0;
-        uint size = 0;
+        uint size = 0, bloom = 0;
         var reader = new ProtobufReader(bytes);
         while (reader.TryNext(out int field, out var type))
         {
             if (field == 1) kind = (OrcEncodingKind)reader.ReadUInt32();
             else if (field == 2) size = reader.ReadUInt32();
+            else if (field == 3) bloom = reader.ReadUInt32();
             else reader.Skip(type);
         }
-        return new OrcColumnEncoding(kind, size);
+        return new OrcColumnEncoding(kind, size, bloom);
     }
 
     /// <summary>A repeated uint32 field, packed or not (readers must take both).</summary>

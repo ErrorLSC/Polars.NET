@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Globalization;
 using System.Numerics;
 using System.Text;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Variants;
 
@@ -111,7 +112,7 @@ internal static class VariantCast
                 result = v.GetFloat(); // widened exactly: 1.1f is 1.100000023841858
                 return true;
             case VariantKind.Decimal4 or VariantKind.Decimal8 or VariantKind.Decimal16:
-                result = double.Parse(DecimalBytes(v, stackalloc byte[JavaNumbers.MaxDecimalBytes]), CultureInfo.InvariantCulture);
+                result = double.Parse(DecimalBytes(v, stackalloc byte[DecimalText.MaxFormatBytes]), CultureInfo.InvariantCulture);
                 return true;
             case VariantKind.String:
                 return TryParseFloating(Trimmed(v), out result);
@@ -142,7 +143,7 @@ internal static class VariantCast
                 result = v.GetInt64(); // rounded once, as Java's long to float
                 return true;
             case VariantKind.Decimal4 or VariantKind.Decimal8 or VariantKind.Decimal16:
-                result = float.Parse(DecimalBytes(v, stackalloc byte[JavaNumbers.MaxDecimalBytes]), CultureInfo.InvariantCulture);
+                result = float.Parse(DecimalBytes(v, stackalloc byte[DecimalText.MaxFormatBytes]), CultureInfo.InvariantCulture);
                 return true;
         }
         if (!TryDouble(v, out double d)) return false;
@@ -266,12 +267,9 @@ internal static class VariantCast
         return true;
     }
 
-    /// <summary>A decimal's text: all digits, no exponent; with <paramref name="strip"/> no zeros at the end of the fraction.</summary>
-    internal static string DecimalText(Int128 unscaled, int scale, bool strip) => JavaNumbers.Decimal(unscaled, scale, strip);
-
     // A decimal variant's digits (scale kept) in the room given.
     private static ReadOnlySpan<byte> DecimalBytes(in VariantValue v, Span<byte> room) =>
-        room[..JavaNumbers.Decimal(v.GetDecimal(out int scale), scale, strip: false, room)];
+        room[..DecimalText.Format(v.GetDecimal(out int scale), scale, strip: false, room)];
 
     // ---- text and bytes ----------------------------------------------------------------------------------------------
 
@@ -304,7 +302,7 @@ internal static class VariantCast
                 output.Advance(JavaNumbers.Float(v.GetFloat(), output.GetSpan(JavaNumbers.MaxBytes)));
                 return true;
             case VariantKind.Decimal4 or VariantKind.Decimal8 or VariantKind.Decimal16:
-                output.Advance(JavaNumbers.Decimal(v.GetDecimal(out int scale), scale, strip: true, output.GetSpan(JavaNumbers.MaxDecimalBytes)));
+                output.Advance(DecimalText.Format(v.GetDecimal(out int scale), scale, strip: true, output.GetSpan(DecimalText.MaxFormatBytes)));
                 return true;
             case VariantKind.Date:
                 output.Advance(JavaTime.Date(v.GetDate(), output.GetSpan(JavaTime.MaxBytes)));

@@ -11,7 +11,9 @@ namespace Kaminari.Seseragi.Files.Orc;
 /// Gregorian, as Iceberg declares its proleptic days), the postscript and its length. Run-length encoding version 2;
 /// strings dictionary-encoded where they repeat. A row index (<see cref="OrcWriteOptions.RowIndexStride"/> rows to a
 /// group, ORC Java's 10000) gives each group's start in every stream and its statistics, so readers skip groups; the
-/// stripes' statistics are their groups' merged, as ORC Java merges them.
+/// stripes' statistics are their groups' merged, as ORC Java merges them. Columns named in
+/// <see cref="OrcWriteOptions.BloomFilterColumns"/> get a Bloom filter per group (BLOOM_FILTER_UTF8, each after its
+/// column's row index), which readers test equality predicates against.
 /// The writer names itself with an id no other writer has (404) and version 6, its software "Kaminari.Seseragi".
 /// Batches are written synchronously on the caller's thread.
 /// </summary>
@@ -54,7 +56,7 @@ internal sealed class OrcWriter : IDisposable
         _compressor = new OrcCompressor(options.Compression, options.CompressionBlockSize, options.CompressionLevel);
         _compressed = new OrcOutStream(_compressor);
         _root = (StructColumnWriter)OrcColumnWriter.Create(_schema, 0, _compressor);
-        if (options.RowIndexStride > 0) _root.IndexRows();
+        if (options.RowIndexStride > 0) _root.IndexRows(options.RowIndexStride, _schema.ColumnsNamed(options.BloomFilterColumns), options.BloomFilterFpp);
         Flatten(_root);
 
         void Flatten(OrcColumnWriter writer)
@@ -136,6 +138,7 @@ internal sealed class OrcWriter : IDisposable
             int encoding = proto.Begin(2);
             proto.Varint(1, (ulong)column.Encoding);
             if (column.Encoding is OrcEncodingKind.Dictionary or OrcEncodingKind.DictionaryV2) proto.Varint(2, (ulong)column.DictionarySize);
+            if (column.HasBloomFilter) proto.Varint(3, 1); // bloomEncoding: UTF-8 filters, UTC timestamps
             proto.End(encoding);
         }
         if (_schema.HasWallClockTimestamps) proto.String(3, "UTC");

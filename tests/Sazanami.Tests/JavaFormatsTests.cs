@@ -1,6 +1,8 @@
 using System.Buffers;
 using System.Globalization;
 using System.Text;
+using System.Numerics;
+using Kaminari.Sazanami.Text;
 using Kaminari.Sazanami.Variants;
 
 namespace Sazanami.Tests;
@@ -78,7 +80,8 @@ public class JavaFormatsTests
     [Fact]
     public void Decimals_AreWrittenAsTheReferenceWrites()
     {
-        Span<byte> room = stackalloc byte[JavaNumbers.MaxDecimalBytes];
+        // (DecimalText.Format, which the variant writers and the lakehouse statistics share; with its string overloads)
+        Span<byte> room = stackalloc byte[DecimalText.MaxFormatBytes + 5];
         var random = new Random(13);
         Int128 max = Int128.Parse("99999999999999999999999999999999999999", CultureInfo.InvariantCulture);
         Int128[] edges = [0, 1, -1, 10, -10, 100, 1000, 120, -120, 5, max, -max];
@@ -87,9 +90,24 @@ public class JavaFormatsTests
             for (int scale = 0; scale <= 38; scale += random.Next(1, 4))
             {
                 foreach (bool strip in (bool[])[true, false])
-                    Assert.Equal(Reference(u, scale, strip), Utf8(room[..JavaNumbers.Decimal(u, scale, strip, room)]));
+                {
+                    string expected = Reference(u, scale, strip);
+                    Assert.Equal(expected, Utf8(room[..DecimalText.Format(u, scale, strip, room)]));
+                    Assert.Equal(expected, DecimalText.Format(u, scale, strip));
+                    Assert.Equal(expected, DecimalText.Format((BigInteger)u, scale, strip));
+                }
             }
         }
+        // Negative scales: zeros after the digits (none after a zero), as BigDecimal.toPlainString.
+        Assert.Equal("-12300", Utf8(room[..DecimalText.Format(-123, -2, strip: true, room)]));
+        Assert.Equal("0", Utf8(room[..DecimalText.Format(0, -3, strip: false, room)]));
+        Assert.Equal("-12300", DecimalText.Format(-123, -2, strip: false));
+        Assert.Equal("0", DecimalText.Format(BigInteger.Zero, -3, strip: false));
+        // Beyond 128 bits.
+        BigInteger wide = BigInteger.Parse("-123456789012345678901234567890123456789012345", CultureInfo.InvariantCulture);
+        Assert.Equal("-1234567890123456789012345678901234567890.12345", DecimalText.Format(wide, 5, strip: false));
+        Assert.Equal("-12345678901234567890123456789012345678901.2345", DecimalText.Format(wide * 10 / 10, 4, strip: true));
+        Assert.Equal("-123456789012345678901234567890123456789012.345", DecimalText.Format(wide * 100, 5, strip: true));
     }
 
     // VariantCast.DecimalText before the span writers.

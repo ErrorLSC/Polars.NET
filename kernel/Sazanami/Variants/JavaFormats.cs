@@ -7,16 +7,14 @@ namespace Kaminari.Sazanami.Variants;
 
 /// <summary>
 /// Doubles and floats as Java's <c>Double.toString</c> / <c>Float.toString</c> print them (JDK 19 and later): the
-/// shortest decimal of at least two digits that rounds to the value, the closest when several do; and decimals as
-/// <c>BigDecimal.toPlainString</c> prints them. Written as UTF-8 into a span (nothing allocated).
+/// shortest decimal of at least two digits that rounds to the value, the closest when several do (decimals as
+/// <c>BigDecimal.toPlainString</c> prints them: <see cref="Text.DecimalText.Format(Int128, int, bool, Span{byte})"/>).
+/// Written as UTF-8 into a span (nothing allocated).
 /// </summary>
 internal static class JavaNumbers
 {
     /// <summary>The most bytes <see cref="Double(double, Span{byte})"/> and <see cref="Float(float, Span{byte})"/> write.</summary>
     public const int MaxBytes = 32;
-
-    /// <summary>The most bytes <see cref="Decimal"/> writes (38 digits, a sign, a point and a zero before it).</summary>
-    public const int MaxDecimalBytes = 48;
 
     public static int Double(double d, Span<byte> destination) => Write(d, destination);
 
@@ -106,48 +104,6 @@ internal static class JavaNumbers
         digits[1] = text[2];
         exponent = int.Parse(text[4..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
         return digits[1] == '0' ? 1 : 2;
-    }
-
-    /// <summary>
-    /// A decimal's text as <c>BigDecimal.toPlainString</c> writes it: every digit, no exponent; with
-    /// <paramref name="strip"/> no zeros at the end of the fraction (and no point when none is left), as after
-    /// <c>stripTrailingZeros</c>. A zero is never negative.
-    /// </summary>
-    public static int Decimal(Int128 unscaled, int scale, bool strip, Span<byte> destination)
-    {
-        Span<byte> digits = stackalloc byte[MaxDecimalBytes];
-        Int128 magnitude = unscaled < 0 ? -unscaled : unscaled; // decimals of 38 digits: never Int128.MinValue
-        magnitude.TryFormat(digits, out int count, default, CultureInfo.InvariantCulture);
-        int at = 0;
-        if (unscaled < 0) destination[at++] = (byte)'-';
-        if (scale <= 0)
-        {
-            digits[..count].CopyTo(destination[at..]);
-            return at + count;
-        }
-        // Zeros before the digits so that one is left of the point.
-        int padded = Math.Max(count, scale + 1), zeros = padded - count, whole = padded - scale, fraction = scale;
-        if (strip)
-        {
-            while (fraction > 0 && Digit(digits, zeros, whole + fraction - 1) == '0') fraction--;
-        }
-        for (int i = 0; i < whole; i++) destination[at++] = Digit(digits, zeros, i);
-        if (fraction > 0)
-        {
-            destination[at++] = (byte)'.';
-            for (int i = 0; i < fraction; i++) destination[at++] = Digit(digits, zeros, whole + i);
-        }
-        return at;
-
-        // Digit i of the digits with zeros before them.
-        static byte Digit(ReadOnlySpan<byte> digits, int zeros, int i) => i < zeros ? (byte)'0' : digits[i - zeros];
-    }
-
-    /// <inheritdoc cref="Decimal(Int128, int, bool, Span{byte})"/>
-    public static string Decimal(Int128 unscaled, int scale, bool strip)
-    {
-        Span<byte> text = stackalloc byte[MaxDecimalBytes];
-        return Encoding.UTF8.GetString(text[..Decimal(unscaled, scale, strip, text)]);
     }
 
     private static int Copy(ReadOnlySpan<byte> text, Span<byte> destination)

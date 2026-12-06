@@ -5,7 +5,7 @@ namespace Kaminari.Sazanami.Hashing;
 
 /// <summary>
 /// MurmurHash3, x86 32-bit variant (Austin Appleby's <c>MurmurHash3_x86_32</c>): the hash Iceberg's bucket transform,
-/// Hive and Spark buckets and Guava's <c>murmur3_32</c> use.
+/// Hive and Spark buckets and Guava's <c>murmur3_32</c> use; and Hive's 64-bit hash (<see cref="Hash64"/>).
 /// </summary>
 public static class Murmur3
 {
@@ -60,5 +60,46 @@ public static class Murmur3
         k *= C1;
         k = BitOperations.RotateLeft(k, 15);
         return k * C2;
+    }
+
+    /// <summary>The seed Hive's and ORC's 64-bit hash takes by default.</summary>
+    public const int HiveSeed = 104729;
+
+    private const ulong K1 = 0x87c37b91114253d5, K2 = 0x4cf5ad432745937f; // the x64 variant's constants
+
+    /// <summary>
+    /// The 64-bit MurmurHash3 of Hive and ORC (<c>Murmur3.hash64</c>; ORC's bloom filters hash bytes with it): the x64
+    /// variant's mixing of 8-byte little-endian blocks into one 64-bit state, not half of <c>MurmurHash3_x64_128</c>.
+    /// </summary>
+    public static long Hash64(ReadOnlySpan<byte> data, int seed = HiveSeed)
+    {
+        ulong h = (ulong)(long)seed;
+        int blocks = data.Length >> 3;
+        for (int i = 0; i < blocks; i++)
+        {
+            h ^= Mix64(BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(i << 3, 8)));
+            h = BitOperations.RotateLeft(h, 27) * 5 + 0x52dce729;
+        }
+        ReadOnlySpan<byte> tail = data[(blocks << 3)..];
+        if (!tail.IsEmpty)
+        {
+            ulong k = 0;
+            for (int i = tail.Length - 1; i >= 0; i--) k = k << 8 | tail[i];
+            h ^= Mix64(k);
+        }
+        h ^= (ulong)data.Length;
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccd;
+        h ^= h >> 33;
+        h *= 0xc4ceb9fe1a85ec53;
+        h ^= h >> 33;
+        return (long)h;
+    }
+
+    private static ulong Mix64(ulong k)
+    {
+        k *= K1;
+        k = BitOperations.RotateLeft(k, 31);
+        return k * K2;
     }
 }

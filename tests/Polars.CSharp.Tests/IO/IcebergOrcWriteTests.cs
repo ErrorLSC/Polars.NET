@@ -7,6 +7,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+using Polars.NET.Core.Iceberg;
 using Seseragi.Lakehouse.Tests.Iceberg;
 using static Polars.CSharp.Polars;
 
@@ -326,6 +327,64 @@ public sealed class IcebergOrcWriteTests
         Assert.Equal([.. Enumerable.Range(0, 100).Where(i => i is not (2 or 3 or 4 or 40 or 41)).Select(i => (long)i), 202, 501], Ids(table));
     }
 
+    /// <summary>The columns of an ORC file's first stripe with Bloom filters (BLOOM_FILTER_UTF8 streams), each marked in its encoding.</summary>
+    private static int[] BloomColumns(ContentFile file)
+    {
+        using OrcFile orc = Open(file);
+        using OrcStripe stripe = orc.ReadStripeAsync(0, static _ => true, false, default).AsTask().GetAwaiter().GetResult();
+        int[] columns = [.. stripe.Footer.Streams.Where(static s => s.Kind == OrcStreamKind.BloomFilterUtf8).Select(static s => s.Column)];
+        Assert.Equal(columns, Enumerable.Range(0, stripe.Footer.Encodings.Length).Where(c => stripe.Footer.Encodings[c].BloomEncoding == 1));
+        return columns;
+    }
+
+    /// <summary>
+    /// write.orc.bloom.filter.columns gives the named columns of the data files Bloom filters (names as ORC matches
+    /// them: letter case ignored, unknown ones passed over); delete files take the same names (Iceberg has no delete
+    /// twin), so they have filters only where a name matches theirs, as with "*".
+    /// </summary>
+    [Fact]
+    public void BloomFilterColumns_GiveTheNamedColumnsFilters()
+    {
+        using var dir = new TempDirectory("iceberg-orc-bloom-");
+        string table = Path.Combine(dir.Path, "t");
+        var properties = new Dictionary<string, string>(Orc)
+        {
+            ["write.delete.mode"] = "merge-on-read",
+            ["format-version"] = "2",
+            ["write.orc.bloom.filter.columns"] = "ID, site,nosuch",
+        };
+        using (DataFrame df = DataFrame.From<Reading>([.. Enumerable.Range(0, 100).Select(i => Row(i))])) df.WriteIceberg(table, properties: properties);
+        ContentFile data = Assert.Single(DataFiles(table));
+        Assert.Equal([1, 2], BloomColumns(data));
+        Iceberg.Delete(table, Col("id") == 7L);
+        Assert.Empty(BloomColumns(Assert.Single(DeleteFiles(table))));
+
+        Iceberg.SetTableProperties(table, new Dictionary<string, string> { ["write.orc.bloom.filter.columns"] = "*" });
+        Iceberg.Delete(table, Col("id") == 8L);
+        Assert.Contains(DeleteFiles(table), d => BloomColumns(d) is [0, 1, 2]); // root, file_path, pos
+        Assert.Equal([.. Enumerable.Range(0, 100).Where(i => i is not (7 or 8)).Select(i => (long)i)], Ids(table));
+        using DataFrame read = DataFrame.ReadIceberg(table);
+        using DataFrame filtered = read.Filter(Col("site") == "south" & Col("id") == 9L);
+        Assert.Equal(1, filtered.Height);
+    }
+
+    [Theory]
+    [InlineData(null, null, null, null, "", 0.05)]
+    [InlineData(null, "id", null, "0.2", "id", 0.2)]          // ORC's own properties when Iceberg's are not set
+    [InlineData("s", "id", "0.01", "0.2", "s", 0.01)]         // Iceberg's win
+    [InlineData("*", null, " 1e-3 ", null, "*", 0.001)]
+    public void BloomFilterProperties_FallBackToOrcsOwn(string columns, string orcColumns, string fpp, string orcFpp, string expected, double expectedFpp)
+    {
+        var p = new Dictionary<string, string>();
+        if (columns is not null) p["write.orc.bloom.filter.columns"] = columns;
+        if (orcColumns is not null) p["orc.bloom.filter.columns"] = orcColumns;
+        if (fpp is not null) p["write.orc.bloom.filter.fpp"] = fpp;
+        if (orcFpp is not null) p["orc.bloom.filter.fpp"] = orcFpp;
+        OrcWriteOptions options = IcebergWriteSettings.OrcOptions(p);
+        Assert.Equal((expected, expectedFpp), (options.BloomFilterColumns, options.BloomFilterFpp));
+        Assert.Equal((expected, expectedFpp), (IcebergWriteSettings.OrcOptions(p, deletes: true).BloomFilterColumns, expectedFpp));
+    }
+
     private sealed class KeyValueComparer : IEqualityComparer<KeyValuePair<string, byte[]>>
     {
         public bool Equals(KeyValuePair<string, byte[]> x, KeyValuePair<string, byte[]> y) => x.Key == y.Key && x.Value.AsSpan().SequenceEqual(y.Value);
@@ -339,6 +398,8 @@ public sealed class IcebergOrcWriteTests
     [InlineData("write.orc.compression-strategy", "fastest", "write.orc.compression-strategy is 'fastest', which is no ORC compression strategy")]
     [InlineData("write.orc.stripe-size-bytes", "-1", "write.orc.stripe-size-bytes is '-1', which is not a positive number of bytes")]
     [InlineData("write.delete.orc.compression-codec", "lzo", "write.delete.orc.compression-codec is lzo")]
+    [InlineData("write.orc.bloom.filter.fpp", "1.0", "write.orc.bloom.filter.fpp is '1.0', which is no Bloom filter false positive probability: give a number above 0 and below 1")]
+    [InlineData("orc.bloom.filter.fpp", "0", "orc.bloom.filter.fpp is '0', which is no Bloom filter false positive probability")]
     public void AnOrcSettingThisWriterDoesNotWrite_IsRefusedBeforeTheTableIsMade(string property, string value, string message)
     {
         using var dir = new TempDirectory("iceberg-orc-refused-");

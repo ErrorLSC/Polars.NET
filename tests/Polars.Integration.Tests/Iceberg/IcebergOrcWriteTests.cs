@@ -107,6 +107,14 @@ public class IcebergOrcWriteTests
         Assert.Equal(["2"], after[2]);
     }
 
+    // Rows of every column, spread over many row groups.
+    private static Typed Many(int i) => new(i, (i % 3) switch { 0 => "north", 1 => "south", _ => "east" }, i % 7 == 0 ? null : i / 4m - 1000,
+        i % 5 == 0 ? null : new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero).AddSeconds((i - 12_000) * 100_003L).AddTicks(i % 10 * 10),
+        new DateTime(2000, 1, 1).AddMinutes(i * 13).AddTicks(i % 7 * 10), i % 9 == 0 ? null : new DateOnly(1900, 1, 1).AddDays(i),
+        i % 6 == 0 ? null : i * 0.5f, i % 4 == 0 ? null : BitConverter.GetBytes(i), i % 11 == 0 ? null : new Inner(i, i % 2 == 0 ? null : "y" + i % 50),
+        i % 13 == 0 ? null : [.. Enumerable.Range(0, i % 4).Select(k => k == 1 ? null : (int?)(i + k))],
+        i % 17 == 0 ? null : new() { ["k" + i % 5] = i % 3 == 0 ? null : i });
+
     [IcebergSparkFact]
     public void Spark_reads_the_row_groups_of_our_orc_files_a_filter_keeps()
     {
@@ -128,13 +136,36 @@ public class IcebergOrcWriteTests
 
         string[] Queries(string t) =>
             [.. filters.Select(f => Render.Replace("{t}", t).Replace(" ORDER BY id", $" WHERE {f} ORDER BY id")), $"Q:SELECT CAST(record_count AS STRING) FROM local.db.{t}.files"];
+    }
 
-        static Typed Many(int i) => new(i, (i % 3) switch { 0 => "north", 1 => "south", _ => "east" }, i % 7 == 0 ? null : i / 4m - 1000,
-            i % 5 == 0 ? null : new DateTimeOffset(2020, 1, 1, 0, 0, 0, TimeSpan.Zero).AddSeconds((i - 12_000) * 100_003L).AddTicks(i % 10 * 10),
-            new DateTime(2000, 1, 1).AddMinutes(i * 13).AddTicks(i % 7 * 10), i % 9 == 0 ? null : new DateOnly(1900, 1, 1).AddDays(i),
-            i % 6 == 0 ? null : i * 0.5f, i % 4 == 0 ? null : BitConverter.GetBytes(i), i % 11 == 0 ? null : new Inner(i, i % 2 == 0 ? null : "y" + i % 50),
-            i % 13 == 0 ? null : [.. Enumerable.Range(0, i % 4).Select(k => k == 1 ? null : (int?)(i + k))],
-            i % 17 == 0 ? null : new() { ["k" + i % 5] = i % 3 == 0 ? null : i });
+    [IcebergSparkFact]
+    public void Spark_tests_equality_filters_against_the_bloom_filters_of_our_orc_files()
+    {
+        // Bloom filters on every column (write.orc.bloom.filter.columns = *): Spark (orc-core) tests equality and IN
+        // predicates against each row group's filter and reads only the groups that may hold the value. The rows it
+        // reads, present values and absent ones within the groups' bounds, as from the same rows in a Parquet table.
+        using var wh = new Warehouse();
+        using (DataFrame rows = DataFrame.From<Typed>([.. Enumerable.Range(0, 25_000).Select(Many)]))
+        {
+            rows.WriteIceberg(wh.Table("orc"), properties: new Dictionary<string, string> { ["write.format.default"] = "orc", ["write.orc.bloom.filter.columns"] = "*" });
+            rows.WriteIceberg(wh.Table("parquet"));
+        }
+        string[] filters =
+        [
+            "id = 12345", "id IN (3, 17001, 24999)", "id = 12345 AND site = 'north'", "site = 'west'", "amount = 2086.25", "amount = 2086.3",
+            "day = DATE'1950-06-01'", "f = 6172.5", "f = 6172.25", "bin = X'39300000'", "inner.y = 'y17'", "inner.x = 17777",
+            "at = TIMESTAMP'2020-01-02 03:46:43.000001'", "at = TIMESTAMP'2020-01-02 03:46:43'", "naive = TIMESTAMP_NTZ'2000-01-01 00:00:00'",
+            "naive = TIMESTAMP_NTZ'2000-01-04 00:00:00'",
+        ];
+        List<string[]> spark = wh.Spark([.. Queries("orc"), .. Queries("parquet")]);
+        int half = spark.Count / 2;
+        Assert.Equal(spark[..half].Select(static r => string.Join('|', r)), spark[half..].Select(static r => string.Join('|', r)));
+        Assert.Single(spark[0]);                          // id = 12345
+        Assert.Equal(3, spark[1].Length);                 // id IN (...)
+        Assert.Empty(spark[3]);                           // site = 'west': in no group
+        Assert.Contains(spark[..half], static r => r.Length > 1);
+
+        string[] Queries(string t) => [.. filters.Select(f => Render.Replace("{t}", t).Replace(" ORDER BY id", $" WHERE {f} ORDER BY id"))];
     }
 
     [IcebergSparkFact]

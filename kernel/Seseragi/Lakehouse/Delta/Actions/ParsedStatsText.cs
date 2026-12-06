@@ -188,26 +188,9 @@ internal sealed class ParsedStatsText(IReadOnlySet<string> instantLeaves) : IDis
         double.IsNaN(value) ? "\"NaN\""u8 : value > 0 ? "\"Infinity\""u8 : "\"-Infinity\""u8;
 
     /// <summary>The decimal as JSON number text with all its scale digits (<c>-1.50</c>), as Spark writes a BigDecimal.</summary>
-    private static int DecimalText(Decimal128Array array, int i, Span<byte> text)
-    {
-        int scale = ((Decimal128Type)array.Data.DataType).Scale;
-        Int128 unscaled = BinaryPrimitives.ReadInt128LittleEndian(array.ValueBuffer.Span.Slice((array.Offset + i) * 16, 16));
-        UInt128 magnitude = unscaled < 0 ? (UInt128)(-unscaled) : (UInt128)unscaled;
-        int sign = unscaled < 0 ? 1 : 0;
-        Span<byte> digits = stackalloc byte[40];
-        magnitude.TryFormat(digits, out int count, default, CultureInfo.InvariantCulture);
-        // Leading zeros so that one digit stands before the point.
-        int pad = Math.Max(0, scale + 1 - count);
-        int whole = count + pad - scale;
-        int at = 0;
-        if (sign == 1) text[at++] = (byte)'-';
-        for (int k = 0; k < count + pad; k++)
-        {
-            if (k == whole) text[at++] = (byte)'.';
-            text[at++] = k < pad ? (byte)'0' : digits[k - pad];
-        }
-        return at;
-    }
+    private static int DecimalText(Decimal128Array array, int i, Span<byte> text) =>
+        Kaminari.Sazanami.Text.DecimalText.Format(BinaryPrimitives.ReadInt128LittleEndian(array.ValueBuffer.Span.Slice((array.Offset + i) * 16, 16)),
+            ((Decimal128Type)array.Data.DataType).Scale, strip: false, text);
 
     /// <summary>Writes <c>yyyy-MM-dd</c>; returns its length.</summary>
     private static int FormatDate(int year, int month, int day, Span<byte> text)

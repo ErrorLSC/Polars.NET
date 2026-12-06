@@ -12,6 +12,7 @@ using Kaminari.Seseragi.Files.Parquet.Thrift;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Files.Parquet;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -778,10 +779,10 @@ public static class FileStatistics
                 case DecimalType d:
                     if (bound.Kind == BoundKind.LongDecimal)
                     {
-                        json.WriteRawValue(WideDecimalText(bound.Big(footer), d.Scale));
+                        json.WriteRawValue(DecimalText.Format(bound.Big(footer), d.Scale, strip: false)); // (beyond 38 digits: kept as written)
                         return;
                     }
-                    length = DecimalText(bound.Integer, d.Scale, text);
+                    length = DecimalText.Format(bound.Integer, d.Scale, strip: false, text);
                     break;
                 case PrimitiveType { Name: PrimitiveType.Float }:
                     ((float)bound.Float).TryFormat(text, out length, "R", CultureInfo.InvariantCulture);
@@ -812,32 +813,6 @@ public static class FileStatistics
                     return;
             }
             json.WriteRawValue(text[..length]); // validated: a float column with a double bound beyond its range gives Infinity, refused as before
-
-            // An unscaled decimal of at most 128 bits as text.
-            static int DecimalText(Int128 unscaled, int scale, Span<byte> text)
-            {
-                Span<byte> digits = stackalloc byte[40];
-                UInt128 magnitude = unscaled < 0 ? (UInt128)(-(unscaled + 1)) + 1 : (UInt128)unscaled;
-                magnitude.TryFormat(digits, out int count, default, CultureInfo.InvariantCulture);
-                int padded = Math.Max(count, scale + 1), at = 0;
-                if (unscaled < 0) text[at++] = (byte)'-';
-                Span<byte> whole = text.Slice(at, padded);
-                whole[..(padded - count)].Fill((byte)'0');
-                digits[..count].CopyTo(whole[(padded - count)..]);
-                at += padded;
-                if (scale == 0) return at;
-                whole[^scale..].CopyTo(text[(at - scale + 1)..]);
-                text[at - scale] = (byte)'.';
-                return at + 1;
-            }
-
-            // A wider decimal (beyond the 38 digits of the table's type: kept as written).
-            static string WideDecimalText(BigInteger unscaled, int scale)
-            {
-                string digits = BigInteger.Abs(unscaled).ToString(CultureInfo.InvariantCulture).PadLeft(scale + 1, '0');
-                string text = scale == 0 ? digits : digits[..^scale] + "." + digits[^scale..];
-                return unscaled.Sign < 0 ? "-" + text : text;
-            }
         }
     }
 

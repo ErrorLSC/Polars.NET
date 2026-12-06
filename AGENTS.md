@@ -36,6 +36,10 @@ This is the project's highest rule. It applies to new code, to code you touch, a
 ### Where code lives
 
 - Reusable infrastructure (buffers, builders, codecs, encodings, kernels that more than one module can use) goes in Sazanami, not in the module that first needs it.
+- Before writing any small utility (formatting or parsing a value as text, an encoding, a hash, a checksum, a bit
+  trick), search Sazanami for one that exists (`rg` over `kernel/Sazanami` by what it does, not only by the name you
+  would give it) and use it. If the one you find lives in a module rather than in Sazanami, move it there and point its
+  callers at it instead of writing another copy.
 
 ### Code samples in the docs
 

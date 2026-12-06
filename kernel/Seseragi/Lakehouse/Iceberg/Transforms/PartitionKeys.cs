@@ -7,6 +7,7 @@ using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 
@@ -358,7 +359,7 @@ internal sealed class PartitionKeys
                 PrimitiveKind.Boolean => (bool)value ? "true" : "false",
                 PrimitiveKind.Uuid => new Guid((byte[])value, bigEndian: true).ToString("D", CultureInfo.InvariantCulture), // as Java's UUID.toString()
                 PrimitiveKind.Binary or PrimitiveKind.Fixed => Convert.ToBase64String((byte[])value),
-                PrimitiveKind.Decimal => DecimalText((IcebergDecimal)value),
+                PrimitiveKind.Decimal => DecimalText.Format(((IcebergDecimal)value).Unscaled, ((IcebergDecimal)value).Scale, strip: false),
                 _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? "",
             },
         };
@@ -407,14 +408,6 @@ internal sealed class PartitionKeys
             if (v == 0) return double.IsNegative(v) ? "-0.0" : "0.0";
             string r = v.ToString("R", CultureInfo.InvariantCulture);
             return r.Contains('.') || r.Contains('E') ? r : r + ".0";
-        }
-
-        static string DecimalText(IcebergDecimal d)
-        {
-            Int128 abs = Int128.Abs(d.Unscaled);
-            string digits = abs.ToString(CultureInfo.InvariantCulture).PadLeft(d.Scale + 1, '0');
-            string text = d.Scale == 0 ? digits : $"{digits[..^d.Scale]}.{digits[^d.Scale..]}";
-            return d.Unscaled < 0 ? "-" + text : text;
         }
     }
 

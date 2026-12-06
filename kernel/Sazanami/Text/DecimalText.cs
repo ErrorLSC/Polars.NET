@@ -1,10 +1,77 @@
 using System.Globalization;
+using System.Numerics;
+using System.Text;
 
 namespace Kaminari.Sazanami.Text;
 
-/// <summary>Exact decimal text to a Decimal128 unscaled value.</summary>
+/// <summary>
+/// Decimals as plain text and back: an unscaled value and a scale as Java's <c>BigDecimal.toPlainString</c> writes them
+/// (every digit, no exponent), optionally without the fraction's trailing zeros (as after <c>stripTrailingZeros</c>, the
+/// text of Hive's and ORC's decimals); exact decimal text to a Decimal128 unscaled value.
+/// </summary>
 internal static class DecimalText
 {
+    /// <summary>The most bytes <see cref="Format(Int128, int, bool, Span{byte})"/> writes at a scale of 0 to 38 (39 digits, zeros before them, a point and a sign).</summary>
+    public const int MaxFormatBytes = 48;
+
+    /// <summary>
+    /// Writes <paramref name="unscaled"/> at <paramref name="scale"/> as plain text into <paramref name="destination"/>
+    /// (<see cref="MaxFormatBytes"/> bytes; and as many more as a negative scale adds zeros); returns the bytes written.
+    /// One digit at least before the point; with <paramref name="strip"/> no zeros at the end of the fraction (and no
+    /// point when none is left). A zero is never negative.
+    /// </summary>
+    public static int Format(Int128 unscaled, int scale, bool strip, Span<byte> destination)
+    {
+        Span<byte> digits = stackalloc byte[40];
+        UInt128 magnitude = unscaled < 0 ? -(UInt128)unscaled : (UInt128)unscaled;
+        magnitude.TryFormat(digits, out int count, default, CultureInfo.InvariantCulture);
+        int at = 0;
+        if (unscaled < 0) destination[at++] = (byte)'-';
+        if (scale <= 0)
+        {
+            digits[..count].CopyTo(destination[at..]);
+            at += count;
+            if (unscaled == 0 || scale == 0) return at;
+            destination.Slice(at, -scale).Fill((byte)'0');
+            return at - scale;
+        }
+        // Zeros before the digits so that one is left of the point.
+        int padded = Math.Max(count, scale + 1), zeros = padded - count, whole = padded - scale, fraction = scale;
+        if (strip)
+        {
+            while (fraction > 0 && Digit(digits, zeros, whole + fraction - 1) == '0') fraction--;
+        }
+        for (int i = 0; i < whole; i++) destination[at++] = Digit(digits, zeros, i);
+        if (fraction > 0)
+        {
+            destination[at++] = (byte)'.';
+            for (int i = 0; i < fraction; i++) destination[at++] = Digit(digits, zeros, whole + i);
+        }
+        return at;
+
+        // Digit i of the digits with zeros before them.
+        static byte Digit(ReadOnlySpan<byte> digits, int zeros, int i) => i < zeros ? (byte)'0' : digits[i - zeros];
+    }
+
+    /// <inheritdoc cref="Format(Int128, int, bool, Span{byte})"/>
+    public static string Format(Int128 unscaled, int scale, bool strip)
+    {
+        if (scale < 0) return Format((BigInteger)unscaled, scale, strip);
+        Span<byte> text = stackalloc byte[MaxFormatBytes];
+        return Encoding.ASCII.GetString(text[..Format(unscaled, scale, strip, text)]);
+    }
+
+    /// <summary>A decimal of any width as <see cref="Format(Int128, int, bool, Span{byte})"/> writes one, as a string.</summary>
+    public static string Format(BigInteger unscaled, int scale, bool strip)
+    {
+        if (scale <= 0) return (unscaled * BigInteger.Pow(10, -scale)).ToString(CultureInfo.InvariantCulture);
+        string digits = BigInteger.Abs(unscaled).ToString(CultureInfo.InvariantCulture).PadLeft(scale + 1, '0');
+        string whole = digits[..^scale], fraction = digits[^scale..];
+        if (strip) fraction = fraction.TrimEnd('0');
+        string text = fraction.Length == 0 ? whole : $"{whole}.{fraction}";
+        return unscaled.Sign < 0 ? "-" + text : text;
+    }
+
     /// <summary>
     /// Parses <c>[-+]digits[.digits][e[-+]digits]</c> as an unscaled integer at <paramref name="scale"/>; false when
     /// the value has more fraction digits than the scale holds (non-zero ones) or more than
