@@ -197,7 +197,7 @@ internal static class IcebergMergeOnRead
     {
         if (m.FormatVersion >= 3) return WriteVectors(t, locations, store, candidates, positions, merged);
         PositionDeleteFormat format = IcebergWriteSettings.DeleteFormat(m.Properties, $"The table at {t.Location}");
-        string writeId = Guid.NewGuid().ToString(), extension = format.Avro ? ".avro" : ".parquet";
+        string writeId = Guid.NewGuid().ToString(), extension = format.Extension;
         Dictionary<int, PartitionKeys> keys = [];
         List<ContentFile> written = [];
         try

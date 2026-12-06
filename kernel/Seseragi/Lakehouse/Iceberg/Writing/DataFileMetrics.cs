@@ -63,7 +63,47 @@ internal sealed class MetricsConfig
                 mode = MetricsMode.Parse(own, "write.metadata.metrics.column." + path);
             _modes[id] = mode;
         }
+        // Structs, lists and maps (whose metrics ORC files keep: sizes and counts): the default mode unless it was
+        // inferred for the first columns only and some were left out, their own mode over it.
+        MetricsMode containers = explicitDefault || given <= limit ? defaults : MetricsMode.None;
+        foreach (var (id, path) in Containers(schema.Struct, ""))
+            _modes[id] = properties.TryGetValue("write.metadata.metrics.column." + path, out string? own)
+                ? MetricsMode.Parse(own, "write.metadata.metrics.column." + path)
+                : containers;
         _fallback = MetricsMode.None;
+    }
+
+    /// <summary>The struct, list and map fields at any depth with their dotted names, in schema order.</summary>
+    private static IEnumerable<(int Id, string Path)> Containers(IcebergType type, string path)
+    {
+        switch (type)
+        {
+            case IcebergStruct s:
+                foreach (IcebergField f in s.Fields)
+                {
+                    string at = path.Length == 0 ? f.Name : $"{path}.{f.Name}";
+                    if (f.Type is IcebergPrimitive) continue;
+                    yield return (f.Id, at);
+                    foreach (var inner in Containers(f.Type, at)) yield return inner;
+                }
+                break;
+            case IcebergList l when l.Element is not IcebergPrimitive:
+                yield return (l.ElementId, path + ".element");
+                foreach (var inner in Containers(l.Element, path + ".element")) yield return inner;
+                break;
+            case IcebergMap m:
+                if (m.Key is not IcebergPrimitive)
+                {
+                    yield return (m.KeyId, path + ".key");
+                    foreach (var inner in Containers(m.Key, path + ".key")) yield return inner;
+                }
+                if (m.Value is not IcebergPrimitive)
+                {
+                    yield return (m.ValueId, path + ".value");
+                    foreach (var inner in Containers(m.Value, path + ".value")) yield return inner;
+                }
+                break;
+        }
     }
 
     public MetricsMode this[int fieldId] => _modes.GetValueOrDefault(fieldId, _fallback);

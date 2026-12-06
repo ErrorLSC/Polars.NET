@@ -187,7 +187,7 @@ internal sealed class OrcWriter : IDisposable
         _stream.Flush();
         var result = new OrcWriteResult(_rows, [.. _stripes], [.. _columns.Select(static c => c.File.ToStatistics())],
             [.. _columns.Select(static c => c.File.BytesOnDisk)], _written,
-            [.. _columns.Select(static c => c.File.NanCount)], [.. _columns.Select(static c => c.File.NumberRange)]);
+            [.. _columns.Select(static c => c.File.NanCount)], [.. _columns.Select(static c => c.File.NumberRange)], _schema.Nodes);
         Release();
         if (!_options.LeaveOpen) _stream.Dispose();
         return result;

@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Files.Orc;
 using Apache.Arrow;
 using Apache.Arrow.Ipc;
 using Kaminari.Sazanami.Arrow.TypeSystem;
@@ -33,9 +34,10 @@ internal static class ManagedSink
 
     /// <summary>
     /// A file written: its path relative to the table, size, rows and, for a Parquet file, footer (its bytes in native
-    /// memory: the caller disposes it; null for a file of another format).
+    /// memory: the caller disposes it; null for a file of another format); for an ORC file, what its writer gathered
+    /// (statistics, stripes, types).
     /// </summary>
-    public readonly record struct Written(string Relative, long Size, long Rows, ParquetFooter? Footer);
+    public readonly record struct Written(string Relative, long Size, long Rows, ParquetFooter? Footer, OrcWriteResult? Orc = null);
 
     /// <summary>
     /// The files written, partition by partition in the order the partitions first came (each partition's in order),
@@ -167,7 +169,7 @@ internal static class ManagedSink
                 sink.HoldMemory();
             }
             if (sink is null) return new SinkResult([], 0);
-            return new SinkResult([.. sink.Finish().Select(static f => new Written(f.Path, f.Bytes, f.Rows, f.Footer as ParquetFooter))], sink.ClosedForMemory);
+            return new SinkResult([.. sink.Finish().Select(static f => new Written(f.Path, f.Bytes, f.Rows, f.Footer as ParquetFooter, f.Footer as OrcWriteResult))], sink.ClosedForMemory);
         }
         catch
         {
@@ -258,7 +260,7 @@ internal static class ManagedSink
                 sink?.HoldMemory();
             }
             if (sink is null) return new SinkResult([], 0);
-            return new SinkResult([.. sink.Finish().Select(static f => new Written(f.Path, f.Bytes, f.Rows, f.Footer as ParquetFooter))], sink.ClosedForMemory);
+            return new SinkResult([.. sink.Finish().Select(static f => new Written(f.Path, f.Bytes, f.Rows, f.Footer as ParquetFooter, f.Footer as OrcWriteResult))], sink.ClosedForMemory);
         }
         catch
         {

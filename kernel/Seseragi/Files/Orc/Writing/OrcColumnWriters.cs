@@ -168,7 +168,7 @@ internal abstract class OrcColumnWriter : IDisposable
         return scratch.AsSpan(0, length);
     }
 
-    protected ArgumentException Refused(string why) => new($"The value of ORC column '{Node.Path}' {why}.");
+    protected OrcValueException Refused(string why) => new($"The value of ORC column '{Node.Path}' {why}.");
 
     public virtual void Dispose()
     {

@@ -26,7 +26,7 @@ internal sealed record OrcWriteOptions
 /// A file an <see cref="OrcWriter"/> wrote: its rows, its stripes, each column's statistics over the file and the
 /// bytes its streams take (by column id), its length; and for float and double columns what the file's statistics do
 /// not keep (Iceberg's writers gather it): the NaN values and the range of the others, -0.0 below 0.0 (null for other
-/// columns and for columns without such values).
+/// columns and for columns without such values); and the types written (by column id, with their attributes).
 /// </summary>
 internal sealed record OrcWriteResult(long Rows, OrcStripeInfo[] Stripes, OrcColumnStatistics[] Statistics, ulong[] ColumnBytes, long Length,
-    ulong[] NanCounts, (double Min, double Max)?[] NumberRanges);
+    ulong[] NanCounts, (double Min, double Max)?[] NumberRanges, IReadOnlyList<OrcWriteNode> Types);

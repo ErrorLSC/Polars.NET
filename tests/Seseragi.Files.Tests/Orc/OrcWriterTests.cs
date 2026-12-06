@@ -286,13 +286,13 @@ public class OrcWriterTests
             foreach (string column in (string[])["ts", "tstz"])
             {
                 RecordBatch one = Batch((column, Fixed(new TimestampType(unit, column == "ts" ? null : "UTC"), [(long?)value]), true));
-                var e = Assert.Throws<ArgumentException>(() => Write("late", new OrcWriteOptions(), one));
+                var e = Assert.Throws<OrcValueException>(() => Write("late", new OrcWriteOptions(), one));
                 Assert.Contains($"'{column}'", e.Message);
                 Assert.Contains("1969-12-31 23:59:59.", e.Message);
                 Assert.Contains("one second late", e.Message);
             }
             // Among values that are written, too.
-            Assert.Throws<ArgumentException>(() => Write("late", new OrcWriteOptions(), Of([.. safe, value])));
+            Assert.Throws<OrcValueException>(() => Write("late", new OrcWriteOptions(), Of([.. safe, value])));
         }
     }
 
@@ -309,7 +309,7 @@ public class OrcWriterTests
         var (bytes, _) = Write("time", new OrcWriteOptions(), batch);
         Assert.Equal(["0 | 0 | 0", "86399999999 | 86399999999 | 86399999000", "null | null | null", "1 | 1 | 1000"], Read(bytes));
         RecordBatch finer = Batch(("t", Fixed<long>(new Time64Type(TimeUnit.Nanosecond), [1L]), true));
-        var e = Assert.Throws<ArgumentException>(() => Write("time_fine", new OrcWriteOptions(), finer));
+        var e = Assert.Throws<OrcValueException>(() => Write("time_fine", new OrcWriteOptions(), finer));
         Assert.Contains("'t'", e.Message);
     }
 

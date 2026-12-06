@@ -497,33 +497,51 @@ public static class IcebergKernelWrite
         Action<RecordBatch>? inspect = trailing == 1 ? chunk => CheckMatched(chunk, location) : null;
         KernelWriteOptions options = IcebergWriteSettings.WriteOptions(m.Properties);
         string writeId = Guid.NewGuid().ToString();
-        // The table's data file format (write.format.default): Parquet, or Avro as Iceberg's Java library writes it.
-        bool avro = IcebergWriteSettings.DataFormat(m.Properties, $"The table at {location}") == "avro";
-        DatasetFileFormat? format = avro ? IcebergWriteSettings.AvroFormat(written, m.Properties) : null;
-        string extension = avro ? ".avro" : ".parquet";
+        // The table's data file format (write.format.default): Parquet, or Avro or ORC as Iceberg's Java library writes them.
+        TableFileFormat fileFormat = IcebergWriteSettings.DataFormat(m.Properties, $"The table at {location}");
+        DatasetFileFormat? format = fileFormat switch
+        {
+            TableFileFormat.Avro => IcebergWriteSettings.AvroFormat(written, m.Properties),
+            TableFileFormat.Orc => IcebergWriteSettings.OrcFormat(written, m.Properties),
+            _ => null,
+        };
+        string extension = fileFormat switch
+        {
+            TableFileFormat.Avro => ".avro",
+            TableFileFormat.Orc => ".orc",
+            _ => ".parquet",
+        };
         // Each file's partition values, by its path (paths are named one at a time).
         Dictionary<string, object?[]> partitionOf = new(StringComparer.Ordinal);
         Func<RecordBatch, ManagedSink.ReshapedBatch>? reshape = IcebergWriteColumns.Reshaper(written, reshaped, location);
         ManagedSink.SinkResult sunk;
-        if (spec.Fields.Count == 0)
+        try
         {
-            sunk = ManagedSink.Sink<object?>(store, shaped, [], false, exported => IcebergWriteColumns.WriterSchema(exported, written),
-                static _ => null, (_, index) => Named(null, $"{index:D5}-0-{writeId}-00001{extension}"), options, fileSize ?? IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing,
-                format, cancellationToken, reshape);
-        }
-        else
-        {
-            var keys = new PartitionKeys(spec, written);
-            sunk = ManagedSink.SinkKeyed(store, shaped, keys.Count, keys.Compute, row => keys.Values(row.Keys, row.Row),
-                exported => IcebergWriteColumns.WriterSchema(exported, written), PathFor, options, fileSize ?? IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing, format,
-                cancellationToken, reshape);
-
-            string PathFor(object?[] values, long index)
+            if (spec.Fields.Count == 0)
             {
-                string relative = Named(keys.PathOf(values), $"{index:D5}-0-{writeId}-00001{extension}");
-                partitionOf[relative] = values;
-                return relative;
+                sunk = ManagedSink.Sink<object?>(store, shaped, [], false, exported => IcebergWriteColumns.WriterSchema(exported, written),
+                    static _ => null, (_, index) => Named(null, $"{index:D5}-0-{writeId}-00001{extension}"), options, fileSize ?? IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing,
+                    format, cancellationToken, reshape);
             }
+            else
+            {
+                var keys = new PartitionKeys(spec, written);
+                sunk = ManagedSink.SinkKeyed(store, shaped, keys.Count, keys.Compute, row => keys.Values(row.Keys, row.Row),
+                    exported => IcebergWriteColumns.WriterSchema(exported, written), PathFor, options, fileSize ?? IcebergWriteSettings.TargetFileSize(m.Properties), inspect, trailing, format,
+                    cancellationToken, reshape);
+
+                string PathFor(object?[] values, long index)
+                {
+                    string relative = Named(keys.PathOf(values), $"{index:D5}-0-{writeId}-00001{extension}");
+                    partitionOf[relative] = values;
+                    return relative;
+                }
+            }
+        }
+        catch (Kaminari.Seseragi.Files.Orc.OrcValueException e)
+        {
+            // A value the table's ORC data files cannot hold as given: the table's error, the column and value named.
+            throw new IcebergException($"A row cannot be written to an ORC data file of the table at {location}: {e.Message}", e);
         }
         List<ContentFile> files = [];
         try
@@ -532,9 +550,12 @@ public static class IcebergKernelWrite
             foreach (ManagedSink.Written file in sunk.Files)
             {
                 object?[] partition = partitionOf.GetValueOrDefault(file.Relative) ?? [];
-                ContentFile made = file.Footer is { } footer
-                    ? DataFileMetrics.Of(locationOf[file.Relative], file.Size, footer.Metadata.Thrift!, written, config, partition, spec.SpecId, footer.Exact)
-                    : AvroDataFiles.Of(locationOf[file.Relative], file.Size, file.Rows, partition, spec.SpecId);
+                ContentFile made = file switch
+                {
+                    { Footer: { } footer } => DataFileMetrics.Of(locationOf[file.Relative], file.Size, footer.Metadata.Thrift!, written, config, partition, spec.SpecId, footer.Exact),
+                    { Orc: { } orc } => OrcDataFiles.Of(locationOf[file.Relative], file.Size, orc, written, config, partition, spec.SpecId),
+                    _ => AvroDataFiles.Of(locationOf[file.Relative], file.Size, file.Rows, partition, spec.SpecId),
+                };
                 files.Add(made with { SortOrderId = sortOrderId });
             }
             return files;
@@ -678,9 +699,20 @@ public static class IcebergKernelWrite
             properties[key] = value;
         }
         properties.TryAdd("write.parquet.compression-codec", "zstd");
-        // A table this writer could not write into is not made: its data file format and (Avro) codec checked now.
-        if (IcebergWriteSettings.DataFormat(properties, "A new table") == "avro") IcebergWriteSettings.AvroCompression(properties);
-        else IcebergWriteSettings.WriteOptions(properties);
+        // A table this writer could not write into is not made: its data and delete file formats and their settings checked now.
+        switch (IcebergWriteSettings.DataFormat(properties, "A new table"))
+        {
+            case TableFileFormat.Avro:
+                IcebergWriteSettings.AvroCompression(properties);
+                break;
+            case TableFileFormat.Orc:
+                IcebergWriteSettings.OrcOptions(properties);
+                break;
+            default:
+                IcebergWriteSettings.WriteOptions(properties);
+                break;
+        }
+        IcebergWriteSettings.DeleteFormat(properties, "A new table");
         return properties;
     }
 

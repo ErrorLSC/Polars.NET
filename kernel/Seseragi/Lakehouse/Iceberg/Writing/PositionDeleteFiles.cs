@@ -9,6 +9,7 @@ using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Seseragi.Files.Orc;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -95,20 +96,40 @@ internal sealed class DeletedRows(string dataFile) : IDisposable
     public void Dispose() => _positions.Dispose();
 }
 
+/// <summary>The format of a table's data or delete files this writer writes.</summary>
+internal enum TableFileFormat
+{
+    Parquet,
+    Avro,
+    Orc,
+}
+
 /// <summary>
-/// The format a table's position delete files are written in: Parquet or Avro, compressed as the table's properties
-/// say, and Parquet's row group size.
+/// The format a table's position delete files are written in: Parquet, Avro or ORC, compressed as the table's
+/// properties say, Parquet's row group size and ORC's options (stripe size, codec).
 /// </summary>
-internal sealed record PositionDeleteFormat(bool Avro, IParquetCompression ParquetCompression, IAvroCompression AvroCompression, long RowGroupBytes);
+internal sealed record PositionDeleteFormat(TableFileFormat Format, IParquetCompression ParquetCompression, IAvroCompression AvroCompression, long RowGroupBytes,
+    OrcWriteOptions? Orc = null)
+{
+    /// <summary>The files' name extension (<c>.parquet</c>, <c>.avro</c>, <c>.orc</c>).</summary>
+    public string Extension => Format switch
+    {
+        TableFileFormat.Avro => ".avro",
+        TableFileFormat.Orc => ".orc",
+        _ => ".parquet",
+    };
+}
 
 /// <summary>
 /// Writes position delete files as Iceberg's Java library (1.12) writes them for format version 2: the columns
 /// <c>file_path</c> (id 2147483546) and <c>pos</c> (id 2147483545), both required, rows ordered by path and position;
 /// the delete schema (with its docs) as <c>iceberg.schema</c> and <c>delete-type</c> <c>position</c> in the Parquet
-/// key-value metadata or the Avro header (a record named <c>table</c>). The manifest entry holds what Java's holds: a
-/// Parquet file's column sizes and row group offsets, and the bounds of both columns only when the file deletes rows of
-/// one data file (its whole path: other writers know a file-scoped delete file by lower and upper path being equal);
-/// no counts; an Avro file's no metrics at all.
+/// key-value metadata or the Avro header (a record named <c>table</c>); in an ORC file only <c>delete-type</c> in its
+/// user metadata, the columns' types with their Iceberg attributes. The manifest entry holds what Java's holds: a
+/// Parquet or ORC file's column sizes and row group (stripe) offsets, and the
+/// bounds of both columns only when the file deletes rows of one data file (its whole path: other writers know a
+/// file-scoped delete file by lower and upper path being equal; an ORC file keeps no bound of a path longer than its
+/// statistics keep); no counts; an Avro file's no metrics at all.
 /// </summary>
 internal static class PositionDeleteFiles
 {
@@ -126,6 +147,9 @@ internal static class PositionDeleteFiles
         ArrowFieldIds.With(new Field("file_path", StringType.Default, nullable: false), FilePathId),
         ArrowFieldIds.With(new Field("pos", Int64Type.Default, nullable: false), PosId),
     ], null);
+
+    /// <summary>The columns as an ORC file holds them: with their Iceberg attributes.</summary>
+    private static readonly Apache.Arrow.Schema OrcArrow = IcebergOrcSchema.Annotate(Arrow, Schema);
 
     /// <summary>Rows per batch handed to the writer.</summary>
     private const int BatchRows = 1 << 16;
@@ -154,9 +178,22 @@ internal static class PositionDeleteFiles
         stream.SyncOnCommit = false;
         long size;
         FileMetaData? footer = null;
+        OrcWriteResult? orc = null;
         try
         {
-            if (format.Avro)
+            if (format.Format == TableFileFormat.Orc)
+            {
+                using var writer = OrcWriter.Create(stream, OrcArrow, (format.Orc ?? new OrcWriteOptions()) with
+                {
+                    UserMetadata = [new("delete-type", "position"u8.ToArray())],
+                    LeaveOpen = true,
+                });
+                foreach (RecordBatch batch in Batches(ordered))
+                    using (batch)
+                        writer.Write(batch);
+                orc = writer.Complete();
+            }
+            else if (format.Format == TableFileFormat.Avro)
             {
                 using var writer = AvroWriter.Create(stream, Arrow, new AvroWriteOptions
                 {
@@ -208,12 +245,13 @@ internal static class PositionDeleteFiles
             FileSequenceNumber = 0,
             Content = FileContent.PositionDeletes,
             FilePath = location,
-            FileFormat = format.Avro ? "AVRO" : "PARQUET",
+            FileFormat = format.Format.ToString().ToUpperInvariant(),
             SpecId = specId,
             Partition = partition,
             RecordCount = count,
             FileSizeInBytes = size,
         };
+        if (orc is not null) return Orc(file, orc, ordered);
         if (footer is null) return file;
         long pathBytes = 0, posBytes = 0;
         foreach (RowGroup group in footer.RowGroups)
@@ -237,6 +275,37 @@ internal static class PositionDeleteFiles
         };
 
         static byte[] Long(long value)
+        {
+            var b = new byte[8];
+            BinaryPrimitives.WriteInt64LittleEndian(b, value);
+            return b;
+        }
+    }
+
+    /// <summary>An ORC delete file's metrics: as a Parquet one's, from the file's statistics.</summary>
+    private static ContentFile Orc(ContentFile file, OrcWriteResult orc, DeletedRows[] ordered)
+    {
+        file = file with
+        {
+            ColumnSizes = [(FilePathId, (long)orc.ColumnBytes[1]), (PosId, (long)orc.ColumnBytes[2])],
+            // Every stripe's offset, one stripe's too (as Java's ORC delete files have them; its data files only from two).
+            SplitOffsets = [.. orc.Stripes.Select(static s => (long)s.Offset)],
+        };
+        if (ordered.Length > 1) return file;
+        List<(int, byte[])> lower = [], upper = [];
+        if (orc.Statistics[1] is { StringMin: { } min, StringMax: { } max })
+        {
+            lower.Add((FilePathId, min));
+            upper.Add((FilePathId, max));
+        }
+        if (orc.Statistics[2] is { IntMin: long first, IntMax: long last })
+        {
+            lower.Add((PosId, LittleEndian(first)));
+            upper.Add((PosId, LittleEndian(last)));
+        }
+        return file with { LowerBounds = [.. lower], UpperBounds = [.. upper] };
+
+        static byte[] LittleEndian(long value)
         {
             var b = new byte[8];
             BinaryPrimitives.WriteInt64LittleEndian(b, value);

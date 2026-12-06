@@ -68,7 +68,7 @@ public sealed class IcebergAvroWriteTests
     }
 
     [Theory]
-    [InlineData("orc", "lzo", null, "writes Parquet and Avro data files")]
+    [InlineData("lance", "lzo", null, "writes Parquet, Avro and ORC data files")]
     [InlineData("avro", "lzo", null, "write.avro.compression-codec is 'lzo'")]
     [InlineData("avro", "gzip", "10", "write.avro.compression-level is 10, which is not a gzip level: this writer writes gzip at levels 0 to 9")]
     [InlineData("avro", "zstd", "-3", "write.avro.compression-level is -3, which is not a zstd level: this writer writes zstd at levels 1 to 22")]

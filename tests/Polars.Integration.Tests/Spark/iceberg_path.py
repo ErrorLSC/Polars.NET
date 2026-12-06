@@ -12,7 +12,9 @@ those rows. "MERGESCHEMA:" + JSON {"name", "sql"} appends the query's rows with 
 (DataFrameWriterV2, merge-schema; the table needs write.spark.accept-any-schema). Two read a table through the Java API
 (for the types Spark cannot read: nanosecond timestamps, CRS other than OGC:CRS84, edges other than spherical):
 "JREAD:" + name prints the rows of Iceberg's generic reader, each as its fields joined by tabs (binaries in hex, nanosecond
-timestamps as their nanoseconds, variants as Java renders them), sorted; "JKEYS:" + JSON {"name", "rows" (objects by
+timestamps as their nanoseconds, variants as Java renders them), sorted; "JMETRICS:" + name prints, for each ORC data file of
+the current snapshot, each column's bounds as Java's OrcMetrics takes them from the file and as the manifest has them
+("id lower upper | lower upper", hex, "-" for none); "JKEYS:" + JSON {"name", "rows" (objects by
 column: nanoseconds for nanosecond timestamps)} prints the partition path Java's PartitionKey gives each row. Geospatial
 types are enabled (spark.sql.geospatial.enabled). "JDEFAULT:" + JSON {"name", "changes": [...]} commits one schema
 update of column defaults through Java's UpdateSchema (Spark SQL sets none): {"add": name, "parent": struct path or
@@ -146,6 +148,8 @@ def java_value(v):
         return ""
     if isinstance(v, (bool, int, float, str)):
         return str(v)
+    if isinstance(v, (bytes, bytearray)):  # a fixed's byte[] (py4j hands it over as bytes)
+        return bytes(v).hex()
     cls = v.getClass().getName()
     if "ByteBuffer" in cls:
         return bytes(jvm.org.apache.iceberg.util.ByteBuffers.toByteArray(v)).hex()
@@ -154,6 +158,22 @@ def java_value(v):
     if cls == "java.time.OffsetDateTime":
         return str(jvm.org.apache.iceberg.util.DateTimeUtil.nanosFromTimestamptz(v))
     return v.toString()
+
+
+def java_metrics(name):
+    """Each ORC data file of the table's current snapshot: its bounds as Java's OrcMetrics takes them from the file
+    against those of its manifest entry, one line per column id: "id lower upper | manifest lower upper" (hex)."""
+    tbl = catalog().loadTable(ident(name))
+    config = jvm.org.apache.iceberg.MetricsConfig.forTable(tbl)
+    lines = []
+    for f in list(tbl.currentSnapshot().addedDataFiles(tbl.io())):
+        m = jvm.org.apache.iceberg.orc.OrcMetrics.fromInputFile(tbl.io().newInputFile(f.location()), config)
+        def hexes(bounds):
+            return {int(k): bytes(jvm.org.apache.iceberg.util.ByteBuffers.toByteArray(v)).hex() for k, v in dict(bounds or {}).items()}
+        jl, ju, ml, mu = hexes(m.lowerBounds()), hexes(m.upperBounds()), hexes(f.lowerBounds()), hexes(f.upperBounds())
+        for i in sorted(set(jl) | set(ju) | set(ml) | set(mu)):
+            lines.append(f"{i} {jl.get(i, '-')} {ju.get(i, '-')} | {ml.get(i, '-')} {mu.get(i, '-')}")
+    return lines
 
 
 def java_read(name):
@@ -188,6 +208,9 @@ def java_keys(c):
 for statement in statements:
     if statement.startswith("JREAD:"):
         print(json.dumps({"rows": java_read(statement[len("JREAD:"):])}), flush=True)
+        continue
+    if statement.startswith("JMETRICS:"):
+        print(json.dumps({"rows": java_metrics(statement[len("JMETRICS:"):])}), flush=True)
         continue
     if statement.startswith("JKEYS:"):
         print(json.dumps({"rows": java_keys(json.loads(statement[len("JKEYS:"):]))}), flush=True)

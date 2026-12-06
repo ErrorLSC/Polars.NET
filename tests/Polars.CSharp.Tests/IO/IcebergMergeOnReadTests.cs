@@ -209,12 +209,26 @@ public class IcebergMergeOnReadTests
             ("write.delete.parquet.compression-codec", "gzip")).ParquetCompression);
         var level = Assert.Throws<IcebergException>(() => Format(("write.parquet.compression-codec", "zstd"), ("write.delete.parquet.compression-level", "40")));
         Assert.Contains("write.delete.parquet.compression-level is 40", level.Message);
-        Assert.True(Format(("write.format.default", "avro")).Avro);
-        Assert.False(Format(("write.format.default", "avro"), ("write.delete.format.default", "parquet")).Avro);
+        Assert.Equal(TableFileFormat.Avro, Format(("write.format.default", "avro")).Format);
+        Assert.Equal(TableFileFormat.Parquet, Format(("write.format.default", "avro"), ("write.delete.format.default", "parquet")).Format);
+        Assert.Equal(TableFileFormat.Orc, Format(("write.format.default", "orc")).Format);
+        Assert.Equal(TableFileFormat.Parquet, Format(("write.format.default", "orc"), ("write.delete.format.default", "parquet")).Format);
+        Assert.Equal(TableFileFormat.Orc, Format(("write.delete.format.default", "ORC")).Format);
         Assert.IsType<ZstandardCompression>(Format(("write.delete.format.default", "avro"), ("write.avro.compression-codec", "zstd")).AvroCompression);
         Assert.IsType<SnappyCompression>(Format(("write.delete.format.default", "avro"), ("write.avro.compression-codec", "zstd"),
             ("write.delete.avro.compression-codec", "snappy")).AvroCompression);
-        Assert.Contains("write.delete.format.default", Assert.Throws<IcebergException>(() => Format(("write.delete.format.default", "orc"))).Message);
+        // ORC: the delete files' own codec, strategy and stripe size, else the data files'.
+        Assert.Equal(Kaminari.Seseragi.Files.Orc.OrcCompression.Zstd, Format(("write.delete.format.default", "orc"), ("write.orc.compression-codec", "zstd")).Orc!.Compression);
+        var orc = Format(("write.delete.format.default", "orc"), ("write.orc.compression-codec", "zstd"), ("write.delete.orc.compression-codec", "lz4"),
+            ("write.orc.stripe-size-bytes", "1000000"), ("write.delete.orc.stripe-size-bytes", "2000000")).Orc!;
+        Assert.Equal((Kaminari.Seseragi.Files.Orc.OrcCompression.Lz4, 2_000_000L), (orc.Compression, orc.StripeBytes));
+        Assert.Equal(1_000_000L, Format(("write.delete.format.default", "orc"), ("write.orc.stripe-size-bytes", "1000000")).Orc!.StripeBytes);
+        // The compression strategy: zlib at its default level, else its fastest.
+        Assert.Equal(6, IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["write.orc.compression-strategy"] = "compression" }).CompressionLevel);
+        Assert.Equal(-1, IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["write.orc.compression-strategy"] = "SPEED" }).CompressionLevel);
+        Assert.Contains("write.delete.orc.compression-codec is lzo", Assert.Throws<IcebergException>(() =>
+            Format(("write.delete.format.default", "orc"), ("write.delete.orc.compression-codec", "lzo"))).Message);
+        Assert.Contains("write.delete.format.default", Assert.Throws<IcebergException>(() => Format(("write.delete.format.default", "lance"))).Message);
     }
 
     [Fact]

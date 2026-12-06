@@ -66,7 +66,8 @@ public partial class LazyFrame : IDisposable
     /// <c>canEvolve</c>, a column the rows hold wider values of is widened instead). Data files are written in the table's format
     /// (<c>write.format.default</c>): Parquet (the default) with field ids and the metrics readers prune by, compressed as
     /// the table says (<c>write.parquet.compression-codec</c>); or Avro, as Iceberg's Java library writes it (its writer
-    /// schema, no column metrics, <c>write.avro.compression-codec</c>); cut at <c>write.target-file-size-bytes</c>. A commit
+    /// schema, no column metrics, <c>write.avro.compression-codec</c>); or ORC, as Iceberg's Java library writes it (its type
+    /// attributes and column metrics, <c>write.orc.compression-codec</c>, <c>write.orc.stripe-size-bytes</c>); cut at <c>write.target-file-size-bytes</c>. A commit
     /// that another writer beat is made again on the table as it is then (<c>commit.retry.*</c>). Spark, pyiceberg and other
     /// Iceberg readers read the table by its directory (pyiceberg reads Parquet data files only).
     /// <para>

@@ -1,5 +1,6 @@
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Files.Avro;
+using Kaminari.Seseragi.Files.Orc;
 using Kaminari.Seseragi.Files;
 using Apache.Arrow;
 using Kaminari.Seseragi.Lakehouse.Delta;
@@ -18,21 +19,88 @@ namespace Polars.NET.Core.Iceberg;
 
 /// <summary>
 /// The settings Iceberg tables write their files with, from their properties: the data and delete files' format
-/// (Parquet or Avro), compression codec and level, row group and target file sizes, as Iceberg's Java library reads them.
+/// (Parquet, Avro or ORC), compression codec and level, row group, stripe and target file sizes, as Iceberg's Java
+/// library reads them.
 /// </summary>
 internal static class IcebergWriteSettings
 {
-    /// <summary>The table's data file format, <c>write.format.default</c> (lower case): <c>parquet</c> (the default) or <c>avro</c>.</summary>
-    /// <exception cref="IcebergException">Another format (ORC).</exception>
+    /// <summary>The table's data file format, <c>write.format.default</c>: Parquet (the default), Avro or ORC.</summary>
+    /// <exception cref="IcebergException">Another format.</exception>
     /// <param name="p">The table's properties.</param>
     /// <param name="table">The table, as the message names it ("The table at …", "A new table").</param>
-    internal static string DataFormat(IReadOnlyDictionary<string, string> p, string table)
+    internal static TableFileFormat DataFormat(IReadOnlyDictionary<string, string> p, string table) =>
+        Format(p.TryGetValue("write.format.default", out string? f) ? f : null, "write.format.default", table, "data")
+        ?? TableFileFormat.Parquet;
+
+    // A format property's value (null: not set): parquet, avro or orc, any case.
+    private static TableFileFormat? Format(string? value, string property, string table, string files) => value?.Trim().ToLowerInvariant() switch
     {
-        string format = p.TryGetValue("write.format.default", out string? f) ? f.Trim().ToLowerInvariant() : "parquet";
-        return format is "parquet" or "avro"
-            ? format
-            : throw new IcebergException($"{table} writes its data files as {f} (write.format.default): this writer writes Parquet and Avro data "
-                                         + "files; set write.format.default to parquet or avro.");
+        null => null,
+        "parquet" => TableFileFormat.Parquet,
+        "avro" => TableFileFormat.Avro,
+        "orc" => TableFileFormat.Orc,
+        _ => throw new IcebergException($"{table} writes its {files} files as {value} ({property}): this writer writes Parquet, Avro and ORC {files} "
+                                        + $"files; set {property} to parquet, avro or orc."),
+    };
+
+    /// <summary>
+    /// ORC data files as Iceberg's Java library writes them: the table's columns with their Iceberg attributes
+    /// (<see cref="IcebergOrcSchema"/>, added to the columns written), in stripes and compressed as
+    /// <see cref="OrcOptions"/> says.
+    /// </summary>
+    /// <exception cref="IcebergException">A column Iceberg does not write to ORC (variant, geometry, geography), or a setting this writer does not write.</exception>
+    internal static OrcFileFormat OrcFormat(IcebergSchema schema, IReadOnlyDictionary<string, string> p)
+    {
+        IcebergOrcSchema.Check(schema);
+        return new OrcFileFormat(OrcOptions(p), exported => IcebergOrcSchema.Annotate(IcebergWriteColumns.WriterSchema(exported, schema).Schema, schema));
+    }
+
+    /// <summary>
+    /// The ORC files' settings: <c>write.orc.compression-codec</c> (zlib by default; snappy, zstd, lz4, none; LZO is
+    /// refused: no compressor), <c>write.orc.compression-strategy</c> (speed by default, or compression: zlib at its
+    /// default level instead of its fastest) and <c>write.orc.stripe-size-bytes</c> (64 MiB); for delete files their
+    /// <c>write.delete.orc.*</c> twins, each the data files' when not set. The block size (HDFS padding) and the batch
+    /// size have no effect on the files.
+    /// </summary>
+    /// <exception cref="IcebergException">A codec, strategy or stripe size this writer does not write.</exception>
+    internal static OrcWriteOptions OrcOptions(IReadOnlyDictionary<string, string> p, bool deletes = false)
+    {
+        string codecKey = Key("compression-codec"), strategyKey = Key("compression-strategy"), stripeKey = Key("stripe-size-bytes");
+        string? c = p.GetValueOrDefault(codecKey);
+        OrcCompression codec = c?.Trim().ToLowerInvariant() switch
+        {
+            null or "zlib" => OrcCompression.Zlib,
+            "snappy" => OrcCompression.Snappy,
+            "zstd" => OrcCompression.Zstd,
+            "lz4" => OrcCompression.Lz4,
+            "none" => OrcCompression.None,
+            "lzo" => throw new IcebergException($"The table's {codecKey} is lzo, which this writer does not write (no LZO compressor is available): "
+                                                + "use zlib, snappy, zstd, lz4 or none."),
+            _ => throw new IcebergException($"The table's {codecKey} is '{c}', which is no ORC codec: use zlib, snappy, zstd, lz4 or none."),
+        };
+        string? st = p.GetValueOrDefault(strategyKey);
+        bool compression = st?.Trim().ToLowerInvariant() switch
+        {
+            null or "speed" => false,
+            "compression" => true,
+            _ => throw new IcebergException($"The table's {strategyKey} is '{st}', which is no ORC compression strategy: use speed or compression."),
+        };
+        long stripe = 64L << 20;
+        if (p.TryGetValue(stripeKey, out string? s))
+        {
+            stripe = long.TryParse(s.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long n) && n > 0
+                ? n
+                : throw new IcebergException($"The table's {stripeKey} is '{s}', which is not a positive number of bytes.");
+        }
+        return new OrcWriteOptions
+        {
+            Compression = codec,
+            // zlib's default level for the compression strategy, its fastest for speed (ORC Java's per-stream levels are not followed).
+            CompressionLevel = compression && codec == OrcCompression.Zlib ? 6 : -1,
+            StripeBytes = stripe,
+        };
+
+        string Key(string name) => deletes && p.ContainsKey($"write.delete.orc.{name}") ? $"write.delete.orc.{name}" : $"write.orc.{name}";
     }
 
     /// <summary>
@@ -159,21 +227,20 @@ internal static class IcebergWriteSettings
 
     /// <summary>
     /// The format of the table's position delete files: <c>write.delete.format.default</c>, else the data files'
-    /// (<c>write.format.default</c>), compressed as <see cref="ParquetCodec"/> and <see cref="AvroCompression"/> say for
-    /// delete files, row groups of <c>write.delete.parquet.row-group-size-bytes</c> (else the data files', 128 MiB).
+    /// (<c>write.format.default</c>), compressed as <see cref="ParquetCodec"/>, <see cref="AvroCompression"/> and
+    /// <see cref="OrcOptions"/> say for delete files, row groups of <c>write.delete.parquet.row-group-size-bytes</c>
+    /// (else the data files', 128 MiB).
     /// </summary>
     /// <exception cref="IcebergException">A format or codec this writer does not write.</exception>
     internal static PositionDeleteFormat DeleteFormat(IReadOnlyDictionary<string, string> p, string table)
     {
-        string format = p.TryGetValue("write.delete.format.default", out string? f) ? f.Trim().ToLowerInvariant() : DataFormat(p, table);
-        if (format is not ("parquet" or "avro"))
-            throw new IcebergException($"{table} writes its delete files as {f} (write.delete.format.default): this writer writes Parquet and Avro "
-                                       + "delete files; set write.delete.format.default to parquet or avro.");
-        bool avro = format == "avro";
-        (PlParquetCompression codec, int level) = avro ? (PlParquetCompression.Snappy, -1) : ParquetCodec(p, deletes: true);
+        TableFileFormat format = Format(p.TryGetValue("write.delete.format.default", out string? f) ? f : null, "write.delete.format.default", table, "delete")
+                                 ?? DataFormat(p, table);
+        (PlParquetCompression codec, int level) = format == TableFileFormat.Parquet ? ParquetCodec(p, deletes: true) : (PlParquetCompression.Snappy, -1);
         long rowGroup = Bytes("write.delete.parquet.row-group-size-bytes") ?? Bytes("write.parquet.row-group-size-bytes") ?? 128L << 20;
-        return new PositionDeleteFormat(avro, ManagedSink.ParquetCompression(codec, level),
-            avro ? AvroCompression(p, deletes: true) : NoCompression.Instance, rowGroup);
+        return new PositionDeleteFormat(format, ManagedSink.ParquetCompression(codec, level),
+            format == TableFileFormat.Avro ? AvroCompression(p, deletes: true) : NoCompression.Instance, rowGroup,
+            format == TableFileFormat.Orc ? OrcOptions(p, deletes: true) : null);
 
         long? Bytes(string key) =>
             p.TryGetValue(key, out string? v) && long.TryParse(v.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long n) && n > 0
