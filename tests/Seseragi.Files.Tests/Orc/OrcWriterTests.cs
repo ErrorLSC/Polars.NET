@@ -254,21 +254,46 @@ public class OrcWriterTests
         }
     }
 
-    [Fact]
-    public void Timestamps_just_before_1970_are_laid_out_as_ORC_Java_lays_them_out()
+    [Theory]
+    [InlineData(TimeUnit.Second)]
+    [InlineData(TimeUnit.Millisecond)]
+    [InlineData(TimeUnit.Microsecond)]
+    [InlineData(TimeUnit.Nanosecond)]
+    public void Timestamps_ORC_readers_read_a_second_late_are_refused(TimeUnit unit)
     {
         // Before 1970 the seconds are cut toward zero where the fraction reaches a millisecond, and readers take one
         // off again: right for every value but those of the last second before 1970 whose fraction (from the second
         // before) reaches a millisecond, which every reader (ORC Java, ORC C++, this one) reads a second late, in a
-        // file ORC Java writes too (checked: OrcRows.java on Java's own file of these values).
-        long[] safe = [-999_999, -1_000_000, -1_000_001, -1_500_000, -2_000_000, -86_400_000_001];
-        long[] late = [-1, -999, -1000, -500_000, -999_000];
-        long[] micros = [.. safe, .. late];
-        RecordBatch batch = Batch(
-            ("ts", Fixed(new TimestampType(TimeUnit.Microsecond, (string?)null), [.. micros.Select(static m => (long?)m)]), true),
-            ("tstz", Fixed(new TimestampType(TimeUnit.Microsecond, "UTC"), [.. micros.Select(static m => (long?)m)]), true));
-        var (bytes, _) = Write("before1970", new OrcWriteOptions(), batch);
-        Assert.Equal([.. safe.Select(static m => $"{m} | {m}"), .. late.Select(static m => $"{m + 1_000_000} | {m + 1_000_000}")], Read(bytes, batch.Schema));
+        // file ORC Java writes too (checked: OrcRows.java on Java's own file of these values). Those are refused.
+        (long[] Safe, long[] Late) values = unit switch
+        {
+            TimeUnit.Second => ([-1, -2, -86_401, 0, 1], []),
+            TimeUnit.Millisecond => ([-1000L, -1001, -2000, -86_400_001, 0, 1], [-1L, -500, -999]),
+            TimeUnit.Microsecond => ([-999_999L, -1_000_000, -1_000_001, -1_500_000, -2_000_000, -86_400_000_001, 0, 1],
+                [-1L, -999, -1000, -500_000, -999_000]),
+            _ => ([-999_000_001L, -999_999_999, -1_000_000_000, -1_000_000_001, -86_400_000_000_001, 0, 1],
+                [-1L, -999_999, -1_000_000, -999_000_000]),
+        };
+        (long[] safe, long[] late) = values;
+        RecordBatch Of(long[] values) => Batch(
+            ("ts", Fixed(new TimestampType(unit, (string?)null), [.. values.Select(static m => (long?)m)]), true),
+            ("tstz", Fixed(new TimestampType(unit, "UTC"), [.. values.Select(static m => (long?)m)]), true));
+        RecordBatch batch = Of(safe);
+        var (bytes, _) = Write($"before1970_{unit}", new OrcWriteOptions(), batch);
+        Assert.Equal([.. safe.Select(static m => $"{m} | {m}")], Read(bytes, batch.Schema));
+        foreach (long value in late)
+        {
+            foreach (string column in (string[])["ts", "tstz"])
+            {
+                RecordBatch one = Batch((column, Fixed(new TimestampType(unit, column == "ts" ? null : "UTC"), [(long?)value]), true));
+                var e = Assert.Throws<ArgumentException>(() => Write("late", new OrcWriteOptions(), one));
+                Assert.Contains($"'{column}'", e.Message);
+                Assert.Contains("1969-12-31 23:59:59.", e.Message);
+                Assert.Contains("one second late", e.Message);
+            }
+            // Among values that are written, too.
+            Assert.Throws<ArgumentException>(() => Write("late", new OrcWriteOptions(), Of([.. safe, value])));
+        }
     }
 
     /// <summary>The rows a batch reads back as, read with its types (large strings and dictionaries rendered as their strings).</summary>

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -574,12 +575,23 @@ internal sealed class TimestampColumnWriter : OrcColumnWriter
                 rest += perSecond;
             }
             int nanos = (int)(rest * nanosPerUnit);
+            if (seconds == -1 && nanos >= 1_000_000) throw Refused(LateBefore1970(nanos));
             (long stored, long millis) = Split(seconds, nanos);
             _seconds.Write(stored - Base2015);
             _nanos.Write(FormatNanos(nanos));
             Stripe.AddTimestamp(millis, nanos % 1_000_000);
         }
     }
+
+    /// <summary>
+    /// Why a value of the last second before 1970 whose fraction reaches a millisecond is refused: ORC stores it as
+    /// second 0 with that fraction, and every reader (ORC Java, ORC C++, this one) takes the second off only below 0,
+    /// so it reads one second late. Writing it as ORC Java does would put a wrong value in the file.
+    /// </summary>
+    private static string LateBefore1970(int nanos) =>
+        $"1969-12-31 23:59:59.{nanos.ToString("D9", CultureInfo.InvariantCulture).TrimEnd('0')} lies in the last second before 1970 "
+        + "with a fraction of a millisecond or more, which every ORC reader (ORC Java and ORC C++ alike) reads one second late; "
+        + "keep such values in a Parquet or Avro file";
 
     /// <summary>
     /// The seconds ORC Java stores for a value of <paramref name="seconds"/> (floored) and <paramref name="nanos"/>, and
