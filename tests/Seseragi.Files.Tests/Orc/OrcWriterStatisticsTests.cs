@@ -59,6 +59,31 @@ public class OrcWriterStatisticsTests
     }
 
     [Fact]
+    public async Task Dictionary_encoded_strings_keep_the_bounds_their_values_give_in_order()
+    {
+        // A cut lower bound (1022 bytes: the next character would cross 1024) and a value between it and the value it
+        // was cut from: first the long value, then the short one, the cut bound stays; the other way round, the short
+        // one does. Repeated (a dictionary stripe), the bounds are those the values give one after another.
+        string cut = new string('a', 1022) + "日本", between = new string('a', 1022) + "é", high = "zz" + new string('y', 1100);
+        foreach (string[] order in (string[][])[[cut, between, high], [between, cut, high], [high, between, cut]])
+        {
+            string[] values = [.. Enumerable.Range(0, 30).Select(i => order[i % 3])];
+            var (stats, _, bytes) = Statistics("dictionary_bounds", Batch(("s", Strings(values), false)));
+            using var expected = new OrcStatisticsBuilder(OrcStatisticsKind.String);
+            foreach (string v in values) expected.AddString(Encoding.UTF8.GetBytes(v));
+            OrcColumnStatistics want = expected.ToStatistics(), got = stats[1];
+            Assert.Equal(want.StringMin, got.StringMin);
+            Assert.Equal(want.StringMax, got.StringMax);
+            Assert.Equal(want.StringLower, got.StringLower);
+            Assert.Equal(want.StringUpper, got.StringUpper);
+            Assert.Equal(want.Values, got.Values);
+            using OrcFile file = OrcFile.Open(bytes);
+            using OrcStripe stripe = await file.ReadStripeAsync(0, static _ => true, false, default);
+            Assert.Equal(OrcEncodingKind.DictionaryV2, stripe.Encoding(1));
+        }
+    }
+
+    [Fact]
     public void Doubles_compare_NaN_as_ORC_Java_does()
     {
         // A NaN first stays the minimum and maximum (nothing compares below or above it); later, it changes nothing.
@@ -118,6 +143,57 @@ public class OrcWriterStatisticsTests
     }
 
     /// <summary>The sum a builder writes in its typed member (field <paramref name="member"/> of ColumnStatistics), as text; null when it writes none.</summary>
+    [Fact]
+    public void Values_added_at_once_and_stripes_merged_give_the_statistics_of_values_one_by_one()
+    {
+        // Integers in batches (the first value of the first batch starting the sum; overflow inside a later batch, up
+        // and down) against Add(long) value by value.
+        var random = new Random(17);
+        long[][] integerCases =
+        [
+            [.. Enumerable.Range(0, 300).Select(_ => random.NextInt64(-1_000_000, 1_000_000))],
+            [5, 7, long.MaxValue - 20, 3, 9, 11, -4],
+            [-5, long.MinValue + 10, -3, -9, 2],
+        ];
+        foreach (long[] values in integerCases)
+        {
+            using var one = new OrcStatisticsBuilder(OrcStatisticsKind.Integer);
+            using var batched = new OrcStatisticsBuilder(OrcStatisticsKind.Integer);
+            foreach (long v in values) one.Add(v);
+            for (int at = 0; at < values.Length; at += 3) batched.AddIntegers(values.AsSpan(at, Math.Min(3, values.Length - at)));
+            Assert.Equal(Serialized(one), Serialized(batched));
+        }
+
+        // Strings counted per batch, bounds per value, against AddString value by value; then two stripes merged
+        // against one builder over all their values (bounds of at most 1024 bytes: exact, whatever the order).
+        string[] strings = [.. Enumerable.Range(0, 200).Select(_ => new string((char)('a' + random.Next(26)), random.Next(0, 30)) + random.Next(1000))];
+        using var each = new OrcStatisticsBuilder(OrcStatisticsKind.String);
+        using var counted = new OrcStatisticsBuilder(OrcStatisticsKind.String);
+        foreach (string s in strings) each.AddString(Encoding.UTF8.GetBytes(s));
+        counted.AddStrings(strings.Length, strings.Sum(static s => (long)Encoding.UTF8.GetByteCount(s)));
+        foreach (string s in strings) counted.AddStringBound(Encoding.UTF8.GetBytes(s));
+        Assert.Equal(Serialized(each), Serialized(counted));
+        Assert.Equal(strings.Sum(static s => (long)Encoding.UTF8.GetByteCount(s)).ToString(System.Globalization.CultureInfo.InvariantCulture), Sum(counted, 4));
+        foreach (int cut in (int[])[0, 1, 77, 199])
+        {
+            using var merged = new OrcStatisticsBuilder(OrcStatisticsKind.String);
+            using var first = new OrcStatisticsBuilder(OrcStatisticsKind.String);
+            using var second = new OrcStatisticsBuilder(OrcStatisticsKind.String);
+            foreach (string s in strings[..cut]) first.AddString(Encoding.UTF8.GetBytes(s));
+            foreach (string s in strings[cut..]) second.AddString(Encoding.UTF8.GetBytes(s));
+            merged.Merge(first);
+            merged.Merge(second);
+            Assert.Equal(Serialized(each), Serialized(merged));
+        }
+
+        static byte[] Serialized(OrcStatisticsBuilder builder)
+        {
+            using var output = new NativeBufferWriter();
+            builder.Write(new ProtobufWriter(output), 1);
+            return output.WrittenSpan.ToArray();
+        }
+    }
+
     private static string? Sum(OrcStatisticsBuilder builder, int member)
     {
         using var output = new NativeBufferWriter();

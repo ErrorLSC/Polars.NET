@@ -353,6 +353,38 @@ public class OrcWriterTests
     }
 
     [Fact]
+    public void Nulls_late_in_stripes_after_stripes_without_them_round_trip()
+    {
+        // Stripes of one 8192-row segment each: the first without nulls (no PRESENT stream), then a null thousands of
+        // rows into a stripe (the true bits before it written then), one null alone, and nulls in the last rows.
+        long?[] values = [.. Enumerable.Range(0, 30_000).Select(static i => i is 12_345 or 20_000 or >= 29_990 ? null : (long?)(i * 2_654_435_761L % 1_000_003))];
+        RecordBatch batch = Batch(("v", Longs(values), true));
+        var (bytes, result) = Write("late_nulls", new OrcWriteOptions { Compression = OrcCompression.None, StripeBytes = 16 * 1024 }, batch);
+        Assert.Equal(4, result.Stripes.Length);
+        Assert.Equal(ArrowRender.Rows(batch), Read(bytes));
+        using OrcFile file = OrcFile.Open(bytes);
+        Assert.Equal(30_000ul - 12, file.FileStatistics[1].Values);
+        Assert.True(file.FileStatistics[1].HasNull);
+    }
+
+    [Fact]
+    public void Pending_bytes_count_the_PRESENT_runs_columns_without_nulls_would_take()
+    {
+        // Booleans all false, no null: the DATA stream's runs of zero bytes take 2 bytes per 130 bytes (1040 values)
+        // written out. The PRESENT bits are not written without a null, yet the stripe's size counts the runs they would
+        // make, the same again, so stripes are cut where they were when the bits were written.
+        foreach (int rows in (int[])[1039, 1040, 10_399, 10_400])
+        {
+            var falses = new BooleanArray.Builder();
+            for (int i = 0; i < rows; i++) falses.Append(false);
+            RecordBatch batch = Batch(("b", falses.Build(), true));
+            using var writer = OrcWriter.Create(new MemoryStream(), batch.Schema);
+            writer.Write(batch);
+            Assert.Equal(2 * 2L * (rows / 1040), writer.PendingBytes);
+        }
+    }
+
+    [Fact]
     public async Task Strings_are_dictionary_encoded_where_they_repeat()
     {
         int rows = 100_000;

@@ -1,4 +1,5 @@
 using System.Numerics;
+using System.Runtime.InteropServices;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Encodings;
 
@@ -13,7 +14,7 @@ internal sealed class ByteRleWriter(OrcOutStream output)
 {
     private const int MinRepeat = 3, MaxLiterals = 128, MaxRepeat = 127 + MinRepeat;
 
-    private readonly byte[] _literals = new byte[MaxLiterals];
+    private Literals128 _literals;
     private int _count, _tail;
     private bool _repeat;
 
@@ -82,12 +83,19 @@ internal sealed class ByteRleWriter(OrcOutStream output)
         else
         {
             output.WriteByte((byte)(sbyte)-_count);
-            output.Write(_literals.AsSpan(0, _count));
+            output.Write(((ReadOnlySpan<byte>)_literals)[.._count]);
         }
         _repeat = false;
         _tail = 0;
         _count = 0;
     }
+}
+
+/// <summary>The literals a <see cref="ByteRleWriter"/> gathers, inside it.</summary>
+[System.Runtime.CompilerServices.InlineArray(128)]
+internal struct Literals128
+{
+    private byte _first;
 }
 
 /// <summary>
@@ -128,18 +136,25 @@ internal sealed class BooleanRleWriter(OrcOutStream output)
 /// monotonic runs, PATCHED_BASE where a few values are much wider than the rest (90th against 100th percentile of the
 /// zigzag widths, then 95th against 100th of the base-reduced ones), else DIRECT; runs of up to 512 values. With
 /// <paramref name="aligned"/> (ORC Java's default encoding strategy, speed) DIRECT and DELTA widths are rounded up to
-/// 1, 2, 4, 8, 16, 24, 32, 40, 48, 56 or 64 bits.
+/// 1, 2, 4, 8, 16, 24, 32, 40, 48, 56 or 64 bits. The encoder keeps the values of the run being gathered; what it works
+/// out while it writes a run out lies in <paramref name="work"/> (of <see cref="WorkLength"/> or more), which the
+/// encoders of one writer share (one writes a run at a time); without one, it holds its own.
 /// </summary>
-internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool aligned = true) : IDisposable
+internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool aligned = true, NativeArray<long>? work = null) : IDisposable
 {
     private const int MaxScope = 512, MinRepeat = 3, MaxShortRepeat = 10;
+
+    /// <summary>The longs of an encoder's working space: zigzagged values, base-reduced values, deltas, patches.</summary>
+    public const int WorkLength = 3 * MaxScope + MaxScope / 20 + 4;
     private const long BaseValueLimit = 1L << 56;
 
     private enum Run { ShortRepeat, Direct, PatchedBase, Delta }
 
     private readonly OrcOutStream _output = output;
     private readonly bool _signed = signed, _aligned = aligned;
-    private readonly NativeArray<long> _scratch = new(4 * MaxScope);
+    private readonly NativeArray<long> _literals = new(MaxScope);
+    private readonly NativeArray<long> _work = work ?? new(WorkLength);
+    private readonly bool _ownsWork = work is null;
     private long _prevDelta;
     private int _fixedRunLength, _variableRunLength, _count;
     private Run _encoding;
@@ -147,18 +162,19 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
     private int _zzBits100p, _brBits95p, _brBits100p, _bitsDeltaMax;
     private int _patchWidth, _patchGapWidth, _patchLength;
     private bool _isFixedDelta = true;
-    private readonly ulong[] _gapVsPatch = new ulong[MaxScope / 20 + 4];
 
-    /// <summary>The memory the encoder holds (its native scratch and patch list).</summary>
-    public long HeldBytes => 8L * _scratch.Capacity + 8L * _gapVsPatch.Length;
+    /// <summary>The memory the encoder holds of its own (the values gathered; its working space where it has its own).</summary>
+    public long HeldBytes => 8L * (_literals.Capacity + (_ownsWork ? _work.Capacity : 0));
 
-    private Span<long> Literals => _scratch.AsSpan(0, MaxScope);
+    private Span<long> Literals => _literals.AsSpan(0, MaxScope);
 
-    private Span<long> ZigZagged => _scratch.AsSpan(MaxScope, MaxScope);
+    private Span<long> ZigZagged => _work.AsSpan(0, MaxScope);
 
-    private Span<long> BaseReduced => _scratch.AsSpan(2 * MaxScope, MaxScope);
+    private Span<long> BaseReduced => _work.AsSpan(MaxScope, MaxScope);
 
-    private Span<long> AdjustedDeltas => _scratch.AsSpan(3 * MaxScope, MaxScope);
+    private Span<long> AdjustedDeltas => _work.AsSpan(2 * MaxScope, MaxScope);
+
+    private Span<ulong> GapVsPatch => MemoryMarshal.Cast<long, ulong>(_work.AsSpan(3 * MaxScope, MaxScope / 20 + 4));
 
     /// <summary>Appends <paramref name="value"/> (non-negative when the stream is unsigned).</summary>
     public void Write(long value)
@@ -187,13 +203,12 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
             // Equal values at the end of a variable run: the variable run goes out, the equal ones start the next.
             if (_fixedRunLength >= MinRepeat && _variableRunLength > 0)
             {
+                // (the last MinRepeat values: all this one)
                 _count -= MinRepeat;
                 _variableRunLength -= MinRepeat - 1;
-                Span<long> tail = stackalloc long[MinRepeat];
-                literals.Slice(_count, MinRepeat).CopyTo(tail);
                 DetermineEncoding();
                 WriteValues();
-                foreach (long l in tail) literals[_count++] = l;
+                for (int i = 0; i < MinRepeat; i++) literals[_count++] = value;
             }
             if (_fixedRunLength == MaxScope)
             {
@@ -276,29 +291,10 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
             _encoding = Run.Direct;
             return;
         }
-        bool increasing = true, decreasing = true;
-        _isFixedDelta = true;
-        _min = literals[0];
-        long max = literals[0];
-        long initialDelta = unchecked(literals[1] - literals[0]), currentDelta = 0, deltaMax = 0;
+        long initialDelta = unchecked(literals[1] - literals[0]), currentDelta = unchecked(literals[^1] - literals[^2]);
         Span<long> deltas = AdjustedDeltas;
         deltas[0] = initialDelta;
-        for (int i = 1; i < literals.Length; i++)
-        {
-            long l1 = literals[i], l0 = literals[i - 1];
-            currentDelta = unchecked(l1 - l0);
-            _min = Math.Min(_min, l1);
-            max = Math.Max(max, l1);
-            increasing &= l0 <= l1;
-            decreasing &= l0 >= l1;
-            _isFixedDelta &= currentDelta == initialDelta;
-            if (i > 1)
-            {
-                // Java's Math.abs: the magnitude of long.MinValue stays negative (all 64 bits).
-                deltas[i - 1] = currentDelta == long.MinValue ? long.MinValue : Math.Abs(currentDelta);
-                deltaMax = Math.Max(deltaMax, deltas[i - 1]);
-            }
-        }
+        (_min, long max, bool increasing, bool decreasing, _isFixedDelta, long deltaMax) = Shape(literals, deltas);
         // Values too far apart to subtract: DIRECT (cheaper than checking for patches).
         if (!SafeSubtract(max, _min))
         {
@@ -333,9 +329,15 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
         if (_zzBits100p - zzBits90p > 1)
         {
             Span<long> reduced = BaseReduced[.._count];
-            for (int i = 0; i < reduced.Length; i++) reduced[i] = literals[i] - _min;
+            ulong all = 0;
+            for (int i = 0; i < reduced.Length; i++)
+            {
+                long r = literals[i] - _min;
+                reduced[i] = r;
+                all |= (ulong)r;
+            }
             _brBits95p = PercentileBits(reduced, 0.95);
-            _brBits100p = PercentileBits(reduced, 1.0);
+            _brBits100p = ClosestFixedBits(NumBits((long)all));
             // (Java's Math.abs(min) < 2^56, without its long.MinValue case, whose base would not fit the header)
             if (_brBits100p - _brBits95p != 0 && _min > -BaseValueLimit && _min < BaseValueLimit)
             {
@@ -345,18 +347,85 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
             else _encoding = Run.Direct;
         }
         else _encoding = Run.Direct;
+
+        // One pass over a run's values (at least 3): their range, whether they never fall and never rise, whether every
+        // step equals the first, and from the second step on each step's magnitude (Java's Math.abs: long.MinValue stays
+        // as it is) into deltas[1..] and the largest of them. Vectors of the machine's width (x64 and
+        // arm64 alike) where the hardware has them.
+        static (long Min, long Max, bool Increasing, bool Decreasing, bool FixedDelta, long DeltaMax) Shape(ReadOnlySpan<long> literals, Span<long> deltas)
+        {
+            long first = unchecked(literals[1] - literals[0]);
+            long min = Math.Min(literals[0], literals[1]), max = Math.Max(literals[0], literals[1]), deltaMax = 0;
+            bool increasing = literals[0] <= literals[1], decreasing = literals[0] >= literals[1], fixedDelta = true;
+            int i = 2;
+            int lanes = Vector<long>.Count;
+            if (Vector.IsHardwareAccelerated && literals.Length - i >= lanes)
+            {
+                var vmin = new Vector<long>(min);
+                var vmax = new Vector<long>(max);
+                var vfirst = new Vector<long>(first);
+                Vector<long> vdeltaMax = Vector<long>.Zero, rising = Vector<long>.AllBitsSet, falling = rising, same = rising;
+                ref long l = ref MemoryMarshal.GetReference(literals);
+                ref long d = ref MemoryMarshal.GetReference(deltas);
+                for (; i <= literals.Length - lanes; i += lanes)
+                {
+                    Vector<long> l1 = Vector.LoadUnsafe(ref l, (nuint)i), l0 = Vector.LoadUnsafe(ref l, (nuint)(i - 1));
+                    Vector<long> delta = l1 - l0;
+                    vmin = Vector.Min(vmin, l1);
+                    vmax = Vector.Max(vmax, l1);
+                    rising &= Vector.LessThanOrEqual(l0, l1);
+                    falling &= Vector.GreaterThanOrEqual(l0, l1);
+                    same &= Vector.Equals(delta, vfirst);
+                    Vector<long> magnitude = Vector.Abs(delta);
+                    magnitude.StoreUnsafe(ref d, (nuint)(i - 1));
+                    vdeltaMax = Vector.Max(vdeltaMax, magnitude);
+                }
+                for (int k = 0; k < lanes; k++)
+                {
+                    min = Math.Min(min, vmin[k]);
+                    max = Math.Max(max, vmax[k]);
+                    deltaMax = Math.Max(deltaMax, vdeltaMax[k]);
+                }
+                increasing &= rising == Vector<long>.AllBitsSet;
+                decreasing &= falling == Vector<long>.AllBitsSet;
+                fixedDelta = same == Vector<long>.AllBitsSet;
+            }
+            for (; i < literals.Length; i++)
+            {
+                long l1 = literals[i], l0 = literals[i - 1], delta = unchecked(l1 - l0);
+                min = Math.Min(min, l1);
+                max = Math.Max(max, l1);
+                increasing &= l0 <= l1;
+                decreasing &= l0 >= l1;
+                fixedDelta &= delta == first;
+                deltas[i - 1] = delta == long.MinValue ? long.MinValue : Math.Abs(delta);
+                deltaMax = Math.Max(deltaMax, deltas[i - 1]);
+            }
+            return (min, max, increasing, decreasing, fixedDelta, deltaMax);
+        }
     }
 
     private Span<long> PrepareDirectOrPatchedBase()
     {
         Span<long> literals = Literals[.._count];
         Span<long> zigzagged = literals;
+        ulong all = 0;
         if (_signed)
         {
             zigzagged = ZigZagged[.._count];
-            for (int i = 0; i < literals.Length; i++) zigzagged[i] = (long)Varint.ToZigZag(literals[i]);
+            for (int i = 0; i < literals.Length; i++)
+            {
+                ulong z = Varint.ToZigZag(literals[i]);
+                zigzagged[i] = (long)z;
+                all |= z;
+            }
         }
-        _zzBits100p = PercentileBits(zigzagged, 1.0);
+        else
+        {
+            foreach (long l in literals) all |= (ulong)l;
+        }
+        // The 100th percentile: the width of the widest value, the width of all of them OR-ed.
+        _zzBits100p = ClosestFixedBits(NumBits((long)all));
         return zigzagged;
     }
 
@@ -395,6 +464,7 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
             _patchGapWidth = 8;
             _patchLength += maxGap == 511 ? 2 : 1;
         }
+        Span<ulong> gapVsPatch = GapVsPatch;
         int g = 0;
         for (int i = 0; i < _patchLength; i++)
         {
@@ -402,10 +472,10 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
             g++;
             while (gap > 255)
             {
-                _gapVsPatch[i++] = 255UL << _patchWidth;
+                gapVsPatch[i++] = 255UL << _patchWidth;
                 gap -= 255;
             }
-            _gapVsPatch[i] = (ulong)gap << _patchWidth | (ulong)patch;
+            gapVsPatch[i] = (ulong)gap << _patchWidth | (ulong)patch;
         }
     }
 
@@ -461,7 +531,7 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
         for (int i = 0; i < baseBytes; i++) span[2 + i] = (byte)((ulong)@base >> ((baseBytes - 1 - i) * 8));
         _output.Advance(2 + baseBytes);
         Pack(BaseReduced[.._count], ClosestFixedBits(width));
-        PackUnsigned(_gapVsPatch.AsSpan(0, _patchLength), ClosestFixedBits(_patchGapWidth + _patchWidth));
+        PackUnsigned(GapVsPatch[.._patchLength], ClosestFixedBits(_patchGapWidth + _patchWidth));
         _variableRunLength = 0;
     }
 
@@ -509,7 +579,7 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
     }
 
     private void Pack(ReadOnlySpan<long> values, int width) =>
-        PackUnsigned(System.Runtime.InteropServices.MemoryMarshal.Cast<long, ulong>(values), width);
+        PackUnsigned(MemoryMarshal.Cast<long, ulong>(values), width);
 
     private void PackUnsigned(ReadOnlySpan<ulong> values, int width)
     {
@@ -533,16 +603,19 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
 
     private static bool SafeSubtract(long left, long right) => (left ^ right) >= 0 || (left ^ unchecked(left - right)) >= 0;
 
-    /// <summary>The widths (1–64, as encoded) <paramref name="p"/> of the values fit, as ORC Java's percentileBits counts them.</summary>
+    /// <summary>
+    /// The widths (1–64, as encoded) <paramref name="p"/> of the values fit, as ORC Java's percentileBits counts them
+    /// (there by width codes; here by bit counts, the same width: a count falls in the code its width has).
+    /// </summary>
     private static int PercentileBits(ReadOnlySpan<long> values, double p)
     {
-        Span<int> histogram = stackalloc int[32];
-        foreach (long value in values) histogram[EncodeBitWidth(NumBits(value))]++;
+        Span<int> histogram = stackalloc int[65];
+        foreach (long value in values) histogram[NumBits(value)]++;
         int left = (int)(values.Length * (1.0 - p));
-        for (int i = 31; i >= 0; i--)
+        for (int n = 64; n >= 0; n--)
         {
-            left -= histogram[i];
-            if (left < 0) return DecodeBitWidth(i);
+            left -= histogram[n];
+            if (left < 0) return ClosestFixedBits(n);
         }
         return 0;
     }
@@ -551,51 +624,37 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
 
     private static int ClosestNumBits(long value) => ClosestFixedBits(NumBits(value));
 
-    /// <summary>The width of the 5-bit width codes that holds <paramref name="n"/> bits (0 counts as 1).</summary>
-    internal static int ClosestFixedBits(int n) => n switch
+    /// <summary>The width of the 5-bit width codes that holds <paramref name="n"/> bits (0–64; 0 counts as 1).</summary>
+    internal static int ClosestFixedBits(int n) => FixedBits[n];
+
+    /// <summary>The width of 1, 2, 4, 8, 16, 24, … 64 bits (whole bytes past 8) that holds <paramref name="n"/> bits (0–64).</summary>
+    private static int ClosestAlignedFixedBits(int n) => AlignedBits[n];
+
+    /// <summary>The 5-bit code of the width that holds <paramref name="n"/> bits (0–64).</summary>
+    internal static int EncodeBitWidth(int n) => WidthCodes[n];
+
+    // By bit count 0–64: the width codes' widths (1–24, 26, 28, 30, 32, 40, 48, 56, 64), their codes, and the aligned widths.
+    private static ReadOnlySpan<byte> FixedBits =>
+    [
+        1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 26, 28, 28, 30, 30, 32, 32,
+        40, 40, 40, 40, 40, 40, 40, 40, 48, 48, 48, 48, 48, 48, 48, 48, 56, 56, 56, 56, 56, 56, 56, 56, 64, 64, 64, 64, 64, 64, 64, 64,
+    ];
+
+    private static ReadOnlySpan<byte> WidthCodes =>
+    [
+        0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 24, 25, 25, 26, 26, 27, 27,
+        28, 28, 28, 28, 28, 28, 28, 28, 29, 29, 29, 29, 29, 29, 29, 29, 30, 30, 30, 30, 30, 30, 30, 30, 31, 31, 31, 31, 31, 31, 31, 31,
+    ];
+
+    private static ReadOnlySpan<byte> AlignedBits =>
+    [
+        1, 1, 2, 4, 4, 8, 8, 8, 8, 16, 16, 16, 16, 16, 16, 16, 16, 24, 24, 24, 24, 24, 24, 24, 24, 32, 32, 32, 32, 32, 32, 32, 32,
+        40, 40, 40, 40, 40, 40, 40, 40, 48, 48, 48, 48, 48, 48, 48, 48, 56, 56, 56, 56, 56, 56, 56, 56, 64, 64, 64, 64, 64, 64, 64, 64,
+    ];
+
+    public void Dispose()
     {
-        0 => 1,
-        <= 24 => n,
-        <= 26 => 26,
-        <= 28 => 28,
-        <= 30 => 30,
-        <= 32 => 32,
-        <= 40 => 40,
-        <= 48 => 48,
-        <= 56 => 56,
-        _ => 64,
-    };
-
-    private static int ClosestAlignedFixedBits(int n) => n switch
-    {
-        <= 1 => 1,
-        <= 2 => 2,
-        <= 4 => 4,
-        <= 8 => 8,
-        <= 16 => 16,
-        <= 24 => 24,
-        <= 32 => 32,
-        <= 40 => 40,
-        <= 48 => 48,
-        <= 56 => 56,
-        _ => 64,
-    };
-
-    /// <summary>The 5-bit code of the width that holds <paramref name="n"/> bits.</summary>
-    internal static int EncodeBitWidth(int n) => ClosestFixedBits(n) switch
-    {
-        int w and <= 24 => w - 1,
-        26 => 24,
-        28 => 25,
-        30 => 26,
-        32 => 27,
-        40 => 28,
-        48 => 29,
-        56 => 30,
-        _ => 31,
-    };
-
-    private static int DecodeBitWidth(int code) => OrcRle.Widths[code];
-
-    public void Dispose() => _scratch.Dispose();
+        _literals.Dispose();
+        if (_ownsWork) _work.Dispose();
+    }
 }

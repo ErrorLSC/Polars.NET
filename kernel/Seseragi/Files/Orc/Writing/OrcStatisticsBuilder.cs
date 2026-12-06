@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Numerics;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Encodings;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Seseragi.Files.Orc;
 
@@ -34,7 +36,7 @@ internal enum OrcStatisticsKind
 /// batches there instead). As ORC Java, a column without values still gets its typed member, with a zero sum where it
 /// has one (strings aside). Bounds are copied when they change: a builder holds no reference to the data.
 /// </summary>
-internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind)
+internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
 {
     /// <summary>The most bytes of a string bound kept (ORC Java's MAX_BYTES_RECORDED).</summary>
     public const int MaxStringBytes = 1024;
@@ -57,9 +59,9 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind)
     private double _dmin, _dmax, _dsum, _fmin, _fmax;
     private bool _hasRange, _hasNumbers;
     private ulong _nanCount;
-    // Strings: the bounds' bytes, whether each is a cut bound.
-    private byte[]? _smin, _smax;
-    private bool _lowerCut, _upperCut;
+    // Strings: whether a value came, the bounds' bytes (native, rewritten where they change), whether each is a cut bound.
+    private NativeBufferWriter? _smin, _smax;
+    private bool _hasStrings, _lowerCut, _upperCut;
     // Decimals: unscaled values at the column's scale; the sum at it while it stays exact below 38 digits, else as a
     // HiveDecimal of its own scale (_bigSum).
     private Int128 _decMin, _decMax, _decSum;
@@ -76,6 +78,42 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind)
 
     /// <summary>A value of a column with counts only.</summary>
     public void Add() => Values++;
+
+    /// <summary><paramref name="count"/> values of a column with counts only.</summary>
+    public void AddValues(int count) => Values += (ulong)count;
+
+    /// <summary>Integer values: as <see cref="Add(long)"/> of each in turn (their bounds found with vectors, the sum added in order).</summary>
+    public void AddIntegers(ReadOnlySpan<long> values)
+    {
+        if (values.IsEmpty) return;
+        MinMax.Integers(values, out long min, out long max);
+        int i = 0;
+        if (Values == 0)
+        {
+            (_min, _max, _sum) = (min, max, values[0]);
+            i = 1;
+        }
+        else
+        {
+            if (min < _min) _min = min;
+            if (max > _max) _max = max;
+        }
+        Values += (ulong)values.Length;
+        if (_sumOverflowed) return;
+        long total = _sum;
+        for (; i < values.Length; i++)
+        {
+            long value = values[i], sum = unchecked(total + value);
+            // Overflow: both addends of one sign, the sum of the other.
+            if (((total ^ sum) & (value ^ sum)) < 0)
+            {
+                _sumOverflowed = true;
+                return;
+            }
+            total = sum;
+        }
+        _sum = total;
+    }
 
     public void Add(long value)
     {
@@ -134,29 +172,64 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind)
     /// <summary>A string value (its UTF-8 bytes): the bounds as ORC Java's StringStatisticsImpl keeps them.</summary>
     public void AddString(ReadOnlySpan<byte> value)
     {
-        if (Values++ == 0 || _smin is null)
+        AddStrings(1, value.Length);
+        AddStringBound(value);
+    }
+
+    /// <summary><paramref name="count"/> string values of <paramref name="bytes"/> bytes in all (their bounds taken by <see cref="AddStringBound"/>).</summary>
+    public void AddStrings(int count, long bytes)
+    {
+        Values += (ulong)count;
+        _sum += bytes;
+    }
+
+    /// <summary>
+    /// A string value's bytes against the bounds, as ORC Java's StringStatisticsImpl takes them: a bound cut past 1024
+    /// bytes is what later values compare with, so with such values the bounds depend on their order.
+    /// </summary>
+    public void AddStringBound(ReadOnlySpan<byte> value)
+    {
+        if (!_hasStrings)
         {
-            if (value.Length > MaxStringBytes)
+            _hasStrings = true;
+            _lowerCut = SetLower(value);
+            _upperCut = SetUpper(value);
+        }
+        else if (StringMin.SequenceCompareTo(value) > 0) _lowerCut = SetLower(value);
+        else if (StringMax.SequenceCompareTo(value) < 0) _upperCut = SetUpper(value);
+
+        // The minimum: the value or, past 1024 bytes, its longest prefix within them ending on a character; whether cut.
+        bool SetLower(ReadOnlySpan<byte> value)
+        {
+            bool cut = value.Length > MaxStringBytes;
+            Put(ref _smin, cut ? value[..CharacterEnd(value, MaxStringBytes)] : value);
+            return cut;
+        }
+
+        // The maximum: the value or, past 1024 bytes, a bound above it (UpperBound); whether cut.
+        bool SetUpper(ReadOnlySpan<byte> value)
+        {
+            if (value.Length <= MaxStringBytes)
             {
-                _smin = LowerBound(value);
-                _smax = UpperBound(value);
-                _lowerCut = _upperCut = true;
+                Put(ref _smax, value);
+                return false;
             }
-            else
-            {
-                _smin = _smax = value.ToArray();
-                _lowerCut = _upperCut = false;
-            }
+            Span<byte> bound = stackalloc byte[MaxStringBytes + 4];
+            Put(ref _smax, bound[..UpperBound(value, bound)]);
+            return true;
         }
-        else if (_smin.AsSpan().SequenceCompareTo(value) > 0)
-        {
-            (_smin, _lowerCut) = value.Length > MaxStringBytes ? (LowerBound(value), true) : (value.ToArray(), false);
-        }
-        else if (_smax!.AsSpan().SequenceCompareTo(value) < 0)
-        {
-            (_smax, _upperCut) = value.Length > MaxStringBytes ? (UpperBound(value), true) : (value.ToArray(), false);
-        }
-        _sum += value.Length;
+    }
+
+    private ReadOnlySpan<byte> StringMin => _smin!.WrittenSpan;
+
+    private ReadOnlySpan<byte> StringMax => _smax!.WrittenSpan;
+
+    private static void Put(ref NativeBufferWriter? bound, ReadOnlySpan<byte> bytes)
+    {
+        bound ??= new NativeBufferWriter(64);
+        bound.ResetWrittenCount();
+        bytes.CopyTo(bound.GetSpan(bytes.Length));
+        bound.Advance(bytes.Length);
     }
 
     /// <summary>A binary value of <paramref name="length"/> bytes.</summary>
@@ -256,6 +329,12 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind)
         _sum += children;
     }
 
+    public void Dispose()
+    {
+        _smin?.Dispose();
+        _smax?.Dispose();
+    }
+
     /// <summary>Takes in a stripe's statistics (the file's are the merge of its stripes').</summary>
     public void Merge(OrcStatisticsBuilder other)
     {
@@ -305,11 +384,19 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind)
                 }
                 break;
             case OrcStatisticsKind.String:
-                if (_smin is null) (_smin, _lowerCut, _smax, _upperCut) = (other._smin, other._lowerCut, other._smax, other._upperCut);
-                else if (other._smin is not null)
+                if (other._hasStrings)
                 {
-                    if (other._smin.AsSpan().SequenceCompareTo(_smin) < 0) (_smin, _lowerCut) = (other._smin, other._lowerCut);
-                    if (other._smax!.AsSpan().SequenceCompareTo(_smax) > 0) (_smax, _upperCut) = (other._smax, other._upperCut);
+                    if (!_hasStrings || other.StringMin.SequenceCompareTo(StringMin) < 0)
+                    {
+                        Put(ref _smin, other.StringMin);
+                        _lowerCut = other._lowerCut;
+                    }
+                    if (!_hasStrings || other.StringMax.SequenceCompareTo(StringMax) > 0)
+                    {
+                        Put(ref _smax, other.StringMax);
+                        _upperCut = other._upperCut;
+                    }
+                    _hasStrings = true;
                 }
                 _sum += other._sum;
                 break;
@@ -369,10 +456,9 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind)
         HasNull = false;
         BytesOnDisk = 0;
         _min = _max = _sum = 0;
-        _sumOverflowed = _hasRange = _hasNumbers = _lowerCut = _upperCut = false;
+        _sumOverflowed = _hasRange = _hasNumbers = _hasStrings = _lowerCut = _upperCut = false;
         _dmin = _dmax = _dsum = _fmin = _fmax = 0;
         _nanCount = 0;
-        _smin = _smax = null;
         _decMin = _decMax = _decSum = 0;
         _bigSum = null;
         _bigScale = 0;
@@ -414,16 +500,13 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind)
             case OrcStatisticsKind.String:
                 {
                     int s = writer.Begin(4);
-                    if (_smin is not null)
+                    if (_hasStrings)
                     {
-                        if (!_lowerCut) writer.Bytes(1, _smin);
-                        if (!_upperCut) writer.Bytes(2, _smax);
-                    }
-                    if (_smin is not null) writer.SInt64(3, _sum);
-                    if (_smin is not null)
-                    {
-                        if (_lowerCut) writer.Bytes(4, _smin);
-                        if (_upperCut) writer.Bytes(5, _smax);
+                        if (!_lowerCut) writer.Bytes(1, StringMin);
+                        if (!_upperCut) writer.Bytes(2, StringMax);
+                        writer.SInt64(3, _sum);
+                        if (_lowerCut) writer.Bytes(4, StringMin);
+                        if (_upperCut) writer.Bytes(5, StringMax);
                     }
                     writer.End(s);
                     break;
@@ -501,12 +584,12 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind)
         {
             OrcStatisticsKind.Integer when any => statistics with { IntMin = _min, IntMax = _max },
             OrcStatisticsKind.Double when _hasRange => statistics with { DoubleMin = _dmin, DoubleMax = _dmax },
-            OrcStatisticsKind.String when _smin is not null => statistics with
+            OrcStatisticsKind.String when _hasStrings => statistics with
             {
-                StringMin = _lowerCut ? null : _smin,
-                StringMax = _upperCut ? null : _smax,
-                StringLower = _lowerCut ? _smin : null,
-                StringUpper = _upperCut ? _smax : null,
+                StringMin = _lowerCut ? null : StringMin.ToArray(),
+                StringMax = _upperCut ? null : StringMax.ToArray(),
+                StringLower = _lowerCut ? StringMin.ToArray() : null,
+                StringUpper = _upperCut ? StringMax.ToArray() : null,
             },
             OrcStatisticsKind.Boolean => statistics with { Buckets = [(ulong)_sum] },
             OrcStatisticsKind.Decimal when any => statistics with { DecimalMin = DecimalText(_decMin, _scale), DecimalMax = DecimalText(_decMax, _scale) },
@@ -542,14 +625,18 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind)
         return negative && digits != "0" ? "-" + digits : digits;
     }
 
-    /// <summary>The longest prefix of <paramref name="value"/> of at most 1024 bytes ending on a character's end.</summary>
-    internal static byte[] LowerBound(ReadOnlySpan<byte> value) => value[..CharacterEnd(value, MaxStringBytes)].ToArray();
-
     /// <summary>
     /// A bound above <paramref name="value"/>: its longest prefix of at most 1024 bytes ending on a character's end, the
     /// last character of it replaced by the next code point (the one before taken where it is the last code point).
     /// </summary>
     internal static byte[] UpperBound(ReadOnlySpan<byte> value)
+    {
+        Span<byte> bound = stackalloc byte[MaxStringBytes + 4];
+        return bound[..UpperBound(value, bound)].ToArray();
+    }
+
+    /// <summary>The bound of <see cref="UpperBound(ReadOnlySpan{byte})"/> written into <paramref name="bound"/> (1028 bytes or more); returns its length.</summary>
+    private static int UpperBound(ReadOnlySpan<byte> value, Span<byte> bound)
     {
         ReadOnlySpan<byte> prefix = value[..CharacterEnd(value, MaxStringBytes)];
         while (!prefix.IsEmpty)
@@ -559,14 +646,16 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind)
             {
                 int next = rune.Value + 1;
                 if (next == 0xD800) next = 0xE000; // past the surrogates
-                Span<byte> encoded = stackalloc byte[4];
-                int n = new System.Text.Rune(next).EncodeToUtf8(encoded);
-                return [.. prefix[..last], .. encoded[..n]];
+                prefix[..last].CopyTo(bound);
+                return last + new System.Text.Rune(next).EncodeToUtf8(bound[last..]);
             }
             prefix = prefix[..last];
         }
         // (a prefix of invalid bytes or of U+10FFFF only: every value of that prefix lies below its successor byte string)
-        return [.. value[..CharacterEnd(value, MaxStringBytes)], 0xFF];
+        prefix = value[..CharacterEnd(value, MaxStringBytes)];
+        prefix.CopyTo(bound);
+        bound[prefix.Length] = 0xFF;
+        return prefix.Length + 1;
     }
 
     /// <summary>The largest end at or before <paramref name="limit"/> that does not cut a UTF-8 character.</summary>

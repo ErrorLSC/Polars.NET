@@ -102,8 +102,10 @@ internal sealed class OrcOutStream(OrcCompressor compressor) : IDisposable
 /// An ORC file's codec at a level, writing chunks: each behind its 3-byte header (length × 2, plus 1 when stored as
 /// it is), the original bytes kept where compression does not make them smaller.
 /// </summary>
-internal sealed class OrcCompressor
+internal sealed class OrcCompressor : IDisposable
 {
+    private NativeArray<long>? _runWork;
+
     /// <summary>The bytes of a chunk's header.</summary>
     public const int HeaderBytes = 3;
 
@@ -127,6 +129,14 @@ internal sealed class OrcCompressor
 
     /// <summary>The codec's level (zlib 1–9, zstd 1–22); negative: the codec's default.</summary>
     public int Level { get; }
+
+    /// <summary>
+    /// The working space the writer's integer run encoders share (<see cref="IntegerRleV2Writer.WorkLength"/> longs): they
+    /// write runs one at a time, the writer's columns written one after another on one thread.
+    /// </summary>
+    public NativeArray<long> RunWork => _runWork ??= new NativeArray<long>(IntegerRleV2Writer.WorkLength);
+
+    public void Dispose() => _runWork?.Dispose();
 
     /// <summary>Appends <paramref name="block"/> to <paramref name="output"/> as one chunk.</summary>
     public void Chunk(ReadOnlySpan<byte> block, NativeBufferWriter output)

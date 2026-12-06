@@ -71,7 +71,7 @@ internal sealed class OrcWriter : IDisposable
     public long PendingBytes => _root.PendingBytes;
 
     /// <summary>The native memory the writer holds.</summary>
-    public long HeldBytes => _root.HeldBytes + _compressed.HeldBytes + _stripeStatistics.Capacity + _message.Capacity;
+    public long HeldBytes => _root.HeldBytes + _compressed.HeldBytes + 8L * IntegerRleV2Writer.WorkLength + _stripeStatistics.Capacity + _message.Capacity;
 
     /// <summary>The rows written.</summary>
     public long Rows => _rows;
@@ -248,6 +248,7 @@ internal sealed class OrcWriter : IDisposable
         _done = true;
         _root.Dispose();
         _compressed.Dispose();
+        _compressor.Dispose();
         _stripeStatistics.Dispose();
         _message.Dispose();
     }

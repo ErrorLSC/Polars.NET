@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -25,6 +26,14 @@ internal abstract class OrcColumnWriter : IDisposable
     private readonly NativeArray<int> _values = new(0);
     private readonly List<OrcOutStream> _streams = [];
     private readonly List<IntegerRleV2Writer> _integers = [];
+
+    // The stripe's PRESENT bits not written yet: all of them true, while no slot of the stripe was null (a stripe
+    // without nulls has no PRESENT stream, so they are only written when a null comes).
+    private long _ones;
+    private bool _presentWritten;
+
+    /// <summary>The bytes of PRESENT runs the ORC byte encoding writes out per bits all true: 2 per 130 bytes (1040 bits).</summary>
+    private const int OnesPerRun = 1040;
 
     protected OrcColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor)
     {
@@ -64,7 +73,8 @@ internal abstract class OrcColumnWriter : IDisposable
     {
         get
         {
-            long bytes = 0;
+            // (the PRESENT bits not written counted as their runs would be: the stripe is cut where it was when they were)
+            long bytes = _presentWritten ? 0 : 2 * (_ones / OnesPerRun);
             foreach (OrcOutStream stream in _streams) bytes += stream.Length;
             return bytes;
         }
@@ -93,7 +103,7 @@ internal abstract class OrcColumnWriter : IDisposable
     /// <summary>An integer run-length encoder of the column into <paramref name="stream"/> (its scratch counted in <see cref="HeldBytes"/>, let go with the column).</summary>
     protected IntegerRleV2Writer Integers(OrcOutStream stream, bool signed)
     {
-        var integers = new IntegerRleV2Writer(stream, signed);
+        var integers = new IntegerRleV2Writer(stream, signed, work: Compressor.RunWork);
         _integers.Add(integers);
         return integers;
     }
@@ -110,21 +120,48 @@ internal abstract class OrcColumnWriter : IDisposable
         int n = 0;
         if (array.NullCount == 0)
         {
-            foreach (int slot in slots) _present.Write(true);
+            if (_presentWritten)
+            {
+                foreach (int slot in slots) _present.Write(true);
+            }
+            else _ones += slots.Length;
             slots.CopyTo(values);
             n = slots.Length;
         }
         else
         {
-            foreach (int slot in slots)
+            // The validity bits read straight from the array's bitmap (its offset counted).
+            ArrayData data = array.Data;
+            ReadOnlySpan<byte> bitmap = data.Buffers[0].Span;
+            int offset = data.Offset, i = 0;
+            if (!_presentWritten)
             {
-                bool valid = array.IsValid(slot);
-                _present.Write(valid);
-                if (valid) values[n++] = slot;
-                else Stripe.AddNull();
+                // The slots before the stripe's first null: true bits, counted.
+                for (; i < slots.Length && Valid(bitmap, offset + slots[i]); i++) values[n++] = slots[i];
+                _ones += i;
+                if (i < slots.Length) WriteOnes();
             }
+            for (; i < slots.Length; i++)
+            {
+                int slot = slots[i];
+                bool valid = Valid(bitmap, offset + slot);
+                _present.Write(valid);
+                values[n] = slot;
+                n += valid ? 1 : 0;
+            }
+            if (n < slots.Length) Stripe.AddNull();
         }
         WriteValues(array, values[..n]);
+
+        static bool Valid(ReadOnlySpan<byte> bitmap, int bit) => (bitmap[bit >> 3] & (1 << (bit & 7))) != 0;
+
+        // The stripe's first null: the bits before it (all true) are written; from here on bits are written as they come.
+        void WriteOnes()
+        {
+            for (long k = 0; k < _ones; k++) _present.Write(true);
+            _ones = 0;
+            _presentWritten = true;
+        }
     }
 
     /// <summary>Encodes the values at <paramref name="positions"/> (all of them values, not nulls).</summary>
@@ -157,6 +194,8 @@ internal abstract class OrcColumnWriter : IDisposable
     {
         File.Merge(Stripe);
         Stripe.Reset();
+        _ones = 0;
+        _presentWritten = false;
         foreach (OrcOutStream stream in _streams) stream.Reset();
         foreach (OrcColumnWriter child in Children) child.ResetStripe();
     }
@@ -175,6 +214,8 @@ internal abstract class OrcColumnWriter : IDisposable
         foreach (OrcOutStream stream in _streams) stream.Dispose();
         foreach (IntegerRleV2Writer integers in _integers) integers.Dispose();
         _values.Dispose();
+        Stripe.Dispose();
+        File.Dispose();
         foreach (OrcColumnWriter child in Children) child.Dispose();
     }
 
@@ -266,6 +307,7 @@ internal sealed class IntegerColumnWriter : OrcColumnWriter
 {
     private readonly OrcOutStream _data;
     private readonly IntegerRleV2Writer _ints;
+    private readonly NativeArray<long> _longs = new(0);
 
     public IntegerColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor) : base(node, column, compressor)
     {
@@ -273,48 +315,60 @@ internal sealed class IntegerColumnWriter : OrcColumnWriter
         _ints = Integers(_data, signed: true);
     }
 
+    public override long HeldBytes => base.HeldBytes + 8L * _longs.Capacity;
+
     protected override void WriteValues(IArrowArray array, ReadOnlySpan<int> positions)
     {
+        if (_longs.Capacity < positions.Length) _longs.Grow(positions.Length, 0);
+        Span<long> longs = _longs.AsSpan(0, positions.Length);
         switch (array)
         {
             case Int16Array a:
-                foreach (int p in positions) Emit(a.Values[p]);
+                Gather(a.Values, positions, longs);
                 break;
             case Int32Array a:
-                foreach (int p in positions) Emit(a.Values[p]);
+                Gather(a.Values, positions, longs);
                 break;
             case Int64Array a:
-                foreach (int p in positions) Emit(a.Values[p]);
+                Gather(a.Values, positions, longs);
                 break;
             case Date32Array a:
-                foreach (int p in positions) Emit(a.Values[p]);
+                Gather(a.Values, positions, longs);
                 break;
             case Time32Array a:
                 {
                     long scale = ((Time32Type)a.Data.DataType).Unit == TimeUnit.Second ? 1_000_000 : 1_000;
-                    foreach (int p in positions) Emit(a.Values[p] * scale);
+                    Gather(a.Values, positions, longs);
+                    foreach (ref long value in longs) value *= scale;
                     break;
                 }
             case Time64Array a when ((Time64Type)a.Data.DataType).Unit == TimeUnit.Microsecond:
-                foreach (int p in positions) Emit(a.Values[p]);
+                Gather(a.Values, positions, longs);
                 break;
             case Time64Array a:
-                foreach (int p in positions)
+                Gather(a.Values, positions, longs);
+                foreach (ref long nanos in longs)
                 {
-                    long nanos = a.Values[p];
                     if (nanos % 1000 != 0) throw Refused($"{TimeSpan.FromTicks(nanos / 100)} has a fraction finer than the microseconds ORC times keep");
-                    Emit(nanos / 1000);
+                    nanos /= 1000;
                 }
                 break;
             default:
                 throw new ArgumentException($"ORC column '{Node.Path}' was given {array.Data.DataType.Name} values.");
         }
+        foreach (long value in longs) _ints.Write(value);
+        Stripe.AddIntegers(longs);
+
+        static void Gather<T>(ReadOnlySpan<T> values, ReadOnlySpan<int> positions, Span<long> longs) where T : unmanaged, IBinaryInteger<T>
+        {
+            for (int i = 0; i < positions.Length; i++) longs[i] = long.CreateTruncating(values[positions[i]]);
+        }
     }
 
-    private void Emit(long value)
+    public override void Dispose()
     {
-        _ints.Write(value);
-        Stripe.Add(value);
+        _longs.Dispose();
+        base.Dispose();
     }
 
     protected override void FinishStreams(List<OrcStreamOut> streams)
@@ -398,9 +452,16 @@ internal sealed class BinaryColumnWriter : OrcColumnWriter
 
     protected override void WriteValues(IArrowArray array, ReadOnlySpan<int> positions)
     {
-        foreach (int p in positions)
+        if (array is DictionaryArray)
         {
-            ReadOnlySpan<byte> value = OrcBytes.Of(array, p);
+            foreach (int p in positions) Add(OrcBytes.Of(array, p));
+            return;
+        }
+        var values = new ArrowByteValues(array);
+        foreach (int p in positions) Add(values.Get(p));
+
+        void Add(ReadOnlySpan<byte> value)
+        {
             _data.Write(value);
             _lengths.Write(value.Length);
             Stripe.AddBinary(value.Length);
@@ -450,17 +511,29 @@ internal sealed class StringColumnWriter : OrcColumnWriter
 
     public override long HeldBytes => base.HeldBytes + _dictionary.ScratchBytes + 4L * _indices.Capacity;
 
+    // Values and their bytes counted per batch; bounds per value while direct, else from the dictionary when it goes.
     protected override void WriteValues(IArrowArray array, ReadOnlySpan<int> positions)
     {
-        foreach (int p in positions)
+        long bytes = 0;
+        if (array is DictionaryArray)
         {
-            ReadOnlySpan<byte> value = OrcBytes.Of(array, p);
-            Stripe.AddString(value);
+            foreach (int p in positions) bytes += Add(OrcBytes.Of(array, p));
+        }
+        else
+        {
+            var values = new ArrowByteValues(array);
+            foreach (int p in positions) bytes += Add(values.Get(p));
+        }
+        Stripe.AddStrings(positions.Length, bytes);
+
+        int Add(ReadOnlySpan<byte> value)
+        {
             if (_direct)
             {
+                Stripe.AddStringBound(value);
                 _data.Write(value);
                 _lengths.Write(value.Length);
-                continue;
+                return value.Length;
             }
             if (_indices.Capacity <= _count) _indices.Grow(Math.Max(1024, _count * 2), _count);
             _indices[_count++] = _dictionary.GetOrAdd(value);
@@ -469,6 +542,7 @@ internal sealed class StringColumnWriter : OrcColumnWriter
                 _judged = true;
                 if (!KeepsDictionary()) GoDirect();
             }
+            return value.Length;
         }
     }
 
@@ -480,6 +554,7 @@ internal sealed class StringColumnWriter : OrcColumnWriter
         foreach (int index in _indices.AsSpan(0, _count))
         {
             ReadOnlySpan<byte> value = _dictionary[index];
+            Stripe.AddStringBound(value);
             _data.Write(value);
             _lengths.Write(value.Length);
         }
@@ -502,6 +577,9 @@ internal sealed class StringColumnWriter : OrcColumnWriter
         }
         foreach (int index in _indices.AsSpan(0, _count)) _indexWriter.Write(index);
         _indexWriter.Flush();
+        // The bounds over the entries, in the order they first came: what the values give in theirs (a value seen
+        // before changes no bound: the minimum stays at or below it, the maximum at or above, cut bounds included).
+        for (int i = 0; i < _dictionary.Count; i++) Stripe.AddStringBound(_dictionary[i]);
         for (int i = 0; i < _dictionary.Count; i++)
         {
             ReadOnlySpan<byte> entry = _dictionary[i];
@@ -556,31 +634,61 @@ internal sealed class TimestampColumnWriter : OrcColumnWriter
     protected override void WriteValues(IArrowArray array, ReadOnlySpan<int> positions)
     {
         var timestamps = (TimestampArray)array;
-        long perSecond = ((TimestampType)timestamps.Data.DataType).Unit switch
-        {
-            TimeUnit.Second => 1,
-            TimeUnit.Millisecond => 1_000,
-            TimeUnit.Microsecond => 1_000_000,
-            _ => 1_000_000_000,
-        };
-        long nanosPerUnit = 1_000_000_000 / perSecond;
         ReadOnlySpan<long> values = timestamps.Values;
-        foreach (int p in positions)
+        switch (((TimestampType)timestamps.Data.DataType).Unit)
         {
-            long value = values[p];
-            long seconds = Math.DivRem(value, perSecond, out long rest);
-            if (rest < 0)
-            {
-                seconds--;
-                rest += perSecond;
-            }
-            int nanos = (int)(rest * nanosPerUnit);
-            if (seconds == -1 && nanos >= 1_000_000) throw Refused(LateBefore1970(nanos));
-            (long stored, long millis) = Split(seconds, nanos);
-            _seconds.Write(stored - Base2015);
-            _nanos.Write(FormatNanos(nanos));
-            Stripe.AddTimestamp(millis, nanos % 1_000_000);
+            case TimeUnit.Second: Write<Seconds>(values, positions); break;
+            case TimeUnit.Millisecond: Write<Milliseconds>(values, positions); break;
+            case TimeUnit.Microsecond: Write<Microseconds>(values, positions); break;
+            default: Write<Nanoseconds>(values, positions); break;
         }
+
+        void Write<TUnit>(ReadOnlySpan<long> values, ReadOnlySpan<int> positions) where TUnit : struct, IUnit
+        {
+            long perSecond = TUnit.PerSecond, nanosPerUnit = 1_000_000_000 / TUnit.PerSecond;
+            foreach (int p in positions)
+            {
+                long value = values[p];
+                long seconds = Math.DivRem(value, perSecond, out long rest);
+                if (rest < 0)
+                {
+                    seconds--;
+                    rest += perSecond;
+                }
+                int nanos = (int)(rest * nanosPerUnit);
+                if (seconds == -1 && nanos >= 1_000_000) throw Refused(LateBefore1970(nanos));
+                (long stored, long millis) = Split(seconds, nanos);
+                _seconds.Write(stored - Base2015);
+                _nanos.Write(FormatNanos(nanos));
+                Stripe.AddTimestamp(millis, nanos % 1_000_000);
+            }
+        }
+    }
+
+    // A unit of time as a type: the writer's loop specialized to it, its divisions by constants.
+    private interface IUnit
+    {
+        static abstract long PerSecond { get; }
+    }
+
+    private readonly struct Seconds : IUnit
+    {
+        public static long PerSecond => 1;
+    }
+
+    private readonly struct Milliseconds : IUnit
+    {
+        public static long PerSecond => 1_000;
+    }
+
+    private readonly struct Microseconds : IUnit
+    {
+        public static long PerSecond => 1_000_000;
+    }
+
+    private readonly struct Nanoseconds : IUnit
+    {
+        public static long PerSecond => 1_000_000_000;
     }
 
     /// <summary>
@@ -681,7 +789,7 @@ internal sealed class StructColumnWriter(OrcWriteNode node, int column, OrcCompr
 
     protected override void WriteValues(IArrowArray array, ReadOnlySpan<int> positions)
     {
-        foreach (int _ in positions) Stripe.Add();
+        Stripe.AddValues(positions.Length);
         // The children of the array's data, not offset by it: slot s of the struct is slot offset + s of each child.
         ArrayData data = array.Data;
         Span<int> slots = Scratch(_childSlots, positions.Length);
@@ -693,11 +801,8 @@ internal sealed class StructColumnWriter(OrcWriteNode node, int column, OrcCompr
     public void WriteRoot(RecordBatch batch, int start, int count)
     {
         Span<int> slots = Scratch(_childSlots, count);
-        for (int i = 0; i < count; i++)
-        {
-            slots[i] = start + i;
-            Stripe.Add();
-        }
+        for (int i = 0; i < count; i++) slots[i] = start + i;
+        Stripe.AddValues(count);
         for (int f = 0; f < fields.Length; f++) fields[f].Write(batch.Column(f), slots);
     }
 
