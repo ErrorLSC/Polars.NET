@@ -61,6 +61,52 @@ internal static class Varint
         return false;
     }
 
+    /// <summary>The longest varint of a 128-bit value.</summary>
+    public const int MaxLength128 = 19;
+
+    /// <summary>The bytes the varint of <paramref name="value"/> takes (1–10).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int Length(ulong value) => (70 - BitOperations.LeadingZeroCount(value | 1)) / 7;
+
+    /// <summary>
+    /// Writes the varint of <paramref name="value"/> at the start of <paramref name="destination"/> (room for
+    /// <see cref="Length"/> bytes, at most <see cref="MaxLength"/>); returns the bytes written.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int Write(Span<byte> destination, ulong value)
+    {
+        if (value < 0x80)
+        {
+            destination[0] = (byte)value;
+            return 1;
+        }
+        int n = 0;
+        do
+        {
+            destination[n++] = (byte)(value | 0x80);
+            value >>= 7;
+        } while (value >= 0x80);
+        destination[n++] = (byte)value;
+        return n;
+    }
+
+    /// <summary>Writes the varint of 128-bit <paramref name="value"/> (at most <see cref="MaxLength128"/> bytes); returns the bytes written.</summary>
+    public static int Write128(Span<byte> destination, UInt128 value)
+    {
+        if (value >> 64 == 0) return Write(destination, (ulong)value);
+        int n = 0;
+        do
+        {
+            destination[n++] = (byte)((byte)value | 0x80);
+            value >>= 7;
+        } while (value >= 0x80);
+        destination[n++] = (byte)value;
+        return n;
+    }
+
+    /// <summary>The zigzag encoding of 128-bit <paramref name="value"/>.</summary>
+    public static UInt128 ToZigZag(Int128 value) => (UInt128)((value << 1) ^ (value >> 127));
+
     /// <summary>The value of zigzag-encoded 128-bit <paramref name="value"/>.</summary>
     public static Int128 ZigZag(UInt128 value) => (Int128)(value >> 1) ^ -(Int128)(value & 1);
 

@@ -131,4 +131,37 @@ public class VarintTests
             Assert.Equal(value, Varint.ZigZag(encoded));
         }
     }
+
+    [Fact]
+    public void Written_varints_read_back_and_take_their_length()
+    {
+        ulong[] values = [0, 1, 127, 128, 255, 300, 16383, 16384, (1UL << 21) - 1, 1UL << 21, (1UL << 56) - 1, 1UL << 56, (1UL << 63) - 1, 1UL << 63, ulong.MaxValue];
+        Span<byte> buffer = stackalloc byte[Varint.MaxLength];
+        foreach (ulong value in values)
+        {
+            int n = Varint.Write(buffer, value);
+            Assert.Equal(Varint.Length(value), n);
+            Assert.Equal(Math.Max(1, (64 - System.Numerics.BitOperations.LeadingZeroCount(value) + 6) / 7), n);
+            int at = 0;
+            Assert.True(Varint.TryRead(buffer[..n], ref at, out ulong read));
+            Assert.Equal((value, n), (read, at));
+        }
+    }
+
+    [Fact]
+    public void Written_128_bit_varints_and_their_zigzag_read_back()
+    {
+        Int128[] values = [0, 1, -1, 63, -64, 64, long.MaxValue, long.MinValue, (Int128)long.MaxValue + 1, (Int128)ulong.MaxValue + 1,
+            Int128.Parse("99999999999999999999999999999999999999"), Int128.Parse("-99999999999999999999999999999999999999"), Int128.MaxValue, Int128.MinValue];
+        Span<byte> buffer = stackalloc byte[Varint.MaxLength128];
+        foreach (Int128 value in values)
+        {
+            UInt128 encoded = Varint.ToZigZag(value);
+            Assert.Equal(value, Varint.ZigZag(encoded));
+            int n = Varint.Write128(buffer, encoded);
+            int at = 0;
+            Assert.True(Varint.TryRead128(buffer[..n], ref at, out UInt128 read));
+            Assert.Equal((encoded, n), (read, at));
+        }
+    }
 }

@@ -58,6 +58,16 @@ internal sealed class NativeBufferWriter(int initialCapacity = 4096) : IBufferWr
         }
     }
 
+    /// <summary>The bytes written, to change in place (an encoder filling in a length it reserved room for).</summary>
+    public Span<byte> Written => _buffer is null ? [] : _buffer.Span[.._length];
+
+    /// <summary>Takes back the last <paramref name="count"/> bytes written.</summary>
+    public void Unwrite(int count)
+    {
+        if ((uint)count > (uint)_length) throw new ArgumentOutOfRangeException(nameof(count), $"{count} bytes cannot be taken back of the {_length} written.");
+        _length -= count;
+    }
+
     /// <summary>Forgets what was written, keeping the memory for the next writes.</summary>
     public void ResetWrittenCount() => _length = 0;
 
