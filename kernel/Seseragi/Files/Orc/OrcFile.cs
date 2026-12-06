@@ -63,7 +63,7 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
     /// <summary>The size of the file's compression blocks (the most a chunk decompresses to).</summary>
     public int CompressionBlockSize => (int)PostScript.CompressionBlockSize;
 
-    /// <summary>The writer, by name: <c>ORC Java</c>, <c>ORC C++</c>, <c>Presto</c>, <c>Trino</c>, … (files without one are ORC Java's).</summary>
+    /// <summary>The writer, by name: <c>ORC Java</c>, <c>ORC C++</c>, <c>Presto</c>, <c>Trino</c>, <c>Kaminari.Seseragi</c> (this library), … (files without one are ORC Java's).</summary>
     public string Writer => Footer.Writer switch
     {
         null or 0 => "ORC Java",
@@ -72,6 +72,7 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
         3 => "Scritchley Go",
         4 => "Trino",
         5 => "CUDF",
+        OrcWriter.WriterId => "Kaminari.Seseragi",
         uint id => $"writer {id}",
     };
 

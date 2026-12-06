@@ -72,12 +72,13 @@ internal sealed class OrcStripePruning
     /// <summary>
     /// Whether string bounds of a file by <paramref name="writer"/> (the footer's writer implementation; none: ORC's
     /// Java writer) at <paramref name="version"/> (the postscript's writer version) are UTF-8 byte bounds: ORC Java's
-    /// from HIVE-8732 (version 1) on, ORC C++'s; none of another writer's (unknown: never ruled on).
+    /// from HIVE-8732 (version 1) on, ORC C++'s, this library's own (<see cref="OrcWriter.WriterId"/>); none of another
+    /// writer's (unknown: never ruled on).
     /// </summary>
     internal static bool TrustsStrings(uint? writer, uint? version) => (writer ?? 0) switch
     {
         0 => version is >= 1,
-        1 => true,
+        1 or OrcWriter.WriterId => true,
         _ => false,
     };
 
