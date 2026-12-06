@@ -271,6 +271,41 @@ public class WorkGroupTests
     }
 
     [Fact]
+    public void Items_wait_until_a_thread_claims_them_whoever_it_is()
+    {
+        var group = new WorkGroup(Full());
+        Assert.False(group.HasWaiting);
+        Work<int> first = group.Fork(() => 1);
+        Work<int> second = group.Fork(() => 2);
+        Work dropped = group.Fork(() => { });
+        Assert.True(group.HasWaiting);
+        Assert.Equal(2, group.Join(second)); // claimed by its joiner
+        WorkGroup.Drop(dropped); // let go: never to be claimed
+        Assert.True(group.HasWaiting); // the first still
+        Assert.Equal(1, group.Join(first));
+        Assert.False(group.HasWaiting);
+        Assert.Equal(1, group.Join(first)); // joined again: nothing claimed twice
+        Assert.False(group.HasWaiting);
+    }
+
+    [Fact]
+    public Task An_item_a_helper_starts_waits_no_longer() => OnOwnThread(() =>
+    {
+        var group = new WorkGroup(new WorkBudget(2));
+        using var started = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        Work item = group.Fork(() =>
+        {
+            started.Set();
+            Assert.True(gate.Wait(Patience));
+        });
+        Assert.True(started.Wait(Patience));
+        Assert.False(group.HasWaiting);
+        gate.Set();
+        group.Join(item);
+    });
+
+    [Fact]
     public Task A_dropped_item_a_helper_runs_is_waited_for() => OnOwnThread(() =>
     {
         var group = new WorkGroup(Full());

@@ -259,6 +259,41 @@ public sealed class ParquetReadAheadTests : IDisposable
         Assert.True(SpinWait.SpinUntil(() => busy.HasFree, TimeSpan.FromSeconds(30))); // and the threads helpers took are given back
     }
 
+    /// <summary>
+    /// While a decode of the read waits for a thread, nothing is queued ahead (a free thread takes the decode first):
+    /// the reader reads every page itself; once none waits, pages are queued ahead again.
+    /// </summary>
+    [Fact]
+    public void A_Decode_Waiting_For_A_Thread_Comes_Before_Pages_Read_Ahead()
+    {
+        byte[] bytes = Write("zstd", ParquetPageVersion.V2, "plain");
+        using ParquetFile file = ParquetFile.Open(bytes);
+        var meta = file.Thrift.RowGroups[0].Columns[0].MetaData!;
+        long start = meta.DictionaryPageOffset ?? meta.DataPageOffset;
+        ReadOnlyMemory<byte> chunk = bytes.AsMemory((int)start, (int)meta.TotalCompressedSize);
+        var budget = new Kaminari.Sazanami.Concurrency.WorkBudget(8);
+
+        (int Pages, int Ahead) Walk(Kaminari.Sazanami.Concurrency.WorkGroup? decodes)
+        {
+            using var pages = new Kaminari.Seseragi.Files.Parquet.Reading.PageReader(chunk, meta.Codec, verifyChecksums: true);
+            pages.UseReadAhead(budget, decodes);
+            int read = 0;
+            while (pages.TryNext(out _)) read++;
+            return (read, pages.PagesReadAhead);
+        }
+
+        // A group of its own with no helper able to start (its budget full): its item waits until dropped.
+        var full = new Kaminari.Sazanami.Concurrency.WorkBudget(1);
+        Assert.True(full.TryEnter());
+        var decodes = new Kaminari.Sazanami.Concurrency.WorkGroup(full);
+        var waiting = decodes.Fork(() => { });
+        var alone = Walk(null);
+        Assert.True(alone.Pages > 20 && alone.Ahead > 0, $"{alone}");
+        Assert.Equal((alone.Pages, 0), Walk(decodes));
+        Kaminari.Sazanami.Concurrency.WorkGroup.Drop(waiting);
+        Assert.True(Walk(decodes).Ahead > 0);
+    }
+
     /// <summary>A read stopped after its first batch lets the pages read ahead go (helpers still at work included).</summary>
     [Theory]
     [InlineData("zstd", "plain")]

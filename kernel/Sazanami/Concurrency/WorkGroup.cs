@@ -31,6 +31,16 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
     public bool OnHelper => t_helping == this;
     private int _asked; // helpers queued to the pool that have not started
     private int _deferred; // helpers not queued because as many as may run were queued already: asked for as those start
+    private int _waiting; // items queued that no thread has claimed yet
+
+    /// <summary>
+    /// Whether items wait that no thread has started yet (a hint: one may be claimed any moment). A thread free for
+    /// other work does better to take one of them (its data then stays in the cache of the thread that decodes it).
+    /// </summary>
+    public bool HasWaiting => Volatile.Read(ref _waiting) > 0;
+
+    // An item of the group was claimed: it waits no longer.
+    internal void Claimed() => Interlocked.Decrement(ref _waiting);
 
     /// <summary>Queues <paramref name="body"/> for a helper; whoever joins it first when no helper has started it runs it.</summary>
     public Work<T> Fork<T>(Func<T> body) => Queue(new Work<T>(body));
@@ -40,6 +50,8 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
 
     private TWork Queue<TWork>(TWork work) where TWork : Work
     {
+        work.Group = this;
+        Interlocked.Increment(ref _waiting);
         _queued.Enqueue(work);
         AskForHelper();
         return work;
@@ -454,7 +466,15 @@ internal abstract class Work
 
     protected abstract void Execute();
 
-    internal bool TryClaim() => Interlocked.CompareExchange(ref _state, 1, 0) == 0;
+    /// <summary>The group that queued it, told when it is claimed (null: none).</summary>
+    internal WorkGroup? Group;
+
+    internal bool TryClaim()
+    {
+        if (Interlocked.CompareExchange(ref _state, 1, 0) != 0) return false;
+        Group?.Claimed();
+        return true;
+    }
 
     /// <summary>Whether the item is done (run, failed or dropped).</summary>
     public bool IsDone => Volatile.Read(ref _state) == 2;

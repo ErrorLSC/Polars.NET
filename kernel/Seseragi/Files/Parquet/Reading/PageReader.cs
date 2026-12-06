@@ -67,6 +67,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
     private int _headerOrdinal;         // the ordinal of the page whose header was parsed last
     private NativeByteBuffer? _plainHeader, _plainPage; // decrypted header and page body
     private WorkBudget? _aheadBudget;   // reading ahead: the threads helpers may take
+    private WorkGroup? _aheadDecodes;   // reading ahead: the decodes the threads take first (none waiting: pages are queued)
     private Queue<Ahead>? _ahead;       // the pages read ahead, in order
     private readonly Stack<Ahead> _spareAhead = [];
     private Ahead? _current;            // the page read ahead that TryNext returned last (its body is valid until the next call)
@@ -76,12 +77,14 @@ internal sealed class PageReader : IDisposable, IPageMemory
     /// <summary>
     /// Reads ahead from now on, with helpers on the thread pool holding threads of <paramref name="budget"/> (shared
     /// with the decodes: never more busy than it allows): for a chunk read whole and in order (never by the offset
-    /// index, nor skipping pages); not while fuzzing (pages then end at guard pages).
+    /// index, nor skipping pages); not while fuzzing (pages then end at guard pages). With <paramref name="decodes"/>,
+    /// pages are queued only while none of its decodes waits for a thread: a free thread takes those first.
     /// </summary>
-    public void UseReadAhead(WorkBudget budget)
+    public void UseReadAhead(WorkBudget budget, WorkGroup? decodes = null)
     {
         if (_index is not null || GuardedMemory.Enabled || budget.Max <= 1) return;
         _aheadBudget = budget;
+        _aheadDecodes = decodes;
         _ahead = new Queue<Ahead>(AheadPages);
     }
 
@@ -508,7 +511,10 @@ internal sealed class PageReader : IDisposable, IPageMemory
     }
 
     /// <summary>
-    /// Queues the next pages, up to <see cref="AheadPages"/>, each with a helper while the budget has threads left: its
+    /// Queues the next pages, up to <see cref="AheadPages"/>, each with a helper while the budget has threads left and
+    /// no decode waits for one, which a free thread does better to take (its pages then stay in its own caches;
+    /// measured against queuing whenever a thread is free: one row group of text at 16 threads 9% faster, nested 7%,
+    /// one file of 10 row groups at 16 threads 2%, never slower): its
     /// header parsed here (the next one's position depends on it), the rest by the helper (or by the reader, when it
     /// needs the page before a helper took it). A helper takes its thread when it starts (none left then: the reader
     /// does the page): one taken while it waits in the pool's queue is kept from the other helpers and decodes, even
@@ -519,7 +525,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
     {
         Queue<Ahead> ahead = _ahead!;
         WorkBudget budget = _aheadBudget!;
-        while (ahead.Count < AheadPages && !_aheadStopped && _position < _length && budget.HasFree)
+        while (ahead.Count < AheadPages && !_aheadStopped && _position < _length && budget.HasFree && _aheadDecodes?.HasWaiting != true)
         {
             Ahead next = _spareAhead.TryPop(out Ahead? spare) ? spare : new Ahead(this);
             ahead.Enqueue(next);

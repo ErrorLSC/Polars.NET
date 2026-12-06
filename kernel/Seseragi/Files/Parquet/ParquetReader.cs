@@ -1194,11 +1194,12 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     encrypted = true;
                 }
                 // A chunk read whole whose pages take work besides decoding (decompressing, decrypting, checksums):
-                // helpers do it ahead, on threads the decodes leave. Not when the row group has a column for every
+                // helpers do it ahead, on threads the decodes leave (blocking: while no column of the read's row groups
+                // waits for a thread, see PageReader.TopUp). Not when the row group has a column for every
                 // thread: each thread decodes then, and reading ahead only moves pages between caches (measured:
                 // 200 columns 1-3 % slower).
                 if (ranges is null && set.Leaves.Length < _work.Max
-                    && (meta.Codec != CompressionCodec.Uncompressed || encrypted || _options.VerifyChecksums)) pages.UseReadAhead(_work);
+                    && (meta.Codec != CompressionCodec.Uncompressed || encrypted || _options.VerifyChecksums)) pages.UseReadAhead(_work, blocking ? _decodes : null);
                 readers[l] = dictionaries?[l] == true && DictionaryEncoded(meta)
                     ? new DictionaryOutputLeafReader(pages, leaf.Leaf, AsDictionary(leaf.LeafType!), meta.NumValues, deduplicate: false)
                     : LeafReaders.Create(pages, leaf.Leaf, leaf.LeafType!, meta.NumValues);
