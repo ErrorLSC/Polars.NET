@@ -93,6 +93,20 @@ internal sealed class OrcCases(IReadOnlyList<string> corpus) : IFuzzCases
             string[] names = [.. schema.FieldsList.Select(f => f.Name).Distinct()];
             if (random.Next(3) == 0 && names.Length > 1) options = options with { Columns = [.. names.Where(_ => random.Next(2) == 0)] };
             if (random.Next(3) == 0) options = options with { Filter = Cases.RandomFilter(random, schema), FilterRows = random.Next(4) != 0 };
+            if (random.Next(3) == 0)
+            {
+                // Row groups chosen at random: the stripes decoded as runs of the groups left, from their positions.
+                int seed = random.Next();
+                options = options with
+                {
+                    KeepGroups = (stripe, n) =>
+                    {
+                        var choice = new Random(seed + stripe);
+                        return [.. Enumerable.Range(0, n).Select(_ => choice.Next(3) == 0)];
+                    },
+                    FetchGap = random.Next(2) == 0 ? 0 : 1 << 20,
+                };
+            }
             if (random.Next(4) == 0)
             {
                 // Timestamps in another unit (values beyond it or finer than it refused).

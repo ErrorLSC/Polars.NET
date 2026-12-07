@@ -14,8 +14,11 @@ internal static class OrcRle
     /// <summary>The bit widths a 5-bit width code of version 2 stands for.</summary>
     internal static ReadOnlySpan<byte> Widths => [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 28, 30, 32, 40, 48, 56, 64];
 
-    /// <summary>Decodes <paramref name="values"/>.Length bytes of a byte run-length stream.</summary>
-    public static void Bytes(ReadOnlySpan<byte> stream, Span<byte> values)
+    /// <summary>
+    /// Decodes <paramref name="values"/>.Length bytes of a byte run-length stream, after the first
+    /// <paramref name="skip"/> (those of a row group's run before its first value).
+    /// </summary>
+    public static void Bytes(ReadOnlySpan<byte> stream, Span<byte> values, long skip = 0)
     {
         int pos = 0, n = 0;
         while (n < values.Length)
@@ -26,31 +29,54 @@ internal static class OrcRle
             {
                 // A run of control + 3 copies of the next byte.
                 if (pos >= stream.Length) throw Ended(n, values.Length);
-                int run = Math.Min(control + 3, values.Length - n);
+                int length = control + 3;
+                if (skip >= length)
+                {
+                    skip -= length;
+                    pos++;
+                    continue;
+                }
+                int run = Math.Min(length - (int)skip, values.Length - n);
+                skip = 0;
                 values.Slice(n, run).Fill(stream[pos++]);
                 n += run;
             }
             else
             {
                 int literals = -control;
-                int take = Math.Min(literals, values.Length - n);
-                if (stream.Length - pos < take) throw Ended(n, values.Length);
-                stream.Slice(pos, take).CopyTo(values[n..]);
+                if (stream.Length - pos < Math.Min(literals, skip + values.Length - n)) throw Ended(n, values.Length);
+                if (skip >= literals)
+                {
+                    skip -= literals;
+                    pos += literals;
+                    continue;
+                }
+                int take = Math.Min(literals - (int)skip, values.Length - n);
+                stream.Slice(pos + (int)skip, take).CopyTo(values[n..]);
                 pos += literals;
                 n += take;
+                skip = 0;
             }
         }
     }
 
     /// <summary>
     /// Decodes <paramref name="values"/>.Length booleans (bits most significant first, stored as byte runs) as one byte each,
-    /// 1 for true and 0 for false, into <paramref name="values"/>; <paramref name="scratch"/> holds the packed bytes.
+    /// 1 for true and 0 for false, into <paramref name="values"/>; <paramref name="scratch"/> holds the packed bytes (one
+    /// more than the values take). From a row group's position: after <paramref name="skipBytes"/> bytes and
+    /// <paramref name="skipBits"/> bits of the next.
     /// </summary>
-    public static void Booleans(ReadOnlySpan<byte> stream, Span<byte> values, Span<byte> scratch)
+    public static void Booleans(ReadOnlySpan<byte> stream, Span<byte> values, Span<byte> scratch, long skipBytes = 0, int skipBits = 0)
     {
-        int bytes = (values.Length + 7) >> 3;
+        int bytes = (skipBits + values.Length + 7) >> 3;
         Span<byte> packed = scratch[..bytes];
-        Bytes(stream, packed);
+        Bytes(stream, packed, skipBytes);
+        if (skipBits > 0)
+        {
+            // The bits moved up to the first byte's top (a row group starts within a byte once a run).
+            for (int i = 0; i < bytes - 1; i++) packed[i] = (byte)(packed[i] << skipBits | packed[i + 1] >> (8 - skipBits));
+            packed[bytes - 1] <<= skipBits;
+        }
         int whole = values.Length >> 3;
         for (int i = 0; i < whole; i++) Unsafe.WriteUnaligned(ref values[i << 3], SpreadMsbFirst[packed[i]]);
         for (int i = whole << 3; i < values.Length; i++) values[i] = (byte)((packed[i >> 3] >> (7 - (i & 7))) & 1);
@@ -231,9 +257,22 @@ internal ref struct IntegerRuns
         return _window.Ahead(RunBytes);
     }
 
+    /// <summary>Passes over the next <paramref name="count"/> values (those of a row group's run before its first).</summary>
+    /// <exception cref="InvalidDataException">The stream is damaged, or ends before them.</exception>
+    public void Skip(long count)
+    {
+        Span<long> passed = stackalloc long[128];
+        while (count > 0)
+        {
+            int n = (int)Math.Min(count, passed.Length);
+            Read(passed[..n]);
+            count -= n;
+        }
+    }
+
     /// <summary>Decodes the next <paramref name="values"/>.Length values.</summary>
     /// <exception cref="InvalidDataException">The stream is damaged, or ends before them.</exception>
-    public void Read(Span<long> values)
+    public void Read(scoped Span<long> values)
     {
         if (values.IsEmpty) return;
         if (_v2) ReadV2(values);
@@ -241,7 +280,7 @@ internal ref struct IntegerRuns
         _read += values.Length;
     }
 
-    private void ReadV1(Span<long> values)
+    private void ReadV1(scoped Span<long> values)
     {
         ReadOnlySpan<byte> stream = _stream;
         int pos = _pos, n = 0;
@@ -280,7 +319,7 @@ internal ref struct IntegerRuns
         _pos = pos;
     }
 
-    private void ReadV2(Span<long> values)
+    private void ReadV2(scoped Span<long> values)
     {
         ReadOnlySpan<byte> stream = _stream;
         int n = 0;

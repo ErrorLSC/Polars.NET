@@ -67,17 +67,18 @@ internal abstract class OrcColumn(int column, string path)
     protected ReadOnlySpan<byte> Mask(OrcDecoding decoding, int rows, ReadOnlySpan<byte> parent, out int valid)
     {
         int candidates = parent.IsEmpty ? rows : parent.Length - parent.Count((byte)0);
-        ReadOnlySpan<byte> present = decoding.Stream(Column, OrcStreamKind.Present);
-        if (present.IsEmpty)
+        if (decoding.Stripe.Length(Column, OrcStreamKind.Present) == 0)
         {
             valid = candidates;
             return parent;
         }
+        OrcSeekPosition at = decoding.At(Column, OrcStreamKind.Present);
+        ReadOnlySpan<byte> present = decoding.Stream(Column, OrcStreamKind.Present);
         Span<byte> mask = decoding.Bytes(this, 0, rows);
-        Span<byte> packed = decoding.Bytes(this, 1, (candidates + 7) >> 3);
+        Span<byte> packed = decoding.Bytes(this, 1, (candidates + 15) >> 3);
         try
         {
-            OrcRle.Booleans(present, mask[..candidates], packed);
+            OrcRle.Booleans(present, mask[..candidates], packed, at.Skip, at.Bits);
         }
         catch (InvalidDataException e)
         {
@@ -97,12 +98,27 @@ internal abstract class OrcColumn(int column, string path)
     /// <summary>
     /// An integer stream of the column (version 1 or 2 by its encoding) to read <paramref name="values"/> values of a
     /// block at a time (<see cref="Next"/>; none: the stream is not even decompressed); <paramref name="run"/> holds
-    /// <see cref="IntegerRuns.MaxRun"/> values.
+    /// <see cref="IntegerRuns.MaxRun"/> values. From a row group's position, the values of its run before the group's
+    /// first are passed over.
     /// </summary>
     internal IntegerRuns Runs(OrcDecoding decoding, OrcStreamKind kind, int values, bool signed, Span<long> run)
     {
         bool v2 = decoding.Stripe.Encoding(Column) is OrcEncodingKind.DirectV2 or OrcEncodingKind.DictionaryV2;
-        return values == 0 ? new(ReadOnlySpan<byte>.Empty, v2, signed, run) : new(decoding.Window(Column, kind), v2, signed, run);
+        if (values == 0) return new(ReadOnlySpan<byte>.Empty, v2, signed, run);
+        var runs = new IntegerRuns(decoding.Window(Column, kind), v2, signed, run);
+        long skip = decoding.At(Column, kind).Skip;
+        if (skip > 0)
+        {
+            try
+            {
+                runs.Skip(skip);
+            }
+            catch (InvalidDataException e)
+            {
+                throw Damaged(e, kind);
+            }
+        }
+        return runs;
     }
 
     /// <summary>The next <paramref name="values"/>.Length values of an integer stream of <paramref name="kind"/>.</summary>
@@ -147,7 +163,7 @@ internal abstract class OrcColumn(int column, string path)
         ReadOnlySpan<byte> stream = decoding.Stream(Column, kind);
         try
         {
-            OrcRle.Bytes(stream, values);
+            OrcRle.Bytes(stream, values, decoding.At(Column, kind).Skip);
         }
         catch (InvalidDataException e)
         {
@@ -165,26 +181,51 @@ internal abstract class OrcColumn(int column, string path)
 /// <summary>
 /// The state of decoding one stripe: the stripe, and the scratch buffers, decompressed streams and stream windows of its
 /// columns (native, reused across stripes). Each column a reader decodes has a decoding of its own (<see cref="For"/>), so that
-/// columns may decode side by side.
+/// columns may decode side by side. A stripe decoded as runs of row groups (<see cref="OrcStripe.Runs"/>) is decoded a
+/// run at a time (<see cref="Seek"/>), each column's streams opened at the run's first group's positions.
 /// </summary>
 internal sealed class OrcDecoding : IDisposable
 {
     private readonly Dictionary<(OrcColumn, int), NativeArray<byte>> _bytes = [];
     private readonly Dictionary<(OrcColumn, int), NativeArray<long>> _longs = [];
-    private readonly List<NativeByteBuffer> _streams = [];
-    private readonly List<OrcStreamWindow> _windows = [];
+    // Per stream read, its window and the run it was last begun in: begun again on the stream in the stripe's next run,
+    // a window starts from the chunks it holds still (a stream begun twice in one run gets another window).
+    private readonly List<(int Column, OrcStreamKind Kind, OrcStreamWindow Window, int Run)> _windows = [];
     private readonly List<OrcDecoding> _columns = [];
-    private int _streamsUsed, _windowsUsed;
+    private readonly List<((int Column, OrcStreamKind Kind) Stream, NativeByteBuffer Bytes, int Length)> _whole = [];
+    private int _wholeUsed, _run;
+    private int _group, _next = -1;
 
     public OrcStripe Stripe { get; private set; } = null!;
+
+    /// <summary>Whether the run decoded is the stripe's first (state kept for the stripe, a dictionary's, is made then).</summary>
+    public bool FirstRun { get; private set; }
 
     /// <summary>Starts decoding <paramref name="stripe"/> (the streams decompressed for the previous one are let go).</summary>
     public void Begin(OrcStripe stripe)
     {
         Stripe = stripe;
-        _streamsUsed = 0;
-        _windowsUsed = 0;
+        _run++;
+        _wholeUsed = 0;
+        _group = 0;
+        _next = -1;
+        FirstRun = true;
     }
+
+    /// <summary>
+    /// Starts decoding run <paramref name="run"/> of the stripe: streams opened from its first group's positions (the
+    /// streams of the run before let go, those kept for the stripe kept).
+    /// </summary>
+    public void Seek(OrcRun run, bool first)
+    {
+        _run++;
+        _group = run.Group;
+        _next = run.Next;
+        FirstRun = first;
+    }
+
+    /// <summary>Where the run decoded starts in stream <paramref name="kind"/> of <paramref name="column"/> (its start: front to back).</summary>
+    public OrcSeekPosition At(int column, OrcStreamKind kind) => _group == 0 || Stripe.Seek is not { } seek ? default : seek.Position(column, kind, _group);
 
     /// <summary>
     /// The decoding of the reader's decoded column <paramref name="column"/> (by its place among them), begun on this
@@ -198,27 +239,74 @@ internal sealed class OrcDecoding : IDisposable
         return decoding;
     }
 
-    /// <summary>A stream of the stripe, decompressed; valid until the next <see cref="Begin"/>.</summary>
+    /// <summary>
+    /// A stream of the stripe, decompressed from where the run starts in it (<see cref="At"/>: the bytes from its chunk
+    /// and offset; the rest of the position is the caller's) through the chunks the run's values may lie in (to the one
+    /// the next group starts in, and the slack after it a run of values may go on into, as the bytes read were planned);
+    /// valid until the next <see cref="Begin"/> or <see cref="Seek"/>.
+    /// </summary>
     public ReadOnlySpan<byte> Stream(int column, OrcStreamKind kind)
     {
         if (!Stripe.Has(column, kind)) return default;
-        if (_streamsUsed == _streams.Count) _streams.Add(new NativeByteBuffer(0, pooled: true));
-        return Stripe.Stream(column, kind, _streams[_streamsUsed++]);
+        OrcSeekPosition at = At(column, kind);
+        if (Stripe.Codec == OrcCompression.None) return Stripe.Raw(column, kind, at.Chunk, out _);
+        OrcStreamWindow window = Window(column, kind, at);
+        long last = _next >= 0 && Stripe.Seek is { } seek && seek.Positions(column, kind) ? seek.Position(column, kind, _next).Chunk : long.MaxValue;
+        return window.Through(last, OrcSeekIndex.SlackChunks(Stripe.BlockSize));
+    }
+
+    /// <summary>
+    /// A stream of the stripe read whole (a dictionary's), decompressed once for the stripe: valid until the next
+    /// <see cref="Begin"/>, across its runs.
+    /// </summary>
+    public ReadOnlySpan<byte> WholeStream(int column, OrcStreamKind kind)
+    {
+        if (!Stripe.Has(column, kind)) return default;
+        if (Stripe.Codec == OrcCompression.None) return Stripe.Raw(column, kind);
+        for (int i = 0; i < _wholeUsed; i++)
+        {
+            if (_whole[i].Stream == (column, kind)) return _whole[i].Bytes.Span[.._whole[i].Length];
+        }
+        if (_wholeUsed == _whole.Count) _whole.Add(((column, kind), new NativeByteBuffer(0, pooled: true), 0));
+        NativeByteBuffer buffer = _whole[_wholeUsed].Bytes;
+        ReadOnlySpan<byte> bytes = Stripe.Stream(column, kind, buffer);
+        _whole[_wholeUsed++] = ((column, kind), buffer, bytes.Length);
+        return bytes;
     }
 
     /// <summary>
     /// A stream of the stripe to read front to back, decompressed as the reading reaches it (an empty one when the
     /// stripe has none); valid until the next <see cref="Begin"/>.
     /// </summary>
-    public OrcStreamWindow Window(int column, OrcStreamKind kind)
+    public OrcStreamWindow Window(int column, OrcStreamKind kind) => Window(column, kind, At(column, kind));
+
+    private OrcStreamWindow Window(int column, OrcStreamKind kind, OrcSeekPosition at)
     {
-        if (_windowsUsed == _windows.Count) _windows.Add(new OrcStreamWindow());
-        OrcStreamWindow window = _windows[_windowsUsed++];
-        window.Begin(Stripe, column, kind);
+        int found = -1;
+        for (int i = 0; i < _windows.Count; i++)
+        {
+            var (c, k, _, run) = _windows[i];
+            if (c == column && k == kind && run != _run)
+            {
+                found = i;
+                break;
+            }
+        }
+        if (found < 0)
+        {
+            _windows.Add((column, kind, new OrcStreamWindow(), _run));
+            found = _windows.Count - 1;
+        }
+        OrcStreamWindow window = _windows[found].Window;
+        _windows[found] = (column, kind, window, _run);
+        window.Begin(Stripe, column, kind, at);
         return window;
     }
 
-    /// <summary>Scratch byte buffer <paramref name="slot"/> of <paramref name="owner"/>, at least <paramref name="length"/> long.</summary>
+    /// <summary>
+    /// Scratch byte buffer <paramref name="slot"/> of <paramref name="owner"/>, at least <paramref name="length"/> long
+    /// (asked for again no longer than before, its contents kept: what a column keeps for a stripe's later runs).
+    /// </summary>
     public Span<byte> Bytes(OrcColumn owner, int slot, int length) => Scratch(_bytes, owner, slot, length);
 
     /// <summary>Scratch long buffer <paramref name="slot"/> of <paramref name="owner"/>, at least <paramref name="length"/> long.</summary>
@@ -236,12 +324,12 @@ internal sealed class OrcDecoding : IDisposable
     {
         foreach (var buffer in _bytes.Values) buffer.Dispose();
         foreach (var buffer in _longs.Values) buffer.Dispose();
-        foreach (var buffer in _streams) buffer.Release();
-        foreach (OrcStreamWindow window in _windows) window.Dispose();
+        foreach (var (_, buffer, _) in _whole) buffer.Release();
+        foreach (var (_, _, window, _) in _windows) window.Dispose();
         foreach (OrcDecoding column in _columns) column.Dispose();
         _bytes.Clear();
         _longs.Clear();
-        _streams.Clear();
+        _whole.Clear();
         _windows.Clear();
         _columns.Clear();
     }
@@ -253,11 +341,12 @@ internal sealed class BooleanColumn(int column, string path) : OrcColumn(column,
     {
         ReadOnlySpan<byte> mask = Mask(decoding, rows, parent, out int valid);
         Span<byte> values = decoding.Bytes(this, 2, rows);
-        Span<byte> packed = decoding.Bytes(this, 3, (valid + 7) >> 3);
+        Span<byte> packed = decoding.Bytes(this, 3, (valid + 15) >> 3);
         ReadOnlySpan<byte> data = decoding.Stream(Column, OrcStreamKind.Data);
+        OrcSeekPosition at = decoding.At(Column, OrcStreamKind.Data);
         try
         {
-            OrcRle.Booleans(data, values[..valid], packed);
+            OrcRle.Booleans(data, values[..valid], packed, at.Skip, at.Bits);
         }
         catch (InvalidDataException e)
         {
@@ -433,12 +522,17 @@ internal sealed class BytesColumn(int column, string path, int width = 0, bool v
         // (its views take 16 bytes an entry)
         if (declared > int.MaxValue / 16) throw Invalid(decoding, $"its dictionary declares {declared} entries");
         int size = (int)declared;
-        Span<long> wide = decoding.Longs(this, 1, size);
-        IntegerRuns entryRuns = Runs(decoding, OrcStreamKind.Length, size, signed: false, stackalloc long[IntegerRuns.MaxRun]);
-        Next(ref entryRuns, OrcStreamKind.Length, wide);
-        ReadOnlySpan<byte> blob = decoding.Stream(Column, OrcStreamKind.DictionaryData);
+        ReadOnlySpan<byte> blob = decoding.WholeStream(Column, OrcStreamKind.DictionaryData);
+        // The entries laid out once a stripe, kept in their scratch (of the same sizes) for its later runs.
         Span<int> entryStarts = Ints(decoding, 4, size), entryLengths = Ints(decoding, 5, size);
-        long longEntries = Lay(decoding, wide, blob.Length, out _, 0, entryStarts, entryLengths, "dictionary entry", "DICTIONARY_DATA");
+        ref long longEntries = ref decoding.Longs(this, 2, 1)[0];
+        if (decoding.FirstRun)
+        {
+            Span<long> wide = decoding.Longs(this, 1, size);
+            IntegerRuns entryRuns = Runs(decoding, OrcStreamKind.Length, size, signed: false, stackalloc long[IntegerRuns.MaxRun]);
+            Next(ref entryRuns, OrcStreamKind.Length, wide);
+            longEntries = Lay(decoding, wide, blob.Length, out _, 0, entryStarts, entryLengths, "dictionary entry", "DICTIONARY_DATA");
+        }
         IntegerRuns runs = Runs(decoding, OrcStreamKind.Data, valid, signed: false, stackalloc long[IntegerRuns.MaxRun]);
         int most = Math.Min(valid, BlockRows);
         Span<long> wideIndices = decoding.Longs(this, 0, most);
@@ -450,9 +544,12 @@ internal sealed class BytesColumn(int column, string path, int width = 0, bool v
             // The entries' views once, over the dictionary's bytes added to the batch (when an entry is not inline);
             // each value a 16-byte copy of its entry's.
             viewBuilder = (NativeBinaryViewBuilder)builder;
-            int buffer = longEntries > 0 ? viewBuilder.AddBuffer(blob) : 0;
             entries = MemoryMarshal.Cast<byte, Int128>(decoding.Bytes(this, 7, checked(size * 16)));
-            for (int e = 0; e < size; e++) entries[e] = NativeBinaryViewBuilder.View(blob.Slice(entryStarts[e], entryLengths[e]), buffer, entryStarts[e]);
+            if (decoding.FirstRun)
+            {
+                int buffer = longEntries > 0 ? viewBuilder.AddBuffer(blob) : 0;
+                for (int e = 0; e < size; e++) entries[e] = NativeBinaryViewBuilder.View(blob.Slice(entryStarts[e], entryLengths[e]), buffer, entryStarts[e]);
+            }
             viewBuilder.Reserve(rows);
         }
         Span<int> starts = default, lengths = default;

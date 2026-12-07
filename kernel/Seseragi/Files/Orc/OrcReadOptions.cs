@@ -83,6 +83,21 @@ public sealed record OrcReadOptions
     /// </summary>
     internal bool PruneRowGroups { get; init; } = true;
 
+    /// <summary>
+    /// Whether a stripe with row groups ruled out is decoded as runs of the groups left, from their positions, reading
+    /// only their bytes (on by default; off decodes it front to back, as tests compare against).
+    /// </summary>
+    internal bool SeekRowGroups { get; init; } = true;
+
+    /// <summary>The pieces of a stripe's streams closer than this are fetched in one read (tests: 0, each run's own).</summary>
+    internal long FetchGap { get; init; } = Kaminari.Seseragi.Files.IO.CoalescedReads.Gap;
+
+    /// <summary>
+    /// Tests: the row groups of a stripe to keep (by stripe and number of groups; false: ruled out), in place of those
+    /// a filter's row index leaves (no filter needed).
+    /// </summary>
+    internal Func<int, int, bool[]>? KeepGroups { get; init; }
+
     internal void Validate()
     {
         if (MaxRows is < 0) throw new ArgumentOutOfRangeException(nameof(MaxRows), MaxRows, "The row limit is negative.");

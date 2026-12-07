@@ -313,6 +313,9 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
                     Filter = fileFilter, // stripes ruled out by their statistics, filtering or not
                     FilterRows = filtering,
                     PruneRowGroups = _options.PruneRowGroups,
+                    SeekRowGroups = _options.SeekRowGroups,
+                    FetchGap = _options.FetchGap,
+                    KeepGroups = _options.KeepGroups,
                 });
             }
             catch (ArgumentException e)

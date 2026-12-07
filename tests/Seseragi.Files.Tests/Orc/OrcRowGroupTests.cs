@@ -86,7 +86,7 @@ public sealed class OrcRowGroupTests
         B(BinaryOp.And, B(BinaryOp.GtEq, Col("id"), Lit(LiteralValue.NewInt64(from))), B(BinaryOp.Lt, Col("id"), Lit(LiteralValue.NewInt64(to))));
 
     /// <summary>Counts the bytes read from a file in memory.</summary>
-    private sealed class Counting(byte[] bytes) : IRandomAccess
+    internal sealed class Counting(byte[] bytes) : IRandomAccess
     {
         public long Read;
 
@@ -212,11 +212,17 @@ public sealed class OrcRowGroupTests
         Result pruned = Read(bytes, absent);
         Assert.Empty(pruned.Ids);
         Assert.Equal(stripes, pruned.StripesSkipped);
-        // Only the stripes' footers and index streams read: far fewer bytes than the data.
+        // Only the stripes' statistics, footers and index streams read (the row indexes of the columns decoded too, and
+        // what lies between them): none of their data.
         Result all = Read(bytes, absent, prune: false);
         Assert.Empty(all.Ids);
         Assert.Equal(0, all.StripesSkipped);
-        Assert.True(pruned.BytesRead * 3 < all.BytesRead, $"{pruned.BytesRead} bytes read, {all.BytesRead} without the row index");
+        using (OrcFile file = OrcFile.Open(bytes))
+        {
+            long indexes = file.Footer.Stripes.Sum(s => (long)(s.IndexLength + s.FooterLength)) + (long)file.PostScript.MetadataLength;
+            Assert.True(pruned.BytesRead <= indexes && pruned.BytesRead < all.BytesRead,
+                $"{pruned.BytesRead} bytes read, {indexes} in the stripes' indexes and footers and the metadata, {all.BytesRead} without the row index");
+        }
         // A value one stripe holds: that stripe's group read, the others skipped.
         Result one = Read(bytes, B(BinaryOp.Eq, Col("s"), Lit(LiteralValue.NewString(S(12_001)))));
         Assert.Equal([12_001L], one.Ids);
@@ -391,8 +397,8 @@ public sealed class OrcRowGroupTests
         (Field, Field, int)[] fields = [.. file.Schema.FieldsList.Select((f, i) => (f, f, file.OrcSchema.Columns[i]))];
         OrcStripePruning pruning = OrcStripePruning.Create(file, fields, filter)!;
         OrcStripeFooter footer = await file.ReadStripeFooterAsync(stripe, false, default);
-        var range = OrcStripe.IndexRange(stripe, file.Footer.Stripes[stripe], footer, file.OrcSchema.Types.Length, static _ => true, static _ => true);
-        using OrcStripe index = await file.ReadStreamsAsync(stripe, footer, range, null, false, default);
+        var pieces = OrcStripe.IndexPieces(stripe, file.Footer.Stripes[stripe], footer, file.OrcSchema.Types.Length, static _ => true, static _ => true)!;
+        using OrcStripe index = await file.ReadPiecesAsync(stripe, footer, pieces, null, null, null, false, default);
         return pruning.KeptGroups(index, file.RowIndexStride, blooms, file.OrcSchema.Types.Length, out _);
     }
 
@@ -572,9 +578,9 @@ public sealed class OrcRowGroupTests
                             long stride = file.RowIndexStride;
                             int groups = (int)((file.StripeRows(s) + stride - 1) / stride);
                             OrcStripeFooter footer = await file.ReadStripeFooterAsync(s, false, default);
-                            var range = OrcStripe.IndexRange(s, file.Footer.Stripes[s], footer, file.OrcSchema.Types.Length, static _ => true, static _ => true);
-                            if (range is null) continue;
-                            using OrcStripe index = await file.ReadStreamsAsync(s, footer, range, null, false, default);
+                            var pieces = OrcStripe.IndexPieces(s, file.Footer.Stripes[s], footer, file.OrcSchema.Types.Length, static _ => true, static _ => true);
+                            if (pieces is not { Length: > 0 }) continue;
+                            using OrcStripe index = await file.ReadPiecesAsync(s, footer, pieces, null, null, null, false, default);
                             var statistics = new Dictionary<int, OrcColumnStatistics?[]>();
                             foreach (int column in leaves.Select(static l => l.Column).Distinct())
                             {

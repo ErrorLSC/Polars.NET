@@ -74,6 +74,24 @@ internal static class OrcCodec
         }
     }
 
+    /// <summary>
+    /// The bytes of the whole chunks <paramref name="stored"/> (the stored bytes of a stream from a chunk on) begins
+    /// with: all of them when <paramref name="toEnd"/> (the stream's end: its chunks are checked as they are
+    /// decompressed), else a chunk the bytes hold only part of (bytes read up to a point within a stream) left out.
+    /// </summary>
+    public static int WholeChunks(ReadOnlySpan<byte> stored, bool toEnd)
+    {
+        if (toEnd) return stored.Length;
+        int at = 0;
+        while (stored.Length - at >= 3)
+        {
+            int length = (stored[at] | stored[at + 1] << 8 | stored[at + 2] << 16) >> 1;
+            if (length > stored.Length - at - 3) break;
+            at += 3 + length;
+        }
+        return at;
+    }
+
     /// <summary>The chunk header at byte <paramref name="at"/> of a stream: the chunk's length, and whether it is stored as it is.</summary>
     /// <exception cref="OrcFormatException">The header, or the chunk, runs past the stream's end.</exception>
     public static (int Length, bool Original) Header(ReadOnlySpan<byte> stream, int at, string what)
