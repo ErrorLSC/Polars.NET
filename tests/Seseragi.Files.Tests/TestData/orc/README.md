@@ -14,6 +14,11 @@ ORC test files.
   hold the types Iceberg tables hold (timestamps in microseconds, some beyond the nanosecond range), `other` other
   columns; `X.arrow` is the table written (zstd-compressed Arrow IPC): the expected rows, and the source the cross-format
   tests write as Parquet, IPC and Avro.
+- `java/`: files ORC Java (orc-core 2.2.1) wrote with `SeekFiles.java` (`java -cp "<pyspark>/jars/*" SeekFiles.java
+  OUT_DIR`): every type, 7300 rows in two stripes of row groups of 1000, nulls sparse, in runs, late and everywhere,
+  direct and dictionary strings; the row groups are read from ORC Java's positions. The script writes every codec at
+  compression blocks of 256 KiB, 4 KiB and 64 bytes; four are kept (ZSTD and LZO at 64 bytes, LZ4 at 4 KiB, NONE).
+  `seek.arrow` is the rows pyarrow reads from each of them, alike (`seek_expected.py java`, zstd-compressed).
 - `statistics.jsonl.gz`: ORC Java's reading of the statistics messages (the footer's and each stripe's) of every file
   here, written by `StatsDump.java` (orc-core 2.3.0 and its dependencies, the jars of a PySpark install:
   `java -cp "<pyspark>/jars/*" StatsDump.java pyarrow/*.orc apache/*.orc datasets/*.orc | gzip -9n`).

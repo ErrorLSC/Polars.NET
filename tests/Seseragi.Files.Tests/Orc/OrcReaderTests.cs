@@ -23,6 +23,8 @@ public class OrcReaderTests
 
     private static string Apache(string name) => Path.Combine(Data, "apache", name);
 
+    private static string Java(string name) => Path.Combine(Data, "java", name);
+
     public static TheoryData<string> PyarrowFiles() =>
         // (empty_struct: its own test, Arrow C# having no struct without fields)
         [.. Directory.GetFiles(Path.Combine(Data, "pyarrow"), "*.orc").Where(f => File.Exists(Path.ChangeExtension(f, ".arrow")) && !f.EndsWith("empty_struct.orc"))
@@ -30,6 +32,9 @@ public class OrcReaderTests
 
     public static TheoryData<string> ApacheFiles() =>
         [.. Directory.GetFiles(Path.Combine(Data, "apache"), "*.arrow").Select(Path.GetFileNameWithoutExtension).OfType<string>().Order()];
+
+    public static TheoryData<string> JavaFiles() =>
+        [.. Directory.GetFiles(Path.Combine(Data, "java"), "*.orc").Select(Path.GetFileName).OfType<string>().Order()];
 
     [Theory]
     [MemberData(nameof(PyarrowFiles))]
@@ -40,6 +45,11 @@ public class OrcReaderTests
     [MemberData(nameof(ApacheFiles))]
     public void Apache_examples_read_as_pyarrow_reads_them(string name) =>
         OrcOracle.Compare(Apache(name + ".orc"), Apache(name + ".arrow"));
+
+    [Theory]
+    [MemberData(nameof(JavaFiles))]
+    public void ORC_Java_files_of_every_codec_read_as_pyarrow_reads_them(string name) =>
+        OrcOracle.Compare(Java(name), Java("seek.arrow"));
 
     [Fact]
     public void A_root_that_is_not_a_struct_reads_as_one_column_as_ORC_Java_reads_it()

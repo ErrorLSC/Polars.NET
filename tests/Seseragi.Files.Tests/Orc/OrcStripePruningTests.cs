@@ -23,7 +23,7 @@ public sealed class OrcStripePruningTests
     /// <summary>The ORC files of the test corpora (and of the full corpus, when <c>SESERAGI_ORC_CORPUS</c> names it).</summary>
     internal static IEnumerable<string> Files()
     {
-        foreach (string dir in (string[])["pyarrow", "apache", "datasets"])
+        foreach (string dir in (string[])["pyarrow", "apache", "datasets", "java"])
         {
             foreach (string file in Directory.EnumerateFiles(Path.Combine(Data, dir), "*.orc").Order(StringComparer.Ordinal)) yield return file;
         }
