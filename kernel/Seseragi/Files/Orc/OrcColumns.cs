@@ -242,7 +242,7 @@ internal sealed class OrcDecoding : IDisposable
     /// <summary>
     /// A stream of the stripe, decompressed from where the run starts in it (<see cref="At"/>: the bytes from its chunk
     /// and offset; the rest of the position is the caller's) through the chunks the run's values may lie in (to the one
-    /// the next group starts in, and the slack after it a run of values may go on into, as the bytes read were planned);
+    /// the next group starts in, and those after it a run of values may go on into: see <see cref="OrcSeekIndex.RunChunks"/>);
     /// valid until the next <see cref="Begin"/> or <see cref="Seek"/>.
     /// </summary>
     public ReadOnlySpan<byte> Stream(int column, OrcStreamKind kind)
@@ -252,7 +252,8 @@ internal sealed class OrcDecoding : IDisposable
         if (Stripe.Codec == OrcCompression.None) return Stripe.Raw(column, kind, at.Chunk, out _);
         OrcStreamWindow window = Window(column, kind, at);
         long last = _next >= 0 && Stripe.Seek is { } seek && seek.Positions(column, kind) ? seek.Position(column, kind, _next).Chunk : long.MaxValue;
-        return window.Through(last, OrcSeekIndex.SlackChunks(Stripe.BlockSize));
+        // (all the chunks read, of a writer that may leave them short: how many a run takes is not known)
+        return window.Through(last, Stripe.Seek is not { FullChunks: false } ? OrcSeekIndex.RunChunks(Stripe.BlockSize) : int.MaxValue);
     }
 
     /// <summary>

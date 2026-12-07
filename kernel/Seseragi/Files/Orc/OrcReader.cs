@@ -40,11 +40,11 @@ public sealed class OrcReader : IDisposable
     private readonly bool[]? _bloomed; // by ORC column, those whose Bloom filters do (none when the file's are not taken)
     private readonly bool _blooms; // whether the file's Bloom filters are taken
     private long _groupsPruned;
-    private int _stripesSkippedByGroups, _stripesSeeked, _stripesNotSeekable;
+    private int _stripesSkippedByGroups, _stripesSeeked, _stripesNotSeekable, _stripesReadAgain;
     private readonly int[] _neededColumns; // the ORC columns decoded (their streams read)
     private readonly RootColumn? _root;
     private readonly long[] _starts; // per stripe, the number of its first row in the file
-    private readonly OrcDecoding _decoding = new();
+    private OrcDecoding _decoding = new();
     private bool _disposed;
 
     internal OrcReader(OrcFile file, OrcReadOptions options)
@@ -154,7 +154,7 @@ public sealed class OrcReader : IDisposable
         long max = _options.MaxRows ?? long.MaxValue, delivered = 0;
         for (int s = 0; s < _file.StripeCount && delivered < max; s++)
         {
-            RecordBatch? kept = await ReadStripeAsync(s, max - delivered, _decoding, useAsync, ct).ConfigureAwait(false);
+            RecordBatch? kept = await ReadStripeAsync(s, max - delivered, useAsync, ct).ConfigureAwait(false);
             if (kept is null) continue;
             if (kept.Length > max - delivered) kept = RowFilter.First(kept, (int)(max - delivered));
             delivered += kept.Length;
@@ -177,6 +177,9 @@ public sealed class OrcReader : IDisposable
 
     /// <summary>The stripes read so far as runs of the row groups left, from their positions (for tests).</summary>
     internal int StripesSeeked => Volatile.Read(ref _stripesSeeked);
+
+    /// <summary>The stripes read so far whose decode from positions failed, read again whole (see <see cref="ReadsAgainWhole"/>; for tests).</summary>
+    internal int StripesReadAgain => Volatile.Read(ref _stripesReadAgain);
 
     /// <summary>The runs of groups that began in a chunk decompressed for the run before (for tests).</summary>
     internal long ChunksReused => Interlocked.Read(ref _chunksReused);
@@ -212,16 +215,37 @@ public sealed class OrcReader : IDisposable
 
     /// <summary>
     /// The rows of stripe <paramref name="index"/> the reader delivers (those selected and kept by the filter); null when
-    /// none. Without a filter, rows are decoded only as far as <paramref name="wanted"/> rows delivered need. Safe on
-    /// several threads at once, each with a <paramref name="decoding"/> of its own (a dataset decodes stripes side by side).
+    /// none. Without a filter, rows are decoded only as far as <paramref name="wanted"/> rows delivered need. A stripe
+    /// whose decode from positions fails is read again whole (<see cref="ReadsAgainWhole"/>), with a decoding made anew.
     /// </summary>
-    internal async ValueTask<RecordBatch?> ReadStripeAsync(int index, long wanted, OrcDecoding decoding, bool useAsync, CancellationToken ct)
+    internal async ValueTask<RecordBatch?> ReadStripeAsync(int index, long wanted, bool useAsync, CancellationToken ct)
     {
         if (!Reads(index)) return null;
-        using OrcStripe stripe = await FetchStripeAsync(index, useAsync, ct).ConfigureAwait(false);
         int sideBySide = 0;
-        return Deliver(stripe, wanted, decoding, threads: null, parallel: false, ref sideBySide);
+        using (OrcStripe stripe = await FetchStripeAsync(index, useAsync, ct).ConfigureAwait(false))
+        {
+            try
+            {
+                return Deliver(stripe, wanted, _decoding, threads: null, parallel: false, ref sideBySide);
+            }
+            catch (Exception e) when (ReadsAgainWhole(stripe, e))
+            {
+                _decoding.Dispose(); // its scratch may be half written
+                _decoding = new OrcDecoding();
+            }
+        }
+        using OrcStripe whole = await FetchStripeAsync(index, useAsync, ct, fromPositions: false).ConfigureAwait(false);
+        return Deliver(whole, wanted, _decoding, threads: null, parallel: false, ref sideBySide);
     }
+
+    /// <summary>
+    /// Whether <paramref name="failure"/>, decoding <paramref name="stripe"/>, calls for reading it again whole and
+    /// decoding it front to back (<see cref="FetchStripeAsync"/> not from positions): a stripe read as runs of groups,
+    /// whose bytes read may fall short of a run's values (a writer leaving chunks short of a block, positions that
+    /// mislead); its failure read whole is the stripe's.
+    /// </summary>
+    internal static bool ReadsAgainWhole(OrcStripe stripe, Exception failure) =>
+        stripe.Runs is not null && failure is OrcFormatException or InvalidDataException or InvalidOperationException;
 
     /// <summary>
     /// Reads the bytes of stripe <paramref name="index"/> that the columns decoded need (the I/O of a stripe): with a
@@ -229,10 +253,11 @@ public sealed class OrcReader : IDisposable
     /// the columns decoded), then the data only when a group is left: where groups are ruled out, only the bytes of the
     /// runs of groups left (decoded from their positions), else the streams whole (the stripe delivering the groups left).
     /// </summary>
-    internal async ValueTask<OrcStripe> FetchStripeAsync(int index, bool useAsync, CancellationToken ct)
+    internal async ValueTask<OrcStripe> FetchStripeAsync(int index, bool useAsync, CancellationToken ct, bool fromPositions = true)
     {
         OrcStripeFooter footer = await _file.ReadStripeFooterAsync(index, useAsync, ct).ConfigureAwait(false);
-        var (groups, seek) = _indexed is null ? (null, null) : await KeptGroupsAsync(index, footer, useAsync, ct).ConfigureAwait(false);
+        if (!fromPositions) Interlocked.Increment(ref _stripesReadAgain);
+        var (groups, seek) = _indexed is null ? (null, null) : await KeptGroupsAsync(index, footer, fromPositions, useAsync, ct).ConfigureAwait(false);
         if (seek is not null)
         {
             (int, OrcStreamKind, long, long)[] pieces;
@@ -283,15 +308,14 @@ public sealed class OrcReader : IDisposable
             return [.. runs];
         }
 
-        // The bytes of stripe index's streams that runs decode, as ORC's readers plan
-        // them: per positioned stream and run, from the chunk holding the run's start to the next group's start and the
-        // most a run of values there takes (a compressed stream: chunks of them), or the stream's end after its last group;
-        // streams not positioned (a dictionary's) whole.
+        // The bytes of stripe index's streams that runs decode: per positioned stream and run,
+        // from the chunk holding the run's start to where the run's values end (OrcSeekIndex.End: the next group's start,
+        // or the run of values holding its first value; compressed, in whole chunks), or the stream's end after its last
+        // group; streams not positioned (a dictionary's) whole.
         (int, OrcStreamKind, long, long)[] Pieces(int index, OrcStripeFooter footer, OrcSeekIndex seek, OrcRun[] runs)
         {
             long stride = _file.RowIndexStride;
             int block = _file.CompressionBlockSize;
-            long slack = OrcSeekIndex.Slack(_file.PostScript.Compression != OrcCompression.None, block);
             List<(int Column, OrcStreamKind Kind, long From, long To)> pieces = [];
             HashSet<(int, OrcStreamKind)> seen = [];
             foreach (var (stream, _) in OrcStripe.Streams(index, _file.Footer.Stripes[index], footer, _needed.Length))
@@ -309,7 +333,7 @@ public sealed class OrcReader : IDisposable
                 {
                     int last = (int)((run.End - 1) / stride);
                     long from = seek.Position(column, kind, run.Group).Chunk;
-                    long to = last + 1 >= seek.Groups ? length : Math.Min(length, seek.Position(column, kind, last + 1).Chunk + slack);
+                    long to = last + 1 >= seek.Groups ? length : seek.End(column, kind, last + 1, length, block);
                     if (pieces.Count > first && from <= pieces[^1].To) pieces[^1] = pieces[^1] with { To = Math.Max(pieces[^1].To, to) };
                     else pieces.Add((column, kind, from, to));
                 }
@@ -325,7 +349,7 @@ public sealed class OrcReader : IDisposable
     /// <see cref="OrcSeekIndex.Read"/>). Not read when they cannot tell more than the stripe's statistics did (a single
     /// group, no Bloom filter), or lie outside the stripe's index.
     /// </summary>
-    private async ValueTask<(RowRanges? Kept, OrcSeekIndex? Seek)> KeptGroupsAsync(int index, OrcStripeFooter footer, bool useAsync, CancellationToken ct)
+    private async ValueTask<(RowRanges? Kept, OrcSeekIndex? Seek)> KeptGroupsAsync(int index, OrcStripeFooter footer, bool fromPositions, bool useAsync, CancellationToken ct)
     {
         bool[] indexed = _indexed!, bloomed = _bloomed!, needed = _needed;
         OrcStripeInfo info = _file.Footer.Stripes[index];
@@ -341,10 +365,12 @@ public sealed class OrcReader : IDisposable
         int ruledOut;
         RowRanges? kept = _options.KeepGroups is { } keep ? Chosen(keep(index, groups), stride, (long)info.Rows, out ruledOut)
             : _pruning!.KeptGroups(read, stride, _blooms, indexed.Length, out ruledOut);
+        if (!fromPositions) return (kept, null); // read again whole: counted the first time
         if (ruledOut > 0) Interlocked.Add(ref _groupsPruned, ruledOut);
         if (kept is { IsEmpty: true }) Interlocked.Increment(ref _stripesSkippedByGroups);
         if (!several || ruledOut == 0 || kept is null or { IsEmpty: true } || !_options.SeekRowGroups) return (kept, null);
-        OrcSeekIndex? seek = OrcSeekIndex.Read(read, _neededColumns, groups, _file.OrcSchema.Types, out _);
+        OrcSeekIndex? seek = OrcSeekIndex.Read(read, _neededColumns, groups, _file.OrcSchema.Types,
+            OrcSeekIndex.FillsChunks(_file.Footer.Writer, _file.Footer.SoftwareVersion), out _);
         if (seek is null) Interlocked.Increment(ref _stripesNotSeekable);
         return (kept, seek);
 

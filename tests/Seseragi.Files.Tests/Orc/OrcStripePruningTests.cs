@@ -78,13 +78,12 @@ public sealed class OrcStripePruningTests
                         ScalarExpr.NewUnary(UnaryOp.IsNotNull, ScalarExpr.NewColumn(f.Item1.Name)))).FirstOrDefault(p => p is not null);
                     if (pruning is null) continue;
                     var leaves = pruning.Leaves.ToArray();
-                    using var decoding = new OrcDecoding();
                     for (int s = 0; s < file.StripeCount; s++)
                     {
                         RecordBatch? batch;
                         try
                         {
-                            batch = await reader.ReadStripeAsync(s, long.MaxValue, decoding, false, default);
+                            batch = await reader.ReadStripeAsync(s, long.MaxValue, false, default);
                         }
                         catch (OrcFormatException)
                         {

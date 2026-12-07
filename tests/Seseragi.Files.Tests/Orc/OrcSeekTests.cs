@@ -46,6 +46,8 @@ public sealed class OrcSeekTests(ITestOutputHelper output)
         List<RecordBatch> batches = async ? [.. reader.ReadBatchesAsync().ToBlockingEnumerable()] : [.. reader.ReadBatches()];
         try
         {
+            // Every writer here fills its chunks: bytes read falling short would be a planning error, not read again.
+            Assert.Equal(0, reader.StripesReadAgain);
             return (ArrowRender.Rows(batches), reader.StripesSeeked, reader.StripesNotSeekable, reader.ChunksReused);
         }
         finally
@@ -290,8 +292,8 @@ public sealed class OrcSeekTests(ITestOutputHelper output)
 
     /// <summary>
     /// Runs of groups whose streams take many small chunks, not reaching the stripe's end: their byte runs and booleans
-    /// (incompressible, nullable) are decompressed through the next group's start and the slack after it (where a run
-    /// of values starting in that chunk goes on).
+    /// (incompressible, nullable) are decompressed through the next group's start and the chunks after it a run of
+    /// values starting in that chunk may go on into.
     /// </summary>
     [Theory]
     [InlineData(OrcCompression.Zstd)]
@@ -320,7 +322,7 @@ public sealed class OrcSeekTests(ITestOutputHelper output)
         }
     }
 
-    /// <summary>A dictionary whose lengths take more than the slack read past a group: read whole, as its bytes are.</summary>
+    /// <summary>A dictionary whose lengths take more than a run of values read past a group: read whole, as its bytes are.</summary>
     [Fact]
     public async Task A_large_dictionary_is_read_whole()
     {
@@ -333,7 +335,7 @@ public sealed class OrcSeekTests(ITestOutputHelper output)
         using (OrcStripe stripe = await orc.ReadStripeAsync(0, static _ => true, false, default))
         {
             Assert.Equal(OrcEncodingKind.DictionaryV2, stripe.Encoding(1));
-            Assert.True(stripe.Length(1, OrcStreamKind.Length) > OrcSeekIndex.Slack(false, orc.CompressionBlockSize), $"{stripe.Length(1, OrcStreamKind.Length)} bytes of lengths");
+            Assert.True(stripe.Length(1, OrcStreamKind.Length) > OrcSeekIndex.RunBytes, $"{stripe.Length(1, OrcStreamKind.Length)} bytes of lengths");
         }
         static bool[] Keep(int stripe, int n) => [.. Enumerable.Range(0, n).Select(static g => g is 5 or 15)];
         var (expected, _, _, _) = Read(orc, Keep, seek: false);
@@ -342,10 +344,158 @@ public sealed class OrcSeekTests(ITestOutputHelper output)
         Assert.Equal(expected, actual);
     }
 
+    /// <summary>
+    /// Where the bytes read for a run of groups end, by the next group's position and the chunks the later groups
+    /// start in: at the next group's start (bytes as they lie), a run of values past it (runs), not compressed; else
+    /// the chunks holding those bytes whole, to the k-th distinct chunk start after the next group's, or k chunks of a
+    /// block and its header when fewer are known; never past the stream's end.
+    /// </summary>
+    [Fact]
+    public void The_bytes_read_for_a_run_end_where_its_values_may()
+    {
+        const int run = OrcSeekIndex.RunBytes;
+        static long End(OrcSeekMode mode, bool compressed, int block, long length, long chunk, int offset, params long[] later) =>
+            OrcSeekIndex.End(mode, compressed, fullChunks: true, block, length, new OrcSeekPosition(chunk, offset, 0, 0), later, 2);
+        static long Short(OrcSeekMode mode, bool compressed, int block, long length, long chunk, int offset, params long[] later) =>
+            OrcSeekIndex.End(mode, compressed, fullChunks: false, block, length, new OrcSeekPosition(chunk, offset, 0, 0), later, 2);
+        // Not compressed: the next group's byte, or a run of values past it; the stream's end at most.
+        Assert.Equal(500, End(OrcSeekMode.Bytes, false, 1000, 100_000, 500, 0, 9000, 0));
+        Assert.Equal(500 + run, End(OrcSeekMode.Runs, false, 1000, 100_000, 500, 0, 9000, 0));
+        Assert.Equal(500 + run, End(OrcSeekMode.Bits, false, 1000, 100_000, 500, 0));
+        Assert.Equal(3000, End(OrcSeekMode.Runs, false, 1000, 3000, 500, 0));
+        // Bytes as they lie, compressed: none past a chunk's start; else that chunk, to the next distinct start.
+        Assert.Equal(700, End(OrcSeekMode.Bytes, true, 1000, 100_000, 700, 0, 700, 5, 900, 0));
+        Assert.Equal(900, End(OrcSeekMode.Bytes, true, 1000, 100_000, 700, 1, 700, 5, 700, 9, 900, 0, 1200, 0));
+        Assert.Equal(700 + 1003, End(OrcSeekMode.Bytes, true, 1000, 100_000, 700, 1, 700, 5));
+        Assert.Equal(1000, End(OrcSeekMode.Bytes, true, 1000, 1000, 700, 1));
+        // Runs, compressed: k chunks from the next group's (k = ceil((offset + RunBytes) / block)), the k-th distinct
+        // start after it (a group's other values, the offsets here, are not starts).
+        long[] starts = [100, 99999, 100, 7, 180, 99999, 260, 3, 330, 0, 420, 1, 420, 2, 500, 0, 610, 0];
+        int k0 = (run + 999) / 1000, k900 = (900 + run + 999) / 1000;
+        Assert.Equal(5, k0);
+        Assert.Equal(6, k900);
+        Assert.Equal(420, End(OrcSeekMode.Runs, true, 1000, 100_000, 50, 0, starts));
+        Assert.Equal(500, End(OrcSeekMode.Runs, true, 1000, 100_000, 50, 900, starts));
+        Assert.Equal(500, End(OrcSeekMode.Bits, true, 1000, 100_000, 50, 900, starts));
+        Assert.Equal(50 + 6 * 1003, End(OrcSeekMode.Runs, true, 1000, 100_000, 50, 900, [.. starts.Take(10)]));
+        Assert.Equal(400, End(OrcSeekMode.Runs, true, 1000, 400, 50, 0, starts));
+        // Large blocks: one chunk, the next start (the stream's end when none follows).
+        Assert.Equal(180, End(OrcSeekMode.Runs, true, 262_144, 10_000_000, 100, 262_144 - run, 100, 9, 180, 0));
+        Assert.Equal(100 + 262_147, End(OrcSeekMode.Runs, true, 262_144, 400_000, 100, 4000));
+        Assert.Equal(200_000, End(OrcSeekMode.Runs, true, 262_144, 200_000, 100, 4000));
+        // A writer that may leave chunks short: ORC Java's planning when compressed, whatever the later starts.
+        Assert.Equal(50 + OrcSeekIndex.SlackChunks(1000) * 1003, Short(OrcSeekMode.Runs, true, 1000, 100_000, 50, 0, starts));
+        Assert.Equal(50 + OrcSeekIndex.SlackChunks(1000) * 1003, Short(OrcSeekMode.Bytes, true, 1000, 100_000, 50, 0, starts));
+        Assert.Equal(100 + 2 * 262_147, Short(OrcSeekMode.Bits, true, 262_144, 10_000_000, 100, 9, 100, 9, 180, 0));
+        Assert.Equal(4000, Short(OrcSeekMode.Runs, true, 1000, 4000, 50, 0));
+        Assert.Equal(500, Short(OrcSeekMode.Bytes, false, 1000, 100_000, 500, 0));
+        Assert.Equal(500 + run, Short(OrcSeekMode.Runs, false, 1000, 100_000, 500, 0));
+    }
+
+    /// <summary>
+    /// The writers taken to fill every chunk of a stream but its last: this library's, ORC Java's and ORC C++'s that
+    /// tell their version; not older ORC Java or C++ writers, nor Presto's, Trino's or others.
+    /// </summary>
+    [Theory]
+    [InlineData(404u, null, true)]
+    [InlineData(null, "2.2.1", true)]
+    [InlineData(0u, "1.9.0", true)]
+    [InlineData(0u, null, false)]
+    [InlineData(null, null, false)]
+    [InlineData(1u, "2.2.2", true)]
+    [InlineData(1u, null, false)]
+    [InlineData(2u, "0.287", false)]
+    [InlineData(4u, "475", false)]
+    [InlineData(5u, "24.08", false)]
+    public void Writers_that_fill_their_chunks(uint? writer, string? version, bool fills) =>
+        Assert.Equal(fills, OrcSeekIndex.FillsChunks(writer, version));
+
+    /// <summary>
+    /// A writer taken to fill its chunks that cuts them short of a block before a stream's end (this library's, made to
+    /// write chunks of 100 bytes of 256 KiB blocks, as Trino's leaves them short): a run of values starting in a chunk
+    /// taken to hold it goes on into the next, the bytes read for runs of groups fall short of their values, and those
+    /// stripes are read again whole and decoded front to back, delivering the same rows; a dataset alike. The same file
+    /// by a writer not taken to fill its chunks (Trino's) is read as ORC Java plans it, every chunk read decompressed
+    /// for a run (a run of bytes spans three), and none falls short.
+    /// </summary>
+    [Theory]
+    [InlineData(OrcCompression.Zstd)]
+    [InlineData(OrcCompression.Zlib)]
+    public void Stripes_whose_bytes_read_fall_short_are_read_again_whole(OrcCompression codec)
+    {
+        using RecordBatch data = EveryType(10_000);
+        byte[] bytes = OrcWriterTests.Write($"seek_short_chunks_{codec}", new OrcWriteOptions { Compression = codec, ChunkBytes = 100, RowIndexStride = 1000 },
+            data).Bytes;
+        using OrcFile file = OrcFile.Open(bytes);
+        int again = 0;
+        Func<int, int, bool[]>? fallsShort = null;
+        foreach (var (choice, keep) in Choices())
+        {
+            var (expected, _, _, _) = Read(file, keep, seek: false);
+            using OrcReader reader = file.OpenReader(new OrcReadOptions { RowIndexColumn = "_n", KeepGroups = keep });
+            List<RecordBatch> batches = [.. reader.ReadBatches()];
+            try
+            {
+                Assert.True(expected.SequenceEqual(ArrowRender.Rows(batches)), choice);
+            }
+            finally
+            {
+                foreach (RecordBatch batch in batches) batch.Dispose();
+            }
+            again += reader.StripesReadAgain;
+            if (reader.StripesReadAgain > 0) fallsShort ??= keep;
+        }
+        output.WriteLine($"{again} stripes read again");
+        Assert.True(again > 0, "no stripe read again: the short chunks were never reached");
+
+        using (OrcFile trino = OrcFile.Open(OrcRowGroupTests.WithWriter(bytes, 4, "475")))
+        {
+            int trinoSeeked = 0;
+            foreach (var (choice, keep) in Choices())
+            {
+                var (expected, _, _, _) = Read(trino, keep, seek: false);
+                var (actual, seeked, _, _) = Read(trino, keep, seek: true); // (none read again: Read checks it)
+                Assert.True(expected.SequenceEqual(actual), choice);
+                trinoSeeked += seeked;
+            }
+            Assert.True(trinoSeeked > 10, $"{trinoSeeked} stripes read from positions");
+        }
+
+        string folder = Path.Combine(Path.GetTempPath(), $"orc-short-chunks-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(folder);
+        try
+        {
+            string path = Path.Combine(folder, "short.orc");
+            System.IO.File.WriteAllBytes(path, bytes);
+            using OrcDataset dataset = OrcDataset.Open([path]);
+            List<string> Rows(bool seek, out int readAgain)
+            {
+                using OrcDatasetReader reader = dataset.OpenReader(new OrcReadOptions { KeepGroups = fallsShort, SeekRowGroups = seek });
+                List<RecordBatch> batches = [.. reader.ReadBatches()];
+                try
+                {
+                    readAgain = reader.StripesReadAgain;
+                    return ArrowRender.Rows(batches);
+                }
+                finally
+                {
+                    foreach (RecordBatch batch in batches) batch.Dispose();
+                }
+            }
+            List<string> front = Rows(seek: false, out _), seeked = Rows(seek: true, out int datasetAgain);
+            Assert.Equal(front, seeked);
+            Assert.Equal(1, datasetAgain);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
     [Fact]
     public void Only_the_bytes_of_the_groups_left_are_read()
     {
-        // Chunks of 16 KiB: the slack read past a group's end (a run of values, in whole chunks) stays small.
+        // Chunks of 16 KiB: the bytes read past a group's end (a run of values, in whole chunks) stay few.
         using RecordBatch data = EveryType(73_000);
         byte[] bytes = OrcWriterTests.Write("seek_bytes", new OrcWriteOptions { Compression = OrcCompression.Zstd, CompressionBlockSize = 16 * 1024, RowIndexStride = 1000 },
             data).Bytes;

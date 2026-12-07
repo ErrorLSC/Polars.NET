@@ -106,6 +106,11 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
 
     private int _stripesSideBySide;
 
+    /// <summary>The stripes of the last read whose decode from positions failed, read again whole (see <see cref="OrcReader.ReadsAgainWhole"/>; for tests).</summary>
+    internal int StripesReadAgain => Volatile.Read(ref _stripesReadAgain);
+
+    private int _stripesReadAgain;
+
     /// <summary>The most decodes running at once in the last read (stripes decoding their columns in turn, or columns side by side; for tests).</summary>
     internal int PeakDecoding { get; private set; }
 
@@ -171,6 +176,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
         Volatile.Write(ref _stripesRead, 0);
         Interlocked.Exchange(ref _rowsInGroupsRuledOut, 0);
         Volatile.Write(ref _stripesSideBySide, 0);
+        Volatile.Write(ref _stripesReadAgain, 0);
         RequestGate? gate = DatasetLimits.RequestsInFlight(_dataset.Options, Remote) is int requests ? new RequestGate(requests) : null;
         int ahead = DatasetLimits.UnitsAhead(_parallelism, Remote);
         var threads = new DecodeThreads(_parallelism);
@@ -505,7 +511,28 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
                 // With threads to share, every stripe's columns side by side, stripes side by side too. Measured (stripes of
                 // 0.09 to 64 MB, 4 to 16 threads, the cores used equal): never slower than one column after another, 3–17%
                 // faster on 8 and 16 threads, 2–3.5 times on a file of fewer stripes than threads.
-                using (stripe) delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel: threads.Threads > 1, ref owner._stripesSideBySide);
+                bool again = false;
+                using (stripe)
+                {
+                    try
+                    {
+                        delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel: threads.Threads > 1, ref owner._stripesSideBySide);
+                    }
+                    catch (Exception e) when (OrcReader.ReadsAgainWhole(stripe, e))
+                    {
+                        // Its bytes read from positions fell short: the stripe read again whole, decoded front to back.
+                        decoding.Dispose(); // its scratch may be half written
+                        decoding = plan.Rent();
+                        (delivered, again) = (null, true);
+                    }
+                }
+                if (again)
+                {
+                    Interlocked.Increment(ref owner._stripesReadAgain);
+                    using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(slot.Index, async, token).ConfigureAwait(false))
+                        stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token, fromPositions: false)).ConfigureAwait(false);
+                    using (stripe) delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel: threads.Threads > 1, ref owner._stripesSideBySide);
+                }
                 plan.Return(decoding);
                 decoding = null;
                 if (delivered is not null && owner._shape.Convert(delivered, plan.Converted, plan.FilterAfter, slot.Index) is { } converted) batches.Add(converted);

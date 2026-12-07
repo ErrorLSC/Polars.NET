@@ -7,7 +7,7 @@ namespace Kaminari.Seseragi.Files.Orc;
 /// of the whole stream at once (a column's stream decompressed whole leaves the core's caches for memory, and comes
 /// back from there to be decoded); an uncompressed stream is read in place. Reused from stripe to stripe
 /// (<see cref="Begin(OrcStripe, int, OrcStreamKind)"/>). Read from a row group's position, it holds the bytes read for
-/// the groups decoded: a chunk the bytes read cut short (the slack read past the groups' end) is not decompressed, and
+/// the groups decoded: a chunk the bytes read cut short (past where the groups' values may end) is not decompressed, and
 /// reading past it fails. Begun again on the same stream of the same stripe (the stripe's next run of groups), a start
 /// in a chunk still in the window is read from there, not decompressed again.
 /// </summary>

@@ -157,7 +157,7 @@ internal sealed class OrcStripe : IDisposable
         {
             foreach (var (pieceFrom, to, range) in pieces)
             {
-                if (from < pieceFrom || from >= to) continue;
+                if (from < pieceFrom || from > to) continue; // (a piece's end: no byte read from there)
                 toEnd = to == where.Length;
                 return _reads!.Span(range)[(int)(from - pieceFrom)..];
             }

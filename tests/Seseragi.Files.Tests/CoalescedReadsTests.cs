@@ -5,7 +5,7 @@ namespace Seseragi.Files.Tests;
 /// <summary>
 /// <see cref="CoalescedReads"/>: ranges at most the gap apart share a read (touching ones at a gap of 0), a read grows
 /// no larger than the limit (a single larger range read alone), ranges given in any order and overlapping, each found
-/// in its read.
+/// in its read; an empty range needs no read.
 /// </summary>
 public class CoalescedReadsTests
 {
@@ -50,5 +50,16 @@ public class CoalescedReadsTests
             Assert.Equal([.. Enumerable.Range(0, (int)length).Select(i => (byte)(start + i))], reads.Span(r).ToArray());
             Assert.Equal(reads.Span(r).ToArray(), reads.Memory(r).ToArray());
         }
+    }
+
+    [Fact]
+    public void An_empty_range_needs_no_read()
+    {
+        Assert.Equal([(0L, 10L), (100L, 5L)], Reads(0, (50, 0), (0, 10), (100, 5), (10, 0)));
+        Assert.Empty(Reads(CoalescedReads.Gap, (7, 0)));
+        using var reads = new CoalescedReads([(0, 4), (500, 0)], 0);
+        Assert.Equal(0, reads.Span(1).Length);
+        Assert.Equal(0, reads.Memory(1).Length);
+        Assert.Equal(4, reads.Span(0).Length);
     }
 }

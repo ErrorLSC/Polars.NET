@@ -403,7 +403,7 @@ public sealed class OrcRowGroupTests
     }
 
     /// <summary>The file with its footer's writer and software version replaced (none: left out).</summary>
-    private static byte[] WithWriter(byte[] bytes, uint writer, string? version)
+    internal static byte[] WithWriter(byte[] bytes, uint writer, string? version)
     {
         byte[] patched = PatchFooter(bytes, [9, 12],
             [.. Varint(9 << 3), .. Varint(writer), .. version is null ? [] : (byte[])[.. Varint(12 << 3 | 2), .. Varint((ulong)version.Length), .. System.Text.Encoding.UTF8.GetBytes(version)]]);
@@ -416,24 +416,31 @@ public sealed class OrcRowGroupTests
     }
 
     /// <summary>
-    /// An uncompressed file with its footer written again without the fields <paramref name="dropped"/> and with
+    /// A file with its footer written again without the fields <paramref name="dropped"/> and with
     /// <paramref name="added"/> after the others, its new length appended to the postscript (a reader takes the last
-    /// value of a field).
+    /// value of a field); compressed, the footer is written as chunks stored as they are.
     /// </summary>
     private static byte[] PatchFooter(byte[] bytes, int[] dropped, byte[] added)
     {
         int psLength = bytes[^1];
         byte[] postScript = bytes[^(1 + psLength)..^1];
-        ulong footerLength = 0;
+        ulong footerLength = 0, block = 256 * 1024;
+        var codec = OrcCompression.None;
         var ps = new Kaminari.Sazanami.Encodings.ProtobufReader(postScript);
         while (ps.TryNext(out int field, out var type))
         {
             if (field == 1) footerLength = ps.ReadVarint();
-            else if (field == 2) Assert.Equal(0u, ps.ReadUInt32()); // uncompressed
+            else if (field == 2) codec = (OrcCompression)ps.ReadUInt32();
+            else if (field == 3) block = ps.ReadVarint();
             else ps.Skip(type);
         }
         int footerStart = bytes.Length - 1 - psLength - (int)footerLength;
         byte[] old = bytes[footerStart..(footerStart + (int)footerLength)];
+        if (codec != OrcCompression.None)
+        {
+            using var scratch = new Kaminari.Sazanami.Buffers.NativeByteBuffer(0);
+            old = OrcCodec.Decompress(codec, (int)block, old, scratch, "footer").ToArray();
+        }
         List<byte> footer = [];
         var reader = new Kaminari.Sazanami.Encodings.ProtobufReader(old);
         int at = 0;
@@ -444,6 +451,17 @@ public sealed class OrcRowGroupTests
             at = reader.Position;
         }
         footer.AddRange(added);
+        if (codec != OrcCompression.None)
+        {
+            // Stored chunks: a header of the length × 2 + 1 (little-endian, 3 bytes), then the bytes as they are.
+            List<byte> stored = [];
+            foreach (byte[] chunk in footer.Chunk((int)block))
+            {
+                int header = chunk.Length * 2 + 1;
+                stored.AddRange([(byte)header, (byte)(header >> 8), (byte)(header >> 16), .. chunk]);
+            }
+            footer = stored;
+        }
         byte[] newPs = [.. postScript, .. Varint(1 << 3), .. Varint((ulong)footer.Count)];
         Assert.True(newPs.Length < 256);
         return [.. bytes[..footerStart], .. footer, .. newPs, (byte)newPs.Length];
@@ -560,13 +578,12 @@ public sealed class OrcRowGroupTests
                     var leaves = any.Leaves.ToArray();
                     bool blooms = OrcStripePruning.TrustsBlooms(file.Footer.Writer, file.Footer.SoftwareVersion);
                     List<ScalarExpr> candidates = [];
-                    using var decoding = new OrcDecoding();
                     for (int s = 0; s < file.StripeCount; s++)
                     {
                         RecordBatch? batch;
                         try
                         {
-                            batch = await reader.ReadStripeAsync(s, long.MaxValue, decoding, false, default);
+                            batch = await reader.ReadStripeAsync(s, long.MaxValue, false, default);
                         }
                         catch (OrcFormatException)
                         {

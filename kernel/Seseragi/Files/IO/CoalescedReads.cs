@@ -22,19 +22,26 @@ internal sealed class CoalescedReads : IDisposable
 
     /// <summary>
     /// Plans the reads of <paramref name="ranges"/> (in any order; each shorter than 2 GB), coalescing those at most
-    /// <paramref name="gap"/> apart; buffers come from <paramref name="pool"/> when given.
+    /// <paramref name="gap"/> apart (an empty range needs no read); buffers come from <paramref name="pool"/> when given.
     /// </summary>
     public CoalescedReads(ReadOnlySpan<(long Start, long Length)> ranges, long gap = Gap, NativeBufferPool? pool = null)
     {
         _pool = pool;
         _ranges = new (int, long, int)[ranges.Length];
-        long[] starts = new long[ranges.Length];
-        int[] order = new int[ranges.Length];
+        int count = 0;
         for (int i = 0; i < ranges.Length; i++)
         {
             if ((ulong)ranges[i].Length > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(ranges), $"A range of {ranges[i].Length} bytes cannot be read at once.");
-            starts[i] = ranges[i].Start;
-            order[i] = i;
+            if (ranges[i].Length == 0) _ranges[i] = (-1, 0, 0);
+            else count++;
+        }
+        long[] starts = new long[count];
+        int[] order = new int[count];
+        for (int i = 0, n = 0; i < ranges.Length; i++)
+        {
+            if (ranges[i].Length == 0) continue;
+            starts[n] = ranges[i].Start;
+            order[n++] = i;
         }
         Array.Sort(starts, order);
         long readStart = 0, readEnd = -1;
@@ -78,14 +85,14 @@ internal sealed class CoalescedReads : IDisposable
     public ReadOnlyMemory<byte> Memory(int range)
     {
         var (read, offset, length) = _ranges[range];
-        return _reads[read].Buffer.Memory.Slice((int)offset, length);
+        return read < 0 ? default : _reads[read].Buffer.Memory.Slice((int)offset, length);
     }
 
     /// <inheritdoc cref="Memory"/>
     public ReadOnlySpan<byte> Span(int range)
     {
         var (read, offset, length) = _ranges[range];
-        return _reads[read].Buffer.Span.Slice((int)offset, length);
+        return read < 0 ? default : _reads[read].Buffer.Span.Slice((int)offset, length);
     }
 
     public void Dispose()

@@ -36,15 +36,35 @@ internal sealed class OrcSeekIndex : IDisposable
     private readonly ColumnPositions?[] _columns;
     private readonly bool _compressed;
 
-    private OrcSeekIndex(int types, int groups, bool compressed)
+    private OrcSeekIndex(int types, int groups, bool compressed, bool fullChunks)
     {
         _columns = new ColumnPositions?[types];
         Groups = groups;
         _compressed = compressed;
+        FullChunks = fullChunks;
     }
 
     /// <summary>The row groups of the stripe.</summary>
     public int Groups { get; }
+
+    /// <summary>Whether the file's writer fills every chunk of a stream but its last (see <see cref="FillsChunks"/>).</summary>
+    public bool FullChunks { get; }
+
+    /// <summary>
+    /// Whether a writer (the footer's writer implementation; none: ORC Java) of <paramref name="softwareVersion"/> fills
+    /// every chunk of a stream but its last to the block size (decompressed), which the ends of the bytes read for runs
+    /// of groups count on (<see cref="End(int, OrcStreamKind, int, long, int)"/>): this library's (it cuts only whole
+    /// blocks before a stream's end), ORC Java's and ORC C++'s that tell their version (none short in every file of
+    /// theirs read: ORC Java 2.2.1's 28,627 chunks before their streams' ends, ORC C++ 2.2.2's 412). Not older ORC Java
+    /// writers (a short one in five of 3,182), nor others: Trino's cuts a chunk short when a value does not fit, before
+    /// writing 32 KiB or more at once, and from 256 bytes on as its buffer grows.
+    /// </summary>
+    internal static bool FillsChunks(uint? writer, string? softwareVersion) => (writer ?? 0) switch
+    {
+        OrcWriter.WriterId => true,
+        0 or 1 => softwareVersion is not null,
+        _ => false,
+    };
 
     /// <summary>
     /// The streams a column's row index entry positions, in order, with how each is given: as ORC Java's tree readers
@@ -71,13 +91,71 @@ internal sealed class OrcSeekIndex : IDisposable
     }
 
     /// <summary>
-    /// The chunks of a compressed stream read past the next row group's start (ORC Java's planning): a run of values
-    /// starting there (512 values of 8 bytes and its header at most) spread over chunks of <paramref name="blockSize"/>.
+    /// The chunks of a compressed stream read past the next row group's start by ORC's readers (Java's planning, taken
+    /// for writers that may leave chunks short): a run of values starting there (512 values of 8 bytes and its header)
+    /// spread over chunks of <paramref name="blockSize"/>, each counted with its header stored.
     /// </summary>
     public static int SlackChunks(int blockSize) => 2 + (512 * 8 - 1) / blockSize;
 
-    /// <summary>The bytes of a stream read past the next row group's start: its slack chunks (each with its header), or a run's bytes when not compressed.</summary>
-    public static long Slack(bool compressed, int blockSize) => compressed ? SlackChunks(blockSize) * (3L + blockSize) : 2 + 512 * 8;
+    /// <summary>
+    /// The chunks after the next row group's that a run of values starting in it may reach, of a writer that fills
+    /// them (<see cref="RunBytes"/> over blocks of <paramref name="blockSize"/>).
+    /// </summary>
+    public static int RunChunks(int blockSize) => (RunBytes + blockSize - 1) / blockSize;
+
+    /// <summary>
+    /// The most bytes a run of values takes decompressed, of any run-length encoding: an integer run (version 2) of
+    /// patched base, its header, base, 512 values of 8 bytes and 31 patches of 8.
+    /// </summary>
+    public const int RunBytes = 4 + 8 + 512 * 8 + 31 * 8;
+
+    /// <summary>
+    /// The byte of stream <paramref name="kind"/> of <paramref name="column"/> (of <paramref name="length"/> bytes) the
+    /// bytes read for a run of row groups end at, the run's last group followed by group <paramref name="next"/>: see
+    /// <see cref="End(OrcSeekMode, bool, bool, int, long, OrcSeekPosition, ReadOnlySpan{long}, int)"/>.
+    /// </summary>
+    public long End(int column, OrcStreamKind kind, int next, long length, int blockSize)
+    {
+        ColumnPositions positions = _columns[column]!;
+        int count = positions.Count;
+        foreach (var (k, mode, first) in positions.Streams)
+        {
+            if (k != kind) continue;
+            ReadOnlySpan<long> later = next + 1 < Groups ? positions.Values.AsSpan((next + 1) * count + first, (Groups - next - 1) * count - first) : default;
+            return End(mode, _compressed, FullChunks, blockSize, length, Position(column, kind, next), later, count);
+        }
+        throw new InvalidOperationException($"Stream {kind} of column {column} is not positioned.");
+    }
+
+    /// <summary>
+    /// The byte of a stream (of <paramref name="length"/> bytes, positioned as <paramref name="mode"/>) the bytes read
+    /// for a run of row groups end at, the next group starting at <paramref name="next"/> and those after it in chunks
+    /// <paramref name="later"/> (each group's position, <paramref name="stride"/> values from the chunk on). The run's
+    /// values end where the next group's start (<see cref="OrcSeekMode.Bytes"/>), or in the run of values holding the
+    /// next group's first, at most <see cref="RunBytes"/> from there. Not compressed, that is the bytes; compressed,
+    /// the chunks holding them (from the next group's, as writers fill every chunk but the stream's last, each a block
+    /// decompressed), whole: to the start of the chunk after the last of them, which the start of the k-th distinct
+    /// chunk the later groups start in is at least (or past: their chunks come one after another), else that many
+    /// chunks of at most a block and their headers stored each. A writer that may leave chunks short
+    /// (<paramref name="fullChunks"/> false): ORC Java's planning, <see cref="SlackChunks"/> chunks of a block and
+    /// their headers stored from the next group's chunk. Never past the stream's end.
+    /// </summary>
+    public static long End(OrcSeekMode mode, bool compressed, bool fullChunks, int blockSize, long length, OrcSeekPosition next, ReadOnlySpan<long> later, int stride)
+    {
+        if (!compressed) return Math.Min(length, mode == OrcSeekMode.Bytes ? next.Chunk : next.Chunk + RunBytes);
+        if (!fullChunks) return Math.Min(length, next.Chunk + SlackChunks(blockSize) * (3L + blockSize));
+        long chunks = mode == OrcSeekMode.Bytes ? (next.Offset == 0 ? 0 : 1) : (next.Offset + (long)RunBytes + blockSize - 1) / blockSize;
+        if (chunks == 0) return Math.Min(length, next.Chunk);
+        long seen = next.Chunk;
+        int distinct = 0;
+        for (int at = 0; at < later.Length; at += stride)
+        {
+            if (later[at] <= seen) continue;
+            seen = later[at];
+            if (++distinct == chunks) return Math.Min(length, seen);
+        }
+        return Math.Min(length, next.Chunk + chunks * (3L + blockSize));
+    }
 
     /// <summary>The values a stream's position takes: a compressed stream's chunk and offset, else its byte; then the mode's.</summary>
     public static int Width(OrcSeekMode mode, bool compressed) => (compressed ? 2 : 1) + mode switch
@@ -93,10 +171,10 @@ internal sealed class OrcSeekIndex : IDisposable
     /// column with streams to position but no row index, of another number of entries, an entry of another number of positions than its
     /// layout, a stream's start going back or past its end, an offset past the block size, more than 8 bits.
     /// </summary>
-    public static OrcSeekIndex? Read(OrcStripe index, ReadOnlySpan<int> columns, int groups, OrcType[] types, out string? doubt)
+    public static OrcSeekIndex? Read(OrcStripe index, ReadOnlySpan<int> columns, int groups, OrcType[] types, bool fullChunks, out string? doubt)
     {
         bool compressed = index.Codec != OrcCompression.None;
-        var seek = new OrcSeekIndex(types.Length, groups, compressed);
+        var seek = new OrcSeekIndex(types.Length, groups, compressed, fullChunks);
         using var scratch = new NativeByteBuffer(0, pooled: true);
         try
         {

@@ -85,6 +85,9 @@ internal sealed record OrcWriteOptions
 
     /// <summary>When chunks are compressed, with columns written side by side (for tests: the bytes are the same either way).</summary>
     internal OrcChunkTiming ChunkTiming { get; init; }
+
+    /// <summary>For tests: the uncompressed bytes of each chunk cut before a stream's end (0: the block size), as a writer leaving chunks short writes them.</summary>
+    internal int ChunkBytes { get; init; }
 }
 
 /// <summary>How hard an ORC file's zlib streams are compressed (ORC Java's <c>orc.compression.strategy</c>).</summary>

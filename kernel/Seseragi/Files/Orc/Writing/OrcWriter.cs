@@ -67,7 +67,7 @@ internal sealed class OrcWriter : IDisposable
         _stream = stream;
         _options = options;
         _schema = OrcWriteSchema.Of(schema);
-        _compressor = new OrcCompressor(options.Compression, options.CompressionBlockSize, options.CompressionStrategy, options.ZstdLevel);
+        _compressor = new OrcCompressor(options.Compression, options.CompressionBlockSize, options.CompressionStrategy, options.ZstdLevel) { ChunkBytes = options.ChunkBytes };
         _compressed = new OrcOutStream(_compressor);
         _threads = Math.Min(options.MaxDegreeOfParallelism, _schema.Nodes[0].Subtypes.Length);
         if (_threads > 1 && options.Compression != OrcCompression.None) _pipeline = new OrcChunkPipeline(_threads, options.ChunkTiming);

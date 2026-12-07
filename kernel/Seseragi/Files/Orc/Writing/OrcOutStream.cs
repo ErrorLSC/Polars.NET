@@ -86,7 +86,7 @@ internal sealed class OrcOutStream(OrcCompressor compressor, OrcStreamKind? kind
             return;
         }
         _open.Advance(count);
-        if (_open.WrittenCount > compressor.BlockSize) Cut(whole: false);
+        if (_open.WrittenCount > compressor.ChunkBytes) Cut(whole: false);
     }
 
     /// <summary>
@@ -141,8 +141,8 @@ internal sealed class OrcOutStream(OrcCompressor compressor, OrcStreamKind? kind
         while (!bytes.IsEmpty)
         {
             // At most a block at a time: the open buffer never grows past one (a full one goes out as more comes).
-            if (_open.WrittenCount >= compressor.BlockSize) Cut(whole: true);
-            int take = Math.Min(bytes.Length, compressor.BlockSize - _open.WrittenCount);
+            if (_open.WrittenCount >= compressor.ChunkBytes) Cut(whole: true);
+            int take = Math.Min(bytes.Length, compressor.ChunkBytes - _open.WrittenCount);
             bytes[..take].CopyTo(_open.GetSpan(take));
             _open.Advance(take);
             bytes = bytes[take..];
@@ -179,7 +179,7 @@ internal sealed class OrcOutStream(OrcCompressor compressor, OrcStreamKind? kind
     private void Cut(bool whole)
     {
         Span<byte> open = _open!.Written;
-        int at = 0, block = compressor.BlockSize;
+        int at = 0, block = compressor.ChunkBytes;
         while (open.Length - at > block || (whole && at < open.Length))
         {
             int length = Math.Min(block, open.Length - at);
@@ -262,6 +262,16 @@ internal sealed class OrcCompressor : IDisposable
     /// <summary>The uncompressed bytes of a chunk (the last of a stream may be shorter).</summary>
     public int BlockSize { get; }
 
+    /// <summary>
+    /// The uncompressed bytes of a chunk cut before a stream's end: the block size (0 given), or fewer for tests (a
+    /// writer that leaves its chunks short of a block, as Trino's does).
+    /// </summary>
+    internal int ChunkBytes
+    {
+        get => field == 0 ? BlockSize : field;
+        init => field = value >= 0 && value <= BlockSize ? value : throw new ArgumentOutOfRangeException(nameof(value), value, "A chunk holds at most a block.");
+    }
+
     /// <summary>How hard zlib compresses.</summary>
     public OrcCompressionStrategy Strategy { get; }
 
@@ -294,7 +304,7 @@ internal sealed class OrcCompressor : IDisposable
     /// </summary>
     public OrcCompressor Twin(OrcChunkPipeline? pipeline = null)
     {
-        var twin = new OrcCompressor(Codec, BlockSize, Strategy, ZstdLevel) { Pipeline = pipeline };
+        var twin = new OrcCompressor(Codec, BlockSize, Strategy, ZstdLevel) { Pipeline = pipeline, ChunkBytes = ChunkBytes };
         (_twins ??= []).Add(twin);
         return twin;
     }
