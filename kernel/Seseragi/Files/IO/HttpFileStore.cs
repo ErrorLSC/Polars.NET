@@ -1,6 +1,7 @@
-using System.Buffers;
 using System.Net;
 using System.Net.Http.Headers;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Network;
 
 namespace Kaminari.Seseragi.Files.IO;
@@ -111,7 +112,7 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
                     case HttpStatusCode.RequestedRangeNotSatisfiable when response.Content.Headers.ContentRange is { Length: 0 }:
                         return new Opened(new MemoryRandomAccess(ReadOnlyMemory<byte>.Empty)); // an empty file
                     case HttpStatusCode.OK when response.Content.Headers.ContentLength is <= TailRequest:
-                        return new Opened(new MemoryRandomAccess(await Whole(response, path, ct).ConfigureAwait(false))); // small: whole
+                        return new Opened(new MemoryRandomAccess(await Whole(response, path, async: true, ct).ConfigureAwait(false))); // small: whole
                     case HttpStatusCode.PartialContent:
                         return new Opened(await Tail(response, path, ct).ConfigureAwait(false));
                     case HttpStatusCode.PreconditionFailed:
@@ -133,7 +134,7 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
                 case HttpStatusCode.RequestedRangeNotSatisfiable when response.Content.Headers.ContentRange is { Length: 0 }:
                     return new Opened(new MemoryRandomAccess(ReadOnlyMemory<byte>.Empty));
                 case HttpStatusCode.OK:
-                    return new Opened(new MemoryRandomAccess(await Whole(response, path, ct).ConfigureAwait(false)));
+                    return new Opened(new MemoryRandomAccess(await Whole(response, path, async: true, ct).ConfigureAwait(false)));
             }
             Check(response, path);
             _noSuffix[host] = true; // explicit ranges answered where the suffix was not: go there at once from now on
@@ -145,7 +146,7 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
         return await _sender.SendAsync(() => Request(path, $"bytes={size - TailRequest}-{size - 1}", null), async (response, _, ct) =>
         {
             if (response.StatusCode == HttpStatusCode.NotFound) throw new FileNotFoundException($"'{path}' no longer exists.", path);
-            if (response.StatusCode == HttpStatusCode.OK) return (IRandomAccess)new MemoryRandomAccess(await Whole(response, path, ct).ConfigureAwait(false));
+            if (response.StatusCode == HttpStatusCode.OK) return (IRandomAccess)new MemoryRandomAccess(await Whole(response, path, async: true, ct).ConfigureAwait(false));
             Check(response, path);
             return await Tail(response, path, ct).ConfigureAwait(false);
         }, cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -171,7 +172,7 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
         if (range.From is not { } from || range.To is not { } to || to < from || to >= size)
             throw new HttpAnswerException($"{path}: the server answered an impossible range ({range}).");
         byte[] held = new byte[(int)(to - from + 1)];
-        await ReadExactlyAsync(response, held, path, ct).ConfigureAwait(false);
+        await ReadExactlyAsync(response, held, path, async: true, ct).ConfigureAwait(false);
         return new HttpSource(this, path, size, etag, lastModified, new HeldBytes(from, held));
     }
 
@@ -215,7 +216,7 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
     private static string? StrongTag(string? etag) => etag is { Length: > 0 } && !etag.StartsWith("W/", StringComparison.Ordinal) ? etag : null;
 
     /// <summary>The whole content of an answer that ignored the range, when within <see cref="HttpFileStoreOptions.WholeFileLimit"/>.</summary>
-    private async Task<byte[]> Whole(HttpResponseMessage response, string path, CancellationToken ct)
+    private async ValueTask<byte[]> Whole(HttpResponseMessage response, string path, bool async, CancellationToken ct)
     {
         Check(response, path);
         long length = response.Content.Headers.ContentLength
@@ -223,12 +224,20 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
         if (length > _options.WholeFileLimit)
             throw new HttpAnswerException($"{path}: the server ignores ranged requests, and the file ({length} bytes) is larger than HttpFileStoreOptions.WholeFileLimit ({_options.WholeFileLimit}).");
         byte[] whole = new byte[length];
-        await ReadExactlyAsync(response, whole, path, ct).ConfigureAwait(false);
+        await ReadExactlyAsync(response, whole, path, async, ct).ConfigureAwait(false);
         return whole;
     }
 
-    private static async Task ReadExactlyAsync(HttpResponseMessage response, Memory<byte> destination, string path, CancellationToken ct)
+    /// <summary>Reads the answer's body into <paramref name="destination"/> (blocking, without <paramref name="async"/>: on this thread).</summary>
+    private static async ValueTask ReadExactlyAsync(HttpResponseMessage response, Memory<byte> destination, string path, bool async, CancellationToken ct)
     {
+        if (!async)
+        {
+            // A short body is a network failure (the connection ended early): the request is sent again.
+            using Stream stream = response.Content.ReadAsStream(ct);
+            stream.ReadExactly(destination.Span);
+            return;
+        }
         Stream body = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         await using (body.ConfigureAwait(false))
         {
@@ -255,28 +264,20 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
 
         public StoredFile Stored => new(url, length, LastModified, ETag);
 
-        public int ReadAt(long offset, Span<byte> destination)
+        public unsafe int ReadAt(long offset, Span<byte> destination)
         {
             int count = (int)Math.Clamp(length - offset, 0, destination.Length);
             if (count == 0 || Held(offset, destination[..count])) return count;
-            byte[] rented = ArrayPool<byte>.Shared.Rent(count);
-            try
-            {
-                int read = Fetch(offset, rented.AsMemory(0, count), CancellationToken.None, sync: true).GetAwaiter().GetResult();
-                rented.AsSpan(0, read).CopyTo(destination);
-                return read;
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(rented);
-            }
+            // The span as memory for the one blocking read (every step on this thread): it completes before the span is unpinned.
+            fixed (byte* pointer = destination)
+                return DualMode.Sync(Fetch(offset, new PointerMemory(pointer, count).Memory, async: false, CancellationToken.None));
         }
 
         public async ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken)
         {
             int count = (int)Math.Clamp(length - offset, 0, destination.Length);
             if (count == 0 || Held(offset, destination.Span[..count])) return count;
-            return await Fetch(offset, destination[..count], cancellationToken, sync: false).ConfigureAwait(false);
+            return await Fetch(offset, destination[..count], async: true, cancellationToken).ConfigureAwait(false);
         }
 
         private bool Held(long offset, Span<byte> destination)
@@ -286,20 +287,20 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
             return true;
         }
 
-        private Task<int> Fetch(long offset, Memory<byte> destination, CancellationToken ct, bool sync)
+        /// <summary>A ranged GET into <paramref name="destination"/>; without <paramref name="async"/> every step on this thread (complete when it returns).</summary>
+        private ValueTask<int> Fetch(long offset, Memory<byte> destination, bool async, CancellationToken ct)
         {
             string range = $"bytes={offset}-{offset + destination.Length - 1}";
-            if (sync) return Task.FromResult(store._sender.Send(() => store.Request(url, range, this), (response, _) => Answer(response, offset, destination, default).GetAwaiter().GetResult()));
-            return store._sender.SendAsync(() => store.Request(url, range, this), (response, _, token) => Answer(response, offset, destination, token), cancellationToken: ct);
+            return store._sender.SendAsync(() => store.Request(url, range, this), (response, _, mode, token) => Answer(response, offset, destination, mode, token), null, async, ct);
         }
 
-        private async Task<int> Answer(HttpResponseMessage response, long offset, Memory<byte> destination, CancellationToken ct)
+        private async ValueTask<int> Answer(HttpResponseMessage response, long offset, Memory<byte> destination, bool async, CancellationToken ct)
         {
             if (response.StatusCode == HttpStatusCode.NotFound) throw new FileNotFoundException($"'{url}' no longer exists.", url);
             if (response.StatusCode == HttpStatusCode.OK)
             {
                 // The range was ignored: the whole file, kept for the reads to come.
-                byte[] whole = await store.Whole(response, url, ct).ConfigureAwait(false);
+                byte[] whole = await store.Whole(response, url, async, ct).ConfigureAwait(false);
                 if (whole.Length != length) throw new HttpAnswerException($"{url}: the file changed while it was read ({whole.Length} bytes, {length} before).");
                 Volatile.Write(ref _held, new HeldBytes(0, whole));
                 whole.AsSpan((int)offset, destination.Length).CopyTo(destination.Span);
@@ -312,7 +313,7 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
             if (response.Content.Headers.ContentRange is not { From: { } from } || from != offset)
                 throw new HttpAnswerException($"{url}: the server answered another range than bytes {offset}-.");
             if (ETag is null && LastModified is null) (ETag, LastModified) = Validators(response);
-            await ReadExactlyAsync(response, destination, url, ct).ConfigureAwait(false);
+            await ReadExactlyAsync(response, destination, url, async, ct).ConfigureAwait(false);
             return destination.Length;
         }
     }
