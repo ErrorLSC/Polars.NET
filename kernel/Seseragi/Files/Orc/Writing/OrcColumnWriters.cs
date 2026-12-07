@@ -50,7 +50,7 @@ internal abstract class OrcColumnWriter : IDisposable
         Node = node;
         Column = column;
         Compressor = compressor;
-        _presentStream = Stream();
+        _presentStream = Stream(OrcStreamKind.Present);
         _present = new BooleanRleWriter(_presentStream);
         Group = new OrcStatisticsBuilder(node.Statistics);
         Stripe = new OrcStatisticsBuilder(node.Statistics);
@@ -106,12 +106,12 @@ internal abstract class OrcColumnWriter : IDisposable
     public void IndexRows(int stride, ReadOnlySpan<bool> bloomColumns, double fpp)
     {
         _rowIndex = new OrcRowIndex();
-        _rowIndexStream = new OrcOutStream(Compressor);
+        _rowIndexStream = new OrcOutStream(Compressor, OrcStreamKind.RowIndex);
         _presentMarks = new NativeArray<long>(0);
         if (bloomColumns[Column])
         {
             Bloom = new HiveBloomFilter(stride, fpp);
-            _bloomStream = new OrcOutStream(Compressor);
+            _bloomStream = new OrcOutStream(Compressor, OrcStreamKind.BloomFilterUtf8);
         }
         foreach (OrcColumnWriter child in Children) child.IndexRows(stride, bloomColumns, fpp);
     }
@@ -218,10 +218,10 @@ internal abstract class OrcColumnWriter : IDisposable
         }
     }
 
-    /// <summary>A stream of the column, reset with the stripe.</summary>
-    protected OrcOutStream Stream()
+    /// <summary>A stream of the column of the given kind (which sets how hard it is compressed), reset with the stripe.</summary>
+    protected OrcOutStream Stream(OrcStreamKind kind)
     {
-        var stream = new OrcOutStream(Compressor);
+        var stream = new OrcOutStream(Compressor, kind);
         _streams.Add(stream);
         return stream;
     }
@@ -409,7 +409,7 @@ internal sealed class BooleanColumnWriter : OrcColumnWriter
 
     public BooleanColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor) : base(node, column, compressor)
     {
-        _data = Stream();
+        _data = Stream(OrcStreamKind.Data);
         _bits = new BooleanRleWriter(_data);
         Encoding = OrcEncodingKind.Direct;
     }
@@ -442,7 +442,7 @@ internal sealed class ByteColumnWriter : OrcColumnWriter
 
     public ByteColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor) : base(node, column, compressor)
     {
-        _data = Stream();
+        _data = Stream(OrcStreamKind.Data);
         _bytes = new ByteRleWriter(_data);
         Encoding = OrcEncodingKind.Direct;
     }
@@ -479,7 +479,7 @@ internal sealed class IntegerColumnWriter : OrcColumnWriter
 
     public IntegerColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor) : base(node, column, compressor)
     {
-        _data = Stream();
+        _data = Stream(OrcStreamKind.Data);
         _ints = Integers(_data, signed: true);
     }
 
@@ -559,7 +559,7 @@ internal sealed class FloatColumnWriter : OrcColumnWriter
 
     public FloatColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor) : base(node, column, compressor)
     {
-        _data = Stream();
+        _data = Stream(OrcStreamKind.Data);
         Encoding = OrcEncodingKind.Direct;
     }
 
@@ -629,8 +629,8 @@ internal sealed class BinaryColumnWriter : OrcColumnWriter
 
     public BinaryColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor) : base(node, column, compressor)
     {
-        _data = Stream();
-        _lengthStream = Stream();
+        _data = Stream(OrcStreamKind.Data);
+        _lengthStream = Stream(OrcStreamKind.Length);
         _lengths = Integers(_lengthStream, signed: false);
     }
 
@@ -698,9 +698,9 @@ internal sealed class StringColumnWriter : OrcColumnWriter
 
     public StringColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor) : base(node, column, compressor)
     {
-        _data = Stream();
-        _lengthStream = Stream();
-        _dictionaryData = Stream();
+        _data = Stream(OrcStreamKind.Data);
+        _lengthStream = Stream(OrcStreamKind.Length);
+        _dictionaryData = Stream(OrcStreamKind.DictionaryData);
         _lengths = Integers(_lengthStream, signed: false);
         _indexWriter = Integers(_data, signed: false);
     }
@@ -950,8 +950,8 @@ internal sealed class TimestampColumnWriter : OrcColumnWriter
 
     public TimestampColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor) : base(node, column, compressor)
     {
-        _secondStream = Stream();
-        _nanoStream = Stream();
+        _secondStream = Stream(OrcStreamKind.Data);
+        _nanoStream = Stream(OrcStreamKind.Secondary);
         _seconds = Integers(_secondStream, signed: true);
         _nanos = Integers(_nanoStream, signed: false);
     }
@@ -1080,8 +1080,8 @@ internal sealed class DecimalColumnWriter : OrcColumnWriter
 
     public DecimalColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor) : base(node, column, compressor)
     {
-        _data = Stream();
-        _scaleStream = Stream();
+        _data = Stream(OrcStreamKind.Data);
+        _scaleStream = Stream(OrcStreamKind.Secondary);
         _scales = Integers(_scaleStream, signed: true);
     }
 
@@ -1177,7 +1177,7 @@ internal sealed class ListColumnWriter : OrcColumnWriter
 
     public ListColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor, OrcColumnWriter items) : base(node, column, compressor)
     {
-        _lengthStream = Stream();
+        _lengthStream = Stream(OrcStreamKind.Length);
         _lengths = Integers(_lengthStream, signed: false);
         _items = items;
     }
@@ -1219,7 +1219,7 @@ internal sealed class MapColumnWriter : OrcColumnWriter
 
     public MapColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor, OrcColumnWriter keys, OrcColumnWriter values) : base(node, column, compressor)
     {
-        _lengthStream = Stream();
+        _lengthStream = Stream(OrcStreamKind.Length);
         _lengths = Integers(_lengthStream, signed: false);
         (_keys, _values) = (keys, values);
     }

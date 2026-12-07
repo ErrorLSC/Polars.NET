@@ -6,8 +6,24 @@ internal sealed record OrcWriteOptions
     /// <summary>The codec of the file's streams and metadata (ORC Java's and Iceberg's default: zlib). LZO is refused.</summary>
     public OrcCompression Compression { get; init; } = OrcCompression.Zlib;
 
-    /// <summary>The codec's level (zlib 1–9, zstd 1–22); negative: its default for speed (zlib's fastest, zstd's default).</summary>
-    public int CompressionLevel { get; init; } = -1;
+    /// <summary>
+    /// How hard zlib compresses (ORC Java's and Iceberg's default: speed): with speed every stream at zlib's fastest
+    /// level; with compression the data, dictionary and Bloom filter streams and the metadata at its default level, the
+    /// streams of lengths, nulls, row indexes and secondary values still at its fastest. Other codecs do not change.
+    /// </summary>
+    public OrcCompressionStrategy CompressionStrategy { get; init; }
+
+    /// <summary>The Zstandard level, 1 to 22 (ORC Java's default: 3).</summary>
+    public int ZstdLevel
+    {
+        get;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(value, 1);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(value, 22);
+            field = value;
+        }
+    } = 3;
 
     /// <summary>The uncompressed bytes of a compression chunk (ORC Java's default: 256 KiB).</summary>
     public int CompressionBlockSize { get; init; } = 256 * 1024;
@@ -52,6 +68,16 @@ internal sealed record OrcWriteOptions
 
     /// <summary>Whether the stream stays open once the file is complete.</summary>
     public bool LeaveOpen { get; init; }
+}
+
+/// <summary>How hard an ORC file's zlib streams are compressed (ORC Java's <c>orc.compression.strategy</c>).</summary>
+internal enum OrcCompressionStrategy
+{
+    /// <summary>Every stream at zlib's fastest level.</summary>
+    Speed,
+
+    /// <summary>The data, dictionary and Bloom filter streams and the metadata at zlib's default level.</summary>
+    Compression,
 }
 
 /// <summary>

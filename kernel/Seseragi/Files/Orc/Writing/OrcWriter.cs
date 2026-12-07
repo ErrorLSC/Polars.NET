@@ -53,7 +53,7 @@ internal sealed class OrcWriter : IDisposable
         _stream = stream;
         _options = options;
         _schema = OrcWriteSchema.Of(schema);
-        _compressor = new OrcCompressor(options.Compression, options.CompressionBlockSize, options.CompressionLevel);
+        _compressor = new OrcCompressor(options.Compression, options.CompressionBlockSize, options.CompressionStrategy, options.ZstdLevel);
         _compressed = new OrcOutStream(_compressor);
         _root = (StructColumnWriter)OrcColumnWriter.Create(_schema, 0, _compressor);
         if (options.RowIndexStride > 0) _root.IndexRows(options.RowIndexStride, _schema.ColumnsNamed(options.BloomFilterColumns), options.BloomFilterFpp);

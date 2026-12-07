@@ -57,8 +57,9 @@ internal static class IcebergWriteSettings
 
     /// <summary>
     /// The ORC files' settings: <c>write.orc.compression-codec</c> (zlib by default; snappy, zstd, lz4, none; LZO is
-    /// refused: no compressor), <c>write.orc.compression-strategy</c> (speed by default, or compression: zlib at its
-    /// default level instead of its fastest) and <c>write.orc.stripe-size-bytes</c> (64 MiB); for delete files their
+    /// refused: no compressor), <c>write.orc.compression-strategy</c> (speed by default: zlib at its fastest level;
+    /// or compression: zlib's data streams at its default level) and <c>write.orc.stripe-size-bytes</c> (64 MiB; falling back to ORC's own
+    /// <c>orc.stripe.size</c>); for delete files their
     /// <c>write.delete.orc.*</c> twins, each the data files' when not set. The block size (HDFS padding) and the batch
     /// size have no effect on the files. Bloom filters per row group for <c>write.orc.bloom.filter.columns</c> (ORC's
     /// column names: comma-separated, dotted paths into structs, <c>*</c> for all; names matching no column passed
@@ -88,6 +89,8 @@ internal static class IcebergWriteSettings
             "compression" => true,
             _ => throw new IcebergException($"The table's {strategyKey} is '{st}', which is no ORC compression strategy: use speed or compression."),
         };
+        // As Iceberg: the stripe size falls back to ORC's own orc.stripe.size (the delete files' to the data files').
+        if (!p.ContainsKey(stripeKey) && p.ContainsKey("orc.stripe.size")) stripeKey = "orc.stripe.size";
         long stripe = 64L << 20;
         if (p.TryGetValue(stripeKey, out string? s))
         {
@@ -106,8 +109,7 @@ internal static class IcebergWriteSettings
         return new OrcWriteOptions
         {
             Compression = codec,
-            // zlib's default level for the compression strategy, its fastest for speed (ORC Java's per-stream levels are not followed).
-            CompressionLevel = compression && codec == OrcCompression.Zlib ? 6 : -1,
+            CompressionStrategy = compression ? OrcCompressionStrategy.Compression : OrcCompressionStrategy.Speed,
             StripeBytes = stripe,
             BloomFilterColumns = p.GetValueOrDefault("write.orc.bloom.filter.columns") ?? p.GetValueOrDefault("orc.bloom.filter.columns") ?? "",
             BloomFilterFpp = fpp,

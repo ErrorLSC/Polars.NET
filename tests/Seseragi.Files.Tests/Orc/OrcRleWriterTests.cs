@@ -48,7 +48,7 @@ public class OrcRleWriterTests(ITestOutputHelper output)
 
     private static byte[] Encode(ReadOnlySpan<long> values, bool signed, bool aligned)
     {
-        using var stream = new OrcOutStream(new OrcCompressor(OrcCompression.None, 262144, -1));
+        using var stream = new OrcOutStream(new OrcCompressor(OrcCompression.None, 262144));
         using var writer = new IntegerRleV2Writer(stream, signed, aligned);
         foreach (long v in values) writer.Write(v);
         writer.Flush();
@@ -113,7 +113,7 @@ public class OrcRleWriterTests(ITestOutputHelper output)
                     2 => (byte)random.Next(256),
                     _ => (byte)(random.Next(4) == 0 ? random.Next(256) : 9),
                 })];
-                using var stream = new OrcOutStream(new OrcCompressor(OrcCompression.None, 262144, -1));
+                using var stream = new OrcOutStream(new OrcCompressor(OrcCompression.None, 262144));
                 var bytes = new ByteRleWriter(stream);
                 foreach (byte b in values) bytes.Write(b);
                 bytes.Flush();
@@ -122,7 +122,7 @@ public class OrcRleWriterTests(ITestOutputHelper output)
                 Assert.Equal(values, read);
 
                 bool[] bits = [.. values.Select(static b => (b & 1) != 0)];
-                using var bitStream = new OrcOutStream(new OrcCompressor(OrcCompression.None, 262144, -1));
+                using var bitStream = new OrcOutStream(new OrcCompressor(OrcCompression.None, 262144));
                 var booleans = new BooleanRleWriter(bitStream);
                 foreach (bool b in bits) booleans.Write(b);
                 booleans.Flush();
@@ -137,7 +137,7 @@ public class OrcRleWriterTests(ITestOutputHelper output)
 
         static byte[] ByteRuns(byte[] values)
         {
-            using var stream = new OrcOutStream(new OrcCompressor(OrcCompression.None, 262144, -1));
+            using var stream = new OrcOutStream(new OrcCompressor(OrcCompression.None, 262144));
             var writer = new ByteRleWriter(stream);
             foreach (byte b in values) writer.Write(b);
             writer.Flush();

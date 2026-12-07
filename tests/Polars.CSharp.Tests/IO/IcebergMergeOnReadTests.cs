@@ -223,9 +223,15 @@ public class IcebergMergeOnReadTests
             ("write.orc.stripe-size-bytes", "1000000"), ("write.delete.orc.stripe-size-bytes", "2000000")).Orc!;
         Assert.Equal((Kaminari.Seseragi.Files.Orc.OrcCompression.Lz4, 2_000_000L), (orc.Compression, orc.StripeBytes));
         Assert.Equal(1_000_000L, Format(("write.delete.format.default", "orc"), ("write.orc.stripe-size-bytes", "1000000")).Orc!.StripeBytes);
-        // The compression strategy: zlib at its default level, else its fastest.
-        Assert.Equal(6, IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["write.orc.compression-strategy"] = "compression" }).CompressionLevel);
-        Assert.Equal(-1, IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["write.orc.compression-strategy"] = "SPEED" }).CompressionLevel);
+        // ORC's own orc.stripe.size when neither write.orc.stripe-size-bytes nor the delete twin is set (as Iceberg's ORC.dataContext).
+        Assert.Equal(3_000_000L, Format(("write.delete.format.default", "orc"), ("orc.stripe.size", "3000000")).Orc!.StripeBytes);
+        Assert.Equal(3_000_000L, IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["orc.stripe.size"] = "3000000" }).StripeBytes);
+        Assert.Equal(1_000_000L, IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["orc.stripe.size"] = "3000000", ["write.orc.stripe-size-bytes"] = "1000000" }).StripeBytes);
+        Assert.Equal(2_000_000L, IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["orc.stripe.size"] = "3000000", ["write.delete.orc.stripe-size-bytes"] = "2000000" }, deletes: true).StripeBytes);
+        Assert.Contains("orc.stripe.size is 'big'", Assert.Throws<IcebergException>(() => IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["orc.stripe.size"] = "big" })).Message);
+        // The compression strategy (speed by default, names in any case).
+        Assert.Equal(Kaminari.Seseragi.Files.Orc.OrcCompressionStrategy.Compression, IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["write.orc.compression-strategy"] = "compression" }).CompressionStrategy);
+        Assert.Equal(Kaminari.Seseragi.Files.Orc.OrcCompressionStrategy.Speed, IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["write.orc.compression-strategy"] = "SPEED" }).CompressionStrategy);
         Assert.Contains("write.delete.orc.compression-codec is lzo", Assert.Throws<IcebergException>(() =>
             Format(("write.delete.format.default", "orc"), ("write.delete.orc.compression-codec", "lzo"))).Message);
         Assert.Contains("write.delete.format.default", Assert.Throws<IcebergException>(() => Format(("write.delete.format.default", "lance"))).Message);

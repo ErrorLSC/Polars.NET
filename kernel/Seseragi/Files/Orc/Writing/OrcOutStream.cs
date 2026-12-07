@@ -11,10 +11,13 @@ namespace Kaminari.Seseragi.Files.Orc;
 /// with it, cut into chunks of the compression block size, each behind a 3-byte header (its length and whether it is
 /// stored as it is: a chunk compression does not shrink is). A chunk is compressed when bytes come after it, as ORC
 /// Java spills it: the bytes of the last chunk, full or not, wait in an open buffer (so a position at a chunk's end is
-/// that chunk's, as ORC Java's row index gives it); <see cref="Finish"/> compresses them. Native memory only.
+/// that chunk's, as ORC Java's row index gives it); <see cref="Finish"/> compresses them. The stream's kind (none for
+/// the file's metadata messages) sets how hard its chunks are compressed (<see cref="OrcCompressor.Fastest"/>). Native
+/// memory only.
 /// </summary>
-internal sealed class OrcOutStream(OrcCompressor compressor) : IDisposable
+internal sealed class OrcOutStream(OrcCompressor compressor, OrcStreamKind? kind = null) : IDisposable
 {
+    private readonly bool _fastest = compressor.Fastest(kind);
     private readonly NativeBufferWriter _done = new(1024);
     private readonly NativeBufferWriter? _open = compressor.Codec == OrcCompression.None ? null : new(1024);
 
@@ -106,7 +109,7 @@ internal sealed class OrcOutStream(OrcCompressor compressor) : IDisposable
         while (open.Length - at > block || (whole && at < open.Length))
         {
             int length = Math.Min(block, open.Length - at);
-            compressor.Chunk(open.Slice(at, length), _done);
+            compressor.Chunk(open.Slice(at, length), _done, _fastest);
             at += length;
         }
         open[at..].CopyTo(open);
@@ -121,8 +124,9 @@ internal sealed class OrcOutStream(OrcCompressor compressor) : IDisposable
 }
 
 /// <summary>
-/// An ORC file's codec at a level, writing chunks: each behind its 3-byte header (length × 2, plus 1 when stored as
-/// it is), the original bytes kept where compression does not make them smaller.
+/// An ORC file's codec, writing chunks: each behind its 3-byte header (length × 2, plus 1 when stored as it is), the
+/// original bytes kept where compression does not make them smaller. zlib compresses at its fastest level, or with the
+/// compression strategy the data streams (and metadata) at its default level; Zstandard at one level for all streams.
 /// </summary>
 internal sealed class OrcCompressor : IDisposable
 {
@@ -134,14 +138,17 @@ internal sealed class OrcCompressor : IDisposable
     /// <summary>The largest block a chunk header can describe (its length takes 23 bits).</summary>
     public const int MaxBlockSize = (1 << 23) - 1;
 
-    public OrcCompressor(OrcCompression codec, int blockSize, int level)
+    public OrcCompressor(OrcCompression codec, int blockSize, OrcCompressionStrategy strategy = OrcCompressionStrategy.Speed, int zstdLevel = ZstdBlock.DefaultLevel)
     {
         if (codec == OrcCompression.Lzo)
             throw new NotSupportedException("ORC files are not written with LZO compression (no LZO compressor is available); use zlib, snappy, zstd or lz4.");
         if (codec is < OrcCompression.None or > OrcCompression.Zstd) throw new ArgumentOutOfRangeException(nameof(codec), $"{codec} is not an ORC compression codec.");
         if (blockSize is < 1024 or > MaxBlockSize)
             throw new ArgumentOutOfRangeException(nameof(blockSize), $"The compression block size of an ORC file must be 1 KiB to 8 MiB; {blockSize} bytes were given.");
-        (Codec, BlockSize, Level) = (codec, blockSize, level);
+        if (strategy is not (OrcCompressionStrategy.Speed or OrcCompressionStrategy.Compression))
+            throw new ArgumentOutOfRangeException(nameof(strategy), $"{strategy} is not an ORC compression strategy.");
+        if (zstdLevel is < 1 or > 22) throw new ArgumentOutOfRangeException(nameof(zstdLevel), zstdLevel, "A Zstandard level of ORC files lies from 1 to 22.");
+        (Codec, BlockSize, Strategy, ZstdLevel) = (codec, blockSize, strategy, zstdLevel);
     }
 
     public OrcCompression Codec { get; }
@@ -149,8 +156,21 @@ internal sealed class OrcCompressor : IDisposable
     /// <summary>The uncompressed bytes of a chunk (the last of a stream may be shorter).</summary>
     public int BlockSize { get; }
 
-    /// <summary>The codec's level (zlib 1–9, zstd 1–22); negative: the codec's default.</summary>
-    public int Level { get; }
+    /// <summary>How hard zlib compresses.</summary>
+    public OrcCompressionStrategy Strategy { get; }
+
+    /// <summary>The Zstandard level (1–22).</summary>
+    public int ZstdLevel { get; }
+
+    /// <summary>
+    /// Whether streams of <paramref name="kind"/> (null: the file's metadata messages) are compressed at zlib's fastest
+    /// level: all of them with the speed strategy; with the compression strategy those of lengths, nulls, row indexes
+    /// and secondary values (as ORC Java: small or barely compressible), the data, dictionary and Bloom filter streams
+    /// and the metadata at its default level.
+    /// </summary>
+    public bool Fastest(OrcStreamKind? kind) => Strategy == OrcCompressionStrategy.Speed
+                                                 || kind is OrcStreamKind.Length or OrcStreamKind.Present or OrcStreamKind.RowIndex
+                                                     or OrcStreamKind.Secondary or OrcStreamKind.DictionaryCount;
 
     /// <summary>
     /// The working space the writer's integer run encoders share (<see cref="IntegerRleV2Writer.WorkLength"/> longs): they
@@ -160,11 +180,11 @@ internal sealed class OrcCompressor : IDisposable
 
     public void Dispose() => _runWork?.Dispose();
 
-    /// <summary>Appends <paramref name="block"/> to <paramref name="output"/> as one chunk.</summary>
-    public void Chunk(ReadOnlySpan<byte> block, NativeBufferWriter output)
+    /// <summary>Appends <paramref name="block"/> to <paramref name="output"/> as one chunk (zlib at its fastest level when <paramref name="fastest"/>).</summary>
+    public void Chunk(ReadOnlySpan<byte> block, NativeBufferWriter output, bool fastest)
     {
         Span<byte> target = output.GetSpan(HeaderBytes + Math.Max(block.Length, MaxCompressedLength(block.Length)));
-        int compressed = Compress(block, target[HeaderBytes..]);
+        int compressed = Compress(block, target[HeaderBytes..], fastest);
         bool original = compressed >= block.Length;
         if (original)
         {
@@ -187,14 +207,14 @@ internal sealed class OrcCompressor : IDisposable
     };
 
     // The compressed length of the block in the target (at least its own length: no smaller, stored as it is).
-    private unsafe int Compress(ReadOnlySpan<byte> block, Span<byte> target)
+    private unsafe int Compress(ReadOnlySpan<byte> block, Span<byte> target, bool fastest)
     {
         switch (Codec)
         {
             case OrcCompression.Snappy:
                 return Snappy.Compress(block, target);
             case OrcCompression.Zstd:
-                return ZstdBlock.Compress(block, target, Level < 0 ? ZstdBlock.DefaultLevel : Level);
+                return ZstdBlock.Compress(block, target, ZstdLevel);
             case OrcCompression.Lz4:
                 return Lz4Block.Compress(block, target);
             default:
@@ -204,12 +224,7 @@ internal sealed class OrcCompressor : IDisposable
                     using var output = new UnmanagedMemoryStream(p, 0, target.Length, FileAccess.Write);
                     try
                     {
-                        using (var deflater = new DeflateStream(output, Level switch
-                        {
-                            < 0 or (>= 1 and <= 3) => CompressionLevel.Fastest,
-                            >= 7 => CompressionLevel.SmallestSize,
-                            _ => CompressionLevel.Optimal,
-                        }, leaveOpen: true))
+                        using (var deflater = new DeflateStream(output, fastest ? CompressionLevel.Fastest : CompressionLevel.Optimal, leaveOpen: true))
                             deflater.Write(block);
                     }
                     catch (NotSupportedException)
