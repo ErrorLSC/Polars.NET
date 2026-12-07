@@ -1,0 +1,100 @@
+using Kaminari.Sazanami.Buffers;
+
+namespace Kaminari.Seseragi.Files.IO;
+
+/// <summary>
+/// Byte ranges of a source fetched in few reads: ranges whose gap is at most a given one share a read (which grows no
+/// larger than <see cref="Limit"/>; a single larger range is read alone), each read into a native buffer. The caller
+/// reads <see cref="Reads"/> (one after another, so a reader's requests stay in order), then finds each range's bytes
+/// in its read.
+/// </summary>
+internal sealed class CoalescedReads : IDisposable
+{
+    /// <summary>Ranges closer than this come in one read, by default.</summary>
+    public const long Gap = 1 << 20;
+
+    /// <summary>A read of several ranges grows no larger than this.</summary>
+    public const long Limit = 64L << 20;
+
+    private readonly List<(long Start, long Length, NativeByteBuffer Buffer)> _reads = [];
+    private readonly (int Read, long Offset, int Length)[] _ranges;
+    private readonly NativeBufferPool? _pool;
+
+    /// <summary>
+    /// Plans the reads of <paramref name="ranges"/> (in any order; each shorter than 2 GB), coalescing those at most
+    /// <paramref name="gap"/> apart; buffers come from <paramref name="pool"/> when given.
+    /// </summary>
+    public CoalescedReads(ReadOnlySpan<(long Start, long Length)> ranges, long gap = Gap, NativeBufferPool? pool = null)
+    {
+        _pool = pool;
+        _ranges = new (int, long, int)[ranges.Length];
+        long[] starts = new long[ranges.Length];
+        int[] order = new int[ranges.Length];
+        for (int i = 0; i < ranges.Length; i++)
+        {
+            if ((ulong)ranges[i].Length > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(ranges), $"A range of {ranges[i].Length} bytes cannot be read at once.");
+            starts[i] = ranges[i].Start;
+            order[i] = i;
+        }
+        Array.Sort(starts, order);
+        long readStart = 0, readEnd = -1;
+        int first = 0;
+        for (int k = 0; k < order.Length; k++)
+        {
+            var (start, length) = ranges[order[k]];
+            if (k > first && start - readEnd <= gap && Math.Max(readEnd, start + length) - readStart <= Limit) readEnd = Math.Max(readEnd, start + length);
+            else
+            {
+                Close(ranges, order, first, k);
+                (first, readStart, readEnd) = (k, start, start + length);
+            }
+        }
+        Close(ranges, order, first, order.Length);
+
+        void Close(ReadOnlySpan<(long Start, long Length)> ranges, int[] order, int from, int to)
+        {
+            if (from == to) return;
+            long length = readEnd - readStart;
+            NativeByteBuffer buffer;
+            if (pool is not null) buffer = pool.Rent(length);
+            else
+            {
+                buffer = new NativeByteBuffer(0, pooled: true);
+                buffer.EnsureCapacity(length);
+            }
+            _reads.Add((readStart, length, buffer));
+            for (int k = from; k < to; k++)
+            {
+                var (start, size) = ranges[order[k]];
+                _ranges[order[k]] = (_reads.Count - 1, start - readStart, (int)size);
+            }
+        }
+    }
+
+    /// <summary>The reads to make: where each starts, its length, and the buffer it goes into (from its start).</summary>
+    public IReadOnlyList<(long Start, long Length, NativeByteBuffer Buffer)> Reads => _reads;
+
+    /// <summary>The bytes of range <paramref name="range"/> (by its place among those given), once its read is made.</summary>
+    public ReadOnlyMemory<byte> Memory(int range)
+    {
+        var (read, offset, length) = _ranges[range];
+        return _reads[read].Buffer.Memory.Slice((int)offset, length);
+    }
+
+    /// <inheritdoc cref="Memory"/>
+    public ReadOnlySpan<byte> Span(int range)
+    {
+        var (read, offset, length) = _ranges[range];
+        return _reads[read].Buffer.Span.Slice((int)offset, length);
+    }
+
+    public void Dispose()
+    {
+        foreach (var (_, _, buffer) in _reads)
+        {
+            if (_pool is null) buffer.Release();
+            else _pool.Return(buffer);
+        }
+        _reads.Clear();
+    }
+}

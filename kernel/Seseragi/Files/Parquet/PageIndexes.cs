@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet.Encryption;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 
@@ -84,8 +85,6 @@ internal sealed class ChunkPageIndex
 /// </summary>
 internal sealed class PageIndexes(ParquetFile file)
 {
-    private const long CoalesceGap = 1 << 20;
-
     private readonly ConcurrentDictionary<(int Group, int Leaf), OffsetIndex?> _offsets = new();
     private readonly ConcurrentDictionary<(int Group, int Leaf), ColumnIndex?> _columns = new();
 
@@ -124,24 +123,16 @@ internal sealed class PageIndexes(ParquetFile file)
             else _columns.TryAdd(key, null);
         }
         if (wanted.Count == 0) return;
-        wanted.Sort((a, b) => a.Start.CompareTo(b.Start));
-        int i = 0;
-        while (i < wanted.Count)
+        // One read for indexes that lie close together (writers put them all near the footer).
+        using var reads = new CoalescedReads([.. wanted.Select(w => (w.Start, (long)w.Length))]);
+        foreach (var (start, length, buffer) in reads.Reads)
+            await ParquetFile.ReadExactlyAsync(file.Source, start, buffer.Memory[..(int)length], useAsync, ct).ConfigureAwait(false);
+        for (int i = 0; i < wanted.Count; i++)
         {
-            // One read for indexes that lie close together (writers put them all near the footer).
-            long start = wanted[i].Start, end = start + wanted[i].Length;
-            int j = i + 1;
-            while (j < wanted.Count && wanted[j].Start - end <= CoalesceGap && Math.Max(end, wanted[j].Start + wanted[j].Length) - start <= 64L << 20)
-                end = Math.Max(end, wanted[j].Start + wanted[j++].Length);
-            byte[] bytes = new byte[end - start];
-            await ParquetFile.ReadExactlyAsync(file.Source, start, bytes, useAsync, ct).ConfigureAwait(false);
-            for (; i < j; i++)
-            {
-                var (at, length, key, isOffset) = wanted[i];
-                ReadOnlySpan<byte> span = bytes.AsSpan((int)(at - start), length);
-                if (isOffset) _offsets.TryAdd(key, Parse(OffsetIndex.Parse, span, key, ParquetModule.OffsetIndex));
-                else _columns.TryAdd(key, Parse(ColumnIndex.Parse, span, key, ParquetModule.ColumnIndex));
-            }
+            var (_, _, key, isOffset) = wanted[i];
+            ReadOnlySpan<byte> span = reads.Span(i);
+            if (isOffset) _offsets.TryAdd(key, Parse(OffsetIndex.Parse, span, key, ParquetModule.OffsetIndex));
+            else _columns.TryAdd(key, Parse(ColumnIndex.Parse, span, key, ParquetModule.ColumnIndex));
         }
 
         (long Start, int Length)? Range(long? offset, int? length) =>

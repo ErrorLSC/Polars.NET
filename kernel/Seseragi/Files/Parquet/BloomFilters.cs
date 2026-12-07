@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.IO.Hashing;
 using Kaminari.Sazanami.Filters;
+using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet.Encryption;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 
@@ -13,7 +14,6 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// </summary>
 internal sealed class BloomFilters(ParquetFile file)
 {
-    private const long CoalesceGap = 1 << 20;
     private const int MaxBytes = 128 << 20;
     private const int HeaderGuess = 64; // a header takes about 15 bytes; writers that give no length are read in two steps
 
@@ -45,21 +45,14 @@ internal sealed class BloomFilters(ParquetFile file)
             else _filters.TryAdd(key, null);
         }
         if (wanted.Count == 0) return;
-        wanted.Sort((a, b) => a.Start.CompareTo(b.Start));
-        int i = 0;
-        while (i < wanted.Count)
+        // One read for filters that lie close together.
+        using var reads = new CoalescedReads([.. wanted.Select(w => (w.Start, (long)w.Length))]);
+        foreach (var (start, length, buffer) in reads.Reads)
+            await ParquetFile.ReadExactlyAsync(file.Source, start, buffer.Memory[..(int)length], useAsync, ct).ConfigureAwait(false);
+        for (int i = 0; i < wanted.Count; i++)
         {
-            long start = wanted[i].Start, end = start + wanted[i].Length;
-            int j = i + 1;
-            while (j < wanted.Count && wanted[j].Start - end <= CoalesceGap && Math.Max(end, wanted[j].Start + wanted[j].Length) - start <= 64L << 20)
-                end = Math.Max(end, wanted[j].Start + wanted[j++].Length);
-            byte[] bytes = new byte[end - start];
-            await ParquetFile.ReadExactlyAsync(file.Source, start, bytes, useAsync, ct).ConfigureAwait(false);
-            for (; i < j; i++)
-            {
-                var (at, length, key) = wanted[i];
-                _filters.TryAdd(key, await LoadAsync(key, bytes.AsMemory((int)(at - start), length), at, useAsync, ct).ConfigureAwait(false));
-            }
+            var (at, _, key) = wanted[i];
+            _filters.TryAdd(key, await LoadAsync(key, reads.Memory(i), at, useAsync, ct).ConfigureAwait(false));
         }
     }
 

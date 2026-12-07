@@ -28,12 +28,6 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// </summary>
 public sealed class ParquetReader : IDisposable, IAsyncDisposable
 {
-    /// <summary>Column chunks closer than this are fetched in one read.</summary>
-    private const long CoalesceGap = 1 << 20;
-
-    /// <summary>A coalesced read grows no larger than this (a single bigger chunk is read alone).</summary>
-    private const long CoalesceLimit = 64L << 20;
-
     private readonly ParquetFile _file;
     private readonly ParquetReadOptions _options;
     private readonly ColumnMapping[] _columns;
@@ -1681,13 +1675,13 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
 
     internal sealed class RowGroupChunks : IDisposable
     {
-        private readonly List<(long Start, long Length, NativeByteBuffer Buffer)> _reads = [];
-        private readonly (long Start, int Read, long Offset, int Length)[][] _pieces; // per leaf: its pieces and where they were read
+        private readonly CoalescedReads _reads;
+        private readonly int[][] _pieces; // per leaf: its pieces' places among the ranges read
+        private readonly (long Start, long Length)[] _ranges;
         private readonly bool[] _whole;
-        private readonly NativeBufferPool? _pool;
 
         public RowGroupChunks((long Start, long Length)[] ranges, NativeBufferPool? pool = null)
-            : this([.. ranges.Select(r => ((long Start, long Length)[])[r])], [.. ranges.Select(_ => true)], CoalesceGap, pool)
+            : this([.. ranges.Select(r => ((long Start, long Length)[])[r])], [.. ranges.Select(_ => true)], CoalescedReads.Gap, pool)
         {
         }
 
@@ -1697,69 +1691,29 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         /// </summary>
         public RowGroupChunks((long Start, long Length)[][] pieces, bool[] whole, long gap, NativeBufferPool? pool = null)
         {
-            _pool = pool;
-            _pieces = [.. pieces.Select(p => new (long, int, long, int)[p.Length])];
             _whole = whole;
-            (int Leaf, int Piece, long Start, long Length)[] all = [.. pieces.SelectMany((p, l) => p.Select((r, i) => (l, i, r.Start, r.Length)))];
-            System.Array.Sort(all, (a, b) => a.Start.CompareTo(b.Start));
-            long readStart = 0, readEnd = -1;
-            List<(int Leaf, int Piece, long Start, long Length)> members = [];
-            foreach (var piece in all)
+            _ranges = [.. pieces.SelectMany(p => p)];
+            _pieces = new int[pieces.Length][];
+            for (int l = 0, at = 0; l < pieces.Length; l++)
             {
-                var (_, _, start, length) = piece;
-                if (members.Count > 0 && start - readEnd <= gap && Math.Max(readEnd, start + length) - readStart <= CoalesceLimit)
-                    readEnd = Math.Max(readEnd, start + length);
-                else
-                {
-                    Close();
-                    readStart = start;
-                    readEnd = start + length;
-                }
-                members.Add(piece);
+                _pieces[l] = [.. Enumerable.Range(at, pieces[l].Length)];
+                at += pieces[l].Length;
             }
-            Close();
-
-            void Close()
-            {
-                if (members.Count == 0) return;
-                long length = readEnd - readStart;
-                NativeByteBuffer buffer;
-                if (pool is not null) buffer = pool.Rent(length);
-                else
-                {
-                    buffer = new NativeByteBuffer(0, pooled: true);
-                    buffer.EnsureCapacity(length);
-                }
-                _reads.Add((readStart, length, buffer));
-                foreach (var (leaf, index, start, size) in members) _pieces[leaf][index] = (start, _reads.Count - 1, start - readStart, (int)size);
-                members.Clear();
-            }
+            _reads = new CoalescedReads(_ranges, gap, pool);
         }
 
-        public IReadOnlyList<(long Start, long Length, NativeByteBuffer Buffer)> Reads => _reads;
+        public IReadOnlyList<(long Start, long Length, NativeByteBuffer Buffer)> Reads => _reads.Reads;
 
         /// <summary>Whether the leaf's chunk was fetched whole (one piece).</summary>
         public bool IsWhole(int leaf) => _whole[leaf];
 
-        public ReadOnlyMemory<byte> Chunk(int leaf)
-        {
-            var (_, read, offset, length) = _pieces[leaf][0];
-            return _reads[read].Buffer.Memory.Slice((int)offset, length);
-        }
+        public ReadOnlyMemory<byte> Chunk(int leaf) => _reads.Memory(_pieces[leaf][0]);
 
         /// <summary>The leaf's pieces, each at its offset in the chunk starting at <paramref name="chunkStart"/>.</summary>
         public (long Start, ReadOnlyMemory<byte> Bytes)[] Pieces(int leaf, long chunkStart) =>
-            [.. _pieces[leaf].Select(p => (p.Start - chunkStart, _reads[p.Read].Buffer.Memory.Slice((int)p.Offset, p.Length)))];
+            [.. _pieces[leaf].Select(p => (_ranges[p].Start - chunkStart, _reads.Memory(p)))];
 
-        public void Dispose()
-        {
-            foreach (var (_, _, buffer) in _reads)
-            {
-                if (_pool is null) buffer.Release();
-                else _pool.Return(buffer);
-            }
-            _reads.Clear();
-        }
+        public void Dispose() => _reads.Dispose();
     }
 
     // ---- driven by a dataset ---------------------------------------------------------------------------------------
