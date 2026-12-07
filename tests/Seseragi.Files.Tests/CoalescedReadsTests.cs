@@ -30,8 +30,8 @@ public class CoalescedReadsTests
     public void A_read_grows_no_larger_than_the_limit()
     {
         long limit = CoalescedReads.Limit;
-        Assert.Equal([(0L, limit)], Reads(CoalescedReads.Gap, (0, limit - 10), (limit - 10, 10)));
-        Assert.Equal([(0L, limit - 10), (limit - 10, 11L)], Reads(CoalescedReads.Gap, (0, limit - 10), (limit - 10, 11)));
+        Assert.Equal([(0L, limit)], Reads(CoalescedReads.RemoteGap, (0, limit - 10), (limit - 10, 10)));
+        Assert.Equal([(0L, limit - 10), (limit - 10, 11L)], Reads(CoalescedReads.RemoteGap, (0, limit - 10), (limit - 10, 11)));
     }
 
     [Fact]
@@ -56,10 +56,67 @@ public class CoalescedReadsTests
     public void An_empty_range_needs_no_read()
     {
         Assert.Equal([(0L, 10L), (100L, 5L)], Reads(0, (50, 0), (0, 10), (100, 5), (10, 0)));
-        Assert.Empty(Reads(CoalescedReads.Gap, (7, 0)));
+        Assert.Empty(Reads(CoalescedReads.RemoteGap, (7, 0)));
         using var reads = new CoalescedReads([(0, 4), (500, 0)], 0);
         Assert.Equal(0, reads.Span(1).Length);
         Assert.Equal(0, reads.Memory(1).Length);
         Assert.Equal(4, reads.Span(0).Length);
+    }
+
+    [Fact]
+    public void The_gap_follows_the_source()
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllBytes(path, new byte[64]);
+            using var file = new RandomAccessSource(new FileStream(path, FileMode.Open, FileAccess.Read), leaveOpen: false, copy: null);
+            Assert.Equal(CoalescedReads.LocalGap, CoalescedReads.GapFor(file));
+            Assert.Equal(CoalescedReads.LocalGap, CoalescedReads.GapFor(new RandomAccessSlice(file, 10)));
+            Assert.Equal(CoalescedReads.LocalGap, CoalescedReads.GapFor(new MemoryRandomAccess(new byte[64])));
+            Assert.Equal(CoalescedReads.LocalGap, CoalescedReads.GapFor(new RandomAccessSource(new MemoryStream(new byte[64]), leaveOpen: false, copy: null)));
+            // A stream neither a file nor memory is read under a gate; a source of no kind this library knows (a store's object).
+            using var other = new RandomAccessSource(new BufferedStream(new MemoryStream(new byte[64])), leaveOpen: false, copy: null);
+            Assert.Equal(CoalescedReads.RemoteGap, CoalescedReads.GapFor(other));
+            Assert.Equal(CoalescedReads.RemoteGap, CoalescedReads.GapFor(new RandomAccessSlice(other, 10)));
+            Assert.Equal(CoalescedReads.RemoteGap, CoalescedReads.GapFor(new Orc.OrcRowGroupTests.Counting(new byte[64])));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    /// <summary>A file in memory read as a local file is (small reads cheap), counting its reads.</summary>
+    internal sealed class LocalCounting(byte[] bytes) : IRandomAccess, ILocalSource
+    {
+        public long Calls;
+
+        public long Length => bytes.Length;
+
+        public int ReadAt(long offset, Span<byte> destination)
+        {
+            int n = (int)Math.Min(destination.Length, bytes.Length - offset);
+            bytes.AsSpan((int)offset, n).CopyTo(destination);
+            Interlocked.Increment(ref Calls);
+            return n;
+        }
+
+        public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(ReadAt(offset, destination.Span));
+
+        public bool TryGetMemory(out ReadOnlyMemory<byte> memory)
+        {
+            memory = default;
+            return false;
+        }
+
+        public bool SmallReadsAreCheap => true;
+
+        public Kaminari.Sazanami.Buffers.MappedFile? Map(out long start)
+        {
+            start = 0;
+            return null;
+        }
     }
 }

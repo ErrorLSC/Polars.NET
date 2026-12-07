@@ -3,15 +3,22 @@ using Kaminari.Sazanami.Buffers;
 namespace Kaminari.Seseragi.Files.IO;
 
 /// <summary>
-/// Byte ranges of a source fetched in few reads: ranges whose gap is at most a given one share a read (which grows no
-/// larger than <see cref="Limit"/>; a single larger range is read alone), each read into a native buffer. The caller
-/// reads <see cref="Reads"/> (one after another, so a reader's requests stay in order), then finds each range's bytes
-/// in its read.
+/// Byte ranges of a source fetched in few reads: ranges whose gap is at most a given one (<see cref="GapFor"/> the
+/// source) share a read (which grows no larger than <see cref="Limit"/>; a single larger range is read alone), each
+/// read into a native buffer. The caller reads <see cref="Reads"/> (one after another, so a reader's requests stay in
+/// order), then finds each range's bytes in its read.
 /// </summary>
 internal sealed class CoalescedReads : IDisposable
 {
-    /// <summary>Ranges closer than this come in one read, by default.</summary>
-    public const long Gap = 1 << 20;
+    /// <summary>
+    /// The gap for a local file or memory: a read costs little more than its bytes, so a gap is worth bridging only
+    /// when it is small (in our measurements up to 128 KiB the bytes read stay within about 1 % of reading each range
+    /// alone, while the reads drop by a fifth or more).
+    /// </summary>
+    public const long LocalGap = 128 << 10;
+
+    /// <summary>The gap for other sources (objects in a store: each read is a request, whose latency a megabyte of bytes costs about).</summary>
+    public const long RemoteGap = 1 << 20;
 
     /// <summary>A read of several ranges grows no larger than this.</summary>
     public const long Limit = 64L << 20;
@@ -20,11 +27,14 @@ internal sealed class CoalescedReads : IDisposable
     private readonly (int Read, long Offset, int Length)[] _ranges;
     private readonly NativeBufferPool? _pool;
 
+    /// <summary>The gap that suits <paramref name="source"/>: <see cref="LocalGap"/> where small reads are cheap, else <see cref="RemoteGap"/>.</summary>
+    public static long GapFor(IRandomAccess source) => source is ILocalSource { SmallReadsAreCheap: true } ? LocalGap : RemoteGap;
+
     /// <summary>
     /// Plans the reads of <paramref name="ranges"/> (in any order; each shorter than 2 GB), coalescing those at most
     /// <paramref name="gap"/> apart (an empty range needs no read); buffers come from <paramref name="pool"/> when given.
     /// </summary>
-    public CoalescedReads(ReadOnlySpan<(long Start, long Length)> ranges, long gap = Gap, NativeBufferPool? pool = null)
+    public CoalescedReads(ReadOnlySpan<(long Start, long Length)> ranges, long gap, NativeBufferPool? pool = null)
     {
         _pool = pool;
         _ranges = new (int, long, int)[ranges.Length];

@@ -1,5 +1,6 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Orc;
 using Xunit.Abstractions;
 using static Seseragi.Files.Tests.TestBatches;
@@ -514,5 +515,45 @@ public sealed class OrcSeekTests(ITestOutputHelper output)
         output.WriteLine($"all groups {whole} bytes, one group {one} (front to back {oneFrontToBack})");
         Assert.True(one * 3 < whole, $"{one} bytes for one group of 73, {whole} for all");
         Assert.True(oneFrontToBack >= whole, $"{oneFrontToBack} front to back, {whole} for all");
+    }
+
+    [Fact]
+    public void Pieces_are_coalesced_across_the_gap_their_source_suits()
+    {
+        // Groups of 1000 strings of 100 bytes (100 KB each), every 4th kept: the 300 KB between them is bridged at the
+        // remote gap (1 MiB), not at the local one (128 KiB).
+        var random = new Random(5);
+        string[] values = [.. Enumerable.Range(0, 20_000).Select(_ => string.Concat(Enumerable.Range(0, 100).Select(_ => (char)('a' + random.Next(26)))))];
+        using RecordBatch data = Batch(("s", Strings(values), false));
+        byte[] bytes = OrcWriterTests.Write("seek_gap", new OrcWriteOptions { Compression = OrcCompression.None, RowIndexStride = 1000 }, data).Bytes;
+        long Requests(IRandomAccess source, Func<long> calls, long? gap)
+        {
+            using OrcFile file = OrcFile.Open(source);
+            long open = calls();
+            using OrcReader reader = file.OpenReader(new OrcReadOptions { KeepGroups = static (_, n) => [.. Enumerable.Range(0, n).Select(static g => g % 4 == 0)], FetchGap = gap });
+            long rows = 0;
+            foreach (RecordBatch batch in reader.ReadBatches())
+            {
+                rows += batch.Length;
+                batch.Dispose();
+            }
+            Assert.Equal(5000, rows);
+            return calls() - open;
+        }
+        long Remote(long? gap)
+        {
+            var source = new OrcRowGroupTests.Counting(bytes);
+            return Requests(source, () => source.Calls, gap);
+        }
+        long Local(long? gap)
+        {
+            var source = new CoalescedReadsTests.LocalCounting(bytes);
+            return Requests(source, () => source.Calls, gap);
+        }
+        long local = Local(null), remote = Remote(null);
+        output.WriteLine($"requests: local {local}, remote {remote}");
+        Assert.True(local > remote, $"{local} requests from a local source, {remote} from a remote one");
+        Assert.Equal(Remote(CoalescedReads.LocalGap), local);
+        Assert.Equal(Local(CoalescedReads.RemoteGap), remote);
     }
 }

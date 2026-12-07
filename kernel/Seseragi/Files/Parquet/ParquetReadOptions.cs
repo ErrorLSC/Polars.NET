@@ -162,9 +162,10 @@ public sealed record ParquetReadOptions
 
     /// <summary>
     /// Fetched pieces of column chunks closer than this come in one read (the bytes between are read and unused): on
-    /// an object store each read is a request. Tests set 0 to see that skipped pages are never requested.
+    /// an object store each read is a request. Null: as the source suits (<see cref="IO.CoalescedReads.GapFor"/>).
+    /// Tests set 0 to see that skipped pages are never requested.
     /// </summary>
-    internal long FetchGap { get; init; } = 1 << 20;
+    internal long? FetchGap { get; init; }
 
     /// <summary>How the rows a filter keeps are read (<see cref="FilterRows"/>; tests force each way).</summary>
     internal LateMaterialization LateMaterialization { get; init; }

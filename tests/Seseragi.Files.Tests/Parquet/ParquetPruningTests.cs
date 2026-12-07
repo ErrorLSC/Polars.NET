@@ -499,6 +499,49 @@ public class ParquetPruningTests
         }
     }
 
+    [Fact]
+    public void PagesFetched_AreCoalescedAcrossTheGapTheirSourceSuits()
+    {
+        // Pages of 1000 strings of 100 bytes (100 KB each), every 4th kept: the 300 KB between them is bridged at the
+        // remote gap (1 MiB), not at the local one (128 KiB).
+        var random = new Random(5);
+        string[] values = [.. Enumerable.Range(0, 20_000).Select(_ => string.Concat(Enumerable.Range(0, 100).Select(_ => (char)('a' + random.Next(26)))))];
+        using RecordBatch data = TestBatches.Batch(("s", TestBatches.Strings(values), false));
+        byte[] bytes;
+        using (var stream = new MemoryStream())
+        {
+            using (var writer = ParquetWriter.Create(stream, data.Schema, new ParquetWriteOptions { Compression = Kaminari.Seseragi.Files.NoCompression.Instance, Dictionary = false, DataPageRows = 1000 }))
+            {
+                writer.Write(data);
+                writer.Complete();
+            }
+            bytes = stream.ToArray();
+        }
+        RowRanges kept = RowRanges.Of([.. Enumerable.Range(0, 5).Select(static i => (i * 4000L, 1000L))]);
+        long Requests(IRandomAccess source, Func<long> calls, long? gap)
+        {
+            using var file = ParquetFile.Open(source);
+            using var reader = file.OpenReader(new ParquetReadOptions { Rows = kept, Reading = ChunkReading.Fetch, FetchGap = gap, MaxDegreeOfParallelism = 1 });
+            long before = calls();
+            Assert.Equal(5000, reader.ReadBatches().Sum(static b => { using (b) return (long)b.Length; }));
+            return calls() - before;
+        }
+        long Remote(long? gap)
+        {
+            var source = new RecordingSource(bytes);
+            return Requests(source, () => source.Reads.Count, gap);
+        }
+        long Local(long? gap)
+        {
+            var source = new CoalescedReadsTests.LocalCounting(bytes);
+            return Requests(source, () => source.Calls, gap);
+        }
+        long local = Local(null), remote = Remote(null);
+        Assert.True(local > remote, $"{local} requests from a local source, {remote} from a remote one");
+        Assert.Equal(Remote(CoalescedReads.LocalGap), local);
+        Assert.Equal(Local(CoalescedReads.RemoteGap), remote);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

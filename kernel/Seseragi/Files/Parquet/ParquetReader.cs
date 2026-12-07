@@ -1586,7 +1586,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             pieces[l] = index is null ? [at[l]] : Pieces(index, at[l], Needed(index, rows!));
             whole[l] = index is null;
         }
-        var chunks = new RowGroupChunks(pieces, whole, _options.FetchGap, _buffers);
+        var chunks = new RowGroupChunks(pieces, whole, _options.FetchGap ?? CoalescedReads.GapFor(_file.Source), _buffers);
         try
         {
             RequestGate? gate = _shared?.Requests; // blocking too: entered once this unit runs
@@ -1679,11 +1679,6 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         private readonly int[][] _pieces; // per leaf: its pieces' places among the ranges read
         private readonly (long Start, long Length)[] _ranges;
         private readonly bool[] _whole;
-
-        public RowGroupChunks((long Start, long Length)[] ranges, NativeBufferPool? pool = null)
-            : this([.. ranges.Select(r => ((long Start, long Length)[])[r])], [.. ranges.Select(_ => true)], CoalescedReads.Gap, pool)
-        {
-        }
 
         /// <summary>
         /// Reads per leaf <paramref name="pieces"/> of its chunk (<paramref name="whole"/>: the whole chunk, in one piece),

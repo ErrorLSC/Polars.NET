@@ -88,7 +88,7 @@ public sealed class OrcRowGroupTests
     /// <summary>Counts the bytes read from a file in memory.</summary>
     internal sealed class Counting(byte[] bytes) : IRandomAccess
     {
-        public long Read;
+        public long Read, Calls;
 
         public long Length => bytes.Length;
 
@@ -96,7 +96,8 @@ public sealed class OrcRowGroupTests
         {
             int n = (int)Math.Min(destination.Length, bytes.Length - offset);
             bytes.AsSpan((int)offset, n).CopyTo(destination);
-            Read += n;
+            Interlocked.Add(ref Read, n); // parts of a long read come from several threads
+            Interlocked.Increment(ref Calls);
             return n;
         }
 
