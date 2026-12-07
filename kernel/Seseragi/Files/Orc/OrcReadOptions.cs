@@ -89,11 +89,8 @@ public sealed record OrcReadOptions
     /// </summary>
     internal bool SeekRowGroups { get; init; } = true;
 
-    /// <summary>
-    /// The pieces of a stripe's streams closer than this are fetched in one read; null: as the source suits
-    /// (<see cref="IO.CoalescedReads.GapFor"/>). Tests set 0: each run's own.
-    /// </summary>
-    internal long? FetchGap { get; init; }
+    /// <summary>The pieces of a stripe's streams closer than this are fetched in one read (tests: 0, each run's own).</summary>
+    internal long FetchGap { get; init; } = IO.CoalescedReads.Gap;
 
     /// <summary>
     /// Tests: the row groups of a stripe to keep (by stripe and number of groups; false: ruled out), in place of those

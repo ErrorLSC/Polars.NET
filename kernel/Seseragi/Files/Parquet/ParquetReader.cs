@@ -1586,7 +1586,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             pieces[l] = index is null ? [at[l]] : Pieces(index, at[l], Needed(index, rows!));
             whole[l] = index is null;
         }
-        var chunks = new RowGroupChunks(pieces, whole, _options.FetchGap ?? CoalescedReads.GapFor(_file.Source), _buffers);
+        var chunks = new RowGroupChunks(pieces, whole, _options.FetchGap, _buffers);
         try
         {
             // Each request holds a place of the dataset's gate while it runs (blocking too: entered once this unit runs).

@@ -237,13 +237,13 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// Reads <paramref name="pieces"/> of the streams of stripe <paramref name="index"/> (bytes from and to within a
-    /// stream; those at most <paramref name="gap"/> apart in one read, null: as the source suits; the reads made as
+    /// stream; those at most <paramref name="gap"/> apart in one read; the reads made as
     /// <see cref="CoalescedReads.ReadAsync"/> makes them, holding places of <paramref name="gate"/> by
     /// <paramref name="order"/>), the stripe delivering the row groups <paramref name="groups"/> holds (null: every row) and decoding them as <paramref name="runs"/> from the
     /// positions <paramref name="seek"/> gives (which it then owns; let go when the read fails).
     /// </summary>
     internal async ValueTask<OrcStripe> ReadPiecesAsync(int index, OrcStripeFooter footer, (int Column, OrcStreamKind Kind, long From, long To)[] pieces, RowRanges? groups,
-        OrcSeekIndex? seek, OrcRun[]? runs, bool useAsync, CancellationToken ct, long? gap = null, RequestGate? gate = null, long order = 0)
+        OrcSeekIndex? seek, OrcRun[]? runs, bool useAsync, CancellationToken ct, long gap = CoalescedReads.Gap, RequestGate? gate = null, long order = 0)
     {
         OrcStripeInfo info = Footer.Stripes[index];
         CoalescedReads? reads = null;
@@ -257,7 +257,7 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
                 var (column, kind, from, to) = pieces[i];
                 ranges[i] = (starts[(column, kind)] + from, to - from);
             }
-            reads = new CoalescedReads(ranges, gap ?? CoalescedReads.GapFor(Source));
+            reads = new CoalescedReads(ranges, gap);
             await reads.ReadAsync(Source, EndedEarly, gate, order, useAsync, ct).ConfigureAwait(false);
             return new OrcStripe(index, info, footer, reads, pieces, OrcSchema.Types, PostScript.Compression, CompressionBlockSize, groups, seek, runs);
         }

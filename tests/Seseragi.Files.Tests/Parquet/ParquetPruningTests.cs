@@ -500,10 +500,10 @@ public class ParquetPruningTests
     }
 
     [Fact]
-    public void PagesFetched_AreCoalescedAcrossTheGapTheirSourceSuits()
+    public void PagesFetched_MoreThan128KiBApart_AreReadApart()
     {
-        // Pages of 1000 strings of 100 bytes (100 KB each), every 4th kept: the 300 KB between them is bridged at the
-        // remote gap (1 MiB), not at the local one (128 KiB).
+        // Pages of 1000 strings of 100 bytes (100 KB each), every 4th kept: the 300 KB between them is not bridged by
+        // default (128 KiB), is at 1 MiB; a local source and a remote one alike.
         var random = new Random(5);
         string[] values = [.. Enumerable.Range(0, 20_000).Select(_ => string.Concat(Enumerable.Range(0, 100).Select(_ => (char)('a' + random.Next(26)))))];
         using RecordBatch data = TestBatches.Batch(("s", TestBatches.Strings(values), false));
@@ -521,7 +521,8 @@ public class ParquetPruningTests
         long Requests(IRandomAccess source, Func<long> calls, long? gap)
         {
             using var file = ParquetFile.Open(source);
-            using var reader = file.OpenReader(new ParquetReadOptions { Rows = kept, Reading = ChunkReading.Fetch, FetchGap = gap, MaxDegreeOfParallelism = 1 });
+            var options = new ParquetReadOptions { Rows = kept, Reading = ChunkReading.Fetch, MaxDegreeOfParallelism = 1 };
+            using var reader = file.OpenReader(gap is { } given ? options with { FetchGap = given } : options);
             long before = calls();
             Assert.Equal(5000, reader.ReadBatches().Sum(static b => { using (b) return (long)b.Length; }));
             return calls() - before;
@@ -536,10 +537,10 @@ public class ParquetPruningTests
             var source = new CoalescedReadsTests.LocalCounting(bytes);
             return Requests(source, () => source.Calls, gap);
         }
-        long local = Local(null), remote = Remote(null);
-        Assert.True(local > remote, $"{local} requests from a local source, {remote} from a remote one");
-        Assert.Equal(Remote(CoalescedReads.LocalGap), local);
-        Assert.Equal(Local(CoalescedReads.RemoteGap), remote);
+        long remote = Remote(null), wide = Remote(1 << 20);
+        Assert.True(remote > wide, $"{remote} requests by default, {wide} at 1 MiB");
+        Assert.Equal(Remote(128 << 10), remote);
+        Assert.Equal(remote, Local(null));
     }
 
     [Theory]

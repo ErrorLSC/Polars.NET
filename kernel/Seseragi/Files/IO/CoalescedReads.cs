@@ -5,30 +5,28 @@ using Kaminari.Sazanami.Network;
 namespace Kaminari.Seseragi.Files.IO;
 
 /// <summary>
-/// Byte ranges of a source fetched in few reads: ranges whose gap is at most a given one (<see cref="GapFor"/> the
-/// source) share a read (which grows no larger than <see cref="Limit"/>; a single larger range is read alone), each
+/// Byte ranges of a source fetched in few reads: ranges whose gap is at most a given one (<see cref="Gap"/> by
+/// default) share a read (which grows no larger than <see cref="Limit"/>; a single larger range is read alone), each
 /// read into a native buffer. <see cref="ReadAsync"/> makes the reads as the source suits, then each range's bytes are
 /// found in its read.
 /// </summary>
 internal sealed class CoalescedReads : IDisposable
 {
     /// <summary>
-    /// The gap for a local file or memory: a read costs little more than its bytes, so a gap is worth bridging only
-    /// when it is small (in our measurements up to 128 KiB the bytes read stay within about 1 % of reading each range
-    /// alone, while the reads drop by a fifth or more).
+    /// Ranges at most this far apart come in one read, from any source. In our measurements the bytes read stay within
+    /// about 1 % of reading each range alone (6 % at worst), the reads drop by a fifth or more; and from stores, whose
+    /// reads of one fetch go side by side, it beat gaps of 256 KiB to 1 MiB (Azure, GCS, AWS; one file or a dataset:
+    /// selective ORC and Parquet reads 20 % to 2 times faster than at 1 MiB, with fewer bytes).
     /// </summary>
-    public const long LocalGap = 128 << 10;
-
-    /// <summary>The gap for other sources (objects in a store: each read is a request, whose latency a megabyte of bytes costs about).</summary>
-    public const long RemoteGap = 1 << 20;
+    public const long Gap = 128 << 10;
 
     /// <summary>A read of several ranges grows no larger than this.</summary>
     public const long Limit = 64L << 20;
 
     /// <summary>
     /// From a source that is not local, a read longer than this is cut into parts of about this size (at most), read
-    /// side by side when read asynchronously: one stream of a store's object is slow, and its latency is paid once for
-    /// the parts.
+    /// side by side when read asynchronously (a read of 55 MB in 8 parts: Azure 35 % faster, GCS 14 % slower, AWS
+    /// within its noise).
     /// </summary>
     public const int PartBytes = 8 << 20;
 
@@ -39,14 +37,11 @@ internal sealed class CoalescedReads : IDisposable
     private readonly (int Read, long Offset, int Length)[] _ranges;
     private readonly NativeBufferPool? _pool;
 
-    /// <summary>The gap that suits <paramref name="source"/>: <see cref="LocalGap"/> where small reads are cheap, else <see cref="RemoteGap"/>.</summary>
-    public static long GapFor(IRandomAccess source) => source is ILocalSource { SmallReadsAreCheap: true } ? LocalGap : RemoteGap;
-
     /// <summary>
     /// Plans the reads of <paramref name="ranges"/> (in any order; each shorter than 2 GB), coalescing those at most
     /// <paramref name="gap"/> apart (an empty range needs no read); buffers come from <paramref name="pool"/> when given.
     /// </summary>
-    public CoalescedReads(ReadOnlySpan<(long Start, long Length)> ranges, long gap, NativeBufferPool? pool = null)
+    public CoalescedReads(ReadOnlySpan<(long Start, long Length)> ranges, long gap = Gap, NativeBufferPool? pool = null)
     {
         _pool = pool;
         _ranges = new (int, long, int)[ranges.Length];

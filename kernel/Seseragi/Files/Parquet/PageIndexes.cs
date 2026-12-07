@@ -125,7 +125,7 @@ internal sealed class PageIndexes(ParquetFile file)
         if (wanted.Count == 0) return;
         // One read for indexes that lie close together (writers put them all near the footer); small, and read while
         // planning (under the dataset's place for it): whole, one after another.
-        using var reads = new CoalescedReads([.. wanted.Select(w => (w.Start, (long)w.Length))], CoalescedReads.GapFor(file.Source));
+        using var reads = new CoalescedReads([.. wanted.Select(w => (w.Start, (long)w.Length))]);
         await reads.ReadAsync(file.Source, ParquetFile.EndedEarly, null, 0, useAsync, ct, parallel: 1).ConfigureAwait(false);
         for (int i = 0; i < wanted.Count; i++)
         {

@@ -518,10 +518,10 @@ public sealed class OrcSeekTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void Pieces_are_coalesced_across_the_gap_their_source_suits()
+    public void Pieces_more_than_128_KiB_apart_are_read_apart()
     {
-        // Groups of 1000 strings of 100 bytes (100 KB each), every 4th kept: the 300 KB between them is bridged at the
-        // remote gap (1 MiB), not at the local one (128 KiB).
+        // Groups of 1000 strings of 100 bytes (100 KB each), every 4th kept: the 300 KB between them is not bridged by
+        // default (128 KiB), is at 1 MiB; a local source and a remote one alike.
         var random = new Random(5);
         string[] values = [.. Enumerable.Range(0, 20_000).Select(_ => string.Concat(Enumerable.Range(0, 100).Select(_ => (char)('a' + random.Next(26)))))];
         using RecordBatch data = Batch(("s", Strings(values), false));
@@ -530,7 +530,8 @@ public sealed class OrcSeekTests(ITestOutputHelper output)
         {
             using OrcFile file = OrcFile.Open(source);
             long open = calls();
-            using OrcReader reader = file.OpenReader(new OrcReadOptions { KeepGroups = static (_, n) => [.. Enumerable.Range(0, n).Select(static g => g % 4 == 0)], FetchGap = gap });
+            var options = new OrcReadOptions { KeepGroups = static (_, n) => [.. Enumerable.Range(0, n).Select(static g => g % 4 == 0)] };
+            using OrcReader reader = file.OpenReader(gap is { } given ? options with { FetchGap = given } : options);
             long rows = 0;
             foreach (RecordBatch batch in reader.ReadBatches())
             {
@@ -550,10 +551,10 @@ public sealed class OrcSeekTests(ITestOutputHelper output)
             var source = new CoalescedReadsTests.LocalCounting(bytes);
             return Requests(source, () => source.Calls, gap);
         }
-        long local = Local(null), remote = Remote(null);
-        output.WriteLine($"requests: local {local}, remote {remote}");
-        Assert.True(local > remote, $"{local} requests from a local source, {remote} from a remote one");
-        Assert.Equal(Remote(CoalescedReads.LocalGap), local);
-        Assert.Equal(Local(CoalescedReads.RemoteGap), remote);
+        long remote = Remote(null), wide = Remote(1 << 20);
+        output.WriteLine($"requests: {remote} by default, {wide} at 1 MiB");
+        Assert.True(remote > wide, $"{remote} requests by default, {wide} at 1 MiB");
+        Assert.Equal(Remote(128 << 10), remote);
+        Assert.Equal(remote, Local(null));
     }
 }
