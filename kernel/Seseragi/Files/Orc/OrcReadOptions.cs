@@ -14,13 +14,15 @@ public sealed record OrcReadOptions
 
     /// <summary>
     /// The most rows to read, in order: the rows delivered (with <see cref="FilterRows"/>, after filtering; with a
-    /// <see cref="Filter"/>, of the stripes its statistics do not rule out); null reads them all.
+    /// <see cref="Filter"/>, of the stripes and row groups its statistics do not rule out); null reads them all.
     /// </summary>
     public long? MaxRows { get; init; }
 
     /// <summary>
-    /// A row filter in the query compiler's IR: stripes whose statistics show that no row can pass it are not read
-    /// (what the statistics cannot decide keeps the stripe), and with <see cref="FilterRows"/> the rows are filtered.
+    /// A row filter in the query compiler's IR: stripes whose statistics show that no row can pass it are not read, nor
+    /// the row groups of a stripe whose row index (its groups' statistics) or Bloom filters show it (a stripe's index
+    /// streams of the filter's columns are read first, its data only when a group is left); what the statistics cannot
+    /// decide is kept. With <see cref="FilterRows"/> the rows are filtered; without, the rows of the stripes and groups left are delivered.
     /// Columns are the top-level names, struct fields are reached with <c>StructFieldByName</c>; the semantics are the
     /// IR's (Kleene logic, NaN greater than every number).
     /// </summary>
@@ -74,6 +76,12 @@ public sealed record OrcReadOptions
     /// Stripes holding none of them are not read.
     /// </summary>
     internal Sazanami.Rows.RowRanges? Rows { get; init; }
+
+    /// <summary>
+    /// Whether, with a <see cref="Filter"/>, the row groups of a stripe its row index and Bloom filters rule out are left
+    /// out (on by default; off only to compare against, in tests).
+    /// </summary>
+    internal bool PruneRowGroups { get; init; } = true;
 
     internal void Validate()
     {

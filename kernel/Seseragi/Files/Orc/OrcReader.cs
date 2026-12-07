@@ -36,6 +36,11 @@ public sealed class OrcReader : IDisposable
     private readonly RowFilter? _filter;
     private readonly OrcStripePruning? _pruning;
     private bool[]? _ruledOut; // the stripes the filter's statistics rule out (once pruned)
+    private readonly bool[]? _indexed; // by ORC column, those whose row indexes rule on a stripe's row groups (null: none do)
+    private readonly bool[]? _bloomed; // by ORC column, those whose Bloom filters do (none when the file's are not taken)
+    private readonly bool _blooms; // whether the file's Bloom filters are taken
+    private long _groupsPruned;
+    private int _stripesSkippedByGroups;
     private readonly RootColumn? _root;
     private readonly long[] _starts; // per stripe, the number of its first row in the file
     private readonly OrcDecoding _decoding = new();
@@ -62,6 +67,15 @@ public sealed class OrcReader : IDisposable
         }
         // The filter rules stripes out by their statistics (with FilterRows or not), over the file's columns as decoded.
         if (options.Filter is { } given) _pruning = OrcStripePruning.Create(file, [.. fields.Select((f, i) => (named.FieldsList[i], f, columns[i]))], given);
+        // Row groups by the row index (and Bloom filters) of the filter's columns, when the file has one.
+        if (_pruning is not null && options.PruneRowGroups && file.RowIndexStride > 0)
+        {
+            _indexed = new bool[schema.Types.Length];
+            foreach (int c in _pruning.Columns) _indexed[c] = true;
+            _blooms = OrcStripePruning.TrustsBlooms(file.Footer.Writer, file.Footer.SoftwareVersion);
+            _bloomed = new bool[schema.Types.Length];
+            if (_blooms) foreach (int c in _pruning.BloomColumns) _bloomed[c] = true;
+        }
         _starts = new long[file.StripeCount];
         for (int s = 1; s < _starts.Length; s++) _starts[s] = _starts[s - 1] + file.StripeRows(s - 1);
         var full = new Schema(fields, null);
@@ -150,6 +164,12 @@ public sealed class OrcReader : IDisposable
     /// <summary>The stripes the filter's statistics ruled out (for tests).</summary>
     internal int StripesPruned { get; private set; }
 
+    /// <summary>The row groups the filter's row indexes and Bloom filters ruled out in the stripes read so far (for tests).</summary>
+    internal long GroupsPruned => Interlocked.Read(ref _groupsPruned);
+
+    /// <summary>The stripes read so far whose every row group was ruled out: their data not read (for tests).</summary>
+    internal int StripesSkippedByGroups => Volatile.Read(ref _stripesSkippedByGroups);
+
     /// <summary>
     /// Rules out, once, the stripes whose statistics show that no row passes the filter: by the file's statistics
     /// first (all of them when the file holds none), then, when more than one stripe is left to read, by each stripe's
@@ -187,8 +207,39 @@ public sealed class OrcReader : IDisposable
         return Deliver(stripe, wanted, decoding, threads: null, parallel: false, ref sideBySide);
     }
 
-    /// <summary>Reads the bytes of stripe <paramref name="index"/> that the columns decoded need (the I/O of a stripe).</summary>
-    internal ValueTask<OrcStripe> FetchStripeAsync(int index, bool useAsync, CancellationToken ct) => _file.ReadStripeAsync(index, c => _needed[c], useAsync, ct);
+    /// <summary>
+    /// Reads the bytes of stripe <paramref name="index"/> that the columns decoded need (the I/O of a stripe): with a
+    /// row index to rule on its row groups, first the index streams of the filter's columns, then the data streams only
+    /// when a group is left (the stripe then delivers the groups left).
+    /// </summary>
+    internal async ValueTask<OrcStripe> FetchStripeAsync(int index, bool useAsync, CancellationToken ct)
+    {
+        OrcStripeFooter footer = await _file.ReadStripeFooterAsync(index, useAsync, ct).ConfigureAwait(false);
+        RowRanges? groups = _indexed is null ? null : await KeptGroupsAsync(index, footer, useAsync, ct).ConfigureAwait(false);
+        var range = groups is { IsEmpty: true } ? null : OrcStripe.Range(index, _file.Footer.Stripes[index], footer, _needed.Length, c => _needed[c]);
+        return await _file.ReadStreamsAsync(index, footer, range, groups, useAsync, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The rows of stripe <paramref name="index"/> in the row groups its row indexes and Bloom filters do not rule out
+    /// (see <see cref="OrcStripePruning.KeptGroups"/>); null: every row. Not read when they cannot tell more than the
+    /// stripe's statistics did (a single group, no Bloom filter), or lie outside the stripe's index.
+    /// </summary>
+    private async ValueTask<RowRanges?> KeptGroupsAsync(int index, OrcStripeFooter footer, bool useAsync, CancellationToken ct)
+    {
+        bool[] indexed = _indexed!, bloomed = _bloomed!;
+        OrcStripeInfo info = _file.Footer.Stripes[index];
+        long stride = _file.RowIndexStride;
+        bool blooms = footer.Streams.Any(s => s.Kind == OrcStreamKind.BloomFilterUtf8 && s.Length > 0 && (uint)s.Column < (uint)bloomed.Length && bloomed[s.Column]);
+        if ((long)info.Rows <= stride && !blooms) return null;
+        if (OrcStripe.IndexRange(index, info, footer, indexed.Length, c => indexed[c], c => bloomed[c]) is not var (start, end)
+            || end > (long)(info.Offset + info.IndexLength)) return null;
+        using OrcStripe read = await _file.ReadStreamsAsync(index, footer, (start, end), null, useAsync, ct).ConfigureAwait(false);
+        RowRanges? kept = _pruning!.KeptGroups(read, stride, _blooms, indexed.Length, out int ruledOut);
+        if (ruledOut > 0) Interlocked.Add(ref _groupsPruned, ruledOut);
+        if (kept is { IsEmpty: true }) Interlocked.Increment(ref _stripesSkippedByGroups);
+        return kept;
+    }
 
     /// <summary>
     /// The rows of a stripe read the reader delivers (see <see cref="ReadStripeAsync"/>; the decoding of a stripe): its
@@ -200,6 +251,7 @@ public sealed class OrcReader : IDisposable
     {
         long first = _starts[stripe.Index], stripeRows = _file.StripeRows(stripe.Index);
         RowRanges? selected = _options.Rows?.Slice(first, stripeRows);
+        if (stripe.Groups is { } groups) selected = selected?.Intersect(groups) ?? groups; // the row groups the filter's row index leaves
         if (stripeRows == 0 || selected is { IsEmpty: true }) return null;
         if (_filter is null && selected is not null) selected = selected.Take(wanted);
         // Decoded up to the last row selected; without a filter, no further than the rows still wanted.

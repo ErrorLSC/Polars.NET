@@ -29,6 +29,9 @@ internal ref struct ProtobufReader(ReadOnlySpan<byte> data)
     /// <summary>Whether the message has been read to its end.</summary>
     public readonly bool End => _position >= _data.Length;
 
+    /// <summary>The bytes of the message read so far (where a span <see cref="ReadBytes"/> gave ends, read just after it).</summary>
+    public readonly int Position => _position;
+
     /// <summary>
     /// Reads the next field's tag: its number and wire type; false at the end of the message.
     /// </summary>

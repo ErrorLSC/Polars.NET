@@ -1,4 +1,5 @@
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Rows;
 
 namespace Kaminari.Seseragi.Files.Orc;
 
@@ -15,11 +16,14 @@ internal sealed class OrcStripe : IDisposable
 
     /// <summary>
     /// Stripe <paramref name="index"/> of a file, at <paramref name="info"/>, with its <paramref name="footer"/>, and
-    /// <paramref name="bytes"/> of the file from <paramref name="bytesStart"/>: those of the streams to read at least.
+    /// <paramref name="bytes"/> of the file from <paramref name="bytesStart"/>: those of the streams to read at least;
+    /// of its rows only the row groups <paramref name="groups"/> holds are delivered (null: every row).
     /// </summary>
-    public OrcStripe(int index, OrcStripeInfo info, OrcStripeFooter footer, NativeByteBuffer bytes, long bytesStart, OrcType[] types, OrcCompression codec, int blockSize)
+    public OrcStripe(int index, OrcStripeInfo info, OrcStripeFooter footer, NativeByteBuffer bytes, long bytesStart, OrcType[] types, OrcCompression codec, int blockSize,
+        RowRanges? groups = null)
     {
         Index = index;
+        Groups = groups;
         Rows = (long)info.Rows;
         Footer = footer;
         Codec = codec;
@@ -61,6 +65,12 @@ internal sealed class OrcStripe : IDisposable
 
     public int BlockSize { get; }
 
+    /// <summary>
+    /// The rows of the stripe (numbered from its first) in the row groups the filter's row index does not rule out;
+    /// null: every row. Empty: none, and no data stream was read.
+    /// </summary>
+    public RowRanges? Groups { get; }
+
     /// <summary>The encoding of <paramref name="column"/> in this stripe.</summary>
     public OrcEncodingKind Encoding(int column) => Footer.Encodings[column].Kind;
 
@@ -94,15 +104,26 @@ internal sealed class OrcStripe : IDisposable
     /// <summary>A stream named in messages.</summary>
     public string What(int column, OrcStreamKind kind) => $"stripe {Index}'s {kind} stream of column {column}";
 
-    /// <summary>The range of the file (from the stripe's start) holding the streams of the columns in <paramref name="needed"/>, or null when there is none.</summary>
-    public static (long Start, long End)? Range(int index, OrcStripeInfo info, OrcStripeFooter footer, int columns, Func<int, bool> needed)
+    /// <summary>The range of the file holding the data streams of the columns in <paramref name="needed"/>, or null when there is none.</summary>
+    public static (long Start, long End)? Range(int index, OrcStripeInfo info, OrcStripeFooter footer, int columns, Func<int, bool> needed) =>
+        Range(index, info, footer, columns, s => s.Kind is OrcStreamKind.Present or OrcStreamKind.Data or OrcStreamKind.Length or OrcStreamKind.DictionaryData
+            or OrcStreamKind.Secondary && needed(s.Column));
+
+    /// <summary>
+    /// The range of the file holding the row indexes (<c>ROW_INDEX</c>) of the columns in <paramref name="columns"/> and
+    /// the UTF-8 Bloom filters (<c>BLOOM_FILTER_UTF8</c>) of those in <paramref name="blooms"/>, or null when there is none.
+    /// </summary>
+    public static (long Start, long End)? IndexRange(int index, OrcStripeInfo info, OrcStripeFooter footer, int types, Func<int, bool> columns, Func<int, bool> blooms) =>
+        Range(index, info, footer, types, s => s.Kind == OrcStreamKind.RowIndex && columns(s.Column) || s.Kind == OrcStreamKind.BloomFilterUtf8 && blooms(s.Column));
+
+    /// <summary>The range of the file holding the streams <paramref name="wanted"/> takes (with bytes), or null when there is none.</summary>
+    private static (long Start, long End)? Range(int index, OrcStripeInfo info, OrcStripeFooter footer, int columns, Func<OrcStreamInfo, bool> wanted)
     {
         long at = (long)info.Offset, start = long.MaxValue, end = long.MinValue;
         foreach (OrcStreamInfo stream in footer.Streams)
         {
             CheckColumn(index, stream, columns);
-            if (stream.Kind is OrcStreamKind.Present or OrcStreamKind.Data or OrcStreamKind.Length or OrcStreamKind.DictionaryData or OrcStreamKind.Secondary
-                && needed(stream.Column) && stream.Length > 0)
+            if (stream.Length > 0 && wanted(stream))
             {
                 start = Math.Min(start, at);
                 end = Math.Max(end, at + (long)stream.Length);

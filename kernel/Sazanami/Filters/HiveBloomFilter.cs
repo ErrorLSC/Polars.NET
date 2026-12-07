@@ -141,6 +141,29 @@ public sealed class HiveBloomFilter : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// False only when no value of hash <paramref name="hash"/> was recorded in the filter whose words
+    /// <paramref name="bitset"/> holds (little-endian, as ORC stores them) with <paramref name="hashFunctions"/>
+    /// functions: read where it lies, nothing copied.
+    /// </summary>
+    /// <exception cref="ArgumentException">The bitset is not whole, nonempty words, or no functions are given.</exception>
+    public static bool TestHash(ReadOnlySpan<byte> bitset, int hashFunctions, long hash)
+    {
+        if (bitset.IsEmpty || bitset.Length % 8 != 0 || bitset.Length > int.MaxValue / 8 || hashFunctions < 1)
+            throw new ArgumentException($"A Bloom filter of {bitset.Length} bytes and {hashFunctions} hash functions is not one: whole 64-bit words (fewer than 2^31 bits) and one function at least.", nameof(bitset));
+        uint bits = (uint)bitset.Length * 8;
+        ulong modulus = ulong.MaxValue / bits + 1;
+        int low = (int)hash, high = (int)(hash >>> 32);
+        for (int i = 1; i <= hashFunctions; i++)
+        {
+            int combined = low + i * high;
+            combined ^= combined >> 31; // a negative sum complemented, without a branch (the signs are random)
+            int position = Mod((uint)combined, bits, modulus);
+            if ((BinaryPrimitives.ReadUInt64LittleEndian(bitset[((position >> 6) * 8)..]) & 1UL << position) == 0) return false;
+        }
+        return true;
+    }
+
     /// <summary><paramref name="value"/> modulo <paramref name="divisor"/>, by Lemire's fastmod (<paramref name="modulus"/> = <c>ulong.MaxValue / divisor + 1</c>).</summary>
     internal static int Mod(uint value, uint divisor, ulong modulus) => (int)Math.BigMul(modulus * value, divisor, out _);
 

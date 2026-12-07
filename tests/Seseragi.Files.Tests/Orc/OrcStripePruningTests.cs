@@ -18,10 +18,10 @@ public sealed class OrcStripePruningTests
     private static readonly string Data = Path.Combine(AppContext.BaseDirectory, "TestData", "orc");
 
     // A NaN: a value (not a null), never compared with the bounds.
-    private static readonly byte[] NaN = [0xFF];
+    internal static readonly byte[] NaN = [0xFF];
 
     /// <summary>The ORC files of the test corpora (and of the full corpus, when <c>SESERAGI_ORC_CORPUS</c> names it).</summary>
-    private static IEnumerable<string> Files()
+    internal static IEnumerable<string> Files()
     {
         foreach (string dir in (string[])["pyarrow", "apache", "datasets"])
         {
@@ -381,7 +381,7 @@ public sealed class OrcStripePruningTests
         }
     }
 
-    private static string Kind(IArrowType type, OrcTypeKind orc) => type switch
+    internal static string Kind(IArrowType type, OrcTypeKind orc) => type switch
     {
         FloatType or DoubleType => "floating",
         StringType or StringViewType => "string",
@@ -391,12 +391,12 @@ public sealed class OrcStripePruningTests
     };
 
     /// <summary>Null when the statistics hold the stripe's values at the leaf (its nulls counted, its values within the bounds), else what is wrong.</summary>
-    private static string? Check(RecordBatch batch, string[] path, IArrowType type, LeafStatistics stats)
+    internal static string? Check(RecordBatch batch, string[] path, IArrowType type, LeafStatistics stats, int start = 0, int count = -1)
     {
         IArrowArray? array = batch.Schema.GetFieldIndex(path[0]) is int i and >= 0 ? batch.Column(i) : null;
         if (array is null) return null; // not read
         long nulls = 0;
-        for (int row = 0; row < batch.Length; row++)
+        for (int row = start; row < (count < 0 ? batch.Length : start + count); row++)
         {
             if (Value(array, path, row) is not { } value)
             {
@@ -411,7 +411,7 @@ public sealed class OrcStripePruningTests
     }
 
     /// <summary>The value at a leaf of a row in Parquet's plain encoding (null: the leaf or a struct above it is null).</summary>
-    private static byte[]? Value(IArrowArray array, string[] path, int row)
+    internal static byte[]? Value(IArrowArray array, string[] path, int row)
     {
         int at = row;
         for (int depth = 1; depth < path.Length; depth++)

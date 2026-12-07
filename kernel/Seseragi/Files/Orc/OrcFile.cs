@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files.IO;
 
 namespace Kaminari.Seseragi.Files.Orc;
@@ -186,31 +187,41 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
     /// </summary>
     internal async ValueTask<OrcStripe> ReadStripeAsync(int index, Func<int, bool> needed, bool useAsync, CancellationToken ct)
     {
+        OrcStripeFooter footer = await ReadStripeFooterAsync(index, useAsync, ct).ConfigureAwait(false);
+        return await ReadStreamsAsync(index, footer, OrcStripe.Range(index, Footer.Stripes[index], footer, OrcSchema.Types.Length, needed), null, useAsync, ct)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Reads the footer of stripe <paramref name="index"/>.</summary>
+    internal async ValueTask<OrcStripeFooter> ReadStripeFooterAsync(int index, bool useAsync, CancellationToken ct)
+    {
         OrcStripeInfo info = Footer.Stripes[index];
         long footerStart = (long)(info.Offset + info.IndexLength + info.DataLength);
-        OrcStripeFooter footer;
+        using var bytes = new NativeByteBuffer(0, pooled: true);
+        await ReadAsync(Source, footerStart, bytes, (int)info.FooterLength, useAsync, ct).ConfigureAwait(false);
+        using var decompressed = new NativeByteBuffer(0, pooled: true);
+        return OrcProto.StripeFooter(OrcCodec.Decompress(PostScript.Compression, CompressionBlockSize, bytes.Span[..(int)info.FooterLength],
+            decompressed, $"stripe {index}'s footer"));
+    }
+
+    /// <summary>
+    /// Reads the bytes <paramref name="range"/> of stripe <paramref name="index"/> (of <paramref name="footer"/>; none:
+    /// nothing read), the stripe delivering the row groups <paramref name="groups"/> holds (null: every row).
+    /// </summary>
+    internal async ValueTask<OrcStripe> ReadStreamsAsync(int index, OrcStripeFooter footer, (long Start, long End)? range, RowRanges? groups, bool useAsync,
+        CancellationToken ct)
+    {
+        OrcStripeInfo info = Footer.Stripes[index];
         var scratch = new NativeByteBuffer(0, pooled: true);
         try
         {
-            await ReadAsync(Source, footerStart, scratch, (int)info.FooterLength, useAsync, ct).ConfigureAwait(false);
-            using var decompressed = new NativeByteBuffer(0, pooled: true);
-            footer = OrcProto.StripeFooter(OrcCodec.Decompress(PostScript.Compression, CompressionBlockSize, scratch.Span[..(int)info.FooterLength],
-                decompressed, $"stripe {index}'s footer"));
-        }
-        catch
-        {
-            scratch.Release();
-            throw;
-        }
-        try
-        {
-            if (OrcStripe.Range(index, info, footer, OrcSchema.Types.Length, needed) is var (start, end))
+            if (range is var (start, end))
             {
                 if (end - start > int.MaxValue) throw new OrcFormatException($"ORC stripe {index}'s streams to read take more than 2 GB.");
                 await ReadAsync(Source, start, scratch, (int)(end - start), useAsync, ct).ConfigureAwait(false);
-                return new OrcStripe(index, info, footer, scratch, start, OrcSchema.Types, PostScript.Compression, CompressionBlockSize);
+                return new OrcStripe(index, info, footer, scratch, start, OrcSchema.Types, PostScript.Compression, CompressionBlockSize, groups);
             }
-            return new OrcStripe(index, info, footer, scratch, (long)info.Offset, OrcSchema.Types, PostScript.Compression, CompressionBlockSize);
+            return new OrcStripe(index, info, footer, scratch, (long)info.Offset, OrcSchema.Types, PostScript.Compression, CompressionBlockSize, groups);
         }
         catch
         {

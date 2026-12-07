@@ -271,6 +271,69 @@ internal static class OrcProto
         return [.. stripes];
     });
 
+    /// <summary>
+    /// A column's row index in a stripe (<c>RowIndex</c>): per row group, in order, its statistics (null where the
+    /// entry holds none). The positions of the entries (where each group starts in the column's streams) are skipped.
+    /// </summary>
+    public static OrcColumnStatistics?[] RowIndex(ReadOnlySpan<byte> bytes) => Parse<OrcColumnStatistics?[]>(bytes, "row index", static bytes =>
+    {
+        List<OrcColumnStatistics?> groups = [];
+        var reader = new ProtobufReader(bytes);
+        while (reader.TryNext(out int field, out var type))
+        {
+            if (field != 1)
+            {
+                reader.Skip(type);
+                continue;
+            }
+            OrcColumnStatistics? statistics = null;
+            var entry = new ProtobufReader(reader.ReadBytes());
+            while (entry.TryNext(out int inner, out var innerType))
+            {
+                if (inner == 2) statistics = ColumnStatistics(entry.ReadBytes());
+                else entry.Skip(innerType);
+            }
+            groups.Add(statistics);
+        }
+        return [.. groups];
+    });
+
+    /// <summary>
+    /// A column's Bloom filters in a stripe (<c>BloomFilterIndex</c>): per row group, in order, its hash functions and
+    /// where its <c>utf8bitset</c> lies in <paramref name="bytes"/> (length 0: none; the <c>bitset</c> of the original
+    /// filters is not read).
+    /// </summary>
+    public static (int Functions, int Start, int Length)[] BloomFilterIndex(ReadOnlySpan<byte> bytes) =>
+        Parse<(int, int, int)[]>(bytes, "Bloom filter index", static bytes =>
+        {
+            List<(int, int, int)> groups = [];
+            var reader = new ProtobufReader(bytes);
+            while (reader.TryNext(out int field, out var type))
+            {
+                if (field != 1)
+                {
+                    reader.Skip(type);
+                    continue;
+                }
+                ReadOnlySpan<byte> filter = reader.ReadBytes();
+                int offset = reader.Position - filter.Length; // where the message lies in the stream
+                int functions = 0, start = 0, length = 0;
+                var inner = new ProtobufReader(filter);
+                while (inner.TryNext(out int f, out var t))
+                {
+                    if (f == 1) functions = inner.ReadInt32();
+                    else if (f == 3)
+                    {
+                        ReadOnlySpan<byte> bits = inner.ReadBytes();
+                        (start, length) = (offset + inner.Position - bits.Length, bits.Length);
+                    }
+                    else inner.Skip(t);
+                }
+                groups.Add((functions, start, length));
+            }
+            return [.. groups];
+        });
+
     internal static OrcColumnStatistics ColumnStatistics(ReadOnlySpan<byte> bytes)
     {
         var statistics = new OrcColumnStatistics();

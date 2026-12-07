@@ -96,6 +96,11 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
 
     private int _stripesRead;
 
+    /// <summary>The rows of the last read in row groups the filter's row indexes and Bloom filters ruled out (for tests).</summary>
+    internal long RowsInGroupsRuledOut => Interlocked.Read(ref _rowsInGroupsRuledOut);
+
+    private long _rowsInGroupsRuledOut;
+
     /// <summary>The stripes of the last read whose columns decoded side by side (for tests).</summary>
     internal int StripesSideBySide => Volatile.Read(ref _stripesSideBySide);
 
@@ -164,6 +169,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
     private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
     {
         Volatile.Write(ref _stripesRead, 0);
+        Interlocked.Exchange(ref _rowsInGroupsRuledOut, 0);
         Volatile.Write(ref _stripesSideBySide, 0);
         RequestGate? gate = DatasetLimits.RequestsInFlight(_dataset.Options, Remote) is int requests ? new RequestGate(requests) : null;
         int ahead = DatasetLimits.UnitsAhead(_parallelism, Remote);
@@ -306,6 +312,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
                     RowIndexColumn = _shape.NumbersColumn,
                     Filter = fileFilter, // stripes ruled out by their statistics, filtering or not
                     FilterRows = filtering,
+                    PruneRowGroups = _options.PruneRowGroups,
                 });
             }
             catch (ArgumentException e)
@@ -489,6 +496,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
                 using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(slot.Index, async, token).ConfigureAwait(false))
                     stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token)).ConfigureAwait(false);
                 Interlocked.Increment(ref owner._stripesRead);
+                if (stripe.Groups is { } groups) Interlocked.Add(ref owner._rowsInGroupsRuledOut, stripe.Rows - groups.RowCount);
                 RecordBatch? delivered;
                 decoding = plan.Rent();
                 // With threads to share, every stripe's columns side by side, stripes side by side too. Measured (stripes of
