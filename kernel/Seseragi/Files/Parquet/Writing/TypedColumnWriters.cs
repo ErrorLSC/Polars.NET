@@ -400,6 +400,8 @@ internal sealed class FixedColumnWriter<T, TOrder>(PageSettings settings, int ma
 
     protected override int PageValueCount => _open.Length;
 
+    internal override int PlainWidth => Unsafe.SizeOf<T>();
+
     protected override long PagePlainBytes => _open.PlainBytes;
 
     protected override int DictionaryCount => _dictionary.Count;
@@ -946,6 +948,8 @@ internal sealed class BytesColumnWriter(PageSettings settings, int maxDef, int m
 
     protected override int PageValueCount => _open.Length;
 
+    internal override int PlainWidth => fixedLength > 0 ? fixedLength : -1;
+
     protected override long PagePlainBytes => _open.PlainBytes;
 
     private static void WriteWithLength(ReadOnlySpan<byte> value, IBufferWriter<byte> output)
@@ -1154,6 +1158,8 @@ internal sealed class BooleanColumnWriter(PageSettings settings, int maxDef, int
     protected override int CompareBounds(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b) => a[0].CompareTo(b[0]);
 
     protected override int PageValueCount => _open.Length;
+
+    internal override int PlainWidth => 0;
 
     protected override long PagePlainBytes => _open.PlainBytes;
 

@@ -9,6 +9,19 @@ using Kaminari.Seseragi.Files.Parquet.Thrift;
 
 namespace Kaminari.Seseragi.Files.Parquet.Writing;
 
+/// <summary>When a writer's data pages are compressed, with more than one thread (tests force the two ends of what helpers may do).</summary>
+internal enum ParquetPageTiming
+{
+    /// <summary>By helpers of the thread pool as they come, or by a thread waiting in the writer's page group.</summary>
+    Pooled,
+
+    /// <summary>At once, as a page is laid out (on the thread writing its column).</summary>
+    AtOnce,
+
+    /// <summary>Only when a thread needs them done (its column writer, or one waiting for another page): never by a helper.</summary>
+    AtDrain,
+}
+
 /// <summary>
 /// A data page on its way: its levels (<see cref="Raw"/>; format 2 keeps them, the first <see cref="LevelsLength"/>
 /// bytes, uncompressed), its values (<see cref="Values"/>: prepared, then encoded after the levels as the page is
@@ -131,11 +144,25 @@ internal sealed class PageJob(PageSettings settings) : ClaimedWork
         }
     }
 
+    /// <summary>
+    /// The page's compression as an item of the writer's page group (<see cref="PageSettings.Pages"/>): run by a helper
+    /// of the pool when one is free, else by a thread waiting in the group (its column writer, or one waiting for another
+    /// page meanwhile). Null when the column writer compresses its pages itself.
+    /// </summary>
+    public Work? Work { get; set; }
+
+    /// <summary>The body of <see cref="Work"/>: the compression, unless the column writer claimed it first.</summary>
+    public void RunUnlessClaimed()
+    {
+        if (TryClaim()) Run();
+    }
+
     /// <summary>Returns the compressed body to the pool (after the page is in the file).</summary>
     public void Release()
     {
         // Waited for when a helper runs them (they use the values and buffers), never run when none took them.
         Preparation?.Drop();
+        if (Work is { } work) WorkGroup.Drop(work);
         Drop();
         Values?.Dispose();
         Values = null;

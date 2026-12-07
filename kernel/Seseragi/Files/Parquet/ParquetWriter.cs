@@ -130,7 +130,13 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             var settings = new PageSettings(options.Compression.ParquetCodec, options.Compression.ParquetLevel, options.DataPageVersion,
                 options.DataPageBytes, options.DataPageRows, options.Dictionary, options.DictionaryPageBytes, options.Statistics,
                 options.StatisticsTruncateLength, options.WriteChecksums, options.PageIndex, options.SizeStatistics,
-                Budget: Budget = options.SharedBudget ?? new WorkBudget(options.MaxDegreeOfParallelism));
+                Budget: Budget = options.SharedBudget ?? new WorkBudget(options.MaxDegreeOfParallelism))
+            {
+                // With more than one thread, data pages are compressed by whichever thread of the budget is free first
+                // (tests: by none of the pool's helpers, or each by its column's writer at once).
+                Pages = Budget.Max <= 1 || options.PageTiming == ParquetPageTiming.AtOnce ? null
+                    : new WorkGroup(options.PageTiming == ParquetPageTiming.AtDrain ? new WorkBudget(0) : Budget),
+            };
             Elements = [new SchemaElement { Name = "schema", NumChildren = schema.FieldsList.Count }, .. elements];
             Columns = plans;
             Sorting = SortingKeys.Of(schema, Elements, options);
@@ -332,15 +338,8 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             ForEachColumnSideBySide(work);
             return;
         }
-        _budget.Enter();
-        try
-        {
-            for (int c = 0; c < _columns.Length; c++) work(c);
-        }
-        finally
-        {
-            _budget.Exit();
-        }
+        using WorkBudget.Holding held = _budget.Hold();
+        for (int c = 0; c < _columns.Length; c++) work(c);
     }
 
     /// <summary>Whether work on every column runs on this thread (not worth it in parallel, or no budget for it).</summary>
@@ -355,7 +354,8 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         var errors = new Exception?[_columns.Length];
         WorkGroup.For(0, _columns.Length, _budget.Max, c =>
         {
-            _budget.Enter();
+            // Held, not entered: a thread of the budget waiting for a page helps with others uncounted again.
+            using WorkBudget.Holding held = _budget.Hold();
             try
             {
                 work(c);
@@ -363,10 +363,6 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             catch (Exception e)
             {
                 errors[c] = e;
-            }
-            finally
-            {
-                _budget.Exit();
             }
         });
         if (errors.FirstOrDefault(e => e is not null) is { } first) ExceptionDispatchInfo.Throw(first);
@@ -710,9 +706,11 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
 
     /// <summary>
     /// Encodes rows <paramref name="start"/> .. +<paramref name="count"/> of a batch before returning, segment by
-    /// segment, each segment's columns side by side. A row group is full by its encoded pages' bytes, or with
-    /// <paramref name="logical"/> (a batch the writer owns, on one thread) by its rows' logical Arrow bytes, counted
-    /// as <see cref="WriteTakenAsync"/> counts them: the file is the same whatever the threads.
+    /// segment, the columns side by side: each column its segments of a run in turn (<see cref="RunRows"/>), the row
+    /// group checked after the run. A row group is full by its encoded pages' bytes, checked after every segment as
+    /// far as they might reach <see cref="ParquetWriteOptions.RowGroupBytes"/>, or with <paramref name="logical"/> (a
+    /// batch the writer owns, on one thread) by its rows' logical Arrow bytes, counted as <see cref="WriteTakenAsync"/>
+    /// counts them: the file is the same whatever the threads.
     /// </summary>
     private async ValueTask WriteNowAsync(RecordBatch batch, int start, int count, bool useAsync, CancellationToken ct, bool logical = false)
     {
@@ -726,15 +724,23 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                 checking = BeginCheck(batch, start, count, null); // awaited before this returns: the batch is the caller's after that
                 long bytes = logical ? ArrowSizes.LogicalBytes(batch) : 0;
                 int offset = start, end = start + count;
+                Probe? probe = null;
                 while (offset < end)
                 {
-                    int take = (int)Math.Min(end - offset, Math.Min(_options.RowGroupRows - _rowGroupRows, SegmentRows));
-                    WriteColumns(batch, offset, take);
+                    int left = (int)Math.Min(end - offset, _options.RowGroupRows - _rowGroupRows), take = Math.Min(left, SegmentRows);
+                    bool parallel = !Serial((long)take * _columns.Length >= 4096);
+                    if (parallel && !logical) take = RunRows(batch, offset, left);
+                    if (GrowthProbe is not null && !logical) probe ??= new Probe(this, offset);
+                    WriteColumns(batch, offset, take, parallel);
                     _rowGroupRows += take;
                     offset += take;
+                    probe?.Check(batch, offset);
                     if (logical) _openBytes += bytes * take / batch.Length;
                     if (_rowGroupRows >= _options.RowGroupRows || (logical ? _openBytes >= _options.RowGroupBytes : RowGroupFull()))
+                    {
                         await FlushRowGroupAsync(useAsync, ct).ConfigureAwait(false);
+                        probe = null;
+                    }
                 }
             }
             finally
@@ -750,30 +756,159 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// Adds rows of a batch to every column's writer, side by side when the rows are many; a few rows (a sink's
-    /// partitions write some at a time) on this thread without a closure or delegate.
+    /// Adds rows of a batch to every column's writer: side by side when the rows are many (<paramref name="parallel"/>,
+    /// a run of segments, each column's in turn); a few rows (a sink's partitions write some at a time, a segment at
+    /// most) on this thread without a closure or delegate.
     /// </summary>
-    private void WriteColumns(RecordBatch batch, int at, int take)
+    private void WriteColumns(RecordBatch batch, int at, int take, bool parallel)
     {
-        if (!Serial((long)take * _columns.Length >= 4096))
+        if (parallel)
         {
             WriteColumnsSideBySide(batch, at, take);
             return;
         }
-        _budget.Enter();
-        try
+        using WorkBudget.Holding held = _budget.Hold();
+        for (int c = 0; c < _columns.Length; c++) WriteColumn(_columns[c], _shredders[c], batch.Column(_plans[c].Field), at, take);
+    }
+
+    /// <summary>
+    /// <see cref="WriteColumns"/>'s parallel half, apart (its closures are allocated only here): each column writes the
+    /// run's segments in turn, a call each (pages are cut as one thread cuts them); after a failure a column writes no
+    /// more, and the first failure in segment, then column order (what one thread would meet first) is rethrown.
+    /// </summary>
+    private void WriteColumnsSideBySide(RecordBatch batch, int at, int take)
+    {
+        if (take <= SegmentRows)
         {
-            for (int c = 0; c < _columns.Length; c++) WriteColumn(_columns[c], _shredders[c], batch.Column(_plans[c].Field), at, take);
+            ForEachColumnSideBySide(c => WriteColumn(_columns[c], _shredders[c], batch.Column(_plans[c].Field), at, take));
+            return;
         }
-        finally
+        RunsSideBySide++;
+        var failures = new (int Segment, Exception Error)?[_columns.Length];
+        WorkGroup.For(0, _columns.Length, _budget.Max, c =>
         {
-            _budget.Exit();
+            using WorkBudget.Holding held = _budget.Hold();
+            IArrowArray array = batch.Column(_plans[c].Field);
+            int segment = 0;
+            try
+            {
+                for (int from = at, end = at + take; from < end; from += SegmentRows, segment++)
+                    WriteColumn(_columns[c], _shredders[c], array, from, Math.Min(SegmentRows, end - from));
+            }
+            catch (Exception e)
+            {
+                failures[c] = (segment, e);
+            }
+        });
+        (int Segment, Exception Error)? first = null;
+        foreach (var failure in failures)
+        {
+            if (failure is { } f && (first is not { } seen || f.Segment < seen.Segment)) first = f;
+        }
+        if (first is { } met) ExceptionDispatchInfo.Throw(met.Error);
+    }
+
+    /// <summary>The runs of more than one segment written side by side (for tests: the path ran).</summary>
+    internal int RunsSideBySide { get; private set; }
+
+    /// <summary>The data pages queued to be compressed in the plan's page group (for tests: the group is used).</summary>
+    internal int PagesQueued => _columnSettings[0].Pages?.Forked ?? 0;
+
+    /// <summary>
+    /// The rows from <paramref name="offset"/> (at most <paramref name="rows"/>, whole segments but the last) the
+    /// columns encode side by side before the row group is checked: one segment, and the next ones while the row
+    /// group's bytes cannot reach <see cref="ParquetWriteOptions.RowGroupBytes"/> at the end of any segment of the run
+    /// but its last (its chunks' bound now, with what the rows may add: <see cref="ColumnWriter.GrowthBound"/>). So a
+    /// row group that fills up ends where one thread, checking after every segment, ends it.
+    /// </summary>
+    private int RunRows(RecordBatch batch, int offset, int rows)
+    {
+        int run = Math.Min(rows, SegmentRows);
+        if (run == rows) return run;
+        long room = _options.RowGroupBytes;
+        foreach (ColumnWriter column in _columns) room -= column.BufferedBytesBound;
+        _runSums ??= new long[4 * _columns.Length];
+        StartMeasure(_runSums);
+        for (int measured = 0; run < rows; run += Math.Min(SegmentRows, rows - run))
+        {
+            long growth = 0;
+            for (int c = 0; c < _columns.Length && growth >= 0; c++)
+            {
+                Span<long> sum = _runSums.AsSpan(4 * c, 4);
+                growth = Measure(c, batch, offset + measured, run - measured, sum) ? growth + _columns[c].GrowthBound(sum[0], sum[1], sum[2], sum[3]) : -1;
+            }
+            measured = run;
+            if (growth < 0 || growth >= room) break;
+        }
+        return run;
+    }
+
+    private long[]? _runSums;        // RunRows' measure of the rows so far: rows, values, levels, plain bytes by column
+    private ColumnGrowth[]? _growth; // by column: its rows measured
+
+    /// <summary>Starts a measure of every column's rows (rows, values, levels and plain bytes by column) from its open page.</summary>
+    private void StartMeasure(Span<long> sums)
+    {
+        for (int c = 0; c < _columns.Length; c++)
+        {
+            var (rows, values, levels, plain) = _columns[c].OpenPageSize;
+            sums[4 * c] = rows;
+            sums[4 * c + 1] = values;
+            sums[4 * c + 2] = levels;
+            sums[4 * c + 3] = plain;
         }
     }
 
-    /// <summary><see cref="WriteColumns"/>'s parallel half, apart: the closure over its arguments is allocated only here.</summary>
-    private void WriteColumnsSideBySide(RecordBatch batch, int at, int take) =>
-        ForEachColumnSideBySide(c => WriteColumn(_columns[c], _shredders[c], batch.Column(_plans[c].Field), at, take));
+    /// <summary>Adds rows <paramref name="at"/> .. +<paramref name="take"/> of column <paramref name="c"/> to its measure (false: its rows are not measured).</summary>
+    private bool Measure(int c, RecordBatch batch, int at, int take, Span<long> sum)
+    {
+        _growth ??= [.. _plans.Select((plan, k) => new ColumnGrowth(plan.Steps, _columns[k].PlainWidth))];
+        if (!_growth[c].Measure(batch.Column(_plans[c].Field), at, take, out long values, out long levels, out long plain)) return false;
+        sum[0] += take;
+        sum[1] += values;
+        sum[2] += levels;
+        sum[3] += plain;
+        return true;
+    }
+
+    /// <summary>
+    /// For tests: called after every segment written (a run of the batch's rows since the row group or the batch
+    /// started), for every column measured, with its chunk's bytes as <see cref="RunRows"/> bounds them and as they
+    /// are (column, bound, bytes): the bound must hold for each (the row group's is their sum).
+    /// </summary>
+    internal Action<int, long, long>? GrowthProbe { get; set; }
+
+    /// <summary><see cref="GrowthProbe"/>'s measure from a row of a batch on (the chunks' bounds and open pages there, the rows since).</summary>
+    private sealed class Probe
+    {
+        private readonly ParquetWriter _writer;
+        private readonly long[] _bounds;
+        private readonly long[] _sums;
+        private readonly bool[] _measured;
+        private int _to;
+
+        public Probe(ParquetWriter writer, int from)
+        {
+            _writer = writer;
+            _bounds = [.. writer._columns.Select(static column => column.BufferedBytesBound)];
+            _sums = new long[4 * writer._columns.Length];
+            writer.StartMeasure(_sums);
+            _measured = [.. writer._columns.Select(static _ => true)];
+            _to = from;
+        }
+
+        public void Check(RecordBatch batch, int to)
+        {
+            for (int c = 0; c < _writer._columns.Length; c++)
+            {
+                Span<long> sum = _sums.AsSpan(4 * c, 4);
+                if (!_measured[c] || !(_measured[c] = _writer.Measure(c, batch, _to, to - _to, sum))) continue;
+                ColumnWriter column = _writer._columns[c];
+                _writer.GrowthProbe!(c, _bounds[c] + column.GrowthBound(sum[0], sum[1], sum[2], sum[3]), column.BufferedBytes);
+            }
+            _to = to;
+        }
+    }
 
     /// <summary>Adds rows of a column to its writer; nested columns are shredded in steps, keeping the level buffers small.</summary>
     private static void WriteColumn(ColumnWriter column, Shredder? shredder, IArrowArray array, int at, int take)
@@ -1196,15 +1331,14 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         {
             Lane lane = group.Lanes[c];
             if (!group.HasWork(lane) || !Monitor.TryEnter(lane.Lock)) continue;
-            _budget.Enter();
             try
             {
+                using WorkBudget.Holding held = _budget.Hold();
                 EncodeLane(group, c);
                 ran = true;
             }
             finally
             {
-                _budget.Exit();
                 Monitor.Exit(lane.Lock);
             }
         }

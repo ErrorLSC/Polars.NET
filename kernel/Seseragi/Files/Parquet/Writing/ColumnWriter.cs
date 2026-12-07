@@ -16,11 +16,16 @@ using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Parquet.Writing;
 
-/// <summary>What every column writer of a file shares: the options as the page layer needs them.</summary>
+/// <summary>
+/// What every column writer of a file shares: the options as the page layer needs them, the threads it may keep busy
+/// (<see cref="Budget"/>) and, with more than one, the group its data pages are compressed in (<see cref="Pages"/>:
+/// null when each column writer compresses its pages itself, as it lays them out).
+/// </summary>
 internal sealed record PageSettings(
     CompressionCodec Codec, int Level, ParquetPageVersion Version, int PageBytes, int PageRows, bool Dictionary,
     int DictionaryBytes, bool Statistics, int? TruncateLength, bool Checksums, bool PageIndex, bool SizeStatistics,
-    ParquetValueEncoding Encoding = ParquetValueEncoding.Plain, ParquetBloomFilterOptions? Bloom = null, WorkBudget? Budget = null);
+    ParquetValueEncoding Encoding = ParquetValueEncoding.Plain, ParquetBloomFilterOptions? Bloom = null, WorkBudget? Budget = null,
+    WorkGroup? Pages = null);
 
 /// <summary>
 /// A column chunk ready to be written: its pages (the dictionary page first; the data pages as header and body
@@ -194,7 +199,7 @@ internal abstract class ColumnWriter : IDisposable
     protected PageSettings Settings => _settings;
 
     /// <summary>The pages a column keeps in flight when helpers compress them.</summary>
-    private const int MaxInFlight = 4;
+    private const int MaxInFlight = 8;
 
     private long OpenBytes => PagePlainBytes + (_dictionary != DictionaryState.Off ? DictionaryPlainBytes : 0);
 
@@ -624,8 +629,9 @@ internal abstract class ColumnWriter : IDisposable
 
     /// <summary>
     /// Queues a page: prepared by a helper when the budget leaves one, laid out in order as soon as it is prepared (or
-    /// once too many wait), compressed by a helper; a few pages in flight at most. Columns encoding pages otherwise
-    /// than plainly or as indices lay each out at once: the encoding comes with the layout.
+    /// once too many wait), compressed in the page group (<see cref="PageSettings.Pages"/>); a few pages in flight at
+    /// most. Columns encoding pages otherwise than plainly or as indices lay each out at once: the encoding comes with
+    /// the layout.
     /// </summary>
     private void Submit(PageJob job)
     {
@@ -638,7 +644,7 @@ internal abstract class ColumnWriter : IDisposable
         int keep = helped ? MaxPreparing : 0;
         // In order: the pages prepared (or with nothing to prepare), then the oldest until few wait.
         while (_resolved < _pages.Count && (_pages[_resolved].Preparation is { } p && (p.IsDone || !p.HasWork) || _pages.Count - _resolved > keep)) ResolveOldest();
-        int inFlight = _settings.Budget is { Max: > 1 } ? MaxInFlight : 0;
+        int inFlight = _settings.Pages is not null ? MaxInFlight : 0;
         while (_pages.Count - _committed > inFlight) CommitOldest();
     }
 
@@ -651,7 +657,7 @@ internal abstract class ColumnWriter : IDisposable
     /// in order of first appearance, as when mapped directly), its encoding and bounds, its header; then queued to be
     /// compressed.
     /// </summary>
-    private void ResolveOldest()
+    private void ResolveOldest(bool queue = true)
     {
         PageJob job = _pages[_resolved++];
         job.Preparation!.Complete();
@@ -747,15 +753,21 @@ internal abstract class ColumnWriter : IDisposable
         long bound = Math.Min(job.Bound, (job.Seal is null ? 64 : 128) + PageCodecs.MaxCompressedLength(_settings.Codec, checked((int)Math.Min(Array.MaxLength, job.Raw.WrittenCount + valueBytes))));
         _inFlightBound += bound - job.Bound;
         job.Bound = bound;
-        if (_settings.Budget is { Max: > 1 } budget && budget.TryEnter()) job.Help(budget);
+        // Compressed by whichever thread of the budget is free first: a helper of the pool, else a thread waiting in the
+        // group (this one, once it needs the page; another meanwhile). A page laid out only as it is needed is not queued.
+        if (queue && _settings.Pages is { } pages) job.Work = pages.Fork(job.RunUnlessClaimed);
     }
 
-    /// <summary>Compresses (or waits for) the oldest page in flight and adds it to the chunk (laid out first when it was not).</summary>
+    /// <summary>
+    /// Compresses the oldest page in flight (or, once another thread took it, compresses other pages of the group until
+    /// it is done) and adds it to the chunk (laid out first when it was not).
+    /// </summary>
     private void CommitOldest()
     {
-        if (_committed == _resolved) ResolveOldest();
+        if (_committed == _resolved) ResolveOldest(queue: false);
         PageJob job = _pages[_committed++];
         _inFlightBound -= job.Bound;
+        if (job.Work is { } work) _settings.Pages!.Wait(work);
         job.Complete();
         int size = job.HeaderBytes.Length + job.BodyLength;
         job.Record = job.Record with { Offset = checked((int)_committedBytes), Size = size };
@@ -917,6 +929,37 @@ internal abstract class ColumnWriter : IDisposable
 
     /// <summary>The non-null values in the open page.</summary>
     protected abstract int PageValueCount { get; }
+
+    /// <summary>
+    /// The bytes a value takes plainly, as the column's pages and dictionary count them: its width, 0 for a bit
+    /// (BOOLEAN), -1 for a byte array of its own length (4 more bytes for that length).
+    /// </summary>
+    internal abstract int PlainWidth { get; }
+
+    /// <summary>The open page's rows, values, levels and plain bytes (where <see cref="GrowthBound"/>'s rows start from).</summary>
+    internal (long Rows, long Values, long Levels, long Plain) OpenPageSize => (_pageRows, PageValueCount, _pageLevels, PagePlainBytes);
+
+    /// <summary>
+    /// At most how much <see cref="BufferedBytes"/> grows as rows with at most <paramref name="values"/> values,
+    /// <paramref name="levels"/> levels and <paramref name="plain"/> plain bytes (as <see cref="PlainWidth"/> counts
+    /// them) are added, whatever happens to the pages meanwhile: the open page and those it closes laid out within
+    /// the bound each page is queued with (<see cref="FlushPage"/>: its levels, and its values plainly or as indices
+    /// of 32 bits), compressed within the codec's bound, with its header; the open page's plain bytes; the
+    /// dictionary grown by every value. The page open when the rows started to come counts among them (its rows
+    /// counted in again: <see cref="OpenPageSize"/>). A run of segments encoded side by side ends where the row group's
+    /// bound with this added might reach its bytes (<c>ParquetWriter</c>), so that the row group ends where one thread
+    /// would end it.
+    /// </summary>
+    internal long GrowthBound(long rows, long values, long levels, long plain)
+    {
+        // A page closes at PageRows rows or PageBytes plain bytes, else at the chunk's end (not among these rows).
+        long pages = rows / _settings.PageRows + plain / _settings.PageBytes + 2;
+        // A page at most: header 128; levels, two RLE runs of up to 8 bits a level, 3.25 bytes a level + 36; values
+        // plain + 4.625 a value + 42 (32-bit indices); every codec's bound 7/6 of those + 64. So the pages
+        // 3.8 a level + 1.17 a plain byte + 5.4 a value + 283 a page, then the open page's plain bytes and the
+        // dictionary's (a value's plain bytes each), with room to spare.
+        return 4 * levels + 5 * plain + 6 * values + 512 * pages + 4096;
+    }
 
     /// <summary>The bytes the open page's values take plainly encoded.</summary>
     protected abstract long PagePlainBytes { get; }
