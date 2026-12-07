@@ -36,7 +36,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
 
     private static readonly string[] Finishing =
     [
-        "nothing queued (control)", "iceberg append", "iceberg append partitioned", "delta append", "delta read from a checkpoint",
+        "nothing queued (control)", "iceberg append", "iceberg append partitioned", "iceberg append orc", "delta append", "delta read from a checkpoint",
         "parquet writer, caller's batches", "parquet dataset writer partitioned", "ipc dataset writer", "avro dataset writer",
         "ipc reader", "csv reader", "json reader", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
         "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
@@ -278,6 +278,10 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 return () => File.WriteAllText(At("control.txt"), "a file written on this thread");
             case "iceberg append":
                 Iceberg.CreateTable(table, PolarsSchema.From<Row>());
+                return () => { using DataFrame rows = Frame(Rows); rows.WriteIceberg(table); };
+            case "iceberg append orc":
+                // One ORC file: its columns written side by side, their chunks compressed by helpers.
+                Iceberg.CreateTable(table, PolarsSchema.From<Row>(), properties: new Dictionary<string, string> { ["write.format.default"] = "orc" });
                 return () => { using DataFrame rows = Frame(Rows); rows.WriteIceberg(table); };
             case "iceberg append partitioned":
                 Iceberg.CreateTable(table, PolarsSchema.From<Row>(), [IcebergPartitionField.Identity("Part")]);

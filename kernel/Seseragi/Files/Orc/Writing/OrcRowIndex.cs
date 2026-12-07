@@ -80,6 +80,19 @@ internal sealed class OrcRowIndex : IDisposable
         stream.Write(_message.WrittenSpan);
     }
 
+    /// <summary>
+    /// Makes the positions <see cref="OrcOutStream.Provisional"/> (taken while chunks were being compressed) the offsets
+    /// of the chunks they name in <paramref name="streams"/> (the column's, by their tags; finished).
+    /// </summary>
+    public void Resolve(IReadOnlyList<OrcOutStream> streams)
+    {
+        Span<long> positions = _positions.AsSpan(0, _groups * Slots);
+        for (int i = 0; i < positions.Length; i++)
+        {
+            if (positions[i] < 0) positions[i] = OrcOutStream.Resolve(positions[i], streams);
+        }
+    }
+
     /// <summary>Empties it for the next stripe, keeping its memory.</summary>
     public void Reset()
     {

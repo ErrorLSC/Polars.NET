@@ -1,5 +1,7 @@
+using System.Runtime.ExceptionServices;
 using Apache.Arrow;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Encodings;
 
 namespace Kaminari.Seseragi.Files.Orc;
@@ -15,7 +17,13 @@ namespace Kaminari.Seseragi.Files.Orc;
 /// <see cref="OrcWriteOptions.BloomFilterColumns"/> get a Bloom filter per group (BLOOM_FILTER_UTF8, each after its
 /// column's row index), which readers test equality predicates against.
 /// The writer names itself with an id no other writer has (404) and version 6, its software "Kaminari.Seseragi".
-/// Batches are written synchronously on the caller's thread.
+/// Batches are written synchronously on the caller's thread; with <see cref="OrcWriteOptions.MaxDegreeOfParallelism"/>
+/// above 1 the top-level columns of each segment of rows (and of each stripe's end) are written side by side, helpers of
+/// the thread pool taking some, the caller the rest, and their chunks compressed by helpers while the columns go on
+/// (<see cref="OrcChunkPipeline"/>). The stripe's size is checked as one thread checks it: on a bound (chunks being
+/// compressed counted as they would be stored at most) while that stays below the stripe's size, else exactly once
+/// every chunk is done; positions in chunks being compressed are resolved when the stripe ends. So the bytes are those
+/// written on one thread.
 /// </summary>
 internal sealed class OrcWriter : IDisposable
 {
@@ -31,6 +39,9 @@ internal sealed class OrcWriter : IDisposable
     /// <summary>The rows written at a time (at most: a row group ends between them): the stripe's size is checked between them.</summary>
     private const int SegmentRows = 8192;
 
+    /// <summary>The values (rows × columns) a segment needs for its columns to be written side by side.</summary>
+    private const long SideBySideValues = 4096;
+
     /// <summary>The software version the footer carries.</summary>
     public static readonly string SoftwareVersion = $"Kaminari.Seseragi {typeof(OrcWriter).Assembly.GetName().Version?.ToString(3) ?? "0.0.0"}";
 
@@ -44,6 +55,9 @@ internal sealed class OrcWriter : IDisposable
     private readonly List<OrcStreamOut> _stripeStreams = [], _indexStreams = [];
     private readonly NativeBufferWriter _stripeStatistics = new(), _message = new();
     private readonly OrcOutStream _compressed;
+    private readonly int _threads; // the threads the top-level columns are written on (1: one after another)
+    private readonly OrcChunkPipeline? _pipeline; // where their chunks are compressed (null: where they are cut)
+    private readonly List<OrcStreamOut>[]? _fieldStreams, _fieldIndexes; // each top-level column's streams of a stripe, side by side
     private long _written, _rows, _stripeRows;
     private int _groupRows;
     private bool _done, _groupOpen;
@@ -55,7 +69,14 @@ internal sealed class OrcWriter : IDisposable
         _schema = OrcWriteSchema.Of(schema);
         _compressor = new OrcCompressor(options.Compression, options.CompressionBlockSize, options.CompressionStrategy, options.ZstdLevel);
         _compressed = new OrcOutStream(_compressor);
-        _root = (StructColumnWriter)OrcColumnWriter.Create(_schema, 0, _compressor);
+        _threads = Math.Min(options.MaxDegreeOfParallelism, _schema.Nodes[0].Subtypes.Length);
+        if (_threads > 1 && options.Compression != OrcCompression.None) _pipeline = new OrcChunkPipeline(_threads, options.ChunkTiming);
+        _root = (StructColumnWriter)OrcColumnWriter.Create(_schema, 0, _compressor, fieldsApart: _threads > 1, _pipeline);
+        if (_threads > 1)
+        {
+            _fieldStreams = [.. _root.Children.Select(static List<OrcStreamOut> (_) => [])];
+            _fieldIndexes = [.. _root.Children.Select(static List<OrcStreamOut> (_) => [])];
+        }
         if (options.RowIndexStride > 0) _root.IndexRows(options.RowIndexStride, _schema.ColumnsNamed(options.BloomFilterColumns), options.BloomFilterFpp);
         Flatten(_root);
 
@@ -73,14 +94,27 @@ internal sealed class OrcWriter : IDisposable
     /// <summary>The bytes written to the stream.</summary>
     public long BytesWritten => _written;
 
-    /// <summary>The bytes the stripe being gathered will take, about (a bound: chunks being gathered counted as they are).</summary>
-    public long PendingBytes => _root.PendingBytes;
+    /// <summary>The bytes the stripe being gathered will take, about (a bound: chunks being gathered counted as they are; those being compressed waited for).</summary>
+    public long PendingBytes
+    {
+        get
+        {
+            _pipeline?.Drain();
+            return _root.PendingBytes;
+        }
+    }
 
     /// <summary>The native memory the writer holds.</summary>
-    public long HeldBytes => _root.HeldBytes + _compressed.HeldBytes + 8L * IntegerRleV2Writer.WorkLength + _stripeStatistics.Capacity + _message.Capacity;
+    public long HeldBytes => _root.HeldBytes + _compressed.HeldBytes + _compressor.HeldBytes + _stripeStatistics.Capacity + _message.Capacity;
 
     /// <summary>The rows written.</summary>
     public long Rows => _rows;
+
+    /// <summary>The segments of rows whose columns were written side by side (for tests).</summary>
+    internal int SegmentsSideBySide { get; private set; }
+
+    /// <summary>The chunks compressed off the threads writing the columns (for tests).</summary>
+    internal int ChunksApart => _pipeline?.Submitted ?? 0;
 
     /// <summary>Writes the rows of <paramref name="batch"/>, whose columns are the schema's.</summary>
     public void Write(RecordBatch batch)
@@ -98,11 +132,19 @@ internal sealed class OrcWriter : IDisposable
                 _root.BeginGroup();
                 _groupOpen = true;
             }
-            _root.WriteRoot(batch, start, count);
+            bool groupEnds = stride > 0 && _groupRows + count == stride;
+            if (_threads > 1 && (long)count * _root.Children.Count >= SideBySideValues) WriteSideBySide(batch, start, count, groupEnds);
+            else
+            {
+                _root.WriteRoot(batch, start, count);
+                if (groupEnds) _root.EndGroup();
+            }
             _rows += count;
             _stripeRows += count;
-            if (stride > 0 && (_groupRows += count) == stride) EndGroup();
-            if (_root.PendingBytes >= _options.StripeBytes) FlushStripe();
+            _groupRows += count;
+            if (groupEnds) GroupEnded();
+            // (a bound with chunks being compressed: exact, once they are done, only near the stripe's size)
+            if (_root.PendingBytes >= _options.StripeBytes && PendingBytes >= _options.StripeBytes) FlushStripe();
         }
     }
 
@@ -116,7 +158,8 @@ internal sealed class OrcWriter : IDisposable
         List<OrcStreamOut> streams = _stripeStreams, indexes = _indexStreams;
         streams.Clear();
         indexes.Clear();
-        _root.FinishStripe(streams, indexes);
+        if (_threads > 1) FinishStripeSideBySide(streams, indexes);
+        else _root.FinishStripe(streams, indexes);
         long offset = _written, index = 0, data = 0;
         foreach (OrcStreamOut s in indexes)
         {
@@ -250,9 +293,75 @@ internal sealed class OrcWriter : IDisposable
     // The row group ends: its statistics into the row index, merged into the stripe's.
     private void EndGroup()
     {
-        _root.EndGroup();
+        if (_threads > 1)
+        {
+            IReadOnlyList<OrcColumnWriter> fields = _root.Children;
+            SideBySide(f => fields[f].EndGroup());
+            _root.EndOwnGroup();
+        }
+        else _root.EndGroup();
+        GroupEnded();
+    }
+
+    private void GroupEnded()
+    {
         _groupOpen = false;
         _groupRows = 0;
+    }
+
+    // A segment's rows, each top-level column's written (and its group ended) side by side.
+    private void WriteSideBySide(RecordBatch batch, int start, int count, bool groupEnds)
+    {
+        SegmentsSideBySide++;
+        _root.BeginRows(start, count);
+        IReadOnlyList<OrcColumnWriter> fields = _root.Children;
+        SideBySide(f =>
+        {
+            _root.WriteField(f, batch, count);
+            if (groupEnds) fields[f].EndGroup();
+        });
+        if (groupEnds) _root.EndOwnGroup();
+    }
+
+    // The stripe's streams, each top-level column's finished side by side, then gathered in column order.
+    private void FinishStripeSideBySide(List<OrcStreamOut> streams, List<OrcStreamOut> indexes)
+    {
+        _root.FinishOwnStripe(streams, indexes);
+        IReadOnlyList<OrcColumnWriter> fields = _root.Children;
+        List<OrcStreamOut>[] fieldStreams = _fieldStreams!, fieldIndexes = _fieldIndexes!;
+        SideBySide(f =>
+        {
+            fieldStreams[f].Clear();
+            fieldIndexes[f].Clear();
+            fields[f].FinishStripe(fieldStreams[f], fieldIndexes[f]);
+        });
+        for (int f = 0; f < fields.Count; f++)
+        {
+            streams.AddRange(fieldStreams[f]);
+            indexes.AddRange(fieldIndexes[f]);
+        }
+    }
+
+    // Runs work for every top-level column on the writer's threads; every column's runs, and the first failure in
+    // column order (as one thread would meet it) is rethrown.
+    private void SideBySide(Action<int> work)
+    {
+        var errors = new Exception?[_root.Children.Count];
+        WorkGroup.For(0, errors.Length, _threads, f =>
+        {
+            try
+            {
+                work(f);
+            }
+            catch (Exception e)
+            {
+                errors[f] = e;
+            }
+        });
+        foreach (Exception? error in errors)
+        {
+            if (error is not null) ExceptionDispatchInfo.Throw(error);
+        }
     }
 
     private void Header()

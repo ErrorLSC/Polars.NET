@@ -68,6 +68,23 @@ internal sealed record OrcWriteOptions
 
     /// <summary>Whether the stream stays open once the file is complete.</summary>
     public bool LeaveOpen { get; init; }
+
+    /// <summary>
+    /// The threads a file's top-level columns are written on at once (1, the default: one after another on the caller's
+    /// thread). The bytes written are the same either way.
+    /// </summary>
+    public int MaxDegreeOfParallelism
+    {
+        get;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+            field = value;
+        }
+    } = 1;
+
+    /// <summary>When chunks are compressed, with columns written side by side (for tests: the bytes are the same either way).</summary>
+    internal OrcChunkTiming ChunkTiming { get; init; }
 }
 
 /// <summary>How hard an ORC file's zlib streams are compressed (ORC Java's <c>orc.compression.strategy</c>).</summary>

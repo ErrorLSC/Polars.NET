@@ -142,9 +142,15 @@ internal abstract class OrcColumnWriter : IDisposable
     /// </summary>
     public void EndGroup()
     {
+        EndOwnGroup();
+        foreach (OrcColumnWriter child in Children) child.EndGroup();
+    }
+
+    /// <summary>Ends the column's own row group (<see cref="EndGroup"/> without the children's).</summary>
+    public void EndOwnGroup()
+    {
         EndGroupStatistics();
         if (Bloom is not null) EndBloomFilter();
-        foreach (OrcColumnWriter child in Children) child.EndGroup();
     }
 
     // The group's filter as the next BloomFilter of the stream's BloomFilterIndex message (field 1): its hash functions
@@ -221,7 +227,8 @@ internal abstract class OrcColumnWriter : IDisposable
     /// <summary>A stream of the column of the given kind (which sets how hard it is compressed), reset with the stripe.</summary>
     protected OrcOutStream Stream(OrcStreamKind kind)
     {
-        var stream = new OrcOutStream(Compressor, kind);
+        if (_streams.Count == OrcOutStream.MaxTags) throw new InvalidOperationException($"An ORC column writer has more than {OrcOutStream.MaxTags} streams.");
+        var stream = new OrcOutStream(Compressor, kind, tag: _streams.Count);
         _streams.Add(stream);
         return stream;
     }
@@ -310,6 +317,13 @@ internal abstract class OrcColumnWriter : IDisposable
     /// </summary>
     public void FinishStripe(List<OrcStreamOut> streams, List<OrcStreamOut> indexes)
     {
+        FinishOwnStripe(streams, indexes);
+        foreach (OrcColumnWriter child in Children) child.FinishStripe(streams, indexes);
+    }
+
+    /// <summary>Ends the column's own streams of the stripe (<see cref="FinishStripe"/> without the children's).</summary>
+    public void FinishOwnStripe(List<OrcStreamOut> streams, List<OrcStreamOut> indexes)
+    {
         _present.Flush();
         int first = streams.Count;
         if (_presentWritten) streams.Add(new(OrcStreamKind.Present, Column, _presentStream));
@@ -324,6 +338,8 @@ internal abstract class OrcColumnWriter : IDisposable
         {
             // (the PRESENT positions only where the stripe keeps the stream: a stream's 1 or 2 values, the runs', the bits')
             int present = _presentWritten ? (Compressor.Codec == OrcCompression.None ? 3 : 4) : 0;
+            // (positions taken while chunks were being compressed name them: their offsets now, every stream finished)
+            if (Compressor.Pipeline is not null) _rowIndex.Resolve(_streams);
             _rowIndexStream!.Reset();
             _rowIndex.WriteTo(_rowIndexStream, present, OwnPositions);
             _rowIndexStream.Finish();
@@ -334,7 +350,6 @@ internal abstract class OrcColumnWriter : IDisposable
                 indexes.Add(new(OrcStreamKind.BloomFilterUtf8, Column, _bloomStream));
             }
         }
-        foreach (OrcColumnWriter child in Children) child.FinishStripe(streams, indexes);
     }
 
     /// <summary>Flushes the column's encoders and adds its streams (other than PRESENT) in the order of their kinds.</summary>
@@ -379,8 +394,12 @@ internal abstract class OrcColumnWriter : IDisposable
         foreach (OrcColumnWriter child in Children) child.Dispose();
     }
 
-    /// <summary>The writer of column <paramref name="column"/> of <paramref name="schema"/> (and its children's).</summary>
-    public static OrcColumnWriter Create(OrcWriteSchema schema, int column, OrcCompressor compressor)
+    /// <summary>
+    /// The writer of column <paramref name="column"/> of <paramref name="schema"/> (and its children's); with
+    /// <paramref name="fieldsApart"/>, a struct's fields each with a <see cref="OrcCompressor.Twin"/> of the compressor
+    /// (to be written on threads of their own), their chunks compressed by <paramref name="pipeline"/> (null: where they are cut).
+    /// </summary>
+    public static OrcColumnWriter Create(OrcWriteSchema schema, int column, OrcCompressor compressor, bool fieldsApart = false, OrcChunkPipeline? pipeline = null)
     {
         OrcWriteNode node = schema.Nodes[column];
         return node.Kind switch
@@ -393,7 +412,7 @@ internal abstract class OrcColumnWriter : IDisposable
             OrcTypeKind.Binary => new BinaryColumnWriter(node, column, compressor),
             OrcTypeKind.Timestamp or OrcTypeKind.TimestampInstant => new TimestampColumnWriter(node, column, compressor),
             OrcTypeKind.Decimal => new DecimalColumnWriter(node, column, compressor),
-            OrcTypeKind.Struct => new StructColumnWriter(node, column, compressor, [.. node.Subtypes.Select(c => Create(schema, c, compressor))]),
+            OrcTypeKind.Struct => new StructColumnWriter(node, column, compressor, [.. node.Subtypes.Select(c => Create(schema, c, fieldsApart ? compressor.Twin(pipeline) : compressor))]),
             OrcTypeKind.List => new ListColumnWriter(node, column, compressor, Create(schema, node.Subtypes[0], compressor)),
             OrcTypeKind.Map => new MapColumnWriter(node, column, compressor, Create(schema, node.Subtypes[0], compressor), Create(schema, node.Subtypes[1], compressor)),
             _ => throw new NotSupportedException($"ORC type {node.Kind} is not written."),
@@ -1152,11 +1171,23 @@ internal sealed class StructColumnWriter(OrcWriteNode node, int column, OrcCompr
     /// <summary>Writes the root: every slot of the batch's columns from <paramref name="start"/> on, <paramref name="count"/> of them.</summary>
     public void WriteRoot(RecordBatch batch, int start, int count)
     {
+        BeginRows(start, count);
+        for (int f = 0; f < fields.Length; f++) WriteField(f, batch, count);
+    }
+
+    /// <summary>
+    /// <see cref="WriteRoot"/>'s own part: the root's <paramref name="count"/> rows from <paramref name="start"/> on, before
+    /// each field's (<see cref="WriteField"/>, on any thread).
+    /// </summary>
+    public void BeginRows(int start, int count)
+    {
         Span<int> slots = Scratch(_childSlots, count);
         for (int i = 0; i < count; i++) slots[i] = start + i;
         Group.AddValues(count);
-        for (int f = 0; f < fields.Length; f++) fields[f].Write(batch.Column(f), slots);
     }
+
+    /// <summary>Writes field <paramref name="field"/> of the rows <see cref="BeginRows"/> began (<paramref name="count"/> of them).</summary>
+    public void WriteField(int field, RecordBatch batch, int count) => fields[field].Write(batch.Column(field), _childSlots.AsSpan(0, count));
 
     protected override void FinishStreams(List<OrcStreamOut> streams) => Encoding = OrcEncodingKind.Direct;
 
