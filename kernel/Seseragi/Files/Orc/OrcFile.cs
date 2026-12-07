@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Network;
 using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files.IO;
 
@@ -192,13 +193,14 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
             .ConfigureAwait(false);
     }
 
-    /// <summary>Reads the footer of stripe <paramref name="index"/>.</summary>
-    internal async ValueTask<OrcStripeFooter> ReadStripeFooterAsync(int index, bool useAsync, CancellationToken ct)
+    /// <summary>Reads the footer of stripe <paramref name="index"/> (the request holding a place of <paramref name="gate"/>, by <paramref name="order"/>).</summary>
+    internal async ValueTask<OrcStripeFooter> ReadStripeFooterAsync(int index, bool useAsync, CancellationToken ct, RequestGate? gate = null, long order = 0)
     {
         OrcStripeInfo info = Footer.Stripes[index];
         long footerStart = (long)(info.Offset + info.IndexLength + info.DataLength);
         using var bytes = new NativeByteBuffer(0, pooled: true);
-        await ReadAsync(Source, footerStart, bytes, (int)info.FooterLength, useAsync, ct).ConfigureAwait(false);
+        using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(order, useAsync, ct).ConfigureAwait(false))
+            await ReadAsync(Source, footerStart, bytes, (int)info.FooterLength, useAsync, ct).ConfigureAwait(false);
         using var decompressed = new NativeByteBuffer(0, pooled: true);
         return OrcProto.StripeFooter(OrcCodec.Decompress(PostScript.Compression, CompressionBlockSize, bytes.Span[..(int)info.FooterLength],
             decompressed, $"stripe {index}'s footer"));
@@ -206,10 +208,12 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// Reads the bytes <paramref name="range"/> of stripe <paramref name="index"/> (of <paramref name="footer"/>; none:
-    /// nothing read), the stripe delivering the row groups <paramref name="groups"/> holds (null: every row).
+    /// nothing read) as <see cref="CoalescedReads.ReadRangesAsync"/> reads, its requests holding places of
+    /// <paramref name="gate"/> by <paramref name="order"/>; the stripe delivers the row groups <paramref name="groups"/>
+    /// holds (null: every row).
     /// </summary>
     internal async ValueTask<OrcStripe> ReadStreamsAsync(int index, OrcStripeFooter footer, (long Start, long End)? range, RowRanges? groups, bool useAsync,
-        CancellationToken ct)
+        CancellationToken ct, RequestGate? gate = null, long order = 0)
     {
         OrcStripeInfo info = Footer.Stripes[index];
         var scratch = new NativeByteBuffer(0, pooled: true);
@@ -218,7 +222,8 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
             if (range is var (start, end))
             {
                 if (end - start > int.MaxValue) throw new OrcFormatException($"ORC stripe {index}'s streams to read take more than 2 GB.");
-                await ReadAsync(Source, start, scratch, (int)(end - start), useAsync, ct).ConfigureAwait(false);
+                scratch.EnsureCapacity((int)(end - start));
+                await CoalescedReads.ReadRangesAsync(Source, [(start, scratch.Memory[..(int)(end - start)])], EndedEarly, gate, order, useAsync, ct).ConfigureAwait(false);
                 return new OrcStripe(index, info, footer, scratch, start, OrcSchema.Types, PostScript.Compression, CompressionBlockSize, groups);
             }
             return new OrcStripe(index, info, footer, scratch, (long)info.Offset, OrcSchema.Types, PostScript.Compression, CompressionBlockSize, groups);
@@ -232,12 +237,13 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// Reads <paramref name="pieces"/> of the streams of stripe <paramref name="index"/> (bytes from and to within a
-    /// stream; those at most <paramref name="gap"/> apart in one read, null: as the source suits, the reads one after another), the stripe delivering the row groups
-    /// <paramref name="groups"/> holds (null: every row) and decoding them as <paramref name="runs"/> from the
+    /// stream; those at most <paramref name="gap"/> apart in one read, null: as the source suits; the reads made as
+    /// <see cref="CoalescedReads.ReadAsync"/> makes them, holding places of <paramref name="gate"/> by
+    /// <paramref name="order"/>), the stripe delivering the row groups <paramref name="groups"/> holds (null: every row) and decoding them as <paramref name="runs"/> from the
     /// positions <paramref name="seek"/> gives (which it then owns; let go when the read fails).
     /// </summary>
     internal async ValueTask<OrcStripe> ReadPiecesAsync(int index, OrcStripeFooter footer, (int Column, OrcStreamKind Kind, long From, long To)[] pieces, RowRanges? groups,
-        OrcSeekIndex? seek, OrcRun[]? runs, bool useAsync, CancellationToken ct, long? gap = null)
+        OrcSeekIndex? seek, OrcRun[]? runs, bool useAsync, CancellationToken ct, long? gap = null, RequestGate? gate = null, long order = 0)
     {
         OrcStripeInfo info = Footer.Stripes[index];
         CoalescedReads? reads = null;
@@ -252,7 +258,7 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
                 ranges[i] = (starts[(column, kind)] + from, to - from);
             }
             reads = new CoalescedReads(ranges, gap ?? CoalescedReads.GapFor(Source));
-            foreach (var (start, length, buffer) in reads.Reads) await ReadAsync(Source, start, buffer, (int)length, useAsync, ct).ConfigureAwait(false);
+            await reads.ReadAsync(Source, EndedEarly, gate, order, useAsync, ct).ConfigureAwait(false);
             return new OrcStripe(index, info, footer, reads, pieces, OrcSchema.Types, PostScript.Compression, CompressionBlockSize, groups, seek, runs);
         }
         catch
@@ -380,6 +386,10 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
     {
         into.EnsureCapacity(length);
         int read = useAsync ? await source.ReadAtAsync(offset, into.Memory[..length], ct).ConfigureAwait(false) : source.ReadAt(offset, into.Span[..length]);
-        if (read != length) throw new OrcFormatException($"The ORC data ended early: {read} of {length} bytes at offset {offset}.");
+        if (read != length) throw EndedEarly(offset, read, length);
     }
+
+    /// <summary>The failure of a read at <paramref name="offset"/> that gave <paramref name="read"/> bytes of <paramref name="length"/>.</summary>
+    internal static OrcFormatException EndedEarly(long offset, int read, int length) =>
+        new($"The ORC data ended early: {read} of {length} bytes at offset {offset}.");
 }

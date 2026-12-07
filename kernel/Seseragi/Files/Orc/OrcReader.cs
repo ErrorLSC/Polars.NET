@@ -5,6 +5,7 @@ using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Network;
 using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files.IO;
 
@@ -252,12 +253,13 @@ public sealed class OrcReader : IDisposable
     /// row index to rule on its row groups, first the index streams of the filter's columns (and the row indexes of
     /// the columns decoded), then the data only when a group is left: where groups are ruled out, only the bytes of the
     /// runs of groups left (decoded from their positions), else the streams whole (the stripe delivering the groups left).
+    /// Each request holds a place of <paramref name="gate"/> (by <paramref name="order"/>) while it runs.
     /// </summary>
-    internal async ValueTask<OrcStripe> FetchStripeAsync(int index, bool useAsync, CancellationToken ct, bool fromPositions = true)
+    internal async ValueTask<OrcStripe> FetchStripeAsync(int index, bool useAsync, CancellationToken ct, bool fromPositions = true, RequestGate? gate = null, long order = 0)
     {
-        OrcStripeFooter footer = await _file.ReadStripeFooterAsync(index, useAsync, ct).ConfigureAwait(false);
+        OrcStripeFooter footer = await _file.ReadStripeFooterAsync(index, useAsync, ct, gate, order).ConfigureAwait(false);
         if (!fromPositions) Interlocked.Increment(ref _stripesReadAgain);
-        var (groups, seek) = _indexed is null ? (null, null) : await KeptGroupsAsync(index, footer, fromPositions, useAsync, ct).ConfigureAwait(false);
+        var (groups, seek) = _indexed is null ? (null, null) : await KeptGroupsAsync(index, footer, fromPositions, useAsync, ct, gate, order).ConfigureAwait(false);
         if (seek is not null)
         {
             (int, OrcStreamKind, long, long)[] pieces;
@@ -275,12 +277,12 @@ public sealed class OrcReader : IDisposable
             if (runs is not null)
             {
                 Interlocked.Increment(ref _stripesSeeked);
-                return await _file.ReadPiecesAsync(index, footer, pieces, groups, seek, runs, useAsync, ct, _options.FetchGap).ConfigureAwait(false);
+                return await _file.ReadPiecesAsync(index, footer, pieces, groups, seek, runs, useAsync, ct, _options.FetchGap, gate, order).ConfigureAwait(false);
             }
             seek.Dispose();
         }
         var range = groups is { IsEmpty: true } ? null : OrcStripe.Range(index, _file.Footer.Stripes[index], footer, _needed.Length, c => _needed[c]);
-        return await _file.ReadStreamsAsync(index, footer, range, groups, useAsync, ct).ConfigureAwait(false);
+        return await _file.ReadStreamsAsync(index, footer, range, groups, useAsync, ct, gate, order).ConfigureAwait(false);
 
         // The runs of row groups stripe index decodes: the groups holding the rows it delivers (those
         // selected in kept), consecutive ones together, the last cut at the last row; null when that
@@ -349,7 +351,8 @@ public sealed class OrcReader : IDisposable
     /// <see cref="OrcSeekIndex.Read"/>). Not read when they cannot tell more than the stripe's statistics did (a single
     /// group, no Bloom filter), or lie outside the stripe's index.
     /// </summary>
-    private async ValueTask<(RowRanges? Kept, OrcSeekIndex? Seek)> KeptGroupsAsync(int index, OrcStripeFooter footer, bool fromPositions, bool useAsync, CancellationToken ct)
+    private async ValueTask<(RowRanges? Kept, OrcSeekIndex? Seek)> KeptGroupsAsync(int index, OrcStripeFooter footer, bool fromPositions, bool useAsync, CancellationToken ct,
+        RequestGate? gate, long order)
     {
         bool[] indexed = _indexed!, bloomed = _bloomed!, needed = _needed;
         OrcStripeInfo info = _file.Footer.Stripes[index];
@@ -360,7 +363,7 @@ public sealed class OrcReader : IDisposable
         bool several = (long)info.Rows > stride;
         if (OrcStripe.IndexPieces(index, info, footer, indexed.Length, c => indexed[c] || several && needed[c], c => bloomed[c]) is not { Length: > 0 } pieces)
             return (null, null);
-        using OrcStripe read = await _file.ReadPiecesAsync(index, footer, pieces, null, null, null, useAsync, ct, _options.FetchGap).ConfigureAwait(false);
+        using OrcStripe read = await _file.ReadPiecesAsync(index, footer, pieces, null, null, null, useAsync, ct, _options.FetchGap, gate, order).ConfigureAwait(false);
         int groups = (int)(((long)info.Rows + stride - 1) / stride);
         int ruledOut;
         RowRanges? kept = _options.KeepGroups is { } keep ? Chosen(keep(index, groups), stride, (long)info.Rows, out ruledOut)

@@ -1,12 +1,14 @@
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Network;
 
 namespace Kaminari.Seseragi.Files.IO;
 
 /// <summary>
 /// Byte ranges of a source fetched in few reads: ranges whose gap is at most a given one (<see cref="GapFor"/> the
 /// source) share a read (which grows no larger than <see cref="Limit"/>; a single larger range is read alone), each
-/// read into a native buffer. The caller reads <see cref="Reads"/> (one after another, so a reader's requests stay in
-/// order), then finds each range's bytes in its read.
+/// read into a native buffer. <see cref="ReadAsync"/> makes the reads as the source suits, then each range's bytes are
+/// found in its read.
 /// </summary>
 internal sealed class CoalescedReads : IDisposable
 {
@@ -22,6 +24,16 @@ internal sealed class CoalescedReads : IDisposable
 
     /// <summary>A read of several ranges grows no larger than this.</summary>
     public const long Limit = 64L << 20;
+
+    /// <summary>
+    /// From a source that is not local, a read longer than this is cut into parts of about this size (at most), read
+    /// side by side when read asynchronously: one stream of a store's object is slow, and its latency is paid once for
+    /// the parts.
+    /// </summary>
+    public const int PartBytes = 8 << 20;
+
+    /// <summary>The most parts of one fetch from a source that is not local read at once, asynchronously (a dataset's request gate bounds all of its reads).</summary>
+    public const int Parallel = 8;
 
     private readonly List<(long Start, long Length, NativeByteBuffer Buffer)> _reads = [];
     private readonly (int Read, long Offset, int Length)[] _ranges;
@@ -85,6 +97,54 @@ internal sealed class CoalescedReads : IDisposable
                 var (start, size) = ranges[order[k]];
                 _ranges[order[k]] = (_reads.Count - 1, start - readStart, (int)size);
             }
+        }
+    }
+
+    /// <summary>Makes <see cref="Reads"/> (see <see cref="ReadRangesAsync"/>).</summary>
+    public ValueTask ReadAsync(IRandomAccess source, Func<long, int, int, Exception> ended, RequestGate? gate, long order, bool useAsync, CancellationToken ct,
+        int parallel = Parallel) =>
+        ReadRangesAsync(source, [.. _reads.Select(static r => (r.Start, r.Buffer.Memory[..(int)r.Length]))], ended, gate, order, useAsync, ct, parallel);
+
+    /// <summary>
+    /// Reads each of <paramref name="reads"/> (bytes from its start, filling its memory): from a local file or memory
+    /// one after another; from other sources, asynchronously, cut into parts of at most <paramref name="partBytes"/>, up
+    /// to <paramref name="parallel"/> of them at once (one: the reads whole, one after another). Blocking reads of other
+    /// sources stay whole, one after another on this thread: such a read may itself wait for the thread pool (a new
+    /// connection of <see cref="HttpClient.Send(HttpRequestMessage)"/> is made there), so parts run by the pool's
+    /// threads would hold them while they wait for the pool. Each request holds a place of <paramref name="gate"/> (by
+    /// <paramref name="order"/>) while it runs, never while it waits for another; one that comes back short fails with
+    /// <paramref name="ended"/>(offset, bytes read, bytes asked). Returns once no request runs (a failed one ends the
+    /// others first), so the memory can be let go then.
+    /// </summary>
+    public static async ValueTask ReadRangesAsync(IRandomAccess source, (long Start, Memory<byte> Into)[] reads, Func<long, int, int, Exception> ended, RequestGate? gate,
+        long order, bool useAsync, CancellationToken ct, int parallel = Parallel, int partBytes = PartBytes)
+    {
+        if (source is ILocalSource || parallel <= 1 || !useAsync)
+        {
+            foreach (var (start, into) in reads)
+            {
+                if (!into.IsEmpty) await ReadOneAsync(start, into, ct).ConfigureAwait(false);
+            }
+            return;
+        }
+        List<(long Start, Memory<byte> Into)> parts = [];
+        foreach (var (start, into) in reads)
+        {
+            int count = (int)((into.Length + (long)partBytes - 1) / partBytes);
+            for (int k = 0; k < count; k++)
+            {
+                int from = (int)((long)into.Length * k / count), to = (int)((long)into.Length * (k + 1) / count);
+                parts.Add((start + from, into[from..to]));
+            }
+        }
+        if (parts.Count == 1) await ReadOneAsync(parts[0].Start, parts[0].Into, ct).ConfigureAwait(false);
+        else await WorkGroup.ForAsync(parts.Count, parallel, (i, token) => ReadOneAsync(parts[i].Start, parts[i].Into, token), async: true, ct).ConfigureAwait(false);
+
+        async ValueTask ReadOneAsync(long start, Memory<byte> into, CancellationToken token)
+        {
+            using RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(order, useAsync, token).ConfigureAwait(false);
+            int read = useAsync ? await source.ReadAtAsync(start, into, token).ConfigureAwait(false) : source.ReadAt(start, into.Span);
+            if (read != into.Length) throw ended(start, read, into.Length);
         }
     }
 

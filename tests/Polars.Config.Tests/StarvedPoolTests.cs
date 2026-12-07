@@ -39,6 +39,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "nothing queued (control)", "iceberg append", "iceberg append partitioned", "iceberg append orc", "delta append", "delta read from a checkpoint",
         "parquet writer, caller's batches", "parquet dataset writer partitioned", "ipc dataset writer", "avro dataset writer",
         "ipc reader", "csv reader", "json reader", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
+        "orc reader, source not local", "parquet reader, source not local",
         "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
         "avro dataset reader", "orc dataset reader", "orc dataset reader, one thread", "parquet dataset united", "csv dataset united", "json dataset united", "ipc dataset united", "avro dataset united",
         "orc dataset united", "dataset readers, one request at a time", "iceberg read", "iceberg delete merge-on-read", "iceberg delete copy-on-write", "iceberg merge",
@@ -231,6 +232,38 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         return At(name) + "/*.orc";
     }
 
+    /// <summary>An ORC file of one stripe of 1.3 million random doubles, uncompressed (about 10 MB).</summary>
+    private static void BigOrc(string path)
+    {
+        var random = new Random(1);
+        var x = new DoubleArray.Builder().AppendRange(Enumerable.Range(0, 1_300_000).Select(_ => random.NextDouble()))
+            .Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+        var schema = new Apache.Arrow.Schema([new Apache.Arrow.Field("x", x.Data.DataType, false)], null);
+        using var writer = OrcWriter.Create(File.Create(path), schema, new OrcWriteOptions { Compression = OrcCompression.None });
+        writer.Write(new RecordBatch(schema, [x], x.Length));
+        writer.Complete();
+    }
+
+    /// <summary>A file read as a store's object is (not a local source).</summary>
+    private sealed class NotLocal(string path) : Kaminari.Seseragi.Files.IO.IRandomAccess, IDisposable
+    {
+        private readonly Microsoft.Win32.SafeHandles.SafeFileHandle _handle = File.OpenHandle(path);
+
+        public long Length => RandomAccess.GetLength(_handle);
+
+        public int ReadAt(long offset, Span<byte> destination)
+        {
+            int total = 0;
+            for (int n; total < destination.Length && (n = RandomAccess.Read(_handle, destination[total..], offset + total)) > 0;) total += n;
+            return total;
+        }
+
+        public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(ReadAt(offset, destination.Span));
+
+        public void Dispose() => _handle.Dispose();
+    }
+
     /// <summary>A stream that cannot seek (a socket, a pipe).</summary>
     private sealed class ForwardOnly(Stream inner) : Stream
     {
@@ -390,6 +423,35 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     using OrcReader reader = file.OpenReader();
                     Assert.Equal(2500, Count(reader.ReadBatches()));
                 };
+            case "orc reader, source not local":
+            {
+                // A stripe of about 10 MB from a source that is not local, read blocking: whole, on the calling thread.
+                Written("big.orc", BigOrc);
+                return () =>
+                {
+                    using var source = new NotLocal(At("big.orc"));
+                    using OrcFile file = OrcFile.Open(source);
+                    using OrcReader reader = file.OpenReader();
+                    Assert.Equal(1_300_000, Count(reader.ReadBatches()));
+                };
+            }
+            case "parquet reader, source not local":
+            {
+                // A row group of about 13 MB from a source that is not local, read blocking: whole, on the calling thread.
+                Written("big.parquet", path =>
+                {
+                    using var writer = ParquetWriter<Row>.Create(File.Create(path), new ParquetWriteOptions { RowGroupRows = 400_000, Compression = NoCompression.Instance, Dictionary = false });
+                    writer.WriteRows(Make(400_000));
+                    writer.Complete();
+                });
+                return () =>
+                {
+                    using var source = new NotLocal(At("big.parquet"));
+                    using ParquetFile file = ParquetFile.Open(source);
+                    using ParquetReader reader = file.OpenReader();
+                    Assert.Equal(400_000, Count(reader.ReadBatches()));
+                };
+            }
             case "csv reader":
                 Written("w.csv", path => { using var writer = CsvWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
                 return () => { using CsvReader reader = CsvReader.Open(At("w.csv"), new CsvReadOptions { UnitBytes = 64 << 10 }); Assert.Equal(Rows, Count(reader.ReadBatches())); };

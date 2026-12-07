@@ -501,9 +501,8 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
             OrcDecoding? decoding = null;
             try
             {
-                OrcStripe stripe;
-                using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(slot.Index, async, token).ConfigureAwait(false))
-                    stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token)).ConfigureAwait(false);
+                // Each request of the stripe holds a place of the gate while it runs (its parts side by side).
+                OrcStripe stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token, gate: gate, order: slot.Index)).ConfigureAwait(false);
                 Interlocked.Increment(ref owner._stripesRead);
                 if (stripe.Groups is { } groups) Interlocked.Add(ref owner._rowsInGroupsRuledOut, stripe.Rows - groups.RowCount);
                 RecordBatch? delivered;
@@ -529,8 +528,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
                 if (again)
                 {
                     Interlocked.Increment(ref owner._stripesReadAgain);
-                    using (RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(slot.Index, async, token).ConfigureAwait(false))
-                        stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token, fromPositions: false)).ConfigureAwait(false);
+                    stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token, fromPositions: false, gate, slot.Index)).ConfigureAwait(false);
                     using (stripe) delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel: threads.Threads > 1, ref owner._stripesSideBySide);
                 }
                 plan.Return(decoding);

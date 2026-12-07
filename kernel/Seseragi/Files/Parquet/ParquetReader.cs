@@ -1589,17 +1589,8 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         var chunks = new RowGroupChunks(pieces, whole, _options.FetchGap ?? CoalescedReads.GapFor(_file.Source), _buffers);
         try
         {
-            RequestGate? gate = _shared?.Requests; // blocking too: entered once this unit runs
-            foreach (var (start, length, buffer) in chunks.Reads)
-            {
-                if (gate is null)
-                {
-                    await ParquetFile.ReadExactlyAsync(_file.Source, start, buffer.Memory[..(int)length], useAsync, ct).ConfigureAwait(false);
-                    continue;
-                }
-                using RequestGate.Lease lease = await gate.EnterAsync(RequestOrder, useAsync, ct).ConfigureAwait(false);
-                await ParquetFile.ReadExactlyAsync(_file.Source, start, buffer.Memory[..(int)length], useAsync, ct).ConfigureAwait(false);
-            }
+            // Each request holds a place of the dataset's gate while it runs (blocking too: entered once this unit runs).
+            await chunks.ReadAsync(_file.Source, _shared?.Requests, RequestOrder, useAsync, ct).ConfigureAwait(false);
             return chunks;
         }
         catch
@@ -1697,7 +1688,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             _reads = new CoalescedReads(_ranges, gap, pool);
         }
 
-        public IReadOnlyList<(long Start, long Length, NativeByteBuffer Buffer)> Reads => _reads.Reads;
+        /// <summary>Makes the reads (see <see cref="CoalescedReads.ReadAsync"/>).</summary>
+        public ValueTask ReadAsync(IRandomAccess source, RequestGate? gate, long order, bool useAsync, CancellationToken ct) =>
+            _reads.ReadAsync(source, ParquetFile.EndedEarly, gate, order, useAsync, ct);
 
         /// <summary>Whether the leaf's chunk was fetched whole (one piece).</summary>
         public bool IsWhole(int leaf) => _whole[leaf];

@@ -71,6 +71,49 @@ public sealed class ParquetDatasetRequestTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ALargeChunk_FromARemoteSource_IsReadInParts(bool useAsync)
+    {
+        // One row group: about 10 MB of random doubles, uncompressed, in one chunk.
+        const int rows = 1_300_000;
+        var random = new Random(3);
+        double[] values = [.. Enumerable.Range(0, rows).Select(_ => random.NextDouble())];
+        var x = new DoubleArray.Builder().AppendRange(values).Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+        var schema = new Apache.Arrow.Schema([new Field("x", x.Data.DataType, false)], null);
+        byte[] bytes;
+        using (var stream = new MemoryStream())
+        {
+            using (var writer = ParquetWriter.Create(stream, schema, new ParquetWriteOptions { RowGroupRows = rows, Compression = NoCompression.Instance, Dictionary = false }))
+            {
+                writer.Write(new RecordBatch(schema, [x], rows));
+                writer.Complete();
+            }
+            bytes = stream.ToArray();
+        }
+        var source = new CoalescedReadsTests.Remote(bytes);
+        using var file = ParquetFile.Open(source);
+        using var reader = file.OpenReader();
+        List<double> read = [];
+        void Add(RecordBatch batch)
+        {
+            using (batch) read.AddRange(((DoubleArray)batch.Column("x")).Values.ToArray());
+        }
+        if (useAsync)
+        {
+            await foreach (RecordBatch batch in reader.ReadBatchesAsync()) Add(batch);
+        }
+        else
+        {
+            foreach (RecordBatch batch in reader.ReadBatches()) Add(batch);
+        }
+        Assert.Equal(values, read);
+        // Asynchronously in parts read side by side; blocking whole, on this thread.
+        Assert.Equal(useAsync ? 2 : 0, source.Requests.Count(static r => r.Length > CoalescedReads.PartBytes / 2 && r.Length <= CoalescedReads.PartBytes));
+        Assert.Equal(useAsync ? 0 : 1, source.Requests.Count(static r => r.Length > CoalescedReads.PartBytes));
+    }
+
+    [Theory]
     [InlineData(1, 8)]
     [InlineData(3, 8)]
     [InlineData(3, 1)]

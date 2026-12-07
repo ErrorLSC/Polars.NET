@@ -455,9 +455,12 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
         int n = useAsync
             ? await source.ReadAtAsync(offset, destination, ct).ConfigureAwait(false)
             : source.ReadAt(offset, destination.Span);
-        if (n != destination.Length)
-            throw new ParquetFormatException($"The Parquet data ended early: {n} of {destination.Length} bytes at offset {offset}.");
+        if (n != destination.Length) throw EndedEarly(offset, n, destination.Length);
     }
+
+    /// <summary>The failure of a read at <paramref name="offset"/> that gave <paramref name="read"/> bytes of <paramref name="length"/>.</summary>
+    internal static ParquetFormatException EndedEarly(long offset, int read, int length) =>
+        new($"The Parquet data ended early: {read} of {length} bytes at offset {offset}.");
 
     /// <summary>The source a file owns, and the native copy it reads instead.</summary>
     private sealed class Owned(IDisposable? source, NativeByteBuffer copy) : IDisposable
