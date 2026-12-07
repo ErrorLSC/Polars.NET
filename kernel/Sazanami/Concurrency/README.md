@@ -1,0 +1,147 @@
+# Kaminari.Sazanami.Concurrency
+
+The threading infrastructure every reader, writer and sink in the kernel runs on: one place for "run this work side by
+side, bounded, without depending on the thread pool". Look here before writing a queue, a helper loop, a semaphore or
+a `Task.Run` of your own.
+
+## The rule all of it follows
+
+Work on the thread pool is **help, never a dependency** (`AGENTS.md`):
+
+* A blocking caller never waits for work that only a pool worker can start. Whatever it may wait for is an item that
+  it can claim and run itself when no helper has started it; it then waits only for a thread that is already running
+  the item.
+* An item's body is synchronous and runs to its end on the thread that started it (an `await` inside would need a pool
+  worker again).
+* A budget slot is taken when a helper **starts**, never while it is queued.
+* Never block on `Task.Run` / `StartNew` work, an async continuation, or a raw wait handle the pool must set.
+
+`Polars.Config.Tests/StarvedPoolTests` checks the blocking entry points on a pool with no worker to spare; a new
+blocking entry point gets a case there.
+
+## Which one to use
+
+| You need | Use |
+|---|---|
+| Independent items, run by any free thread, joined by whoever needs them | `WorkGroup` (`Fork` / `Join`) |
+| Every index of a range done before going on | `WorkGroup.For` / `For<TLocal>` / `ForAsync` |
+| A bound on the threads busy at once, shared by several pieces of work | `WorkBudget` |
+| One small reusable unit that a helper may take once, else its owner runs it | `ClaimedWork` |
+| Items run ahead of a consumer that takes the results in order | `OrderedWindow<T>` |
+| Units of many groups (files of a dataset) run ahead, taken in order | `OrderedUnits<TGroup, TResult>` |
+| Map a sequence in parallel, results in source order | `OrderedParallel.Map` / `MapAsync` |
+| One implementation for the async API and the blocking API | `DualMode` |
+| The decode threads of one read shared by all its files | `DecodeThreads` |
+| A record-batch producer kept ahead on a thread of its own | `PrefetchExtensions.Prefetch` |
+
+## WorkGroup
+
+`WorkGroup(WorkBudget? budget)` is a scoped work-stealing queue: the rayon way, limited to one group.
+
+* **`Fork(body)`** queues an item (`Work` / `Work<T>`) and asks the pool for a helper. Only as many helpers as the
+  budget has threads are queued at once. The ones not queued are deferred: a helper that starts asks for the next while
+  items are left, so a full budget never drops an item.
+* **A helper** takes a slot of the budget when it starts. With none free it leaves, and the item stays queued for the
+  next helper or a joiner. Once it holds a slot it runs the group's items, oldest first, until the queue is empty.
+* **`Join(work, help: true)`** / **`Wait`**:
+  * runs the item on this thread when no one has started it;
+  * otherwise runs the group's other queued items meanwhile, oldest first, then waits for the thread running it.
+
+  `help: false` suits a consumer taking items in order, whose own item would otherwise wait behind later ones.
+* **`Drain(work)`** runs the oldest items first, then the item itself. Where many callers wait on one group, this keeps
+  the work on few things at once, their data in cache.
+* **`TryRun`** runs the item here if no one has started it.
+* **`WaitWithin`** runs it only on a free slot, else waits for a slot or for the helper.
+* **`JoinAsync`** never blocks: it runs the item when unstarted, else awaits it.
+* **`Drop`** lets an item go: one never started is skipped, one running is waited for. Drop pending items before
+  freeing memory they use.
+* **`For(from, to, maxDegreeOfParallelism, body)`**:
+  * the calling thread takes the indices in turn while helpers, asked for one at a time, take them too;
+  * after a failure no index starts, and the lowest failing index is rethrown;
+  * it waits only for the indices that running helpers took.
+
+  `For<TLocal>` gives each thread a local state. `ForAsync` is dual-mode: asynchronously it awaits up to the degree of
+  bodies at once.
+* Only threads waiting in a group run its items, never another group's (those may hold the group's locks or state).
+* `OnHelper` and `HasWaiting` are hints and test hooks.
+
+## WorkBudget
+
+`WorkBudget(int max)` is the number of threads a piece of work may keep busy. Pass one budget to every group and loop
+that belongs to the same piece of work (a file, a read, a sink), or let callers share one
+(`ParquetWriteOptions.SharedBudget`).
+
+* **`Hold()` / `TryHold(out holding)`** take a slot for this thread until the holding is disposed. A thread that holds
+  a slot already is not counted again, so a lane that helps with other items while it waits counts once.
+* **`Enter()` / `Exit()`** count a thread in whether or not a slot is left, for a thread that must not wait for one.
+* **`TryEnter()`** takes a slot only when one is free, for a helper.
+* `HasFree`, `HeldHere` and `Peak` (the most threads counted at once, for tests).
+
+## ClaimedWork
+
+A reusable unit of work, without allocations per run: claimed once (`TryClaim`, then `Run`), and done by whoever
+claims it first.
+
+* **`Complete()` / `Wait()`** run it on this thread when no helper took it, else wait for the helper; `Complete`
+  rethrows its failure.
+* **`Drop()`** skips it if no one started it, else waits.
+* **`Reset()`** readies it for its next run.
+* **`Help(budget)`** queues a pool item that runs it on a slot the caller already took (`TryEnter`).
+* **`Offer(budget)`** queues a pool item that takes a slot when it starts, if one is free.
+
+Either way the work is offered **once**: when the pool item finds no slot, or someone claimed the work first, the
+owner runs it when it calls `Complete`. Use `ClaimedWork` for work its owner will reach anyway, where a helper only
+brings it forward (Parquet page reads ahead, page preparation). Work that should go to whichever thread frees up
+first belongs in a `WorkGroup` (Parquet and ORC page compression).
+
+## Ordered consumers
+
+* **`OrderedWindow<T>`** runs items `0 .. count-1` ahead of one consumer that takes them in order:
+  * at most `window` items at once, within a byte budget, and the item taken next always starts;
+  * the window opens gradually (1, 2, 4, … items), so a consumer that stops early pays little;
+  * `Grow` adds items found while reading;
+  * blocking mode (`Take`) runs the items as `WorkGroup` work, asynchronous mode (`TakeAsync`) as pool tasks;
+  * results never taken are disposed with the window.
+* **`OrderedUnits<TGroup, TResult>`** does the same across groups of units (a dataset's files and their row groups or
+  batches):
+  * groups are planned ahead and join in order;
+  * a group may find its units as it is read (`UnitGroup.FindAsync`);
+  * failures come in order, and a group is freed once its last unit is taken;
+  * the source is an `IUnitSource`, and it is dual-mode as the window is.
+* **`OrderedParallel.Map` / `MapAsync`** map a sequence with up to `window` maps ahead, results in source order:
+  * the blocking maps are `WorkGroup` items;
+  * results dropped when the consumer stops go to `dropped`.
+
+## DualMode
+
+One implementation written as an `async` method taking `bool async` serves both APIs. With `async: false`, every
+`await` inside meets a completed task, so the call finishes on the caller's thread and never needs the pool.
+
+* `Sync` takes the result of such a call.
+* `Delay` either awaits a timer or blocks.
+* `Enumerate` turns either a blocking or an asynchronous source into one `IAsyncEnumerable`.
+
+## DecodeThreads
+
+The threads all decodes of one read share:
+
+* `Work` is the budget;
+* `Decodes` is one `WorkGroup` across the files, so waiting threads do the oldest decodes first;
+* `PeakDecoding` and `PeakHelperDecoding` are for tests.
+
+It is owned by the read; the readers it drives only use it.
+
+## Prefetch
+
+`Prefetch(bufferSize)` on an `IEnumerable<RecordBatch>` keeps up to `bufferSize` batches produced ahead, on a
+background thread of its own (not a pool worker). The default comes from `PrefetchOptions.DefaultBufferSize`, set by
+the environment variable `SAZANAMI_PREFETCH_SIZE`.
+
+## Testing threaded code
+
+* **Byte determinism.** Output must not depend on which thread ran what. Compare against one thread at several thread
+  counts, and force timing extremes with a budget of zero slots, so helpers never run and joiners do everything.
+* **Proof counters.** Byte equality alone also passes code that silently stays serial, so add counters showing the
+  parallel path ran (`WorkBudget.Peak`, `WorkGroup.OnHelper`, the peaks of `DecodeThreads`).
+* **Failures.** Rethrow the failure one thread would meet first (the lowest index; for columns, the first in column
+  order).

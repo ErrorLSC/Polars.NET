@@ -52,9 +52,37 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
     {
         work.Group = this;
         Interlocked.Increment(ref _waiting);
+        Prune();
         _queued.Enqueue(work);
+        Interlocked.Increment(ref _forked);
         AskForHelper();
         return work;
+    }
+
+    private int _forked;
+
+    /// <summary>The items forked so far (for tests).</summary>
+    internal int Forked => Volatile.Read(ref _forked);
+
+    /// <summary>The items in the queue, claimed or not (for tests).</summary>
+    internal int Queued => _queued.Count;
+
+    // Lets go of the items at the head of the queue that a joiner claimed (it ran or dropped them itself): a joiner that
+    // claims its own item leaves it queued, and while no helper finds a thread free to take items (the budget's threads
+    // all busy, or none) nothing else takes them, so every item would stay queued, holding what its body holds, for as
+    // long as the group lives. An item taken from the head unclaimed (another thread took the one looked at meanwhile)
+    // goes back to the tail.
+    private void Prune()
+    {
+        while (_queued.TryPeek(out Work? head) && head.IsClaimed)
+        {
+            if (!_queued.TryDequeue(out Work? taken)) return;
+            if (!taken.IsClaimed)
+            {
+                _queued.Enqueue(taken);
+                return;
+            }
+        }
     }
 
     // Queues a helper unless as many as may run at once (the budget's threads; with none, a thread per CPU) are queued
@@ -478,6 +506,9 @@ internal abstract class Work
 
     /// <summary>Whether the item is done (run, failed or dropped).</summary>
     public bool IsDone => Volatile.Read(ref _state) == 2;
+
+    /// <summary>Whether a thread claimed the item (it runs, or is done).</summary>
+    internal bool IsClaimed => Volatile.Read(ref _state) != 0;
 
     /// <summary>Whether it ran (it was not dropped before it started).</summary>
     public bool Ran => _ran;

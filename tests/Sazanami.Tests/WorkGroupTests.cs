@@ -53,6 +53,29 @@ public class WorkGroupTests
     }
 
     [Fact]
+    public void Items_their_joiners_ran_do_not_stay_queued()
+    {
+        // No helper can start: each item is claimed by its joiner, which leaves it queued; later forks let those at
+        // the head go, whether the joiner takes each at once or the oldest of a few.
+        var group = new WorkGroup(Full());
+        for (int i = 0; i < 1000; i++)
+        {
+            int k = i;
+            Assert.Equal(k, group.Join(group.Fork(() => k)));
+        }
+        Assert.True(group.Queued <= 1, $"{group.Queued} items stay queued");
+        Queue<Work<int>> ahead = [];
+        for (int i = 0; i < 1000; i++)
+        {
+            int k = i;
+            ahead.Enqueue(group.Fork(() => k));
+            if (ahead.Count > 3) group.Join(ahead.Dequeue());
+        }
+        Assert.True(group.Queued <= 5, $"{group.Queued} items stay queued");
+        Assert.Equal(2000, group.Forked);
+    }
+
+    [Fact]
     public void A_failure_reaches_the_joiner_as_thrown()
     {
         var group = new WorkGroup(Full());
