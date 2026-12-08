@@ -213,6 +213,64 @@ public sealed class ParquetWriterRunTests
     }
 
     [Fact]
+    public void TheSlowestColumns_StartFirst_AsTheirTimesGo()
+    {
+        // Five columns whose times a row the test sets (a write's ticks are its rows' times): index order until
+        // measured, then the slowest first (the same times in column order); a column slowed down leads after a write
+        // (half the old time, half the new: a long run does not outweigh a short write). A run of segments and a write
+        // of one segment alike. The file is the one a thread writes in column order.
+        const int rows = 40_000;
+        RecordBatch batch = Batch([.. Enumerable.Range(0, 5).Select(c =>
+            ($"c{c}", Fixed(Int64Type.Default, [.. Enumerable.Range(0, rows).Select(i => (long?)(i * (c + 1)))]), true))]);
+        var options = new ParquetWriteOptions { MaxDegreeOfParallelism = 2 };
+        using var one = new MemoryStream();
+        using (var writer = ParquetWriter.Create(one, batch.Schema, options with { MaxDegreeOfParallelism = 1, LeaveOpen = true }))
+        {
+            foreach (RecordBatch part in Parts()) writer.Write(part);
+            writer.Complete();
+        }
+        long[] weights = [1, 2, 2, 50, 4];
+        var gate = new Lock();
+        var started = new int[5]; // by place in the start order, the column that started there
+        int rowsWritten = 0;
+        using var many = new MemoryStream();
+        using (var writer = ParquetWriter.Create(many, batch.Schema, options with { LeaveOpen = true }))
+        {
+            writer.ColumnRan = (place, column, ticks) =>
+            {
+                lock (gate) started[place] = column;
+                return weights[column] * rowsWritten * 1000L;
+            };
+            RecordBatch[] parts = Parts();
+            Assert.Equal([0, 1, 2, 3, 4], writer.StartOrder);
+            Write(writer, parts[0]); // a run of segments
+            Assert.Equal(1, writer.RunsSideBySide);
+            Assert.Equal([0, 1, 2, 3, 4], started);
+            Assert.Equal([3, 4, 1, 2, 0], writer.StartOrder);
+            Write(writer, parts[1]); // one segment
+            Assert.Equal(1, writer.RunsSideBySide);
+            Assert.Equal([3, 4, 1, 2, 0], started);
+            weights = [200, 2, 2, 1, 4];
+            Write(writer, parts[2]);
+            Assert.Equal([3, 4, 1, 2, 0], started);
+            Assert.Equal([0, 3, 4, 1, 2], writer.StartOrder);
+            Write(writer, parts[3]);
+            Assert.Equal([0, 3, 4, 1, 2], started);
+            writer.Complete();
+        }
+        Assert.True(one.ToArray().AsSpan().SequenceEqual(many.ToArray()), "the start order changed the file");
+
+        void Write(ParquetWriter writer, RecordBatch part)
+        {
+            rowsWritten = part.Length;
+            writer.Write(part);
+        }
+
+        // A run of two segments, then writes of one segment (times are a row's: any rows count alike).
+        RecordBatch[] Parts() => [batch.Slice(0, 30_000), batch.Slice(30_000, 5_000), batch.Slice(35_000, 2_500), batch.Slice(37_500, 2_500)];
+    }
+
+    [Fact]
     public void AFailingRun_ReportsTheFailureOneThreadMeetsFirst()
     {
         // Three segments and a bit: the first column fails in the third segment, the second in the first. One thread

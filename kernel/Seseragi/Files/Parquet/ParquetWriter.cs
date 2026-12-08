@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.ExceptionServices;
 using Apache.Arrow;
@@ -36,6 +37,13 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     private readonly ColumnPlan[] _plans;
     private ColumnWriter[] _columns;   // the open row group's column writers (with the caller owning the batches)
     private Shredder?[] _shredders;
+    // The order the columns start in when they write side by side (the caller owning the batches): the slowest first,
+    // by their time a row measured in the runs before (halved at each run, the new run's added), so the column that
+    // takes longest does not start last when the threads are fewer than the columns (a tail every run, a thread at work
+    // alone). Index order until measured. The order changes no byte: each column writes its own pages.
+    private readonly int[] _startOrder;
+    private readonly double[] _ticksPerRow;
+    private readonly long[] _runTicks; // a run's ticks by column, each written by the thread that ran it
     // The shredders CheckBatch validates nested columns with when row groups are encoded side by side: those of the
     // sets may be encoding meanwhile, and a validation walk shares a shredder's state (made on first need).
     private Shredder?[]? _validators;
@@ -102,6 +110,9 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             _footer.EnableEncryption();
         }
         (_columns, _shredders) = NewColumns();
+        _startOrder = [.. Enumerable.Range(0, _plans.Length)];
+        _ticksPerRow = new double[_plans.Length];
+        _runTicks = new long[_plans.Length];
         if (options.BatchOwnership == BatchOwnership.Writer && options.MaxDegreeOfParallelism > 1)
         {
             _lanes = new WorkGroup(_budget);
@@ -774,23 +785,21 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
 
     /// <summary>
     /// <see cref="WriteColumns"/>'s parallel half, apart (its closures are allocated only here): each column writes the
-    /// run's segments in turn, a call each (pages are cut as one thread cuts them); after a failure a column writes no
-    /// more, and the first failure in segment, then column order (what one thread would meet first) is rethrown.
+    /// run's segments in turn, a call each (pages are cut as one thread cuts them), the columns started slowest first
+    /// (<see cref="_startOrder"/>, ordered again after the run); after a failure a column writes no more, and the first
+    /// failure in segment, then column order (what one thread would meet first) is rethrown.
     /// </summary>
     private void WriteColumnsSideBySide(RecordBatch batch, int at, int take)
     {
-        if (take <= SegmentRows)
-        {
-            ForEachColumnSideBySide(c => WriteColumn(_columns[c], _shredders[c], batch.Column(_plans[c].Field), at, take));
-            return;
-        }
-        RunsSideBySide++;
+        if (take > SegmentRows) RunsSideBySide++;
         var failures = new (int Segment, Exception Error)?[_columns.Length];
-        WorkGroup.For(0, _columns.Length, _budget.Max, c =>
+        WorkGroup.For(0, _columns.Length, _budget.Max, i =>
         {
+            int c = _startOrder[i];
             using WorkBudget.Holding held = _budget.Hold();
             IArrowArray array = batch.Column(_plans[c].Field);
             int segment = 0;
+            long started = Stopwatch.GetTimestamp();
             try
             {
                 for (int from = at, end = at + take; from < end; from += SegmentRows, segment++)
@@ -800,6 +809,8 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             {
                 failures[c] = (segment, e);
             }
+            long ticks = Stopwatch.GetTimestamp() - started;
+            _runTicks[c] = ColumnRan is { } ran ? ran(i, c, ticks) : ticks;
         });
         (int Segment, Exception Error)? first = null;
         foreach (var failure in failures)
@@ -807,7 +818,28 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             if (failure is { } f && (first is not { } seen || f.Segment < seen.Segment)) first = f;
         }
         if (first is { } met) ExceptionDispatchInfo.Throw(met.Error);
+        for (int c = 0; c < _ticksPerRow.Length; c++)
+        {
+            double perRow = (double)_runTicks[c] / take;
+            _ticksPerRow[c] = _ticksPerRow[c] == 0 ? perRow : (_ticksPerRow[c] + perRow) / 2;
+        }
+        _startOrder.AsSpan().Sort(new SlowestFirst(_ticksPerRow));
     }
+
+    /// <summary>Orders columns by their time a row, the slowest first; the same times by column.</summary>
+    private readonly struct SlowestFirst(double[] ticksPerRow) : IComparer<int>
+    {
+        public int Compare(int a, int b) => ticksPerRow[b].CompareTo(ticksPerRow[a]) is var order and not 0 ? order : a.CompareTo(b);
+    }
+
+    /// <summary>
+    /// For tests: called after each column's part of a side-by-side write with its place in the start order, the column
+    /// and the ticks it took; returns the ticks to count (a test sets the columns' times).
+    /// </summary>
+    internal Func<int, int, long, long>? ColumnRan { get; set; }
+
+    /// <summary>The order the columns start in when they next write side by side (for tests).</summary>
+    internal int[] StartOrder => [.. _startOrder];
 
     /// <summary>The runs of more than one segment written side by side (for tests: the path ran).</summary>
     internal int RunsSideBySide { get; private set; }
