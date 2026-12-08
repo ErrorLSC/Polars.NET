@@ -1,8 +1,11 @@
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Kernels;
 using Array = System.Array;
 
 namespace Kaminari.Seseragi.Files.Parquet.Writing;
@@ -30,7 +33,8 @@ internal sealed record LeafStep(bool Optional, string Path) : ShredStep(Optional
 /// positions in the leaf array of the values present. Children are taken from the parents' raw array data (a parent's
 /// offset applies to them; nulls of a parent hide whatever its children hold). A null where the schema says
 /// non-nullable is refused (<see cref="Validate"/> runs the same walk without output, before anything is written).
-/// The levels and positions are in native memory, freed by <see cref="Dispose"/>.
+/// The levels and positions are in native memory, freed by <see cref="Dispose"/>. Where the values present lie
+/// together (no null on the way) only the first one's position is given (<see cref="First"/>).
 /// </summary>
 internal sealed class Shredder(ShredStep[] steps) : IDisposable
 {
@@ -49,6 +53,12 @@ internal sealed class Shredder(ShredStep[] steps) : IDisposable
         ListStep list => list.Layout is ListLayout.List or ListLayout.LargeList or ListLayout.FixedSize,
         _ => false,
     });
+
+    // Structs (one at least) right down to the leaf, no list on the way (ShredStructs): by node, the bit of the first
+    // row and a word of rows present (kept off the stack: a method that allocates on it is not tiered up by PGO).
+    private readonly bool _structs = steps.Length > 1 && steps[^1] is LeafStep && Array.TrueForAll(steps[..^1], static step => step is StructStep);
+    private long[]? _bit;
+    private ulong[]? _present;
     private NativeArray<byte> _slotDef = new(), _slotRep = new(), _nextDef = new(), _nextRep = new();
     private NativeArray<int> _slotAt = new(), _nextAt = new();
 
@@ -57,9 +67,15 @@ internal sealed class Shredder(ShredStep[] steps) : IDisposable
 
     public ReadOnlySpan<byte> Def => _def.AsSpan(0, Levels);
     public ReadOnlySpan<byte> Rep => _rep.AsSpan(0, Levels);
-    public ReadOnlySpan<int> Indices => _indices.AsSpan(0, Values);
+    public ReadOnlySpan<int> Indices => First >= 0 ? default : _indices.AsSpan(0, Values);
     public int Levels { get; private set; }
     public int Values { get; private set; }
+
+    /// <summary>
+    /// The position of the first value present when the values lie together (positions <see cref="First"/> ..
+    /// +<see cref="Values"/>; <see cref="Indices"/> is empty then), else -1 (<see cref="Indices"/> lists them).
+    /// </summary>
+    public int First { get; private set; } = -1;
 
     /// <summary>Whether rows are walked one by one even where the bulk walk could take them (for tests: its oracle).</summary>
     internal bool PerRow { get; init; }
@@ -71,6 +87,7 @@ internal sealed class Shredder(ShredStep[] steps) : IDisposable
     public void Shred(IArrowArray column, int offset, int count)
     {
         Levels = Values = 0;
+        First = -1;
         Leaf = null;
         _emit = true;
         if (_bulk && !PerRow) ShredBulk(column, offset, count);
@@ -221,7 +238,7 @@ internal sealed class Shredder(ShredStep[] steps) : IDisposable
     /// </summary>
     private void ShredBulk(IArrowArray column, int offset, int count)
     {
-        if (ShredList(column, offset, count)) return;
+        if (ShredList(column, offset, count) || ShredStructs(column, offset, count)) return;
         _slotDef.Reserve(count);
         _slotRep.Reserve(count);
         _slotAt.Reserve(count);
@@ -300,6 +317,15 @@ internal sealed class Shredder(ShredStep[] steps) : IDisposable
         Span<int> indices = _indices.AsSpan(0, bound);
         byte present = list.Optional ? (byte)1 : (byte)0, item = (byte)(present + 1), value = (byte)(item + (leafStep.Optional ? 1 : 0));
         byte repeated = (byte)list.RepLevel;
+        // No null list or item: each item a value at a level of its own, the items one range (unless a list is empty:
+        // the loop below takes it all).
+        if (validity.IsEmpty && leafValidity.IsEmpty && DenseItems(list, offsets32, offsets64, first, count, (int)items, def, rep, value, repeated))
+        {
+            Levels = Values = (int)items;
+            First = checked((int)Range(list, offsets32, offsets64, first).Start);
+            Leaf = leaf;
+            return true;
+        }
         int levels = 0, values = 0;
         for (int row = first; row < first + count; row++)
         {
@@ -332,6 +358,131 @@ internal sealed class Shredder(ShredStep[] steps) : IDisposable
             }
         }
         Levels = levels;
+        Values = values;
+        Leaf = values > 0 ? leaf : null;
+        return true;
+    }
+
+    /// <summary>
+    /// The levels of list rows <paramref name="first"/> .. +<paramref name="count"/> holding <paramref name="items"/>
+    /// items, none null, when no list is empty: every item's definition level is a value's, its repetition level the
+    /// list's but at the start of a row. False when a list is empty (or none holds an item): the levels are then
+    /// unfinished.
+    /// </summary>
+    private static bool DenseItems(ListStep list, ReadOnlySpan<int> offsets32, ReadOnlySpan<long> offsets64, int first, int count, int items,
+        Span<byte> def, Span<byte> rep, byte value, byte repeated)
+    {
+        if (items == 0) return false;
+        def[..items].Fill(value);
+        rep[..items].Fill(repeated);
+        switch (list.Layout)
+        {
+            case ListLayout.List:
+            {
+                ReadOnlySpan<int> offsets = offsets32.Slice(first, count + 1);
+                int origin = offsets[0];
+                for (int row = 0; row < count; row++)
+                {
+                    if (offsets[row + 1] == offsets[row]) return false;
+                    rep[offsets[row] - origin] = 0;
+                }
+                return true;
+            }
+            case ListLayout.LargeList:
+            {
+                ReadOnlySpan<long> offsets = offsets64.Slice(first, count + 1);
+                long origin = offsets[0];
+                for (int row = 0; row < count; row++)
+                {
+                    if (offsets[row + 1] == offsets[row]) return false;
+                    rep[(int)(offsets[row] - origin)] = 0;
+                }
+                return true;
+            }
+            default:
+                // A fixed size (items > 0: not 0): a row every that many items.
+                for (int at = 0; at < items; at += list.FixedSize) rep[at] = 0;
+                return true;
+        }
+    }
+
+    /// <summary>
+    /// Structs down to a plain leaf (no list on the way): a row is a slot at every node, at the row shifted by the
+    /// offsets of the structs above, so its levels come from the nodes' validity bits, a word of rows at a time: a row
+    /// is present at a node while every node down to it is valid, and its definition level counts the optional nodes
+    /// it is present at. With no validity bits on the way the values present are the rows, one range
+    /// (<see cref="First"/>). The same as the step walk. False (nothing done) for any other shape.
+    /// </summary>
+    private bool ShredStructs(IArrowArray column, int offset, int count)
+    {
+        if (!_structs) return false;
+        int nodes = steps.Length;
+        // The node arrays (built once per shredding, as the step walk builds them) and the bit of row `offset` at each.
+        long[] bit = _bit ??= new long[nodes];
+        IArrowArray array = column;
+        long shift = offset;
+        bool dense = true;
+        byte max = 0;
+        for (int s = 0; s < nodes; s++)
+        {
+            ArrayData data = array.Data;
+            shift += data.Offset;
+            bit[s] = shift;
+            dense &= Validity(data).IsEmpty;
+            if (steps[s].Optional) max++;
+            if (s < nodes - 1) array = Child(s + 1, data, ((StructStep)steps[s]).Child);
+        }
+        IArrowArray leaf = array;
+        if (leaf is DictionaryArray || leaf.Data.DataType.TypeId is ArrowTypeId.Union or ArrowTypeId.Null or ArrowTypeId.RunEndEncoded) return false;
+        // The leaf's positions: its rows, shifted by the structs' offsets (not its own).
+        int first = checked((int)(bit[nodes - 1] - leaf.Data.Offset));
+        _def.Reserve(count);
+        _rep.Reserve(count);
+        Span<byte> def = _def.AsSpan(0, count);
+        _rep.AsSpan(0, count).Clear();
+        Levels = count;
+        if (dense)
+        {
+            def.Fill(max);
+            Values = count;
+            if (count > 0) (First, Leaf) = (first, leaf);
+            return true;
+        }
+        _indices.Reserve(count);
+        Span<int> indices = _indices.AsSpan(0, count);
+        ulong[] present = _present ??= new ulong[nodes];
+        int values = 0;
+        for (int row = 0; row < count; row += 64)
+        {
+            int n = Math.Min(64, count - row);
+            ulong all = Masks.LastWord(n), live = all;
+            for (int s = 0; s < nodes; s++)
+            {
+                ReadOnlySpan<byte> validity = Validity((s == 0 ? column : _arrays[s]!).Data);
+                if (!validity.IsEmpty)
+                {
+                    ulong valid = Bits.Word(validity, bit[s] + row);
+                    if ((live & ~valid) != 0 && !steps[s].Optional) Refuse(steps[s]);
+                    live &= valid;
+                }
+                present[s] = live;
+            }
+            Span<byte> levels = def.Slice(row, n);
+            if (live == all) levels.Fill(max);
+            else
+            {
+                for (int k = 0; k < n; k++)
+                {
+                    byte level = 0;
+                    for (int s = 0; s < nodes && (present[s] >> k & 1) != 0; s++)
+                    {
+                        if (steps[s].Optional) level++;
+                    }
+                    levels[k] = level;
+                }
+            }
+            for (ulong set = live; set != 0; set &= set - 1) indices[values++] = first + row + BitOperations.TrailingZeroCount(set);
+        }
         Values = values;
         Leaf = values > 0 ? leaf : null;
         return true;

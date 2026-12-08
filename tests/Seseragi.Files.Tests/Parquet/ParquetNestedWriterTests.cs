@@ -82,6 +82,58 @@ public sealed class ParquetNestedWriterTests : IDisposable
     }
 
     /// <summary>
+    /// Nested columns without nulls, whose values the shredder hands over as one range (lists of every layout, of
+    /// numbers, strings and booleans; structs down to their leaves; long lists, more levels than a writer's step), and
+    /// a struct with nulls beside them: written from slices in small pages, with and without dictionaries, read back.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void NestedColumnsWithoutNulls_ComeBack(bool dictionary)
+    {
+        const int rows = 1500;
+        var random = new Random(dictionary ? 3 : 4);
+        int[] offsets = new int[rows + 1];
+        for (int i = 0; i < rows; i++) offsets[i + 1] = offsets[i] + (i % 211 == 0 ? 5000 : random.Next(1, 8));
+        int items = offsets[rows];
+        long[] longOffsets = [.. offsets.Select(o => (long)o)];
+        IArrowArray longs = Fixed(Int64Type.Default, [.. Enumerable.Range(0, items).Select(k => (long?)(k % 1000))]);
+        IArrowArray strings = Strings([.. Enumerable.Range(0, items).Select(k => $"v{k % 37}")]);
+        IArrowArray bools = ArrowArrayFactory.BuildArray(new ArrayData(BooleanType.Default, items, 0, 0,
+            [ArrowBuffer.Empty, Validity([.. Enumerable.Range(0, items).Select(k => k % 5 < 2)])]));
+        IArrowArray doubles = Fixed(DoubleType.Default, [.. Enumerable.Range(0, 3 * rows).Select(k => (double?)(k % 50))]);
+        var structType = new StructType([new Field("a", Int64Type.Default, true), new Field("g", StringType.Default, false), new Field("v", DoubleType.Default, true)]);
+        bool[] all = [.. Enumerable.Range(0, rows).Select(_ => true)];
+        IArrowArray[] StructChildren(bool nulls) =>
+        [
+            Fixed(Int64Type.Default, [.. Enumerable.Range(0, rows).Select(k => nulls && k % 7 == 0 ? null : (long?)k)]),
+            Strings([.. Enumerable.Range(0, rows).Select(k => $"group{k % 50}")]),
+            Fixed(DoubleType.Default, [.. Enumerable.Range(0, rows).Select(k => nulls && k % 11 == 0 ? null : (double?)(k * 0.5))]),
+        ];
+        RecordBatch batch = Batch(
+            ("l", List(new ListType(new Field("item", Int64Type.Default, true)), offsets, longs, all), true),
+            ("large", ArrowArrayFactory.BuildArray(new ArrayData(new LargeListType(new Field("item", StringType.Default, false)), rows, 0, 0,
+                [ArrowBuffer.Empty, new ArrowBuffer(System.Runtime.InteropServices.MemoryMarshal.AsBytes(longOffsets.AsSpan()).ToArray())], [strings.Data])), false),
+            ("bits", List(new ListType(new Field("item", BooleanType.Default, true)), offsets, bools, all), true),
+            ("fixed", ArrowArrayFactory.BuildArray(new ArrayData(new FixedSizeListType(new Field("item", DoubleType.Default, true), 3), rows, 0, 0, [ArrowBuffer.Empty], [doubles.Data])), true),
+            ("st", Struct(structType, StructChildren(nulls: false), all), true),
+            ("stNulls", Struct(structType, StructChildren(nulls: true), [.. Enumerable.Range(0, rows).Select(k => k % 13 != 0)]), true));
+        var options = new ParquetWriteOptions { Dictionary = dictionary, DataPageRows = 97, DataPageBytes = 20_000, RowGroupRows = 900, DictionaryPageBytes = 2000 };
+        // From slices (the first value of a column past its array's start), and whole (at its start).
+        foreach (int from in (int[])[3, 0])
+        {
+            string path = Path($"dense{dictionary}{from}.parquet");
+            ParquetWriter.Write(path, batch.Schema, from == 0 ? [batch] : [batch.Slice(3, 700), batch.Slice(703, 797)], options);
+            string[][] read = ReadBack(path);
+            for (int c = 0; c < batch.ColumnCount; c++)
+            {
+                string[] want = ParquetNestedData.Canonical(batch.Column(c))[from..];
+                Assert.True(want.SequenceEqual(read[c]), $"from {from}, column {batch.Schema.FieldsList[c].Name}: row {want.Zip(read[c]).TakeWhile(p => p.First == p.Second).Count()}");
+            }
+        }
+    }
+
+    /// <summary>
     /// Nested columns read back in batches of a few records and through row selections: records cut by batches, pages
     /// and skips anywhere among a page's levels (record starts counted a word of levels at a time) come out whole.
     /// </summary>

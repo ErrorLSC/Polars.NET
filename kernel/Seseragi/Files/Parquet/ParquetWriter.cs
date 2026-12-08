@@ -955,7 +955,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         {
             int n = Math.Min(1024, take - step);
             shredder.Shred(array, at + step, n);
-            column.Write(shredder.Def, shredder.Rep, shredder.Leaf, shredder.Indices);
+            column.Write(shredder.Def, shredder.Rep, shredder.Leaf, shredder.Indices, shredder.First);
         }
     }
 

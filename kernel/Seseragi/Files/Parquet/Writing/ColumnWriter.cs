@@ -314,9 +314,11 @@ internal abstract class ColumnWriter : IDisposable
 
     /// <summary>
     /// Adds shredded rows: their levels (a row starts at each repetition level 0) and the positions in
-    /// <paramref name="leaf"/> of the values present. Pages close only between rows.
+    /// <paramref name="leaf"/> of the values present: <paramref name="indices"/>, or with <paramref name="first"/> 0 or
+    /// more the positions from there on, one after another (as one run, without nulls, the flat way). Pages close only
+    /// between rows.
     /// </summary>
-    public void Write(ReadOnlySpan<byte> def, ReadOnlySpan<byte> rep, IArrowArray? leaf, ReadOnlySpan<int> indices)
+    public void Write(ReadOnlySpan<byte> def, ReadOnlySpan<byte> rep, IArrowArray? leaf, ReadOnlySpan<int> indices, int first = -1)
     {
         while (!def.IsEmpty)
         {
@@ -328,18 +330,26 @@ internal abstract class ColumnWriter : IDisposable
             EnsureLevels(levels);
             def[..levels].CopyTo(_pageDef.AsSpan(_pageLevels));
             if (_maxRep > 0) rep[..levels].CopyTo(_pageRep.AsSpan(_pageLevels));
-            if (values > 0) AppendAt(leaf!, indices[..values]);
+            if (values > 0 && first >= 0)
+            {
+                Append(leaf!, first, values, nulls: 0);
+                first += values;
+            }
+            else if (values > 0)
+            {
+                AppendAt(leaf!, indices[..values]);
+                indices = indices[values..];
+            }
             _pageRows += rows;
             _pageLevels += levels;
             _pageNulls += nulls;
             def = def[levels..];
             rep = rep[levels..];
-            indices = indices[values..];
             if (_pageRows >= _settings.PageRows || PagePlainBytes >= _settings.PageBytes) FlushPage();
         }
     }
 
-    /// <summary>The levels a step of <see cref="Write(ReadOnlySpan{byte}, ReadOnlySpan{byte}, IArrowArray?, ReadOnlySpan{int})"/> takes before the page's size is checked (a row is never split).</summary>
+    /// <summary>The levels a step of <see cref="Write(ReadOnlySpan{byte}, ReadOnlySpan{byte}, IArrowArray?, ReadOnlySpan{int}, int)"/> takes before the page's size is checked (a row is never split).</summary>
     internal const int LevelStep = 4096;
 
     /// <summary>
