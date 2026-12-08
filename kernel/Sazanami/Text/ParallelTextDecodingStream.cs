@@ -8,8 +8,9 @@ namespace Kaminari.Sazanami.Text;
 /// <summary>
 /// A stream of text read as UTF-8, its blocks decoded side by side: for encodings whose characters can be found from any
 /// block boundary (UTF-16 at an even offset outside a surrogate pair, single-byte pages anywhere), the source is read in
-/// order in blocks, each decoded by its own decoder on the pool (a window of them ahead of the reader), and the text
-/// handed over in order — as <see cref="TextDecodingStream"/> gives it (invalid units of a strict decoder become
+/// order in blocks, each decoded by its own decoder as an item of a <see cref="WorkGroup"/> (a window of them ahead of
+/// the reader, run by helpers of the pool; a block no helper has started when the reader comes to it is decoded by the
+/// reader: a blocking reader never waits for the pool), and the text handed over in order — as <see cref="TextDecodingStream"/> gives it (invalid units of a strict decoder become
 /// <see cref="TextDecodingStream.InvalidMark"/>). Buffers are native.
 /// </summary>
 internal sealed class ParallelTextDecodingStream : Stream
@@ -19,7 +20,9 @@ internal sealed class ParallelTextDecodingStream : Stream
     private readonly Func<TextDecoder> _decoder;
     private readonly bool _utf16, _bigEndian, _leaveOpen;
     private readonly int _window, _block;
-    private readonly Queue<Task<(NativeByteBuffer Text, int Length)>> _ahead = new();
+    private readonly WorkGroup _decodes = new();
+    // The blocks decoding ahead, with their raw bytes (released by the decode, or here when it never starts).
+    private readonly Queue<(Work<(NativeByteBuffer Text, int Length)> Decode, NativeByteBuffer Raw)> _ahead = new();
     private NativeByteBuffer? _carry; // raw bytes held back for the next block (half a code unit or pair)
     private int _carryLength, _skip;
     private bool _ended;
@@ -102,8 +105,9 @@ internal sealed class ParallelTextDecodingStream : Stream
         (_at, _length) = (0, 0);
         while (!_ended && _ahead.Count < _window) await StartBlock(useAsync, ct).ConfigureAwait(false);
         if (_ahead.Count == 0) return false;
-        Task<(NativeByteBuffer Text, int Length)> next = _ahead.Dequeue();
-        (_current, _length) = useAsync ? await next.ConfigureAwait(false) : next.GetAwaiter().GetResult();
+        Work<(NativeByteBuffer Text, int Length)> next = _ahead.Dequeue().Decode;
+        // Taken in order: the next block, decoded here when no helper has started it.
+        (_current, _length) = useAsync ? await _decodes.JoinAsync(next).ConfigureAwait(false) : _decodes.Join(next, help: false);
         return true;
     }
 
@@ -152,8 +156,8 @@ internal sealed class ParallelTextDecodingStream : Stream
                 return;
             }
             NativeByteBuffer block = raw;
-            // Not cancellable: the task owns the block from here, and only running it releases the block.
-            _ahead.Enqueue(Task.Run(() => DecodeBlock(block, cut), CancellationToken.None));
+            // The decode owns the block from here: running it releases the block (dropping it unstarted, Dispose does).
+            _ahead.Enqueue((_decodes.Fork(() => DecodeBlock(block, cut)), block));
         }
         catch
         {
@@ -335,11 +339,13 @@ internal sealed class ParallelTextDecodingStream : Stream
         if (disposing)
         {
             _current?.Release();
+            // Blocks no one started are dropped (their raw bytes released here); running ones are waited for.
             while (_ahead.Count > 0)
             {
-                Task<(NativeByteBuffer Text, int Length)> task = _ahead.Dequeue();
-                try { task.GetAwaiter().GetResult().Text.Release(); }
-                catch (Exception) { /* a block that failed holds nothing */ }
+                var (decode, raw) = _ahead.Dequeue();
+                WorkGroup.Drop(decode);
+                if (!decode.Ran) raw.Release();
+                else if (decode.Failure is null) decode.Result.Text.Release(); // a block that failed holds nothing
             }
             _carry?.Release();
             if (!_leaveOpen) _source.Dispose();

@@ -38,7 +38,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     [
         "nothing queued (control)", "iceberg append", "iceberg append partitioned", "iceberg append orc", "delta append", "delta read from a checkpoint",
         "parquet writer, caller's batches", "parquet dataset writer partitioned", "ipc dataset writer", "avro dataset writer",
-        "ipc reader", "csv reader", "json reader", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
+        "ipc reader", "csv reader", "csv reader, UTF-16 stream", "json reader", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
         "orc reader, source not local", "parquet reader, source not local",
         "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
         "avro dataset reader", "orc dataset reader", "orc dataset reader, one thread", "parquet dataset united", "csv dataset united", "json dataset united", "ipc dataset united", "avro dataset united",
@@ -455,6 +455,23 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "csv reader":
                 Written("w.csv", path => { using var writer = CsvWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
                 return () => { using CsvReader reader = CsvReader.Open(At("w.csv"), new CsvReadOptions { UnitBytes = 64 << 10 }); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "csv reader, UTF-16 stream":
+                // A stream that cannot seek, transcoded in blocks side by side (ParallelTextDecodingStream): the reader
+                // decodes the next block itself when no helper has started it.
+                Written("w16.csv", path =>
+                {
+                    using (var writer = CsvWriter<Row>.Create(path + ".utf8"))
+                    {
+                        writer.WriteRows(Make(Rows));
+                        writer.Complete();
+                    }
+                    File.WriteAllBytes(path, [.. System.Text.Encoding.Unicode.GetPreamble(), .. System.Text.Encoding.Unicode.GetBytes(File.ReadAllText(path + ".utf8"))]);
+                });
+                return () =>
+                {
+                    using CsvReader reader = CsvReader.Open(new ForwardOnly(File.OpenRead(At("w16.csv"))), new CsvReadOptions { UnitBytes = 64 << 10 });
+                    Assert.Equal(Rows, Count(reader.ReadBatches()));
+                };
             case "database read (prefetched batches)":
             {
                 var rows = new System.Data.DataTable();
