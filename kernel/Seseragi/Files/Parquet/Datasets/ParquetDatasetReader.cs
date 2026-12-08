@@ -756,8 +756,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
             _async = async;
             int threads = Math.Max(1, owner._options.MaxDegreeOfParallelism);
             int leaves = Math.Max(1, owner._shape.Leaves);
-            Budget = new ReadBudget(threads, owner._options.InFlightBytes, (2 * leaves + 4) * owner.UnitsAhead, writesPastCaches: true,
-                owner.NewRequestGate());
+            Budget = new ReadBudget(threads, owner._options.InFlightBytes, (2 * leaves + 4) * owner.UnitsAhead, owner.NewRequestGate());
             // MaxRows bounds the planning only when no row is filtered (the consumer cuts in any case).
             _maxRows = (!owner._options.FilterRows || owner._options.Filter is null) && !owner._shape.HasExclusions ? owner._options.MaxRows : null;
             Limits = new OrderedUnitsLimits(owner.UnitsAhead, Budget.Bytes, owner.FilesInFlight, _maxRows, FewUnits: Budget.Threads);

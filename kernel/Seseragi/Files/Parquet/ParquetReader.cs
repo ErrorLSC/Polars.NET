@@ -321,7 +321,10 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <summary>The rows read of each row group read (null: all of them), in its own numbering (for tests).</summary>
     internal IReadOnlyList<RowRanges?> RowsRead => [.. Units().Select(u => u.Rows)];
 
-    private int _pagesSkipped, _pagesRead, _pagesReadAhead, _chunksReadingAhead;
+    private int _pagesSkipped, _pagesRead, _pagesReadAhead, _chunksReadingAhead, _decodesStarted, _decodesPastCaches;
+
+    /// <summary>The column decodes started, and those that wrote their strings past the caches (for tests).</summary>
+    internal (int Started, int PastCaches) Decodes => (Volatile.Read(ref _decodesStarted), Volatile.Read(ref _decodesPastCaches));
 
     /// <summary>The column chunks set to read their pages ahead (for tests).</summary>
     internal int ChunksReadingAhead => Volatile.Read(ref _chunksReadingAhead);
@@ -1137,6 +1140,29 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
+    /// Whether memory bandwidth is the limit as a column's decode starts (on the thread that runs it, its thread of the
+    /// read counted): every thread of the read at work, or a decode waiting for one. Its strings are then written past
+    /// the caches (<see cref="NativeBinaryViewBuilder.WritesPastCaches"/>), else in them: staged writes copy the bytes
+    /// twice and win only on saved bandwidth (measured at 16 threads, against writing past the caches whenever more
+    /// than one column or file is read: one row group of pyarrow's, 5 columns 0.75, a consumer reading every byte
+    /// 0.89; 8 row groups of long text 0.92-0.99; ours of 122,880 rows 0.96-1.00; datasets 1.00-1.04; and against
+    /// never: long text 0.81, one row group 1.00-1.06).
+    /// </summary>
+    private bool BandwidthBound => _work.Max > 1 && (_decodes.HasWaiting || !_work.HasFree);
+
+    /// <summary>Writes the column's strings past the caches or not, as its decode starts.</summary>
+    private void PastCaches(ColumnSet set, LeafReader[] readers, int column, bool past)
+    {
+        Interlocked.Increment(ref _decodesStarted);
+        if (past) Interlocked.Increment(ref _decodesPastCaches);
+        var (first, count) = set.ColumnLeaves[column];
+        for (int l = first; l < first + count; l++)
+        {
+            if (readers[l].Builder is NativeBinaryViewBuilder views) views.WritesPastCaches = past;
+        }
+    }
+
+    /// <summary>
     /// Decodes the columns of <paramref name="set"/> of a row group, each from its first page to its last (side by side
     /// when <paramref name="parallel"/>), batch by batch. Of several failing columns the first one's error is reported,
     /// whatever the order they ran in.
@@ -1216,10 +1242,6 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     : LeafReaders.Create(pages, leaf.Leaf, leaf.LeafType!, meta.NumValues);
                 readers[l].UncompressedBytes = meta.TotalUncompressedSize;
                 readers[l].LevelsAsBits = _options.LevelsAsBits;
-                // Measured: staged non-temporal writes of strings win when threads compete for memory bandwidth and
-                // lose a few percent on one thread.
-                if (readers[l].Builder is NativeBinaryViewBuilder views)
-                    views.WritesPastCaches = _shared?.WritesPastCaches ?? _options.MaxDegreeOfParallelism > 1 && (_candidates.Length > 1 || set.Columns.Length > 1);
                 byNode[leaf] = readers[l];
             }
             foreach (ColumnMapping column in set.Columns) ConfigureLeaves(column.Read, byNode, keepLevels: !column.IsFlat, fixedSizeList: null);
@@ -1245,6 +1267,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     work[c] = _decodes.Fork(() =>
                     {
                         _shared?.DecodeStarts();
+                        PastCaches(set, readers, column, BandwidthBound);
                         try
                         {
                             return DecodeColumn(set, column, readers, builders[column], byNode, plan, rows, ranges is null, filtered[column] ? keeping : null, cancellationToken);
@@ -1277,6 +1300,10 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                         {
                             _shared?.DecodeStarts();
                             using WorkBudget.Holding holding = _work.Hold();
+                            // No decode waits in a group here (tasks wait in the scheduler unseen): long strings past the
+                            // caches whenever several columns or files are read (measured: by the threads busy alone,
+                            // 8 row groups of long text 1.17 times as slow).
+                            PastCaches(set, readers, column, _shared is not null || _options.MaxDegreeOfParallelism > 1 && (_candidates.Length > 1 || set.Columns.Length > 1));
                             try
                             {
                                 return DecodeColumn(set, column, readers, builders[column], byNode, plan, rows, ranges is null, filtered[column] ? keeping : null, cancellationToken);
@@ -1311,7 +1338,10 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 try
                 {
                     for (int c = 0; c < set.Columns.Length; c++)
+                    {
+                        PastCaches(set, readers, c, BandwidthBound);
                         arrays[c] = DecodeColumn(set, c, readers, builders[c], byNode, plan, rows, ranges is null, filtered[c] ? keeping : null, cancellationToken);
+                    }
                 }
                 finally
                 {

@@ -432,9 +432,10 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
 
     /// <summary>
     /// Whether <see cref="AppendValues"/> writes views and long values past the caches: built in small blocks that
-    /// stay in the cache, each block then stored non-temporally, so the output costs no read before its write. It pays
-    /// when memory bandwidth is the limit (many threads decoding at once) and costs a little on a single thread,
-    /// whose output often still sits in the cache when it is read.
+    /// stay in the cache, each block then stored non-temporally, so the output costs no read before its write. The
+    /// blocks copy every byte twice: it pays only when memory bandwidth is the limit (many threads decoding at once;
+    /// measured: 8 row groups of long text at 16 threads 0.81) and costs where it is not (one string column on one
+    /// thread 1.10, on 16 threads 1.23; one row group of 5 columns 1.31).
     /// </summary>
     public bool WritesPastCaches { get; set; }
 

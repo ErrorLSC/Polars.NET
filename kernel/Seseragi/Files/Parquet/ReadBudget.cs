@@ -10,7 +10,7 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// in flight ahead of the consumer, and (from a remote store) the requests at once. Owned by the dataset's read; the
 /// readers neither complete nor dispose it.
 /// </summary>
-internal sealed class ReadBudget(int parallelism, long bytes, int buffers, bool writesPastCaches, RequestGate? requests = null) : IDisposable
+internal sealed class ReadBudget(int parallelism, long bytes, int buffers, RequestGate? requests = null) : IDisposable
 {
     private readonly DecodeThreads _threads = new(parallelism);
 
@@ -34,9 +34,6 @@ internal sealed class ReadBudget(int parallelism, long bytes, int buffers, bool 
 
     /// <summary>The bytes of pages read ahead and not yet taken, across the files (see <see cref="Reading.PageReader.AheadBytesPerThread"/>).</summary>
     public ByteBudget AheadBytes { get; } = new((long)Reading.PageReader.AheadBytesPerThread * Math.Max(1, parallelism));
-
-    /// <summary>Whether long strings are written past the caches (threads competing for memory bandwidth).</summary>
-    public bool WritesPastCaches => writesPastCaches;
 
     /// <summary>The requests to the store at once, admitted by file order (null: not bounded).</summary>
     public RequestGate? Requests => requests;
