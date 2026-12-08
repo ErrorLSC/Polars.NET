@@ -261,12 +261,17 @@ public sealed class ParquetReadAheadTests : IDisposable
                 for (int i = 0; i < budget.Max; i++) budget.Exit();
             }
             else Kaminari.Sazanami.Concurrency.WorkGroup.Drop(waiting!);
+            // The second page queues the pages after it; with the reader paused, a helper of the pool takes one (on a
+            // busy pool, a reader going on would do them all itself first: that is allowed, but shows nothing here).
+            Assert.True(pages.TryNext(out var second));
+            seen.Add(Body(second));
+            Assert.True(pages.PagesReadAhead > 0, "no page was read ahead after the first");
+            Assert.True(SpinWait.SpinUntil(() => budget.Peak > 0, TimeSpan.FromSeconds(30)), "no helper started");
             while (pages.TryNext(out var page)) seen.Add(Body(page));
             Assert.True(pages.ReadsAhead);
-            Assert.True(pages.PagesReadAhead > 0, "no page was read ahead after the first");
         }
         Assert.Equal(inOrder, seen);
-        Assert.True(SpinWait.SpinUntil(() => budget.Peak > 0 && budget.HasFree, TimeSpan.FromSeconds(30)));
+        Assert.True(SpinWait.SpinUntil(() => budget.HasFree, TimeSpan.FromSeconds(30)), "a helper kept its thread");
     }
 
     /// <summary>
