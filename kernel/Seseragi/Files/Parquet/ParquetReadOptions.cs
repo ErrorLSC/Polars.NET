@@ -172,6 +172,9 @@ public sealed record ParquetReadOptions
     /// <summary>Row groups are started ahead of the consumer while their uncompressed sizes stay within this (at least one is).</summary>
     internal long InFlightBytes { get; init; } = 512L << 20;
 
+    /// <summary>The rows a slice of a row group decoded in slices holds at least (whole batches; tests use small ones).</summary>
+    internal int SliceTarget { get; init; } = ParquetReader.SliceTarget;
+
     internal void Validate()
     {
         if (BatchSize <= 0) throw new ArgumentOutOfRangeException(nameof(BatchSize), BatchSize, "The batch size must be positive.");

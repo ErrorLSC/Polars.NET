@@ -61,7 +61,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
     private readonly NativeBufferPool? _pool;
     private readonly IRandomAccess? _source;           // reading from a file: the source and the chunk's range in it
     private readonly long _sourceStart;
-    private readonly long _length;
+    private long _length;                              // the chunk's bytes read (a slice's: up to its last page)
     private NativeByteBuffer? _scratch;
     private NativeByteBuffer? _window;                // file reads: chunk bytes [_windowStart, _windowEnd)
     private long _windowStart, _windowEnd;
@@ -73,6 +73,9 @@ internal sealed class PageReader : IDisposable, IPageMemory
     private bool[]? _needed;            // the pages to be read (others are skipped): bounds reads ahead
     private int _nextPage;              // the next data page by the index
     private bool _dictionaryPending;    // a dictionary page lies before the first indexed page and was not read
+    private ChunkPages? _slice;         // reading a slice of the chunk: its pages, in order from _slicePage
+    private int _slicePage;
+    private SharedDictionary? _sharedDictionary; // a slice's dictionary page, given before its first data page
     private ColumnDecryptor? _crypto;   // an encrypted chunk: each header and page is a module of its own
     private int _dataOrdinal;           // read in order: the ordinal of the next data page (in the AAD of its modules)
     private int _headerOrdinal;         // the ordinal of the page whose header was parsed last
@@ -132,6 +135,80 @@ internal sealed class PageReader : IDisposable, IPageMemory
 
     /// <summary>Whether pages are read by the offset index.</summary>
     public bool Indexed => _index is not null;
+
+    /// <summary>
+    /// Reads the data pages [<paramref name="first"/>, <paramref name="end"/>) of <paramref name="pages"/> from now on
+    /// (a slice of the chunk: a run of rows decoded beside the others), in order, so they may be read ahead; the
+    /// chunk's dictionary page (<paramref name="dictionary"/>, when it has one) first. Each data page must hold the
+    /// rows <paramref name="pages"/> gives it (<see cref="IndexedRows"/>).
+    /// </summary>
+    public void UseSlice(ChunkPages pages, int first, int end, SharedDictionary? dictionary)
+    {
+        _slice = pages;
+        _slicePage = first;
+        _position = pages.Offsets[first];
+        _length = pages.Offsets[end - 1] + pages.Sizes[end - 1];
+        _sharedDictionary = dictionary;
+    }
+
+    /// <summary>Reads the chunk's first <paramref name="bytes"/> bytes only (its dictionary page, for a <see cref="SharedDictionary"/>).</summary>
+    public void Limit(long bytes) => _length = Math.Min(_length, bytes);
+
+    /// <summary>Whether pages are a slice's (see <see cref="UseSlice"/>).</summary>
+    public bool Sliced => _slice is not null;
+
+    /// <summary>
+    /// A flat column chunk's data pages by their headers alone (a value per row), from its start (bodies neither read
+    /// nor decompressed); null when a page holds none, a header is damaged, the pages' rows are not
+    /// <paramref name="groupRows"/>, or the chunk is encrypted. Leaves the reader at the chunk's start. A nested
+    /// column's pages are not walked: only a data page v2 gives its rows, which reading the chunk whole never checks
+    /// (a wrong count would go unnoticed there and cut slices wrong here); its offset index promises them.
+    /// </summary>
+    public ChunkPages? WalkDataPages(long groupRows)
+    {
+        if (_crypto is not null || _index is not null || _slice is not null || _ahead is not null || _position != 0) return null;
+        List<long> firstRows = [], offsets = [];
+        List<int> sizes = [];
+        long rows = 0;
+        bool small = _headerAhead;
+        _headerAhead = true; // from a file, headers are read alone, a kilobyte first
+        try
+        {
+            while (_position < _length)
+            {
+                long at = _position;
+                PageHeader header = ParseHeader(out int headerLength);
+                int compressed = CompressedSize(header, headerLength);
+                _position = at + headerLength + compressed;
+                long pageRows = header switch
+                {
+                    { Type: PageType.DataPage, DataPageHeader: { } v1 } => v1.NumValues,
+                    { Type: PageType.DataPageV2, DataPageHeaderV2: { } v2 } => v2.NumValues,
+                    { Type: PageType.DataPage or PageType.DataPageV2 } => -1,
+                    { Type: PageType.DictionaryPage } when offsets.Count > 0 || at > 0 => -1,
+                    _ => 0,
+                };
+                if (pageRows < 0) return null;
+                if (header.Type is not (PageType.DataPage or PageType.DataPageV2)) continue; // the dictionary page, index pages
+                if (pageRows == 0 || pageRows > groupRows - rows) return null;
+                firstRows.Add(rows);
+                offsets.Add(at);
+                sizes.Add(checked(headerLength + compressed));
+                rows += pageRows;
+            }
+        }
+        catch (Exception e) when (e is ParquetFormatException or OverflowException)
+        {
+            return null; // reading the chunk as a whole reports it
+        }
+        finally
+        {
+            _headerAhead = small;
+            _position = 0;
+            _peeked = null;
+        }
+        return rows == groupRows && offsets.Count > 0 ? new ChunkPages([.. firstRows], [.. offsets], [.. sizes], rows) : null;
+    }
 
     /// <summary>The rows of the data page <see cref="TryNext"/> returned last, by the offset index (null when not reading by it).</summary>
     public long? IndexedRows { get; private set; }
@@ -420,6 +497,15 @@ internal sealed class PageReader : IDisposable, IPageMemory
     /// <exception cref="ParquetFormatException">A header or size is damaged, a CRC does not match, or decompression fails.</exception>
     public bool TryNext(out Page page)
     {
+        if (_sharedDictionary is { } shared)
+        {
+            _sharedDictionary = null;
+            if (shared.TryGet(out page))
+            {
+                IndexedRows = null;
+                return true;
+            }
+        }
         if (_ahead is not null && _peeked is null)
         {
             Recycle();
@@ -429,7 +515,11 @@ internal sealed class PageReader : IDisposable, IPageMemory
                 _aheadBytes?.Give(next.Bytes);
                 _current = next; // its body is the page's until the next call
                 next.Complete();
-                if (next.Header.Type is PageType.DataPage or PageType.DataPageV2) DataPagesRead++;
+                if (next.Header.Type is PageType.DataPage or PageType.DataPageV2)
+                {
+                    DataPagesRead++;
+                    NextSlicePage();
+                }
                 page = new Page(next.Header, next.Body);
                 return true;
             }
@@ -465,9 +555,21 @@ internal sealed class PageReader : IDisposable, IPageMemory
             if (_index is null) Passed(header);
         }
 
-        if (header.Type is PageType.DataPage or PageType.DataPageV2) DataPagesRead++;
+        if (header.Type is PageType.DataPage or PageType.DataPageV2)
+        {
+            DataPagesRead++;
+            NextSlicePage();
+        }
         page = new Page(header, BodyOf(header, stored, _codec, this));
         return true;
+    }
+
+    /// <summary>A slice's data page: the rows it must hold, by the slice's pages.</summary>
+    private void NextSlicePage()
+    {
+        if (_slice is not { } slice) return;
+        if (_slicePage >= slice.PageCount) throw new ParquetFormatException("A column chunk holds more data pages than were found in it.");
+        IndexedRows = slice.RowsOf(_slicePage++);
     }
 
     /// <summary>The scratch buffer; while fuzzing, a block ending at a guard page.</summary>

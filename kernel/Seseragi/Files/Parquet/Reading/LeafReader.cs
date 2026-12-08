@@ -270,6 +270,16 @@ internal abstract class LeafReader : IDisposable
         }
     }
 
+    /// <summary>
+    /// Reads a slice of the chunk (see <see cref="PageReader.UseSlice"/>) holding <paramref name="values"/> values
+    /// (null: not known, a nested column's), not the whole chunk's.
+    /// </summary>
+    public void ReadsSlice(long? values)
+    {
+        if (values is long known) _valuesLeft = known;
+        else _valuesUnknown = true;
+    }
+
     /// <summary>The pages passed over by their headers alone (for tests and measurements).</summary>
     public int SkippedPages => _pages.SkippedPages;
 
@@ -288,6 +298,8 @@ internal abstract class LeafReader : IDisposable
     private int SkipWholePages(int records)
     {
         int skipped = 0;
+        // A slice starts at the page holding its first row: what it skips lies in that page.
+        if (_pages.Sliced) return 0;
         if (_pages.Indexed)
         {
             // By the offset index: nothing of the page is read. A flat page holds a value per row; a nested page's
@@ -576,7 +588,7 @@ internal abstract class LeafReader : IDisposable
     /// </summary>
     public void Finish()
     {
-        if (_pageAt != _pageValues || _valuesLeft != 0)
+        if (_pageAt != _pageValues || !_valuesUnknown && _valuesLeft != 0 || _valuesUnknown && _pages.HasMore)
             throw new ParquetFormatException($"Column '{Name}' holds more values than its row group has rows.");
     }
 

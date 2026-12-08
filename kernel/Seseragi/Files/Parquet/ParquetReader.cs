@@ -321,7 +321,13 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <summary>The rows read of each row group read (null: all of them), in its own numbering (for tests).</summary>
     internal IReadOnlyList<RowRanges?> RowsRead => [.. Units().Select(u => u.Rows)];
 
-    private int _pagesSkipped, _pagesRead, _pagesReadAhead, _chunksReadingAhead, _decodesStarted, _decodesPastCaches;
+    private int _pagesSkipped, _pagesRead, _pagesReadAhead, _chunksReadingAhead, _decodesStarted, _decodesPastCaches, _slicesDecoded, _slicesReadingAhead;
+
+    /// <summary>The leaves of slices still reading ahead when their slice ended (skipping to its first row leaves that on; for tests).</summary>
+    internal int SlicesReadingAhead => Volatile.Read(ref _slicesReadingAhead);
+
+    /// <summary>The column slices decoded (see DecodeSlicedAsync; for tests and measurements).</summary>
+    internal int SlicesDecoded => Volatile.Read(ref _slicesDecoded);
 
     /// <summary>The column decodes started, and those whose string builders were set to write past the caches (for tests).</summary>
     internal (int Started, int PastCaches) Decodes => (Volatile.Read(ref _decodesStarted), Volatile.Read(ref _decodesPastCaches));
@@ -500,8 +506,12 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     private RecordBatch Cut(RecordBatch batch, int rows) =>
         new(Schema, [.. batch.Arrays.Select(a => ArrowArrayFactory.Slice(a, 0, rows))], rows);
 
-    /// <summary>Whether there is more than one unit to run side by side.</summary>
-    private bool InParallel(ReadUnit[] units) => _options.MaxDegreeOfParallelism > 1 && (units.Length > 1 || _columns.Length > 1);
+    /// <summary>
+    /// Whether there is more than one unit to run side by side: several row groups or columns, or one row group of
+    /// enough rows to decode in slices (see <see cref="SlicesAsync"/>).
+    /// </summary>
+    private bool InParallel(ReadUnit[] units) => _options.MaxDegreeOfParallelism > 1
+        && (units.Length > 1 || _columns.Length > 1 || units.Length == 1 && units[0].Rows is null && _file.Thrift.RowGroups[units[0].Group].NumRows >= 2 * SliceRows);
 
     private IEnumerable<RecordBatch> ReadSequential(ReadUnit[] units)
     {
@@ -1207,21 +1217,18 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         foreach (ReadNode leaf in set.Leaves) heaviest = Math.Max(heaviest, group.Columns[leaf.Leaf!.LeafIndex].MetaData?.TotalUncompressedSize ?? 0);
         try
         {
+            // A whole row group of many rows, its columns side by side on several threads: its columns decode in slices.
+            if (ranges is null && keeping is null && dictionaries is null && parallel && _work.Max > 1
+                && await SlicesAsync(set, g, OpenLeaf, useAsync: !blocking, cancellationToken).ConfigureAwait(false) is { } slices)
+                return await DecodeSlicedAsync(set, g, slices, OpenLeaf, heaviest, blocking, cancellationToken).ConfigureAwait(false);
+
             for (int l = 0; l < set.Leaves.Length; l++)
             {
                 ReadNode leaf = set.Leaves[l];
                 ColumnMetaData meta = group.Columns[leaf.Leaf!.LeafIndex].MetaData!;
                 // With rows skipped, a chunk with a usable offset index is read by it: pages wholly skipped are not read.
                 ChunkPageIndex? index = ranges is null ? null : _file.PageIndexes.Get(g, leaf.Leaf.LeafIndex, withColumns: false);
-                PageReader pages = chunks is not null
-                    ? chunks.IsWhole(l)
-                        ? new PageReader(chunks.Chunk(l), meta.Codec, _options.VerifyChecksums, _buffers)
-                        : new PageReader(chunks.Pieces(l, at[l].Start), at[l].Length, meta.Codec, _options.VerifyChecksums, _buffers)
-                    : _memory is { } memory
-                        ? new PageReader(memory.Slice((int)at[l].Start, (int)at[l].Length), meta.Codec, _options.VerifyChecksums, _buffers)
-                        : map is not null && FromMapping(meta, leaf.Leaf)
-                            ? Mapped(map.Range(mapStart + at[l].Start, (int)at[l].Length), meta)
-                            : new PageReader(_file.Source, at[l].Start, at[l].Length, meta.Codec, _options.VerifyChecksums, _buffers);
+                PageReader pages = OpenLeaf(l);
                 if (index is not null) pages.UseIndex(index, at[l].Start, Needed(index, ranges!));
                 bool encrypted = false;
                 if (_file.Decryptor?.ForChunk(group.Columns[leaf.Leaf.LeafIndex], group.Ordinal ?? g, leaf.Leaf.LeafIndex, string.Join('.', leaf.Leaf.Path)) is { } crypto)
@@ -1229,20 +1236,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     pages.UseDecryption(crypto);
                     encrypted = true;
                 }
-                // A chunk read whole whose pages take work besides decoding (decompressing, decrypting, checksums):
-                // helpers do it ahead, on threads the decodes leave (blocking: while no column of the read's row groups
-                // waits for a thread), within the bytes the read's pages ahead may hold (see PageReader.TopUp). Only the
-                // row group's heavy chunks, at least 4/5 the size of its largest: those the row group waits for; the
-                // others' pages, read ahead, only take threads and caches from them (measured on one row group of
-                // pyarrow's at 16 threads, every chunk read ahead against the heavy ones: 5 columns 1.09 times as slow,
-                // nested 1.15; chunks of half the largest too: 5 columns 1.08; only the largest when two are as large:
-                // 2.2 times as slow as both).
-                if (ranges is null && 5 * meta.TotalUncompressedSize >= 4 * heaviest
-                    && (meta.Codec != CompressionCodec.Uncompressed || encrypted || _options.VerifyChecksums))
-                {
-                    pages.UseReadAhead(_work, blocking ? _decodes : null, _aheadBytes);
-                    if (pages.ReadsAhead) Interlocked.Increment(ref _chunksReadingAhead);
-                }
+                if (ranges is null) ReadAhead(pages, meta, heaviest, encrypted, blocking);
                 readers[l] = dictionaries?[l] == true && DictionaryEncoded(meta)
                     ? new DictionaryOutputLeafReader(pages, leaf.Leaf, AsDictionary(leaf.LeafType!), meta.NumValues, deduplicate: false)
                     : LeafReaders.Create(pages, leaf.Leaf, leaf.LeafType!, meta.NumValues);
@@ -1398,6 +1392,22 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             foreach (IArrowArray array in arrays ?? []) array.Dispose();
         }
 
+        // The pages of leaf l's chunk, read the way its bytes are at hand: fetched, in memory, from the mapping, or from the file.
+        PageReader OpenLeaf(int l)
+        {
+            ReadNode leaf = set.Leaves[l];
+            ColumnMetaData meta = group.Columns[leaf.Leaf!.LeafIndex].MetaData!;
+            return chunks is not null
+                ? chunks.IsWhole(l)
+                    ? new PageReader(chunks.Chunk(l), meta.Codec, _options.VerifyChecksums, _buffers)
+                    : new PageReader(chunks.Pieces(l, at[l].Start), at[l].Length, meta.Codec, _options.VerifyChecksums, _buffers)
+                : _memory is { } memory
+                    ? new PageReader(memory.Slice((int)at[l].Start, (int)at[l].Length), meta.Codec, _options.VerifyChecksums, _buffers)
+                    : map is not null && FromMapping(meta, leaf.Leaf)
+                        ? Mapped(map.Range(mapStart + at[l].Start, (int)at[l].Length), meta)
+                        : new PageReader(_file.Source, at[l].Start, at[l].Length, meta.Codec, _options.VerifyChecksums, _buffers);
+        }
+
         static bool CanKeep(ReadOnlySpan<LeafReader> leaves)
         {
             foreach (LeafReader r in leaves)
@@ -1405,6 +1415,268 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 if (!r.CanKeep) return false;
             }
             return true;
+        }
+    }
+
+    /// <summary>
+    /// A chunk read whole (or a slice of it) whose pages take work besides decoding (decompressing, decrypting,
+    /// checksums): helpers do it ahead, on threads the decodes leave (blocking: while no column of the read's row
+    /// groups waits for a thread), within the bytes the read's pages ahead may hold (see PageReader.TopUp). Only the
+    /// row group's heavy chunks, at least 4/5 the size of its largest: those the row group waits for; the others'
+    /// pages, read ahead, only take threads and caches from them (measured on one row group of pyarrow's at 16
+    /// threads, every chunk read ahead against the heavy ones: 5 columns 1.09 times as slow, nested 1.15; chunks of
+    /// half the largest too: 5 columns 1.08; only the largest when two are as large: 2.2 times as slow as both).
+    /// </summary>
+    private void ReadAhead(PageReader pages, ColumnMetaData meta, long heaviest, bool encrypted, bool blocking)
+    {
+        if (5 * meta.TotalUncompressedSize < 4 * heaviest || meta.Codec == CompressionCodec.Uncompressed && !encrypted && !_options.VerifyChecksums) return;
+        pages.UseReadAhead(_work, blocking ? _decodes : null, _aheadBytes);
+        if (pages.ReadsAhead) Interlocked.Increment(ref _chunksReadingAhead);
+    }
+
+    /// <summary>
+    /// The rows of a slice of a row group: whole batches, at least <see cref="SliceTarget"/> rows (4 batches of the
+    /// default size).
+    /// </summary>
+    private long SliceRows => Math.Max(1, (Math.Max(1, _options.SliceTarget) + (long)_options.BatchSize - 1) / _options.BatchSize) * _options.BatchSize;
+
+    /// <summary>
+    /// The rows a slice of a row group holds at least (see <see cref="DecodeSlicedAsync"/>): measured on row groups of
+    /// a million rows at 16 threads (slices as units of the read, before the shared dictionary and reading ahead),
+    /// of the time whole at 131,072 / 262,144 / 524,288 rows: nested 0.64-0.80 / 0.70-0.79 / 0.89-0.94, long text
+    /// 0.69 / 0.59 / 0.87.
+    /// </summary>
+    internal const int SliceTarget = 262_144;
+
+    /// <summary>
+    /// The pages of each leaf of a row group of at least two slices whose columns all decode in slices; null when one
+    /// cannot (it would decode whole beside the slices, and then, mostly the slowest one, wait for threads and caches
+    /// the slices take: measured on pyarrow's files at 16 threads, a list column whole beside the others sliced 1.24-1.30
+    /// times as slow as all whole). A flat leaf's pages come from its headers (see <see cref="PageReader.WalkDataPages"/>),
+    /// else, as a nested leaf's, from its offset index (read now only from memory or a local file). Not for encrypted
+    /// files (a page's ordinal is in its modules' AAD).
+    /// </summary>
+    private async ValueTask<ChunkPages?[]?> SlicesAsync(ColumnSet set, int g, Func<int, PageReader> open, bool useAsync, CancellationToken cancellationToken)
+    {
+        RowGroup group = _file.Thrift.RowGroups[g];
+        long rows = group.NumRows;
+        if (rows < 2 * SliceRows || _file.Decryptor is not null || GuardedMemory.Enabled) return null;
+        // A nested leaf without an offset index first: then no header is walked for nothing.
+        foreach (ReadNode node in set.Leaves)
+        {
+            if (node.Leaf!.MaxRepetition > 0 && group.Columns[node.Leaf.LeafIndex].OffsetIndexOffset is null) return null;
+        }
+        var pages = new ChunkPages?[set.Leaves.Length];
+        List<int> indexed = [];
+        for (int l = 0; l < pages.Length; l++)
+        {
+            SchemaNode leaf = set.Leaves[l].Leaf!;
+            if (leaf.MaxRepetition == 0)
+            {
+                using PageReader walk = open(l);
+                pages[l] = walk.WalkDataPages(rows);
+            }
+            if (pages[l] is not null) continue;
+            if (group.Columns[leaf.LeafIndex].OffsetIndexOffset is null) return null;
+            indexed.Add(l);
+        }
+        if (indexed.Count > 0)
+        {
+            // Read here only from memory or a local file: from a store, an index read is a request of its own, which the
+            // slices would not win back; then only the indexes loaded before (to plan the read) are used.
+            if (_memory is not null || _file.Source is ILocalSource source && (source.SmallReadsAreCheap || source.TryGetMemory(out _)))
+                await _file.PageIndexes.LoadAsync([.. indexed.Select(l => (g, set.Leaves[l].Leaf!.LeafIndex))], [], useAsync, cancellationToken).ConfigureAwait(false);
+            (long Start, long Length)[] at = ChunkRanges(set, g);
+            foreach (int l in indexed)
+            {
+                if (_file.PageIndexes.Get(g, set.Leaves[l].Leaf!.LeafIndex, withColumns: false) is not { } index) return null;
+                pages[l] = ChunkPages.FromIndex(index, at[l].Start);
+            }
+        }
+        return pages;
+    }
+
+    /// <summary>
+    /// Decodes a row group's columns in slices (<paramref name="slices"/>: its leaves' pages), side by side, the
+    /// heaviest columns' first (by their uncompressed bytes: the last slice to start sets when the row group ends):
+    /// runs of whole batches (<see cref="SliceRows"/>), each read from the page holding its first row
+    /// (the rows before it in that page skipped) to the page holding its last, its pages read ahead as a whole chunk's
+    /// would, the chunk's dictionary page read once for all its slices (<see cref="SharedDictionary"/>). A row group's
+    /// columns decoded whole wait for their slowest one, which one thread decodes from end to end; in slices, the
+    /// threads share it (measured on one row group of a million rows against decoding it whole, 16 threads: one column
+    /// of long text 0.56, three 0.73 (4 threads 0.40), nested 0.68-0.72 (4 threads 0.60), pyarrow's 5 columns 0.87-0.88
+    /// (uncompressed 0.60), its 11 columns 1.05 (8 threads 0.93); Spark's and ours of many row groups 0.96-0.98). The
+    /// batches are cut as decoding the columns whole would cut them; of several failing columns (or slices) the first
+    /// one's error is reported.
+    /// </summary>
+    private async Task<Decoded> DecodeSlicedAsync(ColumnSet set, int g, ChunkPages?[] slices, Func<int, PageReader> open, long heaviest, bool blocking,
+        CancellationToken cancellationToken)
+    {
+        RowGroup group = _file.Thrift.RowGroups[g];
+        long rows = group.NumRows, sliceRows = SliceRows;
+        int count = (int)((rows + sliceRows - 1) / sliceRows);
+        // The items in column order, each column's slices in row order (one for a column without leaves); started the
+        // heaviest columns' first.
+        List<(int Column, int Slice)> items = [];
+        var bytes = new long[set.Columns.Length];
+        for (int c = 0; c < set.Columns.Length; c++)
+        {
+            var (first, leaves) = set.ColumnLeaves[c];
+            for (int l = first; l < first + leaves; l++) bytes[c] += group.Columns[set.Leaves[l].Leaf!.LeafIndex].MetaData?.TotalUncompressedSize ?? 0;
+            for (int k = 0; k < (leaves > 0 ? count : 1); k++) items.Add((c, leaves > 0 ? k : -1));
+        }
+        int[] order = [.. Enumerable.Range(0, items.Count).OrderByDescending(i => bytes[items[i].Column]).ThenBy(i => i)];
+        var dictionaries = new SharedDictionary?[set.Leaves.Length];
+        for (int l = 0; l < slices.Length; l++)
+        {
+            if (slices[l] is not { DataStart: > 0 } pages) continue;
+            int leaf = l;
+            dictionaries[l] = new SharedDictionary(() =>
+            {
+                PageReader reader = open(leaf);
+                reader.Limit(pages.DataStart);
+                return reader;
+            });
+        }
+        var results = new IArrowArray[]?[items.Count];
+        try
+        {
+            if (blocking)
+            {
+                // As the columns of a row group decode whole (see DecodeColumnsAsync): the items as work of the reader's
+                // group, run by helpers while the reader's threads allow and by this thread, oldest first.
+                using WorkBudget.Holding holding = _work.Hold();
+                var work = new Work<IArrowArray[]>[items.Count];
+                foreach (int i in order)
+                {
+                    var (column, slice) = items[i];
+                    work[i] = _decodes.Fork(() => Item(column, slice));
+                }
+                foreach (int i in order) _decodes.Drain(work[i]);
+                for (int i = 0; i < work.Length; i++) results[i] = work[i].Failure is null ? work[i].Result : null;
+                if (System.Array.Find(work, w => w.Failure is not null) is { } failed) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failed.Failure!);
+            }
+            else
+            {
+                var tasks = new Task<IArrowArray[]>[items.Count];
+                foreach (int i in order)
+                {
+                    var (column, slice) = items[i];
+                    tasks[i] = Task.Factory.StartNew(() =>
+                    {
+                        using WorkBudget.Holding holding = _work.Hold();
+                        return Item(column, slice);
+                    }, cancellationToken, TaskCreationOptions.DenyChildAttach, _schedulers.ConcurrentScheduler);
+                }
+                try
+                {
+                    await Task.WhenAll(tasks).ConfigureAwait(false);
+                }
+                catch
+                {
+                    for (int i = 0; i < tasks.Length; i++) results[i] = tasks[i].IsCompletedSuccessfully ? tasks[i].Result : null;
+                    Task first = System.Array.Find(tasks, t => !t.IsCompletedSuccessfully)!;
+                    if (first.Exception?.InnerException is { } error) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
+                    throw new OperationCanceledException(cancellationToken);
+                }
+                for (int i = 0; i < tasks.Length; i++) results[i] = tasks[i].Result;
+            }
+
+            // Each column's batches, its slices' in order.
+            var arrays = new IArrowArray[]?[set.Columns.Length];
+            for (int c = 0; c < arrays.Length; c++)
+                arrays[c] = [.. items.Select((item, i) => (item, i)).Where(x => x.item.Column == c).SelectMany(x => results[x.i]!)];
+            System.Array.Clear(results);
+            List<int> lengths = [];
+            List<(long Start, int Count)[]> runs = [];
+            for (long row = 0; row < rows; row += _options.BatchSize)
+            {
+                int n = (int)Math.Min(_options.BatchSize, rows - row);
+                lengths.Add(n);
+                runs.Add([(row, n)]);
+            }
+            return new Decoded(arrays, [.. lengths], [.. runs], new bool[set.Columns.Length]);
+        }
+        finally
+        {
+            foreach (IArrowArray[]? result in results)
+            {
+                foreach (IArrowArray array in result ?? []) array.Dispose();
+            }
+            foreach (SharedDictionary? dictionary in dictionaries) dictionary?.Dispose();
+        }
+
+        // A column's slice (-1: the column whole): its leaves' pages from the page holding the slice's first row, those
+        // rows before it skipped, its rows decoded batch by batch.
+        IArrowArray[] Item(int c, int k)
+        {
+            _shared?.DecodeStarts();
+            var (first, leaves) = set.ColumnLeaves[c];
+            ColumnMapping column = set.Columns[c];
+            long start = k < 0 ? 0 : k * sliceRows, end = k < 0 ? rows : Math.Min(rows, start + sliceRows);
+            var readers = new LeafReader[set.Leaves.Length];
+            var pageReaders = new PageReader?[set.Leaves.Length];
+            Dictionary<ReadNode, LeafReader> byNode = [];
+            NativeColumnBuilder? builder = null;
+            try
+            {
+                for (int l = first; l < first + leaves; l++)
+                {
+                    ReadNode leaf = set.Leaves[l];
+                    ColumnMetaData meta = group.Columns[leaf.Leaf!.LeafIndex].MetaData!;
+                    PageReader pages = pageReaders[l] = open(l);
+                    long? values = meta.NumValues;
+                    if (k >= 0)
+                    {
+                        ChunkPages chunk = slices[l]!;
+                        int firstPage = chunk.PageOf(start), endPage = chunk.PageOf(end - 1) + 1;
+                        pages.UseSlice(chunk, firstPage, endPage, dictionaries[l]);
+                        // A flat leaf holds a value per row: the values of its slice's pages, the last slice's all those
+                        // left in the chunk (checked when it ends); a nested leaf's are not known.
+                        values = leaf.Leaf.MaxRepetition > 0 ? null
+                            : end == rows ? meta.NumValues - chunk.FirstRows[firstPage]
+                            : chunk.FirstRows[endPage - 1] + chunk.RowsOf(endPage - 1) - chunk.FirstRows[firstPage];
+                    }
+                    ReadAhead(pages, meta, heaviest, encrypted: false, blocking);
+                    LeafReader reader = LeafReaders.Create(pages, leaf.Leaf, leaf.LeafType!, meta.NumValues);
+                    readers[l] = reader;
+                    reader.UncompressedBytes = meta.TotalUncompressedSize;
+                    reader.LevelsAsBits = _options.LevelsAsBits;
+                    if (k >= 0) reader.ReadsSlice(values);
+                    byNode[leaf] = reader;
+                }
+                ConfigureLeaves(column.Read, byNode, keepLevels: !column.IsFlat, fixedSizeList: null);
+                builder = NestedAssembler.CreateBuilder(column.Read, byNode);
+                if (k >= 0)
+                {
+                    for (int l = first; l < first + leaves; l++)
+                    {
+                        long skip = start - slices[l]!.FirstRows[slices[l]!.PageOf(start)];
+                        if (skip > 0) readers[l].Skip((int)skip);
+                    }
+                }
+                PastCaches(set, readers, c);
+                if (k >= 0) Interlocked.Increment(ref _slicesDecoded);
+                IArrowArray[] decoded = DecodeColumn(set, c, readers, builder, byNode, Plan(end - start, null), rows, finish: k < 0 || end == rows, null, cancellationToken);
+                foreach (PageReader? pages in pageReaders)
+                {
+                    if (k >= 0 && pages is { ReadsAhead: true }) Interlocked.Increment(ref _slicesReadingAhead);
+                }
+                return decoded;
+            }
+            finally
+            {
+                foreach (LeafReader? r in readers)
+                {
+                    if (r is null) continue;
+                    Interlocked.Add(ref _pagesSkipped, r.SkippedPages);
+                    Interlocked.Add(ref _pagesRead, r.DataPagesRead);
+                    Interlocked.Add(ref _pagesReadAhead, r.PagesReadAhead);
+                    r.Dispose();
+                }
+                builder?.Dispose(); // a flat column's builder is its reader's: disposing twice is harmless
+                _shared?.DecodeEnds();
+            }
         }
     }
 
