@@ -29,8 +29,8 @@ namespace Polars.NET.Core.Delta;
 /// </summary>
 internal static class ManagedSink
 {
-    /// <summary>The rows of a row group (and of a batch the engine hands over): the engine's own sink's row groups.</summary>
-    internal const int DefaultRowGroupRows = 122_880;
+    /// <summary>The rows of a row group (and of a batch the engine hands over): the Parquet writer's default, the engine's own sink's row groups.</summary>
+    internal const int DefaultRowGroupRows = ParquetWriteOptions.DefaultRowGroupRows;
 
     /// <summary>
     /// A file written: its path relative to the table, size, rows and, for a Parquet file, footer (its bytes in native

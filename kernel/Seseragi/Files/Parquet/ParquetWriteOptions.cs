@@ -29,8 +29,18 @@ public sealed record ParquetWriteOptions
     /// <summary>The layout of data pages (<see cref="ParquetPageVersion.V1"/> by default).</summary>
     public ParquetPageVersion DataPageVersion { get; init; } = ParquetPageVersion.V1;
 
-    /// <summary>A row group is closed once it holds this many rows (or <see cref="RowGroupBytes"/>, whichever comes first).</summary>
-    public int RowGroupRows { get; init; } = 1_048_576;
+    /// <summary>
+    /// A row group is closed once it holds this many rows (or <see cref="RowGroupBytes"/>, whichever comes first;
+    /// <see cref="DefaultRowGroupRows"/> by default).
+    /// </summary>
+    public int RowGroupRows { get; init; } = DefaultRowGroupRows;
+
+    /// <summary>
+    /// The rows of a row group unless set (as Polars' own sink and DuckDB cut them): readers spread a file's row groups
+    /// over their threads and skip them by their statistics, so row groups of a million rows read slower (a fifth to
+    /// two thirds, Polars' reader and ours alike), while writes are as fast down to about this size and slower below it.
+    /// </summary>
+    internal const int DefaultRowGroupRows = 122_880;
 
     /// <summary>
     /// A row group is closed once its encoded pages reach about this many bytes (128 MiB by default); with

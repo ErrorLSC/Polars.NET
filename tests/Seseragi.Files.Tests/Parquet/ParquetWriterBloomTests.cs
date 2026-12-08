@@ -208,6 +208,7 @@ public sealed class ParquetWriterBloomTests : IDisposable
         ParquetWriter.Write(path, batch.Schema, [batch], new ParquetWriteOptions
         {
             MaxDegreeOfParallelism = threads,
+            RowGroupRows = 2 * distinct, // one row group: every value in its chunk's filter
             Columns = new Dictionary<string, ParquetColumnOptions>
             {
                 ["a"] = new() { BloomFilter = new() },

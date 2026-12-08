@@ -212,6 +212,23 @@ public sealed class ParquetWriterRunTests
         return (stream.ToArray(), runs, pages);
     }
 
+    [Theory]
+    [InlineData(1, BatchOwnership.Caller)]
+    [InlineData(4, BatchOwnership.Caller)]
+    [InlineData(4, BatchOwnership.Writer)]
+    public void RowGroups_HoldTheDefaultRows_UnlessSet(int threads, BatchOwnership ownership)
+    {
+        // 250 000 rows in batches of 100 000: row groups of 122 880 rows (as the engine's sink cuts them), the last one
+        // the rest, on one thread or several, whoever owns the batches.
+        const int rows = 250_000, part = 100_000;
+        RecordBatch[] parts = [.. Enumerable.Range(0, (rows + part - 1) / part).Select(p =>
+            Batch(("id", Fixed(Int64Type.Default, [.. Enumerable.Range(p * part, Math.Min(part, rows - p * part)).Select(static i => (long?)i)]), true)))];
+        byte[] file = Written(parts, parts[0].Schema, new ParquetWriteOptions { MaxDegreeOfParallelism = threads, BatchOwnership = ownership }).File;
+        using ParquetFile parquet = ParquetFile.Open(file);
+        long[] expected = [122_880, 122_880, 4_240];
+        Assert.Equal(expected, parquet.Metadata.Thrift!.RowGroups.Select(static group => group.NumRows));
+    }
+
     [Fact]
     public void TheSlowestColumns_StartFirst_AsTheirTimesGo()
     {
