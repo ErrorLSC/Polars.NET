@@ -51,6 +51,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     private readonly ConcurrentExclusiveSchedulerPair _schedulers;
     private readonly WorkBudget _work; // the threads busy: column decodes running, helpers reading pages ahead
     private readonly WorkGroup _decodes; // blocking: the column decodes of the row groups in flight (the dataset's files' too), oldest first, within _work
+    private readonly ByteBudget _aheadBytes; // the bytes of pages read ahead and not yet taken, across the read (the dataset's files' too)
     private readonly ReadBudget? _shared;                     // the dataset's threads and buffers, when this reader is one of its files'
 
     /// <summary>
@@ -92,6 +93,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         _schedulers = shared?.Schedulers ?? new ConcurrentExclusiveSchedulerPair(TaskScheduler.Default, Math.Max(1, options.MaxDegreeOfParallelism));
         _work = shared?.Work ?? new WorkBudget(Math.Max(1, options.MaxDegreeOfParallelism));
         _decodes = shared?.Decodes ?? new WorkGroup(_work);
+        _aheadBytes = shared?.AheadBytes ?? new ByteBudget((long)PageReader.AheadBytesPerThread * Math.Max(1, options.MaxDegreeOfParallelism));
         int[] rowGroups = options.RowGroups is { } groups ? [.. groups] : [.. Enumerable.Range(0, file.Thrift.RowGroups.Length)];
         foreach (int g in rowGroups)
         {
@@ -319,7 +321,13 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <summary>The rows read of each row group read (null: all of them), in its own numbering (for tests).</summary>
     internal IReadOnlyList<RowRanges?> RowsRead => [.. Units().Select(u => u.Rows)];
 
-    private int _pagesSkipped, _pagesRead, _pagesReadAhead;
+    private int _pagesSkipped, _pagesRead, _pagesReadAhead, _chunksReadingAhead;
+
+    /// <summary>The column chunks set to read their pages ahead (for tests).</summary>
+    internal int ChunksReadingAhead => Volatile.Read(ref _chunksReadingAhead);
+
+    /// <summary>The bytes the read's pages ahead may hold, and hold (for tests).</summary>
+    internal ByteBudget AheadBytes => _aheadBytes;
 
     /// <summary>Pages read ahead of their decode, by helpers or by the decode itself (for tests and measurements).</summary>
     internal int PagesReadAhead => Volatile.Read(ref _pagesReadAhead);
@@ -1163,6 +1171,8 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         var builders = new NativeColumnBuilder[set.Columns.Length];
         var arrays = new IArrowArray[]?[set.Columns.Length];
         Dictionary<ReadNode, LeafReader> byNode = [];
+        long heaviest = 0; // the most uncompressed bytes of a chunk read here
+        foreach (ReadNode leaf in set.Leaves) heaviest = Math.Max(heaviest, group.Columns[leaf.Leaf!.LeafIndex].MetaData?.TotalUncompressedSize ?? 0);
         try
         {
             for (int l = 0; l < set.Leaves.Length; l++)
@@ -1189,11 +1199,18 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 }
                 // A chunk read whole whose pages take work besides decoding (decompressing, decrypting, checksums):
                 // helpers do it ahead, on threads the decodes leave (blocking: while no column of the read's row groups
-                // waits for a thread, see PageReader.TopUp). Not when the row group has a column for every
-                // thread: each thread decodes then, and reading ahead only moves pages between caches (measured:
-                // 200 columns 1-3 % slower).
-                if (ranges is null && set.Leaves.Length < _work.Max
-                    && (meta.Codec != CompressionCodec.Uncompressed || encrypted || _options.VerifyChecksums)) pages.UseReadAhead(_work, blocking ? _decodes : null);
+                // waits for a thread), within the bytes the read's pages ahead may hold (see PageReader.TopUp). Only the
+                // row group's heavy chunks, at least 4/5 the size of its largest: those the row group waits for; the
+                // others' pages, read ahead, only take threads and caches from them (measured on one row group of
+                // pyarrow's at 16 threads, every chunk read ahead against the heavy ones: 5 columns 1.09 times as slow,
+                // nested 1.15; chunks of half the largest too: 5 columns 1.08; only the largest when two are as large:
+                // 2.2 times as slow as both).
+                if (ranges is null && 5 * meta.TotalUncompressedSize >= 4 * heaviest
+                    && (meta.Codec != CompressionCodec.Uncompressed || encrypted || _options.VerifyChecksums))
+                {
+                    pages.UseReadAhead(_work, blocking ? _decodes : null, _aheadBytes);
+                    if (pages.ReadsAhead) Interlocked.Increment(ref _chunksReadingAhead);
+                }
                 readers[l] = dictionaries?[l] == true && DictionaryEncoded(meta)
                     ? new DictionaryOutputLeafReader(pages, leaf.Leaf, AsDictionary(leaf.LeafType!), meta.NumValues, deduplicate: false)
                     : LeafReaders.Create(pages, leaf.Leaf, leaf.LeafType!, meta.NumValues);

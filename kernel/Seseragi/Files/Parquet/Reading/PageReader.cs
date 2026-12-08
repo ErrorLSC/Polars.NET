@@ -28,6 +28,7 @@ internal interface IPageMemory
 /// A chunk read whole, in order, may read ahead (<see cref="UseReadAhead"/>): the next pages' headers are parsed as
 /// before, and their bodies read, checked, decrypted and decompressed by helpers on threads the budget leaves, while
 /// the column decodes the page before; the pages are taken in order, and a failure surfaces at the page it concerns.
+/// Whenever no page could be queued ahead, the reader reads the next one itself and tries again at the page after.
 /// </para>
 /// </summary>
 internal sealed class PageReader : IDisposable, IPageMemory
@@ -37,6 +38,16 @@ internal sealed class PageReader : IDisposable, IPageMemory
 
     /// <summary>The bytes read ahead from a file at once (more when a page is larger).</summary>
     internal const int ReadAhead = 1 << 20;
+
+    /// <summary>
+    /// The uncompressed bytes of pages read ahead and not yet taken that a read may hold per thread, across all its
+    /// chunks (and, in a dataset, its files): pages decompressed far ahead of their decode are evicted from the caches
+    /// before it comes to them. Measured on one file of 8 row groups of large text pages (940 KiB each) at 16 threads,
+    /// read ahead without a bound 1.4 times as slow as not at all; bounded at 2 MiB in all (this per thread) 1.12;
+    /// its text column alone 0.66 (0.60 at 1 MiB, 0.68 at 4 MiB), while big row groups of other writers (pyarrow,
+    /// Spark) read 0.44-0.62 at 2 to 8 MiB alike, 4 MiB best by a few percent.
+    /// </summary>
+    internal const int AheadBytesPerThread = 128 * 1024;
 
     /// <summary>
     /// The bytes read past a page's body with it: room for the next page's header, so that parsing it (from its first
@@ -68,6 +79,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
     private NativeByteBuffer? _plainHeader, _plainPage; // decrypted header and page body
     private WorkBudget? _aheadBudget;   // reading ahead: the threads helpers may take
     private WorkGroup? _aheadDecodes;   // reading ahead: the decodes the threads take first (none waiting: pages are queued)
+    private ByteBudget? _aheadBytes;    // reading ahead: the bytes the read's pages ahead may hold (none left: none queued)
     private Queue<Ahead>? _ahead;       // the pages read ahead, in order
     private readonly Stack<Ahead> _spareAhead = [];
     private Ahead? _current;            // the page read ahead that TryNext returned last (its body is valid until the next call)
@@ -78,13 +90,16 @@ internal sealed class PageReader : IDisposable, IPageMemory
     /// Reads ahead from now on, with helpers on the thread pool holding threads of <paramref name="budget"/> (shared
     /// with the decodes: never more busy than it allows): for a chunk read whole and in order (never by the offset
     /// index, nor skipping pages); not while fuzzing (pages then end at guard pages). With <paramref name="decodes"/>,
-    /// pages are queued only while none of its decodes waits for a thread: a free thread takes those first.
+    /// pages are queued only while none of its decodes waits for a thread: a free thread takes those first. With
+    /// <paramref name="bytes"/>, only while the pages read ahead (by every chunk sharing it) hold less than it allows,
+    /// each counted by its uncompressed size until taken.
     /// </summary>
-    public void UseReadAhead(WorkBudget budget, WorkGroup? decodes = null)
+    public void UseReadAhead(WorkBudget budget, WorkGroup? decodes = null, ByteBudget? bytes = null)
     {
         if (_index is not null || GuardedMemory.Enabled || budget.Max <= 1) return;
         _aheadBudget = budget;
         _aheadDecodes = decodes;
+        _aheadBytes = bytes;
         _ahead = new Queue<Ahead>(AheadPages);
     }
 
@@ -253,6 +268,12 @@ internal sealed class PageReader : IDisposable, IPageMemory
             Recycle();
             _ahead = null;
         }
+        return TryPeekHeader(out header);
+    }
+
+    // The next page's header, parsed once (reading ahead goes on: the reader reads a page itself when none was queued).
+    private bool TryPeekHeader(out PageHeader header)
+    {
         if (_peeked is null)
         {
             if (_position >= _length)
@@ -405,6 +426,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
             TopUp();
             if (_ahead.TryDequeue(out Ahead? next))
             {
+                _aheadBytes?.Give(next.Bytes);
                 _current = next; // its body is the page's until the next call
                 next.Complete();
                 if (next.Header.Type is PageType.DataPage or PageType.DataPageV2) DataPagesRead++;
@@ -417,7 +439,9 @@ internal sealed class PageReader : IDisposable, IPageMemory
         int headerLength;
         if (_index is null)
         {
-            if (!TryPeek(out header)) return false;
+            // Not TryPeek: no page queued ahead now (no thread free, a decode waiting, no bytes left) leaves the
+            // pages after this one to be queued as before.
+            if (!TryPeekHeader(out header)) return false;
             headerLength = _peekedLength;
             _peeked = null;
         }
@@ -511,10 +535,12 @@ internal sealed class PageReader : IDisposable, IPageMemory
     }
 
     /// <summary>
-    /// Queues the next pages, up to <see cref="AheadPages"/>, each with a helper while the budget has threads left and
-    /// no decode waits for one, which a free thread does better to take (its pages then stay in its own caches;
-    /// measured against queuing whenever a thread is free: one row group of text at 16 threads 9% faster, nested 7%,
-    /// one file of 10 row groups at 16 threads 2%, never slower): its
+    /// Queues the next pages, up to <see cref="AheadPages"/>, each with a helper while the budget has threads left, no
+    /// decode waits for one (a free thread does better to take it: its pages then stay in its own caches) and the
+    /// read's pages ahead hold fewer bytes than it allows (<see cref="AheadBytesPerThread"/>); none queued, the reader
+    /// reads the next page itself and comes back here at the page after (a chunk whose first page found the threads
+    /// busy still reads the rest ahead: measured on one row group of pyarrow's, 11 columns at 16 threads, 2.2 times as
+    /// fast as reading it all itself): its
     /// header parsed here (the next one's position depends on it), the rest by the helper (or by the reader, when it
     /// needs the page before a helper took it). A helper takes its thread when it starts (none left then: the reader
     /// does the page): one taken while it waits in the pool's queue is kept from the other helpers and decodes, even
@@ -525,7 +551,8 @@ internal sealed class PageReader : IDisposable, IPageMemory
     {
         Queue<Ahead> ahead = _ahead!;
         WorkBudget budget = _aheadBudget!;
-        while (ahead.Count < AheadPages && !_aheadStopped && _position < _length && budget.HasFree && _aheadDecodes?.HasWaiting != true)
+        while (ahead.Count < AheadPages && !_aheadStopped && _position < _length && budget.HasFree && _aheadDecodes?.HasWaiting != true
+               && _aheadBytes?.HasRoom != false)
         {
             Ahead next = _spareAhead.TryPop(out Ahead? spare) ? spare : new Ahead(this);
             ahead.Enqueue(next);
@@ -538,6 +565,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
                 int compressed = CompressedSize(header, headerLength);
                 long start = _position + headerLength;
                 next.Prepare(header, _headerOrdinal, start, compressed, _source is null ? Bytes(start, compressed) : default);
+                _aheadBytes?.Take(next.Bytes);
                 _position = start + compressed;
                 if (_crypto is not null) Passed(header);
             }
@@ -570,6 +598,9 @@ internal sealed class PageReader : IDisposable, IPageMemory
 
         public PageHeader Header { get; private set; } = null!;
 
+        /// <summary>The bytes it holds against the read's budget: its uncompressed size (none for a failure).</summary>
+        public long Bytes { get; private set; }
+
         /// <summary>The page's body, once done.</summary>
         public ReadOnlyMemory<byte> Body { get; private set; }
 
@@ -577,6 +608,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
         public void Prepare(PageHeader header, int ordinal, long start, int length, ReadOnlyMemory<byte> stored, Exception? failure = null)
         {
             (Header, _ordinal, _start, _length, _stored, _failure, Body) = (header, ordinal, start, length, stored, failure, default);
+            Bytes = header is null ? 0 : Math.Max(0, header.UncompressedPageSize);
             Reset(); // last: from here on a helper may run it
         }
 
@@ -632,7 +664,11 @@ internal sealed class PageReader : IDisposable, IPageMemory
     public void Dispose()
     {
         // The pages read ahead first: helpers may still be reading into their buffers.
-        while (_ahead?.TryDequeue(out Ahead? ahead) == true) ahead.Release();
+        while (_ahead?.TryDequeue(out Ahead? ahead) == true)
+        {
+            _aheadBytes?.Give(ahead.Bytes);
+            ahead.Release();
+        }
         _current?.Release();
         _current = null;
         while (_spareAhead.TryPop(out Ahead? spare)) spare.Release();

@@ -27,6 +27,7 @@ blocking entry point gets a case there.
 | The same, an item per small unit (a page) without allocating | a `Work` subclass of your own: `Fork(work)`, `Reset()` |
 | Every index of a range done before going on | `WorkGroup.For` / `For<TLocal>` / `ForAsync` |
 | A bound on the threads busy at once, shared by several pieces of work | `WorkBudget` |
+| A bound on the bytes held at once by work done ahead (pages read ahead), shared by several readers | `ByteBudget` |
 | One small reusable unit that a helper may take once, else its owner runs it | `ClaimedWork` |
 | Items run ahead of a consumer that takes the results in order | `OrderedWindow<T>` |
 | Units of many groups (files of a dataset) run ahead, taken in order | `OrderedUnits<TGroup, TResult>` |
