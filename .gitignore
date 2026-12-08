@@ -32,10 +32,16 @@ Thumbs.db
 !tests/Seseragi.Files.Tests/TestData/parquet-fuzz/*.parquet
 !tests/Seseragi.Files.Tests/TestData/parquet-pushdown/*.parquet
 !tests/Seseragi.Files.Tests/TestData/parquet-sorting/*.parquet
+# Parquet files of the IPC dataset tests (dictionaries and enums across files).
+!tests/Seseragi.Files.Tests/TestData/ipc/datasets/**/*.parquet
 # Map dtype fixtures written by Python Polars 2.2 / pyarrow (make_map_fixtures.py).
 !tests/Polars.CSharp.Tests/TestData/map/*.parquet
 # The Iceberg read corpus (Spark 4.1 + Iceberg 1.12, pyiceberg 0.12; generators beside it).
 !tests/Seseragi.Lakehouse.Tests/TestData/iceberg/**/*.parquet
+# The Delta tables of delta-kernel-rs (TestData/README.md; dat/ stays out, fetched on demand).
+!tests/Seseragi.Lakehouse.Tests/TestData/**/*.parquet
+# The CSV dataset tests' files (lists, Hive partitions, a damaged file).
+!tests/Seseragi.Files.Tests/TestData/csv/datasets/**/*.csv
 Polars.Benchmarks/Data/
 !test.csv
 !users.csv
