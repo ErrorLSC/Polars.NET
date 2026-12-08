@@ -75,7 +75,6 @@ internal sealed class PageReader : IDisposable, IPageMemory
     private bool _dictionaryPending;    // a dictionary page lies before the first indexed page and was not read
     private ChunkPages? _slice;         // reading a slice of the chunk: its pages, in order from _slicePage
     private int _slicePage;
-    private SharedDictionary? _sharedDictionary; // a slice's dictionary page, given before its first data page
     private ColumnDecryptor? _crypto;   // an encrypted chunk: each header and page is a module of its own
     private int _dataOrdinal;           // read in order: the ordinal of the next data page (in the AAD of its modules)
     private int _headerOrdinal;         // the ordinal of the page whose header was parsed last
@@ -139,16 +138,15 @@ internal sealed class PageReader : IDisposable, IPageMemory
     /// <summary>
     /// Reads the data pages [<paramref name="first"/>, <paramref name="end"/>) of <paramref name="pages"/> from now on
     /// (a slice of the chunk: a run of rows decoded beside the others), in order, so they may be read ahead; the
-    /// chunk's dictionary page (<paramref name="dictionary"/>, when it has one) first. Each data page must hold the
-    /// rows <paramref name="pages"/> gives it (<see cref="IndexedRows"/>).
+    /// chunk's dictionary is not among them (see <see cref="SharedDictionary"/>). Each data page must hold the rows
+    /// <paramref name="pages"/> gives it (<see cref="IndexedRows"/>).
     /// </summary>
-    public void UseSlice(ChunkPages pages, int first, int end, SharedDictionary? dictionary)
+    public void UseSlice(ChunkPages pages, int first, int end)
     {
         _slice = pages;
         _slicePage = first;
         _position = pages.Offsets[first];
         _length = pages.Offsets[end - 1] + pages.Sizes[end - 1];
-        _sharedDictionary = dictionary;
     }
 
     /// <summary>Reads the chunk's first <paramref name="bytes"/> bytes only (its dictionary page, for a <see cref="SharedDictionary"/>).</summary>
@@ -497,15 +495,6 @@ internal sealed class PageReader : IDisposable, IPageMemory
     /// <exception cref="ParquetFormatException">A header or size is damaged, a CRC does not match, or decompression fails.</exception>
     public bool TryNext(out Page page)
     {
-        if (_sharedDictionary is { } shared)
-        {
-            _sharedDictionary = null;
-            if (shared.TryGet(out page))
-            {
-                IndexedRows = null;
-                return true;
-            }
-        }
         if (_ahead is not null && _peeked is null)
         {
             Recycle();

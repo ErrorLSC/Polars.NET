@@ -86,6 +86,63 @@ public sealed class ParquetSliceTests
         return slices;
     }
 
+    /// <summary>
+    /// The dictionaries loaded reading whole (one thread) and in slices, and the slices that took their chunk's
+    /// dictionary.
+    /// </summary>
+    private static (int Whole, int Sliced, int Took) DictionaryCounts(byte[] bytes, ParquetReadOptions options)
+    {
+        int Loaded(ParquetReadOptions read, out int took)
+        {
+            using ParquetFile file = ParquetFile.Open(bytes);
+            using ParquetReader reader = file.OpenReader(read);
+            foreach (RecordBatch batch in reader.ReadBatches()) batch.Dispose();
+            took = reader.SlicesTakingDictionary;
+            return reader.DictionariesLoaded;
+        }
+        int whole = Loaded(options with { MaxDegreeOfParallelism = 1 }, out int none);
+        Assert.Equal(0, none);
+        return (whole, Loaded(options, out int took), took);
+    }
+
+    /// <summary>
+    /// The slices of <paramref name="sliceRows"/> rows of the first row group that need its chunks' dictionaries, by
+    /// the page headers (flat columns): of each chunk with one, its first slice, and those holding a page encoded by it.
+    /// </summary>
+    private static int SlicesNeedingDictionary(byte[] bytes, int sliceRows)
+    {
+        using ParquetFile file = ParquetFile.Open(bytes);
+        RowGroup group = file.Thrift.RowGroups[0];
+        int slices = (int)((group.NumRows + sliceRows - 1) / sliceRows), need = 0;
+        foreach (ColumnChunk chunk in group.Columns)
+        {
+            ColumnMetaData meta = chunk.MetaData!;
+            long at = meta.DictionaryPageOffset ?? meta.DataPageOffset, end = at + meta.TotalCompressedSize, row = 0;
+            bool[] needed = new bool[slices];
+            bool dictionary = false;
+            while (at < end)
+            {
+                PageHeader header = PageHeader.Parse(bytes.AsSpan((int)at), out int length, skipStatistics: true);
+                at += length + header.CompressedPageSize;
+                if (header.Type == PageType.DictionaryPage)
+                {
+                    dictionary = true;
+                    continue;
+                }
+                var (rows, encoding) = header.DataPageHeader is { } v1 ? (v1.NumValues, v1.Encoding) : (header.DataPageHeaderV2!.NumRows, header.DataPageHeaderV2.Encoding);
+                if (encoding is ParquetEncoding.RleDictionary or ParquetEncoding.PlainDictionary)
+                {
+                    for (long k = row / sliceRows; k <= (row + rows - 1) / sliceRows; k++) needed[k] = true;
+                }
+                row += rows;
+            }
+            if (!dictionary) continue;
+            needed[0] = true;
+            need += needed.Count(n => n);
+        }
+        return need;
+    }
+
     public static TheoryData<string, ParquetPageVersion, bool> Layouts()
     {
         TheoryData<string, ParquetPageVersion, bool> cases = [];
@@ -107,6 +164,9 @@ public sealed class ParquetSliceTests
         using RecordBatch batch = ParquetWriteData.Wide(3, Rows);
         byte[] bytes = Write(batch, new ParquetWriteOptions { Compression = Codec(codec), DataPageVersion = version, PageIndex = pageIndex, DataPageRows = 300 });
         Assert.Equal(batch.ColumnCount * 5, await SameAsWhole(bytes));
+        var (whole, sliced, took) = DictionaryCounts(bytes, Options(4));
+        Assert.Equal(whole, sliced);
+        Assert.Equal(SlicesNeedingDictionary(bytes, SliceTarget), took);
     }
 
     /// <summary>
@@ -131,6 +191,89 @@ public sealed class ParquetSliceTests
         using var batch = new RecordBatch(schema, [strings.Build(PooledArrowAllocator.Instance), longs.Build(PooledArrowAllocator.Instance)], Rows);
         byte[] bytes = Write(batch, new ParquetWriteOptions { DataPageRows = pageRows, DictionaryPageBytes = 16 * 1024 });
         Assert.Equal(2 * 5, await SameAsWhole(bytes));
+        // "s" alone gets a dictionary, full after a few pages: loaded once, taken by the slices up to that page only.
+        var (whole, sliced, took) = DictionaryCounts(bytes, Options(4));
+        Assert.Equal((1, 1), (whole, sliced));
+        int needed = SlicesNeedingDictionary(bytes, SliceTarget);
+        Assert.InRange(needed, 2, 4);
+        Assert.Equal(needed, took);
+    }
+
+    /// <summary>
+    /// Every kind's dictionary (booleans, BYTE_ARRAY decimals, strings as views or not, fixed-size binary, integers),
+    /// every page encoded by it: loaded once, taken by each of its 4 slices (of one row: those after the first skip the
+    /// row of their page before theirs).
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Each_Kind_Of_Dictionary_Is_Loaded_Once_For_Its_Slices(bool viewTypes)
+    {
+        static HandBuiltParquet.Column Column(string name, ParquetType type, HandBuiltParquet.Dictionary dictionary) =>
+            new([name], type, 1, 0, [1, 1], [], HandBuiltParquet.Indices(2, 0, 2), Encoding: ParquetEncoding.RleDictionary, Dictionary: dictionary,
+                MorePages: [new([1, 1], [], HandBuiltParquet.Indices(2, 1, 0), ParquetEncoding.RleDictionary)]);
+        SchemaElement[] schema =
+        [
+            HandBuiltParquet.Group("schema", 5, repetition: null),
+            HandBuiltParquet.Leaf("flag", ParquetType.Boolean, FieldRepetition.Optional),
+            new SchemaElement { Name = "amount", Type = ParquetType.ByteArray, Repetition = FieldRepetition.Optional, ConvertedType = ConvertedType.Decimal, Precision = 10, Scale = 2 },
+            HandBuiltParquet.Leaf("text", ParquetType.ByteArray, FieldRepetition.Optional, ConvertedType.Utf8),
+            new SchemaElement { Name = "code", Type = ParquetType.FixedLenByteArray, TypeLength = 2, Repetition = FieldRepetition.Optional },
+            HandBuiltParquet.Leaf("n", ParquetType.Int32, FieldRepetition.Optional),
+        ];
+        byte[] file = HandBuiltParquet.Build(schema, 4,
+            Column("flag", ParquetType.Boolean, new(3, [0b101])),
+            // Big-endian two's complement: 12345, -1, 100000 (hundredths).
+            Column("amount", ParquetType.ByteArray, new(3, [2, 0, 0, 0, 0x30, 0x39, 1, 0, 0, 0, 0xFF, 3, 0, 0, 0, 0x01, 0x86, 0xA0])),
+            Column("text", ParquetType.ByteArray, new(3, HandBuiltParquet.Strings("a short one", "a dictionary entry longer than a view holds", "é"))),
+            Column("code", ParquetType.FixedLenByteArray, new(3, [1, 2, 3, 4, 5, 6])),
+            Column("n", ParquetType.Int32, new(3, HandBuiltParquet.Int32s(20, 21, 22))));
+        ParquetReadOptions options = Options(4) with { BatchSize = 1, SliceTarget = 1, ViewTypes = viewTypes };
+        Assert.Equal(5 * 4, await SameAsWhole(file, options));
+        Assert.Equal((5, 5, 5 * 4), DictionaryCounts(file, options));
+    }
+
+    /// <summary>
+    /// A dictionary that fails to load (a string not UTF-8, as views or not; a decimal or an INT8 too wide) fails a
+    /// sliced read as it fails a whole one: the first slice loads it before its first page, even when no page is
+    /// encoded by it (a slice that takes it later gets the same failure); what was loaded is released (the leak check).
+    /// </summary>
+    [Theory]
+    [InlineData("view", true)]
+    [InlineData("view", false)]
+    [InlineData("string", true)]
+    [InlineData("string", false)]
+    [InlineData("decimal", true)]
+    [InlineData("int8", true)]
+    public void A_Damaged_Dictionary_Fails_As_It_Would_Read_Whole(string kind, bool laterPageUsesIt)
+    {
+        var (leaf, type, entries, plain) = kind switch
+        {
+            "decimal" => (new SchemaElement { Name = "v", Type = ParquetType.ByteArray, Repetition = FieldRepetition.Optional, ConvertedType = ConvertedType.Decimal, Precision = 2, Scale = 0 },
+                ParquetType.ByteArray, (byte[])[1, 0, 0, 0, 0x05, 2, 0, 0, 0, 0x30, 0x39], (byte[])[1, 0, 0, 0, 0x07]),
+            "int8" => (HandBuiltParquet.Leaf("v", ParquetType.Int32, FieldRepetition.Optional, ConvertedType.Int8),
+                ParquetType.Int32, HandBuiltParquet.Int32s(1, 1000), HandBuiltParquet.Int32s(3)),
+            _ => (HandBuiltParquet.Leaf("v", ParquetType.ByteArray, FieldRepetition.Optional, ConvertedType.Utf8),
+                ParquetType.ByteArray, [.. HandBuiltParquet.Strings("fine"), 1, 0, 0, 0, 0xFF], HandBuiltParquet.Strings("plain")),
+        };
+        HandBuiltParquet.DataPage second = laterPageUsesIt ? new([1], [], HandBuiltParquet.Indices(1, 0), ParquetEncoding.RleDictionary) : new([1], [], plain);
+        byte[] file = HandBuiltParquet.Build([HandBuiltParquet.Group("schema", 1, repetition: null), leaf], 2,
+            new HandBuiltParquet.Column(["v"], type, 1, 0, [1], [], plain, Dictionary: new(2, entries), MorePages: [second]));
+        string Error(int threads, out int slices)
+        {
+            using var parquet = ParquetFile.Open(new MemoryStream(file));
+            using var reader = parquet.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = threads, BatchSize = 1, SliceTarget = 1, ViewTypes = kind != "string" });
+            var e = Assert.Throws<ParquetFormatException>(() =>
+            {
+                foreach (RecordBatch batch in reader.ReadBatches()) batch.Dispose();
+            });
+            slices = reader.SlicesDecoded;
+            return e.Message;
+        }
+        string whole = Error(1, out int none);
+        Assert.Equal(0, none);
+        Assert.Equal(whole, Error(4, out int slices));
+        Assert.Equal(2, slices);
     }
 
     /// <summary>A list of integers, a struct and a list of strings, with nulls and empty lists.</summary>

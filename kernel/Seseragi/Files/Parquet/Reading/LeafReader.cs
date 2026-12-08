@@ -45,6 +45,11 @@ internal abstract class LeafReader : IDisposable
     private ReadOnlyMemory<byte> _values;
     private int _valuePosition;
     private bool _fromDictionary, _other, _hasDictionary;
+    private DictionaryEntries? _entries; // the chunk's dictionary, once loaded: this reader's own, or its slices' (shared)
+    private bool _ownsEntries;
+    private SharedDictionary? _sharedDictionary; // a slice's dictionary, not taken yet
+    private bool _dictionaryFirst;               // taken before the first data page (else at the first one encoded by it)
+    private int _dictionariesLoaded;
     private NativeScratch<int> _indices;
     private int _indexAt;
 
@@ -163,10 +168,17 @@ internal abstract class LeafReader : IDisposable
     public ReadOnlySpan<byte> BatchRepetitions => _batchRep.AsSpan(0, _batchCount);
 
     /// <summary>The number of entries of the dictionary page, once read.</summary>
-    protected abstract int DictionaryCount { get; }
+    protected virtual int DictionaryCount => _entries?.Count ?? 0;
 
-    /// <summary>Reads a dictionary page (PLAIN values).</summary>
-    protected abstract void LoadDictionary(ReadOnlySpan<byte> plain, int count);
+    /// <summary>
+    /// Loads a dictionary page (<paramref name="count"/> PLAIN values) into entries of the kind's own (null: the kind
+    /// keeps none); its native memory is freed if loading fails. The entries may be shared by readers of the chunk's
+    /// slices: only <see cref="UseDictionary"/> keeps state of this reader's.
+    /// </summary>
+    protected abstract DictionaryEntries? LoadDictionary(ReadOnlySpan<byte> plain, int count);
+
+    /// <summary>Takes the chunk's dictionary entries (loaded by this reader, or by another slice's) for the pages that use them.</summary>
+    protected virtual void UseDictionary(DictionaryEntries? entries) { }
 
     /// <summary>Appends <paramref name="rows"/> slots (null where <paramref name="mask"/> says so; all valid when it is empty) from PLAIN values.</summary>
     protected abstract void AppendPlain(int rows, SlotMask mask, int valid, ReadOnlySpan<byte> values, ref int position);
@@ -272,12 +284,56 @@ internal abstract class LeafReader : IDisposable
 
     /// <summary>
     /// Reads a slice of the chunk (see <see cref="PageReader.UseSlice"/>) holding <paramref name="values"/> values
-    /// (null: not known, a nested column's), not the whole chunk's.
+    /// (null: not known, a nested column's), not the whole chunk's, with the chunk's <paramref name="dictionary"/>
+    /// (when it has one): taken before the first data page when <paramref name="dictionaryFirst"/> (the first slice: a
+    /// damaged dictionary page fails the read as it fails a whole chunk's), else at the first page encoded by it (a
+    /// writer whose dictionary filled up wrote the later pages PLAIN: their slices need none).
     /// </summary>
-    public void ReadsSlice(long? values)
+    public void ReadsSlice(long? values, SharedDictionary? dictionary, bool dictionaryFirst)
     {
         if (values is long known) _valuesLeft = known;
         else _valuesUnknown = true;
+        _sharedDictionary = dictionary;
+        _dictionaryFirst = dictionaryFirst && dictionary is not null;
+    }
+
+    /// <summary>The dictionaries this reader loaded (for tests and measurements): 0 or 1, none when it took another slice's.</summary>
+    public int DictionariesLoaded => _dictionariesLoaded;
+
+    /// <summary>Whether this slice's reader took the chunk's shared dictionary (for tests and measurements).</summary>
+    public bool TookSharedDictionary { get; private set; }
+
+    /// <summary>
+    /// Loads a chunk's dictionary page into this kind's entries, its header checked (see <see cref="SharedDictionary"/>:
+    /// the entries are the slices').
+    /// </summary>
+    internal DictionaryEntries? LoadEntries(Page page)
+    {
+        DictionaryPageHeader d = page.Header.DictionaryPageHeader ?? throw new ParquetFormatException("a DICTIONARY_PAGE has no dictionary_page_header.");
+        if (d.Encoding is not (ParquetEncoding.Plain or ParquetEncoding.PlainDictionary))
+            throw new ParquetFormatException($"a dictionary page is encoded with {d.Encoding}, not PLAIN.");
+        if (d.NumValues < 0) throw new ParquetFormatException($"a dictionary page has {d.NumValues} values.");
+        DictionaryEntries? entries = LoadDictionary(page.Body.Span, d.NumValues);
+        _dictionariesLoaded++;
+        return entries;
+    }
+
+    private void UseEntries(DictionaryEntries? entries, bool owned)
+    {
+        _entries = entries;
+        _ownsEntries = owned;
+        _hasDictionary = true;
+        UseDictionary(entries);
+    }
+
+    /// <summary>Takes the slice's shared dictionary, if it has one not taken yet (loaded by the first slice that comes to it).</summary>
+    private void TakeSharedDictionary()
+    {
+        if (_sharedDictionary is not { } shared) return;
+        _sharedDictionary = null;
+        if (!shared.TryLoad(this, out DictionaryEntries? entries)) return;
+        UseEntries(entries, owned: false);
+        TookSharedDictionary = true;
     }
 
     /// <summary>The pages passed over by their headers alone (for tests and measurements).</summary>
@@ -596,6 +652,11 @@ internal abstract class LeafReader : IDisposable
     {
         while (true)
         {
+            if (_dictionaryFirst)
+            {
+                _dictionaryFirst = false;
+                TakeSharedDictionary();
+            }
             if (_valuesLeft == 0 && !_valuesUnknown || !_pages.TryNext(out Page page)) return false;
             PageHeader header = page.Header;
             switch (header.Type)
@@ -603,12 +664,7 @@ internal abstract class LeafReader : IDisposable
                 case PageType.DictionaryPage:
                 {
                     if (_hasDictionary) throw new ParquetFormatException("the column chunk has a second dictionary page.");
-                    DictionaryPageHeader d = header.DictionaryPageHeader ?? throw new ParquetFormatException("a DICTIONARY_PAGE has no dictionary_page_header.");
-                    if (d.Encoding is not (ParquetEncoding.Plain or ParquetEncoding.PlainDictionary))
-                        throw new ParquetFormatException($"a dictionary page is encoded with {d.Encoding}, not PLAIN.");
-                    if (d.NumValues < 0) throw new ParquetFormatException($"a dictionary page has {d.NumValues} values.");
-                    LoadDictionary(page.Body.Span, d.NumValues);
-                    _hasDictionary = true;
+                    UseEntries(LoadEntries(page), owned: true);
                     continue;
                 }
                 case PageType.DataPage:
@@ -673,6 +729,7 @@ internal abstract class LeafReader : IDisposable
             case ParquetEncoding.Plain:
                 break;
             case ParquetEncoding.PlainDictionary or ParquetEncoding.RleDictionary:
+                if (!_hasDictionary) TakeSharedDictionary();
                 if (!_hasDictionary) throw new ParquetFormatException("a dictionary-encoded page comes without a dictionary page.");
                 DecodeIndices(_values.Span, valid);
                 _fromDictionary = true;
@@ -914,6 +971,8 @@ internal abstract class LeafReader : IDisposable
 
     public virtual void Dispose()
     {
+        if (_ownsEntries) _entries?.Dispose();
+        _entries = null;
         ReleasePages();
         _mask.Dispose();
         _def.Dispose();

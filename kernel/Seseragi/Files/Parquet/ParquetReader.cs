@@ -322,6 +322,13 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     internal IReadOnlyList<RowRanges?> RowsRead => [.. Units().Select(u => u.Rows)];
 
     private int _pagesSkipped, _pagesRead, _pagesReadAhead, _chunksReadingAhead, _decodesStarted, _decodesPastCaches, _slicesDecoded, _slicesReadingAhead;
+    private int _dictionariesLoaded, _slicesTakingDictionary;
+
+    /// <summary>The dictionary pages loaded into entries: one per chunk, its slices' shared (for tests and measurements).</summary>
+    internal int DictionariesLoaded => Volatile.Read(ref _dictionariesLoaded);
+
+    /// <summary>The column slices that took their chunk's dictionary: the first, and those with pages encoded by it (for tests).</summary>
+    internal int SlicesTakingDictionary => Volatile.Read(ref _slicesTakingDictionary);
 
     /// <summary>The leaves of slices still reading ahead when their slice ended (skipping to its first row leaves that on; for tests).</summary>
     internal int SlicesReadingAhead => Volatile.Read(ref _slicesReadingAhead);
@@ -1380,6 +1387,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 Interlocked.Add(ref _pagesSkipped, r.SkippedPages);
                 Interlocked.Add(ref _pagesRead, r.DataPagesRead);
                 Interlocked.Add(ref _pagesReadAhead, r.PagesReadAhead);
+                Interlocked.Add(ref _dictionariesLoaded, r.DictionariesLoaded);
                 r.Dispose();
             }
             // A flat column's builder is its reader's: disposing twice is harmless.
@@ -1501,11 +1509,13 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// heaviest columns' first (by their uncompressed bytes: the last slice to start sets when the row group ends):
     /// runs of whole batches (<see cref="SliceRows"/>), each read from the page holding its first row
     /// (the rows before it in that page skipped) to the page holding its last, its pages read ahead as a whole chunk's
-    /// would, the chunk's dictionary page read once for all its slices (<see cref="SharedDictionary"/>). A row group's
+    /// would, the chunk's dictionary loaded once for all its slices (<see cref="SharedDictionary"/>): by the first
+    /// slice before its first page, as a whole chunk's is, and taken by another only at its first page encoded by it
+    /// (writers fall back to PLAIN once a dictionary fills up: the slices after that need none). A row group's
     /// columns decoded whole wait for their slowest one, which one thread decodes from end to end; in slices, the
     /// threads share it (measured on one row group of a million rows against decoding it whole, 16 threads: one column
-    /// of long text 0.56, three 0.73 (4 threads 0.40), nested 0.68-0.72 (4 threads 0.60), pyarrow's 5 columns 0.87-0.88
-    /// (uncompressed 0.60), its 11 columns 1.05 (8 threads 0.93); Spark's and ours of many row groups 0.96-0.98). The
+    /// of long text 0.56, three 0.73 (4 threads 0.40), nested 0.68-0.72 (4 threads 0.60), pyarrow's 5 columns 0.73, its
+    /// 11 columns 0.86 (8 threads 0.89); Spark's and ours of many row groups 0.96-0.98). The
     /// batches are cut as decoding the columns whole would cut them; of several failing columns (or slices) the first
     /// one's error is reported.
     /// </summary>
@@ -1630,7 +1640,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     {
                         ChunkPages chunk = slices[l]!;
                         int firstPage = chunk.PageOf(start), endPage = chunk.PageOf(end - 1) + 1;
-                        pages.UseSlice(chunk, firstPage, endPage, dictionaries[l]);
+                        pages.UseSlice(chunk, firstPage, endPage);
                         // A flat leaf holds a value per row: the values of its slice's pages, the last slice's all those
                         // left in the chunk (checked when it ends); a nested leaf's are not known.
                         values = leaf.Leaf.MaxRepetition > 0 ? null
@@ -1642,7 +1652,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     readers[l] = reader;
                     reader.UncompressedBytes = meta.TotalUncompressedSize;
                     reader.LevelsAsBits = _options.LevelsAsBits;
-                    if (k >= 0) reader.ReadsSlice(values);
+                    if (k >= 0) reader.ReadsSlice(values, dictionaries[l], dictionaryFirst: k == 0);
                     byNode[leaf] = reader;
                 }
                 ConfigureLeaves(column.Read, byNode, keepLevels: !column.IsFlat, fixedSizeList: null);
@@ -1672,6 +1682,8 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     Interlocked.Add(ref _pagesSkipped, r.SkippedPages);
                     Interlocked.Add(ref _pagesRead, r.DataPagesRead);
                     Interlocked.Add(ref _pagesReadAhead, r.PagesReadAhead);
+                    Interlocked.Add(ref _dictionariesLoaded, r.DictionariesLoaded);
+                    if (r.TookSharedDictionary) Interlocked.Increment(ref _slicesTakingDictionary);
                     r.Dispose();
                 }
                 builder?.Dispose(); // a flat column's builder is its reader's: disposing twice is harmless

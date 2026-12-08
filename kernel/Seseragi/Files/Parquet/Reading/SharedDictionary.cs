@@ -4,21 +4,23 @@ using Kaminari.Seseragi.Files.Parquet.Metadata;
 namespace Kaminari.Seseragi.Files.Parquet.Reading;
 
 /// <summary>
-/// The dictionary page of a column chunk whose slices decode side by side: read, checked and decompressed once, by
-/// the first slice that comes to it (the others wait for that read, which a running thread does), and handed to each
-/// slice as its first page; its body stays valid until this is disposed, after the slices are done. A chunk without
-/// one gives none; a failure reaches every slice.
+/// The dictionary of a column chunk whose slices decode side by side: its page read, checked, decompressed and loaded
+/// into entries once, by the first slice that comes to it (the others wait for that load, which a running thread
+/// does), the page released then; the entries are read by every slice that takes them and stay valid until this is
+/// disposed, after the slices are done. A chunk without one gives none; a failure reaches every slice that takes it.
 /// </summary>
 internal sealed class SharedDictionary(Func<PageReader> open) : IDisposable
 {
     private readonly object _lock = new();
-    private PageReader? _reader;
-    private Page _page;
+    private DictionaryEntries? _entries;
     private bool _read, _has;
     private ExceptionDispatchInfo? _failure;
 
-    /// <summary>The chunk's dictionary page; false when it has none.</summary>
-    public bool TryGet(out Page page)
+    /// <summary>
+    /// The chunk's dictionary as <paramref name="reader"/>'s kind loads it (the slices of a chunk are of one kind),
+    /// loaded by the first slice to ask; false when the chunk has none.
+    /// </summary>
+    public bool TryLoad(LeafReader reader, out DictionaryEntries? entries)
     {
         lock (_lock)
         {
@@ -27,8 +29,12 @@ internal sealed class SharedDictionary(Func<PageReader> open) : IDisposable
                 _read = true;
                 try
                 {
-                    _reader = open();
-                    _has = _reader.TryNext(out _page) && _page.Header.Type == PageType.DictionaryPage;
+                    using PageReader pages = open();
+                    if (pages.TryNext(out Page page) && page.Header.Type == PageType.DictionaryPage)
+                    {
+                        _entries = reader.LoadEntries(page);
+                        _has = true;
+                    }
                 }
                 catch (Exception e)
                 {
@@ -36,7 +42,7 @@ internal sealed class SharedDictionary(Func<PageReader> open) : IDisposable
                 }
             }
             _failure?.Throw();
-            page = _page;
+            entries = _entries;
             return _has;
         }
     }
@@ -45,9 +51,8 @@ internal sealed class SharedDictionary(Func<PageReader> open) : IDisposable
     {
         lock (_lock)
         {
-            _reader?.Dispose();
-            _reader = null;
-            _page = default;
+            _entries?.Dispose();
+            _entries = null;
             _has = false;
         }
     }
