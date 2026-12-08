@@ -22,6 +22,10 @@ internal sealed class FixedValueDictionary<T> : IDisposable where T : unmanaged
 
     public FixedValueDictionary() => DictionarySlots.Empty(_slots, ref _slotCount, 128);
 
+    // A value's first slot: the top bits of its bits times the golden ratio (Fibonacci hashing: one multiply, the
+    // value's every bit in the top ones).
+    private int Home(T value) => (int)((Bits(value) * 0x9E3779B97F4A7C15UL) >> (64 - BitOperations.Log2((uint)_slotCount)));
+
     public int Count => _count;
 
     /// <summary>The values, by index.</summary>
@@ -32,7 +36,7 @@ internal sealed class FixedValueDictionary<T> : IDisposable where T : unmanaged
     {
         Span<int> slots = _slots.AsSpan(0, _slotCount);
         int mask = slots.Length - 1;
-        for (int slot = (int)Hash(value) & mask; ; slot = (slot + 1) & mask)
+        for (int slot = Home(value); ; slot = (slot + 1) & mask)
         {
             int entry = slots[slot];
             if (entry == 0)
@@ -82,7 +86,7 @@ internal sealed class FixedValueDictionary<T> : IDisposable where T : unmanaged
         int mask = slots.Length - 1;
         for (int i = 0; i < values.Length; i++)
         {
-            int slot = (int)Hash(values[i]) & mask;
+            int slot = Home(values[i]);
             while (slots[slot] != 0) slot = (slot + 1) & mask;
             slots[slot] = i + 1;
         }
@@ -96,11 +100,12 @@ internal sealed class FixedValueDictionary<T> : IDisposable where T : unmanaged
         _ => MemoryMarshal.AsBytes(new ReadOnlySpan<T>(ref a)).SequenceEqual(MemoryMarshal.AsBytes(new ReadOnlySpan<T>(ref b))),
     };
 
+    // The value's bits as a word: wider values hashed down to one.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint Hash(T value) => Unsafe.SizeOf<T>() switch
+    private static ulong Bits(T value) => Unsafe.SizeOf<T>() switch
     {
-        4 => ByteHash.Mix(Unsafe.As<T, uint>(ref value)),
-        8 => ByteHash.Mix(Unsafe.As<T, ulong>(ref value)),
+        4 => Unsafe.As<T, uint>(ref value),
+        8 => Unsafe.As<T, ulong>(ref value),
         _ => ByteHash.Of(MemoryMarshal.AsBytes(new ReadOnlySpan<T>(ref value))),
     };
 }
@@ -117,7 +122,7 @@ internal sealed class ByteArrayDictionary : IDisposable
     private int _arenaLength;
     private readonly NativeArray<int> _offsets = new(65); // _offsets[i]..[i+1] is value i
     private readonly NativeArray<uint> _hashes = new(64);
-    private readonly NativeArray<int> _slots = new();
+    private readonly NativeArray<ulong> _slots = new(); // each slot's entry: its hash (low half) and index + 1 (high), 0 when empty
     private int _slotCount; // a power of two (the array may hold more)
     private int _count;
 
@@ -142,19 +147,20 @@ internal sealed class ByteArrayDictionary : IDisposable
     public int GetOrAdd(ReadOnlySpan<byte> value)
     {
         uint hash = ByteHash.Of(value);
-        Span<int> slots = _slots.AsSpan(0, _slotCount);
+        Span<ulong> slots = _slots.AsSpan(0, _slotCount);
         int mask = slots.Length - 1;
         for (int slot = (int)hash & mask; ; slot = (slot + 1) & mask)
         {
-            int entry = slots[slot];
+            ulong entry = slots[slot];
             if (entry == 0)
             {
                 Append(value, hash);
-                slots[slot] = _count;
+                slots[slot] = Entry(hash, _count);
                 if (_count * 2 > slots.Length) Rehash();
                 return _count - 1;
             }
-            if (_hashes.At(entry - 1) == hash && this[entry - 1].SequenceEqual(value)) return entry - 1;
+            int index = (int)(entry >> 32) - 1;
+            if ((uint)entry == hash && Same(this[index], value)) return index;
         }
     }
 
@@ -162,13 +168,14 @@ internal sealed class ByteArrayDictionary : IDisposable
     public int IndexOf(ReadOnlySpan<byte> value)
     {
         uint hash = ByteHash.Of(value);
-        Span<int> slots = _slots.AsSpan(0, _slotCount);
+        Span<ulong> slots = _slots.AsSpan(0, _slotCount);
         int mask = slots.Length - 1;
         for (int slot = (int)hash & mask; ; slot = (slot + 1) & mask)
         {
-            int entry = slots[slot];
+            ulong entry = slots[slot];
             if (entry == 0) return -1;
-            if (_hashes.At(entry - 1) == hash && this[entry - 1].SequenceEqual(value)) return entry - 1;
+            int index = (int)(entry >> 32) - 1;
+            if ((uint)entry == hash && Same(this[index], value)) return index;
         }
     }
 
@@ -187,7 +194,7 @@ internal sealed class ByteArrayDictionary : IDisposable
     }
 
     /// <summary>The native bytes it holds (values, offsets, hashes and table).</summary>
-    public long ScratchBytes => _arena.Capacity + 4L * _offsets.Capacity + 4L * _hashes.Capacity + 4L * _slots.Capacity;
+    public long ScratchBytes => _arena.Capacity + 4L * _offsets.Capacity + 4L * _hashes.Capacity + 8L * _slots.Capacity;
 
     /// <summary>Empties it and returns its memory but a small table (grown again as values come).</summary>
     public void Trim()
@@ -225,15 +232,41 @@ internal sealed class ByteArrayDictionary : IDisposable
     private void Rehash()
     {
         DictionarySlots.Empty(_slots, ref _slotCount, _slotCount * 2);
-        Span<int> slots = _slots.AsSpan(0, _slotCount);
+        Span<ulong> slots = _slots.AsSpan(0, _slotCount);
         ReadOnlySpan<uint> hashes = _hashes.AsSpan(0, _count);
         int mask = slots.Length - 1;
         for (int i = 0; i < hashes.Length; i++)
         {
             int slot = (int)hashes[i] & mask;
             while (slots[slot] != 0) slot = (slot + 1) & mask;
-            slots[slot] = i + 1;
+            slots[slot] = Entry(hashes[i], i + 1);
         }
+    }
+
+    private static ulong Entry(uint hash, int number) => (ulong)(uint)number << 32 | hash;
+
+    /// <summary>
+    /// Whether two byte strings are equal: up to 16 bytes as two words that may overlap (the common short value, no
+    /// call), longer ones by <see cref="MemoryExtensions.SequenceEqual{T}(ReadOnlySpan{T}, ReadOnlySpan{T})"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool Same(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+    {
+        int length = a.Length;
+        if (length != b.Length) return false;
+        if (length > 16) return a.SequenceEqual(b);
+        ref byte x = ref MemoryMarshal.GetReference(a), y = ref MemoryMarshal.GetReference(b);
+        if (length >= 8)
+            return Unsafe.ReadUnaligned<ulong>(ref x) == Unsafe.ReadUnaligned<ulong>(ref y)
+                && Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref x, length - 8)) == Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref y, length - 8));
+        if (length >= 4)
+            return Unsafe.ReadUnaligned<uint>(ref x) == Unsafe.ReadUnaligned<uint>(ref y)
+                && Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref x, length - 4)) == Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref y, length - 4));
+        for (int i = 0; i < length; i++)
+        {
+            if (Unsafe.Add(ref x, i) != Unsafe.Add(ref y, i)) return false;
+        }
+        return true;
     }
 }
 
@@ -241,7 +274,7 @@ internal sealed class ByteArrayDictionary : IDisposable
 internal static class DictionarySlots
 {
     /// <summary>Gives the table <paramref name="count"/> (a power of two) empty slots: native memory is not zeroed, so they are cleared here.</summary>
-    public static void Empty(NativeArray<int> slots, ref int slotCount, int count)
+    public static void Empty<TSlot>(NativeArray<TSlot> slots, ref int slotCount, int count) where TSlot : unmanaged
     {
         slots.Reserve(count);
         slots.AsSpan(0, count).Clear();

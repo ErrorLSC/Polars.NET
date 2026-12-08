@@ -862,4 +862,153 @@ public class ParquetKernelTests
         other.Dispose();
         Assert.True(otherMemory!.Owner.IsFreed);
     }
+
+    [Fact]
+    public void RleBitPacked_FindsTheRunsTheValueScanFound()
+    {
+        // The encoder looks for runs of 8 equal values 64 at a time; the scan it replaced looked at every value. Both
+        // write the same bytes: runs of 7, 8 and 9 anywhere (across the 58-value steps of the search too), long runs,
+        // literals, every width, as bytes and as uints.
+        var random = new Random(61);
+        for (int round = 0; round < 600; round++)
+        {
+            int width = 1 + round % 8, length = random.Next(round % 7 == 0 ? 3000 : 200);
+            var values = new byte[length];
+            for (int at = 0; at < length;)
+            {
+                int run = random.Next(10) switch { 0 => random.Next(6, 11), 1 => random.Next(20, 200), _ => random.Next(1, 4) };
+                byte value = (byte)random.Next(1 << width);
+                for (int k = 0; k < run && at < length; k++) values[at++] = value;
+            }
+            var bytes = new ArrayBufferWriter<byte>();
+            RleBitPackedEncoder.Encode<byte>(values, width, bytes);
+            Assert.True(Scanned(values, width).AsSpan().SequenceEqual(bytes.WrittenSpan), $"bytes, width {width}, {length} values (round {round})");
+            uint[] wide = [.. values.Select(v => (uint)(v * 4099 % (1 << Math.Min(20, width + 12))))];
+            var uints = new ArrayBufferWriter<byte>();
+            RleBitPackedEncoder.Encode<uint>(wide, width + 12, uints);
+            Assert.True(Scanned(wide, width + 12).AsSpan().SequenceEqual(uints.WrittenSpan), $"uints, width {width + 12}, {length} values (round {round})");
+        }
+
+        // A run of 8 to 14 at every position among 300 literals (wherever the search's 64-value windows put it), and
+        // runs of 7 and of 8 one after the other.
+        for (int run = 7; run <= 14; run++)
+        {
+            for (int at = 0; at + run <= 300; at++)
+            {
+                byte[] values = [.. Enumerable.Range(0, 300).Select(i => i >= at && i < at + run ? (byte)3 : (byte)(i & 1))];
+                var bytes = new ArrayBufferWriter<byte>();
+                RleBitPackedEncoder.Encode<byte>(values, 2, bytes);
+                Assert.True(Scanned(values, 2).AsSpan().SequenceEqual(bytes.WrittenSpan), $"a run of {run} at {at}");
+            }
+        }
+
+        // A run too short once the bit-packed group before it is filled (skipped: the search then starts where the
+        // groups do not), then a run of 8 at every position: aligned with the groups wherever the search's windows are.
+        for (int skipped = 8; skipped <= 12; skipped++)
+        {
+            for (int at = 3 + skipped + 1; at + 8 <= 300; at++)
+            {
+                byte[] values = [.. Enumerable.Range(0, 300).Select(i => i >= 3 && i < 3 + skipped ? (byte)2 : i >= at && i < at + 8 ? (byte)3 : (byte)(i & 1))];
+                var bytes = new ArrayBufferWriter<byte>();
+                RleBitPackedEncoder.Encode<byte>(values, 2, bytes);
+                Assert.True(Scanned(values, 2).AsSpan().SequenceEqual(bytes.WrittenSpan), $"a run of {skipped} skipped, a run of 8 at {at}");
+            }
+        }
+
+        // The encoder before: each value's run measured, runs of 8 or more written as such.
+        static byte[] Scanned<T>(T[] values, int bitWidth) where T : unmanaged, System.Numerics.IBinaryInteger<T>
+        {
+            var output = new List<byte>();
+            int n = values.Length, i = 0, literals = 0;
+            while (i < n)
+            {
+                T value = values[i];
+                int run = 1;
+                while (i + run < n && values[i + run] == value) run++;
+                if (run >= 8)
+                {
+                    int fill = (8 - (i - literals) % 8) % 8;
+                    if (fill > 0)
+                    {
+                        if (run - fill < 8)
+                        {
+                            i += run;
+                            continue;
+                        }
+                        i += fill;
+                        run -= fill;
+                    }
+                    Packed(values[literals..i]);
+                    Varint((ulong)run << 1);
+                    for (int b = 0; b < (bitWidth + 7) / 8; b++) output.Add((byte)(uint.CreateTruncating(value) >> (8 * b)));
+                    i += run;
+                    literals = i;
+                }
+                else i += run;
+            }
+            Packed(values[literals..n]);
+            return [.. output];
+
+            void Packed(T[] some)
+            {
+                if (some.Length == 0) return;
+                int groups = (some.Length + 7) / 8;
+                Varint(((ulong)groups << 1) | 1);
+                var packed = new byte[groups * bitWidth];
+                ulong pending = 0;
+                int bits = 0, o = 0;
+                foreach (T v in some)
+                {
+                    pending |= ulong.CreateTruncating(v) << bits;
+                    for (bits += bitWidth; bits >= 8; bits -= 8, pending >>= 8) packed[o++] = (byte)pending;
+                }
+                if (bits > 0) packed[o] = (byte)pending;
+                output.AddRange(packed);
+            }
+
+            void Varint(ulong v)
+            {
+                for (; v >= 0x80; v >>= 7) output.Add((byte)(v | 0x80));
+                output.Add((byte)v);
+            }
+        }
+    }
+
+    [Fact]
+    public void BitPacker_BytesEightAtATime_PackAsTheirUints_AndTouchNothingPast()
+    {
+        var random = new Random(62);
+        for (int width = 1; width <= 8; width++)
+        {
+            for (int length = 0; length <= 140; length++)
+            {
+                byte[] values = [.. Enumerable.Range(0, length).Select(_ => (byte)random.Next(1 << width))];
+                int bytes = (int)BitPacker.Bytes(length, width);
+                byte[] expected = new byte[bytes];
+                BitPacker.Pack([.. values.Select(v => (uint)v)], width, expected);
+                // Room to spare past the packed bytes: left as it was.
+                byte[] destination = new byte[bytes + 9];
+                destination.AsSpan().Fill(0xA5);
+                destination.AsSpan(0, bytes).Clear();
+                BitPacker.Pack(values, width, destination);
+                Assert.True(expected.AsSpan().SequenceEqual(destination.AsSpan(0, bytes)), $"width {width}, {length} values");
+                Assert.All(destination[bytes..], b => Assert.Equal(0xA5, b));
+            }
+        }
+    }
+
+    [Fact]
+    public void Masks_ToBytes_EqualBitByBit_AndTouchNothingPast()
+    {
+        var random = new Random(63);
+        for (int length = 0; length <= 300; length++)
+        {
+            ulong[] mask = [.. Enumerable.Range(0, Kaminari.Sazanami.Filters.Masks.Words(length) + 1).Select(_ => (ulong)random.NextInt64() ^ ((ulong)random.Next() << 40))];
+            byte[] bytes = new byte[length + 5];
+            bytes.AsSpan().Fill(7);
+            Kaminari.Sazanami.Filters.Masks.ToBytes(mask, length, bytes);
+            for (int i = 0; i < length; i++) Assert.Equal((byte)((mask[i >> 6] >> (i & 63)) & 1), bytes[i]);
+            Assert.All(bytes[length..], b => Assert.Equal(7, b));
+        }
+    }
 }

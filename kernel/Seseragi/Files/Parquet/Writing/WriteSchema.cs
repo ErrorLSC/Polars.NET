@@ -540,6 +540,7 @@ internal static class WriteSchema
     private static void DecimalToInt32(IArrowArray a, int offset, int count, Span<int> destination, int width, int precision, string column)
     {
         long limit = Pow10(precision);
+        if (DecimalWords(a, offset, count, destination, width, limit)) return;
         for (int i = 0; i < count; i++)
         {
             ReadOnlySpan<byte> raw = ArrowValues.Raw(a, offset + i, width);
@@ -552,6 +553,7 @@ internal static class WriteSchema
     private static void DecimalToInt64(IArrowArray a, int offset, int count, Span<long> destination, int width, int precision, string column)
     {
         long limit = Pow10(precision);
+        if (DecimalWords(a, offset, count, destination, width, limit)) return;
         for (int i = 0; i < count; i++)
         {
             ReadOnlySpan<byte> raw = ArrowValues.Raw(a, offset + i, width);
@@ -559,6 +561,60 @@ internal static class WriteSchema
             if (((width > 8 && !SignExtends(raw, 8, value < 0)) || value <= -limit || value >= limit) && !a.IsNull(offset + i)) throw DecimalTooWide(column);
             destination[i] = value;
         }
+    }
+
+    /// <summary>
+    /// Decimals of <paramref name="width"/> bytes (two's complement, little-endian) as their low 32 or 64 bits, all at
+    /// once, and whether every one is within ±(<paramref name="limit"/> - 1) with its higher bytes only its sign: if not
+    /// (a value too wide, or a null slot's bytes), the caller goes value by value, nulls passed.
+    /// </summary>
+    private static bool DecimalWords<T>(IArrowArray a, int offset, int count, Span<T> destination, int width, long limit) where T : IBinaryInteger<T>
+    {
+        ReadOnlySpan<byte> raw = a.Data.Buffers[1].Span.Slice((a.Data.Offset + offset) * width, count * width);
+        destination = destination[..count];
+        // v within ±(limit - 1) is v + limit - 1 within 0 .. 2·limit - 2, one unsigned compare.
+        ulong room = (ulong)(2 * limit - 1);
+        bool wide = false;
+        switch (width)
+        {
+            case 4:
+            {
+                ReadOnlySpan<int> values = MemoryMarshal.Cast<byte, int>(raw);
+                for (int i = 0; i < values.Length; i++)
+                {
+                    long v = values[i];
+                    destination[i] = T.CreateTruncating(v);
+                    wide |= (ulong)(v + limit - 1) >= room;
+                }
+                break;
+            }
+            case 8:
+            {
+                ReadOnlySpan<long> values = MemoryMarshal.Cast<byte, long>(raw);
+                for (int i = 0; i < values.Length; i++)
+                {
+                    long v = values[i];
+                    destination[i] = T.CreateTruncating(v);
+                    wide |= (ulong)(v + limit - 1) >= room;
+                }
+                break;
+            }
+            default:
+            {
+                // 16 or 32 bytes: the low word, then the higher ones, each the low word's sign.
+                ReadOnlySpan<long> words = MemoryMarshal.Cast<byte, long>(raw);
+                int step = width / 8;
+                for (int i = 0, w = 0; i < destination.Length; i++, w += step)
+                {
+                    long v = words[w], sign = v >> 63;
+                    destination[i] = T.CreateTruncating(v);
+                    wide |= (ulong)(v + limit - 1) >= room | words[w + 1] != sign;
+                    for (int k = 2; k < step; k++) wide |= words[w + k] != sign;
+                }
+                break;
+            }
+        }
+        return !wide;
     }
 
     private static ReadOnlySpan<byte> DecimalToBigEndian(IArrowArray a, int i, Span<byte> scratch, int width, int bytes, int precision, string column)

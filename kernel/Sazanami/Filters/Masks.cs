@@ -179,4 +179,23 @@ internal static class Masks
         }
         if (words > 0) mask[words - 1] &= LastWord(length);
     }
+
+    /// <summary>
+    /// Writes the first <paramref name="length"/> bits of a mask as bytes, 1 where the bit is set and 0 where it is clear
+    /// (definition levels from validity), 16 at a time by vector.
+    /// </summary>
+    public static void ToBytes(ReadOnlySpan<ulong> mask, int length, Span<byte> bytes)
+    {
+        bytes = bytes[..length];
+        ReadOnlySpan<ushort> chunks = MemoryMarshal.Cast<ulong, ushort>(mask);
+        Vector128<byte> bitOf = Vector128.Create((byte)1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128);
+        int i = 0;
+        for (; i + 16 <= length; i += 16)
+        {
+            uint chunk = chunks[i >> 4];
+            Vector128<byte> spread = Vector128.Create((chunk & 0xFF) * 0x0101010101010101UL, (chunk >> 8) * 0x0101010101010101UL).AsByte();
+            Vector128.Min(spread & bitOf, Vector128<byte>.One).CopyTo(bytes[i..]);
+        }
+        for (; i < length; i++) bytes[i] = (byte)((mask[i >> 6] >> (i & 63)) & 1);
+    }
 }

@@ -221,6 +221,7 @@ internal sealed class Shredder(ShredStep[] steps) : IDisposable
     /// </summary>
     private void ShredBulk(IArrowArray column, int offset, int count)
     {
+        if (ShredList(column, offset, count)) return;
         _slotDef.Reserve(count);
         _slotRep.Reserve(count);
         _slotAt.Reserve(count);
@@ -267,6 +268,73 @@ internal sealed class Shredder(ShredStep[] steps) : IDisposable
                     return;
             }
         }
+    }
+
+    /// <summary>
+    /// The most common nested column, a list of values (one list right above the leaf, its values plain): the levels and
+    /// positions in one pass over the list's offsets and the two validity bitmaps, without the steps' slots; the same
+    /// as the step walk. False (nothing done) for any other shape.
+    /// </summary>
+    private bool ShredList(IArrowArray column, int offset, int count)
+    {
+        if (steps is not [ListStep { Layout: ListLayout.List or ListLayout.LargeList or ListLayout.FixedSize } list, LeafStep leafStep]) return false;
+        ArrayData data = column.Data;
+        IArrowArray leaf = Child(1, data, 0);
+        if (leaf is DictionaryArray || leaf.Data.DataType.TypeId is ArrowTypeId.Union or ArrowTypeId.Null or ArrowTypeId.RunEndEncoded) return false;
+        ReadOnlySpan<byte> validity = Validity(data), leafValidity = Validity(leaf.Data);
+        ReadOnlySpan<int> offsets32 = list.Layout == ListLayout.List ? Cast<int>(data.Buffers[1].Span) : default;
+        ReadOnlySpan<long> offsets64 = list.Layout == ListLayout.LargeList ? Cast<long>(data.Buffers[1].Span) : default;
+        int first = data.Offset + offset, leafOffset = leaf.Data.Offset;
+        // A level per null or empty list and per item at most (the items the rows' offsets span: a null list's too).
+        long items = list.Layout switch
+        {
+            ListLayout.List => offsets32[first + count] - offsets32[first],
+            ListLayout.LargeList => offsets64[first + count] - offsets64[first],
+            _ => (long)count * list.FixedSize,
+        };
+        int bound = checked((int)(items + count));
+        _def.Reserve(bound);
+        _rep.Reserve(bound);
+        _indices.Reserve(bound);
+        Span<byte> def = _def.AsSpan(0, bound), rep = _rep.AsSpan(0, bound);
+        Span<int> indices = _indices.AsSpan(0, bound);
+        byte present = list.Optional ? (byte)1 : (byte)0, item = (byte)(present + 1), value = (byte)(item + (leafStep.Optional ? 1 : 0));
+        byte repeated = (byte)list.RepLevel;
+        int levels = 0, values = 0;
+        for (int row = first; row < first + count; row++)
+        {
+            if (!validity.IsEmpty && !BitUtility.GetBit(validity, row))
+            {
+                if (!list.Optional) Refuse(list);
+                (def[levels], rep[levels]) = (0, 0);
+                levels++;
+                continue;
+            }
+            var (start, length) = Range(list, offsets32, offsets64, row);
+            if (length == 0)
+            {
+                (def[levels], rep[levels]) = (present, 0);
+                levels++;
+                continue;
+            }
+            int p = checked((int)start), end = p + (int)length;
+            for (byte r = 0; p < end; p++, levels++, r = repeated)
+            {
+                rep[levels] = r;
+                if (!leafValidity.IsEmpty && !BitUtility.GetBit(leafValidity, leafOffset + p))
+                {
+                    if (!leafStep.Optional) Refuse(leafStep);
+                    def[levels] = item;
+                    continue;
+                }
+                def[levels] = value;
+                indices[values++] = p;
+            }
+        }
+        Levels = levels;
+        Values = values;
+        Leaf = values > 0 ? leaf : null;
+        return true;
     }
 
     /// <summary>

@@ -290,7 +290,7 @@ internal abstract class ColumnWriter : IDisposable
                     Masks.Load(validity.Span, (long)array.Offset + offset, take, validityWords[..words]);
                     _validityWords = words;
                     nulls = take - Masks.Count(validityWords[..words]);
-                    for (int i = 0; i < take; i++) levels[i] = (byte)((validityWords[i >> 6] >> (i & 63)) & 1);
+                    Masks.ToBytes(validityWords[..words], take, levels);
                 }
                 else
                 {

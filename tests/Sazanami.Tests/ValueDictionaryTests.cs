@@ -46,6 +46,82 @@ public class ValueDictionaryTests
     }
 
     [Fact]
+    public void ByteStrings_OfEveryShortLength_DifferingInAnyOneByte_AreDistinct()
+    {
+        // Short values are compared as two words that may overlap (up to 16 bytes, 4 to 7 as two halves, under 4 byte
+        // by byte), longer ones in full: a value and each one-byte change of it at every position, every length.
+        using var dictionary = new ByteArrayDictionary();
+        Dictionary<string, int> model = new(StringComparer.Ordinal);
+        var random = new Random(9);
+        for (int length = 0; length <= 40; length++)
+        {
+            byte[] value = new byte[length];
+            random.NextBytes(value);
+            Add(value);
+            for (int at = 0; at < length; at++)
+            {
+                byte[] changed = (byte[])value.Clone();
+                changed[at] ^= (byte)(1 << random.Next(8));
+                Add(changed);
+                Add(value[..at]); // and its prefixes
+            }
+        }
+        Assert.Equal(model.Count, dictionary.Count);
+        foreach (var (key, index) in model) Assert.Equal(index, dictionary.IndexOf(Convert.FromHexString(key)));
+
+        void Add(byte[] value)
+        {
+            string key = Convert.ToHexString(value);
+            int expected = model.TryGetValue(key, out int known) ? known : model[key] = model.Count;
+            Assert.Equal(expected, dictionary.GetOrAdd(value));
+        }
+    }
+
+    [Fact]
+    public void ShortByteStrings_AreComparedAsSequenceEqualCompares()
+    {
+        // The comparison behind equal hashes (rarely met in the dictionary): every length to 40, the same bytes, one
+        // byte changed at each position, and lengths apart.
+        var random = new Random(13);
+        for (int length = 0; length <= 40; length++)
+        {
+            byte[] a = new byte[length + 3];
+            random.NextBytes(a);
+            byte[] b = (byte[])a.Clone();
+            Assert.True(ByteArrayDictionary.Same(a.AsSpan(1, length), b.AsSpan(1, length)), $"{length} bytes, equal");
+            for (int at = 0; at < length; at++)
+            {
+                b[1 + at] ^= 0x10;
+                Assert.False(ByteArrayDictionary.Same(a.AsSpan(1, length), b.AsSpan(1, length)), $"{length} bytes, byte {at} changed");
+                b[1 + at] ^= 0x10;
+            }
+            if (length > 0) Assert.False(ByteArrayDictionary.Same(a.AsSpan(1, length), b.AsSpan(1, length - 1)), $"{length} against {length - 1} bytes");
+        }
+    }
+
+    [Fact]
+    public void FixedValues_InPatterns_KeepTheirOrder()
+    {
+        // Values alike in their low bits (multiples of large powers of two, a stride) or their high bits: the slot is
+        // taken from a product's top bits; whatever the clustering, one index each in first-appearance order.
+        foreach (int shift in (int[])[0, 7, 16, 18, 31])
+        {
+            using var ints = new FixedValueDictionary<int>();
+            using var longs = new FixedValueDictionary<long>();
+            for (int round = 0; round < 2; round++)
+            {
+                for (int i = 0; i < 5000; i++)
+                {
+                    Assert.Equal(i, ints.GetOrAdd(unchecked(i << shift) ^ (shift == 31 ? i : 0)));
+                    Assert.Equal(i, longs.GetOrAdd((long)i << (shift == 31 ? 50 : 2 * shift)));
+                }
+            }
+            Assert.Equal(5000, ints.Count);
+            Assert.Equal(5000, longs.Count);
+        }
+    }
+
+    [Fact]
     public void FixedValues_AreEqualByTheirBytes()
     {
         using var doubles = new FixedValueDictionary<double>();

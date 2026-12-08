@@ -70,6 +70,55 @@ public class ParquetShredderTests
         }
     }
 
+    [Fact]
+    public void ListsOfValues_ShredInOnePass_AsTheRowWalk()
+    {
+        // A list right above its leaf (shredded in one pass, without the steps' slots): lists, large and fixed-size
+        // lists; null lists (some over items of their own), empty lists, null items; required lists of required items;
+        // whole columns, windows and slices.
+        var random = new Random(77);
+        const int rows = 900;
+        var valid = new bool[rows];
+        int[] offsets = new int[rows + 1];
+        for (int i = 0; i < rows; i++)
+        {
+            valid[i] = random.Next(6) != 0;
+            offsets[i + 1] = offsets[i] + (random.Next(4) == 0 ? 0 : random.Next(1, 5)); // a null list may span items
+        }
+        int items = offsets[rows];
+        IArrowArray ints = TestBatches.Fixed(Apache.Arrow.Types.Int32Type.Default, [.. Enumerable.Range(0, items).Select(k => random.Next(5) == 0 ? null : (int?)k)]);
+        IArrowArray strings = TestBatches.Strings([.. Enumerable.Range(0, items).Select(k => random.Next(5) == 0 ? null : $"s{k}")]);
+        IArrowArray doubles = TestBatches.Fixed(Apache.Arrow.Types.DoubleType.Default, [.. Enumerable.Range(0, 3 * rows).Select(k => random.Next(5) == 0 ? null : (double?)k)]);
+        IArrowArray dense = TestBatches.Fixed(Apache.Arrow.Types.Int64Type.Default, [.. Enumerable.Range(0, items).Select(k => (long?)k)]);
+        long[] longOffsets = [.. offsets.Select(o => (long)o)];
+        var largeType = new Apache.Arrow.Types.LargeListType(Item(Apache.Arrow.Types.StringType.Default, true));
+        var fixedType = new Apache.Arrow.Types.FixedSizeListType(Item(Apache.Arrow.Types.DoubleType.Default, true), 3);
+        int nulls = valid.Count(v => !v);
+        ArrowBuffer validity = TestBatches.Validity(valid);
+        RecordBatch batch = TestBatches.Batch(
+            ("list", TestBatches.List(new Apache.Arrow.Types.ListType(Item(Apache.Arrow.Types.Int32Type.Default, true)), offsets, ints, valid), true),
+            ("large", ArrowArrayFactory.BuildArray(new ArrayData(largeType, rows, nulls, 0,
+                [validity, new ArrowBuffer(System.Runtime.InteropServices.MemoryMarshal.AsBytes(longOffsets.AsSpan()).ToArray())], [strings.Data])), true),
+            ("fixed", ArrowArrayFactory.BuildArray(new ArrayData(fixedType, rows, nulls, 0, [validity], [doubles.Data])), true),
+            ("required", TestBatches.List(new Apache.Arrow.Types.ListType(Item(Apache.Arrow.Types.Int64Type.Default, false)), offsets, dense, [.. valid.Select(_ => true)]), false));
+        var (_, plans) = WriteSchema.Plan(batch.Schema, new ParquetWriteOptions());
+        Assert.Equal(4, plans.Length);
+        foreach (ColumnPlan plan in plans)
+        {
+            Assert.True(plan.Steps is [ListStep, LeafStep], string.Join('.', plan.Path));
+            IArrowArray column = batch.Column(plan.Field);
+            string where = string.Join('.', plan.Path);
+            Same(plan.Steps!, column, 0, rows, $"{where} whole");
+            Same(plan.Steps!, column, 101, 333, $"{where} window");
+            Same(plan.Steps!, column, rows - 1, 1, $"{where} last row");
+            IArrowArray slice = ArrowArrayFactory.Slice(column, 29, 700);
+            Same(plan.Steps!, slice, 0, 700, $"{where} slice");
+            Same(plan.Steps!, slice, 3, 97, $"{where} slice window");
+        }
+
+        static Field Item(Apache.Arrow.Types.IArrowType type, bool nullable) => new("item", type, nullable);
+    }
+
     private static void Same(ShredStep[] steps, IArrowArray column, int offset, int count, string what)
     {
         using var bulk = new Shredder(steps);

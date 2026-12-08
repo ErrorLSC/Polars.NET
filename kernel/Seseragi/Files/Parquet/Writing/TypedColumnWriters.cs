@@ -10,6 +10,7 @@ using Kaminari.Sazanami.Encodings;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Marshalling;
+using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Kernels;
 using Kaminari.Seseragi.Files.Parquet.Encodings;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
@@ -612,12 +613,47 @@ internal sealed class BytesColumnWriter(PageSettings settings, int maxDef, int m
         public override void Prepare()
         {
             if (!Prepares) return;
+            if (shape.Order == BytesOrder.Unsigned)
+            {
+                BoundUnsigned();
+                return;
+            }
             if (Mapped && shape.Order != BytesOrder.Float16)
             {
                 for (int k = 0; k < LocalCount; k++) Bound(shape.Order, Bounds, _local![k]);
                 return;
             }
             for (int i = 0; i < Length; i++) Bound(shape.Order, Bounds, Value(i));
+        }
+
+        /// <summary>
+        /// Bytewise bounds: a value whose first 8 bytes (big-endian, zeros past its end) lie strictly between the
+        /// bounds' is neither (the order is decided within them), the common case, a compare of words; others are
+        /// compared in full.
+        /// </summary>
+        private void BoundUnsigned()
+        {
+            ByteBounds bounds = Bounds;
+            bool mapped = Mapped;
+            int count = mapped ? LocalCount : Length;
+            ulong low = 0, high = 0;
+            if (bounds.Has) (low, high) = (Prefix(bounds.Min), Prefix(bounds.Max));
+            for (int i = 0; i < count; i++)
+            {
+                ReadOnlySpan<byte> value = mapped ? _local![i] : Value(i);
+                ulong prefix = Prefix(value);
+                if (prefix > low && prefix < high && bounds.Has) continue;
+                Bound(BytesOrder.Unsigned, bounds, value);
+                (low, high) = (Prefix(bounds.Min), Prefix(bounds.Max));
+            }
+
+            static ulong Prefix(ReadOnlySpan<byte> value)
+            {
+                if (value.Length >= 8) return BinaryPrimitives.ReadUInt64BigEndian(value);
+                ulong prefix = 0;
+                for (int k = 0; k < value.Length; k++) prefix |= (ulong)value[k] << (56 - 8 * k);
+                return prefix;
+            }
         }
 
         public override void EncodePlain(IBufferWriter<byte> output)
@@ -1070,14 +1106,17 @@ internal sealed class BytesColumnWriter(PageSettings settings, int maxDef, int m
 /// <summary>A BOOLEAN column: values bit-packed, never dictionary-encoded.</summary>
 internal sealed class BooleanColumnWriter(PageSettings settings, int maxDef, int maxRep) : ColumnWriter(settings, maxDef, maxRep, dictionary: false)
 {
-    /// <summary>A page's values and bounds (gathered as the values came).</summary>
+    /// <summary>A page's values as bits (least significant first, as Parquet packs them), and how many are true.</summary>
     private sealed class Page : PageValues
     {
-        public readonly NativeArray<bool> Values = new(InitialBytes);
-        public int Length;
-        public bool Any, Min = true, Max;
+        public readonly NativeArray<ulong> Words = new(InitialBytes / 8); // bits past Length clear
+        public int Length, Ones;
         private readonly NativeBufferWriter _rle = new(256);
-        private readonly NativeArray<uint> _bits = new();
+        private readonly NativeArray<byte> _bytes = new();
+
+        public bool Any => Length > 0;
+        public bool Min => Ones == Length; // true when empty, as no value makes it false
+        public bool Max => Ones > 0;
 
         public override int Count => Length;
 
@@ -1091,29 +1130,39 @@ internal sealed class BooleanColumnWriter(PageSettings settings, int maxDef, int
 
         protected override void ClearLocal() { }
 
-        public override void EncodePlain(IBufferWriter<byte> output)
+        /// <summary>Room for <paramref name="count"/> more values, the words they go into cleared.</summary>
+        public Span<ulong> Room(int count)
         {
-            int bytes = (Length + 7) / 8;
-            Span<byte> span = output.GetSpan(bytes)[..bytes];
-            span.Clear();
-            ReadOnlySpan<bool> page = Values.AsSpan(0, Length);
-            for (int i = 0; i < page.Length; i++)
-            {
-                if (page[i]) span[i >> 3] |= (byte)(1 << (i & 7));
-            }
-            output.Advance(bytes);
+            int used = Masks.Words(Length), words = Masks.Words(Length + count);
+            Words.Grow(words, used);
+            Span<ulong> span = Words.AsSpan(0, words);
+            span[used..].Clear();
+            return span;
         }
+
+        /// <summary>Appends the low <paramref name="count"/> bits of <paramref name="bits"/> (the others clear) into <paramref name="words"/> (<see cref="Room"/>).</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Put(Span<ulong> words, ulong bits, int count)
+        {
+            int at = Length, shift = at & 63;
+            words[at >> 6] |= bits << shift;
+            if (shift + count > 64) words[(at >> 6) + 1] |= bits >> (64 - shift);
+            Length = at + count;
+            Ones += BitOperations.PopCount(bits);
+        }
+
+        public override void EncodePlain(IBufferWriter<byte> output) =>
+            output.Write(MemoryMarshal.AsBytes(Words.AsSpan(0, Masks.Words(Length)))[..(int)PlainBytes]);
 
         /// <summary>RLE: the values run-length / bit-packed one bit wide, after their byte length (4 bytes).</summary>
         public override void EncodeAs(ParquetEncoding encoding, IBufferWriter<byte> output)
         {
             if (encoding != ParquetEncoding.Rle) throw new NotSupportedException($"Booleans are not written as {encoding}.");
-            _bits.Reserve(Length);
-            Span<uint> bits = _bits.AsSpan(0, Length);
-            ReadOnlySpan<bool> page = Values.AsSpan(0, Length);
-            for (int i = 0; i < bits.Length; i++) bits[i] = page[i] ? 1u : 0u;
+            _bytes.Reserve(Length);
+            Span<byte> bytes = _bytes.AsSpan(0, Length);
+            Masks.ToBytes(Words.AsSpan(0, Masks.Words(Length)), Length, bytes);
             _rle.ResetWrittenCount();
-            RleBitPackedEncoder.Encode(bits, 1, _rle);
+            RleBitPackedEncoder.Encode<byte>(bytes, 1, _rle);
             BinaryPrimitives.WriteInt32LittleEndian(output.GetSpan(4), _rle.WrittenCount);
             output.Advance(4);
             output.Write(_rle.WrittenSpan);
@@ -1122,62 +1171,87 @@ internal sealed class BooleanColumnWriter(PageSettings settings, int maxDef, int
         public override void Clear()
         {
             base.Clear();
-            Length = 0;
-            Any = Max = false;
-            Min = true;
+            Length = Ones = 0;
         }
 
-        public override long ScratchBytes => base.ScratchBytes + Values.Capacity + _rle.Capacity + 4L * _bits.Capacity;
+        public override long ScratchBytes => base.ScratchBytes + 8L * Words.Capacity + _rle.Capacity + _bytes.Capacity;
 
         /// <summary>Returns its memory to the pool (grown again as values come).</summary>
         public override void Trim()
         {
             base.Trim();
-            Values.Dispose();
+            Words.Dispose();
             _rle.Trim();
-            _bits.Dispose();
+            _bytes.Dispose();
         }
 
-        public override void Reopen() => Values.Reserve(InitialBytes);
+        public override void Reopen() => Words.Reserve(InitialBytes / 8);
 
         public override void Dispose()
         {
             base.Dispose();
-            Values.Dispose();
+            Words.Dispose();
             _rle.Dispose();
-            _bits.Dispose();
+            _bytes.Dispose();
         }
     }
 
     private Page _open = new();
     private bool _any, _min = true, _max; // the chunk's
 
+    // The values a word at a time from the array's bits: all of them, else the valid ones packed together.
     protected override void Append(IArrowArray array, int offset, int count, int nulls)
     {
         Page open = _open;
-        open.Values.Grow(open.Length + count, open.Length);
-        var booleans = (BooleanArray)array;
-        for (int i = offset; i < offset + count; i++)
+        Span<ulong> words = open.Room(count);
+        ReadOnlySpan<byte> values = array.Data.Buffers[1].Span;
+        long first = (long)array.Offset + offset;
+        if (nulls == 0)
         {
-            if (nulls > 0 && IsNullAt(array, offset, i - offset)) continue;
-            Add(open, booleans.GetValue(i) == true);
+            for (int k = 0; k < count; k += 64)
+            {
+                int n = Math.Min(64, count - k);
+                open.Put(words, Bits.Word(values, first + k) & Masks.LastWord(n), n);
+            }
+            return;
+        }
+        ReadOnlySpan<ulong> validity = Validity;
+        if (validity.IsEmpty)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if (!ArrowValues.IsNull(array, offset + i)) open.Put(words, Bits.Get(values, first + i) ? 1UL : 0, 1);
+            }
+            return;
+        }
+        for (int w = 0; w < validity.Length; w++)
+        {
+            ulong bits = Bits.Word(values, first + 64L * w), valid = validity[w];
+            if (valid == ulong.MaxValue)
+            {
+                open.Put(words, bits, 64);
+                continue;
+            }
+            ulong packed = 0;
+            int n = 0;
+            for (; valid != 0; valid &= valid - 1, n++) packed |= ((bits >> BitOperations.TrailingZeroCount(valid)) & 1) << n;
+            if (n > 0) open.Put(words, packed, n);
         }
     }
 
     protected override void AppendAt(IArrowArray array, ReadOnlySpan<int> indices)
     {
         Page open = _open;
-        open.Values.Grow(open.Length + indices.Length, open.Length);
-        var booleans = (BooleanArray)array;
-        foreach (int i in indices) Add(open, booleans.GetValue(i) == true);
-    }
-
-    private static void Add(Page open, bool value)
-    {
-        open.Values.At(open.Length++) = value;
-        open.Any = true;
-        open.Min &= value;
-        open.Max |= value;
+        Span<ulong> words = open.Room(indices.Length);
+        ReadOnlySpan<byte> values = array.Data.Buffers[1].Span;
+        long first = array.Offset;
+        for (int k = 0; k < indices.Length; k += 64)
+        {
+            ReadOnlySpan<int> some = indices.Slice(k, Math.Min(64, indices.Length - k));
+            ulong packed = 0;
+            for (int j = 0; j < some.Length; j++) packed |= (Bits.Get(values, first + some[j]) ? 1UL : 0) << j;
+            open.Put(words, packed, some.Length);
+        }
     }
 
     protected override PageValues TakePage()
