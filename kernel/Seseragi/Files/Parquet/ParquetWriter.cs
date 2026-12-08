@@ -136,6 +136,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                 // (tests: by none of the pool's helpers, or each by its column's writer at once).
                 Pages = Budget.Max <= 1 || options.PageTiming == ParquetPageTiming.AtOnce ? null
                     : new WorkGroup(options.PageTiming == ParquetPageTiming.AtDrain ? new WorkBudget(0) : Budget),
+                Jobs = options.PageJobs ?? PageJobPool.Shared,
             };
             Elements = [new SchemaElement { Name = "schema", NumChildren = schema.FieldsList.Count }, .. elements];
             Columns = plans;
@@ -1688,7 +1689,6 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         // failure releases them (the Bloom filters the writer took already are freed with the writer's).
         int held = 0;
         long groupStart = 0, uncompressed = 0, compressed = 0;
-        List<ReadOnlyMemory<byte>> pieces = [];
         try
         {
             await StartAsync(useAsync, ct).ConfigureAwait(false);
@@ -1703,9 +1703,6 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                 if (encryptor is not null && chunk.SealedGroup != ordinal)
                     throw new InvalidOperationException($"An encrypted chunk sealed for row group {chunk.SealedGroup} was laid out as row group {ordinal}.");
                 long size = chunk.CompressedSize;
-                OffsetIndex? offsetIndex = chunk.OffsetIndex;
-                pieces.Add(chunk.DictionaryPage);
-                pieces.AddRange(chunk.DataPages);
                 _position += size;
                 SchemaElement element = _plans[c].Leaf.Element;
                 var meta = new ColumnMetaData
@@ -1724,7 +1721,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                     SizeStatistics = chunk.SizeStatistics,
                     GeospatialStatistics = chunk.Geospatial,
                 };
-                int placed = _footer.AddChunk(start, meta, chunk.BloomFilter is not null, chunk.ColumnIndex, offsetIndex, meta.DataPageOffset,
+                int placed = _footer.AddChunk(start, meta, chunk, meta.DataPageOffset,
                     encryptor, _encryptor?.CryptoMetaData(_paths[c], _plans[c].Path), _encryptor?.SeparatesMetadata(_paths[c]) ?? false,
                     _encryptor?.PlaintextFooter ?? false);
                 if (chunk.BloomFilter is { } bitset) _bloomFilters.Add((placed, bitset));
@@ -1752,7 +1749,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         {
             try
             {
-                await WritePiecesAsync(pieces, useAsync, ct).ConfigureAwait(false);
+                await WritePiecesAsync(finished, useAsync, ct).ConfigureAwait(false);
             }
             finally
             {
@@ -1766,7 +1763,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             {
                 try
                 {
-                    await WritePiecesAsync(pieces, useAsync: true, ct).ConfigureAwait(false);
+                    await WritePiecesAsync(finished, useAsync: true, ct).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -1782,7 +1779,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             {
                 try
                 {
-                    WritePiecesAsync(pieces, useAsync: false, ct).GetAwaiter().GetResult(); // done when it returns: no await waits
+                    WritePiecesAsync(finished, useAsync: false, ct).GetAwaiter().GetResult(); // done when it returns: no await waits
                 }
                 finally
                 {
@@ -1866,28 +1863,33 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// Writes page headers and bodies (laid out beforehand: <see cref="_position"/> already counts them), small pieces
-    /// gathered into one write, large ones as they are.
+    /// Writes the chunks' pages (laid out beforehand: <see cref="_position"/> already counts them), small ones gathered
+    /// into one write, large ones as they are.
     /// </summary>
-    private async Task WritePiecesAsync(IReadOnlyList<ReadOnlyMemory<byte>> pieces, bool useAsync, CancellationToken ct)
+    private async Task WritePiecesAsync(FinishedChunk[] chunks, bool useAsync, CancellationToken ct)
     {
         const int Gather = 1 << 16;
         var staging = new NativeByteBuffer(Gather, pooled: true);
         try
         {
             int staged = 0;
-            foreach (ReadOnlyMemory<byte> piece in pieces)
+            // The chunks in order, each its dictionary page, then its data pages (a piece each: header and body).
+            foreach (FinishedChunk chunk in chunks)
             {
-                if (staged + piece.Length > Gather && staged > 0)
+                for (int p = -1; p < chunk.Pages.Length; p++)
                 {
-                    await RawWriteAsync(staging.Memory[..staged], useAsync, ct).ConfigureAwait(false);
-                    staged = 0;
-                }
-                if (piece.Length >= Gather) await RawWriteAsync(piece, useAsync, ct).ConfigureAwait(false);
-                else
-                {
-                    piece.Span.CopyTo(staging.Span[staged..]);
-                    staged += piece.Length;
+                    ReadOnlyMemory<byte> piece = p < 0 ? chunk.DictionaryPage : chunk.Pages[p].Stored;
+                    if (staged + piece.Length > Gather && staged > 0)
+                    {
+                        await RawWriteAsync(staging.Memory[..staged], useAsync, ct).ConfigureAwait(false);
+                        staged = 0;
+                    }
+                    if (piece.Length >= Gather) await RawWriteAsync(piece, useAsync, ct).ConfigureAwait(false);
+                    else
+                    {
+                        piece.Span.CopyTo(staging.Span[staged..]);
+                        staged += piece.Length;
+                    }
                 }
             }
             if (staged > 0) await RawWriteAsync(staging.Memory[..staged], useAsync, ct).ConfigureAwait(false);

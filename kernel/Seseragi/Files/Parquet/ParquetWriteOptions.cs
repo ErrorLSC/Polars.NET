@@ -198,6 +198,9 @@ public sealed record ParquetWriteOptions
     /// <summary>When data pages are compressed, with more than one thread (for tests: the bytes are the same either way).</summary>
     internal ParquetPageTiming PageTiming { get; init; }
 
+    /// <summary>The spare page jobs the writer's pages take (for tests: a pool of their own; null: the process's).</summary>
+    internal Writing.PageJobPool? PageJobs { get; init; }
+
     /// <summary>Leave the stream open when the writer is disposed.</summary>
     public bool LeaveOpen { get; init; }
 

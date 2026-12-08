@@ -126,6 +126,9 @@ internal abstract class PageValues : IDisposable
         _pays = true;
     }
 
+    /// <summary>Takes the memory a new page starts with again, after <see cref="Trim"/> (the values of an earlier page reused for a new one).</summary>
+    public virtual void Reopen() { }
+
     /// <summary>The native bytes it holds.</summary>
     public virtual long ScratchBytes => 4L * (_local.Capacity + _remap.Capacity);
 
@@ -149,16 +152,33 @@ internal abstract class PageValues : IDisposable
 /// <summary>
 /// A page's work before the writer takes it in order: its values mapped to a dictionary of their own (when the chunk
 /// may still be dictionary-encoded), and what its statistics need gathered. Any thread may run it; the writer runs it
-/// itself when no helper did.
+/// itself when no helper did. Each page job has one, reused for its pages (<see cref="Use"/>).
 /// </summary>
-internal sealed class PagePreparation(PageValues page, bool map, long? worth) : ClaimedWork
+internal sealed class PagePreparation : ClaimedWork
 {
+    private PageValues _page = null!;
+    private bool _map;
+    private long? _worth;
+
+    public PagePreparation() => Drop(); // done until used: a job's first page readies it
+
     /// <summary>Whether there is anything to do (else the page is laid out at once).</summary>
-    public bool HasWork { get; } = map || page.Prepares;
+    public bool HasWork { get; private set; }
+
+    /// <summary>Readies the work for a page's values (a helper of an earlier page may run it from now on).</summary>
+    public void Use(PageValues page, bool map, long? worth)
+    {
+        (_page, _map, _worth) = (page, map, worth);
+        HasWork = map || page.Prepares;
+        Reset();
+    }
 
     protected override void Execute()
     {
-        if (map) page.Map(worth);
-        page.Prepare();
+        if (_map) _page.Map(_worth);
+        _page.Prepare();
     }
+
+    /// <summary>Lets the last page's values go (the job is spare): done, so no helper of it runs it again.</summary>
+    public void Forget() => _page = null!;
 }

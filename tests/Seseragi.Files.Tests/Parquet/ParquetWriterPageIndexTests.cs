@@ -317,6 +317,20 @@ public sealed class ParquetWriterPageIndexTests : IDisposable
         Assert.Equal(Encoding.UTF8.GetBytes(words[9]), whole.MaxValues[0]);
     }
 
+    [Fact]
+    public void HalfFloatZeroBounds_AreSignedAsFloatsAre()
+    {
+        // A page of zeros of both signs, then one from zero up: a zero lower bound is written as -0, a zero upper bound
+        // as +0 (as for FLOAT and DOUBLE), whatever sign the zeros had.
+        Half?[] values = [Half.Zero, Half.NegativeZero, Half.Zero, Half.Zero, Half.One, Half.Zero];
+        RecordBatch batch = Batch(("h", Fixed(HalfFloatType.Default, values), true));
+        ColumnIndex ci = ColumnIndexes(batch, new ParquetWriteOptions { DataPageRows = 3 })[0]!;
+        Assert.Equal([0x00, 0x80], ci.MinValues[0]);
+        Assert.Equal([0x00, 0x00], ci.MaxValues[0]);
+        Assert.Equal([0x00, 0x80], ci.MinValues[1]);
+        Assert.Equal(BitConverter.GetBytes(Half.One), ci.MaxValues[1]);
+    }
+
     // ------------------------------------------------------------------
     // Readers use the index
     // ------------------------------------------------------------------

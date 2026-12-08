@@ -39,8 +39,8 @@ internal interface IValueOrder<T> where T : unmanaged
     /// <summary>The order of values (floats: -0 below +0; NaN is never compared).</summary>
     int Compare(T a, T b);
 
-    /// <summary>The PLAIN bytes of a bound (a zero lower bound as -0, a zero upper bound as +0).</summary>
-    byte[] Bound(T value, bool upper);
+    /// <summary>A bound as written (its PLAIN bytes: a zero lower bound as -0, a zero upper bound as +0).</summary>
+    T Bound(T value, bool upper);
 }
 
 internal readonly struct SignedOrder<T>(bool legacy) : IValueOrder<T> where T : unmanaged, IBinaryInteger<T>
@@ -50,7 +50,7 @@ internal readonly struct SignedOrder<T>(bool legacy) : IValueOrder<T> where T : 
     public bool Floating => false;
     public bool IsNaN(T value) => false;
     public int Compare(T a, T b) => a.CompareTo(b);
-    public byte[] Bound(T value, bool upper) => MemoryMarshal.AsBytes(new ReadOnlySpan<T>(ref value)).ToArray();
+    public T Bound(T value, bool upper) => value;
 }
 
 internal readonly struct UnsignedOrder32 : IValueOrder<int>
@@ -60,7 +60,7 @@ internal readonly struct UnsignedOrder32 : IValueOrder<int>
     public bool Floating => false;
     public bool IsNaN(int value) => false;
     public int Compare(int a, int b) => ((uint)a).CompareTo((uint)b);
-    public byte[] Bound(int value, bool upper) => BitConverter.GetBytes(value);
+    public int Bound(int value, bool upper) => value;
 }
 
 internal readonly struct UnsignedOrder64 : IValueOrder<long>
@@ -70,7 +70,7 @@ internal readonly struct UnsignedOrder64 : IValueOrder<long>
     public bool Floating => false;
     public bool IsNaN(long value) => false;
     public int Compare(long a, long b) => ((ulong)a).CompareTo((ulong)b);
-    public byte[] Bound(long value, bool upper) => BitConverter.GetBytes(value);
+    public long Bound(long value, bool upper) => value;
 }
 
 internal readonly struct FloatOrder : IValueOrder<float>
@@ -81,7 +81,7 @@ internal readonly struct FloatOrder : IValueOrder<float>
     public bool IsNaN(float value) => float.IsNaN(value);
     // -0 below +0 (bounds of zeros keep their sign for the exact bounds; the file's are written as the spec says).
     public int Compare(float a, float b) => a < b ? -1 : a > b ? 1 : float.IsNegative(b).CompareTo(float.IsNegative(a));
-    public byte[] Bound(float value, bool upper) => BitConverter.GetBytes(value == 0 ? (upper ? 0f : -0f) : value);
+    public float Bound(float value, bool upper) => value == 0 ? (upper ? 0f : -0f) : value;
 }
 
 internal readonly struct DoubleOrder : IValueOrder<double>
@@ -92,7 +92,7 @@ internal readonly struct DoubleOrder : IValueOrder<double>
     public bool IsNaN(double value) => double.IsNaN(value);
     // -0 below +0 (bounds of zeros keep their sign for the exact bounds; the file's are written as the spec says).
     public int Compare(double a, double b) => a < b ? -1 : a > b ? 1 : double.IsNegative(b).CompareTo(double.IsNegative(a));
-    public byte[] Bound(double value, bool upper) => BitConverter.GetBytes(value == 0 ? (upper ? 0d : -0d) : value);
+    public double Bound(double value, bool upper) => value == 0 ? (upper ? 0d : -0d) : value;
 }
 
 /// <summary>No bounds: INT96 (whose type-defined order readers ignore) and the null type.</summary>
@@ -103,7 +103,7 @@ internal readonly struct NoOrder<T> : IValueOrder<T> where T : unmanaged
     public bool Floating => false;
     public bool IsNaN(T value) => false;
     public int Compare(T a, T b) => 0;
-    public byte[] Bound(T value, bool upper) => [];
+    public T Bound(T value, bool upper) => value;
 }
 
 /// <summary>The bounds of a page or chunk of fixed-width values (NaNs counted apart).</summary>
@@ -182,14 +182,15 @@ internal sealed class FixedColumnWriter<T, TOrder>(PageSettings settings, int ma
 
         public override long ScratchBytes => base.ScratchBytes + (long)Values.Capacity * Unsafe.SizeOf<T>() + (_local?.ScratchBytes ?? 0);
 
-        /// <summary>Returns its memory to the pool (grown again as values come).</summary>
+        /// <summary>Returns its memory to the pool (grown again as values come); its dictionary object stays, for reuse (cleared as the next page is mapped).</summary>
         public override void Trim()
         {
             base.Trim();
             Values.Dispose();
             _local?.Dispose();
-            _local = null;
         }
+
+        public override void Reopen() => Values.Reserve(InitialBytes / Unsafe.SizeOf<T>());
 
         public override void Dispose()
         {
@@ -356,7 +357,7 @@ internal sealed class FixedColumnWriter<T, TOrder>(PageSettings settings, int ma
     protected override PageValues TakePage()
     {
         Page page = (Page)OpenPage();
-        _open = new Page();
+        _open = (Page?)SpareValues() ?? new Page();
         return page;
     }
 
@@ -375,7 +376,7 @@ internal sealed class FixedColumnWriter<T, TOrder>(PageSettings settings, int ma
         for (int k = 0; k < remap.Length; k++) remap[k] = (uint)_dictionary.GetOrAdd(entries[k]);
     }
 
-    protected override bool ClosePageBounds(PageValues pageValues, int values, out byte[]? min, out byte[]? max)
+    protected override bool ClosePageBounds(PageValues pageValues, int values, out int min, out int max)
     {
         FixedBounds<T> page = ((Page)pageValues).Bounds;
         _chunkBounds.Nans += page.Nans;
@@ -388,13 +389,22 @@ internal sealed class FixedColumnWriter<T, TOrder>(PageSettings settings, int ma
                 if (order.Compare(page.Max, _chunkBounds.Max) > 0) _chunkBounds.Max = page.Max;
             }
         }
-        min = max = null;
+        min = max = -1;
         if (values == 0) return true;
         if (!order.HasBounds || page.Nans > 0 || !page.Has) return false;
-        min = order.Bound(page.Min, upper: false);
-        max = order.Bound(page.Max, upper: true);
+        min = Keep(order.Bound(page.Min, upper: false));
+        max = Keep(order.Bound(page.Max, upper: true));
         return true;
+
+        int Keep(T bound)
+        {
+            MemoryMarshal.Write(BoundRoom(Unsafe.SizeOf<T>()), in bound);
+            return KeepBound(Unsafe.SizeOf<T>());
+        }
     }
+
+    /// <summary>A bound's PLAIN bytes, for the chunk's statistics.</summary>
+    private static byte[] Plain(T bound) => MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in bound)).ToArray();
 
     protected override int CompareBounds(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b) => order.Compare(MemoryMarshal.Read<T>(a), MemoryMarshal.Read<T>(b));
 
@@ -419,8 +429,8 @@ internal sealed class FixedColumnWriter<T, TOrder>(PageSettings settings, int ma
         // A chunk holding NaNs gets no bounds: the specification keeps NaN out of them, but Spark (parquet-mr, which
         // ignores nan_count) orders NaN above every number and would skip the NaN rows of `x > bound`.
         if (b.Nans > 0) return new Statistics { NullCount = nullCount, NanCount = b.Nans };
-        byte[]? min = b.Has ? order.Bound(b.Min, upper: false) : null;
-        byte[]? max = b.Has ? order.Bound(b.Max, upper: true) : null;
+        byte[]? min = b.Has ? Plain(order.Bound(b.Min, upper: false)) : null;
+        byte[]? max = b.Has ? Plain(order.Bound(b.Max, upper: true)) : null;
         return new Statistics
         {
             NullCount = nullCount,
@@ -664,7 +674,7 @@ internal sealed class BytesColumnWriter(PageSettings settings, int maxDef, int m
 
         public override long ScratchBytes => base.ScratchBytes + Arena.Capacity + 4L * (Offsets.Capacity + _lengths.Capacity) + (_local?.ScratchBytes ?? 0);
 
-        /// <summary>Returns its memory to the pool (grown again as values come).</summary>
+        /// <summary>Returns its memory to the pool (grown again as values come); its dictionary object stays, for reuse (cleared as the next page is mapped).</summary>
         public override void Trim()
         {
             base.Trim();
@@ -674,7 +684,14 @@ internal sealed class BytesColumnWriter(PageSettings settings, int maxDef, int m
             Offsets[0] = 0; // the first offset of every page
             _lengths.Dispose();
             _local?.Dispose();
-            _local = null;
+        }
+
+        public override void Reopen()
+        {
+            Arena.Reserve(1 << 16);
+            if (Offsets.Capacity >= InitialOffsets) return;
+            Offsets.Reserve(InitialOffsets);
+            Offsets[0] = 0;
         }
 
         public override void Dispose()
@@ -686,10 +703,12 @@ internal sealed class BytesColumnWriter(PageSettings settings, int maxDef, int m
             _local?.Dispose();
         }
 
+        private const int InitialOffsets = 4097;
+
         /// <summary>The offsets of an empty page: the first, 0, is never written again.</summary>
         private static NativeArray<int> NewOffsets()
         {
-            var offsets = new NativeArray<int>(4097);
+            var offsets = new NativeArray<int>(InitialOffsets);
             offsets[0] = 0;
             return offsets;
         }
@@ -883,7 +902,7 @@ internal sealed class BytesColumnWriter(PageSettings settings, int maxDef, int m
     protected override PageValues TakePage()
     {
         Page page = _open;
-        _open = new Page(page.Shape);
+        _open = (Page?)SpareValues() ?? new Page(page.Shape);
         return page;
     }
 
@@ -898,15 +917,43 @@ internal sealed class BytesColumnWriter(PageSettings settings, int maxDef, int m
         for (int k = 0; k < remap.Length; k++) remap[k] = (uint)_dictionary.GetOrAdd(values.Entry(k));
     }
 
-    protected override bool ClosePageBounds(PageValues pageValues, int values, out byte[]? min, out byte[]? max)
+    protected override bool ClosePageBounds(PageValues pageValues, int values, out int min, out int max)
     {
         ByteBounds page = ((Page)pageValues).Bounds;
         _chunkBounds.Nans += page.Nans;
         if (page.Has) Widen(_chunkBounds, page.Min, page.Max);
-        min = max = null;
-        bool usable = values == 0 || (order != BytesOrder.None && page.Nans == 0 && page.Has && Bounds(page, out min, out max, out _, out _));
+        min = max = -1;
+        bool usable = values == 0 || (order != BytesOrder.None && page.Nans == 0 && page.Has && KeepBounds(page, out min, out max));
         page.Clear();
         return usable;
+    }
+
+    /// <summary>
+    /// <see cref="Bounds"/> kept in the bounds arena as they are written (the page index's), lower then upper, without
+    /// arrays: their lengths (-1: none); false when no upper bound that short exists.
+    /// </summary>
+    private bool KeepBounds(ByteBounds b, out int min, out int max)
+    {
+        if (order == BytesOrder.Float16)
+        {
+            min = KeepBound(b.Min);
+            Span<byte> lower = LastBound(min);
+            if (BinaryPrimitives.ReadHalfLittleEndian(lower) == Half.Zero) BinaryPrimitives.WriteHalfLittleEndian(lower, Half.NegativeZero);
+            max = KeepBound(b.Max);
+            Span<byte> upper = LastBound(max);
+            if (BinaryPrimitives.ReadHalfLittleEndian(upper) == Half.Zero) BinaryPrimitives.WriteHalfLittleEndian(upper, Half.Zero);
+            return true;
+        }
+        if (fixedLength == 0 && Settings.TruncateLength is int limit)
+        {
+            min = KeepBound(b.Min[..BoundTruncation.LowerLength(b.Min, limit, utf8)]);
+            int upper = BoundTruncation.Upper(b.Max, limit, utf8, BoundRoom(BoundTruncation.UpperRoom(b.Max, limit)));
+            max = upper < 0 ? -1 : KeepBound(upper);
+            return upper >= 0;
+        }
+        min = KeepBound(b.Min);
+        max = KeepBound(b.Max);
+        return true;
     }
 
     protected override int CompareBounds(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b) => Compare(order, a, b);
@@ -1091,6 +1138,8 @@ internal sealed class BooleanColumnWriter(PageSettings settings, int maxDef, int
             _bits.Dispose();
         }
 
+        public override void Reopen() => Values.Reserve(InitialBytes);
+
         public override void Dispose()
         {
             base.Dispose();
@@ -1134,23 +1183,23 @@ internal sealed class BooleanColumnWriter(PageSettings settings, int maxDef, int
     protected override PageValues TakePage()
     {
         Page page = _open;
-        _open = new Page();
+        _open = (Page?)SpareValues() ?? new Page();
         return page;
     }
 
     protected override PageValues OpenPage() => _open;
 
-    protected override bool ClosePageBounds(PageValues pageValues, int values, out byte[]? min, out byte[]? max)
+    protected override bool ClosePageBounds(PageValues pageValues, int values, out int min, out int max)
     {
         var page = (Page)pageValues;
-        min = max = null;
+        min = max = -1;
         if (page.Any)
         {
             _any = true;
             _min &= page.Min;
             _max |= page.Max;
-            min = [page.Min ? (byte)1 : (byte)0];
-            max = [page.Max ? (byte)1 : (byte)0];
+            min = KeepBound([page.Min ? (byte)1 : (byte)0]);
+            max = KeepBound([page.Max ? (byte)1 : (byte)0]);
         }
         return true;
     }
@@ -1198,6 +1247,9 @@ internal static class BoundTruncation
     public static (byte[] Bound, bool Exact) Lower(byte[] value, int limit, bool utf8) =>
         value.Length <= limit ? (value, true) : (value[..Cut(value, limit, utf8)], false);
 
+    /// <summary>The length of <see cref="Lower"/>'s bound: the prefix of <paramref name="value"/> it keeps.</summary>
+    public static int LowerLength(ReadOnlySpan<byte> value, int limit, bool utf8) => value.Length <= limit ? value.Length : Cut(value, limit, utf8);
+
     /// <summary>
     /// An upper bound of at most <paramref name="limit"/> bytes: a prefix with its last byte (character, for UTF-8)
     /// incremented; null when no shorter value bounds it (all bytes 0xFF, all characters U+10FFFF).
@@ -1205,34 +1257,54 @@ internal static class BoundTruncation
     public static (byte[]? Bound, bool Exact) Upper(byte[] value, int limit, bool utf8)
     {
         if (value.Length <= limit) return (value, true);
+        Span<byte> into = UpperRoom(value, limit) <= 256 ? stackalloc byte[256] : new byte[UpperRoom(value, limit)];
+        int length = Upper(value, limit, utf8, into);
+        return (length < 0 ? null : into[..length].ToArray(), false);
+    }
+
+    /// <summary>The bytes <see cref="Upper(ReadOnlySpan{byte}, int, bool, Span{byte})"/> may write (a character may grow a byte as it is incremented).</summary>
+    public static int UpperRoom(ReadOnlySpan<byte> value, int limit) => Math.Min(value.Length, limit) + 4;
+
+    /// <summary>
+    /// <see cref="Upper(byte[], int, bool)"/>'s bound written into <paramref name="into"/> (<see cref="UpperRoom"/>
+    /// bytes): its length, or -1 when no shorter value bounds it. The value itself when it is short enough.
+    /// </summary>
+    public static int Upper(ReadOnlySpan<byte> value, int limit, bool utf8, Span<byte> into)
+    {
+        if (value.Length <= limit)
+        {
+            value.CopyTo(into);
+            return value.Length;
+        }
         if (!utf8 || !Utf8Text(value))
         {
-            byte[] prefix = value[..limit];
+            Span<byte> prefix = into[..limit];
+            value[..limit].CopyTo(prefix);
             for (int k = prefix.Length - 1; k >= 0; k--)
             {
                 if (prefix[k] == 0xFF) continue;
                 prefix[k]++;
-                return (prefix[..(k + 1)], false);
+                return k + 1;
             }
-            return (null, false);
+            return -1;
         }
-        List<Rune> runes = [.. Encoding.UTF8.GetString(value, 0, Cut(value, limit, true)).EnumerateRunes()];
-        while (runes.Count > 0)
+        // The last character of the prefix (cut on a boundary) incremented, past the surrogates; one that has no
+        // successor (U+10FFFF) dropped, and the one before it tried.
+        int length = Cut(value, limit, true);
+        value[..length].CopyTo(into);
+        while (length > 0)
         {
-            int last = runes[^1].Value;
-            runes.RemoveAt(runes.Count - 1);
-            int next = last == 0xD7FF ? 0xE000 : last + 1;
+            Rune.DecodeLastFromUtf8(into[..length], out Rune last, out int size);
+            length -= size;
+            int next = last.Value == 0xD7FF ? 0xE000 : last.Value + 1;
             if (next > 0x10FFFF) continue;
-            runes.Add(new Rune(next));
-            var text = new StringBuilder();
-            foreach (Rune r in runes) text.Append(r.ToString());
-            return (Encoding.UTF8.GetBytes(text.ToString()), false);
+            return length + new Rune(next).EncodeToUtf8(into[length..]);
         }
-        return (null, false);
+        return -1;
     }
 
     /// <summary>The prefix length at most <paramref name="limit"/>, not splitting a UTF-8 sequence.</summary>
-    private static int Cut(byte[] value, int limit, bool utf8)
+    private static int Cut(ReadOnlySpan<byte> value, int limit, bool utf8)
     {
         int cut = Math.Min(limit, value.Length);
         if (utf8 && Utf8Text(value))
@@ -1242,5 +1314,5 @@ internal static class BoundTruncation
         return cut;
     }
 
-    private static bool Utf8Text(byte[] value) => System.Text.Unicode.Utf8.IsValid(value);
+    private static bool Utf8Text(ReadOnlySpan<byte> value) => System.Text.Unicode.Utf8.IsValid(value);
 }

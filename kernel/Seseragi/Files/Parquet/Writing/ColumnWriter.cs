@@ -19,26 +19,55 @@ namespace Kaminari.Seseragi.Files.Parquet.Writing;
 /// <summary>
 /// What every column writer of a file shares: the options as the page layer needs them, the threads it may keep busy
 /// (<see cref="Budget"/>) and, with more than one, the group its data pages are compressed in (<see cref="Pages"/>:
-/// null when each column writer compresses its pages itself, as it lays them out).
+/// null when each column writer compresses its pages itself, as it lays them out); the jobs its pages reuse
+/// (<see cref="Jobs"/>: the process's pool, unless a test gives one).
 /// </summary>
 internal sealed record PageSettings(
     CompressionCodec Codec, int Level, ParquetPageVersion Version, int PageBytes, int PageRows, bool Dictionary,
     int DictionaryBytes, bool Statistics, int? TruncateLength, bool Checksums, bool PageIndex, bool SizeStatistics,
     ParquetValueEncoding Encoding = ParquetValueEncoding.Plain, ParquetBloomFilterOptions? Bloom = null, WorkBudget? Budget = null,
-    WorkGroup? Pages = null);
+    WorkGroup? Pages = null)
+{
+    /// <summary>The spare page jobs its pages take.</summary>
+    public PageJobPool Jobs { get; init; } = PageJobPool.Shared;
+}
 
 /// <summary>
-/// A column chunk ready to be written: its pages (the dictionary page first; the data pages as header and body
-/// pieces, <see cref="DataPagesLength"/> bytes in all) and what its metadata needs. The offset index's page offsets
-/// count from the start of the data pages. The chunk owns its native buffers: the pages and the dictionary page until
-/// written (<see cref="ReleasePages"/>), the Bloom filter's bitset until the writer takes it, at layout. The pages of
+/// A column chunk ready to be written: its pages (the dictionary page first; the data pages, <see cref="Pages"/>, each
+/// one piece of header and body, <see cref="DataPagesLength"/> bytes in all) and what its metadata needs: its column
+/// index as written (<see cref="ColumnIndex"/>), its offset index made from its pages as it is laid out
+/// (<see cref="WriteOffsetIndex"/>: page offsets count from the start of the data pages until then). The chunk owns
+/// its native buffers: the pages, the dictionary page and the column index until written (<see cref="ReleasePages"/>),
+/// the Bloom filter's bitset until the writer takes it, at layout. The pages of
 /// an encrypted column are sealed (modules), for the row group of ordinal <see cref="SealedGroup"/> (-1: not sealed).
 /// </summary>
 internal readonly record struct FinishedChunk(
-    ReadOnlyMemory<byte> DictionaryPage, NativeBufferWriter? DictionaryOwner, IReadOnlyList<ReadOnlyMemory<byte>> DataPages, long DataPagesLength, long UncompressedSize,
-    ParquetEncoding[] Encodings, PageEncodingStats[] EncodingStats, Statistics? Statistics, long Values, ColumnIndex? ColumnIndex,
-    OffsetIndex? OffsetIndex, SizeStatistics? SizeStatistics, NativeBufferWriter? BloomFilter, PageJob[] Pages, int SealedGroup)
+    ReadOnlyMemory<byte> DictionaryPage, NativeBufferWriter? DictionaryOwner, long DataPagesLength, long UncompressedSize,
+    ParquetEncoding[] Encodings, PageEncodingStats[] EncodingStats, Statistics? Statistics, long Values, NativeBufferWriter? ColumnIndex,
+    bool OffsetIndexed, bool UnencodedIndexed, SizeStatistics? SizeStatistics, NativeBufferWriter? BloomFilter, PageJob[] Pages, int SealedGroup)
 {
+    /// <summary>
+    /// Writes the chunk's offset index (Thrift <c>OffsetIndex</c>, as <see cref="Metadata.OffsetIndex.Write(ThriftCompactWriter, long)"/>
+    /// writes it): a location a page, offsets shifted by <paramref name="shift"/>, and with <see cref="UnencodedIndexed"/>
+    /// the pages' unencoded byte-array bytes. No arrays: from the pages' records.
+    /// </summary>
+    public void WriteOffsetIndex(ThriftCompactWriter w, long shift)
+    {
+        w.BeginStruct();
+        w.BeginListField(1, ThriftType.Struct, Pages.Length);
+        foreach (PageJob page in Pages)
+        {
+            PageRecord record = page.Record;
+            new PageLocation(record.Offset, record.Size, record.FirstRow).Write(w, shift);
+        }
+        if (UnencodedIndexed)
+        {
+            w.BeginListField(2, ThriftType.I64, Pages.Length);
+            foreach (PageJob page in Pages) w.WriteI64(page.Record.Unencoded);
+        }
+        w.EndStruct();
+    }
+
     /// <summary>The bounds and types of a GEOMETRY or GEOGRAPHY chunk's values; null for other columns.</summary>
     public GeospatialStatistics? Geospatial { get; init; }
 
@@ -47,11 +76,17 @@ internal readonly record struct FinishedChunk(
 
     public long CompressedSize => DictionaryPage.Length + DataPagesLength;
 
-    /// <summary>Returns the pages' buffers to the pool, once they are in the file (the chunk owns them; the writer moved on).</summary>
+    /// <summary>Returns the pages' buffers to the pool, once they are in the file (the chunk owns them; the writer moved on); once only.</summary>
     public void ReleasePages()
     {
-        foreach (PageJob page in Pages) page.Release();
+        // Each job once: released, it goes back to its pool and may be another page's at once.
+        for (int i = 0; i < Pages.Length; i++)
+        {
+            Pages[i]?.Release();
+            Pages[i] = null!; // released: left out by a second release
+        }
         DictionaryOwner?.Dispose();
+        ColumnIndex?.Dispose();
     }
 
     /// <summary>Returns every buffer to the pool, the Bloom filter's too: a chunk that is never laid out.</summary>
@@ -189,10 +224,22 @@ internal abstract class ColumnWriter : IDisposable
     /// <summary>The encoding of data pages written without the dictionary.</summary>
     private ParquetEncoding FallbackEncoding { get; }
 
-    // Page values once encoded (by whichever thread compressed the page) go back to the pool: kept for the next
-    // pages, they held measurably more memory with many writers open (30 partitions: +9 % peak RSS for two pages a
-    // column), for no speed.
-    private readonly Action<PageValues> _returnPage = static page => page.Dispose();
+    // Page values once encoded (by whichever thread compressed the page) give their memory back to the pool: kept for
+    // the next pages, it held measurably more memory with many writers open (30 partitions: +9 % peak RSS for two pages
+    // a column), for no speed. Their objects come back to the writer as their pages are committed, for pages to come.
+    private readonly Action<PageValues> _returnPage = static page => page.Trim();
+
+    // Page values whose memory went back to the pool, for the next pages (the writer's thread only).
+    private readonly Stack<PageValues> _spareValues = new();
+
+    /// <summary>Values of an earlier page to fill again, emptied (their memory given back); null when none is spare.</summary>
+    protected PageValues? SpareValues()
+    {
+        if (!_spareValues.TryPop(out PageValues? values)) return null;
+        values.Clear();
+        values.Reopen();
+        return values;
+    }
 
     private bool DictionaryCapable { get; }
 
@@ -349,15 +396,8 @@ internal abstract class ColumnWriter : IDisposable
         if (FallbackEncoding is not (ParquetEncoding.Plain or ParquetEncoding.Rle) && _pagesBy[(int)FallbackEncoding] > 0) encodings.Add(FallbackEncoding);
         Statistics? statistics = _settings.Statistics ? ChunkStatistics(_chunkNulls) : null;
 
-        ColumnIndex? columnIndex = BuildColumnIndex();
-        OffsetIndex? offsetIndex = BuildOffsetIndex();
+        NativeBufferWriter? columnIndex = WriteColumnIndex();
         SizeStatistics? sizeStatistics = BuildSizeStatistics();
-        List<ReadOnlyMemory<byte>> pages = new(_pages.Count * 2);
-        foreach (PageJob page in _pages)
-        {
-            pages.Add(page.HeaderBytes);
-            pages.Add(page.Body.WrittenMemory);
-        }
         PageJob[] owned = [.. _pages];
         _pages.Clear(); // the chunk owns its pages now: the writer may go on while they are written
         _resolved = _committed = 0;
@@ -368,8 +408,8 @@ internal abstract class ColumnWriter : IDisposable
             dictionary = _dictionaryPage; // the chunk owns it too; the next chunk gets a buffer of its own
             _dictionaryPage = new NativeBufferWriter(256);
         }
-        return new FinishedChunk(dictionary?.WrittenMemory ?? default, dictionary, pages, _committedBytes, _uncompressed, [.. encodings], [.. stats], statistics, _chunkLevels,
-            columnIndex, offsetIndex, sizeStatistics, Bloom?.Finish(), owned, _encryptor is null ? -1 : RowGroup)
+        return new FinishedChunk(dictionary?.WrittenMemory ?? default, dictionary, _committedBytes, _uncompressed, [.. encodings], [.. stats], statistics, _chunkLevels,
+            columnIndex, _settings.PageIndex, _settings.PageIndex && _settings.SizeStatistics && IsByteArray, sizeStatistics, Bloom?.Finish(), owned, _encryptor is null ? -1 : RowGroup)
         {
             Geospatial = TakeGeospatial(), Exact = _settings.Statistics ? ExactBounds() : null,
         };
@@ -387,27 +427,13 @@ internal abstract class ColumnWriter : IDisposable
     /// <summary>Whether a definition level histogram says more than the null count: deeper levels, or no statistics to hold the count.</summary>
     private bool DefinitionHistogramWanted => _maxDef > 1 || (_maxDef == 1 && !_settings.Statistics);
 
-    private OffsetIndex? BuildOffsetIndex()
-    {
-        if (!_settings.PageIndex) return null;
-        bool unencoded = _settings.SizeStatistics && IsByteArray;
-        // Loops, not LINQ: an index per column chunk (a sink's thousand files hold thousands).
-        var locations = new PageLocation[_pages.Count];
-        long[]? bytes = unencoded ? new long[_pages.Count] : null;
-        for (int i = 0; i < locations.Length; i++)
-        {
-            PageRecord page = _pages[i].Record;
-            locations[i] = new PageLocation(page.Offset, page.Size, page.FirstRow);
-            if (bytes is not null) bytes[i] = page.Unencoded;
-        }
-        return new OffsetIndex { PageLocations = locations, UnencodedByteArrayDataBytes = bytes };
-    }
-
     /// <summary>
-    /// The pages' bounds and null counts; none without statistics, or when a page holds values whose bounds an index
-    /// cannot hold (a type without order, NaNs, a string bound that cannot be cut short).
+    /// The pages' bounds and null counts, written (Thrift <c>ColumnIndex</c>, as <see cref="Metadata.ColumnIndex.Write"/>
+    /// writes it) into native memory the chunk owns: straight from the bounds arena, no array a page. None without
+    /// statistics, or when a page holds values whose bounds an index cannot hold (a type without order, NaNs, a string
+    /// bound that cannot be cut short).
     /// </summary>
-    private ColumnIndex? BuildColumnIndex()
+    private NativeBufferWriter? WriteColumnIndex()
     {
         if (!_settings.PageIndex || !_settings.Statistics || !_indexable || _pages.Count == 0) return null;
         // Ascending when no non-null page's bounds fall below the previous one's, descending when none rise; both
@@ -427,25 +453,29 @@ internal abstract class ColumnWriter : IDisposable
             previous = page;
         }
         int pages = _pages.Count;
-        var nullPages = new bool[pages];
-        var mins = new byte[pages][];
-        var maxes = new byte[pages][];
-        var nullCounts = new long[pages];
-        for (int i = 0; i < pages; i++)
+        ThriftCompactWriter w = ThriftCompactWriter.ThreadScratch();
+        w.BeginStruct();
+        w.BeginListField(1, ThriftType.BoolTrue, pages);
+        foreach (PageJob job in _pages) w.WriteBool(job.Record.NullPage);
+        w.BeginListField(2, ThriftType.Binary, pages);
+        foreach (PageJob job in _pages) w.WriteBinary(Min(job.Record));
+        w.BeginListField(3, ThriftType.Binary, pages);
+        foreach (PageJob job in _pages) w.WriteBinary(Max(job.Record));
+        w.I32Field(4, (int)(ascending ? BoundaryOrder.Ascending : descending ? BoundaryOrder.Descending : BoundaryOrder.Unordered));
+        w.BeginListField(5, ThriftType.I64, pages);
+        foreach (PageJob job in _pages) w.WriteI64(job.Record.Nulls);
+        if (_repHistograms is not null) I64List(w, 6, _repHistograms.AsSpan(0, _repHistogramLength));
+        if (_defHistograms is not null && _maxDef > 1) I64List(w, 7, _defHistograms.AsSpan(0, _defHistogramLength));
+        w.EndStruct();
+        var index = new NativeBufferWriter(w.WrittenSpan.Length);
+        index.Write(w.WrittenSpan);
+        return index;
+
+        static void I64List(ThriftCompactWriter w, short id, ReadOnlySpan<long> values)
         {
-            PageRecord page = _pages[i].Record;
-            (nullPages[i], mins[i], maxes[i], nullCounts[i]) = (page.NullPage, Min(page).ToArray(), Max(page).ToArray(), page.Nulls);
+            w.BeginListField(id, ThriftType.I64, values.Length);
+            foreach (long v in values) w.WriteI64(v);
         }
-        return new ColumnIndex
-        {
-            NullPages = nullPages,
-            MinValues = mins,
-            MaxValues = maxes,
-            BoundaryOrder = ascending ? BoundaryOrder.Ascending : descending ? BoundaryOrder.Descending : BoundaryOrder.Unordered,
-            NullCounts = nullCounts,
-            RepetitionLevelHistograms = _repHistograms is not null ? _repHistograms.AsSpan(0, _repHistogramLength).ToArray() : null,
-            DefinitionLevelHistograms = _defHistograms is not null && _maxDef > 1 ? _defHistograms.AsSpan(0, _defHistogramLength).ToArray() : null,
-        };
     }
 
     /// <summary>A page's lower bound (empty: none).</summary>
@@ -482,6 +512,7 @@ internal abstract class ColumnWriter : IDisposable
         _pages.Clear();
         _resolved = _committed = 0;
         _judging = -1;
+        while (_spareValues.TryPop(out PageValues? spare)) spare.Dispose();
         _values.Dispose();
         _levelScratch.Dispose();
         _body.Dispose();
@@ -498,9 +529,16 @@ internal abstract class ColumnWriter : IDisposable
     /// The native bytes its scratch holds (page values, levels, dictionary indices, encoding buffers, the dictionary):
     /// what it keeps between row groups for reuse.
     /// </summary>
-    internal long ScratchBytes =>
-        _values.Capacity + _levelScratch.Capacity + _body.Capacity + _dictionaryPage.Capacity
-        + _pageDef.Capacity + _pageRep.Capacity + ValueScratchBytes;
+    internal long ScratchBytes
+    {
+        get
+        {
+            long spare = 0;
+            foreach (PageValues values in _spareValues) spare += values.ScratchBytes;
+            return _values.Capacity + _levelScratch.Capacity + _body.Capacity + _dictionaryPage.Capacity
+                + _pageDef.Capacity + _pageRep.Capacity + ValueScratchBytes + spare;
+        }
+    }
 
     /// <summary>The native bytes of a subclass's scratch (its page values, dictionary).</summary>
     protected virtual long ValueScratchBytes => 0;
@@ -514,6 +552,7 @@ internal abstract class ColumnWriter : IDisposable
     {
         if (_pageRows != 0 || _pages.Count != 0)
             throw new InvalidOperationException("Only a column writer between row groups is trimmed.");
+        while (_spareValues.TryPop(out PageValues? spare)) spare.Dispose(); // their dictionaries' small tables too
         _values.Trim();
         _levelScratch.Trim();
         _body.Trim();
@@ -592,17 +631,14 @@ internal abstract class ColumnWriter : IDisposable
         PageValues values = inline ? OpenPage() : TakePage();
         // The values' bytes at most: plain, or bit-packed indices of 32 bits at the widest.
         long valueBound = Math.Max(plain, (FallbackEncoding == ParquetEncoding.Plain ? 0 : plain) + 1L + RleBitPackedEncoder.MaxBytes(count, 32));
-        var job = new PageJob(_settings)
-        {
-            Record = new PageRecord(0, 0, _chunkRows, _pageNulls, count == 0, 0, -1, -1, unencoded),
-            Seal = _encryptor?.ForChunk(_path, RowGroup, _column),
-            Ordinal = _pages.Count, // the chunk's data pages so far
-            Return = _returnPage,
-            Judges = judges,
-            AfterJudging = afterJudging,
-            Values = values,
-            Inline = inline,
-        };
+        PageJob job = _settings.Jobs.Rent(_settings, values);
+        job.Record = new PageRecord(0, 0, _chunkRows, _pageNulls, count == 0, 0, -1, -1, unencoded);
+        job.Seal = _encryptor?.ForChunk(_path, RowGroup, _column);
+        job.Ordinal = _pages.Count; // the chunk's data pages so far
+        job.Return = _returnPage;
+        job.Judges = judges;
+        job.AfterJudging = afterJudging;
+        job.Inline = inline;
         NativeBufferWriter raw = job.Raw;
         // The levels' room only: the values' comes as they are encoded (the page values hold them meanwhile).
         raw.Reserve((int)Math.Min(Array.MaxLength / 2, 2L * RleBitPackedEncoder.MaxBytes(_pageLevels, Math.Max(_defWidth, _repWidth)) + 16));
@@ -615,7 +651,7 @@ internal abstract class ColumnWriter : IDisposable
         job.LevelsLength = raw.WrittenCount;
         job.Shape = (_pageLevels, _pageNulls, _pageRows, defBytes, repBytes);
         long worth = IsByteArray || _settings.Codec == CompressionCodec.Uncompressed ? plain : plain * 3 / 4;
-        job.Preparation = new PagePreparation(values, map, judges ? worth : null);
+        job.Preparation.Use(values, map, judges ? worth : null);
         if (inline) job.Preparation.Complete(); // on this thread, before the open page takes rows again
         job.Bound = (job.Seal is null ? 64 : 128) + PageCodecs.MaxCompressedLength(_settings.Codec, checked((int)Math.Min(Array.MaxLength, raw.WrittenCount + valueBound)));
         job.DictionaryBound = map ? plain : 0;
@@ -639,11 +675,11 @@ internal abstract class ColumnWriter : IDisposable
         _inFlightBound += job.Bound;
         _unresolvedDictionaryBound += job.DictionaryBound;
         bool helped = _settings.Budget is { Max: > 1 } && FallbackEncoding == ParquetEncoding.Plain;
-        PagePreparation preparation = job.Preparation!;
+        PagePreparation preparation = job.Preparation;
         if (helped && preparation.HasWork && _settings.Budget!.TryEnter()) preparation.Help(_settings.Budget);
         int keep = helped ? MaxPreparing : 0;
         // In order: the pages prepared (or with nothing to prepare), then the oldest until few wait.
-        while (_resolved < _pages.Count && (_pages[_resolved].Preparation is { } p && (p.IsDone || !p.HasWork) || _pages.Count - _resolved > keep)) ResolveOldest();
+        while (_resolved < _pages.Count && (_pages[_resolved].Preparation is var p && (p.IsDone || !p.HasWork) || _pages.Count - _resolved > keep)) ResolveOldest();
         int inFlight = _settings.Pages is not null ? MaxInFlight : 0;
         while (_pages.Count - _committed > inFlight) CommitOldest();
     }
@@ -660,7 +696,7 @@ internal abstract class ColumnWriter : IDisposable
     private void ResolveOldest(bool queue = true)
     {
         PageJob job = _pages[_resolved++];
-        job.Preparation!.Complete();
+        job.Preparation.Complete();
         _unresolvedDictionaryBound -= job.DictionaryBound;
         PageValues values = job.Values!;
         int count = values.Count;
@@ -685,11 +721,9 @@ internal abstract class ColumnWriter : IDisposable
         }
 
         // The page's bounds, then the index entry.
-        if (!ClosePageBounds(values, count, out byte[]? pageMin, out byte[]? pageMax) && _settings.Statistics) _indexable = false;
         int bounds = _boundsLength;
-        AppendBound(pageMin);
-        AppendBound(pageMax);
-        job.Record = job.Record with { Bounds = bounds, MinLength = pageMin?.Length ?? -1, MaxLength = pageMax?.Length ?? -1 };
+        if (!ClosePageBounds(values, count, out int minLength, out int maxLength) && _settings.Statistics) _indexable = false;
+        job.Record = job.Record with { Bounds = bounds, MinLength = minLength, MaxLength = maxLength };
 
         ParquetEncoding encoding;
         if (dictionaryPage)
@@ -717,36 +751,9 @@ internal abstract class ColumnWriter : IDisposable
         }
         if (job.Inline) values.Clear();
         var (levels, nulls, rows, defBytes, repBytes) = job.Shape;
-        job.Header = _settings.Version == ParquetPageVersion.V1
-            ? new PageHeader
-            {
-                Type = PageType.DataPage,
-                UncompressedPageSize = 0, // the sizes and the checksum come with the compressed body
-                CompressedPageSize = 0,
-                DataPageHeader = new DataPageHeader
-                {
-                    NumValues = levels,
-                    Encoding = encoding,
-                    DefinitionLevelEncoding = ParquetEncoding.Rle,
-                    RepetitionLevelEncoding = ParquetEncoding.Rle,
-                },
-            }
-            : new PageHeader
-            {
-                Type = PageType.DataPageV2,
-                UncompressedPageSize = 0, // the sizes and the checksum come with the compressed body
-                CompressedPageSize = 0,
-                DataPageHeaderV2 = new DataPageHeaderV2
-                {
-                    NumValues = levels,
-                    NumNulls = nulls,
-                    NumRows = rows,
-                    Encoding = encoding,
-                    DefinitionLevelsByteLength = defBytes,
-                    RepetitionLevelsByteLength = repBytes,
-                    IsCompressedField = _settings.Codec != CompressionCodec.Uncompressed,
-                },
-            };
+        // The sizes and the checksum come with the compressed body.
+        job.Header = new DataPageFields(_settings.Version != ParquetPageVersion.V1, levels, nulls, rows, encoding, defBytes, repBytes,
+            _settings.Codec != CompressionCodec.Uncompressed);
         _pagesBy[(int)encoding]++;
         // The page's bound now that its encoding is known (never above the one it was queued with).
         long valueBytes = job.Values is null ? 0 : dictionaryPage ? 1L + RleBitPackedEncoder.MaxBytes(count, bitWidth) : values.PlainBytes;
@@ -755,7 +762,11 @@ internal abstract class ColumnWriter : IDisposable
         job.Bound = bound;
         // Compressed by whichever thread of the budget is free first: a helper of the pool, else a thread waiting in the
         // group (this one, once it needs the page; another meanwhile). A page laid out only as it is needed is not queued.
-        if (queue && _settings.Pages is { } pages) job.Work = pages.Fork(job.RunUnlessClaimed);
+        if (queue && _settings.Pages is { } pages)
+        {
+            job.Forked = true;
+            pages.Fork(job); // the job is the group's item: nothing allocated
+        }
     }
 
     /// <summary>
@@ -767,21 +778,40 @@ internal abstract class ColumnWriter : IDisposable
         if (_committed == _resolved) ResolveOldest(queue: false);
         PageJob job = _pages[_committed++];
         _inFlightBound -= job.Bound;
-        if (job.Work is { } work) _settings.Pages!.Wait(work);
-        job.Complete();
-        int size = job.HeaderBytes.Length + job.BodyLength;
+        if (job.Forked) _settings.Pages!.Wait(job);
+        job.RunOrWait();
+        int size = job.StoredLength;
         job.Record = job.Record with { Offset = checked((int)_committedBytes), Size = size };
         _committedBytes += size;
-        _uncompressed += job.HeaderBytes.Length + job.Uncompressed;
+        _uncompressed += job.HeaderLength + job.Uncompressed;
+        if (job.TakeSpent() is { } spent) _spareValues.Push(spent);
     }
 
-    /// <summary>Keeps a page bound in the bounds arena (none: nothing).</summary>
-    private void AppendBound(byte[]? bound)
+    /// <summary>
+    /// Room for a page bound of up to <paramref name="length"/> bytes at the end of the bounds arena (the page's lower
+    /// bound first, then its upper one), kept by <see cref="KeepBound(int)"/>: bounds go there directly, no array a page.
+    /// </summary>
+    protected Span<byte> BoundRoom(int length)
     {
-        if (bound is null) return;
-        _bounds.Grow(_boundsLength + bound.Length, _boundsLength);
-        bound.CopyTo(_bounds.AsSpan(_boundsLength, bound.Length));
-        _boundsLength += bound.Length;
+        _bounds.Grow(_boundsLength + length, _boundsLength);
+        return _bounds.AsSpan(_boundsLength, length);
+    }
+
+    /// <summary>Keeps the first <paramref name="length"/> bytes written into the last <see cref="BoundRoom"/>; returns the length.</summary>
+    protected int KeepBound(int length)
+    {
+        _boundsLength += length;
+        return length;
+    }
+
+    /// <summary>The last bound kept, of <paramref name="length"/> bytes, to change in place.</summary>
+    protected Span<byte> LastBound(int length) => _bounds.AsSpan(_boundsLength - length, length);
+
+    /// <summary>Keeps <paramref name="bound"/> after the page's bounds so far; returns its length.</summary>
+    protected int KeepBound(ReadOnlySpan<byte> bound)
+    {
+        bound.CopyTo(BoundRoom(bound.Length));
+        return KeepBound(bound.Length);
     }
 
     /// <summary>Adds every page in flight to the chunk.</summary>
@@ -994,11 +1024,12 @@ internal abstract class ColumnWriter : IDisposable
     protected virtual void ClearDictionary() { }
 
     /// <summary>
-    /// Closes a page's bounds (folding them into the chunk's, pages in order) and gives them as the page index stores
-    /// them: none for a page of <paramref name="values"/> 0; false when the page holds values an index cannot bound (a
-    /// type without order, NaNs, a bound that cannot be cut short). Without statistics nothing was gathered.
+    /// Closes a page's bounds (folding them into the chunk's, pages in order) and keeps them as the page index stores
+    /// them, the lower then the upper (<see cref="KeepBound(ReadOnlySpan{byte})"/>), giving their lengths (-1: none):
+    /// none for a page of <paramref name="values"/> 0; false when the page holds values an index cannot bound (a type
+    /// without order, NaNs, a bound that cannot be cut short). Without statistics nothing was gathered.
     /// </summary>
-    protected abstract bool ClosePageBounds(PageValues page, int values, out byte[]? min, out byte[]? max);
+    protected abstract bool ClosePageBounds(PageValues page, int values, out int min, out int max);
 
     /// <summary>Orders two bounds given by <see cref="ClosePageBounds"/>.</summary>
     protected abstract int CompareBounds(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b);

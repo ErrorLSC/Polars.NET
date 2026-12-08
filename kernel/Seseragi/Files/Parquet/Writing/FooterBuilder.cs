@@ -58,16 +58,18 @@ internal sealed class FooterBuilder : IDisposable
 
     /// <summary>
     /// Adds a chunk of the row group being laid out (at <paramref name="fileOffset"/>; its data pages at
-    /// <paramref name="dataPages"/>, where the offset index's page offsets count from); returns its number, by which
-    /// its Bloom filter is placed (<paramref name="bloom"/>: it has one, placed before the footer is written).
+    /// <paramref name="dataPages"/>, where the offset index's page offsets count from), its page indexes from
+    /// <paramref name="finished"/>; returns its number, by which its Bloom filter (when it has one) is placed before the
+    /// footer is written.
     /// </summary>
     /// <param name="encryptor">The chunk's encryptor (an encrypted column): its page indexes are encrypted with it.</param>
     /// <param name="crypto">The chunk's <c>crypto_metadata</c> (an encrypted column).</param>
     /// <param name="separate">Whether its metadata goes into <c>encrypted_column_metadata</c>.</param>
     /// <param name="plaintextFooter">Whether the footer stays in plain: the chunk's metadata there has no statistics.</param>
-    public int AddChunk(long fileOffset, ColumnMetaData meta, bool bloom, ColumnIndex? columnIndex, OffsetIndex? offsetIndex, long dataPages,
+    public int AddChunk(long fileOffset, ColumnMetaData meta, in FinishedChunk finished, long dataPages,
         ColumnEncryptor? encryptor = null, ColumnCryptoMetaData? crypto = null, bool separate = false, bool plaintextFooter = false)
     {
+        bool bloom = finished.BloomFilter is not null;
         ThriftCompactWriter w = ThriftCompactWriter.ThreadScratch();
         meta.WriteHead(w); // from field 0: the fields as the open struct writes them
         int head = w.WrittenSpan.Length;
@@ -110,19 +112,17 @@ internal sealed class FooterBuilder : IDisposable
             }
             _crypto.Add(how);
         }
-        if (columnIndex is not null)
+        if (finished.ColumnIndex is { } columnIndex)
         {
-            w = ThriftCompactWriter.ThreadScratch();
-            columnIndex.Write(w);
-            ReadOnlySpan<byte> stored = encryptor is null ? w.WrittenSpan : encryptor.Encrypt(ParquetModule.ColumnIndex, -1, w.WrittenSpan);
+            ReadOnlySpan<byte> stored = encryptor is null ? columnIndex.WrittenSpan : encryptor.Encrypt(ParquetModule.ColumnIndex, -1, columnIndex.WrittenSpan);
             chunk.ColumnIndex = _columnIndexes.WrittenCount;
             chunk.ColumnIndexLength = stored.Length;
             _columnIndexes.Write(stored);
         }
-        if (offsetIndex is not null)
+        if (finished.OffsetIndexed)
         {
             w = ThriftCompactWriter.ThreadScratch();
-            offsetIndex.Write(w, dataPages);
+            finished.WriteOffsetIndex(w, dataPages);
             ReadOnlySpan<byte> stored = encryptor is null ? w.WrittenSpan : encryptor.Encrypt(ParquetModule.OffsetIndex, -1, w.WrittenSpan);
             chunk.OffsetIndex = _offsetIndexes.WrittenCount;
             chunk.OffsetIndexLength = stored.Length;

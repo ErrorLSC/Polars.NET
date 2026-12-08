@@ -70,6 +70,41 @@ internal sealed class PageHeader
         };
     }
 
+    /// <summary>
+    /// Writes the header of a data page from its fields, as <see cref="Write"/> writes the header they make (without
+    /// making it: a writer's header a page, no objects).
+    /// </summary>
+    public static void WriteDataPage(ThriftCompactWriter w, in DataPageFields page, int uncompressed, int compressed, int? crc)
+    {
+        w.BeginStruct();
+        w.I32Field(1, (int)(page.V2 ? PageType.DataPageV2 : PageType.DataPage));
+        w.I32Field(2, uncompressed);
+        w.I32Field(3, compressed);
+        if (crc is { } c) w.I32Field(4, c);
+        if (!page.V2)
+        {
+            w.BeginStructField(5);
+            w.I32Field(1, page.Levels);
+            w.I32Field(2, (int)page.Encoding);
+            w.I32Field(3, (int)ParquetEncoding.Rle);
+            w.I32Field(4, (int)ParquetEncoding.Rle);
+            w.EndStruct();
+        }
+        else
+        {
+            w.BeginStructField(8);
+            w.I32Field(1, page.Levels);
+            w.I32Field(2, page.Nulls);
+            w.I32Field(3, page.Rows);
+            w.I32Field(4, (int)page.Encoding);
+            w.I32Field(5, page.DefinitionBytes);
+            w.I32Field(6, page.RepetitionBytes);
+            w.BoolField(7, page.Compressed);
+            w.EndStruct();
+        }
+        w.EndStruct();
+    }
+
     public void Write(ThriftCompactWriter w)
     {
         w.BeginStruct();
@@ -99,6 +134,13 @@ internal sealed class PageHeader
         w.EndStruct();
     }
 }
+
+/// <summary>
+/// What a writer's data page header says beyond its sizes and checksum (<see cref="PageHeader.WriteDataPage"/>):
+/// format 2 (<see cref="V2"/>) or 1, its levels (num_values), nulls and rows, the values' encoding, format 2's level
+/// byte lengths and whether its values are compressed. Levels are RLE in format 1; no statistics.
+/// </summary>
+internal readonly record struct DataPageFields(bool V2, int Levels, int Nulls, int Rows, ParquetEncoding Encoding, int DefinitionBytes, int RepetitionBytes, bool Compressed);
 
 /// <summary>Thrift <c>DataPageHeader</c> (data page v1).</summary>
 internal sealed class DataPageHeader
