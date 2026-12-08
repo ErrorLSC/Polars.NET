@@ -6,7 +6,7 @@ namespace Sazanami.Tests;
 /// <summary>
 /// The dictionaries of dictionary encoding against a model (first appearance order, an index per distinct value, by
 /// bytes): enough distinct strings that 32-bit hashes collide; NaN payloads and signed zeros distinct; reuse after
-/// Clear. And <see cref="BitPacker"/> against <see cref="BitUnpacking"/> at every width (against a bit-by-bit model up
+/// Clear, and after Dispose then Clear. And <see cref="BitPacker"/> against <see cref="BitUnpacking"/> at every width (against a bit-by-bit model up
 /// to 64 bits), and <see cref="ByteStreamSplit"/>'s split against its join.
 /// </summary>
 public class ValueDictionaryTests
@@ -141,6 +141,33 @@ public class ValueDictionaryTests
                 if (count > 0) ByteStreamSplit.Decode(streams, width, count, joined);
                 Assert.Equal(values, joined);
             }
+        }
+    }
+
+    [Fact]
+    public void Disposed_dictionaries_cleared_serve_again_and_hold_no_memory_meanwhile()
+    {
+        // An object reused: disposed (every block given back), then cleared and filled again as a new one would be.
+        using var bytes = new ByteArrayDictionary();
+        using var fixedWidth = new FixedValueDictionary<long>();
+        for (int round = 0; round < 3; round++)
+        {
+            for (int i = 0; i < 1000; i++)
+            {
+                Assert.Equal(i, bytes.GetOrAdd(Encoding.UTF8.GetBytes($"value {i}")));
+                Assert.Equal(i, fixedWidth.GetOrAdd(i * 7L));
+            }
+            Assert.Equal(1, bytes.GetOrAdd("value 1"u8));
+            Assert.Equal("value 999", Encoding.UTF8.GetString(bytes[999]));
+            Assert.Equal(999 * 7L, fixedWidth.Values[999]);
+            bytes.Dispose();
+            fixedWidth.Dispose();
+            Assert.Equal(0, bytes.ScratchBytes);
+            Assert.Equal(0, fixedWidth.ScratchBytes);
+            bytes.Clear();
+            fixedWidth.Clear();
+            Assert.Equal(0, bytes.Count);
+            Assert.Equal(0, fixedWidth.Count);
         }
     }
 

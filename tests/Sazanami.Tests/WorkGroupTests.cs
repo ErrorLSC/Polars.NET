@@ -75,6 +75,167 @@ public class WorkGroupTests
         Assert.Equal(2000, group.Forked);
     }
 
+    /// <summary>An item of the caller's own, reused: counts its runs.</summary>
+    private sealed class Counted : Work
+    {
+        public int Runs;
+        public Func<bool>? Gate;
+
+        protected override void Execute()
+        {
+            Interlocked.Increment(ref Runs);
+            if (Gate is { } gate) Assert.True(gate());
+        }
+    }
+
+    [Fact]
+    public void A_reused_item_runs_once_a_fork_whatever_entries_of_earlier_runs_wait()
+    {
+        // No helper can start. The item is forked behind another one, then run by its joiner: its entry stays queued
+        // behind the waiting one (nothing prunes past it). Reset, the item is idle: taking the queue's oldest items
+        // passes its old entry by. Forked again, the old entry claims it, now ready: it runs once, and its new entry
+        // finds it done.
+        var group = new WorkGroup(Full());
+        var item = new Counted();
+        group.Fork(item);
+        group.Join(item);
+        Assert.Equal(1, item.Runs);
+        Assert.Throws<InvalidOperationException>(() => group.Fork(item)); // done, not reset
+        item.Reset();
+
+        Work before = group.Fork(() => { });
+        group.Fork(item);
+        group.Join(item); // run by its joiner: its entry stays behind `before`
+        item.Reset();
+        Assert.False(item.IsDone);
+        group.Drain(group.Fork(() => { })); // runs `before` and this one, passing the idle item's entry by
+        Assert.True(before.IsDone);
+        Assert.Equal(2, item.Runs);
+        Assert.False(item.IsDone);
+
+        Work ahead = group.Fork(() => { });
+        group.Fork(item); // behind `ahead`: its old entry is gone with `before`'s; a new one, then
+        group.Join(item);
+        Assert.Equal(3, item.Runs);
+        item.Reset();
+        group.Fork(item); // now its old entry (behind `ahead`) comes first
+        group.Drain(item); // `ahead`, then the old entry, which claims the item
+        Assert.Equal(4, item.Runs);
+        group.Drain(group.Fork(() => { })); // its new entry finds it done
+        Assert.Equal(4, item.Runs);
+        Assert.True(ahead.IsDone);
+        Assert.True(group.Queued <= 1, $"{group.Queued} entries stay queued");
+    }
+
+    [Fact]
+    public void A_forked_item_is_neither_forked_again_nor_reset_before_it_is_done()
+    {
+        var group = new WorkGroup(Full());
+        var item = new Counted();
+        group.Fork(item);
+        Assert.Throws<InvalidOperationException>(() => group.Fork(item));
+        Assert.Throws<InvalidOperationException>(item.Reset);
+        group.Join(item);
+        Assert.Equal(1, item.Runs);
+        Assert.False(group.HasWaiting);
+    }
+
+    [Fact]
+    public void A_reset_item_its_owner_needs_runs_on_the_owner_unforked()
+    {
+        var item = new Counted();
+        item.RunOrWait(); // new: never forked
+        item.Reset();
+        int caller = Environment.CurrentManagedThreadId, ranOn = -1;
+        item.Gate = () => (ranOn = Environment.CurrentManagedThreadId) >= 0;
+        item.RunOrWait(); // idle: its owner claims it
+        Assert.Equal(2, item.Runs);
+        Assert.Equal(caller, ranOn);
+    }
+
+    [Fact]
+    public Task A_reset_item_is_waited_for_again_blocking_and_asynchronously() => OnOwnThread(() =>
+    {
+        // Twice an item another thread runs, held at a gate: waited for blocking, then (reset) awaited. A signal kept
+        // from the first run would let the second wait return while the item still runs.
+        var group = new WorkGroup(Full());
+        var item = new Counted();
+        foreach (bool async in (bool[])[false, true])
+        {
+            using var started = new ManualResetEventSlim();
+            using var gate = new ManualResetEventSlim();
+            item.Gate = () =>
+            {
+                started.Set();
+                return gate.Wait(Patience);
+            };
+            group.Fork(item);
+            var running = new Thread(() => group.Join(item));
+            running.Start();
+            Assert.True(started.Wait(Patience));
+            var opener = new Thread(() =>
+            {
+                Thread.Sleep(100);
+                gate.Set();
+            });
+            opener.Start();
+            if (async) group.JoinAsync(item).AsTask().GetAwaiter().GetResult();
+            else group.Wait(item, help: false);
+            Assert.True(gate.IsSet); // returned only once the item was done
+            Assert.True(item.IsDone);
+            running.Join();
+            opener.Join();
+            item.Reset();
+        }
+        Assert.Equal(2, item.Runs);
+    });
+
+    /// <summary>A reused item that records the last run whose body ended.</summary>
+    private sealed class Stamped : Work
+    {
+        public int Number, Ended;
+
+        protected override void Execute()
+        {
+            Thread.SpinWait(20);
+            Volatile.Write(ref Ended, Number);
+        }
+    }
+
+    [Fact]
+    public Task A_reused_item_another_thread_runs_is_waited_for_until_that_run_ends() => OnOwnThread(() =>
+    {
+        // Run after run, another thread claims and runs the item while its owner waits for it, then resets and forks it
+        // again at once: a wait never returns before the run it waits for has ended (a signal of the run before, set
+        // late, would let it).
+        var group = new WorkGroup(Full());
+        var item = new Stamped();
+        const int Runs = 20_000;
+        int forked = 0;
+        var runner = new Thread(() =>
+        {
+            for (int run = 1; run <= Runs; run++)
+            {
+                while (Volatile.Read(ref forked) < run) Thread.SpinWait(1);
+                group.TryRun(item);
+            }
+        }) { IsBackground = true };
+        runner.Start();
+        for (int run = 1; run <= Runs; run++)
+        {
+            item.Number = run;
+            group.Fork(item);
+            Volatile.Write(ref forked, run);
+            while (item.IsWaiting) Thread.SpinWait(1); // the runner claims it
+            if (run % 3 == 0) while (!item.IsDone) Thread.SpinWait(1); // seen done, as a joiner helping meanwhile sees it
+            if (run % 2 == 0) group.Wait(item, help: false);
+            else group.JoinAsync(item).AsTask().GetAwaiter().GetResult();
+            Assert.Equal(run, Volatile.Read(ref item.Ended));
+            item.Reset();
+        }
+        Assert.True(runner.Join(Patience));
+    });
+
     [Fact]
     public void A_failure_reaches_the_joiner_as_thrown()
     {

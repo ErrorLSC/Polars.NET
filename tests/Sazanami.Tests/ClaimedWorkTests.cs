@@ -14,8 +14,16 @@ public class ClaimedWorkTests
     private sealed class Probe : ClaimedWork
     {
         public int RanOn { get; private set; } = -1;
+        public int Runs;
 
-        protected override void Execute() => RanOn = Environment.CurrentManagedThreadId;
+        protected override void Execute()
+        {
+            RanOn = Environment.CurrentManagedThreadId;
+            Interlocked.Increment(ref Runs);
+        }
+
+        /// <summary>Ready for another run (reused).</summary>
+        public void Again() => Reset();
     }
 
     /// <summary>Runs a check on a thread of its own: a test waiting for a helper must not hold a worker of the pool.</summary>
@@ -82,5 +90,77 @@ public class ClaimedWorkTests
         PoolSettled();
         Assert.Equal(0, budget.Peak);
         Assert.Equal(Environment.CurrentManagedThreadId, work.RanOn);
+    });
+
+    [Fact]
+    public Task Reused_work_helped_within_one_budget_and_offered_within_another_gives_each_its_threads_back() => OnOwnThread(() =>
+    {
+        // One work, reused run after run, queued for helpers alternately within two budgets, the two ways (helped: a
+        // thread taken by the caller; offered: one the helper takes), its earlier helpers often not started yet: each
+        // helper gives back to its own budget the thread its way says, and the work runs once a run.
+        var helped = new WorkBudget(1);
+        var offered = new WorkBudget(1);
+        var work = new Probe();
+        for (int run = 0; run < 400; run++)
+        {
+            if (run % 2 == 0)
+            {
+                if (helped.TryEnter()) work.Help(helped);
+            }
+            else work.Offer(offered);
+            work.Complete();
+            work.Again();
+        }
+        work.Complete();
+        PoolSettled();
+        Assert.Equal(401, work.Runs);
+        foreach (WorkBudget budget in (WorkBudget[])[helped, offered])
+        {
+            Assert.True(budget.TryEnter()); // every thread given back, and no more than taken
+            Assert.False(budget.TryEnter());
+            budget.Exit();
+        }
+    });
+
+    private sealed class Stamped : ClaimedWork
+    {
+        public int Number, Ended;
+
+        protected override void Execute()
+        {
+            Thread.SpinWait(20);
+            Volatile.Write(ref Ended, Number);
+        }
+
+        public void Again() => Reset();
+    }
+
+    [Fact]
+    public Task Reused_work_another_thread_runs_is_waited_for_until_that_run_ends() => OnOwnThread(() =>
+    {
+        // Run after run, another thread claims and runs the work while its owner waits for it, then resets it at once:
+        // a wait never returns before the run it waits for has ended.
+        var work = new Stamped();
+        const int Runs = 20_000;
+        int ready = 0;
+        var runner = new Thread(() =>
+        {
+            for (int run = 1; run <= Runs; run++)
+            {
+                while (Volatile.Read(ref ready) < run) Thread.SpinWait(1);
+                if (work.TryClaim()) work.Run();
+            }
+        }) { IsBackground = true };
+        runner.Start();
+        for (int run = 1; run <= Runs; run++)
+        {
+            work.Again();
+            work.Number = run;
+            Volatile.Write(ref ready, run);
+            Thread.SpinWait(run % 64); // the runner claims it first, or this thread does (either way, a run)
+            work.Wait();
+            Assert.Equal(run, Volatile.Read(ref work.Ended));
+        }
+        Assert.True(runner.Join(Patience));
     });
 }

@@ -10,7 +10,8 @@ namespace Kaminari.Sazanami.Encodings;
 /// <summary>
 /// The distinct values of a fixed-width type in order of first appearance, and the index of each (dictionary
 /// encoding). Values are equal when their bytes are: two NaNs of different payloads, or -0 and +0, are distinct.
-/// The values and the hash table are in native memory, freed by <see cref="Dispose"/>.
+/// The values and the hash table are in native memory, freed by <see cref="Dispose"/>; <see cref="Clear"/> after it
+/// readies the dictionary again (an object reused: its memory taken anew as it fills).
 /// </summary>
 internal sealed class FixedValueDictionary<T> : IDisposable where T : unmanaged
 {
@@ -46,10 +47,12 @@ internal sealed class FixedValueDictionary<T> : IDisposable where T : unmanaged
         }
     }
 
+    /// <summary>Empties it (disposed, it takes the small table a new one starts with).</summary>
     public void Clear()
     {
         _count = 0;
-        _slots.AsSpan(0, _slotCount).Clear();
+        if (_slotCount == 0) DictionarySlots.Empty(_slots, ref _slotCount, 128);
+        else _slots.AsSpan(0, _slotCount).Clear();
     }
 
     /// <summary>The native bytes it holds (values and table).</summary>
@@ -105,7 +108,8 @@ internal sealed class FixedValueDictionary<T> : IDisposable where T : unmanaged
 /// <summary>
 /// The distinct byte strings in order of first appearance, and the index of each (dictionary encoding of strings,
 /// binary and fixed-length byte arrays). The strings are copied into an arena of their own; the arena, offsets, hashes
-/// and table are in native memory, freed by <see cref="Dispose"/>.
+/// and table are in native memory, freed by <see cref="Dispose"/>; <see cref="Clear"/> after it readies the dictionary
+/// again (an object reused: its memory taken anew as it fills).
 /// </summary>
 internal sealed class ByteArrayDictionary : IDisposable
 {
@@ -168,11 +172,18 @@ internal sealed class ByteArrayDictionary : IDisposable
         }
     }
 
+    /// <summary>Empties it (disposed, it takes the small table and first offset a new one starts with).</summary>
     public void Clear()
     {
         _count = 0;
         _arenaLength = 0;
-        _slots.AsSpan(0, _slotCount).Clear();
+        if (_slotCount != 0)
+        {
+            _slots.AsSpan(0, _slotCount).Clear();
+            return;
+        }
+        _offsets.Reserve(1); // the first offset is kept as values are added
+        DictionarySlots.Empty(_slots, ref _slotCount, 128);
     }
 
     /// <summary>The native bytes it holds (values, offsets, hashes and table).</summary>

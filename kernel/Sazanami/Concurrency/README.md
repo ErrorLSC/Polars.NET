@@ -24,6 +24,7 @@ blocking entry point gets a case there.
 | You need | Use |
 |---|---|
 | Independent items, run by any free thread, joined by whoever needs them | `WorkGroup` (`Fork` / `Join`) |
+| The same, an item per small unit (a page) without allocating | a `Work` subclass of your own: `Fork(work)`, `Reset()` |
 | Every index of a range done before going on | `WorkGroup.For` / `For<TLocal>` / `ForAsync` |
 | A bound on the threads busy at once, shared by several pieces of work | `WorkBudget` |
 | One small reusable unit that a helper may take once, else its owner runs it | `ClaimedWork` |
@@ -65,6 +66,22 @@ blocking entry point gets a case there.
 * Only threads waiting in a group run its items, never another group's (those may hold the group's locks or state).
 * `OnHelper` and `HasWaiting` are hints and test hooks.
 
+### Items without allocations
+
+Work that forks an item per small unit (a Parquet page) makes the item its own object and reuses it, so a fork
+allocates nothing:
+
+* **A `Work` subclass of the caller's** (its `Execute` the body) is forked with **`Fork(work)`**, once a run.
+* **`work.Reset()`** readies a done item for another run. A reset item is *idle*: entries of earlier runs may still sit
+  in the queue (a joiner that claims an item leaves its entry behind), and an idle item is never claimed through them.
+  Helpers and joiners taking the oldest items claim only items that wait (forked); the item's owner may still run an
+  idle item itself, without forking it (`work.RunOrWait()`, `TryRun`, `Wait`).
+* Forking an item that is forked already, running or done (not reset) throws; so does resetting one that is not done.
+* **The completion signal is made only when a thread must wait** for another one running the item (a
+  `TaskCompletionSource`, for blocking waits and `JoinAsync` alike); an item claimed and run by the thread that needs it
+  never makes one.
+* The group and a `For` loop are the thread pool's work items themselves: asking for a helper allocates nothing.
+
 ## WorkBudget
 
 `WorkBudget(int max)` is the number of threads a piece of work may keep busy. Pass one budget to every group and loop
@@ -80,7 +97,8 @@ that belongs to the same piece of work (a file, a read, a sink), or let callers 
 ## ClaimedWork
 
 A reusable unit of work, without allocations per run: claimed once (`TryClaim`, then `Run`), and done by whoever
-claims it first.
+claims it first. It is the thread pool's work item itself (no state object per helper), and its completion event is
+made only when the owner must wait for a helper.
 
 * **`Complete()` / `Wait()`** run it on this thread when no helper took it, else wait for the helper; `Complete`
   rethrows its failure.
@@ -88,6 +106,10 @@ claims it first.
 * **`Reset()`** readies it for its next run.
 * **`Help(budget)`** queues a pool item that runs it on a slot the caller already took (`TryEnter`).
 * **`Offer(budget)`** queues a pool item that takes a slot when it starts, if one is free.
+* Work reused by owners of different budgets (a pool of page jobs shared by writers) may be queued while a helper of
+  an earlier run has not started yet: the work stays the pool's item only while every helper waiting to start was
+  queued the same way within the same budget; otherwise that helper carries its own (allocated), so each gives its
+  thread back to its own budget.
 
 Either way the work is offered **once**: when the pool item finds no slot, or someone claimed the work first, the
 owner runs it when it calls `Complete`. Use `ClaimedWork` for work its owner will reach anyway, where a helper only

@@ -20,9 +20,17 @@ namespace Kaminari.Sazanami.Concurrency;
 /// queued; none free, it leaves them to the others), and a thread that joins counts itself while it runs an item (not
 /// while it waits; not again when it holds a slot of the budget already, see <see cref="WorkBudget.Hold"/>). Null: no
 /// bound.</param>
-internal sealed class WorkGroup(WorkBudget? budget = null)
+internal sealed class WorkGroup(WorkBudget? budget = null) : IThreadPoolWorkItem
 {
-    private readonly ConcurrentQueue<Work> _queued = new();
+    // Entries: an item and the run it was forked for (a reused item's entries of earlier runs never claim a later one).
+    private readonly ConcurrentQueue<Entry> _queued = new();
+
+    private readonly record struct Entry(Work Work, int Run)
+    {
+        public bool IsWaiting => Work.IsWaitingFor(Run);
+
+        public bool TryClaim() => Work.TryClaimQueued(Run);
+    }
 
     // The group this thread runs items of as one of its helpers (null: none; a joiner is not a helper).
     [ThreadStatic] private static WorkGroup? t_helping;
@@ -48,12 +56,20 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
     /// <summary>Queues <paramref name="body"/> for a helper; whoever joins it first when no helper has started it runs it.</summary>
     public Work Fork(Action body) => Queue(new ActionWork(body));
 
+    /// <summary>
+    /// Queues an item of the caller's own (an object that is its work, made once and reused: nothing is allocated per
+    /// fork). A new item, or one <see cref="Work.Reset"/> since its last run; whoever joins it first when no helper has
+    /// started it runs it.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The item is forked already, running or done (not reset).</exception>
+    public void Fork(Work work) => Queue(work);
+
     private TWork Queue<TWork>(TWork work) where TWork : Work
     {
-        work.Group = this;
+        int run = work.Ready(this);
         Interlocked.Increment(ref _waiting);
         Prune();
-        _queued.Enqueue(work);
+        _queued.Enqueue(new Entry(work, run));
         Interlocked.Increment(ref _forked);
         AskForHelper();
         return work;
@@ -70,14 +86,14 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
     // Lets go of the items at the head of the queue that a joiner claimed (it ran or dropped them itself): a joiner that
     // claims its own item leaves it queued, and while no helper finds a thread free to take items (the budget's threads
     // all busy, or none) nothing else takes them, so every item would stay queued, holding what its body holds, for as
-    // long as the group lives. An item taken from the head unclaimed (another thread took the one looked at meanwhile)
-    // goes back to the tail.
+    // long as the group lives. So do entries of a reused item from an earlier run (it is reset, or queued again behind).
+    // An item taken from the head waiting (another thread took the one looked at meanwhile) goes back to the tail.
     private void Prune()
     {
-        while (_queued.TryPeek(out Work? head) && head.IsClaimed)
+        while (_queued.TryPeek(out Entry head) && !head.IsWaiting)
         {
-            if (!_queued.TryDequeue(out Work? taken)) return;
-            if (!taken.IsClaimed)
+            if (!_queued.TryDequeue(out Entry taken)) return;
+            if (taken.IsWaiting)
             {
                 _queued.Enqueue(taken);
                 return;
@@ -96,7 +112,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
         for (int asked = Volatile.Read(ref _asked); asked < most; asked = Volatile.Read(ref _asked))
         {
             if (Interlocked.CompareExchange(ref _asked, asked + 1, asked) != asked) continue;
-            ThreadPool.UnsafeQueueUserWorkItem(static group => group.Help(), this, preferLocal: false);
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false); // the group is the pool's work item: nothing allocated
             return;
         }
         Interlocked.Increment(ref _deferred);
@@ -110,6 +126,8 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
         return false;
     }
 
+    void IThreadPoolWorkItem.Execute() => Help();
+
     // A helper: the group's items not started yet, oldest first, while its slot is held (none free: left to the joiners
     // and the helpers already running).
     private void Help()
@@ -122,9 +140,10 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
         try
         {
             bool asked = false;
-            while (_queued.TryDequeue(out Work? work))
+            while (_queued.TryDequeue(out Entry entry))
             {
-                if (!work.TryClaim()) continue;
+                if (!entry.TryClaim()) continue;
+                Work work = entry.Work;
                 if (!asked)
                 {
                     asked = true;
@@ -157,10 +176,10 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
     // A joiner's run of the oldest item no one has started, counted while it runs (false: none left).
     private bool RunNextCounted()
     {
-        while (_queued.TryDequeue(out Work? work))
+        while (_queued.TryDequeue(out Entry entry))
         {
-            if (!work.TryClaim()) continue;
-            RunCounted(work);
+            if (!entry.TryClaim()) continue;
+            RunCounted(entry.Work);
             return true;
         }
         return false;
@@ -375,6 +394,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
     // queue, not one per helper it could have had; and that request, run late, holds no more than the closed loop (its
     // delegates let go).
     private sealed class Loop<TLocal>(int from, int to, int helpers, Func<TLocal> init, Action<int, TLocal> body, Action<TLocal> finish)
+        : IThreadPoolWorkItem
     {
         private readonly object _gate = new();
         private int _next = from;
@@ -390,8 +410,10 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
         // Queues a helper while the loop may still have one.
         public void AskForHelper()
         {
-            if (Interlocked.Decrement(ref _unasked) >= 0) ThreadPool.UnsafeQueueUserWorkItem(static loop => loop.Help(), this, preferLocal: false);
+            if (Interlocked.Decrement(ref _unasked) >= 0) ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
         }
+
+        void IThreadPoolWorkItem.Execute() => Help();
 
         private void Help()
         {
@@ -484,11 +506,26 @@ internal sealed class WorkGroup(WorkBudget? budget = null)
     }
 }
 
-/// <summary>An item of a <see cref="WorkGroup"/>: claimed once, by a helper or a joiner, and run there.</summary>
+/// <summary>
+/// An item of a <see cref="WorkGroup"/>: claimed once, by a helper or a joiner, and run there. An item may be an object
+/// of the caller's that is reused (<see cref="Reset"/>, then forked again): nothing is allocated per fork, and its
+/// completion signal only when a thread must wait for another running it.
+/// </summary>
+/// <remarks>
+/// A reset item is idle: no thread may claim it through an entry of an earlier run still in a group's queue (helpers
+/// and joiners taking the oldest item claim only waiting items), until it is forked again; its owner may claim it
+/// itself (<see cref="WorkGroup.TryRun"/>, <see cref="WorkGroup.Wait"/>, <see cref="RunOrWait"/>) without forking it.
+/// </remarks>
 internal abstract class Work
 {
-    private int _state; // 0 waiting, 1 claimed, 2 done
-    private readonly TaskCompletionSource _done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    // The state (the low two bits) and the run (the rest: counted up as the item is forked), one word: an entry of a
+    // group's queue claims the item only for the run it was forked for.
+    private const long Waiting = 0, Claimed = 1, Finished = 2, Idle = 3, StateBits = 3;
+    private long _state = Idle; // new or reset: no entry claims it; Waiting once forked
+    // The completion signal: null while no thread waits and the item is not done; Signalled once done; else the
+    // TaskCompletionSource a thread waiting for the item made (completed as the item is done).
+    private object? _signal;
+    private static readonly object Signalled = new();
     private Exception? _failure;
     private bool _ran;
 
@@ -497,18 +534,47 @@ internal abstract class Work
     /// <summary>The group that queued it, told when it is claimed (null: none).</summary>
     internal WorkGroup? Group;
 
+    private long State => Volatile.Read(ref _state) & StateBits;
+
+    // Forked into `group`: a new item, or a reset one (idle), waits to be claimed from now on, as its next run (returned).
+    internal int Ready(WorkGroup group)
+    {
+        long current = Volatile.Read(ref _state);
+        if ((current & StateBits) != Idle) throw new InvalidOperationException("Only a new item, or one reset since it was done, is forked: once a run.");
+        Group = group; // before it waits: whoever claims it tells this group
+        long run = ((current >> 2) + 1) & int.MaxValue; // counted round (an entry holds it as an int)
+        if (Interlocked.CompareExchange(ref _state, run << 2 | Waiting, current) != current)
+            throw new InvalidOperationException("An item is forked by one thread at a time.");
+        return (int)run;
+    }
+
+    // A thread that needs this item: it may be idle (reset and never forked again: its owner runs it) or waiting.
     internal bool TryClaim()
     {
-        if (Interlocked.CompareExchange(ref _state, 1, 0) != 0) return false;
+        long current = Volatile.Read(ref _state);
+        long state = current & StateBits;
+        if (state is not (Waiting or Idle) || Interlocked.CompareExchange(ref _state, (current & ~StateBits) | Claimed, current) != current) return false;
+        if (state == Waiting) Group?.Claimed();
+        return true;
+    }
+
+    // An entry of a queue: only the run it was forked for, waiting.
+    internal bool TryClaimQueued(int run)
+    {
+        long waiting = (long)run << 2 | Waiting;
+        if (Interlocked.CompareExchange(ref _state, (long)run << 2 | Claimed, waiting) != waiting) return false;
         Group?.Claimed();
         return true;
     }
 
-    /// <summary>Whether the item is done (run, failed or dropped).</summary>
-    public bool IsDone => Volatile.Read(ref _state) == 2;
+    // Whether the run an entry was forked for waits to be claimed.
+    internal bool IsWaitingFor(int run) => Volatile.Read(ref _state) == ((long)run << 2 | Waiting);
 
-    /// <summary>Whether a thread claimed the item (it runs, or is done).</summary>
-    internal bool IsClaimed => Volatile.Read(ref _state) != 0;
+    /// <summary>Whether the item is done (run, failed or dropped).</summary>
+    public bool IsDone => State == Finished;
+
+    /// <summary>Whether the item waits to be claimed (forked: a new or reset one, idle, waits for no one).</summary>
+    internal bool IsWaiting => State == Waiting;
 
     /// <summary>Whether it ran (it was not dropped before it started).</summary>
     public bool Ran => _ran;
@@ -516,8 +582,20 @@ internal abstract class Work
     /// <summary>Its failure, once done (null: none).</summary>
     public Exception? Failure => _failure;
 
-    /// <summary>Completes (successfully) when the item is done, whatever its outcome.</summary>
-    internal Task Done => _done.Task;
+    /// <summary>Completes (successfully) when the item is done, whatever its outcome (a task made only when it is not done yet).</summary>
+    internal Task Done
+    {
+        get
+        {
+            object? signal = Volatile.Read(ref _signal);
+            if (signal is null)
+            {
+                var made = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                signal = Interlocked.CompareExchange(ref _signal, made, null) ?? made;
+            }
+            return signal == Signalled ? Task.CompletedTask : ((TaskCompletionSource)signal).Task;
+        }
+    }
 
     internal void Run()
     {
@@ -532,26 +610,62 @@ internal abstract class Work
         }
         finally
         {
-            Volatile.Write(ref _state, 2);
-            _done.TrySetResult();
+            Finish();
         }
     }
 
-    internal void Skip()
+    internal void Skip() => Finish();
+
+    // Done: the signal first (a thread that made one meanwhile is woken below; one that finds it signalled returns),
+    // then the state (a thread that sees it done finds the signal set: nothing of this run is written after it but the
+    // waking of a waiter, whose task is its own), then the waiter woken.
+    private void Finish()
     {
-        Volatile.Write(ref _state, 2);
-        _done.TrySetResult();
+        object? waiting = Interlocked.Exchange(ref _signal, Signalled);
+        Volatile.Write(ref _state, (Volatile.Read(ref _state) & ~StateBits) | Finished);
+        (waiting as TaskCompletionSource)?.TrySetResult();
     }
 
     // Waits for the thread running it (it was claimed: someone is).
     internal void WaitDone()
     {
-        if (!IsDone) _done.Task.GetAwaiter().GetResult();
+        if (!IsDone) Done.GetAwaiter().GetResult();
     }
 
     internal void ThrowIfFailed()
     {
         if (_failure is { } failure) ExceptionDispatchInfo.Throw(failure);
+    }
+
+    /// <summary>
+    /// The item done, outside any group's help: run on this thread when no one has claimed it (forked or not), else
+    /// waited for; its failure rethrown. For an owner that forks an item only sometimes.
+    /// </summary>
+    public void RunOrWait()
+    {
+        if (TryClaim()) Run();
+        else WaitDone();
+        ThrowIfFailed();
+    }
+
+    /// <summary>
+    /// Makes an item that is done ready for another run (idle: forked again, or run by its owner): its failure and
+    /// signal forgotten. An entry of the last run still in a group's queue never claims it.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The item is not done.</exception>
+    public void Reset()
+    {
+        // Signalled but not yet marked done: the thread that ran it is between the two (a waiter that found the signal
+        // set returned at once).
+        SpinWait spin = default;
+        while (State == Claimed && Volatile.Read(ref _signal) == Signalled) spin.SpinOnce();
+        long current = Volatile.Read(ref _state);
+        if ((current & StateBits) != Finished) throw new InvalidOperationException("Only an item that is done is reset.");
+        _failure = null;
+        _ran = false;
+        _signal = null;
+        Group = null;
+        Volatile.Write(ref _state, (current & ~StateBits) | Idle);
     }
 }
 
