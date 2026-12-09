@@ -16,31 +16,9 @@ namespace Kaminari.Seseragi.Files.Csv.Reading;
 /// </summary>
 internal sealed class CsvInference(int columns, CsvValueRules rules, bool parseDates) : IDisposable
 {
-    private NativeByteBuffer? _scratch;
+    private CsvFieldText _text;
 
-    /// <summary>A native scratch buffer of at least <paramref name="bytes"/> (long fields; short ones use the stack).</summary>
-    private Span<byte> Scratch(int bytes)
-    {
-        _scratch ??= new NativeByteBuffer(Math.Max(bytes, 4096), pooled: true);
-        _scratch.EnsureCapacity(bytes);
-        return _scratch.Span;
-    }
-
-    public void Dispose()
-    {
-        _scratch?.Release();
-        _decoded?.Release();
-    }
-
-    private NativeByteBuffer? _decoded;
-
-    // A second scratch buffer: decoded fields (the first holds unescaped and rewritten text).
-    private Span<byte> Decoded(int bytes)
-    {
-        _decoded ??= new NativeByteBuffer(Math.Max(bytes, 4096), pooled: true);
-        _decoded.EnsureCapacity(bytes);
-        return _decoded.Span;
-    }
+    public void Dispose() => _text.Dispose();
 
     private readonly List<Column> _columns = [.. Enumerable.Range(0, columns).Select(_ => new Column())];
 
@@ -85,7 +63,6 @@ internal sealed class CsvInference(int columns, CsvValueRules rules, bool parseD
     public void Observe(ReadOnlySpan<byte> unit, IReadOnlyList<CsvField> fields, bool clean)
     {
         Records++;
-        Span<byte> stack = stackalloc byte[256];
         for (int c = 0; c < fields.Count && c < _columns.Count; c++)
         {
             CsvField field = fields[c];
@@ -93,17 +70,11 @@ internal sealed class CsvInference(int columns, CsvValueRules rules, bool parseD
             ReadOnlySpan<byte> raw = unit.Slice(field.Start, field.Length);
             if (raw.IsEmpty) continue;
             // Text in another encoding (or lossy UTF-8) is decoded first: inference sees what a UTF-8 file would hold.
-            if (!clean && !System.Text.Ascii.IsValid(raw))
-            {
-                Span<byte> room = Decoded(CsvCharset.Room(raw.Length));
-                raw = room[..rules.Charset.Decode(raw, room)];
-            }
-            scoped ReadOnlySpan<byte> text = raw;
-            if (field.IsEscaped)
-            {
-                Span<byte> to = raw.Length <= stack.Length ? stack : Scratch(raw.Length);
-                text = to[..rules.Tokenizer.Unescape(raw, to)];
-            }
+            if (!clean && !System.Text.Ascii.IsValid(raw)) raw = _text.Decoded(raw, rules.Charset, out _);
+            // Null and boolean values are compared with the value (quotes undoubled); the kind is inferred from the field
+            // as the engine infers it, quotes still doubled: """2024-01-01""" holds "2024-01-01", a string, which
+            // undoubled text would make a date (ValueInference reads a date inside quotes).
+            ReadOnlySpan<byte> text = field.IsEscaped ? _text.Undoubled(raw, rules.Tokenizer) : raw;
             if (rules.NullValues.Length > 0 && rules.IsNullValue(text)) continue;
             Column column = _columns[c];
             if ((rules.TrueValues.Length > 0 && CsvValueRules.In(rules.TrueValues, text)) || (rules.FalseValues.Length > 0 && CsvValueRules.In(rules.FalseValues, text)))
@@ -134,7 +105,7 @@ internal sealed class CsvInference(int columns, CsvValueRules rules, bool parseD
     // A number grouped by thousands: its kind once the groups are removed (numbers only), else a string.
     private TextKind Grouped(ReadOnlySpan<byte> raw)
     {
-        Span<byte> buffer = raw.Length <= 256 ? stackalloc byte[256] : Scratch(raw.Length);
+        Span<byte> buffer = raw.Length <= 256 ? stackalloc byte[256] : _text.Scratch(raw.Length);
         if (!rules.Rewrite(raw, buffer, out int written)) return TextKind.String;
         // The rewritten number has a decimal point (a decimal comma became one).
         TextKind kind = ValueInference.Infer(buffer[..written], false, false, out _);

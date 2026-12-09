@@ -51,33 +51,15 @@ internal abstract class TextUnits : IDisposable
     public abstract void Dispose();
 
     /// <summary>
-    /// The units of a record input (CSV) over <paramref name="source"/>, which the caller keeps open while it is read:
-    /// gzip, zlib and zstd found by the first bytes and read in order; else blocks that find their own starts (no quotes,
-    /// no comments); else, in place (memory, or a local file mapped when <paramref name="map"/> says so), starts planned
-    /// side by side (in order with comment lines); else the source read in order. <paramref name="plain"/>: the source is
-    /// known to be uncompressed text (not sniffed).
+    /// The units of an uncompressed record input (CSV) over <paramref name="source"/>, which the caller keeps open while
+    /// it is read: blocks that find their own starts (no quotes, no comments); else, in place (memory, or a local file
+    /// mapped when <paramref name="map"/> says so), starts planned side by side (in order with comment lines); else the
+    /// source read in order. Compressed input is decompressed by the caller and cut in order (<see cref="StreamInput"/>).
     /// </summary>
-    public static async ValueTask<TextUnits> RecordsAsync(IRandomAccess source, bool map, int unitBytes, RecordCut cut, int threads,
-        bool useAsync, CancellationToken ct, bool plain = false)
+    public static TextUnits Records(IRandomAccess source, bool map, int unitBytes, RecordCut cut, int threads)
     {
-        // Text known not to be compressed (a slice after skipped lines could start like a compressed header).
-        if (plain)
-        {
-            if (cut.Independent) return new BlockInput(source, null, map, unitBytes, cut);
-            return (TextUnits?)Planned(source, map, unitBytes, cut, threads) ?? new StreamInput(new RandomAccessStream(source, 0), leaveOpen: false, unitBytes, cut);
-        }
-        byte[] head = new byte[(int)Math.Min(4, source.Length)];
-        int got = 0;
-        while (got < head.Length)
-        {
-            int n = useAsync ? await source.ReadAtAsync(got, head.AsMemory(got), ct).ConfigureAwait(false) : source.ReadAt(got, head.AsSpan(got));
-            if (n <= 0) break;
-            got += n;
-        }
-        Stream data = StreamInput.Decompressed(new RandomAccessStream(source, 0), head.AsSpan(0, got), out bool compressed);
-        if (compressed) return new StreamInput(data, leaveOpen: false, unitBytes, cut);
         if (cut.Independent) return new BlockInput(source, null, map, unitBytes, cut);
-        return (TextUnits?)Planned(source, map, unitBytes, cut, threads) ?? new StreamInput(data, leaveOpen: false, unitBytes, cut);
+        return (TextUnits?)Planned(source, map, unitBytes, cut, threads) ?? new StreamInput(new RandomAccessStream(source, 0), leaveOpen: false, unitBytes, cut);
     }
 
     // In place (memory, or a mapped local file): starts found as units are asked for (in order up to the last comment
@@ -394,7 +376,7 @@ internal sealed class BlockInput : TextUnits
                     at += read;
                 }
             }
-            return new TextUnitBytes(buffer.Memory[start..stop], begin == 0, new Releaser(buffer));
+            return new TextUnitBytes(buffer.Memory[start..stop], begin == 0, buffer);
         }
         catch
         {
@@ -520,7 +502,7 @@ internal sealed unsafe class Utf16Units : TextUnits
         try
         {
             int written = _decoder.DecodeWhole(new ReadOnlySpan<byte>(_data + from, (int)(to - from)), text.Span);
-            return ValueTask.FromResult<TextUnitBytes?>(new TextUnitBytes(text.Memory[..written], index == 0, new Releaser(text), last));
+            return ValueTask.FromResult<TextUnitBytes?>(new TextUnitBytes(text.Memory[..written], index == 0, text, last));
         }
         catch
         {
@@ -534,12 +516,6 @@ internal sealed unsafe class Utf16Units : TextUnits
         _map?.Release();
         _owned?.Dispose();
     }
-}
-
-/// <summary>Releases a native buffer.</summary>
-internal sealed class Releaser(NativeByteBuffer buffer) : IDisposable
-{
-    public void Dispose() => buffer.Release();
 }
 
 /// <summary>
@@ -635,7 +611,7 @@ internal sealed class StreamInput(Stream stream, bool leaveOpen, int unitBytes, 
                         buffer.Release();
                         return null;
                     }
-                    return new TextUnitBytes(buffer.Memory[..at], first, new Releaser(buffer));
+                    return new TextUnitBytes(buffer.Memory[..at], first, buffer);
                 }
                 // A record longer than the block: read on.
                 buffer.EnsureCapacity((long)buffer.Capacity * 2);

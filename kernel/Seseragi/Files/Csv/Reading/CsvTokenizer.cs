@@ -28,12 +28,7 @@ internal struct CsvField
 
     public readonly int Length => Bits & LengthMask;
 
-    public readonly bool IsQuoted => Bits >= 0 && (Bits & Quoted) != 0;
-
     public readonly bool IsEscaped => Bits >= 0 && (Bits & Escaped) != 0;
-
-    /// <summary>Whether the field is no text at all: missing, of a blank line, or empty and unquoted.</summary>
-    public readonly bool IsAbsent => Bits <= 0;
 }
 
 /// <summary>What ended a field.</summary>

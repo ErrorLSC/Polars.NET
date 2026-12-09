@@ -37,6 +37,7 @@ inference of the columns. Everything here is internal; the public API is in the 
 | `CsvCharset.cs` | How a unit's bytes become text: used as they are, or a field holding non-ASCII bytes decoded first; how a strict read checks a unit |
 | `CsvTokenizer.cs` | The record grammar: `CsvField` (a field's place and flags), `FieldEnd` (what ended it), `CsvTokenizer` (one record, or many into a table; comment lines, skipped records, line counting) |
 | `CsvDecode.cs` | `CsvDecode` (a unit into batches, unfiltered or in two phases), `CsvDecodeSettings` (the columns decoded and delivered, the slots, the chunk size), `CsvUnit` and `CsvUnitError` |
+| `CsvFieldText.cs` | `CsvFieldText`: a field's text as values read it, doubled quotes undoubled and other encodings decoded, in two native scratch buffers (the columns, the plan, the header's names) |
 | `CsvColumns.cs` | `CsvValueRules` (nulls, booleans, number forms), `CsvColumn` (a field's text, refusals, the plain fast path) and a decoder per type |
 | `CsvRowColumns.cs` | The decoders typed rows add (GUIDs, enum member names, durations, half floats) and the metadata keys that mark those columns |
 | `CsvInference.cs` | The kinds of each column's values, merged into Arrow types, and the pattern group of every temporal column |
@@ -99,7 +100,8 @@ inference of the columns. Everything here is internal; the public API is in the 
 ## Inference
 
 `CsvInference` takes each record of the sample in file order: the kind of every field's text (`ValueInference`, on the
-text inside the quotes; nulls and empty fields left out), the true and false values given as booleans, numbers grouped
+text inside the quotes with its quotes still doubled, as the engine infers it: `"""2024-01-01"""` is a string; nulls and
+empty fields left out), the true and false values given as booleans, numbers grouped
 by the thousands separator as numbers. The kinds of a column merge as the engine merges them (`TextValues.Finish`:
 Int64 with Float64 is Float64, other mixes strings), dates with naive datetimes of the same day-month-year order become
 datetimes, and a datetime needing nanoseconds makes its column datetime[ns]. A dataset unites the inference of several

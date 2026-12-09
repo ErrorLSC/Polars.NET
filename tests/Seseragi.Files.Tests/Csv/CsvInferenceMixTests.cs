@@ -37,6 +37,22 @@ public class CsvInferenceMixTests
     }
 
     /// <summary>Units decoded side by side before the column's format is known read the dates of a datetime column alike.</summary>
+    /// <summary>
+    /// The kind is inferred from the field with its quotes still doubled, as Polars infers it (py-polars 2.2:
+    /// <c>"""2024-01-01"""</c> and <c>"""12"""</c> are strings, <c>"2024-01-01"</c> a date and <c>"12"</c> an integer):
+    /// the value they hold, <c>"2024-01-01"</c> in quotes, is not a date.
+    /// </summary>
+    [Theory]
+    [InlineData("a\n\"\"\"2024-01-01\"\"\"\n", "a:str")]
+    [InlineData("a\n\"\"\"12\"\"\"\n", "a:str")]
+    [InlineData("a\n\"2024-01-01\"\n", "a:date")]
+    [InlineData("a\n\"12\"\n", "a:i64")]
+    public void FieldsWithDoubledQuotes_AreInferredAsPolarsInfersThem(string text, string schema)
+    {
+        string read = CsvBehaviourTests.Read(Encoding.UTF8.GetBytes(text), new CsvReadOptions { TryParseDates = true });
+        Assert.StartsWith($"{schema} |", read);
+    }
+
     [Fact]
     public void DatesOfADatetimeColumn_ReadAlikeInAnyUnits()
     {

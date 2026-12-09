@@ -848,7 +848,7 @@ internal sealed unsafe class GuidCell : FormattedCell
         ReadOnlySpan<byte> bytes = length <= 12
             ? new ReadOnlySpan<byte>(view + 4, length)
             : new ReadOnlySpan<byte>(_buffers[*(int*)(view + 8)] + *(int*)(view + 12), length);
-        if (bytes.Length != 16) throw new CsvWriteException($"Column '{Name}': a GUID of {bytes.Length} bytes (GUIDs have 16).", Name, row);
+        if (bytes.Length != 16) throw new CsvWriteException($"Column '{Name}': a GUID of {bytes.Length} bytes (GUIDs have 16).", Name, -1);
         new Guid(bytes).TryFormat(destination, out int written, "D");
         return written;
     }

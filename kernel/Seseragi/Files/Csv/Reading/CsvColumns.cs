@@ -6,6 +6,7 @@ using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Encodings;
@@ -38,13 +39,10 @@ internal sealed class CsvValueRules(CsvTokenizer tokenizer, bool missingIsNull, 
     /// <summary>Whether numbers need rewriting before they are parsed (a decimal comma, groups).</summary>
     public bool RewritesNumbers => DecimalComma || Thousands is not null;
 
-    public bool IsNullValue(ReadOnlySpan<byte> text)
-    {
-        foreach (byte[] value in NullValues)
-            if (text.SequenceEqual(value)) return true;
-        return false;
-    }
+    /// <summary>Whether <paramref name="text"/> is one of the null values.</summary>
+    public bool IsNullValue(ReadOnlySpan<byte> text) => In(NullValues, text);
 
+    /// <summary>Whether <paramref name="text"/> is one of <paramref name="values"/>.</summary>
     public static bool In(byte[][] values, ReadOnlySpan<byte> text)
     {
         foreach (byte[] value in values)
@@ -107,7 +105,7 @@ internal abstract class CsvColumn(NativeColumnBuilder builder, string name, CsvV
     /// <summary>Texts of up to this many bytes are rewritten on the stack.</summary>
     protected const int StackBytes = 128;
 
-    private NativeByteBuffer? _scratch;
+    private CsvFieldText _text;
 
     public NativeColumnBuilder Builder { get; } = builder;
 
@@ -127,19 +125,10 @@ internal abstract class CsvColumn(NativeColumnBuilder builder, string name, CsvV
     /// <summary>Expects <paramref name="rows"/> more values, <paramref name="sample"/> the first fields of them (to size variable-length data).</summary>
     public virtual void Reserve(long rows, ReadOnlySpan<CsvField> sample) => Builder.Reserve(rows);
 
-    public virtual void Dispose()
-    {
-        _scratch?.Release();
-        _decoded?.Release();
-    }
+    public virtual void Dispose() => _text.Dispose();
 
-    /// <summary>A native scratch buffer of at least <paramref name="bytes"/>.</summary>
-    protected Span<byte> Scratch(int bytes)
-    {
-        _scratch ??= new NativeByteBuffer(Math.Max(bytes, 4096), pooled: true);
-        _scratch.EnsureCapacity(bytes);
-        return _scratch.Span;
-    }
+    /// <summary>A native scratch buffer of at least <paramref name="bytes"/> (the one fields are undoubled into).</summary>
+    protected Span<byte> Scratch(int bytes) => _text.Scratch(bytes);
 
     /// <summary>
     /// The field's text (unescaped when quotes are doubled in it, into scratch); false when it is a null: absent, empty
@@ -176,33 +165,14 @@ internal abstract class CsvColumn(NativeColumnBuilder builder, string name, CsvV
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     protected ReadOnlySpan<byte> Content(ReadOnlySpan<byte> unit, CsvField field, int row)
     {
-        ReadOnlySpan<byte> text = Undoubled(unit, field);
-        return Clean || Ascii.IsValid(text) ? text : Decoded(text, row);
+        ReadOnlySpan<byte> text = _text.Content(unit, field, Rules.Tokenizer, Rules.Charset, Clean, out bool invalid);
+        if (invalid) InvalidRow = Math.Min(InvalidRow, row);
+        return text;
     }
 
     /// <summary>A present field's bytes, quotes undoubled (into scratch).</summary>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-    protected ReadOnlySpan<byte> Undoubled(ReadOnlySpan<byte> unit, CsvField field)
-    {
-        ReadOnlySpan<byte> text = unit.Slice(field.Start, field.Length);
-        if ((field.Bits & CsvField.Escaped) == 0) return text;
-        Span<byte> scratch = Scratch(text.Length);
-        return scratch[..Rules.Tokenizer.Unescape(text, scratch)];
-    }
-
-    private NativeByteBuffer? _decoded;
-
-    // A field's text decoded, in a scratch buffer of its own (the text itself may be in the first).
-    private ReadOnlySpan<byte> Decoded(ReadOnlySpan<byte> text, int row)
-    {
-        int room = CsvCharset.Room(text.Length);
-        _decoded ??= new NativeByteBuffer(Math.Max(room, 4096), pooled: true);
-        _decoded.EnsureCapacity(room);
-        Span<byte> destination = _decoded.Span;
-        int written = Rules.Charset.Decode(text, destination, out bool invalid);
-        if (invalid) InvalidRow = Math.Min(InvalidRow, row);
-        return destination[..written];
-    }
+    protected ReadOnlySpan<byte> Undoubled(ReadOnlySpan<byte> unit, CsvField field) => _text.Undoubled(unit, field, Rules.Tokenizer);
 
     private readonly bool _nulls = rules.NullValues.Length > 0;
 
@@ -338,7 +308,7 @@ internal abstract class CsvColumn(NativeColumnBuilder builder, string name, CsvV
             DictionaryType { ValueType: StringType } when field.Metadata?.GetValueOrDefault(EnumCategories.EnumMetadataKey) is { } encoded =>
                 new EnumColumn((NativeDictionaryBuilder)builder, name, rules, EnumValues(encoded)),
             DictionaryType { ValueType: StringType } => new DictionaryColumn((NativeDictionaryBuilder)builder, name, rules),
-            _ => throw new NotSupportedException($"Column '{name}': CSV reads no values of type {field.DataType}."),
+            _ => throw new NotSupportedException($"Column '{name}': CSV reads no values of type {ArrowTypes.Describe(field.DataType)}."),
         };
     }
 

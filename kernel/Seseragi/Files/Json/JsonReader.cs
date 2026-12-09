@@ -93,7 +93,7 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
             throw new JsonFormatException($"The text holds an unpaired surrogate at character {invalid}.");
         // The reader owns the bytes from here (released with it, or when opening fails).
         var source = new MemoryRandomAccess(buffer.Memory[..length]);
-        return OpenSourceAsync(source, new Releaser(buffer), options, mappable: false, useAsync: false, default).GetAwaiter().GetResult();
+        return OpenSourceAsync(source, buffer, options, mappable: false, useAsync: false, default).GetAwaiter().GetResult();
     }
 
     /// <summary>Reads the records of the file at <paramref name="path"/> as rows of <typeparamref name="T"/> (see <see cref="JsonReader{T}"/>).</summary>

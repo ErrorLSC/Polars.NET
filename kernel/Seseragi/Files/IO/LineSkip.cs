@@ -148,7 +148,7 @@ internal sealed class LineSkip(long lines, byte? lineEnd)
                 int found = Feed(buffer.Span[..n]);
                 if (found < 0) continue;
                 // The rest of this piece comes first (from the native buffer, released with the stream).
-                var rest = new PrefixedStream(buffer.Memory[found..n], stream, leaveOpen: false, new Releaser(buffer));
+                var rest = new PrefixedStream(buffer.Memory[found..n], stream, leaveOpen: false, buffer);
                 buffer = null;
                 return rest;
             }

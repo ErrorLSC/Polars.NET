@@ -120,7 +120,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
         var source = new MemoryRandomAccess(buffer.Memory[..length]);
         // The text is UTF-8 now, whatever encoding the options name.
         CsvReadOptions utf8 = options with { Encoding = null, InvalidText = CsvInvalidText.Error };
-        return OpenSourceAsync(source, new Releaser(buffer), utf8, mappable: false, useAsync: false, default).GetAwaiter().GetResult();
+        return OpenSourceAsync(source, buffer, utf8, mappable: false, useAsync: false, default).GetAwaiter().GetResult();
     }
 
     private static ValueTask<CsvReader> OpenPathAsync(string path, CsvReadOptions options, bool useAsync, CancellationToken ct)
@@ -485,31 +485,26 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
         {
             var names = new string[fields.Count];
             Dictionary<string, int> seen = [];
-            Span<byte> stack = stackalloc byte[256];
-            for (int c = 0; c < names.Length; c++)
+            var texts = new CsvFieldText();
+            try
             {
-                CsvField field = fields[c];
-                scoped ReadOnlySpan<byte> text = bytes.Slice(field.Start, field.Length);
-                if (field.IsEscaped)
+                for (int c = 0; c < names.Length; c++)
                 {
-                    Span<byte> to = text.Length <= stack.Length ? stack : new byte[text.Length];
-                    text = to[..tokenizer.Unescape(text, to)];
+                    string name = Encoding.UTF8.GetString(texts.Content(bytes, fields[c], tokenizer, charset, clean: charset.FieldDecoder is null, out _));
+                    if (seen.TryGetValue(name, out int count))
+                    {
+                        seen[name] = count + 1;
+                        name = $"{name}_duplicated_{count}";
+                    }
+                    else seen[name] = 0;
+                    names[c] = name;
                 }
-                if (charset.FieldDecoder is not null && !System.Text.Ascii.IsValid(text))
-                {
-                    byte[] decoded = new byte[CsvCharset.Room(text.Length)];
-                    text = decoded.AsSpan(0, charset.Decode(text, decoded));
-                }
-                string name = Encoding.UTF8.GetString(text);
-                if (seen.TryGetValue(name, out int count))
-                {
-                    seen[name] = count + 1;
-                    name = $"{name}_duplicated_{count}";
-                }
-                else seen[name] = 0;
-                names[c] = name;
+                return names;
             }
-            return names;
+            finally
+            {
+                texts.Dispose();
+            }
         }
     }
 
@@ -519,7 +514,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
     /// </summary>
     private sealed class Plan : IDisposable
     {
-        private NativeByteBuffer? _scratch;
+        private CsvFieldText _text;
         private readonly CsvReadOptions _options;
         private readonly CsvValueRules _values;
         private string[] _names;
@@ -632,26 +627,8 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
 
         public void Dispose()
         {
-            _scratch?.Release();
-            _decoded?.Release();
+            _text.Dispose();
             _inference?.Dispose();
-        }
-
-        private NativeByteBuffer? _decoded;
-
-        // A second scratch buffer: decoded text (the first may hold the unescaped text being decoded).
-        private Span<byte> Decoded(int bytes)
-        {
-            _decoded ??= new NativeByteBuffer(Math.Max(bytes, 4096), pooled: true);
-            _decoded.EnsureCapacity(bytes);
-            return _decoded.Span;
-        }
-
-        private Span<byte> Scratch(int bytes)
-        {
-            _scratch ??= new NativeByteBuffer(Math.Max(bytes, 4096), pooled: true);
-            _scratch.EnsureCapacity(bytes);
-            return _scratch.Span;
         }
 
         /// <summary>Takes in a record of the first ones (in file order): inference, and the formats of given temporal columns.</summary>
@@ -659,21 +636,10 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
         {
             _inference?.Observe(bytes, fields, clean);
             if (row > SeedRows) return;
-            Span<byte> stack = stackalloc byte[256];
             for (int c = 0; c < fields.Count && c < _seeded.Length; c++)
             {
                 if (_seeded[c] || fields[c].Bits <= 0) continue;
-                scoped ReadOnlySpan<byte> text = bytes.Slice(fields[c].Start, fields[c].Length);
-                if (fields[c].IsEscaped)
-                {
-                    Span<byte> to = text.Length <= stack.Length ? stack : Scratch(text.Length);
-                    text = to[.._values.Tokenizer.Unescape(text, to)];
-                }
-                if (!clean && !System.Text.Ascii.IsValid(text))
-                {
-                    Span<byte> room = Decoded(CsvCharset.Room(text.Length));
-                    text = room[.._values.Charset.Decode(text, room)];
-                }
+                ReadOnlySpan<byte> text = _text.Content(bytes, fields[c], _values.Tokenizer, _values.Charset, clean, out _);
                 if (text.IsEmpty || (_values.NullValues.Length > 0 && _values.IsNullValue(text))) continue;
                 if (_given[c]!.DataType is Date32Type)
                 {

@@ -37,9 +37,9 @@ internal static class CsvInput
             decompressed = new PrefixedStream(text, decompressed, leaveOpen: false);
         }
         var (charset, decoder, mark) = Choose(options, text);
-        if (decoder is null && compressed && options.SkipLines > 0)
+        if (decoder is null && compressed)
         {
-            // The lines are read off the decompressed text, then the rest is cut in order.
+            // Cut in order off the decompressed text already open, after its byte order mark and the lines skipped.
             Stream rest = await SkipLinesAsync(decompressed, mark, options, useAsync, ct).ConfigureAwait(false);
             return new CsvOpened(new StreamInput(rest, leaveOpen: false, options.UnitBytes, cut), charset, 0) { SkippedLines = options.SkipLines };
         }
@@ -52,10 +52,10 @@ internal static class CsvInput
                 var skip = new LineSkip(options.SkipLines, LineEnd(options));
                 long start = await skip.SkipAsync(source, Math.Min(mark, source.Length), useAsync, ct).ConfigureAwait(false);
                 IRandomAccess after = start < 0 ? PastEnd(options, skip) : new RandomAccessSlice(source, start);
-                TextUnits sliced = await TextUnits.RecordsAsync(after, map, options.UnitBytes, cut, options.MaxDegreeOfParallelism, useAsync, ct, plain: true).ConfigureAwait(false);
+                TextUnits sliced = TextUnits.Records(after, map, options.UnitBytes, cut, options.MaxDegreeOfParallelism);
                 return new CsvOpened(sliced, charset, 0) { SkippedLines = options.SkipLines };
             }
-            TextUnits units = await TextUnits.RecordsAsync(source, map, options.UnitBytes, cut, options.MaxDegreeOfParallelism, useAsync, ct).ConfigureAwait(false);
+            TextUnits units = TextUnits.Records(source, map, options.UnitBytes, cut, options.MaxDegreeOfParallelism);
             return new CsvOpened(units, charset, mark);
         }
         if (!compressed && decoder is Utf16TextDecoder utf16 && !options.TranscodeWhole)
@@ -93,8 +93,8 @@ internal static class CsvInput
                     long start = await skip.SkipAsync(memory, 0, useAsync, ct).ConfigureAwait(false);
                     memory = start < 0 ? PastEnd(options, skip) : new RandomAccessSlice(memory, start);
                 }
-                TextUnits units = await TextUnits.RecordsAsync(memory, false, options.UnitBytes, cut, options.MaxDegreeOfParallelism, useAsync, ct, plain: true).ConfigureAwait(false);
-                return new CsvOpened(units, charset, 0, new Releaser(decoded.Buffer)) { SkippedLines = options.SkipLines };
+                TextUnits units = TextUnits.Records(memory, false, options.UnitBytes, cut, options.MaxDegreeOfParallelism);
+                return new CsvOpened(units, charset, 0, decoded.Buffer) { SkippedLines = options.SkipLines };
             }
             catch
             {
@@ -215,7 +215,6 @@ internal static class CsvInput
         return new TextDecodingStream(data, decoder, mark, leaveOpen: false);
     }
 
-    // Up to four first bytes.
     /// <summary>The largest unit <see cref="UnitBytesAsync"/> picks.</summary>
     internal const int MaxUnitBytes = 8 << 20;
 

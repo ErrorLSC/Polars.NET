@@ -586,6 +586,24 @@ public class CsvWriterTests
         }
     }
 
+    /// <summary>A GUID of the wrong length fails at its row in the whole output (the second batch's second row is row 4).</summary>
+    [Fact]
+    public void AGuidOfTheWrongLength_FailsAtItsRowInTheWholeOutput()
+    {
+        var schema = new Schema([new Field("g", BinaryViewType.Default, true, new Dictionary<string, string> { ["kaminari.csv.guid"] = "" })], null);
+        byte[] good = Guid.NewGuid().ToByteArray();
+        RecordBatch Batch(byte[][] values)
+        {
+            var b = new BinaryViewArray.Builder();
+            foreach (byte[] v in values) b.Append(v);
+            return new RecordBatch(schema, [b.Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance)], values.Length);
+        }
+        using RecordBatch first = Batch([good, good, good]), second = Batch([good, new byte[15]]);
+        var e = Assert.Throws<CsvWriteException>(() => CsvWriter.WriteString(schema, [first, second]));
+        Assert.Equal("Row 4: Column 'g': a GUID of 15 bytes (GUIDs have 16).", e.Message);
+        Assert.Equal(("g", 4L), (e.Column, e.Row));
+    }
+
     // A stream whose writes wait until released.
     private sealed class HeldStream : MemoryStream
     {

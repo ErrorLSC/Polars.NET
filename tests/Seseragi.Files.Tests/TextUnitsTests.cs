@@ -6,7 +6,7 @@ using Kaminari.Seseragi.Files.IO;
 namespace Seseragi.Files.Tests;
 
 /// <summary>
-/// CSV records through the shared unit inputs (<see cref="TextUnits.RecordsAsync"/>): blocks that find their own starts,
+/// CSV records through the shared unit inputs (<see cref="TextUnits.Records"/>): blocks that find their own starts,
 /// planned starts in memory and in a mapped file, a ranged source read in order, a stream, compressed input — units
 /// concatenate to the input and every boundary is a record start of a byte-by-byte reference.
 /// </summary>
@@ -38,9 +38,9 @@ public class TextUnitsTests
                     using RandomAccessSource? local = kind == "mapped" ? new RandomAccessSource(File.OpenRead(file), false, null, mappable: true) : null;
                     using TextUnits units = kind switch
                     {
-                        "memory" => await TextUnits.RecordsAsync(new MemoryRandomAccess(d), false, unit, Cut(rules), 4, true, default),
-                        "mapped" => await TextUnits.RecordsAsync(local!, true, unit, Cut(rules), 4, true, default),
-                        "ranged" => await TextUnits.RecordsAsync(new Ranged(d), false, unit, Cut(rules), 4, true, default),
+                        "memory" => TextUnits.Records(new MemoryRandomAccess(d), false, unit, Cut(rules), 4),
+                        "mapped" => TextUnits.Records(local!, true, unit, Cut(rules), 4),
+                        "ranged" => TextUnits.Records(new Ranged(d), false, unit, Cut(rules), 4),
                         _ => new StreamInput(new MemoryStream(d), false, unit, Cut(rules)),
                     };
                     await Check(units, d, reference, $"{kind} unit {unit} {rules} {Show(d)}");
@@ -57,20 +57,22 @@ public class TextUnitsTests
         byte[] d = Encoding.ASCII.GetBytes(string.Concat(Enumerable.Range(0, 2000).Select(static i => $"{i},\"a\nb\",x\r\n")));
         var packed = new MemoryStream();
         using (var gz = new System.IO.Compression.GZipStream(packed, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true)) gz.Write(d);
-        using TextUnits units = await TextUnits.RecordsAsync(new MemoryRandomAccess(packed.ToArray()), false, 997, Cut(RecordRules.Default), 4, true, default);
-        Assert.IsType<StreamInput>(units);
+        byte[] bytes = packed.ToArray();
+        Stream text = StreamInput.Decompressed(new RandomAccessStream(new MemoryRandomAccess(bytes), 0), bytes.AsSpan(0, 4), out bool compressed);
+        Assert.True(compressed);
+        using TextUnits units = new StreamInput(text, leaveOpen: false, 997, Cut(RecordRules.Default));
         await Check(units, d, Reference(d, RecordRules.Default), "gzip");
     }
 
     [Fact]
-    public async Task Inputs_ByRules()
+    public void Inputs_ByRules()
     {
         byte[] d = "a,b\n1,2\n"u8.ToArray();
-        using TextUnits plain = await TextUnits.RecordsAsync(new MemoryRandomAccess(d), false, 4, Cut(RecordRules.Default with { Quote = null }), 1, false, default);
+        using TextUnits plain = TextUnits.Records(new MemoryRandomAccess(d), false, 4, Cut(RecordRules.Default with { Quote = null }), 1);
         Assert.IsType<BlockInput>(plain);
-        using TextUnits quoted = await TextUnits.RecordsAsync(new MemoryRandomAccess(d), false, 4, Cut(RecordRules.Default), 1, false, default);
+        using TextUnits quoted = TextUnits.Records(new MemoryRandomAccess(d), false, 4, Cut(RecordRules.Default), 1);
         Assert.IsType<PlannedInput>(quoted);
-        using TextUnits ranged = await TextUnits.RecordsAsync(new Ranged(d), false, 4, Cut(RecordRules.Default), 1, false, default);
+        using TextUnits ranged = TextUnits.Records(new Ranged(d), false, 4, Cut(RecordRules.Default), 1);
         Assert.IsType<StreamInput>(ranged);
     }
 

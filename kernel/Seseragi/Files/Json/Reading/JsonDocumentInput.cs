@@ -444,7 +444,7 @@ internal sealed class DocumentInput : TextUnits
                     Leave();
                 }
             }
-            return new TextUnitBytes(buffer.Memory[..length], unit.Start == 0, new Releaser(buffer), unit.Last, unit.Elements);
+            return new TextUnitBytes(buffer.Memory[..length], unit.Start == 0, buffer, unit.Last, unit.Elements);
         }
         catch
         {
@@ -550,7 +550,7 @@ internal sealed class DocumentInput : TextUnits
                     unit.Span.Slice(cut + 1, rest).CopyTo(_buffer.Span);
                     _filled = rest;
                     _scanned -= cut + 1;
-                    Add(start, start + cut, elements, last: false, new TextUnitBytes(unit.Memory[..cut], start == 0, new Releaser(unit), false, elements));
+                    Add(start, start + cut, elements, last: false, new TextUnitBytes(unit.Memory[..cut], start == 0, unit, false, elements));
                     return;
                 }
             }
@@ -558,7 +558,7 @@ internal sealed class DocumentInput : TextUnits
             {
                 NativeByteBuffer unit = _buffer;
                 _buffer = null;
-                Add(start, start + _filled, elements + 1, last: true, new TextUnitBytes(unit.Memory[.._filled], start == 0, new Releaser(unit), true, elements + 1));
+                Add(start, start + _filled, elements + 1, last: true, new TextUnitBytes(unit.Memory[.._filled], start == 0, unit, true, elements + 1));
                 return;
             }
             if (_filled == _buffer.Capacity) _buffer.EnsureCapacity((long)_buffer.Capacity * 2);

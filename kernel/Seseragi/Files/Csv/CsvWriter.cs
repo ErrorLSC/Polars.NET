@@ -72,17 +72,10 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     // The first column name the encoding cannot write, as the header's error.
     private ArgumentException UnwritableName(Schema schema)
     {
-        using var name = new NativeBufferWriter(256);
-        using var scratch = new NativeBufferWriter(256);
         foreach (Field field in schema.FieldsList)
-        {
-            name.ResetWrittenCount();
-            scratch.ResetWrittenCount();
-            System.Text.EncodingExtensions.GetBytes(System.Text.Encoding.UTF8, field.Name, name);
-            if (!_encoder!.TryEncode(name.WrittenSpan, scratch, out int at))
-                return new ArgumentException($"The header: column '{field.Name}' has {Character(name.WrittenSpan, at)}, which {_encodingName} cannot write: "
+            if (UnwritableCharacter(field.Name) is { } character)
+                return new ArgumentException($"The header: column '{field.Name}' has {character}, which {_encodingName} cannot write: "
                     + "rename the column, set InvalidText to Replace (it becomes '?'), or write UTF-8.", nameof(schema));
-        }
         return new ArgumentException($"The header cannot be written in {_encodingName}.", nameof(schema));
     }
 
@@ -102,16 +95,18 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         if (_encoder is { Replace: true } && (options.Separator == '?' || options.Quote == '?'))
             throw new ArgumentException("'?' replaces the characters the encoding cannot write: it cannot be the separator or the quote too.", nameof(options));
         if (_encoder is null) return;
+        foreach ((string text, string what) in ((string, string)[])[(options.NullValue, "null value"), (options.LineTerminator, "line terminator")])
+            if (UnwritableCharacter(text) is { } character)
+                throw new ArgumentException($"The {what} has {character}, which {_encodingName} cannot write.", nameof(options));
+    }
+
+    // The first character of the text the encoding cannot write, as messages show it; null when it writes all of it.
+    private string? UnwritableCharacter(string text)
+    {
         using var utf8 = new NativeBufferWriter(64);
         using var output = new NativeBufferWriter(64);
-        foreach ((string text, string what) in ((string, string)[])[(options.NullValue, "null value"), (options.LineTerminator, "line terminator")])
-        {
-            utf8.ResetWrittenCount();
-            output.ResetWrittenCount();
-            System.Text.EncodingExtensions.GetBytes(System.Text.Encoding.UTF8, text, utf8);
-            if (!_encoder.TryEncode(utf8.WrittenSpan, output, out int at))
-                throw new ArgumentException($"The {what} has {Character(utf8.WrittenSpan, at)}, which {_encodingName} cannot write.", nameof(options));
-        }
+        System.Text.EncodingExtensions.GetBytes(System.Text.Encoding.UTF8, text, utf8);
+        return _encoder!.TryEncode(utf8.WrittenSpan, output, out int at) ? null : Character(utf8.WrittenSpan, at);
     }
 
     // The character at a UTF-8 offset, as messages show it: 'é' (U+00E9).
