@@ -20,10 +20,20 @@ namespace Kaminari.Sazanami.Concurrency;
 /// queued; none free, it leaves them to the others), and a thread that joins counts itself while it runs an item (not
 /// while it waits; not again when it holds a slot of the budget already, see <see cref="WorkBudget.Hold"/>). Null: no
 /// bound.</param>
-internal sealed class WorkGroup(WorkBudget? budget = null) : IThreadPoolWorkItem
+/// <param name="ordered">
+/// Whether its items are taken by their order (<see cref="Fork(Action, long)"/>), the lowest first, those of one order
+/// as they were forked, instead of as they were forked. A consumer taking results in order (the units of a read) makes
+/// the group ordered and forks each unit's items by the unit's number: helpers and waiting threads then do the unit it
+/// waits for first, whatever the order the units' items were forked in (their reads done out of order).
+/// </param>
+internal sealed class WorkGroup(WorkBudget? budget = null, bool ordered = false) : IThreadPoolWorkItem
 {
     // Entries: an item and the run it was forked for (a reused item's entries of earlier runs never claim a later one).
+    // Unordered, as forked; ordered, by order then as forked, under a lock.
     private readonly ConcurrentQueue<Entry> _queued = new();
+    private readonly PriorityQueue<Entry, (long Order, long Forked)>? _ordered = ordered ? new() : null;
+    private readonly object _orderedLock = new();
+    private long _forkedOrdered; // ordered: the forks so far (ties of one order taken as forked)
 
     private readonly record struct Entry(Work Work, int Run)
     {
@@ -51,10 +61,16 @@ internal sealed class WorkGroup(WorkBudget? budget = null) : IThreadPoolWorkItem
     internal void Claimed() => Interlocked.Decrement(ref _waiting);
 
     /// <summary>Queues <paramref name="body"/> for a helper; whoever joins it first when no helper has started it runs it.</summary>
-    public Work<T> Fork<T>(Func<T> body) => Queue(new Work<T>(body));
+    public Work<T> Fork<T>(Func<T> body) => Queue(new Work<T>(body), 0);
 
     /// <summary>Queues <paramref name="body"/> for a helper; whoever joins it first when no helper has started it runs it.</summary>
-    public Work Fork(Action body) => Queue(new ActionWork(body));
+    public Work Fork(Action body) => Queue(new ActionWork(body), 0);
+
+    /// <summary>
+    /// Queues <paramref name="body"/> as <see cref="Fork(Action)"/> does, taken by <paramref name="order"/> in an ordered
+    /// group (the lowest first; items of one order as forked); an unordered group takes it as forked.
+    /// </summary>
+    public Work Fork(Action body, long order) => Queue(new ActionWork(body), order);
 
     /// <summary>
     /// Queues an item of the caller's own (an object that is its work, made once and reused: nothing is allocated per
@@ -62,26 +78,63 @@ internal sealed class WorkGroup(WorkBudget? budget = null) : IThreadPoolWorkItem
     /// started it runs it.
     /// </summary>
     /// <exception cref="InvalidOperationException">The item is forked already, running or done (not reset).</exception>
-    public void Fork(Work work) => Queue(work);
+    public void Fork(Work work) => Queue(work, 0);
 
-    private TWork Queue<TWork>(TWork work) where TWork : Work
+    private TWork Queue<TWork>(TWork work, long order) where TWork : Work
     {
         int run = work.Ready(this);
         Interlocked.Increment(ref _waiting);
-        Prune();
-        _queued.Enqueue(new Entry(work, run));
+        if (_ordered is { } ordered)
+        {
+            lock (_orderedLock)
+            {
+                PruneOrdered(ordered);
+                ordered.Enqueue(new Entry(work, run), (order, _forkedOrdered++));
+            }
+        }
+        else
+        {
+            Prune();
+            _queued.Enqueue(new Entry(work, run));
+        }
         Interlocked.Increment(ref _forked);
         AskForHelper();
         return work;
     }
 
+    // Takes the next entry: the oldest, or (ordered) the lowest order's oldest.
+    private bool TryDequeue(out Entry entry)
+    {
+        if (_ordered is not { } ordered) return _queued.TryDequeue(out entry);
+        lock (_orderedLock) return ordered.TryDequeue(out entry, out _);
+    }
+
+    private bool QueueEmpty
+    {
+        get
+        {
+            if (_ordered is not { } ordered) return _queued.IsEmpty;
+            lock (_orderedLock) return ordered.Count == 0;
+        }
+    }
+
     private int _forked;
+
+    /// <summary>Whether the group takes its items by order (for tests).</summary>
+    internal bool Ordered => _ordered is not null;
 
     /// <summary>The items forked so far (for tests).</summary>
     internal int Forked => Volatile.Read(ref _forked);
 
     /// <summary>The items in the queue, claimed or not (for tests).</summary>
-    internal int Queued => _queued.Count;
+    internal int Queued
+    {
+        get
+        {
+            if (_ordered is not { } ordered) return _queued.Count;
+            lock (_orderedLock) return ordered.Count;
+        }
+    }
 
     // Lets go of the items at the head of the queue that a joiner claimed (it ran or dropped them itself): a joiner that
     // claims its own item leaves it queued, and while no helper finds a thread free to take items (the budget's threads
@@ -99,6 +152,19 @@ internal sealed class WorkGroup(WorkBudget? budget = null) : IThreadPoolWorkItem
                 return;
             }
         }
+    }
+
+    // Prune's work for an ordered queue, under its lock. The head is the lowest order's oldest entry: the claimed ones
+    // there leave. Claimed ones behind a waiting head (a joiner ran its item of a later order first) would stay until
+    // every entry before them is taken: once the queue holds more than twice the items waiting (and a few), it is
+    // built again of the waiting ones (each fork pays for the entries it brought).
+    private void PruneOrdered(PriorityQueue<Entry, (long, long)> ordered)
+    {
+        while (ordered.TryPeek(out Entry head, out _) && !head.IsWaiting) ordered.Dequeue();
+        if (ordered.Count <= 2 * Math.Max(Volatile.Read(ref _waiting), 8)) return;
+        List<(Entry, (long, long))> waiting = [.. ordered.UnorderedItems.Where(static e => e.Element.IsWaiting)];
+        ordered.Clear();
+        ordered.EnqueueRange(waiting);
     }
 
     // Queues a helper unless as many as may run at once (the budget's threads; with none, a thread per CPU) are queued
@@ -140,7 +206,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null) : IThreadPoolWorkItem
         try
         {
             bool asked = false;
-            while (_queued.TryDequeue(out Entry entry))
+            while (TryDequeue(out Entry entry))
             {
                 if (!entry.TryClaim()) continue;
                 Work work = entry.Work;
@@ -151,7 +217,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null) : IThreadPoolWorkItem
                     // when one was deferred run what comes until then).
                     if (TakeDeferred())
                     {
-                        if (!_queued.IsEmpty) AskForHelper();
+                        if (!QueueEmpty) AskForHelper();
                         else Volatile.Write(ref _deferred, 0);
                     }
                 }
@@ -176,7 +242,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null) : IThreadPoolWorkItem
     // A joiner's run of the oldest item no one has started, counted while it runs (false: none left).
     private bool RunNextCounted()
     {
-        while (_queued.TryDequeue(out Entry entry))
+        while (TryDequeue(out Entry entry))
         {
             if (!entry.TryClaim()) continue;
             RunCounted(entry.Work);

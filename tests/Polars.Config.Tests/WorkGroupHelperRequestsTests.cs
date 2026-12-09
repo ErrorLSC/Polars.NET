@@ -158,13 +158,15 @@ public sealed class WorkGroupHelperRequestsTests
         }
     });
 
-    [Fact]
-    public void Without_a_budget_helpers_keep_coming_while_items_wait() => OnOwnThread(() =>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Without_a_budget_helpers_keep_coming_while_items_wait(bool ordered) => OnOwnThread(() =>
     {
         // More items than the requests queued at once (a thread per CPU), each waiting for all to be running: the helper
-        // past those is asked for by a helper that starts.
+        // past those is asked for by a helper that starts (an ordered group's too).
         int count = Environment.ProcessorCount + 2;
-        var group = new WorkGroup();
+        var group = new WorkGroup(ordered: ordered);
         using var barrier = new Barrier(count);
         Work<bool>[] items = [.. Enumerable.Range(0, count).Select(_ => group.Fork(() => barrier.SignalAndWait(Patience)))];
         Assert.All(items, item => Assert.True(group.Join(item)));

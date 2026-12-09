@@ -38,7 +38,8 @@ blocking entry point gets a case there.
 
 ## WorkGroup
 
-`WorkGroup(WorkBudget? budget)` is a scoped work-stealing queue: the rayon way, limited to one group.
+`WorkGroup(WorkBudget? budget, bool ordered = false)` is a scoped work-stealing queue: the rayon way, limited to one
+group.
 
 * **`Fork(body)`** queues an item (`Work` / `Work<T>`) and asks the pool for a helper. Only as many helpers as the
   budget has threads are queued at once. The ones not queued are deferred: a helper that starts asks for the next while
@@ -64,6 +65,11 @@ blocking entry point gets a case there.
 
   `For<TLocal>` gives each thread a local state. `ForAsync` is dual-mode: asynchronously it awaits up to the degree of
   bodies at once.
+* **Ordered groups** (`ordered: true`) take their items by order (`Fork(body, order)`), the lowest first, those of one
+  order as forked; "oldest first" above then means "lowest order first". A consumer taking units in order forks each
+  unit's items by the unit's number: the unit it waits for is done first, even when later units' items were forked
+  before it (their reads ended first). The queue is a `PriorityQueue` under a lock; unordered groups keep their
+  lock-free queue.
 * Only threads waiting in a group run its items, never another group's (those may hold the group's locks or state).
 * `OnHelper` and `HasWaiting` are hints and test hooks.
 
@@ -149,7 +155,8 @@ One implementation written as an `async` method taking `bool async` serves both 
 The threads all decodes of one read share:
 
 * `Work` is the budget;
-* `Decodes` is one `WorkGroup` across the files, so waiting threads do the oldest decodes first;
+* `Decodes` is one ordered `WorkGroup` across the files: each decode is forked by the number of its unit, so helpers
+  and waiting threads do the first unit's decodes first, whatever the order the units' reads ended in;
 * `PeakDecoding` and `PeakHelperDecoding` are for tests.
 
 It is owned by the read; the readers it drives only use it.

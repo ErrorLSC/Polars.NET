@@ -75,6 +75,50 @@ public class WorkGroupTests
         Assert.Equal(2000, group.Forked);
     }
 
+    [Fact]
+    public void An_ordered_group_takes_its_items_lowest_order_first()
+    {
+        // No helper can start: the thread draining the last item runs every one, in an ordered group the lowest order
+        // first and those of one order as forked (an item forked without one: order 0); unordered, as forked.
+        foreach (bool ordered in (bool[])[true, false])
+        {
+            var group = new WorkGroup(Full(), ordered);
+            List<string> ran = [];
+            foreach (var (name, order) in ((string, long)[])[("c", 3), ("a1", 1), ("b", 2), ("a2", 1), ("z", -1), ("a3", 1)])
+                group.Fork(() => ran.Add(name), order);
+            group.Fork(() => ran.Add("o"));
+            group.Drain(group.Fork(() => ran.Add("d"), 4));
+            Assert.Equal(ordered ? ["z", "o", "a1", "a2", "a3", "b", "c", "d"] : ["c", "a1", "b", "a2", "z", "a3", "o", "d"], ran);
+            Assert.Equal(0, group.Queued);
+        }
+    }
+
+    [Fact]
+    public void A_reads_decodes_are_taken_by_unit() => Assert.True(new DecodeThreads(4).Decodes.Ordered);
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(-1)]
+    [InlineData(0)]
+    public void Items_their_joiners_ran_do_not_stay_queued_in_an_ordered_group(int step)
+    {
+        // No helper can start. Each item is claimed by its joiner, which leaves it queued: those at the head go as items
+        // are forked; those behind a waiting head (orders falling: the newest item first) go once they outnumber it.
+        var group = new WorkGroup(Full(), ordered: true);
+        int ran = 0;
+        for (int i = 0; i < 1000; i++) group.Join(group.Fork(() => ran++, i * step));
+        Assert.True(group.Queued <= 1, $"{group.Queued} items stay queued");
+        Queue<Work> ahead = [];
+        for (int i = 0; i < 1000; i++)
+        {
+            ahead.Enqueue(group.Fork(() => ran++, i * step));
+            if (ahead.Count > 3) group.Join(ahead.Dequeue());
+        }
+        while (ahead.TryDequeue(out Work? last)) group.Join(last);
+        Assert.Equal(2000, ran);
+        Assert.True(group.Queued <= 2 * 8 + 1, $"{group.Queued} items stay queued");
+    }
+
     /// <summary>An item of the caller's own, reused: counts its runs.</summary>
     private sealed class Counted : Work
     {
