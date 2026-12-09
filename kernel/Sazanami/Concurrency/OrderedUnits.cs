@@ -236,7 +236,7 @@ internal sealed class OrderedUnits<TGroup, TResult> : IDisposable, IAsyncDisposa
         _source = source;
         _limits = limits;
         _async = async;
-        if (!async) _work = new WorkGroup(helpers);
+        if (!async) _work = new WorkGroup(helpers, units: true);
         _cancel = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
     }
 

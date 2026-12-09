@@ -61,7 +61,7 @@ internal sealed class OrderedWindow<T> : IDisposable where T : class, IDisposabl
         int slots = Math.Min(window, count);
         _tasks = async ? new Task<T>?[slots] : [];
         _work = async ? [] : new Work<T>?[slots];
-        if (!async) _group = new WorkGroup(helpers);
+        if (!async) _group = new WorkGroup(helpers, units: true);
         if (opened) _open = window;
     }
 

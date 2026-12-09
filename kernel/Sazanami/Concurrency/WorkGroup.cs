@@ -17,16 +17,22 @@ namespace Kaminari.Sazanami.Concurrency;
 /// hold its locks or state).
 /// </remarks>
 /// <param name="budget">The threads at work at once: a helper takes a slot while it runs items (never while it is
-/// queued; none free, it leaves them to the others), and a thread that joins counts itself while it runs an item (not
-/// while it waits; not again when it holds a slot of the budget already, see <see cref="WorkBudget.Hold"/>). Null: no
-/// bound.</param>
+/// queued; none free, it leaves them to the others, and the group waits in the budget for the next slot freed, which
+/// asks for a helper again), and a thread that joins counts itself while it runs an item (not while it waits; not again
+/// when it holds a slot of the budget already, see <see cref="WorkBudget.Hold"/>). Null: no bound.</param>
 /// <param name="ordered">
 /// Whether its items are taken by their order (<see cref="Fork(Action, long)"/>), the lowest first, those of one order
 /// as they were forked, instead of as they were forked. A consumer taking results in order (the units of a read) makes
 /// the group ordered and forks each unit's items by the unit's number: helpers and waiting threads then do the unit it
 /// waits for first, whatever the order the units' items were forked in (their reads done out of order).
 /// </param>
-internal sealed class WorkGroup(WorkBudget? budget = null, bool ordered = false) : IThreadPoolWorkItem
+/// <param name="units">
+/// Whether its items are the units a consumer takes in turn (a read's window), each holding a slot while it works and
+/// forking the finer items of other groups of the budget (its columns' decodes): waiting for a slot it is woken before
+/// those, and their helpers make way for it between their items. Otherwise a helper draining the finer items keeps its
+/// slot until they are all done, and the window's next unit, its helper refused, starts only when the consumer reaches it.
+/// </param>
+internal sealed class WorkGroup(WorkBudget? budget = null, bool ordered = false, bool units = false) : IThreadPoolWorkItem
 {
     // Entries: an item and the run it was forked for (a reused item's entries of earlier runs never claim a later one).
     // Unordered, as forked; ordered, by order then as forked, under a lock.
@@ -50,6 +56,10 @@ internal sealed class WorkGroup(WorkBudget? budget = null, bool ordered = false)
     private int _asked; // helpers queued to the pool that have not started
     private int _deferred; // helpers not queued because as many as may run were queued already: asked for as those start
     private int _waiting; // items queued that no thread has claimed yet
+    private int _parked; // 1 while the group waits in its budget for a slot (queued there once at a time)
+
+    /// <summary>Whether its items are units a consumer takes in turn (see the constructor).</summary>
+    internal bool Units => units;
 
     /// <summary>
     /// Whether items wait that no thread has started yet (a hint: one may be claimed any moment). A thread free for
@@ -194,13 +204,41 @@ internal sealed class WorkGroup(WorkBudget? budget = null, bool ordered = false)
 
     void IThreadPoolWorkItem.Execute() => Help();
 
+    /// <summary>
+    /// Its budget woke it: a slot freed up while it waited there. A helper is asked for while items wait (true); none
+    /// wait (false), and the budget wakes another group.
+    /// </summary>
+    internal bool Woken()
+    {
+        Volatile.Write(ref _parked, 0);
+        if (!HasWaiting) return false;
+        AskForHelper();
+        return true;
+    }
+
+    // Queues the group in its budget to be woken by the next slot freed, unless it is queued there already or no item
+    // waits.
+    private void Park(WorkBudget budget, bool recheck)
+    {
+        if (HasWaiting && Interlocked.Exchange(ref _parked, 1) == 0) budget.Park(this, recheck);
+    }
+
     // A helper: the group's items not started yet, oldest first, while its slot is held (none free: left to the joiners
-    // and the helpers already running).
+    // and the helpers already running, the group woken by the next slot freed). A helper of a group not of units makes
+    // way for a group of units waiting for a slot between its items: it frees its slot for it, its own group queued for
+    // the next one.
     private void Help()
     {
         Interlocked.Decrement(ref _asked);
         WorkBudget.Holding holding = default;
-        if (budget is not null && !budget.TryHold(out holding)) return;
+        // Only a slot this helper takes is one it can free (a thread holding one already runs the items in it).
+        bool makesWay = !units && budget is not null && !budget.HeldHere;
+        if (budget is not null && !budget.TryHold(out holding))
+        {
+            Park(budget, recheck: true);
+            return;
+        }
+        bool madeWay = false;
         WorkGroup? outer = t_helping;
         t_helping = this;
         try
@@ -222,11 +260,17 @@ internal sealed class WorkGroup(WorkBudget? budget = null, bool ordered = false)
                     }
                 }
                 work.Run();
+                if (makesWay && budget!.UnitsWaiting)
+                {
+                    madeWay = true;
+                    break;
+                }
             }
         }
         finally
         {
             t_helping = outer;
+            if (madeWay) Park(budget!, recheck: false); // before the slot is freed: its release wakes the units first
             holding.Dispose();
         }
     }

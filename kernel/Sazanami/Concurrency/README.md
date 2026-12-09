@@ -38,14 +38,20 @@ blocking entry point gets a case there.
 
 ## WorkGroup
 
-`WorkGroup(WorkBudget? budget, bool ordered = false)` is a scoped work-stealing queue: the rayon way, limited to one
+`WorkGroup(WorkBudget? budget, bool ordered = false, bool units = false)` is a scoped work-stealing queue: the rayon way, limited to one
 group.
 
 * **`Fork(body)`** queues an item (`Work` / `Work<T>`) and asks the pool for a helper. Only as many helpers as the
   budget has threads are queued at once. The ones not queued are deferred: a helper that starts asks for the next while
   items are left, so a full budget never drops an item.
 * **A helper** takes a slot of the budget when it starts. With none free it leaves, and the item stays queued for the
-  next helper or a joiner. Once it holds a slot it runs the group's items, oldest first, until the queue is empty.
+  next helper or a joiner; the group waits in the budget, and the next slot freed wakes it (asks for a helper again).
+  Once it holds a slot it runs the group's items, oldest first, until the queue is empty.
+* **Groups of units** (`units: true`: the work items of `OrderedWindow` and `OrderedUnits`, a read's units, each
+  holding a slot while it forks its columns' decodes into another group of the budget) are woken before the other
+  groups waiting for a slot, and a helper of another group makes way for one waiting between its items: it frees its
+  slot for it, its own group waiting for the next. Otherwise a helper draining the decodes keeps its slot until they
+  are all done, and the window's next unit starts only when the consumer reaches it.
 * **`Join(work, help: true)`** / **`Wait`**:
   * runs the item on this thread when no one has started it;
   * otherwise runs the group's other queued items meanwhile, oldest first, then waits for the thread running it.
@@ -99,6 +105,8 @@ that belongs to the same piece of work (a file, a read, a sink), or let callers 
   a slot already is not counted again, so a lane that helps with other items while it waits counts once.
 * **`Enter()` / `Exit()`** count a thread in whether or not a slot is left, for a thread that must not wait for one.
 * **`TryEnter()`** takes a slot only when one is free, for a helper.
+* Groups whose helpers found no slot free wait in the budget, groups of units first; each slot freed (`Exit`, a holding
+  disposed) wakes one that still has items waiting. `UnitsWaiting` tells helpers of other groups to make way.
 * `HasFree`, `HeldHere` and `Peak` (the most threads counted at once, for tests).
 
 ## ClaimedWork

@@ -27,7 +27,67 @@ internal sealed class WorkBudget(int max)
     /// <summary>Counts a thread in, whether or not one is left (a thread that must not wait for one).</summary>
     public void Enter() => Raise(Interlocked.Increment(ref _busy));
 
-    public void Exit() => Interlocked.Decrement(ref _busy);
+    /// <summary>Counts a thread out; the slot it frees wakes a group waiting for one (see <see cref="Park"/>).</summary>
+    public void Exit()
+    {
+        if (Interlocked.Decrement(ref _busy) < max && Volatile.Read(ref _parked) > 0) WakeOne();
+    }
+
+    // The groups whose helpers found no slot free while items of theirs waited, each queued once at a time and woken one
+    // at a time as slots free up: groups of units first (a read's next unit, see WorkGroup's units), then the others,
+    // each rank as it was refused. Without a wake a freed slot stayed empty until the next fork or join asked for help.
+    private readonly object _parkedLock = new();
+    private readonly Queue<WorkGroup> _unitsParked = new(), _othersParked = new();
+    private int _parked, _unitsWaiting; // groups queued (both ranks; units)
+
+    /// <summary>
+    /// Whether a group of units waits for a slot (a hint): helpers of other groups make way for it between their items
+    /// (see <see cref="WorkGroup"/>'s units).
+    /// </summary>
+    public bool UnitsWaiting => Volatile.Read(ref _unitsWaiting) > 0;
+
+    /// <summary>The groups waiting for a slot (for tests).</summary>
+    internal int GroupsWaiting => Volatile.Read(ref _parked);
+
+    /// <summary>
+    /// Queues a group refused a slot while items of its own wait, to be woken (<see cref="WorkGroup.Woken"/>) when a slot
+    /// frees up. The caller queues it once at a time (it is not queued twice).
+    /// </summary>
+    /// <param name="group">The group.</param>
+    /// <param name="recheck">
+    /// Whether a slot may have freed up since the refusal (its <see cref="Exit"/> found no group queued to wake): one free
+    /// now wakes a group. False for a helper that queues its group before it frees its own slot: that release wakes one.
+    /// </param>
+    internal void Park(WorkGroup group, bool recheck)
+    {
+        lock (_parkedLock)
+        {
+            if (group.Units)
+            {
+                _unitsParked.Enqueue(group);
+                Volatile.Write(ref _unitsWaiting, _unitsParked.Count);
+            }
+            else _othersParked.Enqueue(group);
+            Volatile.Write(ref _parked, _unitsParked.Count + _othersParked.Count);
+        }
+        if (recheck && HasFree) WakeOne();
+    }
+
+    // Wakes the first group queued that still has items waiting (units first); those without leave the queue.
+    private void WakeOne()
+    {
+        while (true)
+        {
+            WorkGroup? group;
+            lock (_parkedLock)
+            {
+                if (_unitsParked.TryDequeue(out group)) Volatile.Write(ref _unitsWaiting, _unitsParked.Count);
+                else if (!_othersParked.TryDequeue(out group)) return;
+                Volatile.Write(ref _parked, _unitsParked.Count + _othersParked.Count);
+            }
+            if (group.Woken()) return;
+        }
+    }
 
     /// <summary>Takes a thread for a helper when one is left.</summary>
     public bool TryEnter()
