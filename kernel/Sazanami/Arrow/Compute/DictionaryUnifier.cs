@@ -177,31 +177,6 @@ internal sealed class DictionaryUnifier : IDisposable
     }
 }
 
-/// <summary>A block of the pool that the arrays pointing into it share: freed when the last of them (and its maker) lets go.</summary>
-internal sealed unsafe class SharedBlock : NativeMemoryOwner
-{
-    public SharedBlock(long capacity)
-    {
-        Capacity = Math.Max(64, capacity);
-        Pointer = NativeMemoryPool.Alloc(Capacity);
-    }
-
-    public byte* Pointer { get; }
-
-    public long Capacity { get; }
-
-    /// <summary>The first <paramref name="length"/> bytes as a buffer of the export's batch (which then keeps the block too).</summary>
-    public nint Share(NativeBatchExport export, long length)
-    {
-        if (length == 0) return 0;
-        ArrowBuffer buffer = NativeBatchExport.NewBuffer(new NativeBufferMemory(this, Pointer, checked((int)length)));
-        export.Hold(buffer);
-        return export.TryShare(buffer, out nint pointer) ? pointer : throw new InvalidOperationException("A shared block could not be shared.");
-    }
-
-    protected override void FreeMemory() => NativeMemoryPool.Free(Pointer);
-}
-
 /// <summary>Bytes appended at the end only, whose prefix arrays share: it grows into a new block, the old one kept by the arrays using it.</summary>
 internal sealed unsafe class AppendOnlyBuffer(long capacity) : IDisposable
 {

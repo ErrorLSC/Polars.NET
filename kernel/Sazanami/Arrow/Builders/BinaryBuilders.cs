@@ -237,8 +237,8 @@ internal sealed unsafe class NativeLargeBinaryBuilder : NativeColumnBuilder, IBy
 /// <summary>
 /// Utf8View / BinaryView: a 16-byte view per slot (the length; up to 12 bytes inline, else a 4-byte prefix, the
 /// data buffer's index and the offset in it) over data buffers. Long values appended go to a data buffer of the
-/// batch (a new one before an offset would pass 2 GB); callers may also add buffers of their own
-/// (<see cref="AddBuffer"/>, a dictionary's bytes) and write views into them directly.
+/// batch (a new one before an offset would pass 2 GB); callers may also add buffers of their own (a dictionary's bytes,
+/// copied by <see cref="AddBuffer"/> or shared by <see cref="AddShared"/>) and write views into them directly.
 /// </summary>
 internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeColumnBuilder(type), IBytesBuilder
 {
@@ -247,14 +247,33 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     private NativeGrowBuffer _views;
     private NativeGrowBuffer _data;
     private int _dataIndex = -1;                       // the buffer index of _data in this batch; -1 until used
-    private readonly List<(nint Pointer, long Length)> _buffers = []; // data buffers by index (_data's slot filled on export)
+    // Data buffers by index (_data's slot filled on export); a shared one is its block's, referenced until exported.
+    private readonly List<(nint Pointer, long Length, SharedBlock? Shared)> _buffers = [];
 
     /// <summary>Copies <paramref name="bytes"/> into a data buffer of this batch; returns its index for views to point into.</summary>
     public int AddBuffer(ReadOnlySpan<byte> bytes)
     {
         byte* p = Buffers.NativeMemoryPool.Alloc(Math.Max(bytes.Length, 8));
         bytes.CopyTo(new Span<byte>(p, bytes.Length));
-        _buffers.Add(((nint)p, bytes.Length));
+        _buffers.Add(((nint)p, bytes.Length, null));
+        return _buffers.Count - 1;
+    }
+
+    /// <summary>
+    /// Makes the first <paramref name="length"/> bytes (at least one) of <paramref name="block"/> a data buffer of this
+    /// batch without copying them (added again, the same buffer); returns its index for views to point into. The batch
+    /// built keeps the block, as do other batches sharing it: its memory goes with the last of them and its maker.
+    /// </summary>
+    public int AddShared(SharedBlock block, long length)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(length);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(length, block.Capacity);
+        for (int i = 0; i < _buffers.Count; i++)
+        {
+            if (ReferenceEquals(_buffers[i].Shared, block) && _buffers[i].Length == length) return i;
+        }
+        block.AddBuffer();
+        _buffers.Add(((nint)block.Pointer, length, block));
         return _buffers.Count - 1;
     }
 
@@ -356,8 +375,8 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
 
     private void NewDataBuffer()
     {
-        if (_dataIndex >= 0) _buffers[_dataIndex] = ((nint)_data.Detach(out long length), length);
-        _buffers.Add((0, 0));
+        if (_dataIndex >= 0) _buffers[_dataIndex] = ((nint)_data.Detach(out long length), length, null);
+        _buffers.Add((0, 0, null));
         _dataIndex = _buffers.Count - 1;
     }
 
@@ -540,11 +559,21 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     {
         long nulls = NullCount;
         nint validity = Validity.Detach(export);
-        if (_dataIndex >= 0) _buffers[_dataIndex] = ((nint)_data.Detach(out long length), length);
+        if (_dataIndex >= 0) _buffers[_dataIndex] = ((nint)_data.Detach(out long length), length, null);
         var buffers = new nint[2 + _buffers.Count];
         buffers[0] = validity;
         buffers[1] = export.Ptr(ref _views);
-        for (int i = 0; i < _buffers.Count; i++) buffers[2 + i] = (nint)export.Own((byte*)_buffers[i].Pointer, _buffers[i].Length);
+        for (int i = 0; i < _buffers.Count; i++)
+        {
+            var (pointer, length, shared) = _buffers[i];
+            if (shared is null) buffers[2 + i] = (nint)export.Own((byte*)pointer, length);
+            else
+            {
+                // The batch's buffer holds the block from here on: this builder's reference let go.
+                buffers[2 + i] = shared.Share(export, length);
+                shared.Release();
+            }
+        }
         _buffers.Clear();
         _dataIndex = -1;
         var a = export.NewArray(Length, nulls, buffers, []);
@@ -556,9 +585,10 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     {
         _views.Free();
         _data.Free();
-        foreach (var (pointer, _) in _buffers)
+        foreach (var (pointer, _, shared) in _buffers)
         {
-            Buffers.NativeMemoryPool.Free((void*)pointer);
+            if (shared is null) Buffers.NativeMemoryPool.Free((void*)pointer);
+            else shared.Release();
         }
         _buffers.Clear();
         _dataIndex = -1;
