@@ -97,6 +97,9 @@ internal sealed class OrcSeekIndex : IDisposable
     /// </summary>
     public static int SlackChunks(int blockSize) => 2 + (512 * 8 - 1) / blockSize;
 
+    /// <summary>The stored bytes of <see cref="SlackChunks"/> chunks of <paramref name="blockSize"/>, each with its header.</summary>
+    public static long SlackBytes(int blockSize) => SlackChunks(blockSize) * (3L + blockSize);
+
     /// <summary>
     /// The chunks after the next row group's that a run of values starting in it may reach, of a writer that fills
     /// them (<see cref="RunBytes"/> over blocks of <paramref name="blockSize"/>).
@@ -143,7 +146,7 @@ internal sealed class OrcSeekIndex : IDisposable
     public static long End(OrcSeekMode mode, bool compressed, bool fullChunks, int blockSize, long length, OrcSeekPosition next, ReadOnlySpan<long> later, int stride)
     {
         if (!compressed) return Math.Min(length, mode == OrcSeekMode.Bytes ? next.Chunk : next.Chunk + RunBytes);
-        if (!fullChunks) return Math.Min(length, next.Chunk + SlackChunks(blockSize) * (3L + blockSize));
+        if (!fullChunks) return Math.Min(length, next.Chunk + SlackBytes(blockSize));
         long chunks = mode == OrcSeekMode.Bytes ? (next.Offset == 0 ? 0 : 1) : (next.Offset + (long)RunBytes + blockSize - 1) / blockSize;
         if (chunks == 0) return Math.Min(length, next.Chunk);
         long seen = next.Chunk;

@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files.IO;
@@ -171,8 +172,64 @@ internal sealed class OrcStripe : IDisposable
     /// <summary>The byte of the file a stream starts at (none: -1).</summary>
     public long Start(int column, OrcStreamKind kind) => _streams.TryGetValue((column, kind), out var where) ? where.Start : -1;
 
-    /// <summary>The positions of the row groups the stripe decodes from (null: decoded front to back).</summary>
-    public OrcSeekIndex? Seek { get; }
+    /// <summary>
+    /// The positions of the row groups the stripe decodes from: as <see cref="Runs"/>, or, without runs, in slices of
+    /// its groups side by side (null: decoded front to back, whole).
+    /// </summary>
+    public OrcSeekIndex? Seek { get; private set; }
+
+    /// <summary>Whether the stripe, read to decode in slices, is decoded whole: its groups' positions doubtful or not read (for tests).</summary>
+    public bool NotSliced { get; set; }
+
+    /// <summary>Gives a stripe read whole (its streams' pieces) the positions it decodes slices from (owned from then on).</summary>
+    public void Position(OrcSeekIndex seek)
+    {
+        if (Seek is not null || Runs is not null) throw new InvalidOperationException($"ORC stripe {Index} has its positions already.");
+        Seek = seek;
+    }
+
+    private readonly object _lock = new();
+    private Dictionary<int, SharedDictionary>? _dictionaries; // under _lock
+
+    /// <summary>
+    /// The dictionary of string <paramref name="column"/>, laid out once for every decode of the stripe (its runs, and
+    /// its slices side by side) by the first to ask (<paramref name="load"/> with <paramref name="state"/>): the others
+    /// wait for that load, which a running thread does; its failure reaches each of them. Valid until the stripe is
+    /// disposed, after its decodes.
+    /// </summary>
+    public OrcDictionary Dictionary<TState>(int column, TState state, Func<TState, OrcDictionary> load)
+    {
+        SharedDictionary shared;
+        lock (_lock)
+        {
+            _dictionaries ??= [];
+            if (!_dictionaries.TryGetValue(column, out shared!)) _dictionaries[column] = shared = new SharedDictionary();
+        }
+        lock (shared.Gate)
+        {
+            if (shared.Entries is null && shared.Failure is null)
+            {
+                try
+                {
+                    shared.Entries = load(state);
+                }
+                catch (Exception e)
+                {
+                    shared.Failure = ExceptionDispatchInfo.Capture(e);
+                }
+            }
+            shared.Failure?.Throw();
+            return shared.Entries!;
+        }
+    }
+
+    /// <summary>A dictionary of the stripe, loaded or failed under <see cref="Gate"/>.</summary>
+    private sealed class SharedDictionary
+    {
+        public readonly object Gate = new();
+        public OrcDictionary? Entries;
+        public ExceptionDispatchInfo? Failure;
+    }
 
     /// <summary>The runs of row groups decoded, each from its first group's positions (null: the stripe front to back).</summary>
     public OrcRun[]? Runs { get; }
@@ -238,6 +295,14 @@ internal sealed class OrcStripe : IDisposable
 
     public void Dispose()
     {
+        lock (_lock)
+        {
+            if (_dictionaries is not null)
+            {
+                foreach (SharedDictionary shared in _dictionaries.Values) shared.Entries?.Dispose();
+                _dictionaries = null;
+            }
+        }
         _bytes?.Release();
         _reads?.Dispose();
         Seek?.Dispose();

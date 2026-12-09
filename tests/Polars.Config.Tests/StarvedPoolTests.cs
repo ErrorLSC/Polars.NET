@@ -41,7 +41,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "ipc reader", "csv reader", "csv reader, UTF-16 stream", "json reader", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
         "orc reader, source not local", "parquet reader, source not local", "parquet reader, nested pages counted",
         "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
-        "avro dataset reader", "orc dataset reader", "orc dataset reader, one thread", "parquet dataset united", "csv dataset united", "json dataset united", "ipc dataset united", "avro dataset united",
+        "avro dataset reader", "orc dataset reader", "orc dataset reader, a stripe in slices", "orc dataset reader, one thread", "parquet dataset united", "csv dataset united", "json dataset united", "ipc dataset united", "avro dataset united",
         "orc dataset united", "dataset readers, one request at a time", "iceberg read", "iceberg delete merge-on-read", "iceberg delete copy-on-write", "iceberg merge",
         "iceberg publish (a copy)",
         "csv writer", "json writer", "csv dataset writer", "json dataset writer", "ipc writer",
@@ -568,6 +568,17 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     using var reader = dataset.OpenReader(new OrcReadOptions { MaxDegreeOfParallelism = 4 });
                     Assert.Equal(7500, Count(reader.ReadBatches()));
                     Assert.Equal(75, reader.StripesSideBySide);
+                };
+            }
+            case "orc dataset reader, a stripe in slices": // one stripe of 130 row groups, decoded in 5 slices side by side
+            {
+                Written("big.orc", BigOrc);
+                return () =>
+                {
+                    using var dataset = OrcDataset.Open(At("big.orc"));
+                    using var reader = dataset.OpenReader(new OrcReadOptions { MaxDegreeOfParallelism = 4 });
+                    Assert.Equal(1_300_000, Count(reader.ReadBatches()));
+                    Assert.Equal((1, 5L), reader.Sliced);
                 };
             }
             case "orc dataset reader, one thread":

@@ -13,8 +13,10 @@ namespace Kaminari.Seseragi.Files.Orc;
 
 /// <summary>
 /// Reads a dataset's files in order, each as <see cref="OrcReader"/> reads a file, into batches of one schema (a batch
-/// per stripe: batches never span files): the stripes of several files read and decoded side by side ahead of the
-/// consumer (<see cref="OrcReadOptions.MaxDegreeOfParallelism"/> threads; -1: one per processor), files opened ahead
+/// per stripe; read on several threads, a stripe of many rows whose row index positions its row groups decodes in
+/// slices of whole groups side by side, of 262,144 rows at most, a batch each; batches never span files): the stripes
+/// of several files read and decoded side by side ahead of the consumer
+/// (<see cref="OrcReadOptions.MaxDegreeOfParallelism"/> threads; -1: one per processor), files opened ahead
 /// (<see cref="DatasetOptions.MaxFilesInFlight"/>), requests to a remote store bounded apart
 /// (<see cref="DatasetOptions.MaxRequestsInFlight"/>, those of the files read first let in first).
 /// </summary>
@@ -111,6 +113,17 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
 
     private int _stripesReadAgain;
 
+    /// <summary>The stripes of the last read decoded in slices side by side, and the slices (for tests).</summary>
+    internal (int Stripes, long Slices) Sliced => (Volatile.Read(ref _stripesSliced), Interlocked.Read(ref _slicesDecoded));
+
+    private int _stripesSliced;
+    private long _slicesDecoded;
+
+    /// <summary>The stripes of the last read of slices enough decoded whole, their groups' positions doubtful or not read (for tests).</summary>
+    internal int StripesNotSliced => Volatile.Read(ref _stripesNotSliced);
+
+    private int _stripesNotSliced;
+
     /// <summary>The most decodes running at once in the last read (stripes decoding their columns in turn, or columns side by side; for tests).</summary>
     internal int PeakDecoding { get; private set; }
 
@@ -177,6 +190,9 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
         Interlocked.Exchange(ref _rowsInGroupsRuledOut, 0);
         Volatile.Write(ref _stripesSideBySide, 0);
         Volatile.Write(ref _stripesReadAgain, 0);
+        Volatile.Write(ref _stripesSliced, 0);
+        Interlocked.Exchange(ref _slicesDecoded, 0);
+        Volatile.Write(ref _stripesNotSliced, 0);
         RequestGate? gate = DatasetLimits.RequestsInFlight(_dataset.Options, Remote) is int requests ? new RequestGate(requests) : null;
         int ahead = DatasetLimits.UnitsAhead(_parallelism, Remote);
         var threads = new DecodeThreads(_parallelism);
@@ -321,6 +337,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
                     PruneRowGroups = _options.PruneRowGroups,
                     SeekRowGroups = _options.SeekRowGroups,
                     FetchGap = _options.FetchGap,
+                    SliceRows = _options.SliceRows,
                     KeepGroups = _options.KeepGroups,
                 });
             }
@@ -346,7 +363,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// What a unit (a stripe) gives the consumer: its batch (the dataset's, not yet numbered across the files), the rows
+    /// What a unit (a stripe) gives the consumer: its batches (the dataset's, not yet numbered across the files), the rows
     /// of its file, or its failure (delivered when the consumer reaches it).
     /// </summary>
     private sealed class Output(int file, FilePlan? plan, List<RecordBatch?> batches, long fileRows, Exception? failure = null) : IDisposable
@@ -492,30 +509,44 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
 
         public bool Keeps(Output output) => false;
 
-        /// <summary>Reads and decodes a stripe into the dataset's batch; its errors name the file (and come as the unit's failure).</summary>
+        /// <summary>Reads and decodes a stripe into the dataset's batches; its errors name the file (and come as the unit's failure).</summary>
         private async ValueTask<Output> ReadAsync(FileSlot slot, int unit, bool async, CancellationToken token)
         {
             FilePlan plan = slot.Plan!;
             string path = owner.PathOf(slot.Index);
             List<RecordBatch?> batches = [];
             OrcDecoding? decoding = null;
+            RecordBatch?[]? sliced = null;
             try
             {
-                // Each request of the stripe holds a place of the gate while it runs (its parts side by side).
-                OrcStripe stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token, gate: gate, order: slot.Index)).ConfigureAwait(false);
+                // Each request of the stripe holds a place of the gate while it runs (its parts side by side). With threads
+                // to share, a stripe of many rows decodes in slices side by side (its row index read with its streams).
+                bool parallel = threads.Threads > 1;
+                OrcStripe stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token, gate: gate, order: slot.Index, slices: parallel))
+                    .ConfigureAwait(false);
                 Interlocked.Increment(ref owner._stripesRead);
                 if (stripe.Groups is { } groups) Interlocked.Add(ref owner._rowsInGroupsRuledOut, stripe.Rows - groups.RowCount);
-                RecordBatch? delivered;
+                if (stripe.NotSliced) Interlocked.Increment(ref owner._stripesNotSliced);
+                RecordBatch? delivered = null;
                 decoding = plan.Rent();
                 // With threads to share, every stripe's columns side by side, stripes side by side too. Measured (stripes of
                 // 0.09 to 64 MB, 4 to 16 threads, the cores used equal): never slower than one column after another, 3–17%
-                // faster on 8 and 16 threads, 2–3.5 times on a file of fewer stripes than threads.
+                // faster on 8 and 16 threads, 2–3.5 times on a file of fewer stripes than threads. Stripes of many rows in
+                // slices, against whole (ORC Java's 1.4 million rows a stripe, as Iceberg reads them): 4 threads 0.61, 8
+                // threads 0.73, 16 threads 0.85, one thread 1.00; a dataset of three such files 0.67 and 0.90; stripes of
+                // 625,000 small rows on 16 threads 1.05.
                 bool again = false;
                 using (stripe)
                 {
                     try
                     {
-                        delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel: threads.Threads > 1, ref owner._stripesSideBySide);
+                        if (plan.Reader.Slices(stripe) is { } slices)
+                        {
+                            sliced = plan.Reader.DeliverSlices(stripe, slices, decoding, threads, ref owner._stripesSideBySide);
+                            Interlocked.Increment(ref owner._stripesSliced);
+                            Interlocked.Add(ref owner._slicesDecoded, slices.Length);
+                        }
+                        else delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel, ref owner._stripesSideBySide);
                     }
                     catch (Exception e) when (OrcReader.ReadsAgainWhole(stripe, e))
                     {
@@ -529,16 +560,27 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
                 {
                     Interlocked.Increment(ref owner._stripesReadAgain);
                     stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token, fromPositions: false, gate, slot.Index)).ConfigureAwait(false);
-                    using (stripe) delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel: threads.Threads > 1, ref owner._stripesSideBySide);
+                    using (stripe) delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel, ref owner._stripesSideBySide);
                 }
                 plan.Return(decoding);
                 decoding = null;
-                if (delivered is not null && owner._shape.Convert(delivered, plan.Converted, plan.FilterAfter, slot.Index) is { } converted) batches.Add(converted);
+                // Converted once decoded (a conversion's failure is not the decode's: never read again).
+                if (sliced is not null)
+                {
+                    for (int i = 0; i < sliced.Length; i++)
+                    {
+                        RecordBatch? slice = sliced[i];
+                        sliced[i] = null;
+                        if (slice is not null && owner._shape.Convert(slice, plan.Converted, plan.FilterAfter, slot.Index) is { } converted) batches.Add(converted);
+                    }
+                }
+                else if (delivered is not null && owner._shape.Convert(delivered, plan.Converted, plan.FilterAfter, slot.Index) is { } converted) batches.Add(converted);
                 return new Output(slot.Index, plan, batches, slot.Rows);
             }
             catch (Exception e)
             {
                 decoding?.Dispose(); // its scratch may be half written
+                if (sliced is not null) foreach (RecordBatch? slice in sliced) slice?.Dispose();
                 foreach (RecordBatch? batch in batches) batch?.Dispose();
                 Exception named = e is OrcFormatException f ? OrcDataset.InFile(path, f) : e;
                 return new Output(slot.Index, plan, [], slot.Rows, named);

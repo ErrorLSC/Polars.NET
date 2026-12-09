@@ -93,6 +93,13 @@ public sealed record OrcReadOptions
     internal long FetchGap { get; init; } = IO.CoalescedReads.Gap;
 
     /// <summary>
+    /// The rows of a slice at most (whole row groups; at least one): a stripe a dataset reads on several threads, of two
+    /// slices or more, whose row index positions its groups, decodes its columns in slices side by side, a batch each
+    /// (0: stripes decoded whole; tests, and compared against).
+    /// </summary>
+    internal long SliceRows { get; init; } = 262_144;
+
+    /// <summary>
     /// Tests: the row groups of a stripe to keep (by stripe and number of groups; false: ruled out), in place of those
     /// a filter's row index leaves (no filter needed).
     /// </summary>
