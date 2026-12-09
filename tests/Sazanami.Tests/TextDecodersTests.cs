@@ -224,7 +224,7 @@ public class TextDecodersTests
         Assert.Equal(1, c);
     }
 
-    /// <summary>UTF-16 both ways: surrogate pairs (also across the decoder's internal chunks), lone surrogates, an odd last byte.</summary>
+    /// <summary>UTF-16 both ways: surrogate pairs after ASCII runs of every length class (8-unit vectors, the long-run handoff), lone surrogates, an odd last byte.</summary>
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

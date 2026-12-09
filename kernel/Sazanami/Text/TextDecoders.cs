@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Unicode;
@@ -194,53 +193,21 @@ internal sealed class Utf16TextDecoder(bool bigEndian, bool replace) : TextDecod
 
     public override OperationStatus Decode(ReadOnlySpan<byte> source, Span<byte> destination, bool final, out int consumed, out int written)
     {
-        consumed = 0;
-        written = 0;
-        if (BigEndian == !BitConverter.IsLittleEndian)
-        {
-            // The machine's own order: the code units read in place.
-            int even = source.Length & ~1;
-            ReadOnlySpan<char> units = MemoryMarshal.Cast<byte, char>(source[..even]);
-            bool whole = even == source.Length;
-            // A last odd byte cannot complete a pair: the code units end the text when it is final.
-            OperationStatus inPlace = Utf8.FromUtf16(units, destination, out int read, out written, replaceInvalidSequences: Replace, isFinalBlock: final);
-            consumed = read * 2;
-            if (inPlace != OperationStatus.Done || whole) return inPlace;
-            // One byte left: half a code unit.
-            if (!final) return OperationStatus.NeedMoreData;
-            if (!Replace) return OperationStatus.InvalidData;
-            if (destination.Length - written < 3) return OperationStatus.DestinationTooSmall;
-            ReplacementUtf8.CopyTo(destination[written..]);
-            written += 3;
-            consumed++;
-            return OperationStatus.Done;
-        }
-        Span<char> chunk = stackalloc char[1024];
-        while (true)
-        {
-            int units = Math.Min(chunk.Length, (source.Length - consumed) / 2);
-            ReadOnlySpan<byte> bytes = source.Slice(consumed, units * 2);
-            Span<char> chars = chunk[..units];
-            if (BigEndian) BinaryPrimitives.ReverseEndianness(MemoryMarshal.Cast<byte, ushort>(bytes), MemoryMarshal.Cast<char, ushort>(chars));
-            else MemoryMarshal.Cast<byte, char>(bytes).CopyTo(chars);
-            bool last = consumed + units * 2 >= source.Length - 1; // the whole source but an odd byte
-            OperationStatus status = Utf8.FromUtf16(chars, destination[written..], out int read, out int wrote,
-                replaceInvalidSequences: Replace, isFinalBlock: last && final);
-            consumed += read * 2;
-            written += wrote;
-            // A chunk ending in a high surrogate leaves it to the next chunk.
-            if (!last && status is OperationStatus.Done or OperationStatus.NeedMoreData) continue;
-            if (status != OperationStatus.Done) return status;
-            if (consumed == source.Length) return OperationStatus.Done;
-            // One byte left: half a code unit.
-            if (!final) return OperationStatus.NeedMoreData;
-            if (!Replace) return OperationStatus.InvalidData;
-            if (destination.Length - written < 3) return OperationStatus.DestinationTooSmall;
-            ReplacementUtf8.CopyTo(destination[written..]);
-            written += 3;
-            consumed++;
-            return OperationStatus.Done;
-        }
+        // The code units read in place, in either byte order; a last odd byte cannot complete a pair, so the units end
+        // the text when it is final.
+        int even = source.Length & ~1;
+        OperationStatus status = Utf16Utf8.Transcode(MemoryMarshal.Cast<byte, ushort>(source[..even]), BigEndian == BitConverter.IsLittleEndian, destination,
+            Replace, final, out int read, out written);
+        consumed = read * 2;
+        if (status != OperationStatus.Done || even == source.Length) return status;
+        // One byte left: half a code unit.
+        if (!final) return OperationStatus.NeedMoreData;
+        if (!Replace) return OperationStatus.InvalidData;
+        if (destination.Length - written < 3) return OperationStatus.DestinationTooSmall;
+        ReplacementUtf8.CopyTo(destination[written..]);
+        written += 3;
+        consumed++;
+        return OperationStatus.Done;
     }
 }
 
