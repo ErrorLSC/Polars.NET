@@ -1,0 +1,18 @@
+# Kaminari.Sazanami.Identifiers
+
+Identifiers made by the kernel. Look here before generating a time-ordered UUID of your own.
+
+## Which one to use
+
+| You need | Use |
+|---|---|
+| A UUID version 7 (RFC 9562 §5.7) for now | `Uuid7.New()` |
+| A UUID version 7 for a given time | `Uuid7.At(time)` |
+
+## Uuid7
+
+* The first 48 bits are the Unix time in milliseconds, big-endian; the rest are random bits (`RandomNumberGenerator`),
+  with the version and variant set.
+* The `Guid` is built from the bytes in big-endian order, so its text form shows the time first.
+* A time before the Unix epoch is an `ArgumentOutOfRangeException`.
+* It stands in for `Guid.CreateVersion7`, which the libraries' .NET 8 target does not have.

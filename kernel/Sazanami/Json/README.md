@@ -1,0 +1,66 @@
+# Kaminari.Sazanami.Json
+
+JSON as the readers and the lakehouse clients read it: a token reader over UTF-8 held whole in a span, objects read by
+field name without copying, where a top-level array can be cut for parallel reads, and the unescaping of strings. A
+few helpers serve the public API's JSON entry points (normalizing documents, writing dictionaries). Look here before
+writing a JSON tokenizer, a field-by-field document reader or a string unescaper of your own.
+
+## Which one to use
+
+| You need | Use |
+|---|---|
+| The tokens of UTF-8 JSON in one span, as `Utf8JsonReader` gives them (newline-delimited records, or one value) | `JsonTokenReader` (`Lines`, `Value`, `NextRecord`, `Read`, `Skip`, `TryGetInt64` / `TryGetDouble`, `CopyString`, `GetString`) |
+| A document's fields read by name (table metadata, catalog responses), nothing copied | `JsonFields` (`Names`, `Root`, `Collect`, `Items`, `Members`, `String`, `Utf8`, `Int64`, `Int32`, `Double`, `Boolean`, `Text`) over `JsonSlot`s |
+| Where a document of one top-level array can be cut between elements, in order or in parallel | `JsonArrayScanner` (`Scan`, `Summarize`, `Resume`, `EscapedAfter`) |
+| Where a run of plain string bytes stops; a string's content unescaped into UTF-8 | `JsonStrings` (`Stop`, `StopNarrow`, `Unescape`) |
+| A read failure at a byte offset | `JsonSyntaxException` (`Position`) |
+| A .NET value (scalars, dates, `Guid`, `byte[]`, `JsonElement`, dictionaries, sequences) as JSON text | `JsonValueEncoder.Encode` |
+| A `JsonElement` as .NET objects (`Dictionary<string, object?>`, `List<object?>`, `long`, `double`, `string`, `bool`) | `JsonNormalizeHelper.ConvertJsonElement` / `ConvertJsonElementToDict` |
+| Nested dictionaries flattened into one level of joined keys, to a maximum depth | `JsonNormalizeHelper.SimpleJsonNormalize` |
+| A dictionary written as a JSON object of strings (null values as `null`) | `JsonDictionaryWriter.SerializeDictionary` |
+
+`JsonValueEncoder` writes JSON-shaped values with `Utf8JsonWriter`, matching `JsonSerializer.Serialize(object)` with
+default options; only other objects (POCOs, enums, `TimeSpan`) fall back to reflection-based `JsonSerializer`, which is
+why it carries `RequiresUnreferencedCode` / `RequiresDynamicCode`. Kernel code writes JSON with `Utf8JsonWriter`.
+
+## JsonTokenReader
+
+A `ref struct` with `Utf8JsonReader`'s surface and meaning (the same tokens, positions, values and refusals, under its
+default options) for the parts a reader of records uses, made for whole inputs: one pass, no segments, no options.
+
+* **Two framings:** `JsonTokenReader.Lines(bytes)` reads newline-delimited records, one value per line (`NextRecord`
+  moves to the next, passing blank lines; a newline inside a value, or anything after it on its line, is an error);
+  `JsonTokenReader.Value(bytes)` reads the one value at the start and nothing after it.
+* **Strict grammar:** strict numbers and literals, escapes, no control bytes in strings, no comments or trailing
+  commas, nesting at most `MaxDepth` (512). UTF-8 is checked inside strings that hold non-ASCII bytes.
+* **Failures** are `JsonSyntaxException`s at a byte offset (`Position`); in `Lines`, `Line` gives the line.
+* **Strings:** `ValueSpan` is a string's content as written; when `ValueIsEscaped`, `CopyString` (into a span at least
+  as long) or `GetString` unescapes it. An escaped surrogate without its pair is refused when the string is
+  unescaped, as `Utf8JsonReader` does.
+
+## JsonFields
+
+For documents read field by field. `JsonFields.Names("a", "b")` makes the UTF-8 names to look up; `Collect` finds
+the fields asked for in one pass into `JsonSlot`s (type, start, length, escaped) of the source text, nothing copied;
+the typed readers then read a slot.
+
+* A field named twice keeps its last value, as a JSON document reader does.
+* A slot of a field not there is `default` (`IsPresent` false); `HasValue` is also false for JSON `null`. The typed
+  readers return null (`Utf8`: empty) for both.
+* A value of the wrong type throws `FormatException` naming `what` (the caller's description of the field).
+* Nested objects and arrays are slots too: `Collect(source, slot, ...)`, `Items` and `Members` take them apart the
+  same way.
+
+## JsonArrayScanner
+
+Finds the commas between the elements of one top-level array, reading the bytes once in order (the state carries over
+between pieces): strings and their escapes passed over, brackets and braces counted. It does not validate: a document
+that is not an array, or breaks the structure, gives no cuts past that point and is left whole to a real parser,
+which reports its errors.
+
+* **In order:** `Scan(data, ref position, cutFrom, final, fileStart, ref elements)` returns the next cut at or after
+  `cutFrom`, or -1; unless `final`, the last bytes too few for a vector block are left for the next call. `InArray`
+  and `Done` tell the state.
+* **In parallel:** `Summarize` tells, for a piece and either starting state, whether its unescaped quotes are odd and
+  how its depth changes; taken in order, the summaries give the state at each piece's start (`EscapedAfter` for an
+  escape across the boundary), from which `Resume` scans to the piece's first cut.
