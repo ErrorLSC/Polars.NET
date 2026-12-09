@@ -503,6 +503,30 @@ public class JsonWriterTests
         var e = Assert.Throws<JsonFormatException>(() => JsonReader.Parse("{\"s\":\"" + '\uD800' + "\"}"));
         Assert.Contains("unpaired surrogate at character 6", e.Message);
     }
+
+    /// <summary>Long text, encoded in pieces side by side: read as its UTF-8 bytes are; an unpaired surrogate refused at its character.</summary>
+    [Fact]
+    public void LongText_ReadsAsItsUtf8()
+    {
+        var text = new StringBuilder();
+        for (int i = 0; text.Length < 2_500_000; i++) text.Append("{\"a\":").Append(i).Append(",\"s\":\"東京😀").Append(i % 10).Append("\"}\n");
+        string json = text.ToString();
+        var options = new JsonReadOptions { MaxDegreeOfParallelism = 4 };
+        using (var fromText = JsonReader.Parse(json, options))
+        using (var fromBytes = JsonReader.Open(Encoding.UTF8.GetBytes(json).AsMemory(), options))
+            Assert.Equal(Rows(fromBytes), Rows(fromText));
+        int at = json.IndexOf('東', json.Length / 2);
+        var e = Assert.Throws<JsonFormatException>(() => JsonReader.Parse(json[..at] + '\uD800' + json[(at + 1)..], options));
+        Assert.Equal($"The text holds an unpaired surrogate at character {at}.", e.Message);
+
+        static List<string> Rows(JsonReader reader)
+        {
+            List<RecordBatch> batches = [.. reader.ReadBatches()];
+            List<string> rows = ArrowRender.Rows(batches);
+            batches.ForEach(b => b.Dispose());
+            return rows;
+        }
+    }
 }
 
 /// <summary><see cref="JsonWriter{T}"/>: rows of records written as their fields, nested records as objects.</summary>

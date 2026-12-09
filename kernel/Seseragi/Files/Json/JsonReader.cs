@@ -10,6 +10,7 @@ using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Json;
+using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Json.Reading;
 
@@ -82,21 +83,17 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
         OpenSourceAsync(new MemoryRandomAccess(bytes), null, options ?? new JsonReadOptions(), mappable: false, useAsync: false, default).GetAwaiter().GetResult();
 
     /// <summary>
-    /// Opens JSON text (a string): it is encoded to UTF-8 once, into native memory the reader keeps. Unpaired
-    /// surrogates are refused (<see cref="JsonFormatException"/>).
+    /// Opens JSON text (a string): it is encoded to UTF-8 once (long text in pieces side by side, on the threads the
+    /// options allow), into native memory the reader keeps. Unpaired surrogates are refused (<see cref="JsonFormatException"/>).
     /// </summary>
     public static JsonReader Parse(ReadOnlySpan<char> json, JsonReadOptions? options = null)
     {
-        int length = System.Text.Encoding.UTF8.GetByteCount(json);
-        var buffer = new NativeByteBuffer(Math.Max(1, length), pooled: true);
-        if (System.Text.Unicode.Utf8.FromUtf16(json, buffer.Span, out int read, out int written, replaceInvalidSequences: false) != System.Buffers.OperationStatus.Done)
-        {
-            buffer.Release();
-            throw new JsonFormatException($"The text holds an unpaired surrogate at character {read}.");
-        }
+        options ??= new JsonReadOptions();
+        if (!Utf16Utf8.TryToUtf8(json, options.MaxDegreeOfParallelism, out var buffer, out int length, out int invalid))
+            throw new JsonFormatException($"The text holds an unpaired surrogate at character {invalid}.");
         // The reader owns the bytes from here (released with it, or when opening fails).
-        var source = new MemoryRandomAccess(buffer.Memory[..written]);
-        return OpenSourceAsync(source, new Releaser(buffer), options ?? new JsonReadOptions(), mappable: false, useAsync: false, default).GetAwaiter().GetResult();
+        var source = new MemoryRandomAccess(buffer.Memory[..length]);
+        return OpenSourceAsync(source, new Releaser(buffer), options, mappable: false, useAsync: false, default).GetAwaiter().GetResult();
     }
 
     /// <summary>Reads the records of the file at <paramref name="path"/> as rows of <typeparamref name="T"/> (see <see cref="JsonReader{T}"/>).</summary>

@@ -10,7 +10,7 @@ a decoder or a record splitter of your own.
 |---|---|
 | The encoding of a code page, a name or a byte order mark; the decoder that reads it into UTF-8 | `TextEncodings` (`Resolve`, `DetectBom`, `TryChoose`, `Decoder`) |
 | Bytes of an encoding decoded into UTF-8 | `TextDecoder`: `Utf8TextDecoder`, `Utf16TextDecoder`, `LegacyText` (table code pages), `SequentialTextDecoder` (any other) |
-| UTF-16 code units (either byte order) into UTF-8, fast outside ASCII | `Utf16Utf8` (`Utf8.FromUtf16`'s results exactly) |
+| UTF-16 code units (either byte order) into UTF-8, fast outside ASCII; a string into UTF-8 in native memory, long ones in pieces side by side | `Utf16Utf8` (`Transcode`: `Utf8.FromUtf16`'s results exactly; `TryToUtf8`) |
 | UTF-8 encoded into another encoding | `TextEncoder`: `Utf16TextEncoder`, `TableTextEncoder`, `NetTextEncoder` |
 | A stream of any encoding read as UTF-8 | `TextDecodingStream` (in order) / `ParallelTextDecodingStream` (blocks side by side, or a whole input at once with `DecodeAll`) |
 | Where CSV records start, to cut an input into units read side by side | `QuoteSegments` (`Cut`, `CommentCut`, `InOrder`, `Scan`, `LastRecordStart`) / `LazyCut<T>` (found as units are asked for), with `RecordRules` |

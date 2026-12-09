@@ -38,7 +38,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     [
         "nothing queued (control)", "iceberg append", "iceberg append partitioned", "iceberg append orc", "delta append", "delta read from a checkpoint",
         "parquet writer, caller's batches", "parquet dataset writer partitioned", "ipc dataset writer", "avro dataset writer",
-        "ipc reader", "csv reader", "csv reader, UTF-16 stream", "json reader", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
+        "ipc reader", "csv reader", "csv reader, UTF-16 stream", "json reader", "csv parse, long text", "json parse, long text", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
         "orc reader, source not local", "parquet reader, source not local", "parquet reader, nested pages counted",
         "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
         "avro dataset reader", "orc dataset reader", "orc dataset reader, a stripe in slices", "orc dataset reader, one thread", "parquet dataset united", "csv dataset united", "json dataset united", "ipc dataset united", "avro dataset united",
@@ -536,6 +536,19 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "json reader":
                 Written("w.json", path => { using var writer = JsonWriter<Row>.Create(path); writer.WriteRows(Make(Rows)); writer.Complete(); });
                 return () => { using JsonReader reader = JsonReader.Open(At("w.json")); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "csv parse, long text" or "json parse, long text":
+            {
+                // Text encoded into UTF-8 in pieces side by side (WorkGroup.For): the caller runs the pieces no helper took.
+                bool csv = call.StartsWith("csv");
+                var text = new System.Text.StringBuilder(csv ? "id,name\n" : "");
+                int lines = 0;
+                for (; text.Length < 2_500_000; lines++)
+                    text.Append(csv ? $"{lines},東京{lines % 10}\n" : $"{{\"id\":{lines},\"name\":\"東京{lines % 10}\"}}\n");
+                string parsed = text.ToString();
+                return csv
+                    ? () => { using CsvReader reader = CsvReader.Parse(parsed); Assert.Equal(lines, Count(reader.ReadBatches())); }
+                    : () => { using JsonReader reader = JsonReader.Parse(parsed); Assert.Equal(lines, Count(reader.ReadBatches())); };
+            }
             case "parquet dataset reader":
                 using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };

@@ -109,21 +109,17 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
         OpenSourceAsync(new MemoryRandomAccess(bytes), null, options ?? new CsvReadOptions(), mappable: false, useAsync: false, default).GetAwaiter().GetResult();
 
     /// <summary>
-    /// Opens text (a string): it is encoded to UTF-8 once, into native memory the reader keeps. Unpaired surrogates are
-    /// refused (<see cref="CsvFormatException"/>).
+    /// Opens text (a string): it is encoded to UTF-8 once (long text in pieces side by side, on the threads the options
+    /// allow), into native memory the reader keeps. Unpaired surrogates are refused (<see cref="CsvFormatException"/>).
     /// </summary>
     public static CsvReader Parse(ReadOnlySpan<char> text, CsvReadOptions? options = null)
     {
-        int length = Encoding.UTF8.GetByteCount(text);
-        var buffer = new NativeByteBuffer(Math.Max(1, length), pooled: true);
-        if (System.Text.Unicode.Utf8.FromUtf16(text, buffer.Span, out int read, out int written, replaceInvalidSequences: false) != System.Buffers.OperationStatus.Done)
-        {
-            buffer.Release();
-            throw new CsvFormatException($"The text holds an unpaired surrogate at character {read}.");
-        }
-        var source = new MemoryRandomAccess(buffer.Memory[..written]);
+        options ??= new CsvReadOptions();
+        if (!Utf16Utf8.TryToUtf8(text, options.MaxDegreeOfParallelism, out var buffer, out int length, out int invalid))
+            throw new CsvFormatException($"The text holds an unpaired surrogate at character {invalid}.");
+        var source = new MemoryRandomAccess(buffer.Memory[..length]);
         // The text is UTF-8 now, whatever encoding the options name.
-        CsvReadOptions utf8 = (options ?? new CsvReadOptions()) with { Encoding = null, InvalidText = CsvInvalidText.Error };
+        CsvReadOptions utf8 = options with { Encoding = null, InvalidText = CsvInvalidText.Error };
         return OpenSourceAsync(source, new Releaser(buffer), utf8, mappable: false, useAsync: false, default).GetAwaiter().GetResult();
     }
 

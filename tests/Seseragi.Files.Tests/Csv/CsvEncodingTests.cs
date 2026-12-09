@@ -235,6 +235,28 @@ public class CsvEncodingTests
         batches.ForEach(b => b.Dispose());
     }
 
+    /// <summary>
+    /// Long text, encoded in pieces side by side: read as its UTF-8 bytes are; an unpaired surrogate refused at its
+    /// character.
+    /// </summary>
+    [Fact]
+    public void LongParsedText_ReadsAsItsUtf8()
+    {
+        var text = new StringBuilder("id,name\n");
+        for (int i = 0; text.Length < 2_500_000; i++) text.Append(i).Append(",東京😀").Append(i % 10).Append('\n');
+        string csv = text.ToString();
+        var options = new CsvReadOptions { MaxDegreeOfParallelism = 4 };
+        using (CsvReader reader = CsvReader.Parse(csv, options))
+        {
+            var batches = reader.ReadBatches().ToList();
+            Assert.Equal(Utf8(csv, options), CsvBehaviourTests.Render(reader.Schema, batches));
+            batches.ForEach(b => b.Dispose());
+        }
+        int at = csv.IndexOf(',', csv.Length / 2);
+        var e = Assert.Throws<CsvFormatException>(() => CsvReader.Parse(csv[..at] + '\uDC00' + csv[(at + 1)..], options));
+        Assert.Equal($"The text holds an unpaired surrogate at character {at}.", e.Message);
+    }
+
     [Fact]
     public void ValuesInACodePage_ErrorsShowTheirText()
     {

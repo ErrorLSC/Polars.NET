@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Text;
 using System.Text.Unicode;
 using Kaminari.Sazanami.Text;
 
@@ -113,6 +114,85 @@ public class Utf16Utf8Tests
                 char[] text = [.. new string('a', lead), .. new string('\uD83D', run), '\uDE00'];
                 EveryWay(text, 3 * text.Length + 8);
                 EveryWay([.. text, .. "語z"], 3 * text.Length + 16);
+            }
+    }
+
+    // TryToUtf8 against Encoding.UTF8 (the bytes) and Utf8.FromUtf16 (where it stops at an unpaired surrogate).
+    private static void ToUtf8(string text, int threads)
+    {
+        string what = $"{text.Length} units, {threads} threads";
+        OperationStatus expected = Utf8.FromUtf16(text, new byte[3 * text.Length], out int stop, out _, replaceInvalidSequences: false);
+        if (!Utf16Utf8.TryToUtf8(text, threads, out var utf8, out int length, out int invalid))
+        {
+            Assert.True(expected != OperationStatus.Done, $"{what}: refused at {invalid}");
+            Assert.True(invalid == stop, $"{what}: expected the unpaired surrogate at {stop}, got {invalid}");
+            return;
+        }
+        try
+        {
+            Assert.True(expected == OperationStatus.Done, $"{what}: expected the unpaired surrogate at {stop}, got none");
+            byte[] bytes = Encoding.UTF8.GetBytes(text);
+            Assert.True(bytes.AsSpan().SequenceEqual(utf8.Span[..length]),
+                $"{what}: {length} bytes for {bytes.Length}, differ from {bytes.AsSpan().CommonPrefixLength(utf8.Span[..length])}");
+        }
+        finally
+        {
+            utf8.Release();
+        }
+    }
+
+    private static string LongText(Random r, int length)
+    {
+        var text = new StringBuilder(length + 1024);
+        while (text.Length < length) text.Append(RandomText(r).Where(c => !char.IsSurrogate(c)).ToArray()).Append("😀");
+        return text.ToString();
+    }
+
+    /// <summary>
+    /// Long text in pieces side by side: all surrogate pairs (cut points fall inside pairs), mixed text, one thread
+    /// (one piece) and many (pieces of every count up to four a thread).
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(16)]
+    public void ToUtf8_LongText(int threads)
+    {
+        var r = new Random(threads);
+        foreach (int pairs in (int[])[600_000, 1_300_001, 2_100_003])
+        {
+            ToUtf8(string.Concat(Enumerable.Repeat("😀", pairs)), threads);
+            ToUtf8("a" + string.Concat(Enumerable.Repeat("😀", pairs)), threads);
+        }
+        foreach (int length in (int[])[0, 1, 1_048_575, 2_097_152, 4_500_000, 9_000_000]) ToUtf8(LongText(r, length), threads);
+    }
+
+    /// <summary>
+    /// Unpaired surrogates in long text: at its ends and around the cut points between its pieces (about four a thread,
+    /// of at least 2^20 units), alone or before another one (the first is reported).
+    /// </summary>
+    [Theory]
+    [InlineData(2_500_000, 1)]
+    [InlineData(2_500_000, 2)]
+    [InlineData(4_500_000, 3)]
+    [InlineData(6_000_000, 16)]
+    public void ToUtf8_UnpairedSurrogates(int length, int threads)
+    {
+        string text = LongText(new Random(length + threads), length);
+        int pieces = threads > 1 ? Math.Min(4 * threads, text.Length >> 20) : 4;
+        HashSet<int> at = [0, 1, text.Length - 1];
+        for (int i = 1; i < pieces; i++)
+            foreach (int d in (int[])[-2, -1, 0, 1, 2])
+                at.Add((int)((long)text.Length * i / pieces) + d);
+        foreach (int p in at)
+            foreach (char lone in (char[])['\uD800', '\uDC00'])
+            {
+                char[] chars = text.ToCharArray();
+                chars[p] = lone;
+                ToUtf8(new string(chars), threads);
+                if (p + 100_000 < chars.Length) chars[p + 100_000] = '\uDFFF';
+                ToUtf8(new string(chars), threads);
             }
     }
 

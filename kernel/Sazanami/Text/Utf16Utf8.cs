@@ -1,11 +1,14 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Text;
 using System.Text.Unicode;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Sazanami.Text;
 
@@ -80,6 +83,85 @@ internal static unsafe class Utf16Utf8
                     return status;
                 }
             }
+        }
+    }
+
+    // Text is encoded in pieces of at least this many code units side by side (fewer pieces than four a thread otherwise).
+    // Screened 2^18 to 2^21 (Parse of 8 to 64 MiB, 4 and 16 threads): all alike from 64 MiB; at 8 to 32 MiB Japanese gains
+    // most at 2^19 to 2^20, while ASCII (a sixth of the work per unit) lost at 8 MiB on 16 threads below 2^20.
+    private const int MinPiece = 1 << 20;
+
+    /// <summary>
+    /// Encodes <paramref name="text"/> into UTF-8 in native memory: <paramref name="utf8"/> (pooled, the caller releases
+    /// it) holds its <paramref name="length"/> bytes. Long text goes in pieces side by side on up to
+    /// <paramref name="maxDegreeOfParallelism"/> threads, about four a thread, never cut inside a surrogate pair: each
+    /// piece's bytes are counted, then each piece is encoded at its place. False, with nothing kept, when the text holds
+    /// an unpaired surrogate; <paramref name="invalid"/> is then the index of the first one.
+    /// </summary>
+    public static bool TryToUtf8(ReadOnlySpan<char> text, int maxDegreeOfParallelism, [NotNullWhen(true)] out NativeByteBuffer? utf8, out int length, out int invalid)
+    {
+        int pieces = maxDegreeOfParallelism > 1 ? (int)Math.Min(4L * maxDegreeOfParallelism, text.Length / MinPiece) : 1;
+        ReadOnlySpan<ushort> units = MemoryMarshal.Cast<char, ushort>(text);
+        if (pieces <= 1)
+        {
+            var buffer = new NativeByteBuffer(Math.Max(1, Encoding.UTF8.GetByteCount(text)), pooled: true);
+            if (Transcode(units, false, buffer.Span, false, true, out invalid, out length) == OperationStatus.Done)
+            {
+                (utf8, invalid) = (buffer, -1);
+                return true;
+            }
+            buffer.Release();
+            (utf8, length) = (null, 0);
+            return false;
+        }
+
+        int[] starts = new int[pieces + 1];
+        for (int i = 1; i < pieces; i++)
+        {
+            int at = (int)((long)text.Length * i / pieces);
+            starts[i] = char.IsHighSurrogate(text[at - 1]) && char.IsLowSurrogate(text[at]) ? at + 1 : at;
+        }
+        starts[pieces] = text.Length;
+        int threads = Math.Min(maxDegreeOfParallelism, pieces);
+        fixed (ushort* first = units)
+        {
+            nint source = (nint)first;
+            // Where each piece's bytes end (its bytes counted, then summed): a lone surrogate counts as U+FFFD's three,
+            // more than the strict encoding writes before it stops there.
+            long[] ends = new long[pieces + 1];
+            WorkGroup.For(0, pieces, threads, i => ends[i + 1] = Encoding.UTF8.GetByteCount(new ReadOnlySpan<char>((char*)source + starts[i],
+                starts[i + 1] - starts[i])));
+            for (int i = 1; i <= pieces; i++) ends[i] += ends[i - 1];
+            if (ends[pieces] > Array.MaxLength)
+                throw new ArgumentOutOfRangeException(nameof(text), $"The text takes {ends[pieces]:N0} bytes in UTF-8, more than {Array.MaxLength:N0}: split it.");
+            var buffer = new NativeByteBuffer(Math.Max(1, (int)ends[pieces]), pooled: true);
+            // The units each piece read before an unpaired surrogate, or -1.
+            int[] stops = new int[pieces];
+            try
+            {
+                fixed (byte* bytes = buffer.Span)
+                {
+                    nint destination = (nint)bytes;
+                    WorkGroup.For(0, pieces, threads, i => stops[i] =
+                        Transcode(new ReadOnlySpan<ushort>((ushort*)source + starts[i], starts[i + 1] - starts[i]), false,
+                            new Span<byte>((byte*)destination + ends[i], (int)(ends[i + 1] - ends[i])), false, true, out int read, out _)
+                        == OperationStatus.Done ? -1 : read);
+                }
+            }
+            catch
+            {
+                buffer.Release();
+                throw;
+            }
+            for (int i = 0; i < pieces; i++)
+            {
+                if (stops[i] < 0) continue;
+                buffer.Release();
+                (utf8, length, invalid) = (null, 0, starts[i] + stops[i]);
+                return false;
+            }
+            (utf8, length, invalid) = (buffer, (int)ends[pieces], -1);
+            return true;
         }
     }
 
