@@ -1,4 +1,3 @@
-using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
@@ -41,17 +40,7 @@ internal static class PolarsVocabulary
     private static FSharpList<string>? TryEnumCategories(Field field)
     {
         if (field.Metadata is null || !field.Metadata.TryGetValue(EnumCategories.EnumMetadataKey, out string? encoded)) return null;
-        byte[] bytes = Encoding.UTF8.GetBytes(encoded);
-        List<string> categories = [];
-        int pos = 0;
-        while (pos < bytes.Length)
-        {
-            int sep = System.Array.IndexOf(bytes, (byte)';', pos);
-            int len = int.Parse(Encoding.ASCII.GetString(bytes, pos, sep - pos));
-            categories.Add(Encoding.UTF8.GetString(bytes, sep + 1, len));
-            pos = sep + 1 + len;
-        }
-        return ListModule.OfSeq(categories);
+        return ListModule.OfArray(EnumCategories.DecodeCategories(encoded));
     }
 
     private static bool HasEnum(LogicalType t) => t switch

@@ -4,6 +4,8 @@ using System.Numerics;
 using System.Text.Unicode;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.IO.Writing;
@@ -118,10 +120,10 @@ internal abstract unsafe class JsonCell
         FixedSizeBinaryType f => new FixedBinaryCell(data, pins, path, f.ByteWidth),
         Date32Type => new DateCell(data, pins, path, millis: false),
         Date64Type => new DateCell(data, pins, path, millis: true),
-        TimestampType t => new TimestampCell(data, pins, path, UnitNanos(t.Unit), t.Timezone is { Length: > 0 } zone ? TimeZoneOffsets.For(zone) : null),
-        Time32Type t => new TimeCell(data, pins, path, UnitNanos(t.Unit), wide: false),
-        Time64Type t => new TimeCell(data, pins, path, UnitNanos(t.Unit), wide: true),
-        DurationType t => new DurationCell(data, pins, path, UnitNanos(t.Unit)),
+        TimestampType t => new TimestampCell(data, pins, path, ArrowTypes.NanosPerUnit(t.Unit), t.Timezone is { Length: > 0 } zone ? TimeZoneOffsets.For(zone) : null),
+        Time32Type t => new TimeCell(data, pins, path, ArrowTypes.NanosPerUnit(t.Unit), wide: false),
+        Time64Type t => new TimeCell(data, pins, path, ArrowTypes.NanosPerUnit(t.Unit), wide: true),
+        DurationType t => new DurationCell(data, pins, path, ArrowTypes.NanosPerUnit(t.Unit)),
         ListType l => new ListCell(data, pins, path, For(data.Children[0], l.ValueField, pins, path + "[]"), ListLayout.Offsets32),
         LargeListType l => new ListCell(data, pins, path, For(data.Children[0], l.ValueField, pins, path + "[]"), ListLayout.Offsets64),
         ListViewType l => new ListCell(data, pins, path, For(data.Children[0], l.ValueField, pins, path + "[]"), ListLayout.Views32),
@@ -141,13 +143,6 @@ internal abstract unsafe class JsonCell
 
     private static bool IsEntries(Field field) => field.Metadata?.ContainsKey(Reading.JsonColumn.EntriesKey) == true;
 
-    private static long UnitNanos(TimeUnit unit) => unit switch
-    {
-        TimeUnit.Second => 1_000_000_000,
-        TimeUnit.Millisecond => 1_000_000,
-        TimeUnit.Microsecond => 1_000,
-        _ => 1,
-    };
 }
 
 internal sealed class NullCell(ArrayData data, Pins pins, string path) : JsonCell(data, pins, path)
@@ -211,35 +206,9 @@ internal sealed unsafe class DecimalCell(ArrayData data, Pins pins, string path,
             else o.Format(value);
             return;
         }
-        Span<byte> digits = stackalloc byte[48];
-        bool negative = value < 0;
-        ((UInt128)(negative ? -value : value)).TryFormat(digits, out int length, default, System.Globalization.CultureInfo.InvariantCulture);
-        Span<byte> room = o.Room(length + Math.Abs(scale) + 5);
-        int at = 0;
-        room[at++] = (byte)'"';
-        if (negative) room[at++] = (byte)'-';
-        if (scale <= 0)
-        {
-            digits[..length].CopyTo(room[at..]);
-            at += length;
-            if (value != 0)
-                for (int i = 0; i < -scale; i++) room[at++] = (byte)'0';
-        }
-        else
-        {
-            int whole = length - scale;
-            if (whole <= 0) room[at++] = (byte)'0';
-            else
-            {
-                digits[..whole].CopyTo(room[at..]);
-                at += whole;
-            }
-            room[at++] = (byte)'.';
-            for (int i = whole; i < 0; i++) room[at++] = (byte)'0';
-            ReadOnlySpan<byte> fraction = digits[Math.Max(0, whole)..length];
-            fraction.CopyTo(room[at..]);
-            at += fraction.Length;
-        }
+        Span<byte> room = o.Room(DecimalText.MaxFormatBytes + Math.Abs(scale) + 2);
+        room[0] = (byte)'"';
+        int at = 1 + DecimalText.Format(value, scale, strip: false, room[1..]);
         room[at++] = (byte)'"';
         o.Advance(at);
     }
@@ -299,23 +268,18 @@ internal sealed unsafe class BytesCell(ArrayData data, Pins pins, string path, b
 internal sealed unsafe class ViewCell : TextCell
 {
     private readonly byte* _views;
-    private readonly byte*[] _buffers;
+    private readonly nint[] _buffers;
 
     public ViewCell(ArrayData data, Pins pins, string path, bool binary, bool guid = false) : base(data, pins, path, binary, guid)
     {
         _views = pins.Pin(data.Buffers[1]);
-        _buffers = new byte*[Math.Max(0, data.Buffers.Length - 2)];
-        for (int i = 2; i < data.Buffers.Length; i++) _buffers[i - 2] = pins.Pin(data.Buffers[i]);
+        _buffers = pins.ViewData(data);
     }
 
     public override void Write(ref TextOut o, long row)
     {
         byte* view = _views + (row + Offset) * 16;
-        int length = *(int*)view;
-        ReadOnlySpan<byte> bytes = length <= 12
-            ? new ReadOnlySpan<byte>(view + 4, length)
-            : new ReadOnlySpan<byte>(_buffers[*(int*)(view + 8)] + *(int*)(view + 12), length);
-        WriteValue(ref o, bytes);
+        WriteValue(ref o, ArrowBytes.OfView(view, _buffers));
     }
 }
 
@@ -403,38 +367,9 @@ internal sealed unsafe class DurationCell(ArrayData data, Pins pins, string path
 
     public override void Write(ref TextOut o, long row)
     {
-        long value = _values[row + Offset];
-        if (value == 0)
-        {
-            o.Bytes("\"P0D\""u8);
-            return;
-        }
-        long perSecond = 1_000_000_000 / unitNanos;
-        UInt128 magnitude = value < 0 ? (UInt128)(-(Int128)value) : (UInt128)value;
-        UInt128 seconds = magnitude / (ulong)perSecond;
-        long nanos = (long)(magnitude % (ulong)perSecond) * unitNanos;
-        Span<byte> room = o.Room(48);
-        int at = 0;
-        room[at++] = (byte)'"';
-        if (value < 0) room[at++] = (byte)'-';
-        room[at++] = (byte)'P';
-        room[at++] = (byte)'T';
-        seconds.TryFormat(room[at..], out int written, default, System.Globalization.CultureInfo.InvariantCulture);
-        at += written;
-        if (nanos != 0)
-        {
-            room[at++] = (byte)'.';
-            Span<byte> fraction = stackalloc byte[9];
-            for (int i = 8; i >= 0; i--)
-            {
-                fraction[i] = (byte)('0' + nanos % 10);
-                nanos /= 10;
-            }
-            ReadOnlySpan<byte> kept = fraction.TrimEnd((byte)'0');
-            kept.CopyTo(room[at..]);
-            at += kept.Length;
-        }
-        room[at++] = (byte)'S';
+        Span<byte> room = o.Room(IsoTemporal.MaxDurationBytes + 2);
+        room[0] = (byte)'"';
+        int at = 1 + IsoTemporal.FormatDuration(_values[row + Offset], unitNanos, room[1..]);
         room[at++] = (byte)'"';
         o.Advance(at);
     }

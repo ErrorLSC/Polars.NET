@@ -5,6 +5,8 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.IO.Writing;
@@ -299,20 +301,13 @@ internal abstract unsafe class CsvCell
         Date32Type => new DateCell(data, pins, field.Name, syntax, millis: false),
         Date64Type => new DateCell(data, pins, field.Name, syntax, millis: true),
         TimestampType t => new TimestampCell(data, pins, field.Name, syntax, t.Unit, t.Timezone is { Length: > 0 } zone ? TimeZoneOffsets.For(zone) : null),
-        Time32Type t => new TimeCell(data, pins, field.Name, syntax, UnitNanos(t.Unit), wide: false),
-        Time64Type t => new TimeCell(data, pins, field.Name, syntax, UnitNanos(t.Unit), wide: true),
-        DurationType t => new DurationCell(data, pins, field.Name, syntax, UnitNanos(t.Unit)),
+        Time32Type t => new TimeCell(data, pins, field.Name, syntax, ArrowTypes.NanosPerUnit(t.Unit), wide: false),
+        Time64Type t => new TimeCell(data, pins, field.Name, syntax, ArrowTypes.NanosPerUnit(t.Unit), wide: true),
+        DurationType t => new DurationCell(data, pins, field.Name, syntax, ArrowTypes.NanosPerUnit(t.Unit)),
         DictionaryType d => new DictionaryCell(data, pins, field.Name, d.IndexType, For(data.Dictionary, new Field(field.Name, d.ValueType, true), pins, syntax)),
         _ => throw new NotSupportedException(Refusal(field) ?? $"Column '{field.Name}': {field.DataType.Name} cannot be written to CSV."),
     };
 
-    private static long UnitNanos(TimeUnit unit) => unit switch
-    {
-        TimeUnit.Second => 1_000_000_000,
-        TimeUnit.Millisecond => 1_000_000,
-        TimeUnit.Microsecond => 1_000,
-        _ => 1,
-    };
 }
 
 /// <summary>A column of the null type: every field null (never written: the writer writes nulls).</summary>
@@ -502,16 +497,6 @@ internal sealed unsafe class DecimalCell(ArrayData data, Pins pins, string name,
 
     protected override int FormatPlain(long row, Span<byte> destination)
     {
-        int written = FormatScaled(row, destination);
-        if (!shortest || integer is not null || scale <= 0) return written;
-        // The fewest digits that hold the value: the fraction's trailing zeros, then a bare point, left out.
-        while (destination[written - 1] == (byte)'0') written--;
-        return destination[written - 1] == (byte)'.' ? written - 1 : written;
-    }
-
-    // The value with all of the scale's fraction digits.
-    private int FormatScaled(long row, Span<byte> destination)
-    {
         long index = row + Offset;
         Int128 value = width switch
         {
@@ -530,33 +515,8 @@ internal sealed unsafe class DecimalCell(ArrayData data, Pins pins, string name,
             value.TryFormat(destination, out written, default, CultureInfo.InvariantCulture);
             return written;
         }
-        // The digits written in place, then moved apart for the point (no buffer between).
-        bool negative = value < 0;
-        int at = negative ? 1 : 0;
-        if (negative) destination[0] = (byte)'-';
-        ((UInt128)(negative ? -value : value)).TryFormat(destination[at..], out int length, default, CultureInfo.InvariantCulture);
-        if (scale <= 0)
-        {
-            at += length;
-            if (value != 0)
-                for (int i = 0; i < -scale; i++) destination[at++] = (byte)'0';
-            return at;
-        }
-        int whole = length - scale;
-        if (whole > 0)
-        {
-            // ddd.ff: the fraction one place right, the point before it.
-            destination.Slice(at + whole, scale).CopyTo(destination[(at + whole + 1)..]);
-            destination[at + whole] = (byte)'.';
-            return at + length + 1;
-        }
-        // 0.00ff: the digits moved right past "0." and the zeros.
-        int lead = 2 - whole;
-        destination.Slice(at, length).CopyTo(destination[(at + lead)..]);
-        destination[at] = (byte)'0';
-        destination[at + 1] = (byte)'.';
-        destination.Slice(at + 2, -whole).Fill((byte)'0');
-        return at + lead + length;
+        // shortest: the fewest digits that hold the value (the fraction's trailing zeros, then a bare point, left out).
+        return DecimalText.Format(value, scale, strip: shortest, destination);
     }
 }
 
@@ -598,15 +558,14 @@ internal sealed unsafe class BytesCell(ArrayData data, Pins pins, string name, C
 internal sealed unsafe class ViewCell : TextCell
 {
     private readonly byte* _views;
-    private readonly byte*[] _buffers;
+    private readonly nint[] _buffers;
     private readonly bool _inline;              // quoting as needed, vectors at hand: the inline path
     private readonly CsvSyntax _syntax;
 
     public ViewCell(ArrayData data, Pins pins, string name, CsvSyntax syntax) : base(data, pins, name, syntax)
     {
         _views = pins.Pin(data.Buffers[1]);
-        _buffers = data.Buffers.Length > 2 ? new byte*[data.Buffers.Length - 2] : [];
-        for (int i = 2; i < data.Buffers.Length; i++) _buffers[i - 2] = pins.Pin(data.Buffers[i]);
+        _buffers = pins.ViewData(data);
         _inline = syntax.Style == CsvQuoteStyle.Necessary && Vector128.IsHardwareAccelerated;
         _syntax = syntax;
     }
@@ -631,10 +590,7 @@ internal sealed unsafe class ViewCell : TextCell
                 return;
             }
         }
-        ReadOnlySpan<byte> bytes = length <= 12
-            ? new ReadOnlySpan<byte>(view + 4, length)
-            : new ReadOnlySpan<byte>(_buffers[*(int*)(view + 8)] + *(int*)(view + 12), length);
-        WriteValue(ref o, bytes);
+        WriteValue(ref o, ArrowBytes.OfView(view, _buffers));
     }
 }
 
@@ -684,13 +640,7 @@ internal sealed unsafe class TimestampCell(ArrayData data, Pins pins, string nam
     : FormattedCell(data, pins, name, syntax, CsvValueKind.Other)
 {
     private readonly long* _values = (long*)pins.Pin(data.Buffers[1]);
-    private readonly long _perSecond = unit switch
-    {
-        TimeUnit.Second => 1,
-        TimeUnit.Millisecond => 1_000,
-        TimeUnit.Microsecond => 1_000_000,
-        _ => 1_000_000_000,
-    };
+    private readonly long _perSecond = ArrowTypes.UnitsPerSecond(unit);
     private readonly int _digits = unit switch
     {
         TimeUnit.Second => 0,
@@ -729,13 +679,13 @@ internal sealed unsafe class TimestampCell(ArrayData data, Pins pins, string nam
         }
         int at = IsoTemporal.FormatDate(days, destination);
         destination[at++] = (byte)'T';
-        at += CsvTemporal.Clock((int)secondOfDay, destination[at..]);
+        at += IsoTemporal.FormatClock((int)secondOfDay, destination[at..]);
         if (_digits > 0)
         {
             destination[at++] = (byte)'.';
-            at += CsvTemporal.Digits(rest, _digits, destination[at..]);
+            at += IsoTemporal.FormatDigits(rest, _digits, destination[at..]);
         }
-        if (zone is not null) at += CsvTemporal.Offset(offset, destination[at..]);
+        if (zone is not null) at += IsoTemporal.FormatOffset(offset, destination[at..], compact: true);
         return at;
     }
 
@@ -775,9 +725,9 @@ internal sealed unsafe class TimeCell(ArrayData data, Pins pins, string name, Cs
             throw new CsvWriteException($"Column '{Name}': {value} is not a time of day.", Name, -1);
         if (_format is not null)
             return _format.Format(new TemporalValue { SecondOfDay = (int)(nanos / 1_000_000_000), Nanosecond = (int)(nanos % 1_000_000_000) }, destination);
-        int at = CsvTemporal.Clock((int)(nanos / 1_000_000_000), destination);
+        int at = IsoTemporal.FormatClock((int)(nanos / 1_000_000_000), destination);
         destination[at++] = (byte)'.';
-        return at + CsvTemporal.Digits(nanos % 1_000_000_000, 9, destination[at..]);
+        return at + IsoTemporal.FormatDigits(nanos % 1_000_000_000, 9, destination[at..]);
     }
 }
 
@@ -790,53 +740,21 @@ internal sealed unsafe class DurationCell(ArrayData data, Pins pins, string name
 {
     private readonly long* _values = (long*)pins.Pin(data.Buffers[1]);
 
-    protected override int MaxBytes => 48;
+    protected override int MaxBytes => IsoTemporal.MaxDurationBytes;
 
-    protected override int Format(long row, Span<byte> destination)
-    {
-        long value = _values[row + Offset];
-        if (value == 0)
-        {
-            "P0D"u8.CopyTo(destination);
-            return 3;
-        }
-        long perSecond = 1_000_000_000 / unitNanos;
-        UInt128 magnitude = value < 0 ? (UInt128)(-(Int128)value) : (UInt128)value;
-        UInt128 seconds = magnitude / (ulong)perSecond;
-        long nanos = (long)(magnitude % (ulong)perSecond) * unitNanos;
-        int at = 0;
-        if (value < 0) destination[at++] = (byte)'-';
-        destination[at++] = (byte)'P';
-        destination[at++] = (byte)'T';
-        seconds.TryFormat(destination[at..], out int written, default, CultureInfo.InvariantCulture);
-        at += written;
-        if (nanos != 0)
-        {
-            destination[at++] = (byte)'.';
-            int digits = 9;
-            while (nanos % 10 == 0)
-            {
-                nanos /= 10;
-                digits--;
-            }
-            at += CsvTemporal.Digits(nanos, digits, destination[at..]);
-        }
-        destination[at++] = (byte)'S';
-        return at;
-    }
+    protected override int Format(long row, Span<byte> destination) => IsoTemporal.FormatDuration(_values[row + Offset], unitNanos, destination);
 }
 
 /// <summary>GUIDs (16-byte binary views marked <see cref="Reading.CsvRowColumns.GuidKey"/>) as their hyphenated text.</summary>
 internal sealed unsafe class GuidCell : FormattedCell
 {
     private readonly byte* _views;
-    private readonly byte*[] _buffers;
+    private readonly nint[] _buffers;
 
     public GuidCell(ArrayData data, Pins pins, string name, CsvSyntax syntax) : base(data, pins, name, syntax, CsvValueKind.Other)
     {
         _views = pins.Pin(data.Buffers[1]);
-        _buffers = data.Buffers.Length > 2 ? new byte*[data.Buffers.Length - 2] : [];
-        for (int i = 2; i < data.Buffers.Length; i++) _buffers[i - 2] = pins.Pin(data.Buffers[i]);
+        _buffers = pins.ViewData(data);
     }
 
     protected override int MaxBytes => 36;
@@ -844,63 +762,9 @@ internal sealed unsafe class GuidCell : FormattedCell
     protected override int Format(long row, Span<byte> destination)
     {
         byte* view = _views + (row + Offset) * 16;
-        int length = *(int*)view;
-        ReadOnlySpan<byte> bytes = length <= 12
-            ? new ReadOnlySpan<byte>(view + 4, length)
-            : new ReadOnlySpan<byte>(_buffers[*(int*)(view + 8)] + *(int*)(view + 12), length);
+        ReadOnlySpan<byte> bytes = ArrowBytes.OfView(view, _buffers);
         if (bytes.Length != 16) throw new CsvWriteException($"Column '{Name}': a GUID of {bytes.Length} bytes (GUIDs have 16).", Name, -1);
         new Guid(bytes).TryFormat(destination, out int written, "D");
         return written;
-    }
-}
-
-/// <summary>Pieces of temporal text.</summary>
-internal static class CsvTemporal
-{
-    /// <summary><c>HH:mm:ss</c> of a second of the day.</summary>
-    public static int Clock(int secondOfDay, Span<byte> destination)
-    {
-        Two(secondOfDay / 3600, destination);
-        destination[2] = (byte)':';
-        Two(secondOfDay / 60 % 60, destination[3..]);
-        destination[5] = (byte)':';
-        Two(secondOfDay % 60, destination[6..]);
-        return 8;
-    }
-
-    private static ReadOnlySpan<byte> Pairs => "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"u8;
-
-    /// <summary><paramref name="value"/> (not negative) as exactly <paramref name="count"/> digits (leading zeros), two at a time.</summary>
-    public static int Digits(long value, int count, Span<byte> destination)
-    {
-        int i = count;
-        ulong v = (ulong)value;
-        while (i >= 2)
-        {
-            ulong q = v / 100;
-            int pair = (int)(v - q * 100) * 2;
-            v = q;
-            i -= 2;
-            destination[i] = Pairs[pair];
-            destination[i + 1] = Pairs[pair + 1];
-        }
-        if (i == 1) destination[0] = (byte)('0' + (int)(v % 10));
-        return count;
-    }
-
-    /// <summary>An offset from UTC as <c>±HHMM</c>, to the nearest minute (local mean times have seconds: +09:18:59 is +0919).</summary>
-    public static int Offset(int seconds, Span<byte> destination)
-    {
-        destination[0] = seconds < 0 ? (byte)'-' : (byte)'+';
-        int minutes = (Math.Abs(seconds) + 30) / 60;
-        Two(minutes / 60, destination[1..]);
-        Two(minutes % 60, destination[3..]);
-        return 5;
-    }
-
-    private static void Two(int value, Span<byte> destination)
-    {
-        destination[0] = (byte)('0' + value / 10);
-        destination[1] = (byte)('0' + value % 10);
     }
 }

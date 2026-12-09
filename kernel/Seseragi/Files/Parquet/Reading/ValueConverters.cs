@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Kernels;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 
@@ -149,7 +150,7 @@ internal readonly struct Int96Timestamp : IValueConverter<long>
     public static void Convert(ReadOnlySpan<byte> plain, Span<long> destination, LeafType type)
     {
         bool nanos = type.Unit == TimeUnit.Nanosecond, micros = type.Unit == TimeUnit.Microsecond;
-        long factor = LeafTypes.Nanos(type.Unit);
+        long factor = ArrowTypes.NanosPerUnit(type.Unit);
         for (int i = 0; i < destination.Length; i++)
         {
             ReadOnlySpan<byte> v = plain.Slice(i * 12, 12);

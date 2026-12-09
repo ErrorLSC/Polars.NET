@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Seseragi.Files.Excel.Reading;
 
 namespace Kaminari.Seseragi.Files;
@@ -89,8 +90,8 @@ internal static class HivePaths
             StringViewArray s => s.GetString(row),
             Date32Array d => Date(d.GetValue(row)!.Value),
             Date64Array d => Date(checked((int)Math.Floor(d.GetValue(row)!.Value / 86_400_000.0))),
-            Time32Array t => Time(t.GetValue(row)!.Value * (((Time32Type)t.Data.DataType).Unit == TimeUnit.Second ? 1_000_000_000L : 1_000_000L)),
-            Time64Array t => Time(t.GetValue(row)!.Value * (((Time64Type)t.Data.DataType).Unit == TimeUnit.Microsecond ? 1_000L : 1L)),
+            Time32Array t => Time(t.GetValue(row)!.Value * ArrowTypes.NanosPerUnit(((Time32Type)t.Data.DataType).Unit)),
+            Time64Array t => Time(t.GetValue(row)!.Value * ArrowTypes.NanosPerUnit(((Time64Type)t.Data.DataType).Unit)),
             TimestampArray t => Timestamp(t.GetValue(row)!.Value, (TimestampType)t.Data.DataType),
             _ => throw new NotSupportedException($"Values of {array.Data.DataType.Name} cannot be partition keys."),
         };

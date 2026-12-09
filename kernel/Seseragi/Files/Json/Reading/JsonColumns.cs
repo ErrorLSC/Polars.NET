@@ -6,6 +6,7 @@ using System.Text.Json;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Encodings;
 using Kaminari.Sazanami.Json;
@@ -76,7 +77,7 @@ internal abstract class JsonColumn(NativeColumnBuilder builder, string path, boo
         };
         if (reader.TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray) return kind;
         ReadOnlySpan<byte> text = reader.ValueSpan;
-        string shown = Encoding.UTF8.GetString(text[..Math.Min(text.Length, 60)]) + (text.Length > 60 ? "…" : "");
+        string shown = Utf8Text.Shown(text);
         return reader.TokenType == JsonTokenType.String ? $"{kind} \"{shown}\"" : $"{kind} {shown}";
     }
 
@@ -151,10 +152,10 @@ internal abstract class JsonColumn(NativeColumnBuilder builder, string path, boo
         BinaryType or LargeBinaryType or BinaryViewType => new BinaryColumn(builder, path, ignoreErrors),
         Date32Type => new DateColumn(builder, path, ignoreErrors, millis: false),
         Date64Type => new DateColumn(builder, path, ignoreErrors, millis: true),
-        TimestampType t => new TemporalColumn(builder, path, ignoreErrors, TemporalKind.Timestamp, UnitNanos(t.Unit)),
-        Time32Type t => new TemporalColumn(builder, path, ignoreErrors, TemporalKind.Time32, UnitNanos(t.Unit)),
-        Time64Type t => new TemporalColumn(builder, path, ignoreErrors, TemporalKind.Time64, UnitNanos(t.Unit)),
-        DurationType t => new TemporalColumn(builder, path, ignoreErrors, TemporalKind.Duration, UnitNanos(t.Unit)),
+        TimestampType t => new TemporalColumn(builder, path, ignoreErrors, TemporalKind.Timestamp, ArrowTypes.NanosPerUnit(t.Unit)),
+        Time32Type t => new TemporalColumn(builder, path, ignoreErrors, TemporalKind.Time32, ArrowTypes.NanosPerUnit(t.Unit)),
+        Time64Type t => new TemporalColumn(builder, path, ignoreErrors, TemporalKind.Time64, ArrowTypes.NanosPerUnit(t.Unit)),
+        DurationType t => new TemporalColumn(builder, path, ignoreErrors, TemporalKind.Duration, ArrowTypes.NanosPerUnit(t.Unit)),
         DictionaryType { ValueType: StringType or BinaryType } d => new DictionaryColumn((NativeDictionaryBuilder)builder, path, ignoreErrors, d.ValueType is BinaryType),
         MapType m => new MapColumn(m, (NativeListBuilder)builder, path, ignoreErrors, keysIgnoreCase),
         ListType l => new ListColumn(builder, ((NativeListBuilder)builder).Values, l.ValueField, path, ignoreErrors, fixedSize: -1, strict, keysIgnoreCase),
@@ -164,13 +165,6 @@ internal abstract class JsonColumn(NativeColumnBuilder builder, string path, boo
         _ => throw new NotSupportedException($"Column '{path}': JSON cannot be read as {field.DataType.Name}."),
     };
 
-    private static long UnitNanos(TimeUnit unit) => unit switch
-    {
-        TimeUnit.Second => 1_000_000_000,
-        TimeUnit.Millisecond => 1_000_000,
-        TimeUnit.Microsecond => 1_000,
-        _ => 1,
-    };
 }
 
 internal sealed class NullColumn(NativeColumnBuilder b, string path, bool ignore) : JsonColumn(b, path, ignore)
@@ -522,7 +516,7 @@ internal sealed class TemporalColumn(NativeColumnBuilder b, string path, bool ig
             bool parsed = kind switch
             {
                 TemporalKind.Timestamp => IsoTemporal.TryParseDatetime(text, out nanos, out _),
-                TemporalKind.Duration => IsoTemporal.TryParseDuration(text, out nanos) || TryClock(text, out nanos),
+                TemporalKind.Duration => IsoTemporal.TryParseDuration(text, out nanos) || IsoTemporal.TryParseClockDuration(text, out nanos),
                 _ => TryTime(text, out nanos),
             };
             if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
@@ -557,14 +551,6 @@ internal sealed class TemporalColumn(NativeColumnBuilder b, string path, bool ig
         }));
 
         // .NET's constant time span text, [-][d.]hh:mm:ss[.fffffff] (never a bare number: hours and minutes are there).
-        static bool TryClock(ReadOnlySpan<byte> text, out Int128 nanos)
-        {
-            nanos = 0;
-            if (text.IndexOf((byte)':') < 0 || !Utf8Parser.TryParse(text, out TimeSpan span, out int used, 'c') || used != text.Length) return false;
-            nanos = (Int128)span.Ticks * 100;
-            return true;
-        }
-
         static bool TryTime(ReadOnlySpan<byte> text, out Int128 nanos)
         {
             bool ok = IsoTemporal.TryParseTime(text, out long n);

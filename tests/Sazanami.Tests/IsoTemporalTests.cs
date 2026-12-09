@@ -109,4 +109,72 @@ public class IsoTemporalTests
     [InlineData("PT1S2S")]
     [InlineData("1S")]
     public void NotDurations_AreRefused(string text) => Assert.False(IsoTemporal.TryParseDuration(U(text), out _));
+
+    [Theory]
+    [InlineData("1.02:03:04.5", 93_784_500_000_000L)]
+    [InlineData("-00:00:01", -1_000_000_000L)]
+    [InlineData("00:00:00.0000001", 100L)]
+    [InlineData("23:59:59", 86_399_000_000_000L)]
+    public void TimeSpanText_IsNanoseconds(string text, long nanos)
+    {
+        Assert.True(IsoTemporal.TryParseClockDuration(U(text), out Int128 n));
+        Assert.Equal(nanos, n);
+        Assert.Equal(TimeSpan.ParseExact(text, "c", System.Globalization.CultureInfo.InvariantCulture).Ticks * 100L, n);
+    }
+
+    [Theory]
+    [InlineData("12")]
+    [InlineData("PT1S")]
+    [InlineData("01:02:03x")]
+    [InlineData("")]
+    public void NotTimeSpanText_IsRefused(string text) => Assert.False(IsoTemporal.TryParseClockDuration(U(text), out _));
+
+    private static string Written(int length, Span<byte> room) => Encoding.ASCII.GetString(room[..length]);
+
+    [Fact]
+    public void Clocks_Digits_AndOffsets_AreWrittenAsDotNetWritesThem()
+    {
+        Span<byte> room = stackalloc byte[32];
+        var random = new Random(20261210);
+        foreach (int second in ((int[])[0, 1, 59, 60, 3599, 3600, 86_399]).Concat(Enumerable.Range(0, 2000).Select(_ => random.Next(86_400))))
+        {
+            Assert.Equal(TimeSpan.FromSeconds(second).ToString(@"hh\:mm\:ss"), Written(IsoTemporal.FormatClock(second, room), room));
+            Assert.Equal(8, IsoTemporal.FormatClock(second, room));
+        }
+        foreach (int count in (int[])[1, 2, 3, 4, 6, 9, 18])
+            foreach (long value in ((long[])[0, 1, 9, 10, 99, 100, 123_456_789]).Concat(Enumerable.Range(0, 500).Select(_ => random.NextInt64(0, (long)Math.Pow(10, count)))))
+            {
+                string expected = value.ToString(System.Globalization.CultureInfo.InvariantCulture).PadLeft(count, '0');
+                Assert.Equal(expected[^count..], Written(IsoTemporal.FormatDigits(value, count, room), room));
+            }
+        // Offsets to the nearest minute, with a colon or compact; local mean times have seconds.
+        foreach ((int seconds, string colon, string compact) in ((int, string, string)[])[
+            (0, "+00:00", "+0000"), (32_400, "+09:00", "+0900"), (-12_600, "-03:30", "-0330"), (33_539, "+09:19", "+0919"),
+            (-30, "-00:01", "-0001"), (50_400, "+14:00", "+1400")])
+        {
+            Assert.Equal(colon, Written(IsoTemporal.FormatOffset(seconds, room), room));
+            Assert.Equal(compact, Written(IsoTemporal.FormatOffset(seconds, room, compact: true), room));
+        }
+    }
+
+    [Theory]
+    [InlineData(0L, 1L, "P0D")]
+    [InlineData(1L, 1L, "PT0.000000001S")]
+    [InlineData(-1_500L, 1_000_000L, "-PT1.5S")]
+    [InlineData(90L, 1_000_000_000L, "PT90S")]
+    [InlineData(1_000_000_007L, 1L, "PT1.000000007S")]
+    [InlineData(120L, 1_000L, "PT0.00012S")]
+    [InlineData(long.MaxValue, 1_000_000_000L, "PT9223372036854775807S")]
+    [InlineData(long.MinValue, 1_000_000_000L, "-PT9223372036854775808S")]
+    [InlineData(long.MinValue, 1L, "-PT9223372036.854775808S")]
+    [InlineData(long.MinValue, 1_000L, "-PT9223372036854.775808S")]
+    public void Durations_AreWrittenAsIsoSeconds(long value, long unitNanos, string text)
+    {
+        Span<byte> room = stackalloc byte[IsoTemporal.MaxDurationBytes];
+        Assert.Equal(text, Written(IsoTemporal.FormatDuration(value, unitNanos, room), room));
+        // And read back to the same nanoseconds (the reader takes up to 18 digits a part: not the 19 of the widest seconds).
+        if (Math.Abs((double)value * unitNanos / 1e9) >= 1e18) return;
+        Assert.True(IsoTemporal.TryParseDuration(Encoding.ASCII.GetBytes(text), out Int128 nanos));
+        Assert.Equal((Int128)value * unitNanos, nanos);
+    }
 }

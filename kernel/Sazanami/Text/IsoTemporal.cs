@@ -1,3 +1,5 @@
+using System.Buffers.Text;
+
 namespace Kaminari.Sazanami.Text;
 
 /// <summary>
@@ -72,6 +74,18 @@ internal static partial class IsoTemporal
         }
         if (hour > 23 || minute > 59 || second > 59) return false;
         nanos = ((hour * 60L + minute) * 60 + second) * NanosPerSecond + fraction;
+        return true;
+    }
+
+    /// <summary>
+    /// A duration as .NET writes a <see cref="TimeSpan"/> (its "c" format, <c>[-][d.]hh:mm:ss[.fffffff]</c>: a ':' at
+    /// least), as nanoseconds; the readers take it beside ISO 8601 (<see cref="TryParseDuration"/>).
+    /// </summary>
+    public static bool TryParseClockDuration(ReadOnlySpan<byte> text, out Int128 nanos)
+    {
+        nanos = 0;
+        if (text.IndexOf((byte)':') < 0 || !Utf8Parser.TryParse(text, out TimeSpan span, out int used, 'c') || used != text.Length) return false;
+        nanos = (Int128)span.Ticks * 100;
         return true;
     }
 

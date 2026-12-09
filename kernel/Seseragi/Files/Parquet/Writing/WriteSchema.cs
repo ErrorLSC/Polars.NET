@@ -463,7 +463,7 @@ internal static class WriteSchema
         }
     }
 
-    private static long NanosPer(TimeUnit unit) => LeafTypes.Nanos(unit);
+    private static long NanosPer(TimeUnit unit) => ArrowTypes.NanosPerUnit(unit);
 
     private static void Rescale(IArrowArray a, int offset, int count, Span<long> destination, TimeUnit from, TimeUnit to, string column)
     {

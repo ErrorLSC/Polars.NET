@@ -56,6 +56,42 @@ public static class EnumCategories
     /// </summary>
     public const string EnumMetadataKey = "_PL_ENUM_VALUES2";
 
+    /// <summary>The key older engine versions stored an Enum's categories under, before <see cref="EnumMetadataKey"/>.</summary>
+    public const string LegacyEnumMetadataKey = "_PL_ENUM_VALUES";
+
+    /// <summary>
+    /// The categories of an Enum's metadata value (<see cref="EnumMetadataKey"/>): each one prefixed with its UTF-8 byte
+    /// length and ';', as <see cref="TryGetArrowFieldMetadata"/> writes them and the engine reads them.
+    /// </summary>
+    /// <exception cref="ArgumentException">A length is missing, or more than the text left.</exception>
+    public static string[] DecodeCategories(string encoded)
+    {
+        List<string> categories = [];
+        int at = 0;
+        while (at < encoded.Length)
+        {
+            int semicolon = encoded.IndexOf(';', at);
+            if (semicolon < 0
+                || !int.TryParse(encoded.AsSpan(at, semicolon - at), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int length))
+                throw Malformed(encoded);
+            // The category is the characters that take its length in UTF-8.
+            int end = semicolon + 1, bytes = 0;
+            while (bytes < length && end < encoded.Length)
+            {
+                System.Text.Rune.DecodeFromUtf16(encoded.AsSpan(end), out System.Text.Rune rune, out int units);
+                bytes += rune.Utf8SequenceLength;
+                end += units;
+            }
+            if (bytes != length) throw Malformed(encoded);
+            categories.Add(encoded[(semicolon + 1)..end]);
+            at = end;
+        }
+        return [.. categories];
+
+        static ArgumentException Malformed(string encoded) =>
+            new($"The Enum categories '{Text.Utf8Text.Shown(encoded)}' are not each prefixed with their UTF-8 byte length and ';'.", nameof(encoded));
+    }
+
     /// <summary>
     /// The Arrow field metadata that makes the engine import a dictionary field as the Enum of an enum type (or
     /// Nullable / F# option of one), or null for a non-enum type or a [Flags] enum.

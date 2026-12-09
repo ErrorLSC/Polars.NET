@@ -1,15 +1,21 @@
+using System.Globalization;
+
 namespace Kaminari.Sazanami.Text;
 
 /// <summary>
 /// Temporal values written as ISO 8601 text, as the reference dataframe engine writes them to JSON (chrono's formats):
 /// dates as <c>yyyy-MM-dd</c> (years outside 0000–9999 signed, at least four digits), times of day as
 /// <c>HH:mm:ss</c>, fractions of a second as the shortest of 3, 6 or 9 digits that holds them (none when zero), UTC
-/// offsets as <c>±HH:MM</c> (rounded to the minute).
+/// offsets as <c>±HH:MM</c> (rounded to the minute), durations as ISO 8601 seconds (<c>PT1.5S</c>). The pieces (a clock,
+/// digits, a compact offset) serve writers of other layouts (CSV).
 /// </summary>
 internal static partial class IsoTemporal
 {
     /// <summary>The longest text of a date (a sign and 18 digits of year).</summary>
     public const int MaxDateBytes = 26;
+
+    /// <summary>The longest text of a duration (<see cref="FormatDuration"/>): a sign, "PT", 19 digits, a fraction of 9 and "S".</summary>
+    public const int MaxDurationBytes = 33;
 
     /// <summary>The year, month and day of <paramref name="days"/> since 1970-01-01 (proleptic Gregorian, any year).</summary>
     public static (long Year, int Month, int Day) CivilFromDays(long days)
@@ -41,12 +47,12 @@ internal static partial class IsoTemporal
     {
         var (year, month, day) = CivilFromDays(days);
         int at = 0;
-        if (year is >= 0 and <= 9999) at = Digits(year, 4, destination);
+        if (year is >= 0 and <= 9999) at = FormatDigits(year, 4, destination);
         else
         {
             destination[0] = year < 0 ? (byte)'-' : (byte)'+';
             ulong magnitude = year < 0 ? (ulong)-(year + 1) + 1 : (ulong)year;
-            at = 1 + Digits(magnitude, Math.Max(4, CountDigits(magnitude)), destination[1..]);
+            at = 1 + FormatDigits(magnitude, Math.Max(4, CountDigits(magnitude)), destination[1..]);
         }
         destination[at] = (byte)'-';
         Two(month, destination[(at + 1)..]);
@@ -56,14 +62,18 @@ internal static partial class IsoTemporal
     }
 
     /// <summary>Writes a time of day (<c>HH:mm:ss</c> and a fraction); returns the bytes written.</summary>
-    public static int FormatTime(int secondOfDay, int nanos, Span<byte> destination)
+    public static int FormatTime(int secondOfDay, int nanos, Span<byte> destination) =>
+        FormatClock(secondOfDay, destination) + FormatFraction(nanos, destination[8..]);
+
+    /// <summary>Writes <c>HH:mm:ss</c> of a second of the day; returns the bytes written (8).</summary>
+    public static int FormatClock(int secondOfDay, Span<byte> destination)
     {
         Two(secondOfDay / 3600, destination);
         destination[2] = (byte)':';
         Two(secondOfDay / 60 % 60, destination[3..]);
         destination[5] = (byte)':';
         Two(secondOfDay % 60, destination[6..]);
-        return 8 + FormatFraction(nanos, destination[8..]);
+        return 8;
     }
 
     /// <summary>Writes <c>.fff</c>, <c>.ffffff</c> or <c>.fffffffff</c>, the shortest that holds the nanoseconds (none when zero).</summary>
@@ -71,20 +81,65 @@ internal static partial class IsoTemporal
     {
         if (nanos == 0) return 0;
         destination[0] = (byte)'.';
-        if (nanos % 1_000_000 == 0) return 1 + Digits((ulong)(nanos / 1_000_000), 3, destination[1..]);
-        if (nanos % 1_000 == 0) return 1 + Digits((ulong)(nanos / 1_000), 6, destination[1..]);
-        return 1 + Digits((ulong)nanos, 9, destination[1..]);
+        if (nanos % 1_000_000 == 0) return 1 + FormatDigits(nanos / 1_000_000, 3, destination[1..]);
+        if (nanos % 1_000 == 0) return 1 + FormatDigits(nanos / 1_000, 6, destination[1..]);
+        return 1 + FormatDigits(nanos, 9, destination[1..]);
     }
 
-    /// <summary>Writes a UTC offset as <c>±HH:MM</c>, rounded to the nearest minute; returns the bytes written (6).</summary>
-    public static int FormatOffset(int seconds, Span<byte> destination)
+    /// <summary>
+    /// Writes a UTC offset rounded to the nearest minute, as <c>±HH:MM</c> (6 bytes), or <c>±HHMM</c> (5) when
+    /// <paramref name="compact"/>; returns the bytes written. Local mean times have seconds: +09:18:59 is +09:19.
+    /// </summary>
+    public static int FormatOffset(int seconds, Span<byte> destination, bool compact = false)
     {
         destination[0] = seconds < 0 ? (byte)'-' : (byte)'+';
         int minutes = (Math.Abs(seconds) + 30) / 60;
         Two(minutes / 60, destination[1..]);
+        if (compact)
+        {
+            Two(minutes % 60, destination[3..]);
+            return 5;
+        }
         destination[3] = (byte)':';
         Two(minutes % 60, destination[4..]);
         return 6;
+    }
+
+    /// <summary>
+    /// Writes a duration of <paramref name="value"/> units of <paramref name="unitNanos"/> nanoseconds as ISO 8601
+    /// seconds, <c>PT1.5S</c> or <c>-PT90S</c> (the fraction without trailing zeros), zero as <c>P0D</c>, as dataframe
+    /// engines write durations; returns the bytes written (<see cref="MaxDurationBytes"/> at most).
+    /// </summary>
+    public static int FormatDuration(long value, long unitNanos, Span<byte> destination)
+    {
+        if (value == 0)
+        {
+            "P0D"u8.CopyTo(destination);
+            return 3;
+        }
+        long perSecond = 1_000_000_000 / unitNanos;
+        ulong magnitude = value < 0 ? (ulong)-(value + 1) + 1 : (ulong)value;
+        ulong seconds = magnitude / (ulong)perSecond;
+        long nanos = (long)(magnitude % (ulong)perSecond) * unitNanos;
+        int at = 0;
+        if (value < 0) destination[at++] = (byte)'-';
+        destination[at++] = (byte)'P';
+        destination[at++] = (byte)'T';
+        seconds.TryFormat(destination[at..], out int written, default, CultureInfo.InvariantCulture);
+        at += written;
+        if (nanos != 0)
+        {
+            destination[at++] = (byte)'.';
+            int digits = 9;
+            while (nanos % 10 == 0)
+            {
+                nanos /= 10;
+                digits--;
+            }
+            at += FormatDigits(nanos, digits, destination[at..]);
+        }
+        destination[at++] = (byte)'S';
+        return at;
     }
 
     private static void Two(int value, Span<byte> destination)
@@ -93,17 +148,28 @@ internal static partial class IsoTemporal
         destination[1] = (byte)('0' + value % 10);
     }
 
-    private static int Digits(long value, int width, Span<byte> destination) => Digits((ulong)value, width, destination);
+    private static ReadOnlySpan<byte> Pairs => "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"u8;
 
-    // value in exactly width digits (zero-padded).
-    private static int Digits(ulong value, int width, Span<byte> destination)
+    /// <summary>
+    /// Writes <paramref name="value"/> (not negative) as exactly <paramref name="count"/> digits, zeros before it (the
+    /// lowest digits when it has more), two at a time; returns <paramref name="count"/>.
+    /// </summary>
+    public static int FormatDigits(long value, int count, Span<byte> destination) => FormatDigits((ulong)value, count, destination);
+
+    private static int FormatDigits(ulong value, int count, Span<byte> destination)
     {
-        for (int i = width - 1; i >= 0; i--)
+        int i = count;
+        while (i >= 2)
         {
-            destination[i] = (byte)('0' + value % 10);
-            value /= 10;
+            ulong q = value / 100;
+            int pair = (int)(value - q * 100) * 2;
+            value = q;
+            i -= 2;
+            destination[i] = Pairs[pair];
+            destination[i + 1] = Pairs[pair + 1];
         }
-        return width;
+        if (i == 1) destination[0] = (byte)('0' + (int)(value % 10));
+        return count;
     }
 
     private static int CountDigits(ulong value)

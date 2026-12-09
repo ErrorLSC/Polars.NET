@@ -248,14 +248,7 @@ internal static class AvroGivenSchema
         /// <summary>The factor from one unit to another: positive multiplies, negative divides (1 or 0: none).</summary>
         private static long Ratio(TimeUnit from, TimeUnit to)
         {
-            static long Nanos(TimeUnit u) => u switch
-            {
-                TimeUnit.Second => 1_000_000_000,
-                TimeUnit.Millisecond => 1_000_000,
-                TimeUnit.Microsecond => 1_000,
-                _ => 1,
-            };
-            long f = Nanos(from), t = Nanos(to);
+            long f = ArrowTypes.NanosPerUnit(from), t = ArrowTypes.NanosPerUnit(to);
             return f >= t ? f / t : -(t / f);
         }
 

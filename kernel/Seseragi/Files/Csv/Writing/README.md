@@ -14,7 +14,6 @@ order is `Files/IO/Writing` (`RowWriter`, `BatchCells`, `TextOut`). Everything h
 | `CsvCell` | Writes one array's values as fields, row by row, over its pinned buffers (`Pins`): `IsNull`, `Write`; `Refusal` (a type CSV cannot hold) and `FormatRefusal` (a format that does not fit a column), checked before anything is written; `For` (the cell of a type) |
 | `FormattedCell`, `NumberCell` | Values written by format into room of a known size, quoted as the column says; numbers grouped by three and given the writer's decimal mark |
 | A cell per type | `NullCell`, `BooleanCell`, `IntegerCell<T>`, `FloatCell<T>`, `DecimalCell`, `BytesCell`, `ViewCell`, `DictionaryCell`, `DateCell`, `TimestampCell`, `TimeCell`, `DurationCell`, `GuidCell` |
-| `CsvTemporal` | Pieces of temporal text: `HH:mm:ss`, a fixed number of digits, an offset as `±HHMM` |
 | `CsvQuoting`, `CsvValueKind`, `FloatLayout` | Which fields of a formatted column are quoted, what such a column holds, how floats are laid out |
 
 ## Rules

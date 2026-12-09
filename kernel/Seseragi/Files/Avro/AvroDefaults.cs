@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Files.Avro;
 
@@ -19,14 +20,8 @@ internal static class AvroDefaults
     {
         var buffer = new ArrayBufferWriter<byte>();
         if (!TryWrite(buffer, schema, value, out string? error))
-            throw new ArgumentException($"The default of '{path}' ({Trim(value)}) does not match its type: {error}.");
+            throw new ArgumentException($"The default of '{path}' ({Utf8Text.Shown(value.GetRawText())}) does not match its type: {error}.");
         return buffer.WrittenSpan.ToArray();
-    }
-
-    private static string Trim(JsonElement value)
-    {
-        string text = value.GetRawText();
-        return text.Length > 80 ? text[..80] + "…" : text;
     }
 
     private static bool TryWrite(ArrayBufferWriter<byte> w, AvroSchema schema, JsonElement v, out string? error)

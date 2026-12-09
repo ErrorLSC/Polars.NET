@@ -3,6 +3,7 @@ using System.Collections.Frozen;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Hashing;
@@ -302,7 +303,7 @@ internal sealed class OrcStripePruning
                     {
                         return (null, null);
                     }
-                    long per = ts.Unit switch { ArrowTimeUnit.Millisecond => NanosPerMilli, ArrowTimeUnit.Microsecond => 1_000L, _ => 1L };
+                    long per = ArrowTypes.NanosPerUnit(ts.Unit);
                     // To the column's unit: the least value at or below the low bound, the greatest at or above the high one.
                     return (Plain8(Math.DivRem(low, per) is var (ql, rl) && rl < 0 ? ql - 1 : ql),
                             Plain8(Math.DivRem(high, per) is var (qh, rh) && rh > 0 ? qh + 1 : qh));

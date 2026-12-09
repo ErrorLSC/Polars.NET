@@ -53,7 +53,7 @@ internal sealed class CsvCharset
     public bool Clean(ReadOnlySpan<byte> unit) => FieldDecoder is null || Ascii.IsValid(unit) || (Utf8Bytes && Utf8.IsValid(unit));
 
     /// <summary>The first invalid byte of a unit (strict reads), or -1.</summary>
-    public int FirstInvalid(ReadOnlySpan<byte> unit) => !Strict ? -1 : FieldDecoder is null ? CsvDecode.FirstInvalidUtf8(unit) : FieldDecoder.FirstInvalid(unit);
+    public int FirstInvalid(ReadOnlySpan<byte> unit) => !Strict ? -1 : FieldDecoder is null ? Kaminari.Sazanami.Text.Utf8Text.FirstInvalid(unit) : FieldDecoder.FirstInvalid(unit);
 
     /// <summary>The bytes a field's text may take once decoded.</summary>
     public static int Room(int bytes) => bytes * 3 + 4;

@@ -5,6 +5,7 @@ using System.Numerics;
 using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Files;
@@ -345,13 +346,7 @@ internal sealed class Partitions
                 else if (value is TimeOnly clock) nanoseconds = clock.Ticks * 100;
                 else if (value is TimeSpan span && span >= TimeSpan.Zero && span < TimeSpan.FromDays(1)) nanoseconds = span.Ticks * 100;
                 else return false;
-                long per = ((TimeType)type).Unit switch
-                {
-                    TimeUnit.Second => 1_000_000_000L,
-                    TimeUnit.Millisecond => 1_000_000L,
-                    TimeUnit.Microsecond => 1_000L,
-                    _ => 1L,
-                };
+                long per = ArrowTypes.NanosPerUnit(((TimeType)type).Unit);
                 if (nanoseconds % per != 0) return false; // finer than the type holds
                 if (type is Time32Type) BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(i * 4), (int)(nanoseconds / per));
                 else BinaryPrimitives.WriteInt64LittleEndian(data.AsSpan(i * 8), nanoseconds / per);

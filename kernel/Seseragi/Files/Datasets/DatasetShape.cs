@@ -6,7 +6,9 @@ using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Filters;
+using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Rows;
+using Kaminari.Sazanami.Text;
 using Microsoft.FSharp.Core;
 
 namespace Kaminari.Seseragi.Files;
@@ -572,7 +574,7 @@ internal sealed class DatasetShape
         string? mine = EnumOf(file), theirs = EnumOf(dataset);
         if (mine != theirs && !(declared && theirs is null))
         {
-            string Describe(string? categories) => categories is null ? "no Enum" : $"an Enum of {Shorten(categories)}";
+            string Describe(string? categories) => categories is null ? "no Enum" : $"an Enum of {Utf8Text.Shown(categories)}";
             return $"'{path}' is {Describe(mine)} in this file but {Describe(theirs)} in the dataset: an Enum's categories are not "
                 + "changed (give the dataset's Schema with the column as plain values, or make the Enums alike).";
         }
@@ -586,10 +588,9 @@ internal sealed class DatasetShape
         };
 
         static string? EnumOf(Field field) => field.Metadata is { } metadata
-            ? metadata.TryGetValue("_PL_ENUM_VALUES2", out string? values) || metadata.TryGetValue("_PL_ENUM_VALUES", out values) ? values : null
+            ? metadata.TryGetValue(EnumCategories.EnumMetadataKey, out string? values) || metadata.TryGetValue(EnumCategories.LegacyEnumMetadataKey, out values) ? values : null
             : null;
 
-        static string Shorten(string text) => text.Length <= 80 ? text : text[..77] + "...";
 
         static Field? ListItem(NestedType type) => type switch
         {

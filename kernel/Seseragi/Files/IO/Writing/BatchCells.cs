@@ -27,6 +27,14 @@ internal sealed unsafe class Pins(int capacity = 8) : IDisposable
         return (byte*)handle.Pointer;
     }
 
+    /// <summary>The data buffers of a string or binary view array (its buffers from the third), pinned, by address.</summary>
+    public nint[] ViewData(ArrayData data)
+    {
+        nint[] buffers = new nint[Math.Max(0, data.Buffers.Length - 2)];
+        for (int i = 0; i < buffers.Length; i++) buffers[i] = (nint)Pin(data.Buffers[i + 2]);
+        return buffers;
+    }
+
     /// <summary>The buffers of <paramref name="data"/>, its children and dictionary (what its cell may pin).</summary>
     public static int Count(ArrayData data)
     {

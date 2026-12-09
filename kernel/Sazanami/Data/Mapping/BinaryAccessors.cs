@@ -11,6 +11,7 @@ using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
 using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Marshalling;
@@ -201,7 +202,7 @@ internal sealed unsafe class StringViewAccessor : TypedColumnAccessor<string>,
             byte* viewPtr = _viewsPtr + ((nint)index << 4);
             int length = *(int*)viewPtr;
             if (length == 0) return string.Empty;
-            if (!_cacheEnabled) return DecodeView(viewPtr, length);
+            if (!_cacheEnabled) return DecodeView(viewPtr);
 
             ulong k0 = *(ulong*)viewPtr;
             ulong k1 = *(ulong*)(viewPtr + 8);
@@ -232,7 +233,7 @@ internal sealed unsafe class StringViewAccessor : TypedColumnAccessor<string>,
                 _cacheEnabled = false;
             }
 
-            string value = DecodeView(viewPtr, length);
+            string value = DecodeView(viewPtr);
             _cacheKeys![2 * slot] = k0;
             _cacheKeys[2 * slot + 1] = k1;
             _cacheValues[slot] = value;
@@ -247,10 +248,7 @@ internal sealed unsafe class StringViewAccessor : TypedColumnAccessor<string>,
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private string DecodeView(byte* viewPtr, int length) =>
-        length <= 12
-            ? Encoding.UTF8.GetString(viewPtr + 4, length)
-            : Encoding.UTF8.GetString((byte*)_dataBufferPtrs![*(int*)(viewPtr + 8)] + *(int*)(viewPtr + 12), length);
+    private string DecodeView(byte* viewPtr) => Encoding.UTF8.GetString(ArrowBytes.OfView(viewPtr, _dataBufferPtrs));
 
     char ITypedAccessor<char>.GetTypedValue(int index)
     {
@@ -270,17 +268,7 @@ internal sealed unsafe class StringViewAccessor : TypedColumnAccessor<string>,
     {
         if (_viewsPtr != null)
         {
-            byte* viewPtr = _viewsPtr + ((nint)index << 4);
-            int length = *(int*)viewPtr;
-            if (length == 0) return [];
-            if (length <= 12)
-            {
-                return new ReadOnlySpan<byte>(viewPtr + 4, length);
-            }
-            int bufIdx = *(int*)(viewPtr + 8);
-            int bufOffset = *(int*)(viewPtr + 12);
-            byte* dataPtr = (byte*)_dataBufferPtrs![bufIdx] + bufOffset;
-            return new ReadOnlySpan<byte>(dataPtr, length);
+            return ArrowBytes.OfView(_viewsPtr + ((nint)index << 4), _dataBufferPtrs);
         }
 
         if (_viewArray != null) return _viewArray.GetBytes(index);

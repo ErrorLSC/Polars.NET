@@ -12,6 +12,7 @@ of your own.
 | Whether two Arrow types hold their values the same way | `ArrowTypes.SameType` |
 | A type as messages show it (`int32`, `decimal128(10, 2)`, `timestamp[us, UTC]`) | `ArrowTypes.Describe` |
 | The precision and scale of any decimal type | `ArrowTypes.DecimalParameters` |
+| Nanoseconds in a time unit; how many of a unit make a second | `ArrowTypes.NanosPerUnit` / `ArrowTypes.UnitsPerSecond` |
 | A field's id from its metadata, or a field with another id | `ArrowFieldIds` (`Of`, `With`, `MetadataKey`) |
 | A file's field names matched to a table's ignoring case | `ArrowNames` (`Match`, `Respell`, `CaseTwins`) |
 | The Arrow type of a .NET type | `ArrowTypeResolver.GetArrowTypeFromNetType` / `TryGetArrowTypeFromNetType` (strict) |

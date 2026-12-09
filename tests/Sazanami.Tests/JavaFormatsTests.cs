@@ -98,6 +98,13 @@ public class JavaFormatsTests
                 }
             }
         }
+        // The widest values (39 digits), every digit after the point at scale 38.
+        Assert.Equal("-170141183460469231731687303715884105728", Utf8(room[..DecimalText.Format(Int128.MinValue, 0, strip: true, room)]));
+        Assert.Equal("-1.70141183460469231731687303715884105728", Utf8(room[..DecimalText.Format(Int128.MinValue, 38, strip: false, room)]));
+        Assert.Equal("1.70141183460469231731687303715884105727", Utf8(room[..DecimalText.Format(Int128.MaxValue, 38, strip: true, room)]));
+        Assert.Equal("-0.00000000000000000000000000000000000001", Utf8(room[..DecimalText.Format(-1, 38, strip: false, room)]));
+        Assert.Equal("0", Utf8(room[..DecimalText.Format(0, 38, strip: true, room)]));
+        Assert.Equal("100", Utf8(room[..DecimalText.Format(10000, 2, strip: true, room)]));
         // Negative scales: zeros after the digits (none after a zero), as BigDecimal.toPlainString.
         Assert.Equal("-12300", Utf8(room[..DecimalText.Format(-123, -2, strip: true, room)]));
         Assert.Equal("0", Utf8(room[..DecimalText.Format(0, -3, strip: false, room)]));

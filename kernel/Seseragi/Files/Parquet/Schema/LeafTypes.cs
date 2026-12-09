@@ -192,15 +192,6 @@ internal static class LeafTypes
     /// <summary>The digits a two's complement of <paramref name="bytes"/> bytes always holds: floor(log10(2^(8n-1) - 1)).</summary>
     public static int MaxDigits(int bytes) => (int)Math.Floor((8 * bytes - 1) * Math.Log10(2));
 
-    /// <summary>Nanoseconds per unit.</summary>
-    public static long Nanos(TimeUnit unit) => unit switch
-    {
-        TimeUnit.Second => 1_000_000_000,
-        TimeUnit.Millisecond => 1_000_000,
-        TimeUnit.Microsecond => 1_000,
-        _ => 1,
-    };
-
     public static TimeUnit Arrow(ParquetTimeUnit unit) => unit switch
     {
         ParquetTimeUnit.Millis => TimeUnit.Millisecond,

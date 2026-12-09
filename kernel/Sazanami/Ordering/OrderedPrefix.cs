@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Buffers;
 
 namespace Kaminari.Sazanami.Ordering;
@@ -178,7 +179,7 @@ public static class OrderedPrefix
             Signed(values, images);
             return;
         }
-        long from = PerSecond(stored), to = PerSecond(unit);
+        long from = ArrowTypes.UnitsPerSecond(stored), to = ArrowTypes.UnitsPerSecond(unit);
         if (from > to)
         {
             long divisor = from / to;
@@ -195,15 +196,6 @@ public static class OrderedPrefix
             (long q, long r) = Math.DivRem(value, divisor);
             return r < 0 ? q - 1 : q;
         }
-
-        static long PerSecond(TimeUnit u) => u switch
-        {
-            TimeUnit.Second => 1,
-            TimeUnit.Millisecond => 1_000,
-            TimeUnit.Microsecond => 1_000_000,
-            TimeUnit.Nanosecond => 1_000_000_000,
-            _ => throw new NotSupportedException($"The time unit {u}."),
-        };
     }
 
     private static void Decimals(IArrowArray column, Span<ulong> images)

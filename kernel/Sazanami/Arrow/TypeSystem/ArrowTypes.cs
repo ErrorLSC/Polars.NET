@@ -49,6 +49,24 @@ internal static class ArrowTypes
         _ => type.Name,
     };
 
+    /// <summary>Nanoseconds in one <paramref name="unit"/>: 1 000 000 000 in a second, 1 in a nanosecond.</summary>
+    public static long NanosPerUnit(TimeUnit unit) => unit switch
+    {
+        TimeUnit.Second => 1_000_000_000,
+        TimeUnit.Millisecond => 1_000_000,
+        TimeUnit.Microsecond => 1_000,
+        _ => 1,
+    };
+
+    /// <summary>How many of <paramref name="unit"/> make a second: 1 for seconds, 1 000 000 000 for nanoseconds.</summary>
+    public static long UnitsPerSecond(TimeUnit unit) => unit switch
+    {
+        TimeUnit.Second => 1,
+        TimeUnit.Millisecond => 1_000,
+        TimeUnit.Microsecond => 1_000_000,
+        _ => 1_000_000_000,
+    };
+
     private static string Unit(TimeUnit unit) => unit switch
     {
         TimeUnit.Second => "s",

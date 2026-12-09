@@ -317,13 +317,7 @@ internal static class ColumnDefaults
     /// <summary>Nanoseconds in <paramref name="unit"/> as <paramref name="width"/> bytes; null when finer than the unit or out of range.</summary>
     private static byte[]? Scaled(Int128 nanos, TimeUnit unit, int width)
     {
-        long per = unit switch
-        {
-            TimeUnit.Second => 1_000_000_000L,
-            TimeUnit.Millisecond => 1_000_000L,
-            TimeUnit.Microsecond => 1_000L,
-            _ => 1L,
-        };
+        long per = ArrowTypes.NanosPerUnit(unit);
         if (nanos % per != 0) return null;
         Int128 count = nanos / per;
         if (width == 4 ? count < int.MinValue || count > int.MaxValue : count < long.MinValue || count > long.MaxValue) return null;

@@ -4,6 +4,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Json;
+using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.IO;
 
 namespace Kaminari.Seseragi.Files.Json.Reading;
@@ -52,19 +53,6 @@ internal static class JsonLines
     /// <summary>The input's bytes with a leading byte order mark left out.</summary>
     public static ReadOnlySpan<byte> WithoutMark(ReadOnlySpan<byte> bytes, bool fileStart) =>
         fileStart && bytes.StartsWith(ByteOrderMark) ? bytes[ByteOrderMark.Length..] : bytes;
-
-    /// <summary>Where the first byte that is not UTF-8 is, or -1 (lines read before it fail first, in input order).</summary>
-    public static int FirstInvalidUtf8(ReadOnlySpan<byte> bytes)
-    {
-        if (Utf8.IsValid(bytes)) return -1;
-        int at = 0;
-        while (at < bytes.Length)
-        {
-            if (System.Text.Rune.DecodeFromUtf8(bytes[at..], out _, out int consumed) != System.Buffers.OperationStatus.Done) return at;
-            at += consumed;
-        }
-        return -1;
-    }
 
     /// <summary>The failure of a line holding the first byte that is not UTF-8.</summary>
     public static JsonFormatException NotUtf8() => new("The input is not UTF-8.");
@@ -290,7 +278,7 @@ internal static class JsonDecode
         StructColumn? root = settings.Root(builder);
         try
         {
-            int invalid = JsonLines.FirstInvalidUtf8(bytes), inBatch = 0;
+            int invalid = Utf8Text.FirstInvalid(bytes), inBatch = 0;
             var elements = new JsonElements(bytes, input.FileStart, input.FileEnd);
             // The builders take each batch's rows at once: as many as the scan counted, or as the first element's size
             // makes the unit hold.
@@ -356,7 +344,7 @@ internal static class JsonDecode
     {
         ReadOnlySpan<byte> bytes = input.Memory.Span;
         var unit = new JsonUnit();
-        int invalid = JsonLines.FirstInvalidUtf8(bytes);
+        int invalid = Utf8Text.FirstInvalid(bytes);
         var elements = new JsonElements(bytes, input.FileStart, input.FileEnd);
         while (shape.Records < limit)
         {

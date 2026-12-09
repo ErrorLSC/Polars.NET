@@ -107,17 +107,7 @@ internal sealed class Utf8TextDecoder(bool replace) : TextDecoder(replace)
 {
     public override TextLayout Layout => TextLayout.AsciiCompatible;
 
-    public override int FirstInvalid(ReadOnlySpan<byte> source)
-    {
-        if (Utf8.IsValid(source)) return -1;
-        int at = 0;
-        while (at < source.Length)
-        {
-            if (Rune.DecodeFromUtf8(source[at..], out _, out int length) != OperationStatus.Done) return at;
-            at += length;
-        }
-        return -1;
-    }
+    public override int FirstInvalid(ReadOnlySpan<byte> source) => Utf8Text.FirstInvalid(source);
 
     private protected override TextDecoder Strict() => new Utf8TextDecoder(false);
 
@@ -128,7 +118,7 @@ internal sealed class Utf8TextDecoder(bool replace) : TextDecoder(replace)
         while (at < source.Length)
         {
             // Valid runs are copied as they are; only an invalid or cut sequence stops the run.
-            int valid = whole ? source.Length : ValidPrefix(source[at..]);
+            int valid = whole ? source.Length : Utf8Text.ValidPrefix(source[at..]);
             if (destination.Length - w < valid)
             {
                 consumed = at;
@@ -165,20 +155,6 @@ internal sealed class Utf8TextDecoder(bool replace) : TextDecoder(replace)
         consumed = at;
         written = w;
         return OperationStatus.Done;
-
-        static int ValidPrefix(ReadOnlySpan<byte> text)
-        {
-            int p = 0;
-            while (p < text.Length)
-            {
-                int ascii = text[p..].IndexOfAnyExceptInRange((byte)0, (byte)0x7F);
-                if (ascii < 0) return text.Length;
-                p += ascii;
-                if (Rune.DecodeFromUtf8(text[p..], out _, out int length) != OperationStatus.Done) return p;
-                p += length;
-            }
-            return p;
-        }
     }
 }
 

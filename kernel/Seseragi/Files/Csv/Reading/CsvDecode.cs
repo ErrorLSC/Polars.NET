@@ -1,4 +1,3 @@
-using System.Text.Unicode;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
@@ -634,17 +633,4 @@ internal static class CsvDecode
         FieldEnd.TooManyFields => $"the record has more fields than the {columns} columns (check the separator, or truncate ragged lines)",
         _ => end.ToString(),
     };
-
-    /// <summary>Where the first byte that is not UTF-8 is, or -1.</summary>
-    public static int FirstInvalidUtf8(ReadOnlySpan<byte> bytes)
-    {
-        if (System.Text.Ascii.IsValid(bytes) || Utf8.IsValid(bytes)) return -1;
-        int at = 0;
-        while (at < bytes.Length)
-        {
-            if (System.Text.Rune.DecodeFromUtf8(bytes[at..], out _, out int consumed) != System.Buffers.OperationStatus.Done) return at;
-            at += consumed;
-        }
-        return -1;
-    }
 }

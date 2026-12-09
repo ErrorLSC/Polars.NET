@@ -21,6 +21,7 @@ writing an unzip, a bit packer or an optional-type check of your own.
 | The payload type and wrapper of `Nullable<T>`, F# option or value option; a boxed optional's value | `ClrTypeHelper` (`GetOptionalInfo` → `OptionalKind`, `UnwrapCoreType`, `UnwrapOptionalValue`, `BuildUnwrapExpression`) |
 | A type's properties as columns (F# records in field order), its element type, scalar / struct / tuple tests, type promotion, the `[JsonPropertyName]` of a member | `ClrTypeHelper` (`GetModelProperties`, `TryGetEnumerableElementType`, `IsScalarType`, `IsStructType`, `IsTupleOrAnonymousType`, `PromoteType`, `GetSerializedName`) |
 | How an enum maps to an engine Enum: categories, metadata, member by name | `EnumCategories` (`UsesEnumDataType`, `GetCategories`, `TryGetArrowFieldMetadata`, `TryGetMember`, `GetCategory`) |
+| The categories of an Enum's field metadata (written by the engine or by `TryGetArrowFieldMetadata`) | `EnumCategories.DecodeCategories` (keys `EnumMetadataKey`, `LegacyEnumMetadataKey`) |
 | Enum members found from UTF-8 text by name, any case or number (typed row readers) | `EnumNameLookup` (internal; `Members`, `Find`, `Name`) |
 | Columns of a container of sequences (one property per column) | `SoAColumnExtractor<T, TColumn>.GetFactories()` with an `IColumnSink<TColumn>` |
 | Columns of row dictionaries, their types inferred | `DictSchemaTransposer.Transpose` with an `IColumnSink<TColumn>` |

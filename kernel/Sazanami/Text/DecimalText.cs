@@ -20,37 +20,44 @@ internal static class DecimalText
     /// One digit at least before the point; with <paramref name="strip"/> no zeros at the end of the fraction (and no
     /// point when none is left). A zero is never negative.
     /// </summary>
+    [System.Runtime.CompilerServices.SkipLocalsInit]
     public static int Format(Int128 unscaled, int scale, bool strip, Span<byte> destination)
     {
-        Span<byte> digits = stackalloc byte[40];
-        UInt128 magnitude = unscaled < 0 ? -(UInt128)unscaled : (UInt128)unscaled;
-        magnitude.TryFormat(digits, out int count, default, CultureInfo.InvariantCulture);
         int at = 0;
         if (unscaled < 0) destination[at++] = (byte)'-';
+        UInt128 magnitude = unscaled < 0 ? -(UInt128)unscaled : (UInt128)unscaled;
         if (scale <= 0)
         {
-            digits[..count].CopyTo(destination[at..]);
-            at += count;
+            magnitude.TryFormat(destination[at..], out int length, default, CultureInfo.InvariantCulture);
+            at += length;
             if (unscaled == 0 || scale == 0) return at;
             destination.Slice(at, -scale).Fill((byte)'0');
             return at - scale;
         }
-        // Zeros before the digits so that one is left of the point.
-        int padded = Math.Max(count, scale + 1), zeros = padded - count, whole = padded - scale, fraction = scale;
+        // The digits apart, then copied around the point (no copy over itself).
+        Span<byte> digits = stackalloc byte[40];
+        magnitude.TryFormat(digits, out int count, default, CultureInfo.InvariantCulture);
+        int whole = count - scale, start = Math.Max(whole, 0), end = count;
+        if (whole > 0)
+        {
+            digits[..whole].CopyTo(destination[at..]);
+            at += whole;
+        }
+        else destination[at++] = (byte)'0';
         if (strip)
         {
-            while (fraction > 0 && Digit(digits, zeros, whole + fraction - 1) == '0') fraction--;
+            // The fraction's trailing zeros, then a bare point, left out.
+            while (end > start && digits[end - 1] == (byte)'0') end--;
+            if (end == start) return at;
         }
-        for (int i = 0; i < whole; i++) destination[at++] = Digit(digits, zeros, i);
-        if (fraction > 0)
+        destination[at++] = (byte)'.';
+        if (whole < 0)
         {
-            destination[at++] = (byte)'.';
-            for (int i = 0; i < fraction; i++) destination[at++] = Digit(digits, zeros, whole + i);
+            destination.Slice(at, -whole).Fill((byte)'0');
+            at -= whole;
         }
-        return at;
-
-        // Digit i of the digits with zeros before them.
-        static byte Digit(ReadOnlySpan<byte> digits, int zeros, int i) => i < zeros ? (byte)'0' : digits[i - zeros];
+        digits[start..end].CopyTo(destination[at..]);
+        return at + end - start;
     }
 
     /// <inheritdoc cref="Format(Int128, int, bool, Span{byte})"/>

@@ -1,6 +1,7 @@
 using System.Buffers.Text;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Text;
 
@@ -100,7 +101,7 @@ internal sealed class DurationColumn(NativeColumnBuilder b, string name, CsvValu
     public override int Decode(ReadOnlySpan<byte> unit, ReadOnlySpan<CsvField> fields, int count, out CsvValueError? error)
     {
         error = null;
-        long divisor = timeUnit switch { TimeUnit.Second => 1_000_000_000, TimeUnit.Millisecond => 1_000_000, TimeUnit.Microsecond => 1000, _ => 1 };
+        long divisor = ArrowTypes.NanosPerUnit(timeUnit);
         for (int r = 0; r < count; r++)
         {
             if (!Text(unit, fields[r], r, out ReadOnlySpan<byte> text))
@@ -109,7 +110,7 @@ internal sealed class DurationColumn(NativeColumnBuilder b, string name, CsvValu
                 continue;
             }
             ReadOnlySpan<byte> trimmed = text.Trim(" \t"u8);
-            if (!(IsoTemporal.TryParseDuration(trimmed, out Int128 nanos) || TryClock(trimmed, out nanos)))
+            if (!(IsoTemporal.TryParseDuration(trimmed, out Int128 nanos) || IsoTemporal.TryParseClockDuration(trimmed, out nanos)))
             {
                 if (!Refuse(text, "{value} is not a duration (ISO 8601 such as PT1.5S, or [-][d.]hh:mm:ss[.f])", out error, hint: false)) return r;
                 continue;
@@ -128,14 +129,6 @@ internal sealed class DurationColumn(NativeColumnBuilder b, string name, CsvValu
             _b.Append((long)value);
         }
         return -1;
-    }
-
-    private static bool TryClock(ReadOnlySpan<byte> text, out Int128 nanos)
-    {
-        nanos = 0;
-        if (text.IndexOf((byte)':') < 0 || !Utf8Parser.TryParse(text, out TimeSpan span, out int used, 'c') || used != text.Length) return false;
-        nanos = (Int128)span.Ticks * 100;
-        return true;
     }
 }
 

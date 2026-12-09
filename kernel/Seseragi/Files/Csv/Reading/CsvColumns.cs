@@ -195,22 +195,12 @@ internal abstract class CsvColumn(NativeColumnBuilder builder, string name, CsvV
             error = null;
             return true;
         }
-        string shown = Shown(text);
+        string shown = Utf8Text.Shown(text);
         string fixes = hint && InferredFrom > 0
             ? $" (the column's type was inferred from the first {InferredFrom} rows: give the column its type in SchemaOverrides, or a larger InferSchemaLength)"
             : "";
         error = new CsvValueError(Name, shown, $"column '{Name}': {why.Replace("{value}", $"'{shown}'")}{fixes}");
         return false;
-    }
-
-    /// <summary>A value's text for errors (shortened).</summary>
-    public static string Shown(ReadOnlySpan<byte> text)
-    {
-        ReadOnlySpan<byte> head = text[..Math.Min(text.Length, 60)];
-        // Cut whole UTF-8 sequences only.
-        while (head.Length < text.Length && head.Length > 0 && (head[^1] & 0xC0) == 0x80) head = head[..^1];
-        if (head.Length < text.Length && head.Length > 0 && head[^1] >= 0xC0) head = head[..^1];
-        return Encoding.UTF8.GetString(head) + (head.Length < text.Length ? "…" : "");
     }
 
     /// <summary>The text after leading spaces and tabs (typed numbers skip them, as the engine's builders do).</summary>
@@ -306,28 +296,10 @@ internal abstract class CsvColumn(NativeColumnBuilder builder, string name, CsvV
             Time64Type t => new TimeColumn(builder, name, rules, t.Unit),
             StringType or LargeStringType or StringViewType => new StringColumn(builder, name, rules),
             DictionaryType { ValueType: StringType } when field.Metadata?.GetValueOrDefault(EnumCategories.EnumMetadataKey) is { } encoded =>
-                new EnumColumn((NativeDictionaryBuilder)builder, name, rules, EnumValues(encoded)),
+                new EnumColumn((NativeDictionaryBuilder)builder, name, rules, EnumCategories.DecodeCategories(encoded)),
             DictionaryType { ValueType: StringType } => new DictionaryColumn((NativeDictionaryBuilder)builder, name, rules),
             _ => throw new NotSupportedException($"Column '{name}': CSV reads no values of type {ArrowTypes.Describe(field.DataType)}."),
         };
-    }
-
-    /// <summary>The categories of an Enum's metadata (each prefixed with its UTF-8 byte length and ';').</summary>
-    public static string[] EnumValues(string encoded)
-    {
-        List<string> values = [];
-        byte[] bytes = Encoding.UTF8.GetBytes(encoded);
-        int at = 0;
-        while (at < bytes.Length)
-        {
-            int semicolon = System.Array.IndexOf(bytes, (byte)';', at);
-            if (semicolon < 0 || !int.TryParse(bytes.AsSpan(at, semicolon - at), NumberStyles.None, CultureInfo.InvariantCulture, out int length)
-                || semicolon + 1 + length > bytes.Length)
-                throw new ArgumentException($"The Enum categories '{encoded}' are not length-prefixed.");
-            values.Add(Encoding.UTF8.GetString(bytes, semicolon + 1, length));
-            at = semicolon + 1 + length;
-        }
-        return [.. values];
     }
 }
 
@@ -788,7 +760,7 @@ internal sealed class TimeColumn(NativeColumnBuilder b, string name, CsvValueRul
     public override int Decode(ReadOnlySpan<byte> unit, ReadOnlySpan<CsvField> fields, int count, out CsvValueError? error)
     {
         error = null;
-        long divisor = timeUnit == TimeUnit.Microsecond ? 1000 : 1;
+        long divisor = ArrowTypes.NanosPerUnit(timeUnit);
         for (int r = 0; r < count; r++)
         {
             if (!Text(unit, fields[r], r, out ReadOnlySpan<byte> text))

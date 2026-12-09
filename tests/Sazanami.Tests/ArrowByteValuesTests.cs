@@ -8,7 +8,8 @@ namespace Sazanami.Tests;
 
 /// <summary>
 /// <see cref="ArrowByteValues"/> reads what <see cref="ArrowBytes.Of"/> reads: every layout, whole and sliced, views
-/// inline (up to 12 bytes, 12 included) and in data buffers (several, values switching between them).
+/// inline (up to 12 bytes, 12 included) and in data buffers (several, values switching between them); a pinned view
+/// (<see cref="ArrowBytes.OfView"/>) likewise.
 /// </summary>
 public class ArrowByteValuesTests
 {
@@ -74,6 +75,26 @@ public class ArrowByteValuesTests
         {
             var values = new ArrowByteValues(array);
             for (int i = 0; i < array.Length; i++) Assert.Equal(ArrowBytes.Of(array, i).ToArray(), values.Get(i).ToArray());
+        }
+    }
+
+    [Theory]
+    [InlineData("view")]
+    [InlineData("views2")]
+    public unsafe void A_pinned_view_reads_as_ArrowBytes_reads_it(string layout)
+    {
+        IArrowArray array = Array(layout);
+        ArrowBuffer[] buffers = array.Data.Buffers;
+        System.Buffers.MemoryHandle[] pins = [.. buffers.Skip(1).Select(static b => b.Memory.Pin())];
+        try
+        {
+            nint[] data = [.. pins.Skip(1).Select(static p => (nint)p.Pointer)];
+            byte* views = (byte*)pins[0].Pointer;
+            for (int i = 0; i < array.Length; i++) Assert.Equal(ArrowBytes.Of(array, i).ToArray(), ArrowBytes.OfView(views + 16 * i, data).ToArray());
+        }
+        finally
+        {
+            foreach (System.Buffers.MemoryHandle pin in pins) pin.Dispose();
         }
     }
 
