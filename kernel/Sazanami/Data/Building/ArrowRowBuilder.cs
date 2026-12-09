@@ -27,8 +27,8 @@ namespace Kaminari.Sazanami.Data.Building;
 /// as a UTC timestamp in microseconds, <see cref="TimeSpan"/> as a duration in microseconds, <see cref="TimeOnly"/> as
 /// time64 in nanoseconds, <see cref="DateOnly"/> as date32; strings and chars as string views, <c>byte[]</c> and
 /// <see cref="Guid"/> as binary views; enums as a dictionary of their member names carrying the engine's Enum metadata
-/// ([Flags] enums as their underlying integers); collections (dictionaries included, as lists of Key/Value structs)
-/// as large lists; nested records and classes as structs. A type with nothing of that (object, a class without
+/// ([Flags] enums as their underlying integers); collections as large lists, dictionaries as
+/// Arrow maps (a non-null <c>key</c>, a nullable <c>value</c>); nested records and classes as structs. A type with nothing of that (object, a class without
 /// readable properties) is written as its <see cref="object.ToString"/>. Value types are non-nullable columns; reference
 /// types, <see cref="Nullable{T}"/>, F# options, list items and every member of a nested record nullable ones.
 /// </para>
@@ -62,7 +62,7 @@ public sealed class ArrowRowBuilder<[DynamicallyAccessedMembers(DynamicallyAcces
     public static bool RowsAreRecords => Plan.Value.RowsAreRecords;
 
     /// <summary>
-    /// The columns holding dictionaries (lists of Key / Value structs), by path: struct members joined by '.', a list's
+    /// The columns holding dictionaries (Arrow maps), by path: struct members joined by '.', a list's
     /// item as <c>[]</c>, a map's key and value as <c>.key</c> / <c>.value</c> (as the Parquet writer names columns).
     /// </summary>
     public static IReadOnlySet<string> MapColumns => Plan.Value.MapColumns;

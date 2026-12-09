@@ -9,7 +9,7 @@ namespace Kaminari.Sazanami.Data.Database;
 public static class DataReaderExtensions
 {
     /// <summary>
-    /// From SchemaTable of IDataReader infer Arrow Schema.
+    /// The Arrow schema of the reader's columns, from each column's name and .NET type (<see cref="IDataRecord.GetName"/>, <see cref="IDataRecord.GetFieldType"/>).
     /// </summary>
     public static Schema GetArrowSchema(this IDataReader reader)
         => ArrowTypeResolver.GetSchemaFromDataReader(reader);

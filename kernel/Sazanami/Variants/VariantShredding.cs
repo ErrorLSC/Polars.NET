@@ -15,8 +15,8 @@ namespace Kaminari.Sazanami.Variants;
 /// field groups, each group a <c>value</c> / <c>typed_value</c> pair again) becomes one encoded value per row. A
 /// missing value where one is required (the variant itself, an array element) reads as Variant null; a field missing
 /// from an object is left out of it. Data the specification forbids is refused: a <c>value</c> beside a primitive or
-/// array <c>typed_value</c>, a non-object <c>value</c> beside shredded fields, a field name the metadata lacks. A field both shredded and in the
-/// <c>value</c> object reads as the shredded one (the specification lets readers assume it is not in <c>value</c>).
+/// array <c>typed_value</c>, a non-object <c>value</c> beside shredded fields, a field name the metadata lacks, a field both
+/// shredded and in the <c>value</c> object (the specification forbids writing it twice).
 /// </summary>
 public static class VariantShredding
 {
