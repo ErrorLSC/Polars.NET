@@ -67,7 +67,24 @@ public sealed class LeakCheckFramework : XunitTestFramework
             if (threads == 0) threads = Environment.ProcessorCount;
             using var collections = threads > 0 ? new SemaphoreSlim(threads) : null;
             _collections = collections;
+            bool serial = ExecutionOptions.DisableParallelization()
+                ?? behavior?.GetNamedArgument<bool>(nameof(CollectionBehaviorAttribute.DisableTestParallelization)) ?? false;
+            if (!serial) EnoughWorkers(threads > 0 ? threads : Environment.ProcessorCount);
             return await base.RunTestCollectionsAsync(messageBus, cancellationTokenSource);
+
+            // Tests run side by side keep the pool's workers busy: the runner holds two for the whole run (vstest's
+            // message loop, xunit's run of the assembly), and CPU-bound test bodies fill the CPUs, at which point the pool
+            // stopped adding workers for seconds (seen: 7 workers, 53,000 items queued, 1-6 done a second, CPU 89 % of
+            // a 4-CPU quota); a test waiting for one (an async continuation, a work group's helper) waited for its
+            // neighbours to end, 2 to 5 s and more. So the pool keeps workers for the runner's two, one for each
+            // collection at once and one more for each (its continuations, its work groups' helpers), made at once when
+            // work is queued. Not more: four for each kept as many busy in the Files tests, whose pool grows past them
+            // anyway, and made them 10 % slower. Serial projects keep the pool as it is (their tests limit it themselves).
+            static void EnoughWorkers(int collections)
+            {
+                ThreadPool.GetMinThreads(out int workers, out int ports);
+                if (workers < 2 * collections + 2) ThreadPool.SetMinThreads(2 * collections + 2, ports);
+            }
         }
 
         protected override async Task<RunSummary> RunTestCollectionAsync(IMessageBus messageBus, ITestCollection testCollection,
