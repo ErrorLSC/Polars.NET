@@ -99,6 +99,15 @@ public class IsoTemporalTests
         Assert.Equal(nanos, n);
     }
 
+    [Fact]
+    public void DurationParts_TakeNineteenDigits()
+    {
+        // Nineteen nines of weeks: past a long of nanoseconds, still exact (the column's unit and range are the caller's).
+        Assert.True(IsoTemporal.TryParseDuration(U("-P9999999999999999999W"), out Int128 n));
+        Assert.Equal(-(Int128)9_999_999_999_999_999_999UL * 604_800_000_000_000L, n);
+        Assert.False(IsoTemporal.TryParseDuration(U("PT10000000000000000000S"), out _));
+    }
+
     [Theory]
     [InlineData("P")]
     [InlineData("PT")]
@@ -172,8 +181,7 @@ public class IsoTemporalTests
     {
         Span<byte> room = stackalloc byte[IsoTemporal.MaxDurationBytes];
         Assert.Equal(text, Written(IsoTemporal.FormatDuration(value, unitNanos, room), room));
-        // And read back to the same nanoseconds (the reader takes up to 18 digits a part: not the 19 of the widest seconds).
-        if (Math.Abs((double)value * unitNanos / 1e9) >= 1e18) return;
+        // And read back to the same nanoseconds.
         Assert.True(IsoTemporal.TryParseDuration(Encoding.ASCII.GetBytes(text), out Int128 nanos));
         Assert.Equal((Int128)value * unitNanos, nanos);
     }

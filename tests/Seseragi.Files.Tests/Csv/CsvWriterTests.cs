@@ -232,6 +232,21 @@ public class CsvWriterTests
         Assert.Equal("d\nP0D\nPT1.5S\n-PT90S\nPT0.001S\nPT86400S\n", CsvWriter.WriteString(schema, [batch]));
     }
 
+    [Fact]
+    public void TheWidestDurations_ReadBack()
+    {
+        var schema = new Schema([F("d", DurationType.Second)], null);
+        long[] values = [long.MaxValue, long.MinValue, -1];
+        using var batch = new RecordBatch(schema, [new DurationArray(new ArrayData(schema.FieldsList[0].DataType, values.Length, 0, 0,
+            [ArrowBuffer.Empty, new ArrowBuffer(values.SelectMany(BitConverter.GetBytes).ToArray())]))], values.Length);
+        string text = CsvWriter.WriteString(schema, [batch]);
+        Assert.Equal("d\nPT9223372036854775807S\n-PT9223372036854775808S\n-PT1S\n", text);
+        using CsvReader reader = CsvReader.Open(new MemoryStream(Encoding.UTF8.GetBytes(text)), new CsvReadOptions { Schema = schema });
+        List<RecordBatch> back = [.. reader.ReadBatches()];
+        try { Assert.Equal(ArrowRender.Rows([batch]), ArrowRender.Rows(back)); }
+        finally { back.ForEach(b => b.Dispose()); }
+    }
+
     // ---------------------------------------------------------------- numbers: deviations from the reference engine, groups
 
     private static RecordBatch Numbers(out Schema schema, double?[] doubles, float?[]? floats = null, long?[]? longs = null, (int Scale, long?[] Unscaled)? decimals = null)

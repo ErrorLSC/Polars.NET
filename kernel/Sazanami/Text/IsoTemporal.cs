@@ -90,8 +90,9 @@ internal static partial class IsoTemporal
     }
 
     /// <summary>
-    /// An ISO 8601 duration, <c>[-]P[nW][nD][T[nH][nM][n[.f]S]]</c> with at least one part (the fraction on the seconds
-    /// only, up to nine digits), as nanoseconds; weeks are 7 days, days 24 hours (as dataframe engines write durations).
+    /// An ISO 8601 duration, <c>[-]P[nW][nD][T[nH][nM][n[.f]S]]</c> with at least one part (up to 19 digits each, so
+    /// the widest <c>long</c> of seconds reads back; the fraction on the seconds only, up to nine digits), as
+    /// nanoseconds; weeks are 7 days, days 24 hours (as dataframe engines write durations).
     /// </summary>
     public static bool TryParseDuration(ReadOnlySpan<byte> text, out Int128 nanos)
     {
@@ -115,8 +116,8 @@ internal static partial class IsoTemporal
             }
             int digits = 0;
             while (digits < text.Length && (uint)(text[digits] - '0') <= 9) digits++;
-            if (digits == 0 || digits > 18) return false;
-            long value = long.Parse(text[..digits], provider: System.Globalization.CultureInfo.InvariantCulture);
+            if (digits == 0 || digits > 19) return false;
+            ulong value = ulong.Parse(text[..digits], provider: System.Globalization.CultureInfo.InvariantCulture);
             text = text[digits..];
             long fraction = 0;
             if (!text.IsEmpty && text[0] == '.')
