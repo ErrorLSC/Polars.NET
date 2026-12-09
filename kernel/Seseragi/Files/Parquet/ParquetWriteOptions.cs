@@ -36,9 +36,10 @@ public sealed record ParquetWriteOptions
     public int RowGroupRows { get; init; } = DefaultRowGroupRows;
 
     /// <summary>
-    /// The rows of a row group unless set (as Polars' own sink and DuckDB cut them): readers spread a file's row groups
-    /// over their threads and skip them by their statistics, so row groups of a million rows read slower (a fifth to
-    /// two thirds, Polars' reader and ours alike), while writes are as fast down to about this size and slower below it.
+    /// The rows of a row group unless set (as DuckDB and other engines' sinks cut them): readers spread a file's row
+    /// groups over their threads and skip them by their statistics, so row groups of a million rows read slower (a fifth
+    /// to two thirds, other engines' readers and ours alike), while writes are as fast down to about this size and
+    /// slower below it.
     /// </summary>
     internal const int DefaultRowGroupRows = 122_880;
 
