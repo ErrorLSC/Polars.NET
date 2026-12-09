@@ -175,6 +175,9 @@ public sealed record ParquetReadOptions
     /// <summary>The rows a slice of a row group decoded in slices holds at least (whole batches; tests use small ones).</summary>
     internal int SliceTarget { get; init; } = ParquetReader.SliceTarget;
 
+    /// <summary>Whether a column's slices that start in one page decode as one (for measurements).</summary>
+    internal bool MergeCoarseSlices { get; init; } = true;
+
     internal void Validate()
     {
         if (BatchSize <= 0) throw new ArgumentOutOfRangeException(nameof(BatchSize), BatchSize, "The batch size must be positive.");

@@ -57,6 +57,58 @@ internal static class PageCodecs
             throw new ParquetFormatException($"A {Name(codec)} page decompressed to {written} bytes; its header says {destination.Length}.");
     }
 
+    /// <summary>
+    /// Whether <see cref="DecompressPrefix"/> takes pages of <paramref name="codec"/>: those whose start decompresses
+    /// alone for a part of the whole page's work. Zstandard decodes whole blocks of 128 KiB (measured on pyarrow's nested
+    /// pages of 437 KiB: a page's levels cost 29 % of decompressing it whole; a row group's records counted so cost 23 %
+    /// of what slicing it saves at 4 threads, which still reads it in 0.76 of its time whole, 0.92 at 16). Not Brotli
+    /// (its first metablock is most of a page: slicing lost), nor the deprecated LZ4, whose framing is trusted only once
+    /// all of it parses.
+    /// </summary>
+    public static bool CanDecompressPrefix(CompressionCodec codec) => codec is CompressionCodec.Uncompressed or CompressionCodec.Snappy
+        or CompressionCodec.Gzip or CompressionCodec.Zstd or CompressionCodec.Lz4Raw;
+
+    /// <summary>
+    /// Decompresses the start of a page into <paramref name="destination"/> (as long as the whole page): at least its
+    /// first <paramref name="minimum"/> bytes, perhaps more; returns the bytes written, the leading bytes of what
+    /// <see cref="Decompress"/> writes. The rest of the page is neither decoded nor checked. Only codecs
+    /// <see cref="CanDecompressPrefix"/> takes.
+    /// </summary>
+    /// <exception cref="ParquetFormatException">The part decoded is damaged, or the page ends early.</exception>
+    public static int DecompressPrefix(CompressionCodec codec, ReadOnlySpan<byte> source, Span<byte> destination, int minimum)
+    {
+        int written;
+        try
+        {
+            written = codec switch
+            {
+                CompressionCodec.Uncompressed => Copy(source[..Math.Min(source.Length, minimum)], destination[..Math.Min(source.Length, minimum)]),
+                CompressionCodec.Snappy => SnappyBlock.DecompressPrefix(source, destination, minimum),
+                CompressionCodec.Gzip => GzipPrefix(source, destination, minimum),
+                CompressionCodec.Zstd => ZstdBlock.DecompressPrefix(source, destination, minimum),
+                CompressionCodec.Lz4Raw => Lz4Block.DecompressPrefix(source, destination, minimum),
+                _ => throw new ArgumentException($"The start of {Name(codec)} pages is not decompressed alone.", nameof(codec)),
+            };
+        }
+        catch (Exception e) when (e is InvalidDataException or ArgumentException or IndexOutOfRangeException)
+        {
+            throw new ParquetFormatException($"A {Name(codec)} page is damaged: {e.Message}", e);
+        }
+        if (written < minimum) throw new ParquetFormatException($"A {Name(codec)} page decompressed to {written} bytes; its header says {destination.Length}.");
+        return written;
+
+        static unsafe int GzipPrefix(ReadOnlySpan<byte> source, Span<byte> destination, int minimum)
+        {
+            if (source.IsEmpty) return 0;
+            fixed (byte* p = source)
+            {
+                using var input = new UnmanagedMemoryStream(p, source.Length);
+                using var gzip = new GZipStream(input, CompressionMode.Decompress);
+                return gzip.ReadAtLeast(destination, minimum, throwOnEndOfStream: false);
+            }
+        }
+    }
+
     private static int Copy(ReadOnlySpan<byte> source, Span<byte> destination)
     {
         if (source.Length != destination.Length) return source.Length;

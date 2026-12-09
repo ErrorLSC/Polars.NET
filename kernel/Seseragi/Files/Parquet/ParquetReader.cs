@@ -321,7 +321,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// <summary>The rows read of each row group read (null: all of them), in its own numbering (for tests).</summary>
     internal IReadOnlyList<RowRanges?> RowsRead => [.. Units().Select(u => u.Rows)];
 
-    private int _pagesSkipped, _pagesRead, _pagesReadAhead, _chunksReadingAhead, _decodesStarted, _decodesPastCaches, _slicesDecoded, _slicesReadingAhead;
+    private int _pagesSkipped, _pagesRead, _pagesReadAhead, _chunksReadingAhead, _decodesStarted, _decodesPastCaches, _slicesDecoded, _slicesReadingAhead, _pagesCounted;
     private int _dictionariesLoaded, _slicesTakingDictionary;
 
     /// <summary>The dictionary pages loaded into entries: one per chunk, its slices' shared (for tests and measurements).</summary>
@@ -335,6 +335,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
 
     /// <summary>The column slices decoded (see DecodeSlicedAsync; for tests and measurements).</summary>
     internal int SlicesDecoded => Volatile.Read(ref _slicesDecoded);
+
+    /// <summary>The data pages whose records were counted from their repetition levels (see CountRecordsAsync; for tests).</summary>
+    internal int PagesCounted => Volatile.Read(ref _pagesCounted);
 
     /// <summary>The column decodes started, and those whose string builders were set to write past the caches (for tests).</summary>
     internal (int Started, int PastCaches) Decodes => (Volatile.Read(ref _decodesStarted), Volatile.Read(ref _decodesPastCaches));
@@ -1461,21 +1464,17 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// cannot (it would decode whole beside the slices, and then, mostly the slowest one, wait for threads and caches
     /// the slices take: measured on pyarrow's files at 16 threads, a list column whole beside the others sliced 1.24-1.30
     /// times as slow as all whole). A flat leaf's pages come from its headers (see <see cref="PageReader.WalkDataPages"/>),
-    /// else, as a nested leaf's, from its offset index (read now only from memory or a local file). Not for encrypted
-    /// files (a page's ordinal is in its modules' AAD).
+    /// else from its offset index (read now only from memory or a local file), else, a nested leaf's, from its pages'
+    /// repetition levels (<see cref="CountRecordsAsync"/>, last: the dearest; from a store also where the index is not
+    /// loaded). Not for encrypted files (a page's ordinal is in its modules' AAD).
     /// </summary>
     private async ValueTask<ChunkPages?[]?> SlicesAsync(ColumnSet set, int g, Func<int, PageReader> open, bool useAsync, CancellationToken cancellationToken)
     {
         RowGroup group = _file.Thrift.RowGroups[g];
         long rows = group.NumRows;
         if (rows < 2 * SliceRows || _file.Decryptor is not null || GuardedMemory.Enabled) return null;
-        // A nested leaf without an offset index first: then no header is walked for nothing.
-        foreach (ReadNode node in set.Leaves)
-        {
-            if (node.Leaf!.MaxRepetition > 0 && group.Columns[node.Leaf.LeafIndex].OffsetIndexOffset is null) return null;
-        }
         var pages = new ChunkPages?[set.Leaves.Length];
-        List<int> indexed = [];
+        List<int> indexed = [], counted = [];
         for (int l = 0; l < pages.Length; l++)
         {
             SchemaNode leaf = set.Leaves[l].Leaf!;
@@ -1485,8 +1484,9 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 pages[l] = walk.WalkDataPages(rows);
             }
             if (pages[l] is not null) continue;
-            if (group.Columns[leaf.LeafIndex].OffsetIndexOffset is null) return null;
-            indexed.Add(l);
+            if (group.Columns[leaf.LeafIndex].OffsetIndexOffset is not null) indexed.Add(l);
+            else if (leaf.MaxRepetition > 0) counted.Add(l);
+            else return null;
         }
         if (indexed.Count > 0)
         {
@@ -1497,11 +1497,71 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             (long Start, long Length)[] at = ChunkRanges(set, g);
             foreach (int l in indexed)
             {
-                if (_file.PageIndexes.Get(g, set.Leaves[l].Leaf!.LeafIndex, withColumns: false) is not { } index) return null;
-                pages[l] = ChunkPages.FromIndex(index, at[l].Start);
+                // A nested leaf's pages without its index loaded (from a store): counted as if it had none.
+                if (_file.PageIndexes.Get(g, set.Leaves[l].Leaf!.LeafIndex, withColumns: false) is { } index) pages[l] = ChunkPages.FromIndex(index, at[l].Start);
+                else if (set.Leaves[l].Leaf!.MaxRepetition > 0) counted.Add(l);
+                else return null;
             }
         }
-        return pages;
+        return counted.Count == 0 || await CountRecordsAsync(set, counted, pages, rows, open, useAsync).ConfigureAwait(false) ? pages : null;
+    }
+
+    /// <summary>
+    /// The pages of nested leaves without an offset index (<paramref name="leaves"/>) into <paramref name="pages"/>, from
+    /// their headers, then the records starting in each page from its repetition levels alone (<see cref="NestedPageWalk"/>):
+    /// pages counted side by side as items of the reader's decodes (within its threads). False when a leaf's cannot be
+    /// (its whole read then reports what is wrong). Measured on pyarrow's nested files (a list column of 51 pages of
+    /// 437 KiB) at 4 threads: counting 0.26 ms (Snappy), 0.40 ms (LZ4_RAW), 0.85 ms (gzip), 1.9 ms (Zstandard), 3-23 % of
+    /// what slicing then saves (pages decompressed whole: 40 %); the row group 0.56-0.76 of its time whole at 4 threads,
+    /// 0.62-0.92 at 16.
+    /// </summary>
+    private async ValueTask<bool> CountRecordsAsync(ColumnSet set, List<int> leaves, ChunkPages?[] pages, long rows, Func<int, PageReader> open, bool useAsync)
+    {
+        var readers = new List<PageReader>(leaves.Count);
+        try
+        {
+            List<(NestedPageWalk Walk, int Page)> items = [];
+            var walks = new NestedPageWalk[leaves.Count];
+            for (int i = 0; i < leaves.Count; i++)
+            {
+                PageReader reader = open(leaves[i]);
+                readers.Add(reader);
+                if (reader.WalkNestedPages(set.Leaves[leaves[i]].Leaf!.MaxRepetition) is not { } walk) return false;
+                walks[i] = walk;
+                for (int p = 0; p < walk.PageCount; p++) items.Add((walk, p));
+            }
+            // The pages in turn over as many items as threads, each with scratch of its own.
+            int count = Math.Min(items.Count, _work.Max);
+            var work = new Work[count];
+            using (WorkBudget.Holding holding = useAsync ? default : _work.Hold())
+            {
+                for (int k = 0; k < count; k++)
+                {
+                    int first = k;
+                    work[k] = _decodes.Fork(() =>
+                    {
+                        using var scratch = new NestedPageWalk.Scratch();
+                        for (int i = first; i < items.Count; i += count) items[i].Walk.Count(items[i].Page, scratch);
+                    });
+                }
+                foreach (Work w in work)
+                {
+                    if (useAsync) await _decodes.JoinAsync(w).ConfigureAwait(false);
+                    else _decodes.Drain(w);
+                }
+                if (System.Array.Find(work, w => w.Failure is not null) is { } failed) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failed.Failure!);
+            }
+            Interlocked.Add(ref _pagesCounted, items.Count);
+            for (int i = 0; i < leaves.Count; i++)
+            {
+                if ((pages[leaves[i]] = walks[i].Pages(rows)) is null) return false;
+            }
+            return true;
+        }
+        finally
+        {
+            foreach (PageReader reader in readers) reader.Dispose();
+        }
     }
 
     /// <summary>
@@ -1525,15 +1585,36 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         RowGroup group = _file.Thrift.RowGroups[g];
         long rows = group.NumRows, sliceRows = SliceRows;
         int count = (int)((rows + sliceRows - 1) / sliceRows);
-        // The items in column order, each column's slices in row order (one for a column without leaves); started the
-        // heaviest columns' first.
-        List<(int Column, int Slice)> items = [];
+        // The items in column order, each column's runs of slices in row order (one for a column without leaves);
+        // started the heaviest columns' first. A slice that starts in the page its predecessor starts in (of the
+        // column's heaviest leaf: a page of a slice's rows or more) is decoded with it, by one reader going on, instead
+        // of decompressing that page again and passing over the rows before it (measured on a million rows at 16 threads:
+        // pyarrow 21's files of 1 MiB pages, 11 columns, 0.87 of the time slices one by one take, 0.85 the CPU; DuckDB's
+        // one page per chunk 0.86, at 4 threads 0.70, half the CPU).
+        List<(int Column, int Slice, int End)> items = [];
         var bytes = new long[set.Columns.Length];
         for (int c = 0; c < set.Columns.Length; c++)
         {
             var (first, leaves) = set.ColumnLeaves[c];
-            for (int l = first; l < first + leaves; l++) bytes[c] += group.Columns[set.Leaves[l].Leaf!.LeafIndex].MetaData?.TotalUncompressedSize ?? 0;
-            for (int k = 0; k < (leaves > 0 ? count : 1); k++) items.Add((c, leaves > 0 ? k : -1));
+            if (leaves == 0)
+            {
+                items.Add((c, -1, -1));
+                continue;
+            }
+            int heavy = first;
+            for (int l = first; l < first + leaves; l++)
+            {
+                ColumnMetaData? meta = group.Columns[set.Leaves[l].Leaf!.LeafIndex].MetaData;
+                bytes[c] += meta?.TotalUncompressedSize ?? 0;
+                if ((meta?.TotalCompressedSize ?? 0) > (group.Columns[set.Leaves[heavy].Leaf!.LeafIndex].MetaData?.TotalCompressedSize ?? 0)) heavy = l;
+            }
+            int run = 0;
+            for (int k = 1; k <= count; k++)
+            {
+                if (k < count && _options.MergeCoarseSlices && slices[heavy]!.PageOf(k * sliceRows) == slices[heavy]!.PageOf((k - 1) * sliceRows)) continue;
+                items.Add((c, run, k));
+                run = k;
+            }
         }
         int[] order = [.. Enumerable.Range(0, items.Count).OrderByDescending(i => bytes[items[i].Column]).ThenBy(i => i)];
         var dictionaries = new SharedDictionary?[set.Leaves.Length];
@@ -1559,8 +1640,8 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 var work = new Work<IArrowArray[]>[items.Count];
                 foreach (int i in order)
                 {
-                    var (column, slice) = items[i];
-                    work[i] = _decodes.Fork(() => Item(column, slice));
+                    var (column, slice, end) = items[i];
+                    work[i] = _decodes.Fork(() => Item(column, slice, end));
                 }
                 foreach (int i in order) _decodes.Drain(work[i]);
                 for (int i = 0; i < work.Length; i++) results[i] = work[i].Failure is null ? work[i].Result : null;
@@ -1571,11 +1652,11 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 var tasks = new Task<IArrowArray[]>[items.Count];
                 foreach (int i in order)
                 {
-                    var (column, slice) = items[i];
+                    var (column, slice, end) = items[i];
                     tasks[i] = Task.Factory.StartNew(() =>
                     {
                         using WorkBudget.Holding holding = _work.Hold();
-                        return Item(column, slice);
+                        return Item(column, slice, end);
                     }, cancellationToken, TaskCreationOptions.DenyChildAttach, _schedulers.ConcurrentScheduler);
                 }
                 try
@@ -1616,14 +1697,14 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             foreach (SharedDictionary? dictionary in dictionaries) dictionary?.Dispose();
         }
 
-        // A column's slice (-1: the column whole): its leaves' pages from the page holding the slice's first row, those
-        // rows before it skipped, its rows decoded batch by batch.
-        IArrowArray[] Item(int c, int k)
+        // A column's run of slices [k, endSlice) (k -1: the column whole): its leaves' pages from the page holding the
+        // run's first row, those rows before it skipped, its rows decoded batch by batch.
+        IArrowArray[] Item(int c, int k, int endSlice)
         {
             _shared?.DecodeStarts();
             var (first, leaves) = set.ColumnLeaves[c];
             ColumnMapping column = set.Columns[c];
-            long start = k < 0 ? 0 : k * sliceRows, end = k < 0 ? rows : Math.Min(rows, start + sliceRows);
+            long start = k < 0 ? 0 : k * sliceRows, end = k < 0 ? rows : Math.Min(rows, endSlice * sliceRows);
             var readers = new LeafReader[set.Leaves.Length];
             var pageReaders = new PageReader?[set.Leaves.Length];
             Dictionary<ReadNode, LeafReader> byNode = [];
@@ -1639,7 +1720,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                     if (k >= 0)
                     {
                         ChunkPages chunk = slices[l]!;
-                        int firstPage = chunk.PageOf(start), endPage = chunk.PageOf(end - 1) + 1;
+                        int firstPage = chunk.PageOf(start), endPage = chunk.EndPage(end);
                         pages.UseSlice(chunk, firstPage, endPage);
                         // A flat leaf holds a value per row: the values of its slice's pages, the last slice's all those
                         // left in the chunk (checked when it ends); a nested leaf's are not known.
@@ -1661,7 +1742,12 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
                 {
                     for (int l = first; l < first + leaves; l++)
                     {
-                        long skip = start - slices[l]!.FirstRows[slices[l]!.PageOf(start)];
+                        // The rows before the slice's first in its first page passed over: and first, when that page
+                        // goes on with a record, the end of it (another slice's).
+                        ChunkPages chunk = slices[l]!;
+                        int page = chunk.PageOf(start);
+                        if (chunk.ContinuedAt(page)) readers[l].SkipContinued();
+                        long skip = start - chunk.FirstRows[page];
                         if (skip > 0) readers[l].Skip((int)skip);
                     }
                 }

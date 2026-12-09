@@ -6,7 +6,9 @@ using Kaminari.Sazanami.Encodings;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Kernels;
 using Kaminari.Seseragi.Files.Parquet;
+using Kaminari.Seseragi.Files.Parquet.Codecs;
 using Kaminari.Seseragi.Files.Parquet.Encodings;
+using Kaminari.Seseragi.Files.Parquet.Metadata;
 
 namespace Seseragi.Files.Tests.Parquet;
 
@@ -806,6 +808,73 @@ public class ParquetKernelTests
             }
         }
         Assert.Throws<ArgumentOutOfRangeException>(() => SnappyBlock.DecompressPrefix(new byte[] { 3, 8, 1, 2, 3 }, new byte[3], 4));
+    }
+
+    /// <summary>
+    /// The start of a page of every codec offered read alone is the start of the whole page, at least the bytes asked
+    /// for (two gzip members too; inside the first Zstandard block, at its end or past it, the thread's decoder ready
+    /// for whole pages after it); Brotli and the deprecated LZ4 are not offered; damage in the part decoded is refused.
+    /// </summary>
+    [Fact]
+    public void PageCodecs_Prefix_IsTheWholePagesStart()
+    {
+        var random = new Random(19);
+        byte[] text = new byte[300_000];
+        for (int i = 0; i < text.Length; i++) text[i] = (byte)"lorem ipsum dolor sit amet "[(i * 7 + i / 13) % 27];
+        byte[] noise = new byte[70_000];
+        random.NextBytes(noise);
+        CompressionCodec[] codecs = [CompressionCodec.Uncompressed, CompressionCodec.Snappy, CompressionCodec.Gzip, CompressionCodec.Zstd, CompressionCodec.Lz4Raw];
+        foreach (CompressionCodec codec in (CompressionCodec[])[CompressionCodec.Brotli, CompressionCodec.Lz4, CompressionCodec.Lzo])
+        {
+            Assert.False(PageCodecs.CanDecompressPrefix(codec));
+            Assert.Throws<ParquetFormatException>(() => PageCodecs.DecompressPrefix(codec, new byte[8], new byte[8], 4));
+        }
+        foreach (CompressionCodec codec in codecs)
+        {
+            Assert.True(PageCodecs.CanDecompressPrefix(codec));
+            foreach (byte[] input in (byte[][])[text, noise, [1, 2, 3, 4, 5]])
+            {
+                byte[] page = Compress(codec, input);
+                if (codec == CompressionCodec.Gzip) page = [.. page, .. Compress(codec, input)]; // two members, as some writers concatenate
+                int length = codec == CompressionCodec.Gzip ? 2 * input.Length : input.Length;
+                byte[] whole = new byte[length];
+                PageCodecs.Decompress(codec, page, whole);
+                foreach (int minimum in (int[])[0, 1, 4, 100, 131_071, 131_072, 131_073, 200_000, length / 2, length - 1, length])
+                {
+                    if (minimum < 0 || minimum > length) continue;
+                    byte[] output = new byte[length];
+                    int written = PageCodecs.DecompressPrefix(codec, page, output, minimum);
+                    Assert.InRange(written, minimum, length);
+                    Assert.True(output.AsSpan(0, written).SequenceEqual(whole.AsSpan(0, written)), $"{codec} {minimum} of {length}");
+                    byte[] again = new byte[length];
+                    PageCodecs.Decompress(codec, page, again); // the thread's decoder is ready for a whole page
+                    Assert.Equal(whole, again);
+                }
+            }
+            if (codec == CompressionCodec.Uncompressed) continue;
+            byte[] compressed = Compress(codec, text);
+            int refused = 0;
+            for (int round = 0; round < 50; round++)
+            {
+                byte[] damaged = [.. compressed];
+                for (int k = 0; k < 8; k++) damaged[random.Next(Math.Min(64, damaged.Length))] ^= (byte)random.Next(1, 256); // in the part decoded
+                try
+                {
+                    PageCodecs.DecompressPrefix(codec, damaged, new byte[text.Length], 1000);
+                }
+                catch (ParquetFormatException)
+                {
+                    refused++;
+                }
+            }
+            Assert.True(refused > 0, $"{codec}: no damaged page refused");
+        }
+
+        static byte[] Compress(CompressionCodec codec, byte[] input)
+        {
+            byte[] page = new byte[PageCodecs.MaxCompressedLength(codec, input.Length)];
+            return page[..PageCodecs.Compress(codec, input, page)];
+        }
     }
 
     private static void AssertSnappyPrefixes(SnappyStream block)

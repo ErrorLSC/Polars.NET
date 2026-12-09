@@ -39,7 +39,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "nothing queued (control)", "iceberg append", "iceberg append partitioned", "iceberg append orc", "delta append", "delta read from a checkpoint",
         "parquet writer, caller's batches", "parquet dataset writer partitioned", "ipc dataset writer", "avro dataset writer",
         "ipc reader", "csv reader", "csv reader, UTF-16 stream", "json reader", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
-        "orc reader, source not local", "parquet reader, source not local",
+        "orc reader, source not local", "parquet reader, source not local", "parquet reader, nested pages counted",
         "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
         "avro dataset reader", "orc dataset reader", "orc dataset reader, one thread", "parquet dataset united", "csv dataset united", "json dataset united", "ipc dataset united", "avro dataset united",
         "orc dataset united", "dataset readers, one request at a time", "iceberg read", "iceberg delete merge-on-read", "iceberg delete copy-on-write", "iceberg merge",
@@ -410,6 +410,31 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "parquet reader":
                 Written("w.parquet", path => { using var writer = ParquetWriter<Row>.Create(File.Create(path), new ParquetWriteOptions { RowGroupRows = 2048 }); writer.WriteRows(Make(Rows)); writer.Complete(); });
                 return () => { using ParquetFile file = ParquetFile.Open(At("w.parquet")); using ParquetReader reader = file.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "parquet reader, nested pages counted":
+                // A list column without an offset index, read in slices: its pages' records counted from their levels,
+                // side by side as items of the reader's decodes, the reader counting them itself when no helper starts.
+                Written("nested.parquet", path =>
+                {
+                    var lists = new ListArray.Builder(Apache.Arrow.Types.Int32Type.Default);
+                    var items = (Int32Array.Builder)lists.ValueBuilder;
+                    for (int i = 0; i < Rows; i++)
+                    {
+                        lists.Append();
+                        for (int k = i % 4; k > 0; k--) items.Append(i + k);
+                    }
+                    ListArray l = lists.Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+                    using var batch = new RecordBatch(new Schema([new Apache.Arrow.Field("l", l.Data.DataType, true)], null), [l], Rows);
+                    using FileStream stream = File.Create(path);
+                    ParquetWriter.Write(stream, batch.Schema, [batch], new ParquetWriteOptions { PageIndex = false, DataPageRows = 1000 });
+                });
+                return () =>
+                {
+                    using ParquetFile file = ParquetFile.Open(At("nested.parquet"));
+                    using ParquetReader reader = file.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = 4, BatchSize = 1000, SliceTarget = 4000 });
+                    Assert.Equal(Rows, Count(reader.ReadBatches()));
+                    Assert.Equal(20, reader.PagesCounted);
+                    Assert.Equal(5, reader.SlicesDecoded);
+                };
             case "ipc reader":
                 Written("w.arrow", path => { using var writer = IpcWriter<Row>.Create(File.Create(path)); writer.WriteRows(Make(Rows)); writer.Complete(); });
                 return () => { using IpcFile file = IpcFile.Open(At("w.arrow")); using IpcReader reader = file.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };

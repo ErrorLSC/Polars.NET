@@ -10,10 +10,11 @@ namespace Seseragi.Files.Tests.Parquet;
 
 /// <summary>
 /// A row group of many rows read on several threads decodes its columns in slices of whole batches side by side, each
-/// from the page holding its first row (by the pages' headers, or the offset index where they do not give the rows):
-/// the same rows in the same batches as one thread reading the columns whole, read synchronously or not, whatever the
-/// page layout, codec or kind of column. A row group one of whose columns cannot be sliced (a nested column without
-/// an offset index), with rows selected, read on one thread, or of an encrypted file, decodes whole.
+/// from the page holding its first row (by the pages' headers, the offset index where they do not give the rows, or a
+/// nested column's repetition levels without one, its records perhaps going on over pages): the same rows in the same
+/// batches as one thread reading the columns whole, read synchronously or not, whatever the page layout, codec or kind
+/// of column. A row group one of whose columns cannot be sliced, with rows selected, read on one thread, or of an
+/// encrypted file, decodes whole.
 /// </summary>
 public sealed class ParquetSliceTests
 {
@@ -67,6 +68,9 @@ public sealed class ParquetSliceTests
     {
         "none" => NoCompression.Instance,
         "zstd" => new ZstandardCompression(),
+        "gzip" => new GzipCompression(),
+        "brotli" => new BrotliCompression(),
+        "lz4raw" => new Lz4RawCompression(),
         _ => SnappyCompression.Instance,
     };
 
@@ -228,7 +232,7 @@ public sealed class ParquetSliceTests
             Column("text", ParquetType.ByteArray, new(3, HandBuiltParquet.Strings("a short one", "a dictionary entry longer than a view holds", "é"))),
             Column("code", ParquetType.FixedLenByteArray, new(3, [1, 2, 3, 4, 5, 6])),
             Column("n", ParquetType.Int32, new(3, HandBuiltParquet.Int32s(20, 21, 22))));
-        ParquetReadOptions options = Options(4) with { BatchSize = 1, SliceTarget = 1, ViewTypes = viewTypes };
+        ParquetReadOptions options = Options(4) with { BatchSize = 1, SliceTarget = 1, ViewTypes = viewTypes, MergeCoarseSlices = false };
         Assert.Equal(5 * 4, await SameAsWhole(file, options));
         Assert.Equal((5, 5, 5 * 4), DictionaryCounts(file, options));
     }
@@ -331,21 +335,396 @@ public sealed class ParquetSliceTests
         return new RecordBatch(schema, [ids.Build(PooledArrowAllocator.Instance), l, st, ls], Rows);
     }
 
+    public static TheoryData<string, ParquetPageVersion, bool> NestedLayouts()
+    {
+        TheoryData<string, ParquetPageVersion, bool> cases = [];
+        foreach (string codec in (string[])["none", "snappy", "gzip", "lz4raw", "zstd", "brotli"])
+        foreach (ParquetPageVersion version in (ParquetPageVersion[])[ParquetPageVersion.V1, ParquetPageVersion.V2])
+        foreach (bool pageIndex in (bool[])[false, true])
+            cases.Add(codec, version, pageIndex);
+        return cases;
+    }
+
     /// <summary>
-    /// Nested columns slice by their offset index (pages that start records, their first rows); without one, the row
-    /// group decodes whole, whatever the page version (a data page v2's row count is not trusted: a whole read never
-    /// checks it).
+    /// Nested columns slice by their offset index (pages that start records, their first rows), or without one by their
+    /// pages' repetition levels: a v2 page's stored uncompressed, a v1 page's from its start decompressed alone, which
+    /// Brotli pages do not offer cheaply (their row group decodes whole).
     /// </summary>
     [Theory]
-    [InlineData(ParquetPageVersion.V2, false, false)]
-    [InlineData(ParquetPageVersion.V2, true, true)]
-    [InlineData(ParquetPageVersion.V1, true, true)]
-    [InlineData(ParquetPageVersion.V1, false, false)]
-    public async Task Nested_Columns_Decode_In_Slices_Where_Their_Pages_Rows_Are_Known(ParquetPageVersion version, bool pageIndex, bool sliced)
+    [MemberData(nameof(NestedLayouts))]
+    public async Task Nested_Columns_Decode_In_Slices_By_Their_Index_Or_Their_Levels(string codec, ParquetPageVersion version, bool pageIndex)
     {
         using RecordBatch batch = Nested(9);
-        byte[] bytes = Write(batch, new ParquetWriteOptions { DataPageVersion = version, PageIndex = pageIndex, DataPageRows = 300 });
-        Assert.Equal(sliced ? batch.ColumnCount * 5 : 0, await SameAsWhole(bytes));
+        byte[] bytes = Write(batch, new ParquetWriteOptions { DataPageVersion = version, PageIndex = pageIndex, DataPageRows = 300, Compression = Codec(codec) });
+        bool counted = !pageIndex && (version == ParquetPageVersion.V2 || codec != "brotli");
+        Assert.Equal(pageIndex || counted ? batch.ColumnCount * 5 : 0, await SameAsWhole(bytes));
+        Assert.Equal(counted ? 2 * 17 : 0, PagesCounted(bytes, Options(4))); // two list leaves of 17 pages (300 rows each)
+    }
+
+    private static int PagesCounted(byte[] bytes, ParquetReadOptions options)
+    {
+        using ParquetFile file = ParquetFile.Open(bytes);
+        using ParquetReader reader = file.OpenReader(options);
+        foreach (RecordBatch batch in reader.ReadBatches()) batch.Dispose();
+        return reader.PagesCounted;
+    }
+
+    /// <summary>
+    /// The pages of a nested chunk counted from their repetition levels are those its offset index gives: the same
+    /// offsets, sizes and first rows, none starting inside a record.
+    /// </summary>
+    [Theory]
+    [InlineData("none", ParquetPageVersion.V1)]
+    [InlineData("snappy", ParquetPageVersion.V1)]
+    [InlineData("gzip", ParquetPageVersion.V1)]
+    [InlineData("lz4raw", ParquetPageVersion.V1)]
+    [InlineData("zstd", ParquetPageVersion.V1)]
+    [InlineData("brotli", ParquetPageVersion.V2)]
+    [InlineData("snappy", ParquetPageVersion.V2)]
+    public void Pages_Counted_From_Levels_Are_The_Offset_Index_Pages(string codec, ParquetPageVersion version)
+    {
+        using RecordBatch batch = Nested(10);
+        byte[] bytes = Write(batch, new ParquetWriteOptions { DataPageVersion = version, DataPageRows = 170, Compression = Codec(codec) });
+        using ParquetFile file = ParquetFile.Open(bytes);
+        RowGroup group = file.Thrift.RowGroups[0];
+        int nested = 0;
+        for (int c = 0; c < group.Columns.Length; c++)
+        {
+            int maxRepetition = file.Tree.Leaves[c].MaxRepetition;
+            if (maxRepetition == 0) continue;
+            nested++;
+            ColumnChunk chunk = group.Columns[c];
+            ColumnMetaData meta = chunk.MetaData!;
+            long start = meta.DictionaryPageOffset ?? meta.DataPageOffset;
+            using var pages = new Kaminari.Seseragi.Files.Parquet.Reading.PageReader(bytes.AsMemory((int)start, (int)meta.TotalCompressedSize), meta.Codec, false);
+            var walk = pages.WalkNestedPages(maxRepetition)!;
+            using (var scratch = new Kaminari.Seseragi.Files.Parquet.Reading.NestedPageWalk.Scratch())
+            {
+                for (int p = 0; p < walk.PageCount; p++) walk.Count(p, scratch);
+            }
+            var counted = walk.Pages(group.NumRows)!;
+            PageLocation[] index = OffsetIndex.Parse(bytes.AsSpan((int)chunk.OffsetIndexOffset!.Value, chunk.OffsetIndexLength!.Value)).PageLocations;
+            Assert.Equal(index.Select(p => p.FirstRowIndex), counted.FirstRows);
+            Assert.Equal(index.Select(p => p.Offset - start), counted.Offsets);
+            Assert.Equal(index.Select(p => p.CompressedPageSize), counted.Sizes);
+            Assert.Null(counted.Continued);
+            Assert.Null(walk.Pages(group.NumRows + 1));
+        }
+        Assert.Equal(2, nested);
+    }
+
+    /// <summary>
+    /// An optional list of optional integers beside a flat column: the data, and a file of it whose list pages end every
+    /// <paramref name="pageEntries"/> entries, inside records (as pyarrow before 23 writes them, without an offset
+    /// index), and where the records of <paramref name="breaks"/> start; row <paramref name="longAt"/> holds
+    /// <paramref name="longItems"/> items (a record over several pages). With <paramref name="damage"/>, an entry going on
+    /// with no record comes first (the first page goes on with a record; the records still the row group's).
+    /// </summary>
+    private static (RecordBatch Batch, byte[] File) SplitRecords(int seed, int pageEntries, int longAt, int longItems, int[] breaks,
+        ParquetEncoding levels = ParquetEncoding.Rle, bool damage = false)
+    {
+        var random = new Random(seed);
+        var lists = new ListArray.Builder(Int32Type.Default);
+        var items = (Int32Array.Builder)lists.ValueBuilder;
+        var ids = new Int32Array.Builder();
+        List<byte> definitions = [], repetitions = [];
+        List<int?> values = []; // per entry: its item, if present
+        List<int> starts = []; // the entry each record starts at
+        for (int i = 0; i < Rows; i++)
+        {
+            ids.Append(i);
+            starts.Add(definitions.Count);
+            int kind = i == longAt ? 9 : random.Next(10);
+            if (kind == 0)
+            {
+                lists.AppendNull();
+                Entry(0, 0, null);
+                continue;
+            }
+            lists.Append();
+            if (kind == 1)
+            {
+                Entry(0, 1, null);
+                continue;
+            }
+            int n = i == longAt ? longItems : random.Next(1, 6);
+            for (int k = 0; k < n; k++)
+            {
+                if (random.Next(8) == 0)
+                {
+                    items.AppendNull();
+                    Entry(k == 0 ? 0 : 1, 2, null);
+                }
+                else
+                {
+                    int v = random.Next();
+                    items.Append(v);
+                    Entry(k == 0 ? 0 : 1, 3, v);
+                }
+            }
+        }
+        if (damage)
+        {
+            repetitions.Insert(0, 1);
+            definitions.Insert(0, 2);
+            values.Insert(0, null);
+            starts = [.. starts.Select(e => e + 1)];
+        }
+        SortedSet<int> cuts = [0, .. breaks.Select(b => starts[b])];
+        for (int e = pageEntries; e < definitions.Count; e += pageEntries) cuts.Add(e);
+        int[] at = [.. cuts, definitions.Count];
+        Assert.Contains(at[..^1], e => !starts.Contains(e)); // pages that start inside a record
+        var pages = new HandBuiltParquet.DataPage[at.Length - 1];
+        for (int p = 0; p < pages.Length; p++)
+        {
+            var (a, n) = (at[p], at[p + 1] - at[p]);
+            pages[p] = new([.. definitions.GetRange(a, n)], [.. repetitions.GetRange(a, n)],
+                HandBuiltParquet.Int32s([.. values.GetRange(a, n).Where(v => v is not null).Select(v => v!.Value)]));
+        }
+        SchemaElement[] schema =
+        [
+            HandBuiltParquet.Group("schema", 2, repetition: null),
+            HandBuiltParquet.Leaf("id", ParquetType.Int32, FieldRepetition.Required),
+            HandBuiltParquet.Group("l", 1, FieldRepetition.Optional, ConvertedType.List),
+            HandBuiltParquet.Group("list", 1, FieldRepetition.Repeated),
+            HandBuiltParquet.Leaf("element", ParquetType.Int32, FieldRepetition.Optional),
+        ];
+        byte[] file = HandBuiltParquet.Build(schema, Rows,
+            new HandBuiltParquet.Column(["id"], ParquetType.Int32, 0, 0, [], [], HandBuiltParquet.Int32s([.. Enumerable.Range(0, Rows)])),
+            new HandBuiltParquet.Column(["l", "list", "element"], ParquetType.Int32, 3, 1, pages[0].Definitions, pages[0].Repetitions, pages[0].Values,
+                LevelEncoding: levels, MorePages: pages[1..]));
+        ListArray l = lists.Build(PooledArrowAllocator.Instance);
+        var arrowSchema = new Schema([new Field("id", Int32Type.Default, false), new Field("l", l.Data.DataType, true)], null);
+        return (new RecordBatch(arrowSchema, [ids.Build(PooledArrowAllocator.Instance), l], Rows), file);
+
+        void Entry(int repetition, int definition, int? value)
+        {
+            repetitions.Add((byte)repetition);
+            definitions.Add((byte)definition);
+            values.Add(value);
+        }
+    }
+
+    public static TheoryData<int, int, int, int[]> Splits() => new()
+    {
+        // A record over 4+ pages right before the third slice (row 2000), and a page starting the fourth's first record.
+        { 97, 1_999, 300, [3_000] },
+        // A record over 3+ pages starting the second slice, ending with its last page (the next starts row 1001).
+        { 97, 1_000, 300, [1_001] },
+        // Pages of a few entries; a long record last, its pages to the chunk's end.
+        { 13, 4_999, 50, [] },
+        // Pages of more rows than a slice (several slices start in one page), a slice's first record starting a page.
+        { 2_000, 2_500, 3, [4_000] },
+    };
+
+    /// <summary>
+    /// A list column whose pages end inside records (pyarrow before 23, no offset index) decodes in slices: each from
+    /// the page where its first record starts (the end of the record before passed over), on through the pages its last
+    /// record goes on in; the rows of the data, in the batches one thread reads.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Splits))]
+    public async Task Records_Going_On_Over_Pages_Decode_In_Slices(int pageEntries, int longAt, int longItems, int[] breaks)
+    {
+        var (batch, file) = SplitRecords(1, pageEntries, longAt, longItems, breaks);
+        using (batch) Assert.Equal(Read(Write(batch, new ParquetWriteOptions()), Options(1)).Rows, Read(file, Options(1)).Rows);
+        Assert.Equal(2 * 5, await SameAsWhole(file, Options(4) with { MergeCoarseSlices = false })); // the flat column's one page in each slice
+        Assert.Equal(1 + 5, await SameAsWhole(file)); // its slices as one
+        Assert.True(PagesCounted(file, Options(4)) > 2);
+    }
+
+    /// <summary>
+    /// Rows selected of a list column whose records go on over pages (read whole): skips ending in a record that goes on
+    /// in the next page, or right after one, give the rows the data holds.
+    /// </summary>
+    [Fact]
+    public void Rows_Selected_Of_Records_Going_On_Over_Pages_Are_The_Datas()
+    {
+        var (batch, file) = SplitRecords(5, 97, 1_999, 300, [3_000]);
+        byte[] written;
+        using (batch) written = Write(batch, new ParquetWriteOptions());
+        foreach (var range in ((long, long)[])[(1_999, 10), (2_000, 500), (1_000, 1_500), (2_999, 2), (3_000, 7), (4_990, 10)])
+        {
+            ParquetReadOptions options = Options(4) with { Rows = RowRanges.Of([range]) };
+            Assert.Equal(Read(written, options).Rows, Read(file, options).Rows);
+        }
+    }
+
+    /// <summary>
+    /// Pages whose repetition levels take more than the first operation of their compressed start (levels repeating a
+    /// pattern: Snappy and LZ4 copy them) are counted from a second, longer start.
+    /// </summary>
+    [Theory]
+    [InlineData("snappy")]
+    [InlineData("lz4raw")]
+    public async Task Levels_Past_The_First_Operation_Are_Decompressed_Too(string codec)
+    {
+        var lists = new ListArray.Builder(Int32Type.Default);
+        var items = (Int32Array.Builder)lists.ValueBuilder;
+        for (int i = 0; i < Rows; i++)
+        {
+            lists.Append();
+            items.Append(i);
+            items.Append(-i);
+        }
+        ListArray l = lists.Build(PooledArrowAllocator.Instance);
+        using var batch = new RecordBatch(new Schema([new Field("l", l.Data.DataType, true)], null), [l], Rows);
+        byte[] bytes = Write(batch, new ParquetWriteOptions { PageIndex = false, DataPageRows = 1_000, Compression = Codec(codec), Dictionary = false });
+        Assert.Equal(5, await SameAsWhole(bytes));
+        Assert.Equal(5, PagesCounted(bytes, Options(4)));
+    }
+
+    /// <summary>
+    /// Bytes of a list column's pages changed where their levels are (the start of a v2 page; of a v1 page's body,
+    /// compressed or not): read on 4 threads, the rows one thread reads, or a <see cref="ParquetFormatException"/> as
+    /// one thread fails with; counting the pages never lets another exception out.
+    /// </summary>
+    [Theory]
+    [InlineData("none", ParquetPageVersion.V1)]
+    [InlineData("snappy", ParquetPageVersion.V1)]
+    [InlineData("gzip", ParquetPageVersion.V1)]
+    [InlineData("lz4raw", ParquetPageVersion.V1)]
+    [InlineData("zstd", ParquetPageVersion.V1)]
+    [InlineData("snappy", ParquetPageVersion.V2)]
+    public void Damaged_Levels_Fail_Or_Read_As_One_Thread_Does(string codec, ParquetPageVersion version)
+    {
+        byte[] bytes;
+        using (RecordBatch batch = Nested(11))
+            bytes = Write(batch, new ParquetWriteOptions { DataPageVersion = version, PageIndex = false, DataPageRows = 300, Compression = Codec(codec) });
+        List<(int At, int Length)> bodies = [];
+        using (ParquetFile file = ParquetFile.Open(bytes))
+        {
+            ColumnMetaData meta = file.Thrift.RowGroups[0].Columns[1].MetaData!; // l.list.element
+            long at = meta.DictionaryPageOffset ?? meta.DataPageOffset, end = at + meta.TotalCompressedSize;
+            while (at < end)
+            {
+                PageHeader header = PageHeader.Parse(bytes.AsSpan((int)at), out int length, skipStatistics: true);
+                if (header.Type != PageType.DictionaryPage) bodies.Add(((int)at + length, header.CompressedPageSize));
+                at += length + header.CompressedPageSize;
+            }
+        }
+        var random = new Random(12);
+        int failed = 0;
+        for (int round = 0; round < 40; round++)
+        {
+            byte[] damaged = [.. bytes];
+            var (at, length) = bodies[random.Next(bodies.Count)];
+            for (int k = random.Next(1, 4); k > 0; k--) damaged[at + random.Next(Math.Min(32, length))] ^= (byte)random.Next(1, 256);
+            var (rows, error) = Outcome(damaged, 1);
+            var (sliced, slicedError) = Outcome(damaged, 4);
+            Assert.Equal(error is null, slicedError is null);
+            if (error is null) Assert.Equal(rows, sliced);
+            else failed++;
+        }
+        Assert.True(failed > 0);
+
+        static (List<string>? Rows, ParquetFormatException? Error) Outcome(byte[] bytes, int threads)
+        {
+            try
+            {
+                return (Read(bytes, Options(threads)).Rows, null);
+            }
+            catch (ParquetFormatException e)
+            {
+                return (null, e);
+            }
+        }
+    }
+
+    /// <summary>
+    /// A list column whose pages cannot be counted decodes whole, failing (or not) as one thread does: BIT_PACKED
+    /// repetition levels, a first page going on with a record, levels whose length runs past their page.
+    /// </summary>
+    [Fact]
+    public void Nested_Pages_Not_Counted_Decode_Whole()
+    {
+        var (bitPacked, packed) = SplitRecords(2, 97, 1_999, 300, [], ParquetEncoding.BitPacked);
+        bitPacked.Dispose();
+        var (expected, _, _) = Read(packed, Options(1));
+        var (rows, _, slices) = Read(packed, Options(4));
+        Assert.Equal(expected, rows);
+        Assert.Equal(0, slices);
+
+        var (continued, first) = SplitRecords(3, 97, 1_999, 300, [], damage: true);
+        continued.Dispose();
+        Assert.Contains("a record starts with repetition level 1", SameError(first));
+
+        var (damaged, past) = SplitRecords(4, 97, 1_999, 300, []);
+        damaged.Dispose();
+        using (ParquetFile parquet = ParquetFile.Open(past))
+        {
+            // The third page of the list chunk: its repetition levels' length past the page.
+            ColumnMetaData meta = parquet.Thrift.RowGroups[0].Columns[1].MetaData!;
+            long at = meta.DataPageOffset;
+            for (int page = 0; page < 2; page++)
+            {
+                PageHeader header = PageHeader.Parse(past.AsSpan((int)at), out int length, skipStatistics: true);
+                at += length + header.CompressedPageSize;
+            }
+            PageHeader.Parse(past.AsSpan((int)at), out int headerLength, skipStatistics: true);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(past.AsSpan((int)at + headerLength), 1 << 20);
+        }
+        Assert.Contains("run past the page", SameError(past));
+
+        // The error of one thread, and of four (whole: no slices).
+        static string SameError(byte[] bytes)
+        {
+            string Error(int threads, out int slices)
+            {
+                using ParquetFile file = ParquetFile.Open(bytes);
+                using ParquetReader reader = file.OpenReader(Options(threads));
+                string message = Assert.ThrowsAny<ParquetFormatException>(() =>
+                {
+                    foreach (RecordBatch b in reader.ReadBatches()) b.Dispose();
+                }).Message;
+                slices = reader.SlicesDecoded;
+                return message;
+            }
+            string whole = Error(1, out _);
+            Assert.Equal(whole, Error(4, out int slices));
+            Assert.Equal(0, slices);
+            return whole;
+        }
+    }
+
+    /// <summary>
+    /// A column's slices that start in one page (a page of a slice's rows or more) decode as one, reading their pages
+    /// once: a column of 2,500-row pages beside one of 300-row pages, 5 slices of 1,000 rows: the first decodes runs of
+    /// slices 0-2 and 3-4 (3 pages read, not 6), the second 5 slices (20 pages: 3 slices start inside a page).
+    /// </summary>
+    [Fact]
+    public async Task Slices_Starting_In_One_Page_Decode_As_One()
+    {
+        SchemaElement[] schema =
+        [
+            HandBuiltParquet.Group("schema", 2, repetition: null),
+            HandBuiltParquet.Leaf("a", ParquetType.Int32, FieldRepetition.Optional),
+            HandBuiltParquet.Leaf("b", ParquetType.Int32, FieldRepetition.Optional),
+        ];
+        byte[] bytes = HandBuiltParquet.Build(schema, Rows, Pages("a", 2_500), Pages("b", 300));
+        Assert.Equal(2 + 5, await SameAsWhole(bytes));
+        Assert.Equal(3 + 20, PagesRead(Options(4)));
+        Assert.Equal(2 * 5, await SameAsWhole(bytes, Options(4) with { MergeCoarseSlices = false }));
+        Assert.Equal(6 + 20, PagesRead(Options(4) with { MergeCoarseSlices = false }));
+
+        // A column of all valid values 0, 1, ... in pages of so many rows.
+        static HandBuiltParquet.Column Pages(string name, int rows)
+        {
+            HandBuiltParquet.DataPage[] pages = [.. Enumerable.Range(0, (Rows + rows - 1) / rows).Select(p =>
+            {
+                int first = p * rows, n = Math.Min(rows, Rows - first);
+                return new HandBuiltParquet.DataPage([.. Enumerable.Repeat((byte)1, n)], [], HandBuiltParquet.Int32s([.. Enumerable.Range(first, n)]));
+            })];
+            return new HandBuiltParquet.Column([name], ParquetType.Int32, 1, 0, pages[0].Definitions, [], pages[0].Values, MorePages: pages[1..]);
+        }
+
+        int PagesRead(ParquetReadOptions options)
+        {
+            using ParquetFile file = ParquetFile.Open(bytes);
+            using ParquetReader reader = file.OpenReader(options);
+            foreach (RecordBatch batch in reader.ReadBatches()) batch.Dispose();
+            return reader.PagesRead;
+        }
     }
 
     /// <summary>Row groups of 2,300 rows (3 slices, the last of 300 rows) and a last one of 400 (too few rows: whole).</summary>
@@ -412,7 +791,7 @@ public sealed class ParquetSliceTests
         string Error(int threads, out int slices)
         {
             using var parquet = ParquetFile.Open(new MemoryStream(file));
-            using var reader = parquet.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = threads, BatchSize = 1, SliceTarget = 1 });
+            using var reader = parquet.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = threads, BatchSize = 1, SliceTarget = 1, MergeCoarseSlices = false });
             var e = Assert.ThrowsAny<ParquetFormatException>(() =>
             {
                 foreach (RecordBatch batch in reader.ReadBatches()) batch.Dispose();
@@ -474,7 +853,7 @@ public sealed class ParquetSliceTests
         string Error(int threads, out int slices)
         {
             using var parquet = ParquetFile.Open(new MemoryStream(file));
-            using var reader = parquet.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = threads, BatchSize = 1, SliceTarget = 1 });
+            using var reader = parquet.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = threads, BatchSize = 1, SliceTarget = 1, MergeCoarseSlices = false });
             var e = Assert.ThrowsAny<ParquetFormatException>(() =>
             {
                 foreach (RecordBatch batch in reader.ReadBatches()) batch.Dispose();
@@ -532,12 +911,13 @@ public sealed class ParquetSliceTests
 
     /// <summary>
     /// From a store, slices cost no request of their own: a flat file's pages are walked in the chunks fetched; a nested
-    /// column's offset index, never asked for by a full read, is not fetched for slices, and its row group decodes whole.
+    /// column's offset index, never asked for by a full read, is not fetched for slices: its pages are counted from
+    /// their levels in the chunks fetched.
     /// </summary>
     [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    public void From_A_Store_Slices_Make_No_Request_Of_Their_Own(bool nested, bool sliced)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void From_A_Store_Slices_Make_No_Request_Of_Their_Own(bool nested)
     {
         RecordBatch batch = nested ? Nested(5) : ParquetWriteData.Wide(5, Rows);
         byte[] bytes;
@@ -559,7 +939,7 @@ public sealed class ParquetSliceTests
         var (rows, reads, slices) = ReadFrom(4);
         Assert.Equal(expected, rows);
         Assert.Equal(wholeReads, reads);
-        Assert.Equal(sliced, slices > 0);
+        Assert.True(slices > 0);
     }
 
     /// <summary>One thread, rows selected, or an encrypted file: whole.</summary>

@@ -1,9 +1,12 @@
+using System.Buffers.Binary;
 using System.IO.Hashing;
+using System.Numerics;
 using System.Runtime.ExceptionServices;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet.Codecs;
+using Kaminari.Seseragi.Files.Parquet.Encodings;
 using Kaminari.Seseragi.Files.Parquet.Encryption;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 
@@ -206,6 +209,131 @@ internal sealed class PageReader : IDisposable, IPageMemory
             _peeked = null;
         }
         return rows == groupRows && offsets.Count > 0 ? new ChunkPages([.. firstRows], [.. offsets], [.. sizes], rows) : null;
+    }
+
+    /// <summary>
+    /// A nested column chunk's data pages by their headers alone, from its start, for their records to be counted from
+    /// their repetition levels (<see cref="NestedPageWalk"/>, which reads them through this reader: keep it open until
+    /// then); null when a header is damaged, the chunk is encrypted, it has fewer than two data pages, one holds no
+    /// values, its repetition levels are BIT_PACKED (deprecated: no writer of big row groups uses them), or it has a
+    /// data page v1 whose start is not decompressed alone (<see cref="PageCodecs.CanDecompressPrefix"/>: a v2 page
+    /// stores its levels uncompressed). Leaves the reader at the chunk's start.
+    /// </summary>
+    public NestedPageWalk? WalkNestedPages(int maxRepetition)
+    {
+        if (_crypto is not null || _index is not null || _slice is not null || _ahead is not null || _position != 0) return null;
+        bool prefix = PageCodecs.CanDecompressPrefix(_codec);
+        List<PageHeader> headers = [];
+        List<long> offsets = [];
+        List<int> sizes = [], headerLengths = [];
+        bool small = _headerAhead;
+        _headerAhead = true; // from a file, headers are read alone, a kilobyte first
+        try
+        {
+            while (_position < _length)
+            {
+                long at = _position;
+                PageHeader header = ParseHeader(out int headerLength);
+                int compressed = CompressedSize(header, headerLength);
+                _position = at + headerLength + compressed;
+                bool usable = header switch
+                {
+                    { Type: PageType.DataPage, DataPageHeader: { } v1 } => prefix && v1.NumValues > 0 && v1.RepetitionLevelEncoding == ParquetEncoding.Rle,
+                    { Type: PageType.DataPageV2, DataPageHeaderV2: { } v2 } => v2.NumValues > 0 && v2.RepetitionLevelsByteLength >= 0
+                        && v2.RepetitionLevelsByteLength <= compressed,
+                    { Type: PageType.DataPage or PageType.DataPageV2 } => false,
+                    { Type: PageType.DictionaryPage } => offsets.Count == 0 && at == 0,
+                    _ => true,
+                };
+                if (!usable) return null;
+                if (header.Type is not (PageType.DataPage or PageType.DataPageV2)) continue; // the dictionary page, index pages
+                headers.Add(header);
+                offsets.Add(at);
+                sizes.Add(checked(headerLength + compressed));
+                headerLengths.Add(headerLength);
+            }
+        }
+        catch (Exception e) when (e is ParquetFormatException or OverflowException)
+        {
+            return null; // reading the chunk as a whole reports it
+        }
+        finally
+        {
+            _headerAhead = small;
+            _position = 0;
+            _peeked = null;
+        }
+        return headers.Count < 2 ? null : new NestedPageWalk(this, [.. headers], [.. offsets], [.. sizes], [.. headerLengths], maxRepetition);
+    }
+
+    /// <summary>
+    /// The records starting in a data page (repetition level 0) and whether it starts inside one, from its repetition
+    /// levels: a v2 page's stored ahead of its values, a v1 page's from the start of its body decompressed alone (the
+    /// levels' length, then the levels). Any thread may call it (it reads the chunk's bytes, never the reader's window);
+    /// -1 when the page is damaged or the file ends inside it: reading the chunk as a whole reports that.
+    /// </summary>
+    internal (long Starts, bool Continued) CountRecords(PageHeader header, long bodyAt, int maxRepetition, NestedPageWalk.Scratch scratch)
+    {
+        try
+        {
+            ReadOnlySpan<byte> levels;
+            int count;
+            if (header.DataPageHeaderV2 is { } v2)
+            {
+                count = v2.NumValues;
+                levels = Stored(bodyAt, v2.RepetitionLevelsByteLength, scratch);
+            }
+            else
+            {
+                count = header.DataPageHeader!.NumValues;
+                int compressed = header.CompressedPageSize, uncompressed = header.UncompressedPageSize;
+                if (uncompressed < 4) return (-1, false);
+                ReadOnlySpan<byte> stored = Stored(bodyAt, compressed, scratch), body;
+                if (_codec == CompressionCodec.Uncompressed) body = stored;
+                else
+                {
+                    // The levels' length first, then the levels: most often decoded with it already.
+                    scratch.Body.EnsureCapacity(uncompressed);
+                    Span<byte> output = scratch.Body.Span[..uncompressed];
+                    int written = PageCodecs.DecompressPrefix(_codec, stored, output, 4);
+                    int wanted = BinaryPrimitives.ReadInt32LittleEndian(output);
+                    if (wanted < 0 || wanted > uncompressed - 4) return (-1, false);
+                    if (written < 4 + wanted) written = PageCodecs.DecompressPrefix(_codec, stored, output, 4 + wanted);
+                    body = output[..written];
+                }
+                if (body.Length < 4) return (-1, false);
+                int length = BinaryPrimitives.ReadInt32LittleEndian(body);
+                if (length < 0 || length > body.Length - 4) return (-1, false);
+                levels = body.Slice(4, length);
+            }
+            scratch.Levels.EnsureCapacity(count);
+            Span<byte> decoded = scratch.Levels.Span[..count];
+            int bits = 32 - BitOperations.LeadingZeroCount((uint)maxRepetition);
+            if (new RleBitPackedDecoder(levels, bits).Read(decoded) != count) return (-1, false);
+            return (decoded.Count((byte)0), decoded[0] != 0);
+        }
+        catch (Exception e) when (e is ParquetFormatException or InvalidDataException or ArgumentException or OverflowException or IOException)
+        {
+            return (-1, false);
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="count"/> bytes of the chunk from <paramref name="from"/>: from memory, or read from the file into
+    /// the scratch (not through the window, which belongs to the reader's thread).
+    /// </summary>
+    private ReadOnlySpan<byte> Stored(long from, int count, NestedPageWalk.Scratch scratch)
+    {
+        if (count < 0 || from + count > _length) throw new ParquetFormatException("A page runs past its column chunk.");
+        if (_segments is not null)
+        {
+            ReadOnlyMemory<byte> piece = Segment(from, count);
+            return piece.Length == count ? piece.Span : throw new ParquetFormatException("A page lies across fetched pieces.");
+        }
+        if (_source is null) return _chunk.Span.Slice((int)from, count);
+        scratch.Stored.EnsureCapacity(count);
+        Span<byte> stored = scratch.Stored.Span[..count];
+        return _source.ReadAt(_sourceStart + from, stored) == count ? stored : throw new ParquetFormatException("The file ends inside a column chunk.");
     }
 
     /// <summary>The rows of the data page <see cref="TryNext"/> returned last, by the offset index (null when not reading by it).</summary>
@@ -558,8 +686,12 @@ internal sealed class PageReader : IDisposable, IPageMemory
     {
         if (_slice is not { } slice) return;
         if (_slicePage >= slice.PageCount) throw new ParquetFormatException("A column chunk holds more data pages than were found in it.");
+        SliceContinued = slice.ContinuedAt(_slicePage);
         IndexedRows = slice.RowsOf(_slicePage++);
     }
+
+    /// <summary>Whether the slice's data page <see cref="TryNext"/> returned last starts inside a record, by the slice's pages (null when not reading a slice).</summary>
+    public bool? SliceContinued { get; private set; }
 
     /// <summary>The scratch buffer; while fuzzing, a block ending at a guard page.</summary>
     Memory<byte> IPageMemory.Take(int bytes) =>

@@ -241,7 +241,8 @@ internal abstract class LeafReader : IDisposable
                 if (!read && _pageAt == _pageValues)
                 {
                     starts += SkipWholePages(records - starts);
-                    if (starts == records) break;
+                    // The last record skipped may go on in the next page (unless pages start records): skipped there too.
+                    if (starts == records && (_maxRepetition == 0 || _pages.Indexed)) break;
                 }
                 if (_pageAt == _pageValues && !TryNextDataPage())
                 {
@@ -295,6 +296,27 @@ internal abstract class LeafReader : IDisposable
         else _valuesUnknown = true;
         _sharedDictionary = dictionary;
         _dictionaryFirst = dictionaryFirst && dictionary is not null;
+    }
+
+    /// <summary>
+    /// Passes over the entries a slice's first page starts with (the end of the record before the slice: the page goes
+    /// on with it, see <see cref="ChunkPages.Continued"/>), up to the first record starting in it.
+    /// </summary>
+    public void SkipContinued()
+    {
+        try
+        {
+            if (_maxRepetition == 0 || _pageAt != _pageValues) throw new InvalidOperationException("Only a nested slice's first page goes on with a record.");
+            if (!TryNextDataPage()) throw new ParquetFormatException("the column chunk ends before its row group does.");
+            int at = _rep.AsSpan(0, _pageValues).IndexOf((byte)0);
+            if (at <= 0) throw new ParquetFormatException(at == 0 ? "a data page starts a record where it was found to go on with one." : "a data page holds no record's start where it was found to.");
+            SkipEntries(0, at);
+            _pageAt = at;
+        }
+        catch (ParquetFormatException e)
+        {
+            throw new ParquetFormatException($"Column '{Name}': {e.Message}", e);
+        }
     }
 
     /// <summary>The dictionaries this reader loaded (for tests and measurements): 0 or 1, none when it took another slice's.</summary>
@@ -715,6 +737,9 @@ internal abstract class LeafReader : IDisposable
         {
             long rows = _maxRepetition == 0 ? count : _rep.AsSpan(0, count).Count((byte)0);
             if (rows != expected) throw new ParquetFormatException($"a data page holds {rows} rows; the offset index says {expected}.");
+            // A slice's page found by its levels may go on with a record (a page that starts none always does).
+            if (_maxRepetition > 0 && _pages.SliceContinued is bool continued && (_rep[0] != 0) != continued)
+                throw new ParquetFormatException(continued ? "a data page starts a record where it was found to go on with one." : "a data page goes on with a record where it was found to start one.");
         }
 
         _values = body[position..];
