@@ -16,6 +16,7 @@ internal static unsafe class ZstdBlock
     public const int DefaultLevel = 3;
 
     [ThreadStatic] private static Decompressor? t_decompressor;
+    [ThreadStatic] private static Decompressor? t_prefix; // streams starts of frames, its window bounded by their size
     [ThreadStatic] private static Compressor? t_compressor;
     [ThreadStatic] private static int t_level;
 
@@ -32,6 +33,58 @@ internal static unsafe class ZstdBlock
             throw new InvalidDataException($"Zstandard data is damaged: {e.Message}", e);
         }
     }
+
+    /// <summary>
+    /// Decompresses the start of <paramref name="source"/> (one or more frames) into <paramref name="destination"/>: at
+    /// least its first <paramref name="minimum"/> bytes (all of them when it holds fewer), and the rest of the block
+    /// that reaches them as far as the destination has room (decoded anyway); returns the bytes written, the leading
+    /// bytes of what <see cref="Decompress(ReadOnlySpan{byte}, Span{byte})"/> writes. Streams block by block: the
+    /// blocks after are not decoded. A frame whose window is larger than the destination (and than 2 MiB, a streaming
+    /// compressor's at its default level) is refused: a stream's buffers are its window's size, and the thread keeps
+    /// them (a damaged header may ask for 128 MiB).
+    /// </summary>
+    /// <exception cref="InvalidDataException">The part decoded is damaged, or a frame's window is larger than the destination.</exception>
+    public static int DecompressPrefix(ReadOnlySpan<byte> source, Span<byte> destination, int minimum)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(minimum);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(minimum, destination.Length);
+        var decompressor = t_prefix ??= new Decompressor();
+        try
+        {
+            decompressor.ResetStream();
+            decompressor.SetParameter(ZSTD_dParameter.ZSTD_d_windowLogMax,
+                Math.Clamp(32 - System.Numerics.BitOperations.LeadingZeroCount((uint)Math.Max(1, destination.Length - 1)), MinWindowLog, 27));
+            // The destination offered up to the bytes wanted only: offered the whole frame's room, the decoder would
+            // decode the whole frame at once.
+            int read = 0, written = 0;
+            while (written < minimum)
+            {
+                OperationStatus status = decompressor.UnwrapStream(source[read..], destination[written..minimum], out int consumed, out int produced);
+                read += consumed;
+                written += produced;
+                if (status == OperationStatus.InvalidData) throw new InvalidDataException("Zstandard data is damaged.");
+                if (status == OperationStatus.Done)
+                {
+                    if (read == source.Length) return written;
+                    decompressor.ResetStream(); // the next frame
+                }
+                else if (consumed == 0 && produced == 0) throw new InvalidDataException("Zstandard data ends early.");
+            }
+            // The rest of the block decoded, already in the decoder's buffer: no more input, so no block after it.
+            decompressor.UnwrapStream([], destination[written..], out _, out int flushed);
+            return written + flushed;
+        }
+        catch (Exception e) when (e is ZstdException or ArgumentException)
+        {
+            throw new InvalidDataException($"Zstandard data is damaged: {e.Message}", e);
+        }
+        finally
+        {
+            decompressor.ResetStream();
+        }
+    }
+
+    private const int MinWindowLog = 21;
 
     private const ulong Unknown = ulong.MaxValue, Error = ulong.MaxValue - 1; // ZSTD_CONTENTSIZE_UNKNOWN, ZSTD_CONTENTSIZE_ERROR
 

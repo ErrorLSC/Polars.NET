@@ -33,19 +33,40 @@ internal static class Lz4Block
         fixed (byte* src = source)
         fixed (byte* dst = window)
         {
-            return (int)(Decode(src, src + source.Length, dst, dst + start, dst + window.Length) - (dst + start));
+            return (int)(Decode(src, src + source.Length, dst, dst + start, dst + window.Length, (byte*)nuint.MaxValue) - (dst + start));
+        }
+    }
+
+    /// <summary>
+    /// Decompresses the start of a block into <paramref name="destination"/>: at least its first
+    /// <paramref name="minimum"/> bytes (all of them when it holds fewer), perhaps more (the rest of the sequence that
+    /// reaches them); returns the bytes written, the leading bytes of what <see cref="Decompress(ReadOnlySpan{byte}, Span{byte})"/>
+    /// writes. Only the sequences decoded are checked.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The part decoded is damaged or does not fit.</exception>
+    public static unsafe int DecompressPrefix(ReadOnlySpan<byte> source, Span<byte> destination, int minimum)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(minimum);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(minimum, destination.Length);
+        if (source.IsEmpty) return 0;
+        fixed (byte* src = source)
+        fixed (byte* dst = destination)
+        {
+            return (int)(Decode(src, src + source.Length, dst, dst, dst + destination.Length, dst + minimum) - dst);
         }
     }
 
     /// <summary>
     /// The decoding loop. Each sequence is checked whole on entry (literals inside the input and the output, the match
     /// inside what was written and the output); within those bounds, short literals and matches far enough back are
-    /// copied 16 bytes at a time while the output leaves room for the overrun, the rest exactly.
+    /// copied 16 bytes at a time while the output leaves room for the overrun, the rest exactly. Stops early once
+    /// <paramref name="ostop"/> is reached (a prefix).
     /// </summary>
-    private static unsafe byte* Decode(byte* ip, byte* iend, byte* low, byte* op, byte* oend)
+    private static unsafe byte* Decode(byte* ip, byte* iend, byte* low, byte* op, byte* oend, byte* ostop)
     {
         while (true)
         {
+            if (op >= ostop) return op;
             if (ip >= iend) throw Damaged();
             uint token = *ip++;
             nuint literals = token >> 4;

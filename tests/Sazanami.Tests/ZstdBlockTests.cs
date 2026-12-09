@@ -49,6 +49,45 @@ public class ZstdBlockTests
         }
     }
 
+    /// <summary>
+    /// A prefix ending inside the first block, at its end or in a later one, of frames with and without their size and
+    /// of two frames, is the whole's start, without decoding the blocks after it; the thread's context is ready for
+    /// one-shot frames after it.
+    /// </summary>
+    [Fact]
+    public void Prefix_IsTheWholesStart_AndLeavesTheContextReady()
+    {
+        byte[] a = Data(400_000, 4), b = Data(50_000, 5);
+        foreach (var (source, whole) in ((byte[], byte[])[])[(OneShot(a), a), (Streamed(a), a), ([.. OneShot(b), .. OneShot(a)], [.. b, .. a]), ([.. Streamed(b), .. Streamed(a)], [.. b, .. a])])
+        {
+            foreach (int minimum in (int[])[0, 1, 4, 1000, 131_071, 131_072, 131_073, 300_000, whole.Length - 1, whole.Length])
+            {
+                byte[] output = new byte[whole.Length];
+                int written = ZstdBlock.DecompressPrefix(source, output, minimum);
+                Assert.InRange(written, minimum, whole.Length);
+                Assert.True(output.AsSpan(0, written).SequenceEqual(whole.AsSpan(0, written)), $"{minimum}");
+                if (minimum < 100_000) Assert.True(written <= 131_072 + minimum, $"{minimum}: {written} bytes decoded"); // not the whole frame
+                byte[] again = new byte[a.Length];
+                Assert.Equal(a.Length, ZstdBlock.Decompress(OneShot(a), again));
+                Assert.Equal(a, again);
+            }
+        }
+        // Data that ends before the bytes asked for gives what it holds; a damaged frame, or one cut, is refused.
+        Assert.Equal(b.Length, ZstdBlock.DecompressPrefix(OneShot(b), new byte[b.Length + 10], b.Length + 5));
+        byte[] damaged = OneShot(a);
+        damaged[0] ^= 0xFF; // no frame (damaged literals may decode to other bytes: Zstandard carries no checksum here)
+        Assert.Throws<InvalidDataException>(() => ZstdBlock.DecompressPrefix(damaged, new byte[a.Length], 1000));
+        Assert.Throws<InvalidDataException>(() => ZstdBlock.DecompressPrefix(OneShot(a)[..100], new byte[a.Length], 100_000));
+        Assert.Throws<ArgumentOutOfRangeException>(() => ZstdBlock.DecompressPrefix(OneShot(b), new byte[10], 11));
+
+        // A frame declaring a window of 128 MiB (no content size) and holding 4 bytes: refused for a destination of a
+        // megabyte (its stream would allocate the window), read for one of the window's size; frames of a streaming
+        // compressor (a window of 2 MiB) are read into less (above).
+        byte[] wide = [0x28, 0xB5, 0x2F, 0xFD, 0x00, (27 - 10) << 3, (4 << 3) | 1, 0x00, 0x00, 1, 2, 3, 4];
+        Assert.Throws<InvalidDataException>(() => ZstdBlock.DecompressPrefix(wide, new byte[1 << 20], 4));
+        Assert.Equal(4, ZstdBlock.DecompressPrefix(wide, new byte[1 << 27], 4));
+    }
+
     [Fact]
     public void DamagedCutOrOversizedData_IsRefused()
     {

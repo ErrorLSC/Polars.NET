@@ -34,7 +34,24 @@ internal static unsafe class SnappyBlock
 
     /// <summary>Decompresses <paramref name="source"/> into <paramref name="destination"/>; returns the bytes written.</summary>
     /// <exception cref="InvalidDataException">The data is damaged, or its length is not the destination's.</exception>
-    public static int Decompress(ReadOnlySpan<byte> source, Span<byte> destination)
+    public static int Decompress(ReadOnlySpan<byte> source, Span<byte> destination) => Decode(source, destination, destination.Length);
+
+    /// <summary>
+    /// Decompresses the start of <paramref name="source"/> (whose whole length is <paramref name="destination"/>'s):
+    /// at least its first <paramref name="minimum"/> bytes, perhaps a few more (the rest of the literal or copy that
+    /// reaches them); returns the bytes written, the leading bytes of what <see cref="Decompress"/> writes. Only the
+    /// part decoded is checked.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The part decoded is damaged, or the data's length is not the destination's.</exception>
+    public static int DecompressPrefix(ReadOnlySpan<byte> source, Span<byte> destination, int minimum)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(minimum);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(minimum, destination.Length);
+        return Decode(source, destination, minimum);
+    }
+
+    /// <summary>Decodes until at least <paramref name="stop"/> bytes are written (the whole data when it is the destination's length).</summary>
+    private static int Decode(ReadOnlySpan<byte> source, Span<byte> destination, int stop)
     {
         fixed (byte* src = source)
         fixed (byte* dst = destination)
@@ -50,9 +67,9 @@ internal static unsafe class SnappyBlock
             }
             if (length != (ulong)destination.Length) throw new InvalidDataException($"The Snappy data holds {length} bytes; {destination.Length} were expected.");
 
-            byte* op = dst, oend = dst + destination.Length;
-            if (iend - ip > FastMargin && oend - op > FastMargin) DecodeFast(dst, ref ip, iend, ref op, oend);
-            while (ip < iend)
+            byte* op = dst, oend = dst + destination.Length, ostop = dst + stop;
+            if (iend - ip > FastMargin && oend - op > FastMargin) DecodeFast(dst, ref ip, iend, ref op, oend, Math.Min(stop, destination.Length - FastMargin));
+            while (ip < iend && op < ostop)
             {
                 uint tag = *ip++;
                 switch (tag & 3)
@@ -108,18 +125,19 @@ internal static unsafe class SnappyBlock
                     }
                 }
             }
-            if (op != oend) throw new InvalidDataException($"The Snappy data ends after {op - dst} of its {destination.Length} bytes.");
-            return destination.Length;
+            if (op < ostop) throw new InvalidDataException($"The Snappy data ends after {op - dst} of its {destination.Length} bytes.");
+            if (op == oend && ip < iend) throw Damaged(); // more after the declared length
+            return (int)(op - dst);
         }
     }
 
     /// <summary>
-    /// Decodes while both buffers have <see cref="FastMargin"/> bytes left, moving whole vectors and words without
-    /// room checks; a long literal is checked like any other.
+    /// Decodes while both buffers have <see cref="FastMargin"/> bytes left (and fewer than <paramref name="stop"/> were
+    /// written), moving whole vectors and words without room checks; a long literal is checked like any other.
     /// </summary>
-    private static void DecodeFast(byte* dst, ref byte* ipRef, byte* iend, ref byte* opRef, byte* oend)
+    private static void DecodeFast(byte* dst, ref byte* ipRef, byte* iend, ref byte* opRef, byte* oend, int stop)
     {
-        byte* ip = ipRef, op = opRef, ifast = iend - FastMargin, ofast = oend - FastMargin;
+        byte* ip = ipRef, op = opRef, ifast = iend - FastMargin, ofast = dst + stop;
         while (ip < ifast && op < ofast)
         {
             uint tag = *ip++;

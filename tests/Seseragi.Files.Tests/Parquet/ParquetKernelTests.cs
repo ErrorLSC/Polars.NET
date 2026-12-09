@@ -729,6 +729,102 @@ public class ParquetKernelTests
         }
     }
 
+    /// <summary>
+    /// A prefix of every length decodes to at least that many leading bytes of the whole, wherever it ends: inside a
+    /// literal (short or long), an overlapping copy, the fast loop or the checked tail; from and into memory ending at
+    /// a guard page on Linux.
+    /// </summary>
+    [Fact]
+    public void SnappyBlock_Prefix_OfEveryLength_IsTheWholesStart()
+    {
+        var random = new Random(17);
+        foreach (int kind in (int[])[1, 2, 4])
+        {
+            foreach (int offset in (int[])[1, 3, 7, 8, 16, 64])
+            {
+                foreach (int n in kind == 1 ? (int[])[4, 11] : [4, 11, 17, 33, 64])
+                {
+                    foreach (int after in (int[])[0, 40, 79, 80, 81, 200])
+                    {
+                        var block = new SnappyStream(random);
+                        block.Literal(Math.Max(offset, 20));
+                        block.Copy(kind, offset, n);
+                        block.Fill(after, copies: after % 2 == 0);
+                        AssertSnappyPrefixes(block);
+                    }
+                }
+            }
+        }
+        foreach (int length in (int[])[16, 60, 61, 257, 1000])
+        {
+            foreach (int after in (int[])[0, 81, 200])
+            {
+                var block = new SnappyStream(random);
+                block.Literal(30);
+                block.Literal(length);
+                block.Fill(after, copies: true);
+                AssertSnappyPrefixes(block);
+            }
+        }
+
+        // Pages as a writer compresses them: prefixes at chosen lengths.
+        byte[] text = new byte[300_000];
+        for (int i = 0; i < text.Length; i++) text[i] = (byte)"lorem ipsum dolor sit amet "[(i * 7 + i / 13) % 27];
+        byte[] noise = new byte[70_000];
+        random.NextBytes(noise);
+        foreach (byte[] input in (byte[][])[text, noise])
+        {
+            byte[] compressed = new byte[Snappier.Snappy.GetMaxCompressedLength(input.Length)];
+            compressed = compressed[..Snappier.Snappy.Compress(input, compressed)];
+            foreach (int minimum in (int[])[0, 1, 4, 100, 4096, 65_535, input.Length / 2, input.Length - 1, input.Length])
+            {
+                byte[] output = new byte[input.Length];
+                int written = SnappyBlock.DecompressPrefix(compressed, output, minimum);
+                Assert.InRange(written, minimum, input.Length);
+                Assert.True(output.AsSpan(0, written).SequenceEqual(input.AsSpan(0, written)), $"{minimum} of {input.Length}");
+            }
+            // Damaged or cut data: refused, or a prefix decoded; never a read or write outside the buffers.
+            for (int round = 0; round < 200; round++)
+            {
+                byte[] damaged = [.. compressed];
+                damaged[random.Next(damaged.Length)] ^= (byte)random.Next(1, 256);
+                damaged = damaged[..(random.Next(2) == 0 ? damaged.Length : random.Next(damaged.Length))];
+                int minimum = random.Next(input.Length + 1);
+                try
+                {
+                    if (OperatingSystem.IsLinux())
+                    {
+                        using var source = GuardedMemory.Block.Copy(damaged);
+                        using var destination = new GuardedMemory.Block(input.Length);
+                        Assert.InRange(SnappyBlock.DecompressPrefix(source.GetSpan(), destination.GetSpan(), minimum), minimum, input.Length);
+                    }
+                    else Assert.InRange(SnappyBlock.DecompressPrefix(damaged, new byte[input.Length], minimum), minimum, input.Length);
+                }
+                catch (InvalidDataException)
+                {
+                }
+            }
+        }
+        Assert.Throws<ArgumentOutOfRangeException>(() => SnappyBlock.DecompressPrefix(new byte[] { 3, 8, 1, 2, 3 }, new byte[3], 4));
+    }
+
+    private static void AssertSnappyPrefixes(SnappyStream block)
+    {
+        byte[] encoded = block.Encode(block.Plain.Count);
+        byte[] expected = [.. block.Plain];
+        using GuardedMemory.Block? source = OperatingSystem.IsLinux() ? GuardedMemory.Block.Copy(encoded) : null;
+        using GuardedMemory.Block? destination = OperatingSystem.IsLinux() ? new GuardedMemory.Block(expected.Length) : null;
+        byte[] array = new byte[expected.Length];
+        for (int minimum = 0; minimum <= expected.Length; minimum++)
+        {
+            Span<byte> output = destination is null ? array : destination.GetSpan();
+            output.Fill(0xCD);
+            int written = SnappyBlock.DecompressPrefix(source is null ? encoded : source.GetSpan(), output, minimum);
+            Assert.InRange(written, minimum, expected.Length);
+            Assert.True(output[..written].SequenceEqual(expected.AsSpan(0, written)), $"{minimum} of {expected.Length}");
+        }
+    }
+
     /// <summary>Decodes into a poisoned array, and on Linux from and into memory ending at a guard page (an over-read or over-write faults).</summary>
     private static void AssertSnappyDecodes(SnappyStream block)
     {

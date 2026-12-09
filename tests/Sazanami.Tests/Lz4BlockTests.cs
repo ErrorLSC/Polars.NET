@@ -146,6 +146,51 @@ public class Lz4BlockTests
         }
     }
 
+    /// <summary>
+    /// A prefix of a block is the whole's start, at least as long as asked, wherever it ends (inside literals, a match,
+    /// an overlapping one); nothing outside the destination is touched; damaged blocks are refused or decoded alike.
+    /// </summary>
+    [Fact]
+    public void Prefix_IsTheWholesStart()
+    {
+        var random = new Random(6);
+        foreach (byte[] data in Inputs(7, 120))
+        {
+            byte[] block = new byte[Lz4Reference.MaxCompressedLength(data.Length)];
+            int n = Lz4Reference.Compress(data, block);
+            var minimums = data.Length <= 300 ? Enumerable.Range(0, data.Length + 1) : [0, 1, 4, 17, 65_535, 65_536, data.Length / 2, data.Length - 1, data.Length, random.Next(data.Length)];
+            foreach (int minimum in minimums)
+            {
+                if (minimum > data.Length) continue;
+                byte[] buffer = new byte[data.Length + 64];
+                buffer.AsSpan().Fill(0xA5);
+                int written = Lz4Block.DecompressPrefix(block.AsSpan(0, n), buffer.AsSpan(32, data.Length), minimum);
+                Assert.InRange(written, data.Length == 0 ? 0 : minimum, data.Length);
+                Assert.True(buffer.AsSpan(32, written).SequenceEqual(data.AsSpan(0, written)), $"{minimum} of {data.Length}");
+                Assert.All(buffer[..32], b => Assert.Equal(0xA5, b));
+                Assert.All(buffer[(32 + data.Length)..], b => Assert.Equal(0xA5, b));
+            }
+            if (n < 2) continue;
+            for (int m = 0; m < 4; m++)
+            {
+                byte[] damaged = block[..n];
+                damaged[random.Next(damaged.Length)] = (byte)random.Next(256);
+                if (random.Next(3) == 0) damaged = damaged[..random.Next(damaged.Length)];
+                byte[] buffer = new byte[data.Length + 64];
+                buffer.AsSpan().Fill(0x5A);
+                try
+                {
+                    Lz4Block.DecompressPrefix(damaged, buffer.AsSpan(32, data.Length), random.Next(data.Length + 1));
+                }
+                catch (InvalidDataException)
+                {
+                }
+                Assert.All(buffer[..32], b => Assert.Equal(0x5A, b));
+                Assert.All(buffer[(32 + data.Length)..], b => Assert.Equal(0x5A, b));
+            }
+        }
+    }
+
     /// <summary>Damaged blocks fail with InvalidDataException or decode to what the reference decodes; never touch outside the window.</summary>
     [Fact]
     public void DamagedBlocks_FailOrDecodeAsTheReference()
