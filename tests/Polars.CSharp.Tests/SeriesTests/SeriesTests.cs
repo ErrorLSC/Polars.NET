@@ -1211,6 +1211,24 @@ public class SeriesTests
         Assert.True(dataSpan.SequenceEqual(expectedFlat));
     }
     [Fact]
+    [Trait("Series", "AsTensorSpanSliced")]
+    public void TensorViewsOfASlicedSeriesReadTheSlicesValues()
+    {
+        using var ints = Series.From("ints", (int[])[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        using var slicedInts = ints.Slice(2, 3);
+        Assert.Equal([2, 3, 4], slicedInts.AsReadOnlySpan<int>().ToArray());
+
+        float[,] matrix = new float[,] { { 0f, 0.5f }, { 1f, 1.5f }, { 2f, 2.5f }, { 3f, 3.5f } };
+        using var rows = Series.From("rows", matrix);
+        using var slicedRows = rows.Slice(1, 2);
+        var tensor = slicedRows.AsTensorSpan<float>();
+        Assert.Equal([2, 2], tensor.Lengths.ToArray());
+        float[] flat = new float[4];
+        tensor.FlattenTo(flat);
+        Assert.Equal([1f, 1.5f, 2f, 2.5f], flat);
+    }
+
+    [Fact]
     [Trait("Series", "AsTensorSpanJagged")]
     public void As2DTensorSpan_JaggedList_ThrowsInvalidOperationException()
     {

@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Sazanami.TensorInterop;
 
@@ -32,6 +33,8 @@ public static partial class ArrowTensorInterop
         if (rows == 0) return new ReadOnlyTensorSpan<T>(flatSpan, [0, 0], [1, 1]);
 
         int cols = flatSpan.Length / rows;
+        if (flatSpan.Length % rows != 0)
+            throw new InvalidOperationException("Jagged arrays cannot be implicitly converted to a 2D Tensor. Please provide a specific shape.");
         return new ReadOnlyTensorSpan<T>(flatSpan, [cols, rows], [1, cols]);
     }
 
@@ -130,10 +133,10 @@ public static partial class ArrowTensorInterop
     {
         topLevelRows = array.Length;
 
+        // The slots read, from the start of the current level (its own Data.Offset not counted: each level adds it once).
         IArrowArray current = array;
-        int logicalOffset = array.Data.Offset;
-        int logicalLength = array.Length;
-
+        int start = 0;
+        int length = array.Length;
 
         while (true)
         {
@@ -141,29 +144,28 @@ public static partial class ArrowTensorInterop
                 throw new NotSupportedException(
                     "A map column has no tensor form: its values are key / value entries. Take the values as a list first "
                     + "(MapOps.Values()), or turn the keys you need into columns (MapOps.Get(key)).");
-            if (current is FixedSizeListArray fsList)
+            if (current is FixedSizeListArray fixedList)
             {
-                int listSize = ((FixedSizeListType)fsList.Data.DataType).ListSize;
+                RefuseNulls(current.Data, start, length, "some of its lists are null");
+                int listSize = ((FixedSizeListType)fixedList.Data.DataType).ListSize;
 
-                logicalOffset *= listSize;
-                logicalLength *= listSize;
-                current = fsList.Values;
+                // Values is the whole child, not the slice's part of it.
+                start = (fixedList.Data.Offset + start) * listSize;
+                length *= listSize;
+                current = fixedList.Values;
             }
             else if (current is ListArray list)
             {
-                if (logicalLength == 0)
+                RefuseNulls(current.Data, start, length, "some of its lists are null");
+                // ValueOffsets starts at the slice's first list; its entries are positions in the whole child.
+                if (length > 0)
                 {
-                    logicalOffset = 0;
-                    current = list.Values;
+                    int first = list.ValueOffsets[start];
+                    length = list.ValueOffsets[start + length] - first;
+                    start = first;
                 }
-                else
-                {
-                    int start = list.ValueOffsets[logicalOffset];
-                    int end = list.ValueOffsets[logicalOffset + logicalLength];
-                    logicalOffset = start;
-                    logicalLength = end - start;
-                    current = list.Values;
-                }
+                else start = 0;
+                current = list.Values;
             }
             else
             {
@@ -173,16 +175,20 @@ public static partial class ArrowTensorInterop
 
         EnsureTypeMatch<T>(current.Data.DataType);
 
-        if (current.NullCount > 0)
-            throw new InvalidOperationException("Cannot extract Tensor memory: contains null values.");
+        RefuseNulls(current.Data, start, length, "it holds null values");
 
         if (current.Data.Buffers.Length < 2)
             throw new InvalidOperationException("Invalid Arrow memory layout for primitive type.");
 
-        ReadOnlySpan<byte> byteSpan = current.Data.Buffers[1].Span;
-        ReadOnlySpan<T> typedSpan = MemoryMarshal.Cast<byte, T>(byteSpan);
+        return MemoryMarshal.Cast<byte, T>(current.Data.Buffers[1].Span).Slice(current.Data.Offset + start, length);
 
-        int finalOffset = current.Data.Offset + logicalOffset;
-        return typedSpan.Slice(finalOffset, logicalLength);
+        // Only the slots read count: a slice's neighbours may hold nulls.
+        static void RefuseNulls(ArrayData data, int start, int length, string what)
+        {
+            if (length == 0 || data.NullCount == 0 || data.Buffers.Length == 0 || data.Buffers[0].IsEmpty) return;
+            if (Bits.Count(data.Buffers[0].Span, data.Offset + start, length) == length) return;
+            throw new InvalidOperationException(
+                $"Cannot extract Tensor memory: {what}. Fill them (FillNull) or drop them (DropNulls) first.");
+        }
     }
 }
