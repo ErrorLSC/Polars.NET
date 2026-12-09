@@ -4,11 +4,11 @@ Managed file-format readers and writers. It holds **Avro** (object container fil
 Apache Arrow record batches), **Excel** (xlsx, xlsb, xls and OpenDocument workbooks read, xlsx written, streaming Arrow record batches) and
 **Parquet** (files and their full footer metadata read and written), **Arrow IPC** (the file format, Feather v2, and
 the stream format, read and written), **JSON** (newline-delimited and documents, read and written), **CSV**
-(delimited text, read) and **ORC** (files read). Pieces shared by formats, such as the compression codecs, live at the package root, each format in its own
+(delimited text, read and written) and **ORC** (files read). Pieces shared by formats, such as the compression codecs, live at the package root, each format in its own
 folder.
 
 Polars.NET's `ReadAvro`, `ScanAvro` (Avro datasets), `WriteAvro*`, `SinkAvro`, and `ReadExcel`, `ScanExcel`, `WriteExcel` and
-`SinkExcel` run on this package (xlsx, xlsb, xls, ods and flat ods).
+`SinkExcel` run on this package (xlsx, xlsb, xls, ods and flat ods), as do `ReadCsv`, `ScanCsv`, `WriteCsv` and `SinkCsv`.
 
 ## Design rules
 
@@ -695,73 +695,10 @@ System.Text.Json reads as it is (camelCase names, GUIDs, enums as numbers or nam
 
 ## CSV
 
-**Reading** (`CsvReader`, `CsvReadOptions`): delimited text from a path, a stream, any `IRandomAccess` source, bytes
-in memory or a string, synchronously or asynchronously, as Arrow record batches in native memory. The input is cut
-into units of whole records with quotes taken into account (`IO/TextUnits`: quote parity per segment in parallel,
-then short scans from the real state; blocks that find their own starts when nothing is quoted; streams cut at their
-last record start), decoded on several threads and handed over in order; gzip, zlib and zstd input is found by its
-header and decompressed on the way.
-
-* Encodings: UTF-8 by default, or any `Encoding` given (legacy code pages, UTF-16, EBCDIC …); a byte order mark (UTF-8,
-  UTF-16) decides when none is given, and conflicts with another encoding given. Text whose bytes below 0x80 are ASCII
-  everywhere (UTF-8, the table code pages) is cut and tokenized on its own bytes when no separator, quote or line end
-  can be part of a character; a unit all ASCII is read as it is, a field holding other bytes is decoded (straight into
-  its column for strings) before any use, so values, nulls and inference see the text a UTF-8 file would hold. Other
-  text is decoded into UTF-8 first: in blocks side by side when characters can be found from any boundary (UTF-16,
-  single-byte pages; a local input decoded whole into memory, then read as UTF-8 in memory is), else in order.
-  `InvalidText` makes text the encoding does not define an error (its row and line, found as fields are decoded or by
-  checking each unit whole when not every column is read) or U+FFFD.
-
-* Records: `Separator`, `Quote` (or none), `LineEnd` (LF, CRLF or a CR alone by default, or one chosen byte); a quoted
-  field doubles its quotes and may hold separators and line ends; a blank line is a row of nulls; a record with fewer
-  fields has nulls (`MissingIsNull`), one with more fields is an error unless `TruncateRaggedLines` drops the extra
-  fields (still tokenized: a malformed one fails). Blank lines before the header are passed over; header names lose their
-  quotes (doubled quotes undoubled), duplicates become `name_duplicated_0`, `_1` …; without a header the columns are
-  `column_1` …, as many as the widest of the first `InferSchemaLength` records (at least one).
-* Comments and skips, in file order: `SkipLines` raw lines (line ends counted as they are, quotes ignored, nothing in
-  them read; the input's units start after them), blank and comment lines, `SkipRows` records (found as the cut finds
-  them: every quote toggles, nothing in them read; blank lines count, comment lines do not), the header,
-  `SkipRowsAfterHeader` records (the same). `CommentPrefix` (any length) makes a record start beginning with it a
-  comment line, passed over before quotes or separators are looked at (invalid text in it is never seen); the units are
-  cut in order only up to the last line the prefix starts, side by side after it. Rows (errors, `RowIndexColumn`, `MaxRows`, the inference sample) count the data records after
-  the skips, comment lines left out; error lines count every line of the input.
-* Columns: inferred from the first `InferSchemaLength` records in file order, as Polars' CSV reader infers them
-  (booleans, Int64 or Int128, Float64, dates, times, datetimes — nanoseconds when a value needs them, UTC with an
-  offset —, else strings; Utf8View with `ViewTypes`), or given: `Schema` names the file's columns with a header (output
-  in the schema's order) and gives them by position without one; `SchemaOverrides` types some inferred columns by name.
-  Every temporal column reads in the pattern group of its first value that reads, in file order, whatever unit
-  decodes it first (units that guessed another are decoded again).
-* Values: `NullValues`, `TrueValues` / `FalseValues`, `DecimalComma`, `ThousandsSeparator` (groups checked, so "1.5"
-  with '.' is no number), typed numbers skipping leading spaces. Decimals refuse more fraction digits than their scale,
-  datetimes values finer than their unit, Enums values outside their categories; Categoricals are built per batch.
-  `IgnoreErrors` makes refused values nulls; input errors (quoting, encoding, extra fields) stay errors. A value past
-  the inferred rows that its inferred type cannot hold (an integer column meeting "x", a datetime[μs] column meeting
-  nanoseconds) is refused with the rows the type came from and the fixes (`SchemaOverrides`, `InferSchemaLength`).
-* `Columns` decodes only the named columns, `MaxRows` stops after the first rows (failures past them are not raised),
-  `RowIndexColumn` / `RowIndexOffset` number the records, `BatchSize` cuts batches (they never span units).
-* Row filters: `Filter` (the query compiler's IR) with `FilterRows` delivers only the rows it keeps, decoded in two
-  phases per chunk of records: the columns the filter reads for every record, then the delivered columns for the kept
-  records only. A value a dropped record holds in a column the filter does not read is never decoded, so it is never
-  refused (Polars' reader decodes it and fails); values in the columns the filter reads and input errors fail whatever
-  it keeps. `MaxRows` counts the rows kept, row numbers stay the records'; temporal columns still take their pattern
-  group from the first value that reads in file order, kept or not. Conjuncts the reader cannot evaluate keep their
-  rows (`FiltersExactly` is false).
-* Errors: `CsvFormatException` for the input, `CsvValueException` for a value (its column, row, line and text, with
-  the fix when there is one, e.g. a finer unit or a larger scale in the given schema); the first failure in file
-  order is raised, the same whatever the unit size.
-
-**Typed rows** (`CsvReader<T>`, `CsvReader.ReadList<T>` / `ReadListAsync<T>`; `CsvWriter<T>`; datasets:
-`CsvDataset.OpenReader<T>(where)`, `CsvDataset.ReadList<T>`, `CsvDatasetWriter<T>`, `CsvDatasetWriter.WriteRows<T>`):
-records read as rows of `T` and rows of `T` written, laid out as `DataFrame.From<T>` / `Rows<T>()` lay them out, one
-column per member (the header names them). Reading matches the header by name, exactly or ignoring case (two columns
-naming one member are an error), passes the file's other columns over without decoding them, and refuses a member the
-header does not name (a column whose values are all empty reads as nulls); without a header the members are the
-columns in order. GUIDs as their text (any of the usual forms read), enums as their member names (read from names in any
-case or numbers), time spans as ISO 8601 (also read as `[-][d.]hh:mm:ss[.f]`), decimals written with the fewest digits
-that hold them. A member that is a record, a collection, a dictionary or bytes is refused when the reader or writer is
-made (a CSV field holds one value). A `where` predicate is translated by the query compiler and evaluated by the reader
-(its columns decoded first, the others for the kept rows; partition members prune files), its other conjuncts on the
-rows when the client evaluation policy allows; rows are made on several threads and delivered in order.
+Delimited text read as record batches (any source, compression and encoding; units of whole records decoded side by
+side; columns given or inferred; row filters), written from them (quoting, formats, encodings, compression, pieces
+encoded side by side), as rows of a type, and as datasets of files. See [Csv/README.md](Csv/README.md), and its
+folders' READMEs.
 
 ## Avro features
 
@@ -975,13 +912,8 @@ written synchronously on completion.
 | `Json/JsonReaderOfT.cs`, `JsonRowSchema.cs` | Typed rows: `JsonReader<T>` (the members' columns, keys ignoring case, the predicate's pushed conjuncts, `TypedRows` for the rows); the JSON layout of `ArrowRowBuilder<T>`'s columns (GUID columns marked, string-keyed dictionaries as objects or maps, enums as text). |
 | `IO/RowFilter.cs` | A file reader's row filter (lowered by the query compiler): the columns decoded (the selected ones and those it reads) and its program; evaluated on each decoded batch and compacted with `ArrowFilter` (JSON), or by a reader that decodes the columns it reads first (CSV). |
 | `Json/Writing/JsonCells.cs`, `JsonOut.cs`, `JsonSinks.cs` | A cell per Arrow type over pinned buffers (values, validity, offsets, views, children); the output span writer and JSON text of floats (Ryū digits laid out) and strings (escapes, UTF-8 checked); the outputs (stream, file, buffer writer, pipe, text, string) and pieces compressed as gzip members or Zstandard frames. |
-| `Csv/CsvReader.cs`, `CsvReadOptions.cs`, `CsvExceptions.cs` | Public CSV API: opening (compression by header, the record cut), the prelude (blank lines, the header, the columns and their formats from the first records in file order), the ordered window over units, temporal formats checked and units decoded again, failures placed at their row and line, `MaxRows`, row numbers; options and exceptions. |
-| `Csv/Reading/CsvTokenizer.cs`, `CsvDecode.cs` | The record grammar (fields by vectorized search, quoted fields, line ends, blank records, comment lines, truncated extra fields, records skipped as the cut finds them, errors) one record at a time or into a column-major table of field positions per chunk; a unit decoded chunk by chunk, column by column, the first failure in record order (input errors, bytes that are not UTF-8, refused values); under a row filter in two phases (the columns it reads for every record, the delivered ones for the kept records from a compacted field table, temporal groups probed on every record). |
+| `Csv/` | CSV: reading, writing, typed rows, datasets. See [Csv/README.md](Csv/README.md). |
 | `IO/LineSkip.cs`, `IO/RandomAccessSlice.cs` | Raw lines passed over at the start of a text input (memory, ranged sources, streams; a CRLF split between chunks), and a source read from an offset (local sources stay local: memory sliced, mapping shifted). |
-| `Csv/Reading/CsvInput.cs`, `CsvCharset.cs` | Opening in an encoding: the mark found after decompression, the bytes path (units cut on the raw bytes) or the transcode path (a decoding stream, blocks side by side, or local text decoded whole into memory); how a unit's bytes become text (clean units as they are, fields decoded, a lossy twin for fields found invalid) and the strict check. |
-| `Csv/CsvReaderOfT.cs`, `CsvWriterOfT.cs`, `CsvRowSchema.cs`, `Datasets/CsvDatasetReaderOfT.cs`, `Datasets/CsvDatasetWriterOfT.cs` | Typed rows: the members' columns matched by name (`CsvReadOptions.MembersByName`: the header's names normalized to the members', other columns passed over), the predicate's pushed conjuncts, `TypedRows` / `RowBatcher` / `DatasetRows`; the CSV layout of `ArrowRowBuilder<T>`'s columns (GUIDs and shortest decimals marked, enums as names, members CSV cannot hold refused). |
-| `Csv/Reading/CsvRowColumns.cs` | The decoders typed rows add: GUIDs from text, enum member names (Sazanami `EnumNameLookup`, shared with JSON), durations, half floats. |
-| `Csv/Reading/CsvColumns.cs`, `CsvInference.cs` | Decoders per Arrow type into native builders (numbers with decimal comma and thousands rewriting, decimals, temporal pattern groups, strings, categoricals, enums); the inference of the columns' types and temporal groups from records in file order. |
 | `Json/Reading/JsonDocumentInput.cs` | A document cut into units of whole array elements: parallel segment summaries resolved in order, in place (memory, mappings) or over segments read at offsets (lent to units, freed when no unit holds them; units read again by range); streams read and scanned in order. |
 | `Json/Reading/JsonColumns.cs` | A decoder per Arrow type over Sazanami's native builders; structs match fields by name (the next field tried first, a hash of names for wide structs). |
 | `Json/Reading/JsonInference.cs` | `JsonShape`: what the records held, folded record by record, resolved to Arrow types as Polars resolves them. |
