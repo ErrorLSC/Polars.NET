@@ -144,6 +144,12 @@ public sealed record CsvReadOptions
     /// <summary>Whether text the reader could cut and tokenize on its own bytes is decoded into UTF-8 first anyway (tests).</summary>
     internal bool ForceTranscode { get; init; }
 
+    /// <summary>
+    /// Whether UTF-16 text read in place is decoded whole into UTF-8 before it is cut (as streams and other encodings
+    /// are), instead of cut on its code units and decoded unit by unit (tests compare the two).
+    /// </summary>
+    internal bool TranscodeWhole { get; init; }
+
     /// <summary>The bytes of a unit of work (tests cut the input finely with it).</summary>
     internal int UnitBytes { get; init; } = TextUnits.DefaultUnitBytes;
 

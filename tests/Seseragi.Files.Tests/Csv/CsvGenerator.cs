@@ -49,6 +49,7 @@ internal static class CsvGenerator
             Encoding = marked && random.Next(2) == 0 ? null : TextEncodings.Resolve(page),
             InvalidText = random.Next(3) == 0 ? CsvInvalidText.Replace : CsvInvalidText.Error,
             ForceTranscode = random.Next(4) == 0,
+            TranscodeWhole = random.Next(4) == 0,
         };
         return (bytes, page, text, planted, options);
     }

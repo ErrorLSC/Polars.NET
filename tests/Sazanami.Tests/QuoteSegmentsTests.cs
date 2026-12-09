@@ -123,7 +123,7 @@ public class QuoteSegmentsTests
                 foreach (int segment in (int[])[1, 2, 3, 5, 8, 13, 64, r.Next(1, 200)])
                 {
                     long[] expected = QuoteSegments.Cut(p, d.Length, 0, false, segment, rules, parallel);
-                    var cut = new LazyCut(p, d.Length, 0, segment, rules);
+                    var cut = new LazyCut<byte>(p, d.Length, 0, segment, rules.Bytes);
                     Assert.Equal(expected.Length - 1, cut.Count);
                     // Asked for in a random order, from several threads at once (each start found once, whoever asks).
                     int[] order = [.. Enumerable.Range(0, expected.Length).OrderBy(_ => r.Next())];
@@ -145,11 +145,11 @@ public class QuoteSegmentsTests
             foreach (int segment in (int[])[1, 4, 100])
             {
                 long[] expected = QuoteSegments.Cut(p, d.Length, 2, false, segment, rules, parallel);
-                var cut = new LazyCut(p, d.Length, 2, segment, rules);
+                var cut = new LazyCut<byte>(p, d.Length, 2, segment, rules.Bytes);
                 Assert.Equal(expected, Enumerable.Range(0, cut.Count + 1).Select(cut.Start));
             }
             byte* at = p;
-            Assert.Throws<ArgumentException>(() => new LazyCut(at, d.Length, 0, 4, rules with { CommentPrefix = "#"u8.ToArray() }));
+            Assert.Throws<ArgumentException>(() => new LazyCut<byte>(at, d.Length, 0, 4, (rules with { CommentPrefix = "#"u8.ToArray() }).Bytes));
         }
     }
 
@@ -279,6 +279,47 @@ public class QuoteSegmentsTests
         {
             long[] starts = QuoteSegments.Cut(p, d.Length, 0, false, 16, RecordRules.Default, Environment.ProcessorCount);
             Assert.Equal([0L, d.Length - 2, d.Length], starts.Distinct());
+        }
+    }
+
+    /// <summary>
+    /// UTF-16 text cut on its code units in place: the same random CSV as bytes and as code units (one each, in the
+    /// machine's order or swapped as text of the other byte order reads), every 'x' of the code units a character whose
+    /// low or high byte is a quote, CR or LF (only the whole unit may match): every cut gives the bytes' positions.
+    /// </summary>
+    [Fact]
+    public unsafe void Utf16CodeUnits_CutAsTheBytes()
+    {
+        var r = new Random(5);
+        ushort[] tricky = [0x0A22, 0x220D, 0x0D0A, 0x2722, 0x0A0D];
+        int parallel = 4;
+        for (int i = 0; i < Cases; i++)
+        {
+            bool comments = r.Next(2) == 0, swapped = r.Next(2) == 0;
+            RecordRules rules = RandomRules(r, comments);
+            byte[] d = RandomCsv(r, rules);
+            ushort[] u = [.. d.Select(b => b == 'x' ? tricky[r.Next(tricky.Length)] : b).Select(c => swapped ? System.Buffers.Binary.BinaryPrimitives.ReverseEndianness(c) : c)];
+            RecordRules<ushort> units = rules.Utf16(swapped);
+            fixed (byte* p = d)
+            fixed (ushort* q = u)
+            {
+                int segment = r.Next(1, 40);
+                Assert.Equal(QuoteSegments.InOrder(p, d.Length, 0, segment, rules), QuoteSegments.InOrder(q, u.Length, 0, segment, units));
+                Assert.Equal(QuoteSegments.Scan(d, true, segment, rules, out List<int> found8), QuoteSegments.Scan<ushort>(u, true, segment, units, out List<int> found16));
+                Assert.Equal(found8, found16);
+                if (comments)
+                {
+                    int unit = r.Next(1, 40);
+                    Assert.Equal(QuoteSegments.CommentCut(p, d.Length, 0, segment, unit, rules, parallel), QuoteSegments.CommentCut(q, u.Length, 0, segment, unit, units, parallel));
+                    continue;
+                }
+                long[] expected = QuoteSegments.Cut(p, d.Length, 0, false, segment, rules, parallel);
+                Assert.Equal(expected, QuoteSegments.Cut(q, u.Length, 0, false, segment, units, parallel));
+                var lazy = new LazyCut<ushort>(q, u.Length, 0, segment, units);
+                Assert.Equal(expected, Enumerable.Range(0, lazy.Count + 1).Select(lazy.Start));
+                Assert.Equal(QuoteSegments.LastRecordStart(d, false, true, rules), QuoteSegments.LastRecordStart<ushort>(u, false, true, units));
+                Assert.Equal(QuoteSegments.LastRecordStart(d, false, false, rules), QuoteSegments.LastRecordStart<ushort>(u, false, false, units));
+            }
         }
     }
 

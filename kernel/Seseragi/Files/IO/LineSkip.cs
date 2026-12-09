@@ -2,7 +2,8 @@ namespace Kaminari.Seseragi.Files.IO;
 
 /// <summary>
 /// Raw lines passed over at the start of a text input (CSV SkipLines): line ends counted as they are — LF, CR or CRLF
-/// (one), or the chosen byte — quotes and comment prefixes ignored, nothing decoded or checked.
+/// (one), or the chosen byte — quotes and comment prefixes ignored, nothing decoded or checked. The text is bytes, or
+/// UTF-16 code units read in place (<see cref="Skip"/>).
 /// </summary>
 internal sealed class LineSkip(long lines, byte? lineEnd)
 {
@@ -22,19 +23,46 @@ internal sealed class LineSkip(long lines, byte? lineEnd)
     /// Takes the next bytes of the input; returns where the text after the lines starts in them, or -1 when they are
     /// passed over whole (more may be needed, or the input ended: see <see cref="Done"/>).
     /// </summary>
-    public int Feed(ReadOnlySpan<byte> chunk)
+    public int Feed(ReadOnlySpan<byte> chunk) => Feed(chunk, lineEnd, (byte)'\n', (byte)'\r');
+
+    /// <summary>
+    /// Where the text after the lines starts in <paramref name="bytes"/> of UTF-16 text read in place (code units in the
+    /// machine's order, or <paramref name="swapped"/>), in bytes; the end when a last line without a line end ends it,
+    /// -1 when it holds fewer lines. An odd last byte is half a code unit: one character (U+FFFD or an invalid unit, as
+    /// the text decodes), never a line end.
+    /// </summary>
+    public unsafe long Skip(byte* text, long bytes, bool swapped)
+    {
+        if (_lines == 0) return 0;
+        ushort? end = lineEnd is { } e ? Unit((char)e) : null;
+        long length = bytes / 2;
+        for (long at = 0; at < length;)
+        {
+            int n = (int)Math.Min(length - at, 1 << 30);
+            int found = Feed(new ReadOnlySpan<ushort>((ushort*)text + at, n), end, Unit('\n'), Unit('\r'));
+            if (found >= 0) return 2 * (at + found);
+            at += n;
+        }
+        if ((bytes & 1) == 1 && Feed<ushort>([0xFFFD], end, Unit('\n'), Unit('\r')) >= 0) return 2 * length; // a CR before it ended the lines
+        return Done ? bytes : -1;
+
+        ushort Unit(char c) => swapped ? System.Buffers.Binary.BinaryPrimitives.ReverseEndianness(c) : c;
+    }
+
+    // The next code units of the input (bytes, or UTF-16 code units) with the line end's code units.
+    private int Feed<T>(ReadOnlySpan<T> chunk, T? end, T lf, T cr) where T : unmanaged, IEquatable<T>
     {
         int i = 0;
         if (_pendingCr)
         {
-            // A CR last in the previous bytes: an LF after it belongs to it.
+            // A CR last in the previous code units: an LF after it belongs to it.
             _pendingCr = false;
-            if (chunk.Length > 0 && chunk[0] == '\n') i = 1;
+            if (chunk.Length > 0 && chunk[0].Equals(lf)) i = 1;
         }
         if (_remaining == 0) return i;
         while (true)
         {
-            int k = lineEnd is { } e ? chunk[i..].IndexOf(e) : chunk[i..].IndexOfAny((byte)'\n', (byte)'\r');
+            int k = end is { } e ? chunk[i..].IndexOf(e) : chunk[i..].IndexOfAny(lf, cr);
             if (k < 0)
             {
                 if (i < chunk.Length) _tail = true;
@@ -44,14 +72,14 @@ internal sealed class LineSkip(long lines, byte? lineEnd)
             _tail = false;
             i = at + 1;
             _remaining--;
-            if (lineEnd is null && chunk[at] == '\r')
+            if (end is null && chunk[at].Equals(cr))
             {
                 if (i == chunk.Length)
                 {
                     _pendingCr = true;
                     return -1;
                 }
-                if (chunk[i] == '\n') i++;
+                if (chunk[i].Equals(lf)) i++;
             }
             if (_remaining == 0) return i;
         }

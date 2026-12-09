@@ -107,8 +107,47 @@ internal abstract class TextUnits : IDisposable
         return null;
 
         UnitStarts Plan(byte* data, long length) => cut.Rules.CommentPrefix is null
-            ? new LazyStarts(new LazyCut(data, length, 0, unitBytes, cut.Rules))
+            ? new LazyStarts<byte>(new LazyCut<byte>(data, length, 0, unitBytes, cut.Rules.Bytes))
             : new PlannedStarts(QuoteSegments.CommentCut(data, length, 0, unitBytes, unitBytes, cut.Rules, threads));
+    }
+
+    /// <summary>
+    /// The units of UTF-16 text in place (memory, or a local file mapped when <paramref name="map"/> says so), decoded unit
+    /// by unit (see <see cref="Utf16Units"/>); null for any other source. The text starts after <paramref name="mark"/>
+    /// bytes (its byte order mark) and, when <paramref name="skip"/> is given, after the lines it passes over (none left:
+    /// no units hold text; the caller asks <see cref="LineSkip.Done"/>).
+    /// </summary>
+    public static unsafe TextUnits? Utf16InPlace(IRandomAccess source, bool map, int mark, Utf16TextDecoder decoder, int unitBytes, RecordCut cut, int threads,
+        LineSkip? skip)
+    {
+        if (source is not ILocalSource local) return null;
+        if (local.TryGetMemory(out ReadOnlyMemory<byte> memory))
+        {
+            // Pinned while the input lives: units are cut and decoded as they are asked for.
+            System.Buffers.MemoryHandle pin = memory.Pin();
+            try
+            {
+                return Utf16Units.Over((byte*)pin.Pointer, memory.Length, mark, decoder, unitBytes, cut, threads, skip, new Unpin(pin), null);
+            }
+            catch
+            {
+                pin.Dispose();
+                throw;
+            }
+        }
+        if (map && local.Map(out long start) is { } mapped && mapped.TryAcquire())
+        {
+            try
+            {
+                return Utf16Units.Over(mapped.At(start, source.Length), source.Length, mark, decoder, unitBytes, cut, threads, skip, null, mapped);
+            }
+            catch
+            {
+                mapped.Release();
+                throw;
+            }
+        }
+        return null;
     }
 
     private sealed class Unpin(System.Buffers.MemoryHandle pin) : IDisposable
@@ -135,8 +174,8 @@ internal sealed class PlannedStarts(long[] starts) : UnitStarts
     public override long Start(int unit) => starts[unit];
 }
 
-/// <summary>Starts found as they are asked for (<see cref="LazyCut"/>).</summary>
-internal sealed class LazyStarts(LazyCut cut) : UnitStarts
+/// <summary>Starts found as they are asked for (<see cref="LazyCut{T}"/>), in the cut's code units.</summary>
+internal sealed class LazyStarts<T>(LazyCut<T> cut) : UnitStarts where T : unmanaged, IEquatable<T>
 {
     public override int Count => cut.Count;
 
@@ -409,6 +448,91 @@ internal sealed unsafe class PlannedInput(ReadOnlyMemory<byte>? memory, byte* ma
     {
         map?.Release();
         owned?.Dispose();
+    }
+}
+
+/// <summary>
+/// UTF-16 text in place (memory, or a mapped file) cut at record starts on its code units — found as units are asked for
+/// (<see cref="LazyCut{T}"/>, quoted or not), or planned by the in-order cut with comment lines — and each unit decoded
+/// into UTF-8 when it is asked for, into a pooled native buffer the unit owns: the cut and the decoding run unit by unit,
+/// side by side, the unit's text still in cache when it is read, instead of the whole input decoded into memory first
+/// (a pass that wrote the whole text to fresh memory, then waited for its last block). The units hold whole records in
+/// UTF-8, as a UTF-8 input's do: a strict decoder's invalid units marked (<see cref="TextDecodingStream.InvalidMark"/>),
+/// a lossy one's replaced. An odd last byte belongs to the last unit.
+/// </summary>
+internal sealed unsafe class Utf16Units : TextUnits
+{
+    private readonly byte* _data;           // the text: after the byte order mark and the lines passed over
+    private readonly long _bytes, _offset;  // its length; where it starts in the input (positions in errors)
+    private readonly UnitStarts _starts;    // in code units
+    private readonly Utf16TextDecoder _decoder;
+    private readonly UnitCut _cut;
+    private readonly IDisposable? _owned;
+    private readonly MappedFile? _map;
+
+    private Utf16Units(byte* data, long bytes, long offset, UnitStarts starts, Utf16TextDecoder decoder, UnitCut cut, IDisposable? owned, MappedFile? map)
+    {
+        _data = data;
+        _bytes = bytes;
+        _offset = offset;
+        _starts = starts;
+        _decoder = decoder;
+        _cut = cut;
+        _owned = owned;
+        _map = map;
+    }
+
+    /// <summary>The units of <paramref name="length"/> bytes at <paramref name="input"/> (see <see cref="TextUnits.Utf16InPlace"/>).</summary>
+    internal static Utf16Units Over(byte* input, long length, int mark, Utf16TextDecoder decoder, int unitBytes, RecordCut cut, int threads, LineSkip? skip,
+        IDisposable? owned, MappedFile? map)
+    {
+        bool swapped = decoder.BigEndian == BitConverter.IsLittleEndian;
+        long offset = Math.Min(mark, length);
+        if (skip is not null)
+        {
+            long after = skip.Skip(input + offset, length - offset, swapped);
+            offset = after < 0 ? length : offset + after;
+        }
+        long bytes = length - offset, units = bytes / 2;
+        ushort* text = (ushort*)(input + offset);
+        RecordRules<ushort> rules = cut.Rules.Utf16(swapped);
+        int segment = Math.Max(1, unitBytes / 2); // a unit of about unitBytes bytes of the input
+        UnitStarts starts = rules.CommentPrefix is null
+            ? new LazyStarts<ushort>(new LazyCut<ushort>(text, units, 0, segment, rules))
+            : new PlannedStarts(QuoteSegments.CommentCut(text, units, 0, segment, segment, rules, threads));
+        return new Utf16Units(input + offset, bytes, offset, starts, decoder, cut, owned, map);
+    }
+
+    public override int Count => _starts.Count;
+
+    public override bool ReadOnce => false;
+
+    public override ValueTask<TextUnitBytes?> GetAsync(int index, bool useAsync, CancellationToken cancellationToken)
+    {
+        if (index >= Count) return ValueTask.FromResult<TextUnitBytes?>(null);
+        long start = _starts.Start(index), stop = _starts.Start(index + 1);
+        bool last = index + 1 == Count;
+        long from = 2 * start, to = last ? _bytes : 2 * stop; // the last unit takes an odd last byte
+        if (to == from) return ValueTask.FromResult<TextUnitBytes?>(new TextUnitBytes(ReadOnlyMemory<byte>.Empty, index == 0, null, last));
+        long most = _decoder.MaxWholeBytes(to - from);
+        if (most > int.MaxValue) throw _cut.TooLong(_offset + from);
+        var text = new NativeByteBuffer((int)most, pooled: true);
+        try
+        {
+            int written = _decoder.DecodeWhole(new ReadOnlySpan<byte>(_data + from, (int)(to - from)), text.Span);
+            return ValueTask.FromResult<TextUnitBytes?>(new TextUnitBytes(text.Memory[..written], index == 0, new Releaser(text), last));
+        }
+        catch
+        {
+            text.Release();
+            throw;
+        }
+    }
+
+    public override void Dispose()
+    {
+        _map?.Release();
+        _owned?.Dispose();
     }
 }
 

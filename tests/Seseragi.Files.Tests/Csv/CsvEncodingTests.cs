@@ -9,8 +9,9 @@ namespace Seseragi.Files.Tests.Csv;
 
 /// <summary>
 /// Encodings (step f2): text in a code page or UTF-16 reads as the same text in UTF-8 does, through the bytes path (the
-/// input cut and tokenized on its own bytes) and the transcode path (decoded into UTF-8 first) alike; byte order marks;
-/// strict errors at their row and line; lossy reads.
+/// input cut and tokenized on its own bytes), the transcode path (decoded into UTF-8 first) and, for UTF-16 in place, the
+/// unit-by-unit path (cut on its code units, each unit decoded as it is read) alike; byte order marks; strict errors at
+/// their row and line; lossy reads.
 /// </summary>
 public class CsvEncodingTests
 {
@@ -55,10 +56,13 @@ public class CsvEncodingTests
         var options = new CsvReadOptions { NullValues = ["NA"], TrueValues = [word], FalseValues = ["x"] };
         string expected = Utf8(text, options);
         byte[] bytes = Strict(codePage).GetBytes(text);
-        foreach (bool force in (bool[])[false, true])
+        foreach (int path in (int[])[0, 1, 2]) // as chosen, transcoded first, UTF-16 decoded whole first
             foreach (int unit in (int[])[1 << 20, 7, 1])
                 foreach (CsvBehaviourTests.CsvSource source in Enum.GetValues<CsvBehaviourTests.CsvSource>())
-                    Assert.Equal(expected, CsvBehaviourTests.Read(bytes, options with { Encoding = TextEncodings.Resolve(codePage), ForceTranscode = force, UnitBytes = unit }, source));
+                    Assert.Equal(expected, CsvBehaviourTests.Read(bytes, options with
+                    {
+                        Encoding = TextEncodings.Resolve(codePage), ForceTranscode = path == 1, TranscodeWhole = path == 2, UnitBytes = unit,
+                    }, source));
     }
 
     [Fact]
@@ -130,10 +134,10 @@ public class CsvEncodingTests
         byte[] tail = encoding.GetBytes("\n4,z\n");
         byte[] bytes = [.. head, .. invalid, .. tail];
         string expected = $"Row 3 (line 5): the text is not valid {name} (check the encoding, or read with InvalidText = Replace)";
-        foreach (bool force in (bool[])[false, true])
+        foreach (int path in (int[])[0, 1, 2])
             foreach (int unit in (int[])[1 << 20, 3])
             {
-                var options = new CsvReadOptions { Encoding = TextEncodings.Resolve(codePage), ForceTranscode = force, UnitBytes = unit };
+                var options = new CsvReadOptions { Encoding = TextEncodings.Resolve(codePage), ForceTranscode = path == 1, TranscodeWhole = path == 2, UnitBytes = unit };
                 var e = Assert.Throws<CsvFormatException>(() => Read(bytes, options));
                 Assert.Equal(expected, e.Message);
                 // Lossy: a replacement character, the rest read.
@@ -141,6 +145,66 @@ public class CsvEncodingTests
                 Assert.Contains("3,\"�", lossy);
                 Assert.EndsWith("4,\"z\"", lossy);
             }
+    }
+
+    /// <summary>
+    /// UTF-16 in place, cut on its code units and decoded unit by unit, reads as the same text decoded whole first does:
+    /// quoted line ends, CRLF and CR, a line end of choice, comment lines (anywhere, or only at the top), SkipLines (past
+    /// the whole input too), an odd last byte (strict: an error at its row; lossy: U+FFFD), little and big endian, with
+    /// a mark or given, in units down to one code unit, on one thread or several, from memory and from a file.
+    /// </summary>
+    [Fact]
+    public void Utf16InPlace_ReadsAsTheTextDecodedWhole()
+    {
+        var r = new Random(16);
+        string[] words = ["日本", "😀x", "ਢ\u220D", "\u0D0A", "a"]; // characters whose bytes hold a quote, CR or LF
+        int[] units = [1, 2, 3, 7, 64, 1 << 20];
+        for (int i = 0; i < 300; i++)
+        {
+            bool comments = r.Next(3) == 0, top = r.Next(2) == 0, custom = r.Next(5) == 0;
+            string end = custom ? "|" : r.Next(3) switch { 0 => "\n", 1 => "\r\n", _ => "\r" };
+            var sb = new System.Text.StringBuilder();
+            if (comments && top) sb.Append($"# top \" odd{end}");
+            sb.Append($"id,word,n{end}");
+            for (int row = r.Next(0, 30); row > 0; row--)
+            {
+                if (comments && !top && r.Next(5) == 0) sb.Append($"# note \"{words[r.Next(words.Length)]}{end}");
+                string word = words[r.Next(words.Length)];
+                sb.Append(r.Next(3) == 0 ? $"{row},\"{word},{(custom ? "x" : "\n")}\"\"q\"\"\",{row * 7}{end}" : $"{row},{word},{row}{end}");
+            }
+            string text = sb.ToString();
+            bool big = r.Next(2) == 0, marked = r.Next(2) == 0, odd = r.Next(8) == 0;
+            Encoding encoding = big ? Encoding.BigEndianUnicode : Encoding.Unicode;
+            byte[] bytes = [.. marked ? encoding.GetPreamble() : (byte[])[], .. encoding.GetBytes(text), .. odd ? (byte[])[0x41] : []];
+            var options = new CsvReadOptions
+            {
+                Encoding = marked && r.Next(2) == 0 ? null : encoding,
+                CommentPrefix = comments ? "#" : null,
+                LineEnd = custom ? '|' : null,
+                SkipLines = r.Next(5) == 0 ? r.Next(0, 40) : 0,
+                RaiseIfEmpty = r.Next(2) == 0,
+                InvalidText = r.Next(2) == 0 ? CsvInvalidText.Replace : CsvInvalidText.Error,
+                UnitBytes = units[r.Next(units.Length)],
+                MaxDegreeOfParallelism = r.Next(2) == 0 ? 1 : 4,
+            };
+            foreach (CsvBehaviourTests.CsvSource source in (CsvBehaviourTests.CsvSource[])[CsvBehaviourTests.CsvSource.Memory, CsvBehaviourTests.CsvSource.Path])
+            {
+                string whole = Outcome(() => CsvBehaviourTests.Read(bytes, options with { TranscodeWhole = true }, source));
+                Assert.Equal(whole, Outcome(() => CsvBehaviourTests.Read(bytes, options, source)));
+            }
+        }
+
+        static string Outcome(Func<string> read)
+        {
+            try
+            {
+                return read();
+            }
+            catch (Exception e) when (e is CsvFormatException or InvalidDataException or ArgumentException)
+            {
+                return $"{e.GetType().Name}: {e.Message}";
+            }
+        }
     }
 
     [Fact]

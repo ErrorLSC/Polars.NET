@@ -1,0 +1,98 @@
+# Kaminari.Sazanami.Text
+
+Text as the file formats read and write it: encodings into and out of UTF-8, where CSV records start, numbers and
+temporal values as text, and the inference of what a text value holds. Look here before writing a parser, a formatter,
+a decoder or a record splitter of your own.
+
+## Which one to use
+
+| You need | Use |
+|---|---|
+| The encoding of a code page, a name or a byte order mark; the decoder that reads it into UTF-8 | `TextEncodings` (`Resolve`, `DetectBom`, `TryChoose`, `Decoder`) |
+| Bytes of an encoding decoded into UTF-8 | `TextDecoder`: `Utf8TextDecoder`, `Utf16TextDecoder`, `LegacyText` (table code pages), `SequentialTextDecoder` (any other) |
+| UTF-8 encoded into another encoding | `TextEncoder`: `Utf16TextEncoder`, `TableTextEncoder`, `NetTextEncoder` |
+| A stream of any encoding read as UTF-8 | `TextDecodingStream` (in order) / `ParallelTextDecodingStream` (blocks side by side, or a whole input at once with `DecodeAll`) |
+| Where CSV records start, to cut an input into units read side by side | `QuoteSegments` (`Cut`, `CommentCut`, `InOrder`, `Scan`, `LastRecordStart`) / `LazyCut<T>` (found as units are asked for), with `RecordRules` |
+| Decimal text to `double` / `float`, correctly rounded | `FastDouble`; JSON's grammar first through `JsonNumbers` |
+| `double` / `float` as text, as the engine writes it | `FloatText` (layouts) over `ShortestDouble` (the shortest round-trip digits) |
+| Decimals as plain text and back | `DecimalText` |
+| Eight ASCII digits at once | `AsciiDigits` |
+| ISO 8601 dates, times and timestamps (JSON) | `IsoTemporal` (read exactly to the nanosecond, and written as the engine writes them) |
+| Temporal values in the engine's CSV patterns | `TemporalPatterns` (inferred per column group, then parsed) |
+| A date / time format compiled once (a .NET format, or chrono's with '%') | `TemporalFormat` |
+| UTC offsets of a time zone at any instant | `TimeZoneOffsets` |
+| The kind of value a CSV field holds | `ValueInference` (the CSV reader's rules) / `TextValues` (CSV fields and Hive partition values) |
+| A glob over '/'-separated paths | `GlobPattern` |
+| Sizes in bytes as people write them (`512MiB`, `1.5GB`) | `ByteSizes` |
+
+## Encodings
+
+Every reader cuts and tokenizes UTF-8. Text of another encoding gets there one of three ways, by its decoder's
+`TextLayout`:
+
+* **`AsciiCompatible`** (UTF-8, the table code pages): bytes below 0x80 are ASCII wherever they are, so the input is
+  cut and tokenized on its own bytes, and only fields holding other bytes are decoded.
+* **`Utf16`**: cut on its code units in place (`QuoteSegments` over `ushort`, see below), each unit then decoded into
+  UTF-8; a stream is decoded first.
+* **`InOrder`** (EBCDIC, stateful pages, four-byte forms): decoded from the start, in order.
+
+Rules every decoder and encoder follows:
+
+* **Strict or lossy, chosen by the caller**, never by the encoding's own fallback. A strict decoder stops at an invalid
+  unit (`OperationStatus.InvalidData`); a lossy one writes U+FFFD for it and goes on.
+* **Invalid units keep their place.** The decoding streams and `TextDecoder.DecodeWhole` write
+  `TextDecodingStream.InvalidMark` (0xFF, never in UTF-8) for a strict decoder's invalid unit and go on, so the UTF-8
+  check downstream fails the record that holds it, at its row and line.
+* **Byte order marks decide** when no encoding is given or UTF-8 is; a mark of another encoding than the one given is
+  an error naming both (`TextEncodings.TryChoose`).
+* **Encoders never "best fit"**: a character the encoding cannot write is an error (strict) or '?' (lossy), never a
+  look-alike that could change a record's shape.
+* `LegacyText` decodes a code page of its allow-list by tables built from .NET's own decoding of it; other pages go
+  through .NET's decoder (`SequentialTextDecoder`).
+* Code pages come from `CodePagesEncodingProvider`, asked directly: it is never registered (that is process-wide).
+
+## CSV record starts
+
+`QuoteSegments` finds where CSV records start, so an input can be cut into units decoded side by side exactly as a
+sequential reader reads it:
+
+* A record starts at the first code unit and after every line end outside quotes; every quote toggles "inside quotes";
+  a comment line (its prefix at a record start) runs to its line end, its quotes ignored.
+* **`RecordRules`** (quote, line end, comment prefix) describes the bytes. `RecordRules<T>` is the same on the code
+  units cut: `.Bytes` for UTF-8, `.Utf16(swapped)` for UTF-16 read in place (swapped: text of the other byte order,
+  whose code units are matched with their bytes reversed).
+* **Every cut is generic over the code unit** (`byte`, `ushort`); positions and sizes count code units.
+* **Without comment lines the cut is parallel**: each segment's quote parity is counted side by side, the states follow
+  by prefix XOR, then each segment scans to its first record start. `LazyCut<T>` does the same on demand, as units are
+  asked for, so the pass runs while units are decoded.
+* **With comment lines** (`CommentCut`) the cut is in order up to the last comment line, parallel after it.
+* **Streams** read in order use `LastRecordStart` (no comment prefix) or `Scan` on each buffer.
+
+## Numbers
+
+* **`FastDouble`** parses what the runtime's `double.Parse` / `float.Parse` would return, bit for bit (Clinger's fast
+  path, then Eisel–Lemire, then the runtime's parser for the rare cases it cannot decide). A float is rounded once,
+  from the decimal.
+* **`ShortestDouble`** gives the shortest digits that read back as the value (Schubfach); **`FloatText`** lays them out
+  as the engine's writers do (default, scientific, decimal, or rounded to a number of decimals).
+* **`DecimalText`** writes an unscaled value and a scale as plain text (as Java's `toPlainString`, optionally without
+  trailing zeros) and reads exact decimal text back to a Decimal128 unscaled value.
+
+## Temporal values
+
+* **`IsoTemporal`** reads ISO 8601 text exactly, leaving a unit coarser than the text to the caller, and writes it as
+  the engine writes JSON.
+* **`TemporalPatterns`** reads temporal text as the engine's CSV reader does: its pattern lists run through an
+  interpreter of the chrono rules they rely on. A column infers one pattern group; its values are parsed by that group.
+* **`TemporalFormat`** compiles a format once for many values: a .NET format (written as `DateTime.ToString` writes it
+  with the invariant culture) or a chrono format (one holding '%'); a specifier that does not fit what is formatted is
+  refused when compiling.
+* **`TimeZoneOffsets`** gives a zone's offset at any instant, to the second, from the system's time zone database, and
+  through `TimeZoneInfo` past it.
+
+## Inferring values
+
+* **`ValueInference`** infers the kind of a CSV field's UTF-8 text as the reference CSV reader does (booleans, floats,
+  integers by size, temporal patterns, strings), Unicode-aware as its regexes are.
+* **`TextValues`** infers and parses values written as text the way dataframe engines' CSV readers do, for CSV fields
+  and Hive partition values alike.

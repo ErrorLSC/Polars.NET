@@ -65,6 +65,38 @@ internal abstract class TextDecoder(bool replace)
         return -1;
     }
 
+    /// <summary>
+    /// Text of whole characters (a block of its own, decoded as final) decoded into <paramref name="output"/>, which holds
+    /// at least <see cref="MaxWholeBytes"/> of the source's length; returns the bytes written. A strict decoder's invalid
+    /// unit becomes <see cref="TextDecodingStream.InvalidMark"/> and decoding goes on after it (as the decoding streams
+    /// give it); a lossy one replaces it. Stateless decoders only.
+    /// </summary>
+    public int DecodeWhole(ReadOnlySpan<byte> source, Span<byte> output)
+    {
+        int unit = Layout == TextLayout.Utf16 ? 2 : 1;
+        int at = 0, written = 0;
+        while (true)
+        {
+            OperationStatus status = Decode(source[at..], output[written..], final: true, out int consumed, out int wrote);
+            at += consumed;
+            written += wrote;
+            if (status == OperationStatus.InvalidData)
+            {
+                output[written++] = TextDecodingStream.InvalidMark;
+                at = Math.Min(source.Length, at + unit);
+                continue;
+            }
+            if (status != OperationStatus.Done) throw new InvalidOperationException($"A block of whole characters did not decode ({status}).");
+            return written;
+        }
+    }
+
+    /// <summary>
+    /// The most bytes <see cref="DecodeWhole"/> writes for <paramref name="length"/> source bytes: three per code unit (a
+    /// character or U+FFFD), the last half code unit's U+FFFD, and a few more.
+    /// </summary>
+    public long MaxWholeBytes(long length) => (Layout == TextLayout.Utf16 ? 3 * ((length + 1) / 2) : 3 * length) + 64;
+
     /// <summary>This decoder's strict twin.</summary>
     private protected virtual TextDecoder Strict() => throw new NotSupportedException($"{GetType().Name} has no strict twin.");
 

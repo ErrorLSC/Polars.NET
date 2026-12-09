@@ -185,7 +185,7 @@ internal sealed class ParallelTextDecodingStream : Stream
         var text = new NativeByteBuffer(3 * length + 64, pooled: true);
         try
         {
-            return (text, Decode(raw.Span[..length], _decoder(), _utf16 ? 2 : 1, text.Span));
+            return (text, _decoder().DecodeWhole(raw.Span[..length], text.Span));
         }
         catch
         {
@@ -195,26 +195,6 @@ internal sealed class ParallelTextDecodingStream : Stream
         finally
         {
             raw.Release();
-        }
-    }
-
-    // Whole characters decoded into output (three bytes per byte and 64 more), strict invalid units marked.
-    private static int Decode(ReadOnlySpan<byte> source, TextDecoder decoder, int unit, Span<byte> output)
-    {
-        int at = 0, written = 0;
-        while (true)
-        {
-            OperationStatus status = decoder.Decode(source[at..], output[written..], final: true, out int consumed, out int wrote);
-            at += consumed;
-            written += wrote;
-            if (status == OperationStatus.InvalidData)
-            {
-                output[written++] = TextDecodingStream.InvalidMark;
-                at = Math.Min(source.Length, at + unit);
-                continue;
-            }
-            if (status != OperationStatus.Done) throw new InvalidOperationException($"A block of whole characters did not decode ({status}).");
-            return written;
         }
     }
 
@@ -229,7 +209,6 @@ internal sealed class ParallelTextDecodingStream : Stream
         TextDecoder sample = decoder();
         if (!Splits(sample) || 3 * length + 64 > int.MaxValue) return null;
         bool utf16 = sample is Utf16TextDecoder, bigEndian = sample is Utf16TextDecoder { BigEndian: true };
-        int unit = utf16 ? 2 : 1;
         // Block bounds where characters start.
         List<long> bounds = [0];
         for (long at = 0; at < length;)
@@ -256,7 +235,7 @@ internal sealed class ParallelTextDecodingStream : Stream
                 int size = (int)(bounds[b + 1] - bounds[b]);
                 var text = new NativeByteBuffer(3 * size + 64, pooled: true);
                 texts[b] = text;
-                lengths[b] = Decode(new ReadOnlySpan<byte>(data + bounds[b], size), decoder(), unit, text.Span);
+                lengths[b] = decoder().DecodeWhole(new ReadOnlySpan<byte>(data + bounds[b], size), text.Span);
             });
             long total = 0;
             var starts = new long[blocks];

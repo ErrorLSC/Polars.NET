@@ -329,4 +329,29 @@ public class TextDecodersTests
         Assert.True(TextEncodings.TryChoose(Encoding.Unicode, [0xFF, 0xFE, 0x41, 0x00], out chosen, out length));
         Assert.Equal((1200, 2), (chosen.CodePage, length));
     }
+
+    /// <summary>
+    /// A block of whole characters decoded at once (a unit of UTF-16 read in place): a strict decoder's invalid unit becomes
+    /// the mark and decoding goes on at the next code unit, a lossy one's becomes U+FFFD; an odd last byte is half a code
+    /// unit; the output never exceeds <see cref="TextDecoder.MaxWholeBytes"/>.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WholeBlocks_MarkOrReplaceInvalidUnits(bool bigEndian)
+    {
+        Encoding encoding = bigEndian ? Encoding.BigEndianUnicode : Encoding.Unicode;
+        byte[] surrogate = bigEndian ? [0xD8, 0x00] : [0x00, 0xD8]; // a lone high surrogate
+        byte[] source = [.. encoding.GetBytes("a"), .. surrogate, .. encoding.GetBytes("日\n"), 0x41];
+        foreach (bool replace in (bool[])[false, true])
+        {
+            TextDecoder decoder = TextEncodings.Decoder(encoding, replace);
+            var output = new byte[decoder.MaxWholeBytes(source.Length)];
+            int written = decoder.DecodeWhole(source, output);
+            byte[] expected = replace
+                ? [.. "a\uFFFD日\n\uFFFD"u8]
+                : [(byte)'a', TextDecodingStream.InvalidMark, .. "日\n"u8, TextDecodingStream.InvalidMark];
+            Assert.Equal(expected, output[..written]);
+        }
+    }
 }

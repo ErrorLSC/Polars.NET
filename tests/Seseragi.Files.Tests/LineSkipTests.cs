@@ -37,6 +37,19 @@ public class LineSkipTests
             long got = found >= 0 ? found : (found = skip.Feed(bytes.AsSpan(split))) >= 0 ? split + found : skip.Done ? bytes.Length : -1;
             Assert.True(expected == got, $"split {split}: {got}, expected {expected}");
         }
+        // UTF-16 in place, either byte order: positions in bytes (an odd last byte is one more character, no line end).
+        foreach (bool big in (bool[])[false, true])
+        {
+            byte[] utf16 = (big ? Encoding.BigEndianUnicode : Encoding.Unicode).GetBytes(text);
+            bool swapped = big == BitConverter.IsLittleEndian;
+            Assert.Equal(expected < 0 ? -1 : 2 * expected, Skip(utf16, lines, lineEnd, swapped));
+            // An odd last byte: the text decoded whole reads it as U+FFFD (the reference: the bytes path over that text).
+            byte[] odd = [.. utf16, 0x41];
+            byte[] decoded = Encoding.UTF8.GetBytes(text + "\uFFFD");
+            long reference = await new LineSkip(lines, lineEnd).SkipAsync(new MemoryRandomAccess(decoded), 0, true, default);
+            long tail = reference < 0 ? -1 : reference == decoded.Length ? odd.Length : 2 * reference; // ASCII text: two bytes a character
+            Assert.Equal(tail, Skip(odd, lines, lineEnd, swapped));
+        }
         // From a stream: what is left after the lines.
         using Stream? rest = await new LineSkip(lines, lineEnd).SkipAsync(new MemoryStream(bytes), true, default);
         if (expected < 0) Assert.Null(rest);
@@ -46,5 +59,10 @@ public class LineSkipTests
             rest!.CopyTo(left);
             Assert.Equal(bytes[(int)expected..], left.ToArray());
         }
+    }
+
+    private static unsafe long Skip(byte[] utf16, long lines, byte? lineEnd, bool swapped)
+    {
+        fixed (byte* p = utf16) return new LineSkip(lines, lineEnd).Skip(p, utf16.Length, swapped);
     }
 }

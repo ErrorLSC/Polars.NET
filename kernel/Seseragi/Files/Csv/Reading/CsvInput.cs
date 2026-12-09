@@ -17,8 +17,9 @@ internal sealed record CsvOpened(TextUnits Units, CsvCharset Charset, int Mark, 
 /// wins over the UTF-8 default, a given encoding other than UTF-8 meeting another encoding's mark is an error. Encodings
 /// whose bytes below 0x80 are ASCII wherever they appear (UTF-8, the table code pages) are cut and tokenized on their
 /// own bytes when the separator, quote and line end cannot be part of a character (a double-byte page's trail bytes go
-/// down to 0x40), fields with other bytes decoded as they are read; every other input is decoded into UTF-8 first, in
-/// order (UTF-16, stateful or EBCDIC pages, a double-byte page with a structural byte from 0x40 up).
+/// down to 0x40), fields with other bytes decoded as they are read; UTF-16 in place (memory, a local file) is cut on its
+/// own code units and decoded into UTF-8 unit by unit; every other input is decoded into UTF-8 first, in order (UTF-16
+/// streams, stateful or EBCDIC pages, a double-byte page with a structural byte from 0x40 up).
 /// </summary>
 internal static class CsvInput
 {
@@ -56,6 +57,28 @@ internal static class CsvInput
             }
             TextUnits units = await TextUnits.RecordsAsync(source, map, options.UnitBytes, cut, options.MaxDegreeOfParallelism, useAsync, ct).ConfigureAwait(false);
             return new CsvOpened(units, charset, mark);
+        }
+        if (!compressed && decoder is Utf16TextDecoder utf16 && !options.TranscodeWhole)
+        {
+            // UTF-16 in place: cut on its code units, each unit decoded when it is read (no whole decoded copy first).
+            LineSkip? skip = options.SkipLines > 0 ? new LineSkip(options.SkipLines, LineEnd(options)) : null;
+            if (TextUnits.Utf16InPlace(source, map, mark, utf16, options.UnitBytes, cut, options.MaxDegreeOfParallelism, skip) is { } units)
+            {
+                await decompressed.DisposeAsync().ConfigureAwait(false);
+                if (skip is { Done: false })
+                {
+                    try
+                    {
+                        PastEnd(options, skip);
+                    }
+                    catch
+                    {
+                        units.Dispose();
+                        throw;
+                    }
+                }
+                return new CsvOpened(units, charset, 0) { SkippedLines = options.SkipLines };
+            }
         }
         if (!compressed && options.MaxDegreeOfParallelism > 1 && InMemory(source, map, decoder, mark, options) is { } decoded)
         {
