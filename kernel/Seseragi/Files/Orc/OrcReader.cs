@@ -230,7 +230,7 @@ public sealed class OrcReader : IDisposable
         {
             try
             {
-                return Deliver(stripe, wanted, _decoding, threads: null, parallel: false, ref sideBySide);
+                return Deliver(stripe, wanted, _decoding, threads: null, parallel: false, order: 0, ref sideBySide);
             }
             catch (Exception e) when (ReadsAgainWhole(stripe, e))
             {
@@ -239,7 +239,7 @@ public sealed class OrcReader : IDisposable
             }
         }
         using OrcStripe whole = await FetchStripeAsync(index, useAsync, ct, fromPositions: false).ConfigureAwait(false);
-        return Deliver(whole, wanted, _decoding, threads: null, parallel: false, ref sideBySide);
+        return Deliver(whole, wanted, _decoding, threads: null, parallel: false, order: 0, ref sideBySide);
     }
 
     /// <summary>
@@ -450,7 +450,7 @@ public sealed class OrcReader : IDisposable
     /// <paramref name="parallel"/> (decodes of <paramref name="threads"/>' group; counted in <paramref name="sideBySide"/>
     /// when they are, more than one column decoded).
     /// </summary>
-    internal RecordBatch? Deliver(OrcStripe stripe, long wanted, OrcDecoding decoding, DecodeThreads? threads, bool parallel, ref int sideBySide)
+    internal RecordBatch? Deliver(OrcStripe stripe, long wanted, OrcDecoding decoding, DecodeThreads? threads, bool parallel, long order, ref int sideBySide)
     {
         long first = _starts[stripe.Index], stripeRows = _file.StripeRows(stripe.Index);
         RowRanges? selected = Selected(stripe);
@@ -461,7 +461,7 @@ public sealed class OrcReader : IDisposable
         OrcRun[] runs = stripe.Runs ?? [new OrcRun(0, 0, selected?.End ?? (_filter is null ? Math.Min(stripeRows, wanted) : stripeRows), -1)];
         long rows = 0;
         foreach (OrcRun run in runs) rows += run.Rows;
-        RecordBatch batch = Decode(stripe, decoding, runs, (int)rows, first, threads, parallel, ref sideBySide);
+        RecordBatch batch = Decode(stripe, decoding, runs, (int)rows, first, threads, parallel, order, ref sideBySide);
         if (stripe.ChunksReused > 0) Interlocked.Add(ref _chunksReused, stripe.ChunksReused);
         return Kept(batch, selected, runs, rows);
     }
@@ -501,7 +501,7 @@ public sealed class OrcReader : IDisposable
     /// The rows of <paramref name="runs"/> of a stripe (<paramref name="rows"/> of them), of the decoded columns (and
     /// the row index, numbering the stripe's from <paramref name="first"/>).
     /// </summary>
-    private RecordBatch Decode(OrcStripe stripe, OrcDecoding decoding, OrcRun[] runs, int rows, long first, DecodeThreads? threads, bool parallel, ref int sideBySide)
+    private RecordBatch Decode(OrcStripe stripe, OrcDecoding decoding, OrcRun[] runs, int rows, long first, DecodeThreads? threads, bool parallel, long order, ref int sideBySide)
     {
         decoding.Begin(stripe);
         string? index = _options.RowIndexColumn;
@@ -533,7 +533,7 @@ public sealed class OrcReader : IDisposable
             if (parallel && threads is not null && _columns.Length > 1)
             {
                 Interlocked.Increment(ref sideBySide);
-                DecodeSideBySide(decoding, runs, root, at, threads);
+                DecodeSideBySide(decoding, runs, root, at, threads, order);
             }
             else
             {
@@ -562,7 +562,7 @@ public sealed class OrcReader : IDisposable
     /// oldest decodes until its own are done (so nothing waits for a worker of the pool to be free). Every column is done before a failure is
     /// rethrown (the builders are then let go), the first column's of several, whatever the order they ran in.
     /// </summary>
-    private void DecodeSideBySide(OrcDecoding decoding, OrcRun[] runs, NativeStructBuilder root, int at, DecodeThreads threads)
+    private void DecodeSideBySide(OrcDecoding decoding, OrcRun[] runs, NativeStructBuilder root, int at, DecodeThreads threads, long order)
     {
         var work = new Work[_columns.Length];
         for (int c = 0; c < work.Length; c++)
@@ -581,11 +581,49 @@ public sealed class OrcReader : IDisposable
                 {
                     threads.DecodeEnds();
                 }
-            });
+            }, order);
         }
         foreach (Work column in work) threads.Decodes.Drain(column); // the oldest stripes' columns first
         if (System.Array.Find(work, static w => w.Failure is not null) is { } failed) ExceptionDispatchInfo.Throw(failed.Failure!);
     }
+
+    /// <summary>
+    /// The bytes of stripe <paramref name="index"/> a dataset's window counts while it reads the stripe ahead: a stripe
+    /// read in slices (with <paramref name="slices"/>, of several slices; a filter that rules no group out keeps it in
+    /// slices) counts whole, else its index, footer and the share of its data the columns decoded take (by the bytes
+    /// of their data streams in the file's statistics; whole when the writer stored none). A stripe in slices keeps the
+    /// read's threads at work by itself: measured, more of them ahead only slowed the read (more data at work at once);
+    /// one decoded whole keeps no more threads at work than it has columns, and its whole bytes left threads idle when
+    /// a few columns were read (stripes of ORC Java decoded whole, 3 columns, 4 to 16 threads: 0.55 to 0.83 the time).
+    /// </summary>
+    internal long UnitBytes(int index, bool slices)
+    {
+        long whole = _file.StripeBytes(index);
+        double share = DecodedShare;
+        if (share >= 1 || slices && Sliceable(index)) return whole;
+        OrcStripeInfo info = _file.Footer.Stripes[index];
+        return (long)(info.IndexLength + info.FooterLength) + (long)Math.Ceiling(info.DataLength * share);
+    }
+
+    /// <summary>The share of the file's data bytes in the streams of the columns decoded (1 when its statistics hold none).</summary>
+    private double DecodedShare
+    {
+        get
+        {
+            if (_decodedShare >= 0) return _decodedShare;
+            OrcColumnStatistics[] statistics = _file.FileStatistics;
+            ulong all = 0, decoded = 0;
+            for (int c = 0; c < statistics.Length; c++)
+            {
+                ulong bytes = statistics[c]?.BytesOnDisk ?? 0;
+                all += bytes;
+                if (c < _needed.Length && _needed[c]) decoded += bytes;
+            }
+            return _decodedShare = all == 0 ? 1 : (double)decoded / all;
+        }
+    }
+
+    private double _decodedShare = -1; // DecodedShare once known
 
     /// <summary>
     /// Whether stripe <paramref name="index"/> (the groups of the rows it selects, <see cref="OrcReadOptions.Rows"/>) is of
@@ -642,7 +680,7 @@ public sealed class OrcReader : IDisposable
     /// <see cref="DecodeSideBySide"/> runs a stripe's columns: every decode is done before a failure is rethrown (the
     /// first slice's, its first column's).
     /// </summary>
-    internal RecordBatch?[] DeliverSlices(OrcStripe stripe, OrcRun[] slices, OrcDecoding decoding, DecodeThreads threads, ref int sideBySide)
+    internal RecordBatch?[] DeliverSlices(OrcStripe stripe, OrcRun[] slices, OrcDecoding decoding, DecodeThreads threads, long order, ref int sideBySide)
     {
         long first = _starts[stripe.Index];
         RowRanges? selected = Selected(stripe);
@@ -687,7 +725,7 @@ public sealed class OrcReader : IDisposable
                             {
                                 threads.DecodeEnds();
                             }
-                        }));
+                        }, order));
                     }
                     int[] heaviest = Heaviest(stripe);
                     foreach (int c in (int[])[.. heaviest.Where(c => !dictionaries[c]), .. heaviest.Where(c => dictionaries[c])])
@@ -710,7 +748,7 @@ public sealed class OrcReader : IDisposable
                                 {
                                     threads.DecodeEnds();
                                 }
-                            });
+                            }, order);
                             work[i * n + c] = item;
                             forked.Add(item);
                         }

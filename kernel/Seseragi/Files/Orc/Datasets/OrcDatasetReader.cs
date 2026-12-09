@@ -50,7 +50,7 @@ namespace Kaminari.Seseragi.Files.Orc;
 /// </remarks>
 public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
 {
-    /// <summary>The stripe bytes in flight per unit ahead (a stripe's compressed size counts; one larger still starts when taken next).</summary>
+    /// <summary>The stripe bytes in flight per unit ahead (as <see cref="OrcReader.UnitBytes"/> counts a stripe; one larger still starts when taken next).</summary>
     internal const long BytesPerUnitAhead = 16L << 20;
 
     private readonly OrcDataset _dataset;
@@ -405,7 +405,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
 
         public override (int Found, bool Over) Progress => (stripes.Length, true);
 
-        public override long UnitBytes(int unit) => Math.Max(1, file!.StripeBytes(stripes[unit]));
+        public override long UnitBytes(int unit) => Math.Max(1, plan!.Reader.UnitBytes(stripes[unit], slices: owner._parallelism > 1));
 
         public override long UnitRows(int unit) => file!.StripeRows(stripes[unit]);
 
@@ -522,6 +522,8 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
                 // Each request of the stripe holds a place of the gate while it runs (its parts side by side). With threads
                 // to share, a stripe of many rows decodes in slices side by side (its row index read with its streams).
                 bool parallel = threads.Threads > 1;
+                // The order of its decodes in the read's queue: the unit's (file, stripe read), the consumer's next first.
+                long order = (long)slot.Index << 32 | (uint)unit;
                 OrcStripe stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token, gate: gate, order: slot.Index, slices: parallel))
                     .ConfigureAwait(false);
                 Interlocked.Increment(ref owner._stripesRead);
@@ -542,11 +544,11 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
                     {
                         if (plan.Reader.Slices(stripe) is { } slices)
                         {
-                            sliced = plan.Reader.DeliverSlices(stripe, slices, decoding, threads, ref owner._stripesSideBySide);
+                            sliced = plan.Reader.DeliverSlices(stripe, slices, decoding, threads, order, ref owner._stripesSideBySide);
                             Interlocked.Increment(ref owner._stripesSliced);
                             Interlocked.Add(ref owner._slicesDecoded, slices.Length);
                         }
-                        else delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel, ref owner._stripesSideBySide);
+                        else delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel, order, ref owner._stripesSideBySide);
                     }
                     catch (Exception e) when (OrcReader.ReadsAgainWhole(stripe, e))
                     {
@@ -560,7 +562,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
                 {
                     Interlocked.Increment(ref owner._stripesReadAgain);
                     stripe = await OrcDataset.Named(path, plan.Reader.FetchStripeAsync(slot.Stripes[unit], async, token, fromPositions: false, gate, slot.Index)).ConfigureAwait(false);
-                    using (stripe) delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel, ref owner._stripesSideBySide);
+                    using (stripe) delivered = plan.Reader.Deliver(stripe, long.MaxValue, decoding, threads, parallel, order, ref owner._stripesSideBySide);
                 }
                 plan.Return(decoding);
                 decoding = null;

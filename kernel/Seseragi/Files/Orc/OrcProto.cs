@@ -123,6 +123,9 @@ internal sealed record OrcColumnStatistics
 
     public bool? HasNull { get; init; }
 
+    /// <summary>The bytes of the column's data streams (<c>bytesOnDisk</c>: ORC Java's and ours; null where none were stored).</summary>
+    public ulong? BytesOnDisk { get; init; }
+
     public long? IntMin { get; init; }
 
     public long? IntMax { get; init; }
@@ -351,6 +354,7 @@ internal static class OrcProto
                 7 => Dates(statistics, reader.ReadBytes()),
                 9 => Timestamps(statistics, reader.ReadBytes()),
                 10 => statistics with { HasNull = reader.ReadVarint() != 0 },
+                11 => statistics with { BytesOnDisk = reader.ReadVarint() },
                 _ => Skipped(ref reader, type, statistics),
             };
         }
