@@ -83,7 +83,7 @@ internal sealed class AvroFileHead
             while (true)
             {
                 buffer.EnsureCapacity(want);
-                int read = useAsync ? await source.ReadAtAsync(0, buffer.Memory[..want], ct).ConfigureAwait(false) : source.ReadAt(0, buffer.Span[..want]);
+                int read = await RandomAccessReads.ReadAsync(source, 0, buffer.Memory[..want], useAsync, ct).ConfigureAwait(false);
                 if (Parse(buffer.Span[..read]) is { } head) return head;
                 if (read < want) throw Truncated(read, source.Length); // a read comes short only at the end: reading more gives nothing
                 if (read >= source.Length) throw EndsInHeader();
@@ -290,9 +290,7 @@ internal sealed class AvroBlockUnits(IRandomAccess source, AvroFileHead head, in
     /// </summary>
     private async ValueTask<int> ReadAsync(NativeByteBuffer bytes, int at, int count, bool useAsync, CancellationToken ct)
     {
-        int read = useAsync
-            ? await source.ReadAtAsync(_position + at, bytes.Memory.Slice(at, count), ct).ConfigureAwait(false)
-            : source.ReadAt(_position + at, bytes.Span.Slice(at, count));
+        int read = await RandomAccessReads.ReadAsync(source, _position + at, bytes.Memory.Slice(at, count), useAsync, ct).ConfigureAwait(false);
         return read == count ? read : throw AvroFileHead.Truncated(_position + at + read, source.Length);
     }
 }

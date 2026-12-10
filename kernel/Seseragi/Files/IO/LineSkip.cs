@@ -103,7 +103,7 @@ internal sealed class LineSkip(long lines, byte? lineEnd)
             long at = from;
             while (at < source.Length)
             {
-                int n = useAsync ? await source.ReadAtAsync(at, buffer.Memory, ct).ConfigureAwait(false) : source.ReadAt(at, buffer.Span);
+                int n = await RandomAccessReads.ReadAsync(source, at, buffer.Memory, useAsync, ct).ConfigureAwait(false);
                 if (n <= 0) break;
                 int found = Feed(buffer.Span[..n]);
                 if (found >= 0) return at + found;

@@ -236,7 +236,7 @@ internal static class CsvInput
             int got = 0;
             while (got < peek)
             {
-                int n = useAsync ? await source.ReadAtAsync(got, buffer.Memory[got..peek], ct).ConfigureAwait(false) : source.ReadAt(got, buffer.Span[got..peek]);
+                int n = await RandomAccessReads.ReadAsync(source, got, buffer.Memory[got..peek], useAsync, ct).ConfigureAwait(false);
                 if (n <= 0) break;
                 got += n;
             }

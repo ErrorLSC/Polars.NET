@@ -390,9 +390,7 @@ internal sealed class BlockInput : TextUnits
         int done = 0;
         while (done < count)
         {
-            int n = useAsync
-                ? await _source.ReadAtAsync(offset + done, buffer.Memory.Slice(at + done, count - done), ct).ConfigureAwait(false)
-                : _source.ReadAt(offset + done, buffer.Span.Slice(at + done, count - done));
+            int n = await RandomAccessReads.ReadAsync(_source, offset + done, buffer.Memory.Slice(at + done, count - done), useAsync, ct).ConfigureAwait(false);
             if (n <= 0) throw new EndOfStreamException("The source ended before its length.");
             done += n;
         }

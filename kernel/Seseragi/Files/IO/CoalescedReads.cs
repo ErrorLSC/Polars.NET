@@ -138,8 +138,7 @@ internal sealed class CoalescedReads : IDisposable
         async ValueTask ReadOneAsync(long start, Memory<byte> into, CancellationToken token)
         {
             using RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(order, useAsync, token).ConfigureAwait(false);
-            int read = useAsync ? await source.ReadAtAsync(start, into, token).ConfigureAwait(false) : source.ReadAt(start, into.Span);
-            if (read != into.Length) throw ended(start, read, into.Length);
+            await RandomAccessReads.ReadExactlyAsync(source, start, into, useAsync, ended, token).ConfigureAwait(false);
         }
     }
 

@@ -116,11 +116,11 @@ internal sealed class BloomFilters(ParquetFile file) : IDisposable
         {
             if (bytes.Length >= 4) bytes.Span[..4].CopyTo(module.Span);
             else if (available < 4) throw new ParquetFormatException("An encrypted Bloom filter runs past the end of the file.");
-            else await ParquetFile.ReadExactlyAsync(file.Source, offset, module.Memory[..4], useAsync, ct).ConfigureAwait(false);
+            else await RandomAccessReads.ReadExactlyAsync(file.Source, offset, module.Memory[..4], useAsync, ParquetFile.EndedEarly, ct).ConfigureAwait(false);
             int stored = ModuleCipher.StoredLength(module.Span[..4], Math.Min(available, MaxBytes + 1024), "a Bloom filter");
             module.EnsureCapacity(stored);
             if (bytes.Length >= stored) bytes.Span[..stored].CopyTo(module.Span);
-            else await ParquetFile.ReadExactlyAsync(file.Source, offset, module.Memory[..stored], useAsync, ct).ConfigureAwait(false);
+            else await RandomAccessReads.ReadExactlyAsync(file.Source, offset, module.Memory[..stored], useAsync, ParquetFile.EndedEarly, ct).ConfigureAwait(false);
             return new Module(module, stored);
         }
         catch
@@ -151,7 +151,7 @@ internal sealed class BloomFilters(ParquetFile file) : IDisposable
         try
         {
             if (bytes.Length >= headerLength + n) bytes.Slice(headerLength, n).CopyTo(filter.Memory);
-            else await ParquetFile.ReadExactlyAsync(file.Source, offset + headerLength, filter.Memory, useAsync, ct).ConfigureAwait(false);
+            else await RandomAccessReads.ReadExactlyAsync(file.Source, offset + headerLength, filter.Memory, useAsync, ParquetFile.EndedEarly, ct).ConfigureAwait(false);
             return filter;
         }
         catch

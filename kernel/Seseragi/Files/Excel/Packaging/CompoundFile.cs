@@ -73,7 +73,7 @@ internal sealed class CompoundFile : IDisposable
         using var scratch = new NativeByteBuffer(4096, pooled: true);
 
         // Header (2.2).
-        if (await ReadAsync(source, 0, scratch.Memory[..HeaderSize], useAsync, ct).ConfigureAwait(false) < HeaderSize)
+        if (await RandomAccessReads.ReadAsync(source, 0, scratch.Memory[..HeaderSize], useAsync, ct).ConfigureAwait(false) < HeaderSize)
             throw new ExcelFormatException("The compound file is shorter than its header.");
         if (!scratch.Span[..8].SequenceEqual(Signature)) throw new ExcelFormatException("The data is not an OLE2 compound file.");
         int major = U16(scratch, 26);
@@ -225,16 +225,13 @@ internal sealed class CompoundFile : IDisposable
 
     private static async ValueTask ReadSectorAsync(RandomAccessSource source, uint sector, int shift, NativeByteBuffer into, bool useAsync, CancellationToken ct)
     {
-        if (await ReadAsync(source, (sector + 1L) << shift, into.Memory[..(1 << shift)], useAsync, ct).ConfigureAwait(false) < 1 << shift)
+        if (await RandomAccessReads.ReadAsync(source, (sector + 1L) << shift, into.Memory[..(1 << shift)], useAsync, ct).ConfigureAwait(false) < 1 << shift)
             throw new ExcelFormatException("The compound file is truncated.");
     }
 
-    private static async ValueTask<int> ReadAsync(IRandomAccess source, long offset, Memory<byte> into, bool useAsync, CancellationToken ct) =>
-        useAsync ? await source.ReadAtAsync(offset, into, ct).ConfigureAwait(false) : source.ReadAt(offset, into.Span);
-
     private static async ValueTask ReadWholeAsync(CompoundFileChain chain, NativeByteBuffer into, int length, bool useAsync, CancellationToken ct)
     {
-        if (await ReadAsync(chain, 0, into.Memory[..length], useAsync, ct).ConfigureAwait(false) < length)
+        if (await RandomAccessReads.ReadAsync(chain, 0, into.Memory[..length], useAsync, ct).ConfigureAwait(false) < length)
             throw new ExcelFormatException("The compound file is truncated.");
     }
 

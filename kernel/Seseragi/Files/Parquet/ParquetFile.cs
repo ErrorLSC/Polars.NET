@@ -315,7 +315,7 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
         NativeByteBuffer? footer = null;
         try
         {
-            await ReadExactlyAsync(source, length - tailLength, tail.Memory[..tailLength], useAsync, ct).ConfigureAwait(false);
+            await RandomAccessReads.ReadExactlyAsync(source, length - tailLength, tail.Memory[..tailLength], useAsync, EndedEarly, ct).ConfigureAwait(false);
             if (tailLength == length && !tail.Span[..ParquetMagic.Length].SequenceEqual(ParquetMagic.Plain) && !tail.Span[..ParquetMagic.Length].SequenceEqual(ParquetMagic.Encrypted))
                 throw new ParquetFormatException("The data is not a Parquet file (no PAR1 at the start).");
             ReadOnlySpan<byte> last = tail.Span.Slice(tailLength - ParquetMagic.TailLength, ParquetMagic.TailLength);
@@ -329,7 +329,7 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
             else
             {
                 footer = new NativeByteBuffer(footerLength, pooled: true);
-                await ReadExactlyAsync(source, length - ParquetMagic.TailLength - footerLength, footer.Memory[..footerLength], useAsync, ct).ConfigureAwait(false);
+                await RandomAccessReads.ReadExactlyAsync(source, length - ParquetMagic.TailLength - footerLength, footer.Memory[..footerLength], useAsync, EndedEarly, ct).ConfigureAwait(false);
                 bytes = footer.Memory[..footerLength];
             }
 
@@ -366,7 +366,7 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
             {
                 // The start is checked where reading it is cheap (memory, a local file); on a store it would cost a request.
                 // The footer is parsed: the tail buffer is free (it is kept only for a file it holds whole).
-                await ReadExactlyAsync(source, 0, tail.Memory[..ParquetMagic.Length], useAsync, ct).ConfigureAwait(false);
+                await RandomAccessReads.ReadExactlyAsync(source, 0, tail.Memory[..ParquetMagic.Length], useAsync, EndedEarly, ct).ConfigureAwait(false);
                 if (!tail.Span[..ParquetMagic.Length].SequenceEqual(encryptedFooter ? ParquetMagic.Encrypted : ParquetMagic.Plain))
                     throw new ParquetFormatException("The data does not start with PAR1: it is not a single Parquet file (cut at the start, or preceded by other bytes).");
             }
@@ -438,15 +438,6 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
     }
 
     private static bool InMemory(IRandomAccess source) => source is ILocalSource local && local.TryGetMemory(out _);
-
-    /// <summary>Reads exactly <paramref name="destination"/>.Length bytes at <paramref name="offset"/>.</summary>
-    internal static async ValueTask ReadExactlyAsync(IRandomAccess source, long offset, Memory<byte> destination, bool useAsync, CancellationToken ct)
-    {
-        int n = useAsync
-            ? await source.ReadAtAsync(offset, destination, ct).ConfigureAwait(false)
-            : source.ReadAt(offset, destination.Span);
-        if (n != destination.Length) throw EndedEarly(offset, n, destination.Length);
-    }
 
     /// <summary>The failure of a read at <paramref name="offset"/> that gave <paramref name="read"/> bytes of <paramref name="length"/>.</summary>
     internal static ParquetFormatException EndedEarly(long offset, int read, int length) =>

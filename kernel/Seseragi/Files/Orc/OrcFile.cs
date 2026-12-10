@@ -385,8 +385,7 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
     internal static async ValueTask ReadAsync(IRandomAccess source, long offset, NativeByteBuffer into, int length, bool useAsync, CancellationToken ct)
     {
         into.EnsureCapacity(length);
-        int read = useAsync ? await source.ReadAtAsync(offset, into.Memory[..length], ct).ConfigureAwait(false) : source.ReadAt(offset, into.Span[..length]);
-        if (read != length) throw EndedEarly(offset, read, length);
+        await RandomAccessReads.ReadExactlyAsync(source, offset, into.Memory[..length], useAsync, EndedEarly, ct).ConfigureAwait(false);
     }
 
     /// <summary>The failure of a read at <paramref name="offset"/> that gave <paramref name="read"/> bytes of <paramref name="length"/>.</summary>
