@@ -4,7 +4,6 @@ using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
-using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Marshalling;
@@ -32,8 +31,7 @@ internal sealed class DatasetShape
     private readonly string? _rowIndex;                   // the row index across the files, first (ParquetReadOptions.RowIndexColumn, …)
     private readonly string? _fileRowIndex;               // each row's number in its file, last (DatasetOptions.FileRowIndexColumn)
     private readonly Schema _converted;                   // the batches Convert makes: the readers' numbers first when numbered, no file row index
-    private readonly ScalarExpr? _positions;              // the conjuncts over the file row index alone
-    private readonly FilterProgram? _positionProgram;     // _positions as rows are filtered by them (numbered in their files)
+    private readonly FilterProgram? _positionProgram;     // PositionFilter as rows are filtered by them (numbered in their files)
     private readonly bool _allowMissing;
     private readonly ArrowConversionRules _rules;
     private readonly Column[] _layout;
@@ -41,8 +39,7 @@ internal sealed class DatasetShape
     private readonly ScalarExpr[] _mixed;
     private readonly Dictionary<string, IArrowType> _types;     // the dataset's column types, by name (what the filter means)
     private readonly string[] _filterColumns = [];              // the columns the files' conjuncts read
-    private readonly ScalarExpr? _rowFilter;              // what the rows delivered must pass (the conjuncts not decided per file)
-    private readonly FilterProgram? _program;             // _rowFilter as the dataset applies it after converting (exact)
+    private readonly FilterProgram? _program;             // RowFilter as the dataset applies it after converting (exact)
     private readonly IReadOnlyList<DatasetFile> _files;
     private readonly ArrowDefaults? _defaults;            // the dataset's defaults (DatasetOptions.Defaults)
     private readonly ArrowDefaults?[]? _fileDefaults;     // per file with defaults of its own: those over the dataset's
@@ -181,21 +178,21 @@ internal sealed class DatasetShape
         _fileFilter = onFiles.Count == 0 ? null : onFiles.Aggregate(And);
         _mixed = [.. mixed];
         _filterColumns = [.. onFiles.Concat(mixed).SelectMany(ScalarExprOps.collectColumns).Distinct()];
-        _rowFilter = onFiles.Count + mixed.Count == 0 ? null : onFiles.Concat(mixed).Aggregate(And);
+        RowFilter = onFiles.Count + mixed.Count == 0 ? null : onFiles.Concat(mixed).Aggregate(And);
 
-        _positions = positions.Count == 0 ? null : positions.Aggregate(And);
+        PositionFilter = positions.Count == 0 ? null : positions.Aggregate(And);
 
         // Exact when the filter lowers exactly over the dataset's types (each file's rows are filtered again after
         // conversion where its own filtering is not exact).
         FilterRoots = [];
         FiltersExactly = filterRows && exact;
-        if (filterRows && _positions is { } over)
+        if (filterRows && PositionFilter is { } over)
         {
             LoweredFilter lowered = FilterLowering.lower(new Schema([new Field(_fileRowIndex!, Int64Type.Default, nullable: false)], null), over);
             FiltersExactly &= lowered.Exact;
             if (OptionModule.IsSome(lowered.Program)) _positionProgram = lowered.Program.Value;
         }
-        if (filterRows && _rowFilter is { } rows)
+        if (filterRows && RowFilter is { } rows)
         {
             LoweredFilter lowered = FilterLowering.lower(FilterSchema(columns), rows);
             FiltersExactly &= lowered.Exact;
@@ -380,7 +377,7 @@ internal sealed class DatasetShape
     /// The conjuncts of the filter not decided per file (null when none): those that prune row groups and pages, and
     /// with rows filtered leave rows out, so that the rows delivered are not the files' counts.
     /// </summary>
-    public ScalarExpr? RowFilter => _rowFilter;
+    public ScalarExpr? RowFilter { get; }
 
     /// <summary>
     /// Whether the dataset filters some files' rows after converting them (where their own filtering is not exact), or
@@ -395,7 +392,7 @@ internal sealed class DatasetShape
     public string? NumbersColumn => _rowIndex ?? _fileRowIndex;
 
     /// <summary>The conjuncts of the filter over the file row index alone (null when none): the rows they select, by number.</summary>
-    public ScalarExpr? PositionFilter => _positions;
+    public ScalarExpr? PositionFilter { get; }
 
     /// <summary>The leaves the columns read hold (a struct's fields, a list's elements, a map's keys and values).</summary>
     public int Leaves => Targets.Sum(t => LeavesOf(t.Field.DataType)) + AfterRoots.Length;
@@ -445,9 +442,9 @@ internal sealed class DatasetShape
         // The filter the file reads: columns it lacks as nulls; conjuncts over columns whose values convert (lossily, or
         // with struct fields it lacks) are left out, the file then filtered after converting.
         HashSet<string> missing = new(StringComparer.Ordinal), dropped = new(StringComparer.Ordinal);
-        if (_rowFilter is not null)
+        if (RowFilter is not null)
         {
-            foreach (string root in ScalarExprOps.collectColumns(_rowFilter))
+            foreach (string root in ScalarExprOps.collectColumns(RowFilter))
             {
                 if (!Columns.TryGetValue(root, out Field? target) || _partitions?.IndexOf(root) >= 0) continue;
                 if (!has.TryGetValue(root, out Field? field))
@@ -842,10 +839,10 @@ internal sealed class DatasetShape
     public RowRanges? PositionRows(long rows, out bool exact)
     {
         exact = false;
-        if (_positions is null) return null;
+        if (PositionFilter is null) return null;
         RowRanges? selected = null;
         exact = true;
-        foreach (ScalarExpr conjunct in FilterShapes.conjuncts(_positions))
+        foreach (ScalarExpr conjunct in FilterShapes.conjuncts(PositionFilter))
         {
             if (Ranges(conjunct) is { } ranges) selected = selected is null ? ranges : selected.Intersect(ranges);
             else exact = false;

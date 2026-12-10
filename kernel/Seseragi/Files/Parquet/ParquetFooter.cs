@@ -14,7 +14,6 @@ internal sealed class ParquetFooter : IDisposable
     private NativeBufferWriter? _bytes; // the Thrift bytes, then how the file ends (from _tail on)
     private readonly int _length;
     private readonly int _tail;
-    private ParquetMetadata? _metadata;
     private static long s_held;
 
     private ParquetFooter(NativeBufferWriter bytes, int length, int tail = 0)
@@ -29,7 +28,7 @@ internal sealed class ParquetFooter : IDisposable
     internal static long Held => Interlocked.Read(ref s_held);
 
     /// <summary>A footer read elsewhere: its metadata, no bytes.</summary>
-    public ParquetFooter(ParquetMetadata metadata) => _metadata = metadata;
+    public ParquetFooter(ParquetMetadata metadata) => Metadata = metadata;
 
     /// <summary>The footer of these Thrift bytes, copied into native memory with their length and the magic after them.</summary>
     public static ParquetFooter Of(ReadOnlySpan<byte> thrift)
@@ -89,9 +88,13 @@ internal sealed class ParquetFooter : IDisposable
 
     /// <summary>The metadata, parsed from the bytes when first asked for.</summary>
     /// <exception cref="ObjectDisposedException">The bytes were freed before the metadata was asked for.</exception>
-    public ParquetMetadata Metadata => _metadata ??= _bytes is { } bytes
-        ? ParquetMetadata.FromThrift(FileMetaData.Parse(bytes.WrittenSpan[.._length]))
-        : throw new ObjectDisposedException(nameof(ParquetFooter));
+    public ParquetMetadata Metadata
+    {
+        get => field ??= _bytes is { } bytes
+            ? ParquetMetadata.FromThrift(FileMetaData.Parse(bytes.WrittenSpan[.._length]))
+            : throw new ObjectDisposedException(nameof(ParquetFooter));
+        private set;
+    }
 
     /// <summary>Frees the bytes (the metadata, if parsed, stays).</summary>
     public void Dispose()

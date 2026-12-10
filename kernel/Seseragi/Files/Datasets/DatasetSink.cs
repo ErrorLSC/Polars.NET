@@ -109,7 +109,6 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
     private Schema? _dataSchema;
     private bool _identity; // the data columns are the input's, in order: chunks written as they are
     private readonly object _naming = new();
-    private int _closedForMemory;
     private bool _footersHandedOut; // by Finish: the files' footers are then the caller's to dispose
     // The files closed whose streams are still committing, oldest first (closes come from several threads): each
     // committed by a helper of the pool, or by the thread that needs it published when no helper has started it.
@@ -118,7 +117,7 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
     private readonly WorkGroup _publishers = new(new WorkBudget(MaxPublishing));
 
     /// <summary>How many files were closed before their size to keep the bytes held under the memory budget.</summary>
-    public int ClosedForMemory => _closedForMemory;
+    public int ClosedForMemory { get; private set; }
 
     /// <summary>
     /// Writes a batch (its chunks; the caller keeps them, and may let them go once this returns). Without keys every
@@ -418,7 +417,7 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
             held -= partition.Open!.HeldBytes;
         }
         ForEachPartition(closing, Close);
-        _closedForMemory += closing.Count;
+        ClosedForMemory += closing.Count;
     }
 
     /// <summary>

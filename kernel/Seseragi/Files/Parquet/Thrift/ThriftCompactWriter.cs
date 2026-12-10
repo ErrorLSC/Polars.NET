@@ -15,7 +15,6 @@ internal sealed class ThriftCompactWriter
 {
     private readonly ArrayBufferWriter<byte> _out = new(256);
     private readonly Stack<short> _outer = new();
-    private short _last;
 
     /// <summary>The bytes written so far.</summary>
     public ReadOnlySpan<byte> WrittenSpan => _out.WrittenSpan;
@@ -42,7 +41,7 @@ internal sealed class ThriftCompactWriter
     {
         _out.Clear();
         _outer.Clear();
-        _last = 0;
+        LastField = 0;
     }
 
     // ---- structs ----
@@ -50,8 +49,8 @@ internal sealed class ThriftCompactWriter
     /// <summary>Starts a struct at the top level or as a list element.</summary>
     public void BeginStruct()
     {
-        _outer.Push(_last);
-        _last = 0;
+        _outer.Push(LastField);
+        LastField = 0;
     }
 
     /// <summary>Starts a struct field of the current struct.</summary>
@@ -65,7 +64,7 @@ internal sealed class ThriftCompactWriter
     public void EndStruct()
     {
         WriteByte(ThriftType.Stop);
-        _last = _outer.Count > 0 ? _outer.Pop() : (short)0;
+        LastField = _outer.Count > 0 ? _outer.Pop() : (short)0;
     }
 
     /// <summary>An empty struct field (a member of a union of empty structs).</summary>
@@ -86,13 +85,13 @@ internal sealed class ThriftCompactWriter
     // ---- fields encoded apart ----
 
     /// <summary>The id of the field written last in the current struct (0 before its first).</summary>
-    public short LastField => _last;
+    public short LastField { get; private set; }
 
     /// <summary>
     /// Goes on as if field <paramref name="id"/> of the current struct had just been written: for fields encoded apart
     /// whose predecessors are spliced in later (field headers count from the previous field's id).
     /// </summary>
-    public void AfterField(short id) => _last = id;
+    public void AfterField(short id) => LastField = id;
 
     /// <summary>
     /// Appends fields of the current struct encoded apart (from field 0 for the first fields of a struct, or after
@@ -101,7 +100,7 @@ internal sealed class ThriftCompactWriter
     public void WriteFields(ReadOnlySpan<byte> fields, short lastField)
     {
         _out.Write(fields);
-        _last = lastField;
+        LastField = lastField;
     }
 
     // ---- fields ----
@@ -204,14 +203,14 @@ internal sealed class ThriftCompactWriter
 
     private void FieldHeader(short id, byte type)
     {
-        int delta = id - _last;
+        int delta = id - LastField;
         if (delta is > 0 and <= 15) WriteByte((byte)((delta << 4) | type));
         else
         {
             WriteByte(type);
             WriteVarint(Varint.ToZigZag(id));
         }
-        _last = id;
+        LastField = id;
     }
 
     private void WriteByte(byte value)

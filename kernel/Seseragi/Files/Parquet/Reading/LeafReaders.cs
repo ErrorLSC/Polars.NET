@@ -4,7 +4,6 @@ using System.Text.Unicode;
 using Kaminari.Sazanami.Encodings;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
-using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Kernels;
 using Kaminari.Seseragi.Files.Parquet.Encodings;
