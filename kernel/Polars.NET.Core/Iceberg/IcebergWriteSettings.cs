@@ -55,6 +55,8 @@ internal static class IcebergWriteSettings
         return new OrcFileFormat(OrcOptions(p), exported => IcebergOrcSchema.Annotate(IcebergWriteColumns.WriterSchema(exported, schema).Schema, schema));
     }
 
+    private const long MaxStripeBytes = 1L << 30;
+
     /// <summary>
     /// The ORC files' settings: <c>write.orc.compression-codec</c> (zlib by default; snappy, zstd, lz4, none; LZO is
     /// refused: no compressor), <c>write.orc.compression-strategy</c> (speed by default: zlib at its fastest level;
@@ -66,7 +68,7 @@ internal static class IcebergWriteSettings
     /// over) at <c>write.orc.bloom.filter.fpp</c> (0.05), each falling back to ORC's own <c>orc.bloom.filter.columns</c>
     /// and <c>orc.bloom.filter.fpp</c>; delete files take the data files' (Iceberg has no delete twins of them).
     /// </summary>
-    /// <exception cref="IcebergException">A codec, strategy, stripe size or Bloom filter probability this writer does not write.</exception>
+    /// <exception cref="IcebergException">A codec, strategy, stripe size (at most 1 GiB) or Bloom filter probability this writer does not write.</exception>
     internal static OrcWriteOptions OrcOptions(IReadOnlyDictionary<string, string> p, bool deletes = false)
     {
         string codecKey = Key("compression-codec"), strategyKey = Key("compression-strategy"), stripeKey = Key("stripe-size-bytes");
@@ -97,6 +99,10 @@ internal static class IcebergWriteSettings
             stripe = long.TryParse(s.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long n) && n > 0
                 ? n
                 : throw new IcebergException($"The table's {stripeKey} is '{s}', which is not a positive number of bytes.");
+            // A stream of a stripe is held in one buffer of at most 2 GiB, and a stripe passes its size by up to a segment
+            // of rows before it is written out: 1 GiB leaves that room.
+            if (stripe > MaxStripeBytes)
+                throw new IcebergException($"The table's {stripeKey} is {stripe} bytes, more than this writer gathers in a stripe: give at most {MaxStripeBytes} (1 GiB; 64 MiB by default).");
         }
         string fppKey = p.ContainsKey("write.orc.bloom.filter.fpp") || !p.ContainsKey("orc.bloom.filter.fpp") ? "write.orc.bloom.filter.fpp" : "orc.bloom.filter.fpp";
         double fpp = 0.05;

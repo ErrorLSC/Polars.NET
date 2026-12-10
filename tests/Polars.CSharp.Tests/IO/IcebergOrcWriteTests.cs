@@ -397,6 +397,8 @@ public sealed class IcebergOrcWriteTests
     [InlineData("write.orc.compression-codec", "brotli", "write.orc.compression-codec is 'brotli', which is no ORC codec: use zlib, snappy, zstd, lz4 or none")]
     [InlineData("write.orc.compression-strategy", "fastest", "write.orc.compression-strategy is 'fastest', which is no ORC compression strategy")]
     [InlineData("write.orc.stripe-size-bytes", "-1", "write.orc.stripe-size-bytes is '-1', which is not a positive number of bytes")]
+    [InlineData("write.orc.stripe-size-bytes", "1073741825", "write.orc.stripe-size-bytes is 1073741825 bytes, more than this writer gathers in a stripe: give at most 1073741824")]
+    [InlineData("orc.stripe.size", "3000000000", "orc.stripe.size is 3000000000 bytes, more than this writer gathers in a stripe")]
     [InlineData("write.delete.orc.compression-codec", "lzo", "write.delete.orc.compression-codec is lzo")]
     [InlineData("write.orc.bloom.filter.fpp", "1.0", "write.orc.bloom.filter.fpp is '1.0', which is no Bloom filter false positive probability: give a number above 0 and below 1")]
     [InlineData("orc.bloom.filter.fpp", "0", "orc.bloom.filter.fpp is '0', which is no Bloom filter false positive probability")]
