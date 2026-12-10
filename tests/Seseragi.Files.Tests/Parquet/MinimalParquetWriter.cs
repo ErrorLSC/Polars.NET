@@ -1,62 +1,15 @@
 using System.Buffers.Binary;
 using System.Text;
+using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Files.Parquet.Thrift;
 
-namespace Kaminari.Seseragi.Files.Parquet;
+namespace Seseragi.Files.Tests.Parquet;
 
-// A small, dependency-free Parquet writer: just enough to write Delta checkpoints, whose schema is fixed. It is a
-// stopgap until the engine can write Parquet maps (or Seseragi has its own Parquet IO), and is meant to be replaced.
-//
-// What it writes: optional and required fields, structs, MAP (repeated key_value groups) and three-level LIST
-// columns; BOOLEAN, INT32, INT64, FLOAT, DOUBLE, BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY leaves, annotated (as Spark
-// annotates them) as strings, 8- and 16-bit integers, dates, decimals and timestamps. One row group, one data page
+// A small Parquet writer of its own, independent of ParquetWriter, for test files: rows of nested values described by
+// ParquetNodes (optional and required fields, structs, MAP of strings, three-level LIST; BOOLEAN, INT32, INT64, FLOAT,
+// DOUBLE, BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY leaves, annotated as Spark annotates them). One row group, one data page
 // (v1) per column, PLAIN values, RLE levels, no compression.
-
-/// <summary>The repetition of a Parquet schema node.</summary>
-internal enum Repetition { Required = 0, Optional = 1, Repeated = 2 }
-
-/// <summary>The physical types this writer supports.</summary>
-internal enum PhysicalType { Boolean = 0, Int32 = 1, Int64 = 2, Float = 4, Double = 5, ByteArray = 6, FixedLenByteArray = 7 }
-
-/// <summary>What a leaf's values mean beyond their physical type.</summary>
-internal enum Annotation
-{
-    /// <summary>Plain values.</summary>
-    None,
-    /// <summary>INT32 holding a signed 8-bit integer.</summary>
-    Int8,
-    /// <summary>INT32 holding a signed 16-bit integer.</summary>
-    Int16,
-    /// <summary>INT32 days since 1970-01-01.</summary>
-    Date,
-    /// <summary>An unscaled decimal: INT32, INT64 (values as numbers) or FIXED_LEN_BYTE_ARRAY (big-endian two's complement bytes).</summary>
-    Decimal,
-    /// <summary>INT64 microseconds since the epoch, an instant (UTC).</summary>
-    TimestampMicros,
-    /// <summary>INT64 microseconds since the epoch, a local date-time (no time zone).</summary>
-    LocalTimestampMicros,
-}
-
-/// <summary>A node of a Parquet schema as the writer sees it.</summary>
-internal abstract record ParquetNode(string Name, Repetition Repetition);
-
-/// <summary>
-/// A column of values. <see cref="Utf8"/> marks strings; <see cref="Annotation"/> other meanings, with the decimal's
-/// <see cref="Precision"/> and <see cref="Scale"/> and a fixed-length array's <see cref="TypeLength"/>.
-/// </summary>
-internal sealed record ParquetLeaf(
-    string Name, Repetition Repetition, PhysicalType Type, bool Utf8 = false, Annotation Annotation = Annotation.None,
-    int Precision = 0, int Scale = 0, int TypeLength = 0) : ParquetNode(Name, Repetition);
-
-/// <summary>A struct: values are <c>IReadOnlyDictionary&lt;string, object?&gt;</c> keyed by child name.</summary>
-internal sealed record ParquetStruct(string Name, Repetition Repetition, IReadOnlyList<ParquetNode> Children) : ParquetNode(Name, Repetition);
-
-/// <summary>A list of elements: values are <c>IEnumerable</c> of element values.</summary>
-internal sealed record ParquetList(string Name, Repetition Repetition, ParquetNode Element) : ParquetNode(Name, Repetition);
-
-/// <summary>A map with string keys and nullable string values: values are <c>IEnumerable&lt;KeyValuePair&lt;string, string?&gt;&gt;</c>.</summary>
-internal sealed record ParquetStringMap(string Name, Repetition Repetition) : ParquetNode(Name, Repetition);
 
 /// <summary>Writes rows of nested values to a Parquet file.</summary>
 internal static class MinimalParquetWriter

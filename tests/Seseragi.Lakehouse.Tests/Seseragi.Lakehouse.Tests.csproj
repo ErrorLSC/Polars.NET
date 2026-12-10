@@ -26,6 +26,11 @@
     <None Include="TestData\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
+  <!-- Checkpoint fixtures written by a Parquet writer independent of the one under test. -->
+  <ItemGroup>
+    <Compile Include="..\Seseragi.Files.Tests\Parquet\MinimalParquetWriter.cs" Link="Fixtures\MinimalParquetWriter.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\Polars.TestSupport\Polars.TestSupport.csproj" />
     <ProjectReference Include="..\..\kernel\Seseragi\Lakehouse\Seseragi.Lakehouse.csproj" />

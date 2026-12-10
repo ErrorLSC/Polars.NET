@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Kaminari.Seseragi.Files.Parquet;
+using Seseragi.Files.Tests.Parquet;
 
 namespace Seseragi.Lakehouse.Tests;
 

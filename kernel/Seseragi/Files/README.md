@@ -382,8 +382,7 @@ scratch back to the pool between row groups (grown again as rows come; the file 
 
 Delta checkpoints are written by `ParquetWriter` from Arrow batches the lakehouse builds straight into native column
 builders; their schema, described by `ParquetNode`s, becomes the Arrow schema through `ParquetNodeArrow`, whose types
-write back to the same Parquet types. `MinimalParquetWriter`, the small writer they used before, stays internal for
-tests that need such files.
+write back to the same Parquet types. Tests write such files with a small writer of their own over the same nodes.
 
 Layout of `Parquet/`: `Thrift/` (compact protocol), `Metadata/` (the `parquet.thrift` structs), `Schema/` (schema tree,
 leaf types, Arrow mapping with each node's level rules, projection by path), `Codecs/` (page codecs; Snappy blocks are
@@ -533,7 +532,7 @@ streaming. See [Excel/README.md](Excel/README.md), and its folders' READMEs.
 | `Parquet/Writing/ColumnWriter.cs`, `TypedColumnWriters.cs` | A leaf column per row group: levels and values page by page, dictionary judged on the first page holding values (in steps, dropped as soon as it cannot pay) and dropped when it outgrows its budget, scratch given back between row groups on request, pages encoded then handed to compression jobs (`PageJobs.cs`) and kept in order, the dictionary page first; fixed-width, byte-array and boolean values (runs copied straight from Arrow buffers where no conversion is needed, validity read by words) with their statistics (vector bounds for numbers; string bounds at page end, from the distinct dictionary entries of dictionary pages) and bound truncation. |
 | `Parquet/Encodings/RleBitPackedEncoder.cs` | The RLE / bit-packing hybrid written: runs of 8 or more as RLE, the rest in bit-packed groups of 8. |
 | `Parquet/Encodings/DeltaEncoders.cs` | DELTA_BINARY_PACKED written (blocks of 128 in four miniblocks, INT32 deltas wrapped to 32 bits), DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY (prefixes shared with the value before). |
-| `Parquet/MinimalParquetWriter.cs` | A small, dependency-free Parquet writer for fixed schemas (the `ParquetNode` model): optional and required fields, structs, maps, three-level lists, plain encoding, one row group, no compression. Internal; tests write fixtures with it. |
+| `Parquet/ParquetNode.cs` | A Parquet schema described as nodes (`ParquetNode`: fields, structs, three-level lists, maps of strings; leaves with their annotations): the Delta checkpoint schema. |
 | `Parquet/ParquetNodeArrow.cs` | `ParquetNode`s as the Arrow schema `ParquetWriter` writes back to the same Parquet types (the Delta checkpoint schema): annotated leaves (strings, int8/int16, dates, decimals, UTC and local microsecond timestamps), structs, lists, string maps. |
 | `Orc/OrcProto.cs` | The protobuf messages of the file tail, stripe footers and row indexes (postscript, footer, metadata, types, stripes, streams, encodings, statistics, encryption), read with Sazanami's `ProtobufReader`; unknown fields skipped. |
 | `Orc/OrcCodec.cs` | Compressed streams: 3-byte chunk headers (length, original flag), each chunk decompressed with Sazanami's codecs (raw DEFLATE, Snappy, LZO1X, LZ4, Zstandard) into native scratch. |

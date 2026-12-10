@@ -5,7 +5,7 @@ namespace Kaminari.Seseragi.Files.Parquet;
 
 /// <summary>
 /// The Arrow schema of nested values described by <see cref="ParquetNode"/>s (the Delta checkpoint schema; the nodes
-/// <see cref="MinimalParquetWriter"/> takes), whose types <see cref="ParquetWriter"/> writes back to the same Parquet
+/// the tests' minimal writer takes), whose types <see cref="ParquetWriter"/> writes back to the same Parquet
 /// types: structs, LIST (<c>element</c>), MAP of strings (<c>key_value</c>), and leaves annotated as strings, 8- and
 /// 16-bit integers, dates, decimals and timestamps in microseconds (instants in UTC, or local).
 /// </summary>
