@@ -486,76 +486,13 @@ side; columns given or inferred; row filters), written from them (quoting, forma
 encoded side by side), as rows of a type, and as datasets of files. See [Csv/README.md](Csv/README.md), and its
 folders' READMEs.
 
-## Avro features
+## Avro
 
-**Reading** (`AvroReader`, `AvroReadOptions`): from a path, a stream or memory (`ReadOnlyMemory<byte>`, read in place:
-the caller keeps it unchanged until the reader is disposed), synchronously or asynchronously, as record
-batches of `BatchSize` rows backed by native memory. Columns can be projected (`Columns`, `ColumnIndices`; others are
-skipped without decoding), rows limited (`MaxRows`), and blocks decoded in parallel (`MaxDegreeOfParallelism`).
-With `Filter` and `FilterRows` the rows a row filter (the query compiler's IR) rules out are left out as they are
-decoded (`FiltersExactly` tells whether every conjunct was evaluated); `RowIndexColumn` numbers the rows first.
-`WriterSchema`, `Schema`, `Codec` and `Metadata` describe the file.
-
-**Reading with a reader schema** (`ReaderSchema`, `FieldMatching`): Avro schema resolution. Records match fields by
-name or by Iceberg field id (`AvroFieldMatching`), never by record name; writer-only fields are skipped; a reader
-field the writer lacks takes its default. Numbers promote (lossy promotions are checked per value), decimals may widen
-their precision, logical types must mean the same. Mismatches raise `AvroResolutionException`.
-
-**Schema cache** (`AvroReadCache`, `AvroReadOptions.Cache`): readers of many files with one schema (Iceberg manifests)
-share the parsed writer schema, the projection, the Arrow schema and the resolution plan.
-
-**Writing** (`AvroWriter`, `AvroWriteOptions`): Arrow batches to an object container file (a path, a stream or an
-`IBufferWriter<byte>`), with a codec
-(`NoCompression`, `DeflateCompression`, `SnappyCompression`, `ZstandardCompression`), a block size and extra header
-metadata. By default the Avro schema is mapped from the Arrow schema; with `WriterSchema` the file is written as
-exactly the given Avro schema (record names, defaults, field ids, encodings).
-
-**Typed rows** (`AvroReader<T>` of a path, a stream or memory; `AvroReader.ReadList<T>` / `ReadListAsync<T>`;
-`AvroWriter<T>`, `AvroWriter.WriteRows<T>` / `WriteRowsAsync<T>`): as the other formats' typed API: members mapped by
-name (ignoring case when none matches exactly) over the file's columns (as a reader schema resolves them), only those
-decoded; the `where` predicate translated by Samidare and evaluated by the reader as it decodes (the rest on the rows);
-a file's rows read once (it is read front to back). Rows written in batches of 16 Ki rows as `ArrowRowBuilder<T>` lays
-them out, a given `WriterSchema` matched by name or field id; a failed write to a path deletes the file.
-
-**Datasets** (`AvroDataset`, `AvroDatasetOptions`, `AvroDatasetFile`, `AvroDatasetReader`, `AvroDatasetReader<T>`):
-files named, directories, globs or files given, on the local file system or a store, read as one table as the other
-formats' datasets read theirs (the first file's columns, every file's united, or given; Hive partitions; the file path
-and file row index columns; lossless widenings; defaults of missing columns). Each file is read front to back in
-units of whole blocks, decompressed and decoded side by side. Files' columns match the dataset's by name, ignoring
-case, or by Iceberg field id (`FieldMatching`; files without ids through a `NameMapping`). `AvroDatasetFile.Rows`
-selects a file's rows by number: the others are passed over without being decoded, and blocks holding none of them are
-not decompressed. Typed rows: `AvroDataset.OpenReader<T>`, `ReadList<T>`.
-
-**Dataset writing** (`AvroDatasetWriter`, `AvroDatasetWriter<T>`, `AvroDatasetWriteOptions`): batches or rows of `T`
-as a dataset of `.avro` files under a path (Hive partitions, files cut by rows and size, published whole, files there
-already refused, kept or replaced), each file written with `Writer`'s options.
-
-**Schema API** (`AvroSchema` and subclasses, `AvroField`): `AvroSchema.Parse`, `ToJson`, and `ToArrowSchema` (the Arrow
-schema a schema reads as, and the one a `WriterSchema` accepts). Attributes the package does not interpret are kept in
-`Properties` and written back; Iceberg's ids and `adjust-to-utc` have typed accessors. Schemas are built in code with
-factory methods, validated as they are built:
-
-```csharp
-AvroRecordSchema dataFile = AvroSchema.Record("r2",
-[
-    AvroField.Required("file_path", AvroSchema.String, fieldId: 100),
-    AvroField.Required("record_count", AvroSchema.Long, fieldId: 103),
-    AvroField.Optional("column_sizes",
-        AvroSchema.ArrayMap("k117_v118", AvroSchema.Int, AvroSchema.Long, keyId: 117, valueId: 118), fieldId: 108),
-    AvroField.Optional("created", AvroSchema.TimestampMicros(adjustToUtc: true), fieldId: 200),
-]);
-
-await using var reader = await AvroReader.OpenAsync(path, new()
-{
-    ReaderSchema = dataFile,
-    FieldMatching = AvroFieldMatching.ByFieldId,
-    Cache = cache,
-});
-```
-
-**Field ids**: a schema's `field-id`, `element-id`, `key-id` and `value-id` appear in the Arrow schema as
-`PARQUET:field_id` field metadata (`ArrowFieldIds` in Sazanami), and Arrow field ids are written back as Avro ids.
-Sazanami's `ArrowRows` reads the batches row by row, by name or by field id.
+Object container files read as record batches (from a path, a stream or memory; projection, row limit, blocks decoded
+side by side, row filters), read as another schema (Avro schema resolution, fields matched by name or Iceberg field
+id), written from record batches (codecs, the Arrow schema mapped or a given Avro schema written exactly), as rows of a
+type, and as datasets of files; the schema model is public (parsed, built in code, written as JSON). See
+[Avro/README.md](Avro/README.md), and its folder's README.
 
 ## Excel
 
@@ -569,27 +506,8 @@ streaming. See [Excel/README.md](Excel/README.md), and its folders' READMEs.
 | :--- | :--- |
 | `IO/BufferWriterStream.cs` | A write-only stream into an `IBufferWriter<byte>` (the writers' buffer-writer outputs), a `PipeWriter` flushed every mebibyte and on `Flush`; `PipeFlush`, a pipe's flush checked (a stopped reader is an `IOException`). |
 | `CompressionType.cs` | Codec objects shared by formats. Which format accepts which codec is a compile-time fact: marker interfaces (`IAvroCompression`, with an `internal` member so only this package implements it). |
-| `Avro/AvroSchema.cs` | The schema model (`AvroSchema` and subclasses, `AvroField`, `AvroType`, `AvroLogicalKind`; internal constructors) and the parser: named types and namespaces, recursion, logical types (an invalid or unknown one falls back to the base type and stays in `Properties`), Spark's `spark.sql.catalyst.type` intervals, the `kaminari.timezone` attribute, every other attribute kept in `Properties`. Attributes on a named-type reference or a `{"type": {…}}` wrapper have no node of their own and are dropped. |
-| `Avro/AvroSchema.Construction.cs` | Factory methods (`AvroSchema.Record`, `Array`, `ArrayMap`, `Map`, `Union`, `Nullable`, `TimestampMicros`, `DecimalFixed`, `UuidFixed`, …; `AvroField.Required`, `Optional`). Every node is validated as built (names, logical types, unions, defaults); a built schema parses back to the same model; built schemas are not recursive. |
-| `Avro/AvroDefaults.cs` | A field's JSON `default` encoded as Avro binary for its type: validates defaults, fills missing fields on read, writes them on write. |
-| `Avro/AvroSchemaJsonWriter.cs` | Schema to JSON: named types written once, then by full name; two different types of one name are refused. |
-| `Avro/AvroBinary.cs` | `AvroSpanReader` (bounds-checked, SWAR varint fast path) and `AvroBufferWriter` (native buffer, SWAR varint encoding). `AvroFormatException` for malformed input. |
-| `Avro/AvroCodecs.cs` | Block codecs: null, deflate, snappy (with CRC32), zstandard; bzip2 and xz are refused by name. |
-| `Avro/AvroReadSchema.cs` | Avro → Arrow type mapping and union shapes. |
-| `Avro/AvroDecoders.cs` | Decoders compiled once per schema, appending to native builders; skippers for projected-away values; fast paths for arrays of long, int, float and double. |
-| `Avro/AvroResolution.cs` | Schema resolution: `AvroResolver` turns (writer, reader) into an immutable plan (`ResolvedNode` tree; every schema check happens at open), compiled for each decoder set; identity subtrees use the reader's own decoders. Decoders for promotions, defaults, enum remaps and unions; `AvroResolutionException`. |
-| `Avro/AvroReader.cs` | Container reader: header, block loop, batching, projection, row limit, parallel decoding, reader schema, row filter and row index (on delivery); options chosen once the header is read (typed readers). |
-| `Avro/AvroReaderOfT.cs`, `Avro/AvroWriterOfT.cs` | Typed rows over `AvroReader` (`TypedRows` plans the columns and the pushed predicate) and `AvroWriter` (`RowBatcher`). |
-| `Avro/AvroBlockDecoder.cs` | One decoding context (builders, row decoder, record skipper, codec, decompression buffer) per thread; decodes runs of records; with no column decoded, counts them. |
-| `Avro/AvroBlocks.cs` | A file's header read at offsets (`AvroFileHead`); its blocks found front to back in units of whole blocks (`AvroBlockUnits`), each unit's first record numbered. |
-| `Avro/AvroUnitDecoding.cs` | A unit decoded: records outside the rows kept passed over (blocks holding none not decompressed), rows numbered, the row filter applied. |
-| `Avro/Datasets/` | `AvroDataset` (files, columns, partitions), `AvroDatasetReader` (the window over files' units; a plan per writer schema, file filter and exclusion), `AvroDatasetReader<T>`, `AvroFileFormat` and `AvroDatasetWriter` (+`<T>`) for dataset writes. |
+| `Avro/` | Avro: object container files read and written, reader and given writer schemas, the schema model, typed rows, datasets. See [Avro/README.md](Avro/README.md). |
 | `Datasets/FieldIdNames.cs` | A file's Arrow schema renamed to a dataset's names by field id (a name mapping for files without ids), as Parquet's field-id projection renames schema elements. |
-| `Avro/AvroReadCache.cs` | `AvroReadCache`: the immutable result of opening a schema (`PreparedRead`), keyed by the writer-schema bytes, the reader schema's content, the matching and the projection; thread-safe, least recently used dropped. |
-| `Avro/AvroWriteSchema.cs` | Arrow → Avro mapping and encoder compilation; `SameEncoding` (per-batch type check). |
-| `Avro/AvroGivenSchema.cs` | Encoders for a given writer schema: fields matched to columns by name or id, defaults for missing fields, the reading rules in reverse, `[T, "null"]` unions, fixed decimals, enums, array-encoded maps. |
-| `Avro/AvroEncoders.cs` | Encoders over pinned Arrow buffers; `EncodeRange` loops for list items. |
-| `Avro/AvroWriter.cs` | Container writer: blocks by size, header with the first block, failure handling. |
 | `Json/` | JSON: reading, writing, typed rows, datasets. See [Json/README.md](Json/README.md). |
 | `IO/RowFilter.cs` | A file reader's row filter (lowered by the query compiler): the columns decoded (the selected ones and those it reads) and its program; evaluated on each decoded batch and compacted with `ArrowFilter` (JSON), or by a reader that decodes the columns it reads first (CSV). |
 | `Csv/` | CSV: reading, writing, typed rows, datasets. See [Csv/README.md](Csv/README.md). |
@@ -685,66 +603,14 @@ In Polars.NET (the engine integration):
 | `Polars.NET.Core/Arrow/PolarsArrowCompat.cs` | Rewrites Arrow types the engine cannot import: Decimal256 is refused with the column name; a month-day-nano interval becomes `struct{months, days, nanoseconds: Duration(ns)}`. |
 | `api/Polars.CSharp/IO/Avro/*.cs`, `api/Polars.FSharp/IO/Avro.fs` | Public API (F# names the parallel switch `paralleling`; `parallel` is reserved in F#). |
 
-## Data flow
-
-**Read.** `AvroReader.Open` reads the header (magic, metadata, sync marker), parses the schema (or takes it from the
-cache), builds the projection and the resolution plan, and compiles the decoders over a root `NativeStructBuilder`.
-Each block is read whole into a native buffer, its sync marker checked, decompressed and decoded row by row; batches
-do not follow block bounds. `ExportBatch` detaches the builders' buffers into a batch, so nothing is copied after
-decoding. A block whose records leave bytes over is an error.
-
-**Parallel read** (`MaxDegreeOfParallelism > 1`): the reading thread copies whole raw blocks into per-chunk buffers,
-grouping consecutive blocks up to `BatchSize` rows; each chunk is decoded on the thread pool by a pooled worker with
-its own builders, decoders and codec state; batches are returned in file order and hold at most `BatchSize` rows.
-
-**Write.** The encoders are compiled from the Arrow schema (default mapping) or from the Arrow schema and the given
-writer schema. `Write(batch)` checks the batch against the Arrow schema, binds the encoders (pinning buffers), encodes
-row by row into the block buffer and flushes a block whenever it reaches `BlockSize`. The header is written with the
-first block, or on completion of an empty file. A failed write marks the writer faulted, so disposing it does not
-complete a short file; the path overloads delete the partial file (Avro has no footer).
-
-## Type mapping
-
-Reading (Avro → Arrow):
-
-* Unions: `["null", T]` → nullable `T`; `[int, long]` → Int64; `[float, double]` → Float64 (each ± null); any other
-  union → struct of nullable `member0..n` (null branch → null struct); `["null"]` alone → Null.
-* `enum` → Dictionary(Int32, Utf8) with the symbols; `fixed` → FixedSizeBinary; `map` → Map(Utf8 key); an `array`
-  with `logicalType: map` over a two-field record (key `T` or `["null", T]`) → Map(key, value), a null key refused;
-  `null` → Null; `uuid` → Utf8 (or the fixed(16) bytes).
-* `decimal` → Decimal128 (≤ 38 digits) or Decimal256 (≤ 76), else raw bytes.
-* `duration` → Interval(MonthDayNano).
-* `timestamp-*` → Timestamp(unit, "UTC" or the `kaminari.timezone` attribute), without a zone when `adjust-to-utc` is
-  `false`; `local-timestamp-*` → Timestamp without a zone; `date`, `time-millis`, `time-micros` → Date32, Time32(ms),
-  Time64(us); Spark intervals → Duration(us) and Interval(YearMonth).
-* A non-record top-level schema → one column `value`.
-* Ids → `PARQUET:field_id` field metadata (on the field, the list item, the map key and value), only when present.
-* Recursive records are refused unless projected away; strings and map keys must be valid UTF-8.
-
-Writing (Arrow → Avro, default mapping): nullable field → `["null", T]`; narrow integers → `int`, UInt32 and UInt64 →
-`long` (UInt64 above Int64.MaxValue refused); Float16 → `float`; Decimal32..256 → `bytes` decimal; Utf8, LargeUtf8,
-Utf8View → `string`; dictionaries → their values; FixedSizeBinary → `fixed`; lists → `array`; Map with string keys →
-`map`, with other keys → an `array` of key/value records with `logicalType: map`; Struct → record named after the
-field in the parent's namespace; Date64 → `date` (midnight only); Time → `time-millis` or `time-micros` (sub-µs
-refused); zoned Timestamp → `timestamp-*` + `kaminari.timezone`; naive → `local-timestamp-*`; Duration → Spark
-day-time `long` (sub-µs refused); Interval → `duration` (negative or sub-ms refused) or Spark year-month `int`; Arrow
-field ids → Avro ids. Default record name `topLevelRecord`; field names are written as given.
-
-Resolution (reader schema) and given writer schemas follow the same rules in both directions: lossless widening
-(int → long, float → double, string ↔ bytes, decimal precision at an equal scale) is free; lossy conversions
-(long → float/double, int → float, double → float, long → int, sub-unit time rescaling, narrower decimals) are checked
-per value; different meanings are refused (an instant against a wall-clock time, where `timestamp-*` with
-`adjust-to-utc: false` counts as wall clock; a date against a timestamp; different logical types), while a plain
-value against a logical type is allowed. General unions are not written against a given schema.
-
 ## Testing
 
-* `tests/Seseragi.Files.Tests` (xUnit): read fixtures; write round trips; hand-built containers for encodings
-  reference writers do not produce (negative block counts, corrupt data, DuckDB-shaped maps); schema parsing,
-  construction and resolution; given writer schemas; the cache; parallel = sequential.
-* Fixtures: `TestData/avro/generate_fixtures.py` writes them with fastavro (the C# tests hard-code the values it
+* Avro (`tests/Seseragi.Files.Tests/Avro*Tests.cs`, xUnit): read fixtures; write round trips; hand-built containers
+  for encodings reference writers do not produce (negative block counts, corrupt data, DuckDB-shaped maps); schema
+  parsing, construction and resolution; given writer schemas; the cache; parallel = sequential; typed rows; datasets.
+  Fixtures: `TestData/avro/generate_fixtures.py` writes them with fastavro (the C# tests hard-code the values it
   writes). `TestData/avro/apache/` holds the Apache Avro sample files (`README.md` there).
-* Interop (opt-in): `SESERAGI_AVRO_PYTHON=<python with fastavro, cramjam, polars[, duckdb]> dotnet test
+* Avro interop (opt-in): `SESERAGI_AVRO_PYTHON=<python with fastavro, cramjam, polars[, duckdb]> dotnet test
   tests/Seseragi.Files.Tests --filter Category=Interop` checks our files with fastavro, Python Polars and DuckDB
   (`interop_check.py`).
 * Row view: `tests/Sazanami.Tests/ArrowRowsTests.cs`, and over Avro batches `AvroRowViewTests.cs`.
