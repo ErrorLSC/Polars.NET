@@ -51,6 +51,11 @@ public class OrcWriterStatisticsTests
         Assert.Equal(Encoding.UTF8.GetBytes(new string('a', 1019) + "b"), OrcStatisticsBuilder.UpperBound(Encoding.UTF8.GetBytes(last)));
         var (lastStats, _, _) = Statistics("long_string_max", Batch(("s", Strings([last, "a"]), true)));
         Assert.Equal(Encoding.UTF8.GetBytes(new string('a', 1019) + "b"), lastStats[1].StringUpper);
+        // No character of the kept prefix has a successor (all U+10FFFF, or bytes that are not UTF-8): the prefix and 0xFF.
+        byte[] tops = Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("\U0010FFFF", 275)));
+        Assert.Equal([.. tops.AsSpan(0, 1024), (byte)0xFF], OrcStatisticsBuilder.UpperBound(tops));
+        byte[] invalid = Enumerable.Repeat((byte)0xFF, 1100).ToArray();
+        Assert.Equal([.. invalid.AsSpan(0, 1024), (byte)0xFF], OrcStatisticsBuilder.UpperBound(invalid));
         // Short strings keep exact bounds.
         var (shortStats, _, _) = Statistics("short_strings", Batch(("s", Strings(["b", "", null, "é"]), true)));
         Assert.Equal(""u8.ToArray(), shortStats[1].StringMin);
