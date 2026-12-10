@@ -147,6 +147,30 @@ internal static class Masks
         return set;
     }
 
+    /// <summary>
+    /// Keeps the first <paramref name="most"/> set bits (the rows a row limit leaves) and clears the rest; returns how
+    /// many it keeps (fewer when fewer are set).
+    /// </summary>
+    public static int KeepFirst(Span<ulong> mask, int most)
+    {
+        int left = most;
+        for (int w = 0; w < mask.Length; w++)
+        {
+            int set = BitOperations.PopCount(mask[w]);
+            if (set <= left)
+            {
+                left -= set;
+                continue;
+            }
+            ulong word = mask[w];
+            for (int i = 0; i < left; i++) word &= word - 1; // the lowest set bits kept: the others cleared from below
+            mask[w] ^= word;
+            mask[(w + 1)..].Clear();
+            return most;
+        }
+        return most - left;
+    }
+
     /// <summary>Whether no bit is set.</summary>
     public static bool IsZero(ReadOnlySpan<ulong> mask) => mask.IndexOfAnyExcept(0UL) < 0;
 

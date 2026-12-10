@@ -23,6 +23,8 @@ between Arrow types or a size estimate of your own.
 | The bytes rows hold / the memory batches keep alive | `ArrowSizes.LogicalBytes` / `ArrowSizes.RetainedBytes` |
 | A row index column (Int64) | `RowNumbers` (`Range`, `Selected`, `Runs`, `Shifted`, `Shift`) |
 | The fields of a schema picked by name, in that order | `ArrowProjection.Select` |
+| A field below a struct column, down a path of names (a filter's argument) | `ArrowProjection.Below` |
+| A batch's first rows, without copying | `ArrowBatches.Head` |
 
 ## Results and ownership
 
