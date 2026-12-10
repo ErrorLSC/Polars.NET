@@ -24,7 +24,7 @@ a decoder or a record splitter of your own.
 | A timestamp of a unit split into whole seconds and the rest, seconds into days and the second of the day, a Date64 into days (all floored) | `IsoTemporal` (`FloorSeconds`, `FloorDays`, `DaysOfMillis`) |
 | Temporal values in the engine's CSV patterns | `TemporalPatterns` (inferred per column group, then parsed) |
 | A date / time format compiled once (a .NET format, or chrono's with '%') | `TemporalFormat` |
-| UTC offsets of a time zone at any instant | `TimeZoneOffsets` |
+| UTC offsets of a time zone at any instant; the instant a wall-clock time stands for | `TimeZoneOffsets` (`For`, `OffsetAt`, `TryUtcOf`) |
 | The kind of value a CSV field holds | `ValueInference` (the CSV reader's rules) / `TextValues` (CSV fields and Hive partition values) |
 | A glob over '/'-separated paths | `GlobPattern` |
 | Sizes in bytes as people write them (`512MiB`, `1.5GB`) | `ByteSizes` |
@@ -95,7 +95,8 @@ sequential reader reads it:
   with the invariant culture) or a chrono format (one holding '%'); a specifier that does not fit what is formatted is
   refused when compiling.
 * **`TimeZoneOffsets`** gives a zone's offset at any instant, to the second, from the system's time zone database, and
-  through `TimeZoneInfo` past it.
+  through `TimeZoneInfo` past it. `TryUtcOf` goes the other way, from a wall-clock time to its instant: a time the
+  clocks skip is refused, a time they show twice is read in standard time, as `TimeZoneInfo` reads it.
 
 ## Inferring values
 

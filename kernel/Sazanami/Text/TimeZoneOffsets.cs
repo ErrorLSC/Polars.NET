@@ -23,6 +23,9 @@ internal sealed class TimeZoneOffsets
     // Abbreviations (TZif files): from each transition on, before the first, and past the last (the footer's rule:
     // standard time, daylight time).
     private readonly string[] _names = [];
+    // Whether each transition's local time is daylight time (TZif isdst), and before the first.
+    private readonly bool[] _daylight = [];
+    private readonly bool _beforeDaylight;
     private readonly string? _beforeName, _standardName, _daylightName, _fixedName;
 
     private const long Year2000 = 946_684_800, Year2400 = 13_569_465_600, FourCenturies = 12_622_780_800;
@@ -34,8 +37,10 @@ internal sealed class TimeZoneOffsets
     }
 
     private TimeZoneOffsets(long[] transitions, int[] offsets, int before, TimeZoneInfo? info, string[] names, string beforeName,
-        string? standardName, string? daylightName)
+        string? standardName, string? daylightName, bool[] daylight, bool beforeDaylight)
     {
+        _daylight = daylight;
+        _beforeDaylight = beforeDaylight;
         _transitions = transitions;
         _offsets = offsets;
         _before = before;
@@ -92,6 +97,48 @@ internal sealed class TimeZoneOffsets
         if (utcSeconds >= Year2400) utcSeconds = Year2000 + (utcSeconds - Year2000) % FourCenturies;
         long ticks = Math.Max(utcSeconds, -62_135_596_800L) * TimeSpan.TicksPerSecond + DateTime.UnixEpoch.Ticks;
         return (int)_info.GetUtcOffset(new DateTime(ticks, DateTimeKind.Utc)).TotalSeconds;
+    }
+
+    /// <summary>
+    /// The instant (seconds since 1970-01-01T00:00:00Z) at which the zone's clocks show <paramref name="wallSeconds"/>
+    /// (a wall-clock time counted as seconds since 1970-01-01T00:00:00): false when the clocks skip it (a gap, as when
+    /// daylight time starts). A time the clocks show twice is read in standard time, as
+    /// <see cref="TimeZoneInfo.ConvertTimeToUtc(DateTime, TimeZoneInfo)"/> reads it (the later instant when both or
+    /// neither are). Offsets are looked up a day before and after: changes less than a day apart are not told apart.
+    /// </summary>
+    public bool TryUtcOf(long wallSeconds, out long utcSeconds)
+    {
+        utcSeconds = 0;
+        bool found = false;
+        foreach (long probe in (ReadOnlySpan<long>)[wallSeconds - 86_400, wallSeconds, wallSeconds + 86_400])
+        {
+            long candidate = wallSeconds - OffsetAt(probe);
+            if (OffsetAt(candidate) != wallSeconds - candidate || found && candidate == utcSeconds) continue;
+            if (found && Preferred(utcSeconds, candidate) == utcSeconds) continue;
+            utcSeconds = candidate;
+            found = true;
+        }
+        return found;
+
+        long Preferred(long a, long b) => IsDaylightAt(a) == IsDaylightAt(b) ? Math.Max(a, b) : IsDaylightAt(a) ? b : a;
+    }
+
+    // Whether the zone keeps daylight time at an instant (TZif isdst; TimeZoneInfo past the files).
+    private bool IsDaylightAt(long utcSeconds)
+    {
+        if (_transitions.Length > 0)
+        {
+            if (utcSeconds < _transitions[0]) return _beforeDaylight;
+            if (_info is null || utcSeconds < _transitions[^1])
+            {
+                int i = Array.BinarySearch(_transitions, utcSeconds);
+                return _daylight[i >= 0 ? i : ~i - 1];
+            }
+        }
+        if (_info is null) return false;
+        if (utcSeconds >= Year2400) utcSeconds = Year2000 + (utcSeconds - Year2000) % FourCenturies;
+        long ticks = Math.Max(utcSeconds, -62_135_596_800L) * TimeSpan.TicksPerSecond + DateTime.UnixEpoch.Ticks;
+        return _info.IsDaylightSavingTime(new DateTime(ticks, DateTimeKind.Utc));
     }
 
     private static TimeZoneOffsets? Load(string name)
@@ -157,14 +204,17 @@ internal sealed class TimeZoneOffsets
         // Each type's abbreviation: NUL-terminated text in the designations after the types.
         ReadOnlySpan<byte> designations = data.Slice(times * 9 + types * 6, chars);
         var typeNames = new string[types];
+        var typeDaylight = new bool[types];
         for (int t = 0; t < types; t++)
         {
             int at = Math.Min(data[times * 9 + t * 6 + 5], designations.Length);
             ReadOnlySpan<byte> text = designations[at..];
             int end = text.IndexOf((byte)0);
             typeNames[t] = System.Text.Encoding.ASCII.GetString(end < 0 ? text : text[..end]);
+            typeDaylight[t] = data[times * 9 + t * 6 + 4] != 0;
         }
         var names = new string[times];
+        var daylight = new bool[times];
         for (int i = 0; i < times; i++)
         {
             transitions[i] = BinaryPrimitives.ReadInt64BigEndian(data.Slice(i * 8, 8));
@@ -172,14 +222,15 @@ internal sealed class TimeZoneOffsets
             if (type >= types) return null;
             offsets[i] = typeOffsets[type];
             names[i] = typeNames[type];
+            daylight[i] = typeDaylight[type];
         }
         // Before the first transition: local time type 0 (local mean time, in practice).
         int before = typeOffsets[0];
         // The footer (\n POSIX TZ rule \n): the abbreviations past the last transition.
         int footer = times * 9 + types * 6 + chars + leaps * 12 + isStd + isUt;
-        (string? standard, string? daylight) = footer < data.Length ? FooterNames(data[footer..]) : (null, null);
-        if (times == 0) return new TimeZoneOffsets([long.MaxValue], [before], before, info, [typeNames[0]], typeNames[0], standard ?? typeNames[0], daylight);
-        return new TimeZoneOffsets(transitions, offsets, before, info, names, typeNames[0], standard ?? names[^1], daylight);
+        (string? standard, string? daylightName) = footer < data.Length ? FooterNames(data[footer..]) : (null, null);
+        if (times == 0) return new TimeZoneOffsets([long.MaxValue], [before], before, info, [typeNames[0]], typeNames[0], standard ?? typeNames[0], daylightName, [typeDaylight[0]], typeDaylight[0]);
+        return new TimeZoneOffsets(transitions, offsets, before, info, names, typeNames[0], standard ?? names[^1], daylightName, daylight, typeDaylight[0]);
 
         // "\nEST5EDT,M3.2.0,M11.1.0\n" → (EST, EDT); "\n<+11>-11\n" → (+11, null).
         static (string?, string?) FooterNames(ReadOnlySpan<byte> footer)
