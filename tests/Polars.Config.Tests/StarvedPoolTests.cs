@@ -52,6 +52,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "database read (prefetched batches)", "ordered maps, stopped early",
         "iceberg compaction, groups side by side", "delta optimize, bins side by side",
         "excel writer", "excel reader", "excel reader, stream that cannot seek",
+        "excel reader, ods", "excel reader, xls", "excel workbook sheets, ods", "excel workbook sheets, xls",
         "parquet writer, Bloom filters and order checked", "parquet writer, encrypted",
         "parquet dataset rows counted", "parquet dataset rows counted, filtered", "parquet dataset typed rows, filtered",
     ];
@@ -322,6 +323,8 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
 
     private string At(string name) => Path.Combine(_dir, name);
 
+    private static string ExcelFixture(string name) => Path.Combine(AppContext.BaseDirectory, "TestData", "excel", name);
+
     /// <summary>An ORC file of 25 stripes (ORC Java's, kept in the Files tests' data).</summary>
     private static string OrcFixture => Path.Combine(AppContext.BaseDirectory, "TestData", "orc", "TestOrcFile.testMemoryManagementV11.orc");
 
@@ -530,6 +533,19 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 // Copied into native memory first (NativeCopy), then read at offsets.
                 Written("r.xlsx", path => ExcelWriter.Write(path, ExcelBatch().Schema, [ExcelBatch()]));
                 return () => { using var reader = ExcelReader.Open(new ForwardOnly(File.OpenRead(At("r.xlsx")))); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "excel reader, ods":
+                return () => { using var reader = ExcelReader.Open(ExcelFixture("types_openpyxl.ods")); Assert.True(Count(reader.ReadBatches()) > 0); };
+            case "excel reader, xls":
+                return () => { using var reader = ExcelReader.Open(ExcelFixture("types_openpyxl.xls")); Assert.True(Count(reader.ReadBatches()) > 0); };
+            case "excel workbook sheets, ods":
+            case "excel workbook sheets, xls":
+                return () =>
+                {
+                    using var workbook = ExcelWorkbook.Open(ExcelFixture(call.EndsWith("ods", StringComparison.Ordinal) ? "workbook_xlsxwriter.ods" : "workbook_xlsxwriter.xls"));
+                    Assert.True(workbook.Sheets.Count > 1);
+                    using var reader = workbook.OpenSheet();
+                    Assert.True(Count(reader.ReadBatches()) > 0);
+                };
             case "csv writer":
                 return () => { using var writer = CsvWriter<Row>.Create(At("w.csv")); writer.WriteRows(Make(Rows)); writer.Complete(); };
             case "json writer":
