@@ -3,7 +3,6 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
-using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Network;
 using Kaminari.Sazanami.Rows;
@@ -557,28 +556,6 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     /// must use <see cref="ReadBatches"/> instead.
     /// </summary>
     public Apache.Arrow.Ipc.IArrowArrayStream ReadArrowStream() => new OwningBatchStream(Schema, ReadBatches());
-
-    internal sealed class OwningBatchStream(Apache.Arrow.Schema schema, IEnumerable<RecordBatch> batches) : Apache.Arrow.Ipc.IArrowArrayStream
-    {
-        private readonly IEnumerator<RecordBatch> _batches = batches.GetEnumerator();
-        private RecordBatch? _current;
-
-        public Apache.Arrow.Schema Schema => schema;
-
-        public ValueTask<RecordBatch?> ReadNextRecordBatchAsync(CancellationToken cancellationToken = default)
-        {
-            _current?.Dispose();
-            _current = _batches.MoveNext() ? _batches.Current : null;
-            return ValueTask.FromResult(_current);
-        }
-
-        public void Dispose()
-        {
-            _current?.Dispose();
-            _current = null;
-            _batches.Dispose();
-        }
-    }
 
     /// <inheritdoc cref="ReadBatches"/>
     public async IAsyncEnumerable<RecordBatch> ReadBatchesAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)

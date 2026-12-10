@@ -211,7 +211,7 @@ public sealed class AvroDataset : IDisposable, IAsyncDisposable
         var versions = new FileVersions(files.Length);
         useAsync |= DatasetLimits.Remote(store); // blocking work items only over reads that complete where they are made
         Schema schema;
-        if (options.Schema is { } declared) schema = Nullable(declared); // no file read
+        if (options.Schema is { } declared) schema = DatasetFiles.Nullable(declared); // no file read
         else if (options.SchemaMode == DatasetSchemaMode.UnionByName)
         {
             var schemas = new Schema[files.Length];
@@ -219,15 +219,11 @@ public sealed class AvroDataset : IDisposable, IAsyncDisposable
                 async (i, token) => schemas[i] = await FileSchemaAsync(store, files[i], versions, i, options.Cache, useAsync, token).ConfigureAwait(false), useAsync, ct).ConfigureAwait(false);
             schema = DatasetFiles.Union([.. files.Select((f, i) => (f.Path, schemas[i]))], options, message => new AvroFormatException(message));
         }
-        else schema = Nullable(await FileSchemaAsync(store, files[0], versions, 0, options.Cache, useAsync, ct).ConfigureAwait(false));
-        if (schema.FieldsList.GroupBy(f => f.Name, StringComparer.Ordinal).FirstOrDefault(g => g.Count() > 1) is { } twice)
-            throw new AvroFormatException($"{files[0].Path}: column '{twice.Key}' appears {twice.Count()} times: a dataset's columns have names of their own.");
+        else schema = DatasetFiles.Nullable(await FileSchemaAsync(store, files[0], versions, 0, options.Cache, useAsync, ct).ConfigureAwait(false));
+        DatasetFiles.CheckUnique(schema, files[0].Path, message => new AvroFormatException(message));
         Partitions? partitions = DatasetFiles.PartitionsOf(files, options, hiveStart, schema);
         DatasetShape.CheckDefaults(options, partitions, schema, files);
         return new AvroDataset(store, options, files, versions, schema, partitions);
-
-        static Schema Nullable(Schema schema) =>
-            new([.. schema.FieldsList.Select(f => f.IsNullable ? f : new Field(f.Name, f.DataType, nullable: true, f.Metadata))], schema.Metadata);
     }
 
     /// <summary>A file's columns as its writer schema gives them (Arrow fields, ids kept), from its header.</summary>

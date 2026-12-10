@@ -179,6 +179,20 @@ internal static class DatasetFiles
         $"{path}: the file's {(level.Length == 0 ? "columns" : $"fields of '{level}'")} '{first}' and '{second}' both match the dataset's '{target}' ignoring case "
         + "(CaseInsensitiveNames): rename one of them, or read the files with exact names.";
 
+    /// <summary>A file's columns as a dataset's: every one nullable (the dataset's files may declare them differently).</summary>
+    internal static Schema Nullable(Schema schema) =>
+        new([.. schema.FieldsList.Select(f => f.IsNullable ? f : new Field(f.Name, f.DataType, nullable: true, f.Metadata))], schema.Metadata);
+
+    /// <summary>
+    /// Refuses columns sharing a name (a dataset's columns have names of their own), naming the file they come from and
+    /// <paramref name="hint"/> when given.
+    /// </summary>
+    internal static void CheckUnique(Schema columns, string path, Func<string, Exception> error, string? hint = null)
+    {
+        if (columns.FieldsList.GroupBy(f => f.Name, StringComparer.Ordinal).FirstOrDefault(g => g.Count() > 1) is { } twice)
+            throw error($"{path}: column '{twice.Key}' appears {twice.Count()} times: a dataset's columns have names of their own{(hint is null ? "" : $" ({hint})")}.");
+    }
+
     /// <summary>
     /// Checks, ignoring case, the columns of a dataset that opens (<see cref="DatasetOptions.CaseInsensitiveNames"/>):
     /// none at one level may differ from another in case alone (the files could not be matched to them).

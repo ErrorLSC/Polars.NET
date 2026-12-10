@@ -349,7 +349,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
     }
 
     /// <summary>Reads the batches as an Arrow stream (each batch disposed when the next is read).</summary>
-    public Apache.Arrow.Ipc.IArrowArrayStream ReadArrowStream() => new ParquetReader.OwningBatchStream(Schema, ReadBatches());
+    public Apache.Arrow.Ipc.IArrowArrayStream ReadArrowStream() => new OwningBatchStream(Schema, ReadBatches());
 
     /// <summary>
     /// The number of rows <see cref="ReadBatches"/> delivers. Without a filter over the files' columns (one over

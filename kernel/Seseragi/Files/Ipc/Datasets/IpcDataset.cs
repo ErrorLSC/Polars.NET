@@ -209,7 +209,7 @@ public sealed class IpcDataset : IDisposable, IAsyncDisposable
     {
         var kept = new KeptFooters(files.Length);
         Schema schema;
-        if (options.Schema is { } declared) schema = Nullable(declared); // no file read
+        if (options.Schema is { } declared) schema = DatasetFiles.Nullable(declared); // no file read
         else if (options.SchemaMode == DatasetSchemaMode.UnionByName)
         {
             bool fanOutAsync = useAsync || DatasetLimits.Remote(store); // blocking work items only over reads that complete where they are made
@@ -225,17 +225,12 @@ public sealed class IpcDataset : IDisposable, IAsyncDisposable
         else
         {
             await using IpcFile first = await OpenFileAsync(store, files[0], kept, 0, map: true, useAsync, ct, options.FooterCache).ConfigureAwait(false);
-            schema = Nullable(first.Schema);
+            schema = DatasetFiles.Nullable(first.Schema);
         }
-        if (schema.FieldsList.GroupBy(f => f.Name, StringComparer.Ordinal).FirstOrDefault(g => g.Count() > 1) is { } twice)
-            throw new IpcFormatException($"{files[0].Path}: column '{twice.Key}' appears {twice.Count()} times: a dataset's columns have names of their own "
-                + "(read the file with IpcFile instead).");
+        DatasetFiles.CheckUnique(schema, files[0].Path, message => new IpcFormatException(message), "read the file with IpcFile instead");
         Partitions? partitions = DatasetFiles.PartitionsOf(files, options, hiveStart, schema);
         DatasetShape.CheckDefaults(options, partitions, schema, files);
         return new IpcDataset(store, options, files, kept, schema, partitions);
-
-        static Schema Nullable(Schema schema) =>
-            new([.. schema.FieldsList.Select(f => f.IsNullable ? f : new Field(f.Name, f.DataType, nullable: true, f.Metadata))], schema.Metadata);
     }
 
     /// <summary>

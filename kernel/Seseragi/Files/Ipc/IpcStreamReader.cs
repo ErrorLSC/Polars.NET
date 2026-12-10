@@ -162,7 +162,7 @@ public sealed class IpcStreamReader : IDisposable, IAsyncDisposable
     }
 
     /// <summary>The remaining batches as an Arrow stream that owns them (each disposed when the next is read).</summary>
-    public Apache.Arrow.Ipc.IArrowArrayStream ReadArrowStream() => new IpcReader.OwningBatchStream(Schema, ReadBatches());
+    public Apache.Arrow.Ipc.IArrowArrayStream ReadArrowStream() => new IO.OwningBatchStream(Schema, ReadBatches());
 
     private async ValueTask<RecordBatch?> ReadNextCoreAsync(bool useAsync, CancellationToken ct)
     {

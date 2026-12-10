@@ -250,4 +250,22 @@ public sealed class AvroDatasetTests : IDisposable
         Assert.Contains("sync marker", error.Message);
         Assert.True(read.Count >= 10);
     }
+
+    /// <summary>
+    /// A dataset's columns have names of their own: a first file with two columns of one name (an Arrow IPC file can hold
+    /// them, an Avro file cannot) is refused naming the file and the column (one check the formats share); every column
+    /// of a dataset is nullable.
+    /// </summary>
+    [Fact]
+    public void Columns_sharing_a_name_are_refused_and_every_column_is_nullable()
+    {
+        string ipc = Path.Combine(_root, "twice.arrow");
+        var twice = new Schema([new Field("id", Int64Type.Default, false), new Field("id", Int64Type.Default, false)], null);
+        using (var batch = new RecordBatch(twice, [Fixed(Int64Type.Default, [(long?)1]), Fixed(Int64Type.Default, [(long?)2])], 1))
+            Kaminari.Seseragi.Files.Ipc.IpcWriter.Write(ipc, twice, [batch]);
+        Assert.Contains($"{ipc}: column 'id' appears 2 times: a dataset's columns have names of their own (read the file with IpcFile instead).",
+            Assert.Throws<Kaminari.Seseragi.Files.Ipc.IpcFormatException>(() => Kaminari.Seseragi.Files.Ipc.IpcDataset.Open(ipc)).Message);
+        using AvroDataset dataset = AvroDataset.Open(Write("a.avro", Numbers(0, 3)));
+        Assert.All(dataset.Schema.FieldsList, f => Assert.True(f.IsNullable));
+    }
 }

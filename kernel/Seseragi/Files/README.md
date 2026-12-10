@@ -513,6 +513,7 @@ streaming. See [Excel/README.md](Excel/README.md), and its folders' READMEs.
 | `Csv/` | CSV: reading, writing, typed rows, datasets. See [Csv/README.md](Csv/README.md). |
 | `IO/LineSkip.cs`, `IO/RandomAccessSlice.cs` | Raw lines passed over at the start of a text input (memory, ranged sources, streams; a CRLF split between chunks), and a source read from an offset (local sources stay local: memory sliced, mapping shifted). |
 | `Excel/` | Excel: workbooks (xlsx, xlsb, xls, ods) read, xlsx written. See [Excel/README.md](Excel/README.md). |
+| `IO/OwningBatchStream.cs` | A reader's batches as an Arrow stream that owns them (the `ReadArrowStream` of the IPC, Parquet, ORC and Avro readers): each batch disposed when the next is read or the stream is. |
 | `IO/RandomAccessSource.cs`, `IO/NativeCopy.cs` | A seekable stream read at offsets by several readers (`RandomAccessSource`: a file handle, bytes in memory, or any stream under a gate) and a read-only stream over a range of a source (`RandomAccessStream`); a stream that cannot seek copied into native memory (`NativeCopy`). |
 | `Ipc/` | Arrow IPC: files and stream-format data read, streams read forward, writing, typed rows, datasets. See [Ipc/README.md](Ipc/README.md). |
 | `Datasets/` | What datasets of every format share (see the structure above): `DatasetOptions`, `DatasetFiles`, `Partitions`, `DatasetShape`, `KeptFooters`, `DatasetLimits`. |

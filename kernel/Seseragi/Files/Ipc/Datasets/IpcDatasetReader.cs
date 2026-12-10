@@ -105,7 +105,7 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable
     public IAsyncEnumerable<RecordBatch> ReadBatchesAsync(CancellationToken cancellationToken = default) => ReadCoreAsync(useAsync: true, cancellationToken);
 
     /// <summary>Reads the batches as an Arrow stream (each batch disposed when the next is read).</summary>
-    public Apache.Arrow.Ipc.IArrowArrayStream ReadArrowStream() => new IpcReader.OwningBatchStream(Schema, ReadBatches());
+    public Apache.Arrow.Ipc.IArrowArrayStream ReadArrowStream() => new IO.OwningBatchStream(Schema, ReadBatches());
 
     /// <summary>Nothing is held between reads.</summary>
     public void Dispose() { }
