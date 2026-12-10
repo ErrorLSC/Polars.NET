@@ -743,7 +743,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
     private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
     {
         var state = new Delivery(this, _options.MaxRows ?? long.MaxValue, _options.RowIndexOffset);
-        using OrderedWindow<CsvUnit> window = Window(useAsync, ct);
+        await using OrderedWindow<CsvUnit> window = Window(useAsync, ct); // asynchronously: the units ahead awaited, not waited for
         for (int i = 0; state.Rows < state.Max && Has(window, i); i++)
         {
             CsvUnit unit = useAsync ? await window.TakeAsync(i).ConfigureAwait(false) : window.Take(i);

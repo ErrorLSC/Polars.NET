@@ -187,7 +187,7 @@ public sealed class IpcReader : IDisposable
         long left = _options.MaxRows ?? long.MaxValue, next = 0;
         if (left == 0) yield break;
         await ReadDictionariesAsync(true, cancellationToken).ConfigureAwait(false);
-        using OrderedWindow<IpcDecoded> window = Window(true, cancellationToken);
+        await using OrderedWindow<IpcDecoded> window = Window(true, cancellationToken); // the batches ahead awaited, not waited for
         try
         {
             for (int i = 0; left > 0 && await Ahead(window, i, true, cancellationToken).ConfigureAwait(false); i++)

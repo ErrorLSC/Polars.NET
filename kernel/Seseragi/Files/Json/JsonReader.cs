@@ -367,7 +367,7 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
     private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
     {
         long max = _options.MaxRows ?? long.MaxValue, rows = 0, records = 0, lines = 0;
-        using OrderedWindow<JsonUnit> window = Window(useAsync, ct);
+        await using OrderedWindow<JsonUnit> window = Window(useAsync, ct); // asynchronously: the units ahead awaited, not waited for
         for (int i = 0; rows < max && Has(window, i); i++)
         {
             JsonUnit unit = useAsync ? await window.TakeAsync(i).ConfigureAwait(false) : window.Take(i);
