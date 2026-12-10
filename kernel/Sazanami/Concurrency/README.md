@@ -139,7 +139,8 @@ first belongs in a `WorkGroup` (Parquet and ORC page compression).
   * the window opens gradually (1, 2, 4, … items), so a consumer that stops early pays little;
   * `Grow` adds items found while reading;
   * blocking mode (`Take`) runs the items as `WorkGroup` work, asynchronous mode (`TakeAsync`) as pool tasks;
-  * results never taken are disposed with the window.
+  * results never taken are disposed with the window: an asynchronous consumer disposes it with `DisposeAsync`
+    (`await using`), which awaits the cancelled items instead of holding its thread.
 * **`OrderedUnits<TGroup, TResult>`** does the same across groups of units (a dataset's files and their row groups or
   batches):
   * groups are planned ahead and join in order;

@@ -18,7 +18,8 @@ comparison of your own.
 | The prefix each string shares with the one before it; whether neighbours are in order | `AdjacentBytes` (`Prefixes`, `Order`, `CommonPrefix`, `Compare`) |
 | A short byte string copied without a call per value | `ShortCopy.Copy` (up to `MaxInline` bytes inline) |
 | An offset added to every int; the largest int read as unsigned; the n-th zero byte | `VectorKernels` (`AddInPlace`, `MaxUnsigned`, `IndexOfNthZero`) |
-| 10^n as `long` (n ≤ 18) or `Int128` (n ≤ 38) | `PowersOfTen` (`Longs`, `Int128s`) |
+| 10^n as `long` (n ≤ 18), `Int128` (n ≤ 38) or 256 bits (n ≤ 76) | `PowersOfTen` (`Longs`, `Int128s`, `Int256s`) |
+| A big-endian two's complement decimal as Decimal256's 256 bits, checked against a precision | `Int256Math` (`TryFromBigEndian`, `FitsDigits`, `Negate`) |
 
 Row masks of 64-bit words and their algebra (`And`, `Or`, `Not`, `Count`) are `Filters.Masks`.
 
@@ -44,3 +45,10 @@ Row masks of 64-bit words and their algebra (`And`, `Or`, `Not`, `Count`) are `F
   string. A column's values are given as data and `offsets` (one more than the values, rising, within the data);
   `ValidOffsets` checks them without throwing. `Order` sets bits (it never clears them): in `bad` for a value that
   sorts before the one above it (after it when descending), in `tie` for an equal one.
+
+## Wide integers
+
+* **`Int256Math`** reads a big-endian two's complement value of any length (Parquet's and Avro's decimals) into
+  `Int256Bits`, Decimal256's 256 bits as little-endian words; bytes beyond the last 32 must be sign extension.
+  `FitsDigits` compares the magnitude with `PowersOfTen.Int256s` (the most negative value reads as 2^255, beyond every
+  precision); nothing is allocated per value.

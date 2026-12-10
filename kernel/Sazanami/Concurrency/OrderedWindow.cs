@@ -20,7 +20,7 @@ namespace Kaminari.Sazanami.Concurrency;
 /// (<see cref="Grow"/> per item) costs nothing per item.
 /// </para>
 /// </remarks>
-internal sealed class OrderedWindow<T> : IDisposable where T : class, IDisposable
+internal sealed class OrderedWindow<T> : IDisposable, IAsyncDisposable where T : class, IDisposable
 {
     private readonly Func<int, CancellationToken, ValueTask<T>> _start;
     private readonly Func<int, long> _size;
@@ -150,7 +150,11 @@ internal sealed class OrderedWindow<T> : IDisposable where T : class, IDisposabl
         _open = Math.Min(_window, 2 * _open);
     }
 
-    /// <summary>Cancels the items not taken (blocking: those no one started never run), waits for them and disposes their results.</summary>
+    /// <summary>
+    /// Cancels the items not taken (blocking: those no one started never run), waits for them and disposes their results.
+    /// An asynchronous window's items are waited for blocking here: an asynchronous consumer disposes it with
+    /// <see cref="DisposeAsync"/>.
+    /// </summary>
     public void Dispose()
     {
         if (_disposed) return;
@@ -170,6 +174,29 @@ internal sealed class OrderedWindow<T> : IDisposable where T : class, IDisposabl
         }
         Array.Clear(_tasks);
         Array.Clear(_work);
+        _cancel.Dispose();
+    }
+
+    /// <summary>
+    /// As <see cref="Dispose"/>, an asynchronous window's items awaited (the consumer's thread is not held while a
+    /// cancelled item ends); a blocking window is disposed at once, on this thread.
+    /// </summary>
+    public async ValueTask DisposeAsync()
+    {
+        if (!_async || _disposed)
+        {
+            Dispose();
+            return;
+        }
+        _disposed = true;
+        _cancel.Cancel();
+        foreach (Task<T>? task in _tasks)
+        {
+            if (task is null) continue;
+            await ((Task)task).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (task.IsCompletedSuccessfully) task.Result.Dispose();
+        }
+        Array.Clear(_tasks);
         _cancel.Dispose();
     }
 }

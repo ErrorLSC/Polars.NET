@@ -76,6 +76,32 @@ public class OrderedWindowTests
         Assert.Throws<ObjectDisposedException>(() => blocking.Take(1));
     }
 
+    [Fact]
+    public async Task DisposeAsync_AwaitsTheItemsStarted_WithoutHoldingTheConsumersThread()
+    {
+        // An item started ahead that ends only when let go (it ignores the cancellation): the disposal's task waits for
+        // it, the call returns at once, and the item's result is disposed once it ends.
+        List<int> disposed = [];
+        var go = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int started = 0;
+        var window = new OrderedWindow<Result>(4, async (i, _) =>
+        {
+            Interlocked.Increment(ref started);
+            if (i > 0) await go.Task;
+            return new Result(i, disposed);
+        }, window: 4, size: _ => 1, budget: long.MaxValue, async: true, opened: true);
+        (await window.TakeAsync(0)).Dispose();
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref started) == 4, TimeSpan.FromSeconds(10)));
+        ValueTask disposing = window.DisposeAsync();
+        Assert.False(disposing.IsCompleted);
+        go.SetResult();
+        await disposing;
+        Assert.Equal([0, 1, 2, 3], disposed.Order());
+        await window.DisposeAsync(); // once is enough
+        var blocking = new OrderedWindow<Result>(2, (i, _) => ValueTask.FromResult(new Result(i, disposed)), 2, _ => 0, 0, async: false);
+        Assert.True(blocking.DisposeAsync().IsCompletedSuccessfully);
+    }
+
     /// <summary>A budget of one helper, taken: no helper of the pool can start.</summary>
     private static WorkBudget NoHelper()
     {

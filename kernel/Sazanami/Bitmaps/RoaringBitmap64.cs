@@ -868,12 +868,12 @@ public sealed class RoaringBitmap64 : IDisposable
                     break;
                 }
                 default:
-                    for (int r = 0, at = NextSet(words, 0); at < 1 << 16; r++)
+                    for (int r = 0, at = Masks.NextSet(words, 0, 1 << 16); at < 1 << 16; r++)
                     {
-                        int end = NextClear(words, at);
+                        int end = Masks.NextClear(words, at, 1 << 16);
                         payload[2 * r] = (ushort)at;
                         payload[2 * r + 1] = (ushort)(end - at - 1);
-                        at = NextSet(words, end);
+                        at = Masks.NextSet(words, end, 1 << 16);
                     }
                     break;
             }
@@ -913,34 +913,6 @@ public sealed class RoaringBitmap64 : IDisposable
             _data.Dispose();
             _values?.Dispose();
             _words?.Dispose();
-        }
-
-        /// <summary>The first set bit at or after <paramref name="from"/>, or 65536.</summary>
-        internal static int NextSet(ReadOnlySpan<ulong> words, int from)
-        {
-            if (from >= 1 << 16) return 1 << 16;
-            int w = from >> 6;
-            ulong word = words[w] & (ulong.MaxValue << (from & 63));
-            while (word == 0)
-            {
-                if (++w == BitsetWords) return 1 << 16;
-                word = words[w];
-            }
-            return w * 64 + BitOperations.TrailingZeroCount(word);
-        }
-
-        /// <summary>The first clear bit at or after <paramref name="from"/>, or 65536.</summary>
-        internal static int NextClear(ReadOnlySpan<ulong> words, int from)
-        {
-            if (from >= 1 << 16) return 1 << 16;
-            int w = from >> 6;
-            ulong word = ~words[w] & (ulong.MaxValue << (from & 63));
-            while (word == 0)
-            {
-                if (++w == BitsetWords) return 1 << 16;
-                word = ~words[w];
-            }
-            return w * 64 + BitOperations.TrailingZeroCount(word);
         }
     }
 
@@ -1031,9 +1003,9 @@ public sealed class RoaringBitmap64 : IDisposable
                     case Kind.Bitset:
                     {
                         ReadOnlySpan<ulong> words = Words(payload);
-                        int at = Assembler.NextSet(words, _position);
+                        int at = Masks.NextSet(words, _position, 1 << 16);
                         if (at >= 1 << 16) break;
-                        _position = Assembler.NextClear(words, at);
+                        _position = Masks.NextClear(words, at, 1 << 16);
                         start = baseRow + at;
                         end = baseRow + _position;
                         return true;

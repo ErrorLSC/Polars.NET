@@ -171,6 +171,26 @@ internal static class Masks
         return most - left;
     }
 
+    /// <summary>The first set bit in [<paramref name="from"/>, <paramref name="end"/>), else <paramref name="end"/>.</summary>
+    public static int NextSet(ReadOnlySpan<ulong> mask, int from, int end) => Next(mask, from, end, 0);
+
+    /// <summary>The first clear bit in [<paramref name="from"/>, <paramref name="end"/>), else <paramref name="end"/>.</summary>
+    public static int NextClear(ReadOnlySpan<ulong> mask, int from, int end) => Next(mask, from, end, ulong.MaxValue);
+
+    // The first bit in [from, end) that differs from the flip's, a word at a time.
+    private static int Next(ReadOnlySpan<ulong> mask, int from, int end, ulong flip)
+    {
+        if (from >= end) return end;
+        int w = from >> 6, last = (end - 1) >> 6;
+        ulong word = (mask[w] ^ flip) & (ulong.MaxValue << (from & 63));
+        while (word == 0)
+        {
+            if (++w > last) return end;
+            word = mask[w] ^ flip;
+        }
+        return Math.Min(end, (w << 6) + BitOperations.TrailingZeroCount(word));
+    }
+
     /// <summary>Whether no bit is set.</summary>
     public static bool IsZero(ReadOnlySpan<ulong> mask) => mask.IndexOfAnyExcept(0UL) < 0;
 
