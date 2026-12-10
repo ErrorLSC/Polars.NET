@@ -583,115 +583,10 @@ by side, delivered in file order. Row index across files, file row index, file p
 
 ## JSON
 
-**Reading** (`JsonReader`, `JsonReadOptions`): `Format` is `Lines` (the default: one JSON object per line, as Polars'
-`read_ndjson` reads it) or `Document` (one JSON document, see below), from a path,
-a stream or any `IRandomAccess` source, synchronously or asynchronously, as Arrow record batches in native memory. The
-input is cut into units of whole lines (a unit holds the lines that start in its block), decoded on several threads
-and handed over in order through a bounded window; a local file is read through a memory mapping (`MemoryMap`), other
-sources by ranged reads, a stream that cannot seek in order. gzip, zlib and zstd input is found by its header and
-decompressed on the way. Blank lines are skipped, CRLF and a leading byte order mark accepted; each line is checked to
-be UTF-8 and exactly one object (no comments, trailing commas, `NaN` or raw control characters). A unit is read in one
-pass by Sazanami's `JsonTokenReader` (strict JSON as `Utf8JsonReader` reads it, records framed by their lines, UTF-8
-checked inside strings). `Columns` decodes only
-the named columns (other values are passed over), `MaxRows` stops after the first rows, `BatchSize` cuts batches
-(they never span units). Fields match columns by exact name; `KeysIgnoreCase` also matches them ignoring case when no
-field has the exact name (the first matching field of an object gives the value). A column that is not nullable takes
-no null or missing field. Failures name their line: `JsonFormatException` for the input, `JsonValueException` for a
-value its column's type cannot hold (or a null with `IgnoreErrors`).
-
-**Row filter** (`Filter`, an IR predicate, with `FilterRows`): each unit is filtered once decoded, on the thread that
-decoded it (the comparisons, arithmetic, casts and IN lists the filter kernels evaluate; `FiltersExactly` says whether
-every conjunct was); the columns the filter reads are decoded even when not selected, and `MaxRows` counts the rows
-delivered. Errors still name the line and array index of the record, whatever the filter dropped before it.
-
-**Columns**: a given `Schema` (nothing inferred; other fields passed over, missing ones null), or inferred from the first
-`InferSchemaLength` records (100; null for all) as Polars infers them: integers with floats Float64, anything with
-strings String (other values as their text in the input), integers beyond Int64 Int128 (decimal(38, 0) marked
-`kaminari:int128`), objects structs of every field seen, arrays lists of their items' type, nulls alone Null, the
-fields ordered as Polars merges record types; `SchemaOverrides` types some inferred columns. Booleans with numbers,
-objects or arrays with numbers or each other, and columns of empty objects only (no Arrow struct type has no fields)
-are refused. Fields first seen after the inference window are passed over (lines) or errors (documents, as Polars'
-`read_json` has them, unless `IgnoreErrors`: then passed over too).
-
-**Values into types**: integers of every width (in range, whole numbers only), floats, Decimal128 (numbers or decimal
-strings, exact at the scale), strings (strings unescaped, other values as their text), binaries (base64 strings),
-dates (`yyyy-MM-dd`), timestamps (ISO 8601; with an offset or `Z` the instant, else the wall clock read as UTC), times
-of day, durations (ISO 8601, `PT1.5S`, or .NET's `[-][d.]hh:mm:ss[.f]`), lists, fixed-size lists (exact length),
-structs, maps (objects, string keys) and dictionary-encoded strings. A fraction finer than a temporal column's unit is refused, never cut.
-
-**Documents** (`JsonFormat.Document`, as Polars' `read_json` reads them): an array of objects (a row per element,
-indented or compact) or a single object (one row; an object of arrays is one row of lists); a leading byte order mark
-and whitespace around are accepted. `[]` has no columns and no rows, `{}` and `[{}]` a row without columns per object.
-Anything else is refused at its line (and array index): elements that are not objects (`null`, scalars, arrays),
-missing elements (`[,`, `,,`, `,]`), data after the document (a second array or object), an unclosed array, a top-level
-scalar, `null` or nothing. The array is cut between elements in parallel: segments of the input are summarized (quotes,
-bracket depth for either starting state, vectorized; escapes from the backslashes ending the segment before) by the
-threads that need units, the summaries taken in order give each segment's state, and a segment's first comma between
-top-level elements is a cut. Memory and mapped files are read in place; other sources (a store's object, a file not
-mapped) have each segment read by the thread that claims it, a bounded number ahead, and a unit is lent its first
-segment with the next one's first element copied after it (copied whole only past a long element). A stream that
-cannot seek, or compressed input, is scanned in order as it is read. Units then decode as lines do, one `JsonTokenReader` per element. Values are read as in lines;
-where Polars' `read_json` changes them (booleans with integers read as integers, fractions into integer columns cut),
-they are refused, and objects or arrays into string columns are their text (Polars refuses them).
-
-**No columns** (`Columns = []`, an empty given schema, or a document of empty objects): batches without columns that
-count the rows, every record still checked.
-
-**Memory and text**: `JsonReader.Open(ReadOnlyMemory<byte>)` reads UTF-8 in place (the caller keeps it unchanged);
-`JsonReader.Parse(ReadOnlySpan<char>)` reads a string, encoded to UTF-8 once into native memory the reader keeps
-(unpaired surrogates refused).
-
-**Writing** (`JsonWriter`, `JsonWriteOptions`): record batches as Polars' `write_ndjson` (`Format = Lines`: an object
-per line) and `write_json` (`Document`: an array of objects) write them, byte for byte: compact, every field of every
-row (nulls included). To a path, a stream, an `IBufferWriter<byte>` (UTF-8; a `PipeWriter` is flushed after every
-piece, so writing waits for its reader, and is left uncompleted), a `TextWriter` or a string (`WriteString`). Integers of every width as numbers (128-bit ones too), floats as their shortest round-trip digits
-(Ryū), in decimal notation from 1e-5 to below 1e16 (`1.0`, `0.00001`) and `1e+16` / `1.5e-6` beyond, NaN and
-infinities null; strings with quotes, backslashes and control characters escaped (`\u00xx` lowercase), the rest as it
-is (a string that is not UTF-8 is refused at its row); binaries as base64; decimals as strings with every digit of
-their scale; dates `yyyy-MM-dd` (years beyond 0000–9999 signed: `+10000-01-01`), times and naive timestamps with the
-shortest of 3, 6 or 9 fraction digits, zoned timestamps in RFC 3339 with the zone's offset at that instant (IANA zones
-from the system's TZif files, local mean time before the first transition, as Polars' own database has them; Windows:
-TimeZoneInfo, whole minutes; fixed `±HH:MM` zones), durations `PT…S` (`P0D` for zero); lists as arrays, structs and
-maps (string keys) as objects, dictionaries as their values. Intervals, Decimal256 and maps with other keys are
-refused at `Create`. A batch is cut into pieces encoded by up to `MaxDegreeOfParallelism` workers (the physical cores
-by default) into native memory, written in order behind the encoding (a file's batch in one gathering write); the bytes
-do not depend on threads, pieces or batches. A batch of one piece is encoded by the caller into the piece being filled,
-written once it holds a piece's bytes (or at the next large batch, `Flush`, `Complete`); with `BatchOwnership.Caller`
-the caller also encodes pieces of its batch beside the workers. `BatchOwnership.Writer` encodes several batches at once. `Compression`
-(gzip, Zstandard) compresses each piece as a member or frame of its own, side by side: one valid file. `JsonWriter<T>`
-writes rows of records (`ArrowRowBuilder<T>`'s layout, with GUIDs as strings and dictionaries keyed by strings as
-objects, as JSON serializers write them).
-
-**Datasets** (`JsonDataset`, `JsonDatasetOptions`, `JsonDatasetReader`, `JsonDatasetReader<T>`): files of one layout
-(`Format`) read as one table, found as the other datasets find theirs (paths, directories, globs, lists of files, stores,
-Hive partitions, the file path column). The columns are given (`Schema`), or inferred from the first records of the
-first file that holds any (`FirstFile`, as Polars' `scan_ndjson` infers them: a later file's fields are passed over, a
-value its column cannot hold is an error naming the file and the line), or of every file, merged by the rules that merge
-records (`UnionByName`; the files' first records inferred side by side); `SchemaOverrides` types inferred columns. Every
-file decodes straight into the dataset's types (no conversion: `AllowLossyCasts` and `UnifyDictionaries` are refused).
-The files' units (blocks of lines; a compressed file or a document found as it is read, a document cut in parallel) are
-decoded side by side in one window (`OrderedUnits`), files opened ahead, a remote store's requests bounded and let in by
-file order. Conjuncts of the filter over partition columns decide which files are read (the others are not opened); the
-others filter each unit as it is decoded, partition values in place; `MaxRows` counts across files. The read options'
-`Schema` / `SchemaOverrides` are refused, their `Format`, `InferSchemaLength` and `ViewTypes` not used. Typed rows read
-the members' columns (as `JsonReader<T>` does), partition members from the paths.
-
-**Writing datasets** (`JsonDatasetWriter`, `JsonDatasetWriter<T>`, `JsonDatasetWriteOptions { Writer }`): the shared
-dataset writer (Hive partitions, `ExistingData`, files cut by rows or size, names `part-{index}-{writeId}`) over
-`JsonFileFormat`: `.jsonl` or `.json`, `.gz` / `.zst` when compressed; short runs of a partition (its rows of each
-batch) encoded at once on the partition's thread into the file's piece being filled, written once it holds a piece's
-bytes (no copy before encoding, no write per run; what the encoding reads of a batch made once for every file), runs of
-64 Ki rows or more written as they are; typed rows laid out as `JsonWriter<T>` lays them out.
-
-**Typed rows** (`JsonReader<T>`, `JsonReader.ReadList<T>` / `ReadListAsync<T>` of a path, `ParseList<T>` of a string):
-records read as rows of `T`, mapped as `DataFrame.Rows<T>()` maps them. The columns are `T`'s members (the layout
-`JsonWriter<T>` writes, nothing inferred), fields matched ignoring case when none has the exact name, other fields passed
-over; GUIDs from strings, enums from names (any case) or numbers, read as the member names (so that a predicate on an
-enum compares names), dictionaries keyed by strings from objects. A member
-of a value type takes no null or missing field (the row named among all the rows read); an object of nulls is an object. A `where` predicate is translated by the query compiler and evaluated
-by the reader on each unit (`FilterRows`), its other conjuncts on the rows when the client evaluation policy allows;
-units are decoded, filtered and turned into rows on several threads, the rows delivered in order. JSON from
-System.Text.Json reads as it is (camelCase names, GUIDs, enums as numbers or names, time spans as .NET writes them).
+Newline-delimited JSON and documents read as record batches (any source and compression; units of lines or of a
+document's array elements decoded side by side; columns given or inferred; row filters), written from them (the
+engine's text, compression, pieces encoded side by side), as rows of a type, and as datasets of files. See
+[Json/README.md](Json/README.md), and its folders' READMEs.
 
 ## CSV
 
@@ -903,20 +798,10 @@ written synchronously on completion.
 | `Avro/AvroGivenSchema.cs` | Encoders for a given writer schema: fields matched to columns by name or id, defaults for missing fields, the reading rules in reverse, `[T, "null"]` unions, fixed decimals, enums, array-encoded maps. |
 | `Avro/AvroEncoders.cs` | Encoders over pinned Arrow buffers; `EncodeRange` loops for list items. |
 | `Avro/AvroWriter.cs` | Container writer: blocks by size, header with the first block, failure handling. |
-| `Json/JsonReader.cs`, `JsonReadOptions.cs` | Public JSON API: the reader (opening, compression detection, schema given / inferred / overridden / projected, the ordered window over units, exact `MaxRows`), options, `JsonMemoryMap`, `JsonFormatException`, `JsonValueException`. |
-| `Json/Reading/JsonInput.cs` | Units of whole lines: `BlockInput` (fixed blocks of a random-access source, in place for memory and mappings, else ranged reads finishing the last line), `StreamInput` (a stream read in order, the rest of a line carried over, units kept until released), decompression by header. |
-| `Json/Reading/JsonDecode.cs` | A unit's lines or document elements to record batches: one `JsonTokenReader` pass over a unit's lines (a failing line that is not UTF-8 fails as such), one per document element (UTF-8: the first bad byte fails its element, in input order), builders reserved as the records read so far measure the unit; `JsonElements` checks a document's start, separators and end; the decode settings (strict fields, columns passed over, batches without columns); failures at their line (and array index) in the unit. |
-| `Json/JsonWriter.cs`, `JsonWriteOptions.cs`, `JsonWriterOfT.cs` | Public JSON writing API: outputs, pieces encoded by workers and written in order by a task chain (a file's batch gathered), spare piece buffers, document start and end, compression options, typed rows. |
-| `Json/Datasets/JsonDataset.cs`, `JsonDatasetOptions.cs`, `JsonDatasetReader.cs`, `JsonDatasetReaderOfT.cs` | Datasets: files expanded and partitioned (shared `DatasetFiles`), columns given or inferred (first file holding records, or every file's heads merged: `JsonShape.Merge`); the reader's window (a file slot = source + `JsonInput` + plan; units known or found in the background, their bytes kept until decoded; a failed unit kept for a row limit's redo), `DatasetShape` for columns, pruning, partition values, the file path and the filter; typed rows over the members' columns. |
-| `Json/Datasets/JsonFileFormat.cs`, `JsonDatasetWriter.cs`, `JsonDatasetWriterOfT.cs` | Dataset writing: the format for `DatasetSink` (extension, `JsonWriter` per file, short runs encoded at once into the file's piece being filled — `JsonWriter.AppendRows`, a batch's cells made once for every file through `DatasetFileFormat.SourcesOpen` —, sizes measured after a flush, the declared fields' metadata kept), the writers and their options. |
-| `Json/JsonReaderOfT.cs`, `JsonRowSchema.cs` | Typed rows: `JsonReader<T>` (the members' columns, keys ignoring case, the predicate's pushed conjuncts, `TypedRows` for the rows); the JSON layout of `ArrowRowBuilder<T>`'s columns (GUID columns marked, string-keyed dictionaries as objects or maps, enums as text). |
+| `Json/` | JSON: reading, writing, typed rows, datasets. See [Json/README.md](Json/README.md). |
 | `IO/RowFilter.cs` | A file reader's row filter (lowered by the query compiler): the columns decoded (the selected ones and those it reads) and its program; evaluated on each decoded batch and compacted with `ArrowFilter` (JSON), or by a reader that decodes the columns it reads first (CSV). |
-| `Json/Writing/JsonCells.cs`, `JsonOut.cs`, `JsonSinks.cs` | A cell per Arrow type over pinned buffers (values, validity, offsets, views, children); the output span writer and JSON text of floats (Ryū digits laid out) and strings (escapes, UTF-8 checked); the outputs (stream, file, buffer writer, pipe, text, string) and pieces compressed as gzip members or Zstandard frames. |
 | `Csv/` | CSV: reading, writing, typed rows, datasets. See [Csv/README.md](Csv/README.md). |
 | `IO/LineSkip.cs`, `IO/RandomAccessSlice.cs` | Raw lines passed over at the start of a text input (memory, ranged sources, streams; a CRLF split between chunks), and a source read from an offset (local sources stay local: memory sliced, mapping shifted). |
-| `Json/Reading/JsonDocumentInput.cs` | A document cut into units of whole array elements: parallel segment summaries resolved in order, in place (memory, mappings) or over segments read at offsets (lent to units, freed when no unit holds them; units read again by range); streams read and scanned in order. |
-| `Json/Reading/JsonColumns.cs` | A decoder per Arrow type over Sazanami's native builders; structs match fields by name (the next field tried first, a hash of names for wide structs). |
-| `Json/Reading/JsonInference.cs` | `JsonShape`: what the records held, folded record by record, resolved to Arrow types as Polars resolves them. |
 | `Excel/ExcelWorkbook.cs`, `ExcelReader.cs`, `ExcelWriter.cs`, `ExcelTypes.cs` | Public Excel API: workbook (format detection, sheets, tables), reader and options, writer and options, sheet and table records, `ExcelFormatException`, `ExcelValueException`. |
 | `Excel/ExcelNumberFormat.cs` | Number format classification (Number, Date, DateTime, Time, Duration): built-in ids and format codes (first section; quotes, escapes, fills, brackets skipped except elapsed-time brackets; `m` as minutes or months by its neighbours). |
 | `Excel/ExcelDates.cs`, `ExcelCellReference.cs` | Serial numbers ↔ Unix days and microseconds (1900 leap bug, 1904 system); A1 references and ranges. |
