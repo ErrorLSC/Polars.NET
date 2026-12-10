@@ -1,5 +1,6 @@
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.IO;
-using System.Buffers;
 using Kaminari.Seseragi.Files.Excel.Packaging;
 using Kaminari.Seseragi.Files.Excel.Reading;
 using Kaminari.Seseragi.Files.Excel.Xml;
@@ -46,7 +47,7 @@ internal sealed class OdsWorkbook : WorkbookSource
     {
         get
         {
-            while (!_complete) AdvanceAsync(false, default).AsTask().GetAwaiter().GetResult();
+            while (!_complete) DualMode.Sync(AdvanceAsync(false, default));
             return _sheets;
         }
     }
@@ -63,9 +64,14 @@ internal sealed class OdsWorkbook : WorkbookSource
     /// </summary>
     public static string? MediaType(OpcPackage package)
     {
-        if (package.HasPart("mimetype")) return System.Text.Encoding.ASCII.GetString(XmlText.Trim(package.ReadBinaryPart("mimetype")));
+        if (package.HasPart("mimetype"))
+        {
+            using var mimetype = package.ReadBinaryPart("mimetype");
+            return System.Text.Encoding.ASCII.GetString(XmlText.Trim(mimetype.Span));
+        }
         if (!package.HasPart("META-INF/manifest.xml")) return null;
-        var x = new XmlSpanScanner(package.ReadPart("META-INF/manifest.xml"));
+        using var manifest = package.ReadPart("META-INF/manifest.xml");
+        var x = new XmlSpanScanner(manifest.Span);
         while (x.Read())
         {
             if (x.Token == XmlToken.StartElement && x.Is("file-entry"u8) && x.TryGetAttribute("full-path"u8, out var path)
@@ -82,7 +88,9 @@ internal sealed class OdsWorkbook : WorkbookSource
     public static bool IsFlat(ReadOnlySpan<byte> head, out string? mediaType)
     {
         mediaType = null;
-        if (head.StartsWith((ReadOnlySpan<byte>)[0xEF, 0xBB, 0xBF])) head = head[3..];
+        int start = XmlText.Utf8Start(head);
+        if (start < 0) return false;
+        head = head[start..];
         int lt = head.IndexOf((byte)'<');
         if (lt < 0 || !XmlText.Trim(head[..lt]).IsEmpty) return false;
         int last = head.LastIndexOf((byte)'<');
@@ -109,7 +117,8 @@ internal sealed class OdsWorkbook : WorkbookSource
     {
         if (package.HasPart("META-INF/manifest.xml"))
         {
-            var x = new XmlSpanScanner(package.ReadPart("META-INF/manifest.xml"));
+            using var manifest = package.ReadPart("META-INF/manifest.xml");
+            var x = new XmlSpanScanner(manifest.Span);
             while (x.Read())
             {
                 if (x.Token == XmlToken.StartElement && x.Is("encryption-data"u8))
@@ -120,7 +129,8 @@ internal sealed class OdsWorkbook : WorkbookSource
         var styles = new OdsStyles();
         if (package.HasPart("styles.xml"))
         {
-            var x = new XmlSpanScanner(package.ReadPart("styles.xml"));
+            using var part = package.ReadPart("styles.xml");
+            var x = new XmlSpanScanner(part.Span);
             while (x.Read()) styles.Observe(ref x);
         }
         var workbook = new OdsWorkbook(package, null, styles);
@@ -347,7 +357,7 @@ internal sealed class OdsWorkbook : WorkbookSource
             }
             catch
             {
-                await stream.DisposeAsync().ConfigureAwait(false);
+                stream.Dispose();
                 throw;
             }
         }
@@ -357,27 +367,20 @@ internal sealed class OdsWorkbook : WorkbookSource
         }
         catch
         {
-            await stream.DisposeAsync().ConfigureAwait(false);
+            stream.Dispose();
             throw;
         }
 
         // A deflate stream does not seek: what comes before the sheet is decompressed and dropped.
         static async ValueTask DiscardAsync(Stream stream, long count, bool useAsync, CancellationToken ct)
         {
-            byte[] scratch = ArrayPool<byte>.Shared.Rent(64 * 1024);
-            try
+            using var scratch = new NativeByteBuffer(64 * 1024, pooled: true);
+            while (count > 0)
             {
-                while (count > 0)
-                {
-                    int want = (int)Math.Min(count, scratch.Length);
-                    int n = useAsync ? await stream.ReadAsync(scratch.AsMemory(0, want), ct).ConfigureAwait(false) : stream.Read(scratch, 0, want);
-                    if (n <= 0) throw new ExcelFormatException("content.xml ends before the sheet it lists.");
-                    count -= n;
-                }
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(scratch);
+                int want = (int)Math.Min(count, scratch.Capacity);
+                int n = useAsync ? await stream.ReadAsync(scratch.Memory[..want], ct).ConfigureAwait(false) : stream.Read(scratch.Span[..want]);
+                if (n <= 0) throw new ExcelFormatException("content.xml ends before the sheet it lists.");
+                count -= n;
             }
         }
     }

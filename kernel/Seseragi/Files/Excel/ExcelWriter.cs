@@ -2,6 +2,9 @@ using System.Buffers;
 using System.IO.Compression;
 using System.Text;
 using Apache.Arrow;
+using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Encodings;
 using Kaminari.Seseragi.Files.Excel.Writing;
 using Kaminari.Seseragi.Files.IO;
 
@@ -68,12 +71,12 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
 
     private readonly Stream _stream;
     private readonly ExcelWriteOptions _options;
-    private readonly ZipArchive _zip;
     private readonly ExcelStyles _styles;
     private readonly CellEncoder[] _encoders;
-    private readonly SharedStringTable? _sharedStrings;
+    private readonly ByteArrayDictionary? _sharedStrings;
     private readonly XmlOut _xml = new();
-    private readonly CellSink _sink;
+    private readonly XlsxCellSink _sink;
+    private ZipArchive? _zip; // made when the sheet first goes out
     private readonly double[] _widths;
     private Stream? _sheetStream;
     private int _rowsWritten;     // sheet rows, header included
@@ -97,12 +100,20 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
         Schema = schema;
         _styles = new ExcelStyles(options);
         _encoders = [.. schema.FieldsList.Select(f => CellEncoder.Create(f.DataType, _styles)
-            ?? throw new NotSupportedException($"Column '{f.Name}' of type {f.DataType.Name} has no Excel cell form."))];
-        _sharedStrings = options.SharedStrings ? new SharedStringTable() : null;
+            ?? throw new NotSupportedException($"Column '{f.Name}' of type {ArrowTypes.Describe(f.DataType)} has no Excel cell form."))];
+        _sharedStrings = options.SharedStrings ? new ByteArrayDictionary() : null;
         _sink = new XlsxCellSink(_xml, _sharedStrings, _encoders.Length);
         _widths = new double[_encoders.Length];
-        _zip = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: true);
-        if (options.IncludeHeader) WriteHeader();
+        try
+        {
+            if (options.IncludeHeader) WriteHeader();
+        }
+        catch
+        {
+            _xml.Dispose();
+            _sharedStrings?.Dispose();
+            throw;
+        }
 
         static void ValidateSheetName(string name)
         {
@@ -122,8 +133,8 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
             for (int c = 0; c < _encoders.Length; c++)
             {
                 SetColumn(c);
-                var name = Encoding.UTF8.GetBytes(Schema.FieldsList[c].Name);
-                _sink.String(name);
+                string name = Schema.FieldsList[c].Name;
+                _sink.String(Encoding.UTF8.GetBytes(name));
                 Measure(c, name.Length);
             }
             _sink.EndRow();
@@ -219,13 +230,13 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
     }
 
     /// <summary>Encodes a batch as rows (compressed into the sheet as the buffer fills).</summary>
-    public void Write(RecordBatch batch) => WriteCoreAsync(batch, false, default).AsTask().GetAwaiter().GetResult();
+    public void Write(RecordBatch batch) => DualMode.Sync(WriteCoreAsync(batch, false, default));
 
     /// <inheritdoc cref="Write(RecordBatch)"/>
     public ValueTask WriteAsync(RecordBatch batch, CancellationToken cancellationToken = default) => WriteCoreAsync(batch, true, cancellationToken);
 
     /// <summary>Finishes the sheet and writes the remaining parts and the zip directory.</summary>
-    public void Complete() => CompleteCoreAsync(false, default).AsTask().GetAwaiter().GetResult();
+    public void Complete() => DualMode.Sync(CompleteCoreAsync(false, default));
 
     /// <inheritdoc cref="Complete"/>
     public ValueTask CompleteAsync(CancellationToken cancellationToken = default) => CompleteCoreAsync(true, cancellationToken);
@@ -261,16 +272,9 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
                 throw new ArgumentException($"The batch has {fields.Count} columns; the writer's schema has {_encoders.Length}.", nameof(batch));
             for (int i = 0; i < fields.Count; i++)
             {
-                if (!SameType(fields[i].DataType, Schema.FieldsList[i].DataType))
-                    throw new ArgumentException($"Column '{fields[i].Name}' is {fields[i].DataType.Name}; the writer's schema says {Schema.FieldsList[i].DataType.Name}.", nameof(batch));
+                if (!ArrowTypes.SameType(fields[i].DataType, Schema.FieldsList[i].DataType))
+                    throw new ArgumentException($"Column '{fields[i].Name}' is {ArrowTypes.Describe(fields[i].DataType)}; the writer's schema says {ArrowTypes.Describe(Schema.FieldsList[i].DataType)}.", nameof(batch));
             }
-
-            static bool SameType(Apache.Arrow.Types.IArrowType a, Apache.Arrow.Types.IArrowType b) => (a, b) switch
-            {
-                (Apache.Arrow.Types.TimestampType x, Apache.Arrow.Types.TimestampType y) => x.Unit == y.Unit && x.Timezone == y.Timezone,
-                (Apache.Arrow.Types.DictionaryType x, Apache.Arrow.Types.DictionaryType y) => x.IndexType.TypeId == y.IndexType.TypeId && x.ValueType.TypeId == y.ValueType.TypeId,
-                _ => a.TypeId == b.TypeId,
-            };
         }
     }
 
@@ -283,7 +287,7 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
         for (int c = 0; c < _encoders.Length; c++)
         {
             SetColumn(c);
-            int width = _encoders[c].Encode(index, _sink);
+            int width = _encoders[c].Encode(index, _sink, measure);
             if (measure) Measure(c, width);
         }
         _sink.EndRow();
@@ -306,6 +310,7 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
         if (!_headStarted)
         {
             _headStarted = true;
+            _zip = new ZipArchive(_stream, ZipArchiveMode.Create, leaveOpen: true);
             _sheetStream = _zip.CreateEntry(XlsxParts.SheetPart, _options.CompressionLevel).Open();
             using var head = new XmlOut();
             head.Raw(XlsxParts.WorksheetStart);
@@ -362,7 +367,7 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
             await WritePartAsync(XlsxParts.WorkbookRelsPart, x => XlsxParts.WorkbookRels(x, shared), useAsync, ct).ConfigureAwait(false);
             await WritePartAsync(XlsxParts.RootRelsPart, static x => x.Raw(XlsxParts.RootRels), useAsync, ct).ConfigureAwait(false);
             await WritePartAsync(XlsxParts.ContentTypesPart, x => XlsxParts.ContentTypes(x, shared), useAsync, ct).ConfigureAwait(false);
-            _zip.Dispose(); // the central directory (synchronous: ZipArchive has no asynchronous disposal on net8.0)
+            _zip!.Dispose(); // the central directory (synchronous: ZipArchive has no asynchronous disposal on net8.0)
             if (useAsync) await _stream.FlushAsync(ct).ConfigureAwait(false);
             else _stream.Flush();
             _completed = true;
@@ -378,13 +383,13 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
             var table = _sharedStrings!;
             x.Raw(XlsxParts.XmlDeclaration);
             x.Raw("\n<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\""u8);
-            x.Int(table.References);
+            x.Int(_sink.SharedStringReferences);
             x.Raw("\" uniqueCount=\""u8);
             x.Int(table.Count);
             x.Raw("\">"u8);
             for (int i = 0; i < table.Count; i++)
             {
-                var s = table.Get(i);
+                var s = table[i];
                 x.Raw(XmlOut.NeedsPreserve(s) ? "<si><t xml:space=\"preserve\">"u8 : "<si><t>"u8);
                 x.Text(s);
                 x.Raw("</t></si>"u8);
@@ -397,10 +402,15 @@ public sealed class ExcelWriter : IDisposable, IAsyncDisposable
     {
         using var x = new XmlOut();
         write(x);
-        var entry = _zip.CreateEntry(name, _options.CompressionLevel).Open();
-        await using (entry.ConfigureAwait(false))
+        var entry = _zip!.CreateEntry(name, _options.CompressionLevel).Open();
+        try
         {
             await WriteToAsync(entry, x, useAsync, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (useAsync) await entry.DisposeAsync().ConfigureAwait(false);
+            else entry.Dispose();
         }
     }
 

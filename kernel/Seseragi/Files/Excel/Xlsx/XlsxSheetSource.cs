@@ -1,7 +1,6 @@
 using System.Buffers;
-using System.Globalization;
 using System.Text;
-using Kaminari.Seseragi.Files.Excel.Packaging;
+using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.Excel.Reading;
 using Kaminari.Seseragi.Files.Excel.Xml;
 
@@ -95,7 +94,6 @@ internal sealed class XlsxSheetSource : SheetSource
         }
     }
 
-
     private enum Step : byte { Row, NeedMore, End }
 
     public override bool ReadRow(RowBuffer row)
@@ -181,7 +179,7 @@ internal sealed class XlsxSheetSource : SheetSource
         if (x.TryGetAttribute("r"u8, out var r))
         {
             if (!XmlText.TryParseInt(r, out int n) || n < 1 || n > ExcelCellReference.MaxRows)
-                throw new ExcelFormatException($"Invalid row number '{Encoding.UTF8.GetString(r)}'.");
+                throw new ExcelFormatException($"Invalid row number '{Utf8Text.Shown(r)}'.");
             row = n - 1;
         }
         _nextRow = row + 1;
@@ -215,7 +213,7 @@ internal sealed class XlsxSheetSource : SheetSource
                 {
                     case (byte)'r':
                         if (!ExcelCellReference.TryParse(a.Value, out _, out column) || column >= ExcelCellReference.MaxColumns)
-                            throw new ExcelFormatException($"Invalid cell reference '{Encoding.UTF8.GetString(a.Value)}'.");
+                            throw new ExcelFormatException($"Invalid cell reference '{Utf8Text.Shown(a.Value)}'.");
                         break;
                     case (byte)'s':
                         if (XmlText.TryParseInt(a.Value, out int style) && (uint)style < (uint)_styles.Length) kind = _styles[style];
@@ -276,7 +274,7 @@ internal sealed class XlsxSheetSource : SheetSource
             case (byte)'n':
                 if (!hasValue || value.IsEmpty || !XmlText.TryParseNumber(value, out double number))
                 {
-                    if (hasValue && !value.IsEmpty) throw new ExcelFormatException($"Invalid number '{Encoding.UTF8.GetString(value)}' in a cell.");
+                    if (hasValue && !value.IsEmpty) throw new ExcelFormatException($"Invalid number '{Utf8Text.Shown(value)}' in cell {ExcelCellReference.Format(row.Row, column)}.");
                     row.RemoveLast();
                     return;
                 }
@@ -285,14 +283,15 @@ internal sealed class XlsxSheetSource : SheetSource
                 cell.Kind = kind;
                 return;
             case (byte)'s':
-                if (!hasValue || !XmlText.TryParseInt(value, out int index)
-                    || (sharedStrings is not null && (uint)index < (uint)sharedStrings.Count && sharedStrings.Get(index).IsEmpty))
+                if (!hasValue) row.RemoveLast();
+                else if (!XmlText.TryParseInt(value, out int index))
+                    throw new ExcelFormatException($"Invalid shared string index '{Utf8Text.Shown(value)}' in cell {ExcelCellReference.Format(row.Row, column)}.");
+                else if (RowBuffer.IsEmptyString((uint)index, sharedStrings)) row.RemoveLast();
+                else
                 {
-                    row.RemoveLast();
-                    return;
+                    cell.Type = CellType.SharedString;
+                    cell.Offset = index;
                 }
-                cell.Type = CellType.SharedString;
-                cell.Offset = index;
                 return;
             case (byte)'f': // formula string: the cached result in <v>
             {
@@ -330,23 +329,26 @@ internal sealed class XlsxSheetSource : SheetSource
                     row.RemoveLast();
                     return;
                 }
+                if (!XmlText.TryParseBoolean(value, out bool boolean))
+                    throw new ExcelFormatException($"Invalid boolean '{Utf8Text.Shown(value)}' in cell {ExcelCellReference.Format(row.Row, column)}.");
                 cell.Type = CellType.Boolean;
-                cell.Number = XmlText.ParseBoolean(value) ? 1 : 0;
+                cell.Number = boolean ? 1 : 0;
                 return;
             case (byte)'e':
                 cell.Type = CellType.Error;
                 return;
             case (byte)'d':
-                if (!hasValue || !TryParseIso(XmlText.DecodeString(value, false), out cell.Micros, out cell.Kind))
+                if (!hasValue || !TryParseIso(XmlText.Trim(value), out cell.Micros, out cell.Kind))
                 {
-                    if (hasValue && !value.IsEmpty) throw new ExcelFormatException($"Invalid ISO 8601 date '{Encoding.UTF8.GetString(value)}' in a cell.");
+                    if (hasValue && !XmlText.Trim(value).IsEmpty)
+                        throw new ExcelFormatException($"Invalid ISO 8601 date '{Utf8Text.Shown(value)}' in cell {ExcelCellReference.Format(row.Row, column)}.");
                     row.RemoveLast();
                     return;
                 }
                 cell.Type = CellType.Temporal;
                 return;
             default:
-                throw new ExcelFormatException($"Unknown cell type '{Encoding.UTF8.GetString(type)}'.");
+                throw new ExcelFormatException($"Unknown cell type '{Utf8Text.Shown(type)}' in cell {ExcelCellReference.Format(row.Row, column)}.");
         }
     }
 
@@ -355,56 +357,39 @@ internal sealed class XlsxSheetSource : SheetSource
     {
         int start = row.TextLength;
         if (x.IsEmptyElement) return 0;
-        int phonetic = 0;
-        bool inText = false;
-        while (x.Read())
-        {
-            switch (x.Token)
-            {
-                case XmlToken.EndElement when x.Is("is"u8):
-                    int n = XmlText.DecodeEscapes(row.TextRange(start, row.TextLength - start));
-                    row.TruncateText(start + n);
-                    return n;
-                case XmlToken.StartElement when x.Is("rPh"u8):
-                    if (!x.IsEmptyElement) phonetic++;
-                    break;
-                case XmlToken.EndElement when x.Is("rPh"u8):
-                    phonetic--;
-                    break;
-                case XmlToken.StartElement when x.Is("t"u8):
-                    inText = !x.IsEmptyElement && phonetic == 0;
-                    break;
-                case XmlToken.EndElement when x.Is("t"u8):
-                    inText = false;
-                    break;
-                case XmlToken.Text when inText:
-                    row.AppendXmlText(x.Text, x.IsCData);
-                    break;
-            }
-        }
-        throw new ExcelFormatException("An inline string is not closed.");
+        if (!XlsxSharedStrings.ReadRuns(ref x, row, "is"u8)) throw new ExcelFormatException("An inline string is not closed.");
+        int n = XmlText.DecodeEscapes(row.TextRange(start, row.TextLength - start));
+        row.TruncateText(start + n);
+        return n;
     }
 
-    // t="d" cells: ISO 8601 date, date-time or time (the wall-clock value; an offset is ignored).
-    private static bool TryParseIso(string text, out long micros, out ExcelValueKind kind)
+    // t="d" cells: an ISO 8601 date (yyyy-MM-dd), date-time or time of day (HH:mm[:ss[.f]], 'T' before it or not):
+    // the wall-clock value, to the microsecond; an offset is ignored, as Excel keeps no time zones.
+    private static bool TryParseIso(ReadOnlySpan<byte> text, out long micros, out ExcelValueKind kind)
     {
-        text = text.Trim();
         micros = 0;
+        kind = ExcelValueKind.Time;
+        if (!text.IsEmpty && text[0] is (byte)'T' or (byte)'t') return Clock(text[1..], out micros);
+        if (text.Length >= 3 && text[2] == ':') return Clock(text, out micros);
+        if (text.Length < 10 || !IsoTemporal.TryParseDate(text[..10], out int days)) return false;
+        kind = ExcelValueKind.Date;
+        micros = days * ExcelDates.MicrosPerDay;
+        if (text.Length == 10) return true;
         kind = ExcelValueKind.DateTime;
-        if (text.Length == 0) return false;
-        bool timeOnly = text[0] == 'T' || (text.Contains(':') && !text.Contains('-'));
-        if (timeOnly)
+        if (text[10] is not ((byte)'T' or (byte)'t' or (byte)' ') || !Clock(text[11..], out long ofDay)) return false;
+        micros += ofDay;
+        return true;
+
+        // A time of day, an offset (Z, ±hh[:mm]) after it dropped.
+        static bool Clock(ReadOnlySpan<byte> time, out long micros)
         {
-            if (!TimeSpan.TryParse(text.TrimStart('T'), CultureInfo.InvariantCulture, out var ts) || ts < TimeSpan.Zero || ts.Days > 0) return false;
-            micros = ts.Ticks / 10;
-            kind = ExcelValueKind.Time;
+            micros = 0;
+            if (!time.IsEmpty && time[^1] is (byte)'Z' or (byte)'z') time = time[..^1];
+            else if (time.IndexOfAny((byte)'+', (byte)'-') is >= 0 and var zone) time = time[..zone];
+            if (!IsoTemporal.TryParseTime(time, out long nanos)) return false;
+            micros = nanos / 1000;
             return true;
         }
-        if (!DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var dto)) return false;
-        var local = dto.DateTime; // the clock time as written
-        micros = (local.Ticks - DateTime.UnixEpoch.Ticks) / 10;
-        kind = text.Contains('T') || text.Contains(' ') ? ExcelValueKind.DateTime : ExcelValueKind.Date;
-        return true;
     }
 
     public override void Dispose()

@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
-using System.Text.Unicode;
+using System.Text;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.Excel.Reading;
 
 namespace Kaminari.Seseragi.Files.Excel.Xls;
@@ -120,11 +122,11 @@ internal sealed class BiffRecords(Stream stream, int bufferSize = 64 * 1024) : I
 /// Decodes the characters of an XLUnicodeString or XLUnicodeRichExtendedString ([MS-XLS] 2.5.294, 2.5.293), which
 /// may run on into Continue records: each continuation that resumes the characters starts with a byte whose low bit
 /// says whether they are now one byte (Latin-1, the low bytes of UTF-16) or two (UTF-16LE) each. The characters are
-/// collected first, so that a surrogate pair split across records still converts.
+/// collected first (in native memory), so that a surrogate pair split across records still converts.
 /// </summary>
-internal sealed class BiffText
+internal sealed class BiffText : IDisposable
 {
-    private char[] _chars = new char[256];
+    private readonly NativeArray<ushort> _units = new(); // taken at the first string
     private int _count;
     private int _remaining;
     private bool _wide;
@@ -132,11 +134,12 @@ internal sealed class BiffText
     /// <summary>All characters read.</summary>
     public bool Done => _remaining == 0;
 
-    public ReadOnlySpan<char> Chars => _chars.AsSpan(0, _count);
+    /// <summary>No characters (an empty string).</summary>
+    public bool IsEmpty => _count == 0;
 
     public void Begin(int chars, bool wide)
     {
-        if (_chars.Length < chars) _chars = new char[Math.Max(chars, _chars.Length * 2)];
+        if (_units.Capacity < chars) _units.Reserve(chars);
         _count = 0;
         _remaining = chars;
         _wide = wide;
@@ -152,13 +155,14 @@ internal sealed class BiffText
         if (_wide)
         {
             n = Math.Min(_remaining, data.Length / 2);
-            MemoryMarshal.Cast<byte, char>(data[..(2 * n)]).CopyTo(_chars.AsSpan(_count));
+            var into = _units.AsSpan(_count, n);
+            MemoryMarshal.Cast<byte, ushort>(data[..(2 * n)]).CopyTo(into);
+            if (!BitConverter.IsLittleEndian) BinaryPrimitives.ReverseEndianness(into, into);
         }
         else
         {
             n = Math.Min(_remaining, data.Length);
-            var into = _chars.AsSpan(_count, n);
-            for (int i = 0; i < n; i++) into[i] = (char)data[i];
+            Encoding.Latin1.GetChars(data[..n], MemoryMarshal.Cast<ushort, char>(_units.AsSpan(_count, n)));
         }
         _count += n;
         _remaining -= n;
@@ -170,7 +174,9 @@ internal sealed class BiffText
 
     public int ToUtf8(Span<byte> destination)
     {
-        Utf8.FromUtf16(Chars, destination, out _, out int written);
+        Utf16Utf8.Transcode(_units.AsSpan(0, _count), false, destination, replace: true, final: true, out _, out int written);
         return written;
     }
+
+    public void Dispose() => _units.Dispose();
 }

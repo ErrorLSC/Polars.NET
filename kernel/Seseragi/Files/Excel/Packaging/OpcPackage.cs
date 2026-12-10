@@ -44,30 +44,117 @@ internal sealed class OpcPackage : IDisposable
 
     public bool HasPart(string name) => _entries.ContainsKey(name);
 
-    /// <summary>Opens a part for streaming (decompressing) reads.</summary>
-    public Stream OpenPart(string name) => _entries.TryGetValue(name, out var e)
-        ? e.Open()
-        : throw new ExcelFormatException($"The workbook lacks the part '{name}'.");
-
-    /// <summary>Reads a small XML part whole (a UTF-8 byte order mark dropped).</summary>
-    public byte[] ReadPart(string name) => SkipBom(ReadBinaryPart(name));
-
-    /// <summary>Reads a small part whole, as stored.</summary>
-    public byte[] ReadBinaryPart(string name)
+    /// <summary>Opens a part for streaming (decompressing) reads; a corrupt entry is an <see cref="ExcelFormatException"/>.</summary>
+    public Stream OpenPart(string name)
     {
         if (!_entries.TryGetValue(name, out var e)) throw new ExcelFormatException($"The workbook lacks the part '{name}'.");
-        using var s = e.Open();
-        var bytes = new byte[e.Length];
-        s.ReadExactly(bytes);
-        return bytes;
+        try
+        {
+            return new CorruptionStream(e.Open(), name);
+        }
+        catch (InvalidDataException x)
+        {
+            throw Corrupt(name, x);
+        }
     }
 
-    private static byte[] SkipBom(byte[] bytes)
+    /// <summary>Reads a small XML part whole into native memory (a UTF-8 byte order mark dropped).</summary>
+    public PartBytes ReadPart(string name)
     {
-        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) return bytes[3..];
-        if (bytes.Length >= 2 && bytes[0] is 0xFE or 0xFF && bytes[1] is 0xFE or 0xFF)
-            throw new ExcelFormatException("UTF-16 encoded workbook parts are not supported.");
-        return bytes;
+        var part = ReadBinaryPart(name);
+        int start = XmlText.Utf8Start(part.Span);
+        if (start < 0)
+        {
+            part.Dispose();
+            throw XmlText.Utf16Part();
+        }
+        return part.From(start);
+    }
+
+    /// <summary>Reads a small part whole into native memory, as stored.</summary>
+    public PartBytes ReadBinaryPart(string name)
+    {
+        if (!_entries.TryGetValue(name, out var e)) throw new ExcelFormatException($"The workbook lacks the part '{name}'.");
+        if (e.Length > int.MaxValue) throw new ExcelFormatException($"The part '{name}' is larger than 2 GiB.");
+        var buffer = new NativeByteBuffer((int)e.Length);
+        try
+        {
+            using var s = e.Open();
+            s.ReadExactly(buffer.Span[..(int)e.Length]);
+            return new PartBytes(buffer, 0, (int)e.Length);
+        }
+        catch (Exception x)
+        {
+            buffer.Release();
+            if (x is InvalidDataException or EndOfStreamException) throw Corrupt(name, x);
+            throw;
+        }
+    }
+
+    private static ExcelFormatException Corrupt(string name, Exception inner) =>
+        new($"The workbook's part '{name}' is corrupt: {inner.Message}", inner);
+
+    // A part's stream whose decompression failures name the part.
+    private sealed class CorruptionStream(Stream inner, string name) : Stream
+    {
+        public override bool CanRead => true;
+
+        public override bool CanSeek => false;
+
+        public override bool CanWrite => false;
+
+        public override long Length => throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            try
+            {
+                return inner.Read(buffer);
+            }
+            catch (InvalidDataException x)
+            {
+                throw Corrupt(name, x);
+            }
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                return await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            }
+            catch (InvalidDataException x)
+            {
+                throw Corrupt(name, x);
+            }
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+        public override void Flush() { }
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
+        }
+
+        public override ValueTask DisposeAsync() => inner.DisposeAsync();
     }
 
     /// <summary>The relationships of a part (the package itself for <c>""</c>); empty when it has none.</summary>
@@ -78,9 +165,9 @@ internal sealed class OpcPackage : IDisposable
         string file = slash < 0 ? sourcePart : sourcePart[(slash + 1)..];
         string relsName = $"{dir}_rels/{file}.rels";
         if (!HasPart(relsName)) return [];
-        var bytes = ReadPart(relsName);
+        using var bytes = ReadPart(relsName);
         List<OpcRelationship> list = [];
-        var x = new XmlSpanScanner(bytes);
+        var x = new XmlSpanScanner(bytes.Span);
         while (x.Read())
         {
             if (x.Token != XmlToken.StartElement || !x.Is("Relationship"u8)) continue;
@@ -118,4 +205,15 @@ internal sealed class OpcPackage : IDisposable
         _zip?.Dispose();
         _copy?.Release();
     }
+}
+
+/// <summary>A part read whole into native memory: its bytes from <c>start</c> on.</summary>
+internal sealed class PartBytes(NativeByteBuffer buffer, int start, int length) : IDisposable
+{
+    public ReadOnlySpan<byte> Span => buffer.Span.Slice(start, length);
+
+    /// <summary>The same bytes from <paramref name="offset"/> on (the buffer handed over).</summary>
+    public PartBytes From(int offset) => offset == 0 ? this : new(buffer, start + offset, length - offset);
+
+    public void Dispose() => buffer.Release();
 }

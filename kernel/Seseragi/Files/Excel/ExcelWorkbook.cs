@@ -1,5 +1,6 @@
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.Excel.Ods;
 using Kaminari.Seseragi.Files.Excel.Packaging;
 using Kaminari.Seseragi.Files.Excel.Reading;
@@ -44,11 +45,11 @@ public sealed class ExcelWorkbook : IDisposable, IAsyncDisposable
 
     /// <summary>Opens a workbook file.</summary>
     public static ExcelWorkbook Open(string path) =>
-        OpenCoreAsync(OpenFile(path), false, false, default).AsTask().GetAwaiter().GetResult();
+        DualMode.Sync(OpenCoreAsync(OpenFile(path), false, false, default));
 
     /// <summary>Opens a workbook from a stream (left open with <paramref name="leaveOpen"/>).</summary>
     public static ExcelWorkbook Open(Stream stream, bool leaveOpen = false) =>
-        OpenCoreAsync(stream, leaveOpen, false, default).AsTask().GetAwaiter().GetResult();
+        DualMode.Sync(OpenCoreAsync(stream, leaveOpen, false, default));
 
     /// <summary>Opens a workbook held in memory, read in place (not copied): the memory must stay as it is until the workbook is disposed.</summary>
     public static ExcelWorkbook Open(ReadOnlyMemory<byte> bytes) => Open(new RandomAccessStream(new MemoryRandomAccess(bytes), 0));
@@ -73,7 +74,8 @@ public sealed class ExcelWorkbook : IDisposable, IAsyncDisposable
         }
         catch when (!leaveOpen)
         {
-            await stream.DisposeAsync().ConfigureAwait(false);
+            if (useAsync) await stream.DisposeAsync().ConfigureAwait(false);
+            else stream.Dispose();
             throw;
         }
     }
@@ -123,10 +125,16 @@ public sealed class ExcelWorkbook : IDisposable, IAsyncDisposable
         if (n < 4 || !magic[..4].SequenceEqual("PK\u0003\u0004"u8))
         {
             // A flat OpenDocument file: XML whose root is office:document.
-            var head = new byte[16 * 1024];
-            int got = stream.ReadAtLeast(head, head.Length, throwOnEndOfStream: false);
-            stream.Position = start;
-            if (OdsWorkbook.IsFlat(head.AsSpan(0, got), out string? flatType))
+            const int HeadBytes = 16 * 1024;
+            bool flat;
+            string? flatType;
+            using (var head = new NativeByteBuffer(HeadBytes, pooled: true))
+            {
+                int got = stream.ReadAtLeast(head.Span[..HeadBytes], HeadBytes, throwOnEndOfStream: false);
+                stream.Position = start;
+                flat = OdsWorkbook.IsFlat(head.Span[..got], out flatType);
+            }
+            if (flat)
             {
                 return flatType is not null && OdsWorkbook.IsSpreadsheet(flatType)
                     ? await OdsWorkbook.OpenFlatAsync(new RandomAccessSource(stream, leaveOpen, copy), useAsync, ct).ConfigureAwait(false)
@@ -164,7 +172,7 @@ public sealed class ExcelWorkbook : IDisposable, IAsyncDisposable
     /// open while the reader is in use; <see cref="ExcelReadOptions.LeaveOpen"/> does not apply.
     /// </summary>
     public ExcelReader OpenSheet(ExcelReadOptions? options = null) =>
-        ExcelReader.OpenCoreAsync(this, options ?? new(), ownsWorkbook: false, useAsync: false, default).AsTask().GetAwaiter().GetResult();
+        DualMode.Sync(ExcelReader.OpenCoreAsync(this, options ?? new(), ownsWorkbook: false, useAsync: false, default));
 
     /// <inheritdoc cref="OpenSheet"/>
     public async Task<ExcelReader> OpenSheetAsync(ExcelReadOptions? options = null, CancellationToken cancellationToken = default) =>

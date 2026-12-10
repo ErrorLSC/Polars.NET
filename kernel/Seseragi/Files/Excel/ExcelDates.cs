@@ -1,3 +1,7 @@
+using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Text;
+
 namespace Kaminari.Seseragi.Files.Excel;
 
 /// <summary>
@@ -97,12 +101,33 @@ internal static class ExcelDates
     /// <summary>Splits Unix microseconds into whole days (floored) and microseconds of the day.</summary>
     public static (long Days, long MicrosOfDay) SplitMicros(long micros)
     {
-        long days = Math.DivRem(micros, MicrosPerDay, out long rem);
-        if (rem < 0)
-        {
-            days--;
-            rem += MicrosPerDay;
-        }
-        return (days, rem);
+        long days = IsoTemporal.FloorDays(IsoTemporal.FloorSeconds(micros, 1_000_000, out long rest), out int secondOfDay);
+        return (days, secondOfDay * 1_000_000L + rest);
+    }
+
+    /// <summary>
+    /// The microseconds of the day a time-of-day serial in [0, 1) stands for, rounded to the nearest; a value that
+    /// rounds to a whole day is the last microsecond of the day (the nearest time of day there is).
+    /// </summary>
+    public static long TimeOfDayMicros(double serial) =>
+        Math.Min((long)Math.Round(serial * MicrosPerDay, MidpointRounding.AwayFromZero), MicrosPerDay - 1);
+
+    /// <summary>
+    /// Microseconds of a value in <paramref name="unit"/>; false when it has a sub-microsecond part. Any value of any
+    /// unit fits (the caller checks the range it can show).
+    /// </summary>
+    public static bool TryToMicros(long value, TimeUnit unit, out Int128 micros)
+    {
+        Int128 nanos = (Int128)value * ArrowTypes.NanosPerUnit(unit);
+        micros = Int128.DivRem(nanos, 1000).Quotient;
+        return nanos % 1000 == 0;
+    }
+
+    /// <summary>Nanoseconds as a value in <paramref name="unit"/>; false when finer than the unit or out of its range.</summary>
+    public static bool TryToUnit(Int128 nanos, TimeUnit unit, out long value)
+    {
+        var (units, rest) = Int128.DivRem(nanos, ArrowTypes.NanosPerUnit(unit));
+        value = (long)units;
+        return rest == 0 && units >= long.MinValue && units <= long.MaxValue;
     }
 }

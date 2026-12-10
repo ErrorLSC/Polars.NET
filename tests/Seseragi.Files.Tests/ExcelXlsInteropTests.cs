@@ -194,7 +194,7 @@ public class ExcelXlsInteropTests
         foreach (var sheet in wb.Sheets.Where(s => s.Kind == ExcelSheetKind.Worksheet))
         {
             using var source = await wb.Source.OpenSheetAsync(sheet.Index, false, default);
-            var row = new RowBuffer();
+            using var row = new RowBuffer();
             while (source.ReadRow(row))
             {
                 foreach (ref readonly var c in row.Cells)

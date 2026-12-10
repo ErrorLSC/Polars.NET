@@ -161,13 +161,13 @@ public class OdsReadTests
         // Typed: one column per kind.
         string typed = $"""
             <table:table table:name="T">
-             <table:table-row>{Text("d")}{Text("t")}{Text("e")}</table:table-row>
-             <table:table-row><table:table-cell office:value-type="date" office:date-value="2024-01-02"/><table:table-cell table:style-name="ce1" office:value-type="time" office:time-value="PT6H"/><table:table-cell table:style-name="ce2" office:value-type="time" office:time-value="PT6H"/></table:table-row>
+             <table:table-row>{Text("d")}{Text("t")}{Text("e")}{Text("e2")}</table:table-row>
+             <table:table-row><table:table-cell office:value-type="date" office:date-value="2024-01-02"/><table:table-cell table:style-name="ce1" office:value-type="time" office:time-value="PT6H"/><table:table-cell table:style-name="ce2" office:value-type="time" office:time-value="PT6H"/><table:table-cell table:style-name="ce2" office:value-type="time" office:time-value="PT7H"/></table:table-row>
             </table:table>
             """;
         var (t, values) = Read(Build(flat, typed, automatic, common));
-        Assert.Equal(["d:date32", "t:time64", "e:duration"], Types(t));
-        Assert.Equal(["19724 | 21600000000 | 21600000000"], values);
+        Assert.Equal(["d:date32", "t:time64", "e:duration", "e2:duration"], Types(t)); // e2: the style of the cell before
+        Assert.Equal(["19724 | 21600000000 | 21600000000 | 25200000000"], values);
     }
 
     [Theory]

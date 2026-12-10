@@ -3,6 +3,7 @@ using System.Buffers.Text;
 using System.Globalization;
 using System.Text;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Buffers;
 
 namespace Kaminari.Seseragi.Files.Excel.Writing;
 
@@ -23,18 +24,7 @@ internal sealed unsafe class XmlOut : IDisposable
     public ReadOnlySpan<byte> Written => new(_buffer.Pointer, checked((int)_buffer.Length));
 
     /// <summary>The written bytes as memory for asynchronous stream writes (valid until the next append).</summary>
-    public ReadOnlyMemory<byte> WrittenMemory => new PointerMemory(_buffer.Pointer, checked((int)_buffer.Length)).Memory;
-
-    private sealed class PointerMemory(byte* pointer, int length) : MemoryManager<byte>
-    {
-        public override Span<byte> GetSpan() => new(pointer, length);
-
-        public override MemoryHandle Pin(int elementIndex = 0) => new(pointer + elementIndex);
-
-        public override void Unpin() { }
-
-        protected override void Dispose(bool disposing) { }
-    }
+    public ReadOnlyMemory<byte> WrittenMemory => PointerMemory.Of(_buffer.Pointer, checked((int)_buffer.Length));
 
     public void Clear() => _buffer.Clear();
 
@@ -46,17 +36,14 @@ internal sealed unsafe class XmlOut : IDisposable
     public void Text(string text)
     {
         int max = Encoding.UTF8.GetMaxByteCount(text.Length);
-        byte[]? rented = max > 1024 ? ArrayPool<byte>.Shared.Rent(max) : null;
-        Span<byte> utf8 = rented ?? stackalloc byte[1024];
-        try
+        if (max <= 1024)
         {
-            int n = Encoding.UTF8.GetBytes(text, utf8);
-            Text(utf8[..n]);
+            Span<byte> utf8 = stackalloc byte[1024];
+            Text(utf8[..Encoding.UTF8.GetBytes(text, utf8)]);
+            return;
         }
-        finally
-        {
-            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
-        }
+        using var buffer = new NativeByteBuffer(max);
+        Text(buffer.Span[..Encoding.UTF8.GetBytes(text, buffer.Span)]);
     }
 
     public void Int(long value)

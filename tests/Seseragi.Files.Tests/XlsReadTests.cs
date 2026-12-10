@@ -76,7 +76,7 @@ public class XlsReadTests
         // the locale): dates with times. Later rows hold other formats.
         using var wb = ExcelWorkbook.Open(Calamine("date_east_asian"));
         using var source = await wb.Source.OpenSheetAsync(0, false, default);
-        var row = new RowBuffer();
+        using var row = new RowBuffer();
         List<ExcelValueKind> kinds = [];
         while (source.ReadRow(row) && row.Row < 19) kinds.AddRange(row.Cells.ToArray().Select(c => c.Kind));
         Assert.Equal(Enumerable.Repeat(ExcelValueKind.DateTime, 57), kinds);

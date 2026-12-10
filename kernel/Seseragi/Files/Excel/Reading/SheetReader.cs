@@ -2,7 +2,8 @@ using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
-using Kaminari.Sazanami.Arrow.Interop;
+using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Excel.Reading;
 
@@ -20,7 +21,8 @@ internal sealed class SheetReader : IDisposable
     private readonly AppendContext _context;
     private readonly ReadRange? _range;
     private readonly RowBuffer _row = new();
-    private readonly Queue<RowBuffer> _held = new();
+    private readonly HeldRows _held = new();
+    private readonly RowBuffer _header = new();
 
     private int _origin;          // first sheet column of the read
     private int _width;           // columns from the origin
@@ -29,6 +31,8 @@ internal sealed class SheetReader : IDisposable
     private int[] _cellOfSlot = [];
     private NativeStructBuilder? _root;
     private int _lastRow = -1;    // the last sheet row emitted (or the header row)
+    private int _gapLeft;         // empty rows still to append before _afterGap (kept empty rows past a batch's end)
+    private bool _afterGap;       // _row holds the row that follows them
     private bool _sourceDone;
     private bool _projected;
 
@@ -87,9 +91,9 @@ internal sealed class SheetReader : IDisposable
         }
     }
 
-    private bool HasValue(RowBuffer row)
+    private bool HasValue(ReadOnlySpan<Cell> cells)
     {
-        foreach (ref readonly var c in row.Cells)
+        foreach (ref readonly var c in cells)
             if (c.Type is not (CellType.Empty or CellType.Error) && InRange(c.Column)) return true;
         return false;
     }
@@ -105,9 +109,10 @@ internal sealed class SheetReader : IDisposable
         {
             while (await NextRowAsync(useAsync, ct).ConfigureAwait(false))
             {
-                if (_range is { } r ? _row.Row == r.FirstRow : HasValue(_row))
+                if (_range is { } r ? _row.Row == r.FirstRow : HasValue(_row.Cells))
                 {
-                    header = _row.Clone();
+                    _header.CopyFrom(_row);
+                    header = _header;
                     _lastRow = _row.Row;
                     break;
                 }
@@ -116,14 +121,13 @@ internal sealed class SheetReader : IDisposable
         }
 
         // Window: the first data rows, held back until the schema is known.
-        int window = _options.InferSchemaLength is { } n ? n : int.MaxValue;
-        if (window < 0) throw new ArgumentOutOfRangeException(nameof(_options.InferSchemaLength), "InferSchemaLength must not be negative.");
+        int window = _options.InferSchemaLength ?? int.MaxValue;
         int skipFirst = _range is { } rr && hasHeader ? rr.FirstRow : -1;
         while (_held.Count < Math.Max(window, 1) && await NextRowAsync(useAsync, ct).ConfigureAwait(false))
         {
             if (_row.Row == skipFirst && header is null) continue; // empty table header row
-            if (_lastRow < 0 && !HasValue(_row)) continue;        // leading empty rows
-            _held.Enqueue(_row.Clone());
+            if (_lastRow < 0 && !HasValue(_row.Cells)) continue;  // leading empty rows
+            _held.Add(_row);
         }
 
         // Column range: the range's columns, or from the leftmost value to the rightmost cell seen or declared.
@@ -135,19 +139,12 @@ internal sealed class SheetReader : IDisposable
         }
         else
         {
-            foreach (var row in Rows(header))
-            {
-                foreach (ref readonly var c in row.Cells)
-                {
-                    if (c.Type is CellType.Empty or CellType.Error) continue;
-                    first = Math.Min(first, c.Column);
-                    last = Math.Max(last, c.Column);
-                }
-            }
+            if (header is not null) Span(header.Cells);
+            for (int h = 0; h < _held.Count; h++) Span(_held.CellsAt(h));
             if (last >= 0 && _source.Dimension is { } dim && dim.LastColumn > last && dim.LastColumn < ExcelCellReference.MaxColumns)
                 last = dim.LastColumn;
         }
-        if (_options.RaiseIfEmpty && _sourceDone && !_held.Any(HasValue))
+        if (_options.RaiseIfEmpty && _sourceDone && !AnyHeldValue())
             throw new ExcelFormatException($"Sheet '{_context.Sheet}' has no data.");
         if (last < 0)
         {
@@ -206,9 +203,9 @@ internal sealed class SheetReader : IDisposable
         var inference = new ColumnInference[_width];
         if (window > 0)
         {
-            foreach (var row in _held)
+            for (int h = 0; h < _held.Count; h++)
             {
-                foreach (ref readonly var c in row.Cells)
+                foreach (ref readonly var c in _held.CellsAt(h))
                 {
                     int i = c.Column - _origin;
                     if ((uint)i < (uint)_width) inference[i].Add(c, _context.Date1904);
@@ -251,7 +248,7 @@ internal sealed class SheetReader : IDisposable
             bool inferred = overrides is null || !overrides.ContainsKey(names[i]);
             IArrowType type = inferred ? inference[i].Type : overrides![names[i]];
             var appender = ColumnAppender.Create(type)
-                ?? throw new ArgumentException($"Column '{names[i]}' cannot be read as {type.Name}.");
+                ?? throw new ArgumentException($"Column '{names[i]}' cannot be read as {ArrowTypes.Describe(type)}.");
             appender.Inferred = inferred;
             _slots[i] = appenders.Count;
             appenders.Add(appender);
@@ -263,12 +260,27 @@ internal sealed class SheetReader : IDisposable
         // A sheet without columns has no batches (an Arrow struct needs at least one field).
         _root = fields.Count == 0 ? null : new NativeStructBuilder(new StructType(fields), [.. _appenders.Select(a => a.Builder)]);
 
-        IEnumerable<RowBuffer> Rows(RowBuffer? h) => h is null ? _held : _held.Prepend(h);
+        void Span(ReadOnlySpan<Cell> cells)
+        {
+            foreach (ref readonly var c in cells)
+            {
+                if (c.Type is CellType.Empty or CellType.Error) continue;
+                first = Math.Min(first, c.Column);
+                last = Math.Max(last, c.Column);
+            }
+        }
+
+        bool AnyHeldValue()
+        {
+            for (int h = 0; h < _held.Count; h++)
+                if (HasValue(_held.CellsAt(h))) return true;
+            return false;
+        }
 
         bool HasValueInColumn(int i)
         {
-            foreach (var row in _held)
-                foreach (ref readonly var c in row.Cells)
+            for (int h = 0; h < _held.Count; h++)
+                foreach (ref readonly var c in _held.CellsAt(h))
                     if (c.Column - _origin == i && c.Type is not (CellType.Empty or CellType.Error)) return true;
             return false;
         }
@@ -278,7 +290,7 @@ internal sealed class SheetReader : IDisposable
 
     public IEnumerable<RecordBatch> ReadBatches()
     {
-        while (FillBatchAsync(false, default).AsTask().GetAwaiter().GetResult() is { } batch) yield return batch;
+        while (DualMode.Sync(FillBatchAsync(false, default)) is { } batch) yield return batch;
     }
 
     public async IAsyncEnumerable<RecordBatch> ReadBatchesAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
@@ -292,21 +304,31 @@ internal sealed class SheetReader : IDisposable
         int target = _options.BatchSize;
         while (root.Length < target)
         {
-            RowBuffer row;
-            if (_held.Count > 0) row = _held.Dequeue();
-            else if (await NextRowAsync(useAsync, ct).ConfigureAwait(false)) row = _row;
-            else break;
-            Emit(row);
+            if (_gapLeft > 0)
+            {
+                int now = (int)Math.Min(_gapLeft, target - root.Length);
+                for (int k = 0; k < now; k++) root.AppendNull();
+                _gapLeft -= now;
+                continue;
+            }
+            if (_afterGap)
+            {
+                _afterGap = false;
+                AppendCells(_row);
+                continue;
+            }
+            if (_held.Count > 0) _held.TakeInto(_row);
+            else if (!await NextRowAsync(useAsync, ct).ConfigureAwait(false)) break;
+            Emit(_row);
         }
         return root.Length > 0 ? root.ExportBatch(Schema) : null;
     }
 
-    // One sheet row: the empty rows before it (when they are kept), then its cells. An empty row is only written
-    // once a later row has values, so trailing empty rows never are.
+    // One sheet row: its cells checked, then the empty rows before it when they are kept (appended by the batch loop,
+    // across batches when they do not fit), then its cells. An empty row is only written once a later row has values,
+    // so trailing empty rows never are.
     private void Emit(RowBuffer row)
     {
-        var root = _root!;
-        int slots = _appenders.Length;
         _cellOfSlot.AsSpan().Fill(-1);
         bool any = false;
         var cells = row.Cells;
@@ -333,18 +355,28 @@ internal sealed class SheetReader : IDisposable
             }
         }
         if (!any) return;
-        if (!_options.DropEmptyRows && _lastRow >= 0)
-        {
-            for (int gap = _lastRow + 1; gap < row.Row; gap++) root.AppendNull();
-        }
+        int gap = !_options.DropEmptyRows && _lastRow >= 0 ? row.Row - _lastRow - 1 : 0;
         _lastRow = row.Row;
-        for (int s = 0; s < slots; s++)
+        if (gap > 0)
+        {
+            _gapLeft = gap;
+            _afterGap = true;
+            return;
+        }
+        AppendCells(row);
+    }
+
+    // The row's cells into the columns (found by Emit), then the struct's row.
+    private void AppendCells(RowBuffer row)
+    {
+        var cells = row.Cells;
+        for (int s = 0; s < _appenders.Length; s++)
         {
             int k = _cellOfSlot[s];
             if (k < 0 || cells[k].Type is CellType.Empty or CellType.Error) _appenders[s].AppendNull();
             else _appenders[s].Append(row, cells[k], _context);
         }
-        root.EndStruct();
+        _root!.EndStruct();
     }
 
     public void Dispose()
@@ -352,6 +384,9 @@ internal sealed class SheetReader : IDisposable
         _root?.Dispose();
         _root = null;
         _source.Dispose();
+        _row.Dispose();
+        _header.Dispose();
+        _held.Dispose();
     }
 }
 
@@ -373,8 +408,6 @@ internal struct ColumnInference
     }
 
     private Seen _seen;
-
-    public readonly bool IsEmpty => _seen == Seen.None;
 
     public void Add(in Cell cell, bool date1904)
     {

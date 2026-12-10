@@ -21,7 +21,7 @@ internal static class XlsSharedStrings
         {
             if (!await NextAsync().ConfigureAwait(false) || records.Type != Rt.Sst || records.Size < 8)
                 throw new ExcelFormatException("The shared string table is not where the workbook stream places it.");
-            var parser = new Parser(store);
+            using var parser = new Parser(store);
             parser.Feed(records.Data[8..], continuation: false); // cstTotal, cstUnique
             while (await NextAsync().ConfigureAwait(false) && records.Type == Rt.Continue) parser.Feed(records.Data, continuation: true);
             parser.End();
@@ -36,7 +36,7 @@ internal static class XlsSharedStrings
         async ValueTask<bool> NextAsync() => useAsync ? await records.NextAsync(ct).ConfigureAwait(false) : records.Next();
     }
 
-    private sealed class Parser(SharedStringStore store)
+    private sealed class Parser(SharedStringStore store) : IDisposable
     {
         private readonly BiffText _text = new();
         private bool _inChars;
@@ -92,7 +92,7 @@ internal static class XlsSharedStrings
         private void EndString()
         {
             _inChars = false;
-            long start = store.Length;
+            int start = store.Length;
             int n = _text.ToUtf8(store.Reserve(_text.MaxUtf8));
             store.Truncate(start + n);
             store.EndString();
@@ -104,5 +104,7 @@ internal static class XlsSharedStrings
         }
 
         private static ExcelFormatException SplitHeader() => new("A shared string's header is split across records.");
+
+        public void Dispose() => _text.Dispose();
     }
 }

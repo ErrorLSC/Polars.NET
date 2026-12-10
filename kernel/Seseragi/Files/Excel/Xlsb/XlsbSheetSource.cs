@@ -190,27 +190,18 @@ internal sealed class XlsbSheetSource : SheetSource
                 case Brt.CellBlank:
                     return;
                 case Brt.CellRk:
-                    Number(row, (int)column, Rk(x.U32()), kind);
+                    row.AddNumber((int)column, Rk(x.U32()), kind);
                     return;
                 case Brt.CellReal or Brt.FmlaNum:
-                    Number(row, (int)column, x.F64(), kind);
+                    row.AddNumber((int)column, x.F64(), kind);
                     return;
                 case Brt.CellBool or Brt.FmlaBool:
-                {
-                    ref Cell cell = ref row.Add();
-                    cell.Column = (int)column;
-                    cell.Type = CellType.Boolean;
-                    cell.Number = x.U8() != 0 ? 1 : 0;
+                    row.AddBoolean((int)column, x.U8() != 0);
                     return;
-                }
                 case Brt.CellError or Brt.FmlaError:
-                {
                     x.U8(); // BErr: every error reads as null
-                    ref Cell cell = ref row.Add();
-                    cell.Column = (int)column;
-                    cell.Type = CellType.Error;
+                    row.AddError((int)column);
                     return;
-                }
                 case Brt.CellSt or Brt.FmlaString:
                     Text(row, (int)column, x.WideStringBytes());
                     return;
@@ -219,28 +210,10 @@ internal sealed class XlsbSheetSource : SheetSource
                     Text(row, (int)column, x.WideStringBytes());
                     return;
                 case Brt.CellIsst:
-                {
-                    uint index = x.U32();
-                    // Empty text is an empty cell; an index beyond the table fails when the value is read.
-                    if (_sharedStrings is not null && index < (uint)_sharedStrings.Count && _sharedStrings.Get((int)index).IsEmpty) return;
-                    if (index > int.MaxValue) throw new ExcelFormatException($"Invalid shared string index {index}.");
-                    ref Cell cell = ref row.Add();
-                    cell.Column = (int)column;
-                    cell.Type = CellType.SharedString;
-                    cell.Offset = (int)index;
+                    row.AddSharedString((int)column, x.U32(), _sharedStrings);
                     return;
-                }
             }
         }
-    }
-
-    private static void Number(RowBuffer row, int column, double value, ExcelValueKind kind)
-    {
-        ref Cell cell = ref row.Add();
-        cell.Column = column;
-        cell.Type = CellType.Number;
-        cell.Number = value;
-        cell.Kind = kind;
     }
 
     private static void Text(RowBuffer row, int column, ReadOnlySpan<byte> utf16)

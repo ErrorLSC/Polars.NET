@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.Unicode;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Files.Excel.Xlsb;
 
@@ -33,11 +33,7 @@ internal static class Brt
     public const int EndBundleShs = 144;
     public const int WbProp = 153;
     public const int BundleSh = 156;
-    public const int BeginSst = 159;
-    public const int EndSst = 160;
     public const int BeginList = 343;
-    public const int BeginFmts = 615;
-    public const int EndFmts = 616;
     public const int BeginCellXfs = 617;
     public const int EndCellXfs = 618;
 }
@@ -78,7 +74,7 @@ internal static class Biff12
     /// <summary>Enumerates the records of a part held whole in memory.</summary>
     public static RecordEnumerator Records(ReadOnlySpan<byte> part) => new(part);
 
-    internal static ExcelFormatException Truncated(int type) => new($"A binary workbook record (type {type}) is shorter than its contents.");
+    internal static ExcelFormatException Truncated(int type) => new($"A workbook record (type {type}) is shorter than its contents.");
 }
 
 /// <summary>The records of a part in memory, in order; a truncated last record is an error.</summary>
@@ -112,7 +108,7 @@ internal ref struct RecordReader(ReadOnlySpan<byte> data, int type)
     private readonly ReadOnlySpan<byte> _data = data;
     private readonly int _type = type;
 
-    public int Position { get; set; }
+    public int Position { get; private set; }
 
     public readonly int Remaining => _data.Length - Position;
 
@@ -172,7 +168,8 @@ internal static class WideText
 
     public static int ToUtf8(ReadOnlySpan<byte> utf16, Span<byte> destination)
     {
-        Utf8.FromUtf16(MemoryMarshal.Cast<byte, char>(utf16), destination, out _, out int written);
+        Utf16Utf8.Transcode(MemoryMarshal.Cast<byte, ushort>(utf16), !BitConverter.IsLittleEndian, destination, replace: true, final: true,
+            out _, out int written);
         return written;
     }
 

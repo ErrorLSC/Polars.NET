@@ -3,7 +3,9 @@ using System.Numerics;
 using System.Text;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Text;
+using Kaminari.Seseragi.Files.Excel.Xml;
 
 namespace Kaminari.Seseragi.Files.Excel.Reading;
 
@@ -22,7 +24,8 @@ internal sealed class AppendContext(string sheet, bool date1904)
 
 /// <summary>
 /// Appends cells to one Arrow column of a fixed type. Error and empty cells are nulls; a value the type cannot hold
-/// raises <see cref="ExcelValueException"/>.
+/// raises <see cref="ExcelValueException"/>. Text into a column of another type is parsed when the type was given
+/// (trimmed; ISO 8601 for temporal types), refused when it was inferred.
 /// </summary>
 internal abstract class ColumnAppender(NativeColumnBuilder builder)
 {
@@ -62,37 +65,30 @@ internal abstract class ColumnAppender(NativeColumnBuilder builder)
         _ => null,
     };
 
-    /// <summary>Microseconds per unit (seconds 1e6, milliseconds 1e3, microseconds 1); nanoseconds give -1000.</summary>
-    protected static long PerUnit(TimeUnit unit) => unit switch
-    {
-        TimeUnit.Second => 1_000_000,
-        TimeUnit.Millisecond => 1_000,
-        TimeUnit.Microsecond => 1,
-        _ => -1_000,
-    };
-
-    /// <summary>Microseconds in a unit, exactly; false when the value has a finer part than the unit holds.</summary>
-    protected static bool TryToUnit(long micros, long perUnit, out long value)
-    {
-        if (perUnit < 0)
-        {
-            value = micros * -perUnit;
-            return true;
-        }
-        value = Math.DivRem(micros, perUnit, out long rem);
-        return rem == 0;
-    }
+    /// <summary>The column's type as messages show it.</summary>
+    protected string TypeText => ArrowTypes.Describe(Builder.Type);
 
     protected ExcelValueException Fail(AppendContext context, RowBuffer row, in Cell cell, string what) =>
         context.Mismatch(row.Row, cell, what, Inferred);
 
-    /// <summary>Text into a non-string column: parsed for a given type, refused for an inferred one.</summary>
-    protected void RequireParse(AppendContext context, RowBuffer row, in Cell cell)
+    /// <summary>The text of a string cell to parse into the column (trimmed); refused when the type was inferred.</summary>
+    protected ReadOnlySpan<byte> ParseText(AppendContext context, RowBuffer row, in Cell cell)
     {
-        if (Inferred) throw Fail(context, row, cell, $"holds text '{Text(row, cell)}' in a {Builder.Type.Name} column");
+        if (Inferred) throw Fail(context, row, cell, $"holds text '{Shown(row, cell)}' in a column of type {TypeText}");
+        return XmlText.Trim(row.GetText(cell));
     }
 
-    protected static string Text(RowBuffer row, in Cell cell) => Encoding.UTF8.GetString(row.GetText(cell));
+    /// <summary>Nanoseconds as a value of the column's unit; refused when finer than the unit or out of its range.</summary>
+    protected long ToUnit(Int128 nanos, TimeUnit unit, AppendContext context, RowBuffer row, in Cell cell)
+    {
+        if (ExcelDates.TryToUnit(nanos, unit, out long value)) return value;
+        throw Fail(context, row, cell, nanos % ArrowTypes.NanosPerUnit(unit) != 0
+            ? $"holds a value finer than its {TypeText} column holds"
+            : $"holds a value outside what its {TypeText} column holds");
+    }
+
+    /// <summary>A string cell's text for a message (shortened).</summary>
+    protected static string Shown(RowBuffer row, in Cell cell) => Utf8Text.Shown(row.GetText(cell));
 
     protected static string Describe(in Cell cell) => cell.Type switch
     {
@@ -119,11 +115,10 @@ internal sealed class BooleanAppender() : ColumnAppender(new NativeBooleanBuilde
                 b.Append(cell.Number != 0);
                 return;
             case CellType.String or CellType.SharedString:
-                RequireParse(context, row, cell);
-                var text = Xml.XmlText.Trim(row.GetText(cell));
+                var text = ParseText(context, row, cell);
                 if (Ascii.EqualsIgnoreCase(text, "true"u8)) b.Append(true);
                 else if (Ascii.EqualsIgnoreCase(text, "false"u8)) b.Append(false);
-                else throw Fail(context, row, cell, $"holds '{Text(row, cell)}', not a boolean");
+                else throw Fail(context, row, cell, $"holds '{Shown(row, cell)}', not a boolean");
                 return;
             default:
                 throw Fail(context, row, cell, $"{Describe(cell)}, not a boolean");
@@ -137,6 +132,19 @@ internal sealed class IntegerAppender<T>(IArrowType type) : ColumnAppender(Nativ
     private static readonly double Min = double.CreateTruncating(T.MinValue);
     private static readonly double MaxExclusive = double.CreateTruncating(T.MaxValue) + 1.0;
 
+    // As the CSV and JSON readers name the types in their refusals.
+    private readonly string _label = type switch
+    {
+        Int8Type => "an Int8 integer",
+        Int16Type => "an Int16 integer",
+        Int32Type => "an Int32 integer",
+        Int64Type => "an Int64 integer",
+        UInt8Type => "a UInt8 integer",
+        UInt16Type => "a UInt16 integer",
+        UInt32Type => "a UInt32 integer",
+        _ => "a UInt64 integer",
+    };
+
     public override void Append(RowBuffer row, in Cell cell, AppendContext context)
     {
         var b = (NativeFixedWidthBuilder<T>)Builder;
@@ -145,13 +153,12 @@ internal sealed class IntegerAppender<T>(IArrowType type) : ColumnAppender(Nativ
             case CellType.Number:
                 double v = cell.Number;
                 if (v != Math.Floor(v) || !(v >= Min && v < MaxExclusive))
-                    throw Fail(context, row, cell, $"holds {v.ToString(CultureInfo.InvariantCulture)}, which is not a {Builder.Type.Name} integer");
+                    throw Fail(context, row, cell, $"holds {v.ToString(CultureInfo.InvariantCulture)}, which is not {_label}");
                 b.Append(T.CreateTruncating(v));
                 return;
             case CellType.String or CellType.SharedString:
-                RequireParse(context, row, cell);
-                if (!T.TryParse(Xml.XmlText.Trim(row.GetText(cell)), NumberStyles.Integer, CultureInfo.InvariantCulture, out T parsed))
-                    throw Fail(context, row, cell, $"holds '{Text(row, cell)}', not a {Builder.Type.Name} integer");
+                if (!T.TryParse(ParseText(context, row, cell), NumberStyles.Integer, CultureInfo.InvariantCulture, out T parsed))
+                    throw Fail(context, row, cell, $"holds '{Shown(row, cell)}', not {_label}");
                 b.Append(parsed);
                 return;
             default:
@@ -172,9 +179,8 @@ internal sealed class FloatAppender<T>(IArrowType type) : ColumnAppender(NativeC
                 b.Append(T.CreateTruncating(cell.Number));
                 return;
             case CellType.String or CellType.SharedString:
-                RequireParse(context, row, cell);
-                if (!T.TryParse(Xml.XmlText.Trim(row.GetText(cell)), NumberStyles.Float, CultureInfo.InvariantCulture, out T parsed))
-                    throw Fail(context, row, cell, $"holds '{Text(row, cell)}', not a number");
+                if (!T.TryParse(ParseText(context, row, cell), NumberStyles.Float, CultureInfo.InvariantCulture, out T parsed))
+                    throw Fail(context, row, cell, $"holds '{Shown(row, cell)}', not a number");
                 b.Append(parsed);
                 return;
             default:
@@ -214,14 +220,13 @@ internal sealed class DecimalAppender(Decimal128Type type) : ColumnAppender(Nati
                 text = buffer[..n];
                 break;
             case CellType.String or CellType.SharedString:
-                RequireParse(context, row, cell);
-                text = Xml.XmlText.Trim(row.GetText(cell));
+                text = ParseText(context, row, cell);
                 break;
             default:
                 throw Fail(context, row, cell, $"{Describe(cell)}, not a decimal");
         }
         if (!DecimalText.TryParse(text, type.Precision, type.Scale, out Int128 unscaled))
-            throw Fail(context, row, cell, $"holds '{Encoding.UTF8.GetString(text)}', which decimal({type.Precision}, {type.Scale}) cannot hold exactly");
+            throw Fail(context, row, cell, $"holds '{Utf8Text.Shown(text)}', which {TypeText} cannot hold exactly");
         b.Append(unscaled);
     }
 }
@@ -242,10 +247,9 @@ internal sealed class DateAppender(IArrowType type, long perDay) : ColumnAppende
                 micros = cell.Micros;
                 break;
             case CellType.String or CellType.SharedString:
-                RequireParse(context, row, cell);
-                if (!DateOnly.TryParseExact(Text(row, cell).Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var d))
-                    throw Fail(context, row, cell, $"holds '{Text(row, cell)}', not a yyyy-mm-dd date");
-                micros = (d.DayNumber - 719_162L) * ExcelDates.MicrosPerDay;
+                if (!IsoTemporal.TryParseDate(ParseText(context, row, cell), out int parsed))
+                    throw Fail(context, row, cell, $"holds '{Shown(row, cell)}', not a yyyy-mm-dd date");
+                micros = parsed * ExcelDates.MicrosPerDay;
                 break;
             default:
                 throw Fail(context, row, cell, $"{Describe(cell)}, not a date");
@@ -259,142 +263,114 @@ internal sealed class DateAppender(IArrowType type, long perDay) : ColumnAppende
 
 /// <summary>
 /// Timestamps: the workbook's wall-clock value; with a time zone it is that zone's local time (stored as the UTC
-/// instant). A part finer than the unit is refused.
+/// instant). Text with an offset (or <c>Z</c>) is that instant, other text a wall-clock time. A part finer than the
+/// unit is refused.
 /// </summary>
 internal sealed class TimestampAppender(TimestampType type) : ColumnAppender(NativeColumnBuilder.Create(type))
 {
-    private readonly long _perUnit = PerUnit(type.Unit);
-    private readonly TimeZoneInfo? _zone = string.IsNullOrEmpty(type.Timezone) ? null : TimeZones.Find(type.Timezone);
+    private const long NanosPerSecond = 1_000_000_000;
+
+    private readonly TimeZoneOffsets? _zone = string.IsNullOrEmpty(type.Timezone) ? null
+        : TimeZoneOffsets.For(type.Timezone) ?? throw new ArgumentException($"Unknown time zone '{type.Timezone}'.");
 
     public override void Append(RowBuffer row, in Cell cell, AppendContext context)
     {
-        long micros;
+        Int128 nanos;
+        bool wall = true;
         switch (cell.Type)
         {
             case CellType.Number:
-                if (!ExcelDates.TryToUnixMicros(cell.Number, context.Date1904, out micros))
+                if (!ExcelDates.TryToUnixMicros(cell.Number, context.Date1904, out long micros))
                     throw Fail(context, row, cell, $"holds {cell.Number.ToString(CultureInfo.InvariantCulture)}, outside Excel's dates");
+                nanos = (Int128)micros * 1000;
                 break;
             case CellType.Temporal when cell.Kind != ExcelValueKind.Duration:
-                micros = cell.Kind == ExcelValueKind.Time
+                nanos = (Int128)(cell.Kind == ExcelValueKind.Time
                     ? ExcelDates.UnixDays(0, context.Date1904) * ExcelDates.MicrosPerDay + cell.Micros
-                    : cell.Micros;
+                    : cell.Micros) * 1000;
                 break;
             case CellType.String or CellType.SharedString:
-                RequireParse(context, row, cell);
-                if (!DateTime.TryParse(Text(row, cell), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var dt))
-                    throw Fail(context, row, cell, $"holds '{Text(row, cell)}', not a datetime");
-                micros = (dt.Ticks - DateTime.UnixEpoch.Ticks) / 10;
+                if (!IsoTemporal.TryParseDatetime(ParseText(context, row, cell), out nanos, out bool zoned))
+                    throw Fail(context, row, cell, $"holds '{Shown(row, cell)}', not an ISO 8601 datetime");
+                wall = !zoned;
                 break;
             default:
                 throw Fail(context, row, cell, $"{Describe(cell)}, not a datetime");
         }
-        if (_zone is not null) micros = ToUtc(micros, row, cell, context);
-        if (!TryToUnit(micros, _perUnit, out long value))
-            throw Fail(context, row, cell, $"holds a time finer than the column's unit ({type.Unit})");
-        ((NativeFixedWidthBuilder<long>)Builder).Append(value);
+        if (_zone is not null && wall) nanos = ToUtc(nanos, row, cell, context);
+        ((NativeFixedWidthBuilder<long>)Builder).Append(ToUnit(nanos, type.Unit, context, row, cell));
     }
 
-    private long ToUtc(long wallMicros, RowBuffer row, in Cell cell, AppendContext context)
+    private Int128 ToUtc(Int128 wallNanos, RowBuffer row, in Cell cell, AppendContext context)
     {
-        var wall = new DateTime(DateTime.UnixEpoch.Ticks + wallMicros * 10, DateTimeKind.Unspecified);
-        if (_zone!.IsInvalidTime(wall))
+        var (seconds, rest) = Int128.DivRem(wallNanos, NanosPerSecond);
+        if (rest < 0)
+        {
+            seconds--;
+            rest += NanosPerSecond;
+        }
+        if (!_zone!.TryUtcOf((long)seconds, out long utc))
+        {
+            var wall = DateTime.UnixEpoch.AddSeconds((double)seconds);
             throw Fail(context, row, cell, $"holds {wall:yyyy-MM-dd HH:mm:ss}, which does not exist in time zone {type.Timezone}");
-        var utc = TimeZoneInfo.ConvertTimeToUtc(wall, _zone);
-        return (utc.Ticks - DateTime.UnixEpoch.Ticks) / 10;
+        }
+        return (Int128)utc * NanosPerSecond + rest;
     }
 }
 
-/// <summary>Time of day: values in [0, 1) days only.</summary>
+/// <summary>Time of day: values in [0, 1) days only (one that rounds to a whole day is the day's last microsecond).</summary>
 internal sealed class TimeAppender(IArrowType type, TimeUnit unit) : ColumnAppender(NativeColumnBuilder.Create(type))
 {
-    private readonly long _perUnit = PerUnit(unit);
-
     public override void Append(RowBuffer row, in Cell cell, AppendContext context)
     {
-        long micros;
+        Int128 nanos;
         switch (cell.Type)
         {
             case CellType.Number:
                 if (cell.Number is not (>= 0 and < 1))
                     throw Fail(context, row, cell, $"holds {cell.Number.ToString(CultureInfo.InvariantCulture)} days, not a time of day");
-                micros = (long)Math.Round(cell.Number * ExcelDates.MicrosPerDay, MidpointRounding.AwayFromZero);
-                if (micros == ExcelDates.MicrosPerDay)
-                    throw Fail(context, row, cell, "holds 24:00:00, not a time of day");
+                nanos = (Int128)ExcelDates.TimeOfDayMicros(cell.Number) * 1000;
                 break;
             case CellType.Temporal when cell.Kind == ExcelValueKind.Time:
-                micros = cell.Micros;
+                nanos = (Int128)cell.Micros * 1000;
                 break;
             case CellType.String or CellType.SharedString:
-                RequireParse(context, row, cell);
-                if (!TimeOnly.TryParse(Text(row, cell), CultureInfo.InvariantCulture, out var t))
-                    throw Fail(context, row, cell, $"holds '{Text(row, cell)}', not a time");
-                micros = t.Ticks / 10;
+                if (!IsoTemporal.TryParseTime(ParseText(context, row, cell), out long parsed))
+                    throw Fail(context, row, cell, $"holds '{Shown(row, cell)}', not an HH:mm[:ss] time");
+                nanos = parsed;
                 break;
             default:
                 throw Fail(context, row, cell, $"{Describe(cell)}, not a time of day");
         }
-        if (!TryToUnit(micros, _perUnit, out long value))
-            throw Fail(context, row, cell, $"holds a time finer than the column's unit ({unit})");
+        long value = ToUnit(nanos, unit, context, row, cell);
         if (Builder is NativeFixedWidthBuilder<int> b32) b32.Append((int)value);
         else ((NativeFixedWidthBuilder<long>)Builder).Append(value);
     }
 }
 
-/// <summary>Durations: the serial number counts days (any sign).</summary>
+/// <summary>Durations: the serial number counts days (any sign); text as <see cref="CellText.TryParseDuration"/> reads it.</summary>
 internal sealed class DurationAppender(DurationType type) : ColumnAppender(NativeColumnBuilder.Create(type))
 {
-    private readonly long _perUnit = PerUnit(type.Unit);
-
     public override void Append(RowBuffer row, in Cell cell, AppendContext context)
     {
-        long micros;
+        Int128 nanos;
         switch (cell.Type)
         {
             case CellType.Number:
-                if (!ExcelDates.TryToDurationMicros(cell.Number, out micros))
+                if (!ExcelDates.TryToDurationMicros(cell.Number, out long micros))
                     throw Fail(context, row, cell, $"holds {cell.Number.ToString(CultureInfo.InvariantCulture)}, not a duration");
+                nanos = (Int128)micros * 1000;
                 break;
             case CellType.Temporal when cell.Kind is ExcelValueKind.Time or ExcelValueKind.Duration:
-                micros = cell.Micros;
+                nanos = (Int128)cell.Micros * 1000;
                 break;
             case CellType.String or CellType.SharedString:
-                RequireParse(context, row, cell);
-                if (!TimeSpan.TryParse(Text(row, cell), CultureInfo.InvariantCulture, out var ts))
-                    throw Fail(context, row, cell, $"holds '{Text(row, cell)}', not a duration");
-                micros = ts.Ticks / 10;
+                if (!CellText.TryParseDuration(ParseText(context, row, cell), out nanos))
+                    throw Fail(context, row, cell, $"holds '{Shown(row, cell)}', not a duration");
                 break;
             default:
                 throw Fail(context, row, cell, $"{Describe(cell)}, not a duration");
         }
-        if (!TryToUnit(micros, _perUnit, out long value))
-            throw Fail(context, row, cell, $"holds a duration finer than the column's unit ({type.Unit})");
-        ((NativeFixedWidthBuilder<long>)Builder).Append(value);
+        ((NativeFixedWidthBuilder<long>)Builder).Append(ToUnit(nanos, type.Unit, context, row, cell));
     }
-}
-
-/// <summary>IANA or Windows time zone ids.</summary>
-internal static class TimeZones
-{
-    public static TimeZoneInfo Find(string id)
-    {
-        if (id is "UTC" or "Etc/UTC" or "Z" or "+00:00") return TimeZoneInfo.Utc;
-        if (TimeSpanOffset(id) is { } offset)
-            return TimeZoneInfo.CreateCustomTimeZone(id, offset, id, id);
-        try
-        {
-            return TimeZoneInfo.FindSystemTimeZoneById(id);
-        }
-        catch (Exception e) when (e is TimeZoneNotFoundException or InvalidTimeZoneException)
-        {
-            throw new ArgumentException($"Unknown time zone '{id}'.", e);
-        }
-    }
-
-    // Fixed offsets as Arrow allows them: "+09:00", "-05:30".
-    private static TimeSpan? TimeSpanOffset(string id) =>
-        id.Length == 6 && id[0] is '+' or '-' && id[3] == ':'
-        && int.TryParse(id.AsSpan(1, 2), CultureInfo.InvariantCulture, out int h) && int.TryParse(id.AsSpan(4, 2), CultureInfo.InvariantCulture, out int m)
-            ? (id[0] == '-' ? -1 : 1) * new TimeSpan(h, m, 0)
-            : null;
 }

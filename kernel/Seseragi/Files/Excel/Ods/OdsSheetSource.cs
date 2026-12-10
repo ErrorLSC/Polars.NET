@@ -1,4 +1,6 @@
+using System.Runtime.CompilerServices;
 using System.Text;
+using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.Excel.Reading;
 using Kaminari.Seseragi.Files.Excel.Xml;
 
@@ -53,8 +55,12 @@ internal sealed class OdsSheetSource : SheetSource
     private int _skipDepth = -1; // an element being left out with its content
     private int _paragraphDepth = -1;
     private int _paragraphs;
-    private byte[] _text = new byte[256];
-    private int _textLength;
+    private int _textStart;     // where the cell's text starts in the row's text
+
+    // The last cell style looked up for a time value, and what it said (cells of a column share their style).
+    private StyleName _lastStyle;
+    private int _lastStyleLength = -1;
+    private bool _lastStyleElapsed;
 
     // A repeated row still to hand out.
     private RowBuffer? _repeat;
@@ -147,11 +153,11 @@ internal sealed class OdsSheetSource : SheetSource
                         if (started != Step.NeedMore) return started;
                         break;
                     case XmlToken.EndElement:
-                        var ended = EndElement(ref x, row);
+                        var ended = EndElement(row);
                         if (ended != Step.NeedMore) return ended;
                         break;
                     case XmlToken.Text when _paragraphDepth >= 0 && _skipDepth < 0:
-                        AppendText(x.Text, x.IsCData);
+                        row.AppendXmlText(x.Text, x.IsCData);
                         break;
                 }
             }
@@ -184,7 +190,7 @@ internal sealed class OdsSheetSource : SheetSource
         }
         else if (_cellDepth >= 0)
         {
-            CellContent(ref x);
+            CellContent(ref x, row);
         }
         else if (_rowDepth >= 0)
         {
@@ -235,7 +241,7 @@ internal sealed class OdsSheetSource : SheetSource
         _depth++;
     }
 
-    private Step EndElement(ref XmlSpanScanner x, RowBuffer row)
+    private Step EndElement(RowBuffer row)
     {
         _depth--;
         if (_skipDepth >= 0)
@@ -287,7 +293,7 @@ internal sealed class OdsSheetSource : SheetSource
     {
         if (!x.TryGetAttribute(attribute, out var raw)) return 1;
         if (!long.TryParse(XmlText.Trim(raw), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long n) || n < 1)
-            throw new ExcelFormatException($"Sheet '{_sheet}' has an invalid {Encoding.ASCII.GetString(attribute)} value '{Encoding.UTF8.GetString(raw)}'.");
+            throw new ExcelFormatException($"Sheet '{_sheet}' has an invalid {Encoding.ASCII.GetString(attribute)} value '{Utf8Text.Shown(raw)}'.");
         return n;
     }
 
@@ -300,7 +306,7 @@ internal sealed class OdsSheetSource : SheetSource
         _cellType = CellType.Empty;
         _cellKind = ExcelValueKind.Number;
         _cellText = false;
-        _textLength = 0;
+        _textStart = row.TextLength;
         _paragraphs = 0;
         ReadOnlySpan<byte> type = default, value = default, date = default, time = default, boolean = default, text = default, style = default;
         bool error = false, hasText = false;
@@ -345,8 +351,8 @@ internal sealed class OdsSheetSource : SheetSource
         {
             if (!OdsValues.TryParseDuration(time, out _cellMicros)) throw Bad("time", time);
             _cellType = CellType.Temporal;
-            string? styleName = !style.IsEmpty ? XmlText.DecodeString(style, false) : _rowStyle ?? ColumnStyle(_column);
-            _cellKind = _styles.IsElapsed(styleName) || _cellMicros is < 0 or >= 86_400_000_000L ? ExcelValueKind.Duration : ExcelValueKind.Time;
+            bool elapsed = !style.IsEmpty ? Elapsed(style) : _styles.IsElapsed(_rowStyle ?? ColumnStyle(_column));
+            _cellKind = elapsed || _cellMicros is < 0 or >= ExcelDates.MicrosPerDay ? ExcelValueKind.Duration : ExcelValueKind.Time;
         }
         else if (type.SequenceEqual("boolean"u8))
         {
@@ -357,8 +363,7 @@ internal sealed class OdsSheetSource : SheetSource
         {
             if (hasText)
             {
-                EnsureText(text.Length);
-                _textLength = XmlText.DecodeEntities(text, _text);
+                row.AppendXmlText(text, cdata: false);
                 _cellType = CellType.String;
             }
             else
@@ -374,7 +379,28 @@ internal sealed class OdsSheetSource : SheetSource
         }
 
         ExcelFormatException Bad(string what, ReadOnlySpan<byte> raw) =>
-            new($"Sheet '{_sheet}' has an invalid {what} value '{Encoding.UTF8.GetString(raw)}' in cell {Address(_column)}.");
+            new($"Sheet '{_sheet}' has an invalid {what} value '{Utf8Text.Shown(raw)}' in cell {Address(_column)}.");
+    }
+
+    // Whether a cell style shows time values as elapsed time; the last style asked about is remembered by its bytes.
+    private bool Elapsed(ReadOnlySpan<byte> style)
+    {
+        Span<byte> last = _lastStyle;
+        if (style.Length == _lastStyleLength && style.SequenceEqual(last[..style.Length])) return _lastStyleElapsed;
+        bool elapsed = _styles.IsElapsed(XmlText.DecodeString(style, false));
+        if (style.Length <= last.Length)
+        {
+            style.CopyTo(last);
+            _lastStyleLength = style.Length;
+            _lastStyleElapsed = elapsed;
+        }
+        return elapsed;
+    }
+
+    [InlineArray(64)]
+    private struct StyleName
+    {
+        private byte _first;
     }
 
     private string? ColumnStyle(long column)
@@ -385,14 +411,14 @@ internal sealed class OdsSheetSource : SheetSource
     }
 
     // An element inside a cell: paragraphs (when the cell's text is its value) and what they hold.
-    private void CellContent(ref XmlSpanScanner x)
+    private void CellContent(ref XmlSpanScanner x, RowBuffer row)
     {
         bool empty = x.IsEmptyElement;
         if (_paragraphDepth < 0)
         {
             if (_cellText && (x.Is("p"u8) || x.Is("h"u8)))
             {
-                if (_paragraphs++ > 0) AppendByte((byte)'\n');
+                if (_paragraphs++ > 0) Append(row, (byte)'\n', 1);
                 if (!empty)
                 {
                     _paragraphDepth = _depth;
@@ -406,17 +432,17 @@ internal sealed class OdsSheetSource : SheetSource
         if (x.Is("s"u8))
         {
             int count = x.TryGetAttribute("c"u8, out var c) && XmlText.TryParseInt(c, out int n) && n > 0 ? n : 1;
-            Append((byte)' ', count);
+            Append(row, (byte)' ', count);
             Skip(empty);
         }
         else if (x.Is("tab"u8))
         {
-            Append((byte)'\t', 1);
+            Append(row, (byte)'\t', 1);
             Skip(empty);
         }
         else if (x.Is("line-break"u8))
         {
-            Append((byte)'\n', 1);
+            Append(row, (byte)'\n', 1);
             Skip(empty);
         }
         else if (LeftOut(x.LocalName))
@@ -439,38 +465,10 @@ internal sealed class OdsSheetSource : SheetSource
         || name.SequenceEqual("control"u8) || name.SequenceEqual("caption"u8) || name.SequenceEqual("measure"u8)
         || name.SequenceEqual("page-thumbnail"u8) || name.SequenceEqual("scene"u8);
 
-    private void Append(byte b, int count)
+    private static void Append(RowBuffer row, byte b, int count)
     {
-        EnsureText(count);
-        _text.AsSpan(_textLength, count).Fill(b);
-        _textLength += count;
-    }
-
-    // Character data of a paragraph, entities decoded.
-    private void AppendText(ReadOnlySpan<byte> raw, bool cdata)
-    {
-        if (raw.IsEmpty) return;
-        EnsureText(raw.Length);
-        if (cdata)
-        {
-            raw.CopyTo(_text.AsSpan(_textLength));
-            _textLength += raw.Length;
-        }
-        else
-        {
-            _textLength += XmlText.DecodeEntities(raw, _text.AsSpan(_textLength));
-        }
-    }
-
-    private void AppendByte(byte b)
-    {
-        EnsureText(1);
-        _text[_textLength++] = b;
-    }
-
-    private void EnsureText(int more)
-    {
-        if (_textLength + more > _text.Length) Array.Resize(ref _text, Math.Max(_text.Length * 2, _textLength + more));
+        row.ReserveText(count).Fill(b);
+        row.CommitText(count);
     }
 
     private void EndCell(RowBuffer row)
@@ -478,7 +476,8 @@ internal sealed class OdsSheetSource : SheetSource
         _cellDepth = -1;
         _paragraphDepth = -1;
         if (_cellText) _cellType = CellType.String;
-        bool hasValue = _cellType != CellType.Empty && !(_cellType == CellType.String && _textLength == 0); // empty text: an empty cell
+        int length = row.TextLength - _textStart;
+        bool hasValue = _cellType != CellType.Empty && !(_cellType == CellType.String && length == 0); // empty text: an empty cell
         long first = _column;
         _column += _cellRepeat;
         if (!hasValue) return;
@@ -486,14 +485,8 @@ internal sealed class OdsSheetSource : SheetSource
             throw new ExcelFormatException($"Sheet '{_sheet}' has values past column {ExcelCellReference.MaxColumns} in row {_nextRow + 1}, the most a sheet holds.");
         if (_nextRow >= ExcelCellReference.MaxRows)
             throw new ExcelFormatException($"Sheet '{_sheet}' has values past row {ExcelCellReference.MaxRows}, the most a sheet holds.");
-        int offset = 0, length = 0;
-        if (_cellType == CellType.String)
-        {
-            var into = row.ReserveText(_textLength);
-            _text.AsSpan(0, _textLength).CopyTo(into);
-            offset = row.CommitText(_textLength);
-            length = _textLength;
-        }
+        int offset = _cellType == CellType.String ? _textStart : 0;
+        if (_cellType != CellType.String) length = 0;
         for (long c = first; c < _column; c++)
         {
             ref Cell cell = ref row.Add();
@@ -511,5 +504,6 @@ internal sealed class OdsSheetSource : SheetSource
     {
         _reader.Dispose();
         _stream.Dispose();
+        _repeat?.Dispose();
     }
 }

@@ -1,5 +1,6 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.Excel.Reading;
 using Kaminari.Seseragi.Files.IO;
 
@@ -106,11 +107,11 @@ public sealed class ExcelReader : IDisposable, IAsyncDisposable
 
     /// <summary>Opens a sheet of a workbook file.</summary>
     public static ExcelReader Open(string path, ExcelReadOptions? options = null) =>
-        OpenStreamCoreAsync(ExcelWorkbook.OpenFile(path), (options ?? new()) with { LeaveOpen = false }, false, default).AsTask().GetAwaiter().GetResult();
+        DualMode.Sync(OpenStreamCoreAsync(ExcelWorkbook.OpenFile(path), (options ?? new()) with { LeaveOpen = false }, false, default));
 
     /// <summary>Opens a sheet of a workbook in a stream (disposed with the reader unless <see cref="ExcelReadOptions.LeaveOpen"/>).</summary>
     public static ExcelReader Open(Stream stream, ExcelReadOptions? options = null) =>
-        OpenStreamCoreAsync(stream, options ?? new(), false, default).AsTask().GetAwaiter().GetResult();
+        DualMode.Sync(OpenStreamCoreAsync(stream, options ?? new(), false, default));
 
     /// <summary>Opens a sheet of a workbook held in memory, read in place (not copied): the memory must stay as it is until the reader is disposed.</summary>
     public static ExcelReader Open(ReadOnlyMemory<byte> bytes, ExcelReadOptions? options = null) =>

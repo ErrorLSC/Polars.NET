@@ -1,4 +1,3 @@
-using Kaminari.Seseragi.Files.Excel.Packaging;
 using Kaminari.Seseragi.Files.Excel.Reading;
 using Kaminari.Seseragi.Files.Excel.Xml;
 
@@ -75,17 +74,32 @@ internal sealed class XlsxSharedStrings
         }
     }
 
-    // Appends the text of one <si> element (its <t> elements outside <rPh>).
+    // Appends the text of one <si> element.
     private void AddString(ReadOnlySpan<byte> si)
     {
-        long start = _store.Length;
+        int start = _store.Length;
         var x = new XmlSpanScanner(si);
+        ReadRuns(ref x, _store, default);
+        // Escapes may span text tokens split by CDATA; decode over the whole string.
+        if (_store.Length > start) _store.Truncate(start + XmlText.DecodeEscapes(_store.Since(start)));
+        _store.EndString();
+    }
+
+    /// <summary>
+    /// Appends the text of rich text (an <c>&lt;si&gt;</c> or <c>&lt;is&gt;</c>): its <c>&lt;t&gt;</c> elements
+    /// outside phonetic runs (<c>&lt;rPh&gt;</c>), entities decoded, up to the end tag <paramref name="end"/> (or the
+    /// end of the input when empty). False when the input ends first.
+    /// </summary>
+    internal static bool ReadRuns<T>(ref XmlSpanScanner x, T target, ReadOnlySpan<byte> end) where T : IXmlTextTarget
+    {
         int phonetic = 0;
         bool inText = false;
         while (x.Read())
         {
             switch (x.Token)
             {
+                case XmlToken.EndElement when !end.IsEmpty && x.Is(end):
+                    return true;
                 case XmlToken.StartElement when x.Is("rPh"u8):
                     if (!x.IsEmptyElement) phonetic++;
                     break;
@@ -99,31 +113,11 @@ internal sealed class XlsxSharedStrings
                     inText = false;
                     break;
                 case XmlToken.Text when inText:
-                    AppendDecoded(x.Text, x.IsCData);
+                    target.AppendXmlText(x.Text, x.IsCData);
                     break;
             }
         }
-        // Escapes may span text tokens split by CDATA; decode over the whole string.
-        if (_store.Length > start) _store.Truncate(start + XmlText.DecodeEscapes(_store.Since(start)));
-        _store.EndString();
-    }
-
-    private void AppendDecoded(ReadOnlySpan<byte> raw, bool cdata)
-    {
-        if (raw.IsEmpty) return;
-        long at = _store.Length;
-        var into = _store.Reserve(raw.Length);
-        int n;
-        if (cdata)
-        {
-            raw.CopyTo(into);
-            n = raw.Length;
-        }
-        else
-        {
-            n = XmlText.DecodeEntities(raw, into);
-        }
-        _store.Truncate(at + n);
+        return end.IsEmpty;
     }
 
     // "<si" or "<x:si" followed by whitespace, '>' or '/'. nameEnd = index after the (prefixed) name.

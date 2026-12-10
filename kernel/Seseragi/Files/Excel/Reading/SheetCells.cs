@@ -1,3 +1,5 @@
+using Kaminari.Sazanami.Buffers;
+
 namespace Kaminari.Seseragi.Files.Excel.Reading;
 
 /// <summary>What a cell holds, as stored in the file.</summary>
@@ -46,14 +48,21 @@ internal interface ISharedStrings
     ReadOnlySpan<byte> Get(int index);
 }
 
+/// <summary>Where XML character data goes once decoded (a row's text, a shared string being read).</summary>
+internal interface IXmlTextTarget
+{
+    /// <summary>Appends raw XML text (entities decoded unless CDATA); returns the bytes added.</summary>
+    int AppendXmlText(ReadOnlySpan<byte> raw, bool cdata);
+}
+
 /// <summary>
 /// A row of cells as a sheet source produces it: the cells in column order (empty ones left out), and the bytes
-/// of the strings stored inline. Reused from row to row.
+/// of the strings stored inline, in native memory. Reused from row to row.
 /// </summary>
-internal sealed class RowBuffer
+internal sealed class RowBuffer : IDisposable, IXmlTextTarget
 {
-    private Cell[] _cells = new Cell[16];
-    private byte[] _text = new byte[256];
+    private readonly NativeArray<Cell> _cells = new(16);
+    private readonly NativeArray<byte> _text = new(256);
 
     /// <summary>Zero-based row number.</summary>
     public int Row { get; set; }
@@ -76,8 +85,8 @@ internal sealed class RowBuffer
 
     public ref Cell Add()
     {
-        if (Count == _cells.Length) Array.Resize(ref _cells, _cells.Length * 2);
-        ref Cell c = ref _cells[Count++];
+        if (Count == _cells.Capacity) _cells.Grow(Count + 1, Count);
+        ref Cell c = ref _cells.At(Count++);
         c = default;
         return ref c;
     }
@@ -85,10 +94,53 @@ internal sealed class RowBuffer
     /// <summary>Removes the last added cell (it turned out empty).</summary>
     public void RemoveLast() => Count--;
 
+    /// <summary>A number, with the kind its number format gives it.</summary>
+    public void AddNumber(int column, double value, ExcelValueKind kind)
+    {
+        ref Cell cell = ref Add();
+        cell.Column = column;
+        cell.Type = CellType.Number;
+        cell.Number = value;
+        cell.Kind = kind;
+    }
+
+    public void AddBoolean(int column, bool value)
+    {
+        ref Cell cell = ref Add();
+        cell.Column = column;
+        cell.Type = CellType.Boolean;
+        cell.Number = value ? 1 : 0;
+    }
+
+    public void AddError(int column)
+    {
+        ref Cell cell = ref Add();
+        cell.Column = column;
+        cell.Type = CellType.Error;
+    }
+
+    /// <summary>
+    /// A shared string by index: none when the table holds empty text there (an empty cell); an index beyond the table
+    /// fails when the value is read.
+    /// </summary>
+    public void AddSharedString(int column, uint index, ISharedStrings? table)
+    {
+        if (IsEmptyString(index, table)) return;
+        if (index > int.MaxValue) throw new ExcelFormatException($"Invalid shared string index {index}.");
+        ref Cell cell = ref Add();
+        cell.Column = column;
+        cell.Type = CellType.SharedString;
+        cell.Offset = (int)index;
+    }
+
+    /// <summary>Whether the shared string at <paramref name="index"/> is empty text (an empty cell).</summary>
+    public static bool IsEmptyString(uint index, ISharedStrings? table) =>
+        table is not null && index < (uint)table.Count && table.Get((int)index).IsEmpty;
+
     /// <summary>Space for <paramref name="bytes"/> more text bytes at <see cref="TextLength"/>.</summary>
     public Span<byte> ReserveText(int bytes)
     {
-        if (TextLength + bytes > _text.Length) Array.Resize(ref _text, Math.Max(_text.Length * 2, TextLength + bytes));
+        if (TextLength + bytes > _text.Capacity) _text.Grow(checked(TextLength + bytes), TextLength);
         return _text.AsSpan(TextLength, bytes);
     }
 
@@ -106,21 +158,11 @@ internal sealed class RowBuffer
     /// <summary>Drops committed text from <paramref name="length"/> on.</summary>
     public void TruncateText(int length) => TextLength = length;
 
-    /// <summary>Appends raw XML text (entities decoded unless CDATA); returns the bytes added.</summary>
+    /// <inheritdoc/>
     public int AppendXmlText(ReadOnlySpan<byte> raw, bool cdata)
     {
         if (raw.IsEmpty) return 0;
-        var into = ReserveText(raw.Length);
-        int n;
-        if (cdata)
-        {
-            raw.CopyTo(into);
-            n = raw.Length;
-        }
-        else
-        {
-            n = Xml.XmlText.DecodeEntities(raw, into);
-        }
+        int n = Xml.XmlText.Decode(raw, cdata, ReserveText(raw.Length));
         CommitText(n);
         return n;
     }
@@ -133,30 +175,92 @@ internal sealed class RowBuffer
         _ => default,
     };
 
-    /// <summary>Makes this row a copy of <paramref name="other"/> (for rows repeated in the file).</summary>
-    public void CopyFrom(RowBuffer other)
+    /// <summary>The committed text bytes.</summary>
+    public ReadOnlySpan<byte> Text => _text.AsSpan(0, TextLength);
+
+    /// <summary>Makes this row a copy of <paramref name="other"/> (a header kept, a row repeated in the file).</summary>
+    public void CopyFrom(RowBuffer other) => CopyFrom(other.Row, other.Cells, other.Text, other.SharedStrings);
+
+    /// <summary>Makes this row the given cells and text.</summary>
+    public void CopyFrom(int row, ReadOnlySpan<Cell> cells, ReadOnlySpan<byte> text, ISharedStrings? sharedStrings)
     {
-        Row = other.Row;
-        SharedStrings = other.SharedStrings;
+        Row = row;
+        SharedStrings = sharedStrings;
         Clear();
-        foreach (ref readonly var c in other.Cells) Add() = c;
-        other._text.AsSpan(0, other.TextLength).CopyTo(ReserveText(other.TextLength));
-        CommitText(other.TextLength);
+        if (cells.Length > _cells.Capacity) _cells.Reserve(cells.Length);
+        cells.CopyTo(_cells.Span);
+        Count = cells.Length;
+        text.CopyTo(ReserveText(text.Length));
+        CommitText(text.Length);
     }
 
-    /// <summary>A copy of this row (for the rows held back while the schema is inferred).</summary>
-    public RowBuffer Clone()
+    public void Dispose()
     {
-        var copy = new RowBuffer
-        {
-            Row = Row,
-            SharedStrings = SharedStrings,
-            _cells = _cells.AsSpan(0, Count).ToArray(),
-            _text = _text.AsSpan(0, TextLength).ToArray(),
-        };
-        copy.Count = Count;
-        copy.TextLength = TextLength;
-        return copy;
+        _cells.Dispose();
+        _text.Dispose();
+    }
+}
+
+/// <summary>
+/// Rows held back while the column types are inferred, in order: their cells and text in native memory (no object per
+/// row), taken out again into a <see cref="RowBuffer"/>.
+/// </summary>
+internal sealed class HeldRows : IDisposable
+{
+    private struct Entry
+    {
+        public int Row;
+        public int CellStart;
+        public int CellCount;
+        public int TextStart;
+        public int TextLength;
+    }
+
+    private readonly NativeArray<Entry> _rows = new();
+    private readonly NativeArray<Cell> _cells = new();
+    private readonly NativeArray<byte> _text = new();
+    private int _count, _head, _cellCount, _textLength;
+    private ISharedStrings? _sharedStrings; // one table for every row of a sheet
+
+    /// <summary>Rows held and not taken yet.</summary>
+    public int Count => _count - _head;
+
+    public void Add(RowBuffer row)
+    {
+        var cells = row.Cells;
+        var text = row.Text;
+        if ((long)_textLength + text.Length > int.MaxValue)
+            throw new NotSupportedException("The rows held to infer the column types hold more than 2 GiB of text; read with a smaller InferSchemaLength or schema overrides.");
+        if (_count == _rows.Capacity) _rows.Grow(_count + 1, _count);
+        if (_cellCount + cells.Length > _cells.Capacity) _cells.Grow(checked(_cellCount + cells.Length), _cellCount);
+        if (_textLength + text.Length > _text.Capacity) _text.Grow(_textLength + text.Length, _textLength);
+        cells.CopyTo(_cells.AsSpan(_cellCount));
+        text.CopyTo(_text.AsSpan(_textLength));
+        _rows[_count++] = new Entry { Row = row.Row, CellStart = _cellCount, CellCount = cells.Length, TextStart = _textLength, TextLength = text.Length };
+        _cellCount += cells.Length;
+        _textLength += text.Length;
+        _sharedStrings = row.SharedStrings;
+    }
+
+    /// <summary>The cells of the held row <paramref name="index"/> (from the first not taken).</summary>
+    public ReadOnlySpan<Cell> CellsAt(int index)
+    {
+        ref Entry e = ref _rows[_head + index];
+        return _cells.AsSpan(e.CellStart, e.CellCount);
+    }
+
+    /// <summary>Takes the first held row into <paramref name="row"/>.</summary>
+    public void TakeInto(RowBuffer row)
+    {
+        ref Entry e = ref _rows[_head++];
+        row.CopyFrom(e.Row, _cells.AsSpan(e.CellStart, e.CellCount), _text.AsSpan(e.TextStart, e.TextLength), _sharedStrings);
+    }
+
+    public void Dispose()
+    {
+        _rows.Dispose();
+        _cells.Dispose();
+        _text.Dispose();
     }
 }
 

@@ -1,10 +1,17 @@
 using System.Buffers.Text;
+using Kaminari.Sazanami.Encodings;
 
 namespace Kaminari.Seseragi.Files.Excel.Writing;
 
-/// <summary>Cells as SpreadsheetML: <c>&lt;c r="B5" s="1" t="…"&gt;&lt;v&gt;…&lt;/v&gt;&lt;/c&gt;</c> inside <c>&lt;row&gt;</c>.</summary>
-internal sealed class XlsxCellSink(XmlOut xml, SharedStringTable? sharedStrings, int columns) : CellSink
+/// <summary>
+/// Cells as SpreadsheetML: <c>&lt;c r="B5" s="1" t="…"&gt;&lt;v&gt;…&lt;/v&gt;&lt;/c&gt;</c> inside <c>&lt;row&gt;</c>.
+/// Strings go to the shared string table (each distinct one once, in order of first use) when there is one, else inline.
+/// </summary>
+internal sealed class XlsxCellSink(XmlOut xml, ByteArrayDictionary? sharedStrings, int columns) : CellSink
 {
+    /// <summary>Cells referring to the shared string table.</summary>
+    public long SharedStringReferences { get; private set; }
+
     private readonly byte[][] _letters = [.. Enumerable.Range(0, columns).Select(Letters)];
     private readonly byte[] _row = new byte[8];
     private int _rowLength;
@@ -97,8 +104,11 @@ internal sealed class XlsxCellSink(XmlOut xml, SharedStringTable? sharedStrings,
         CheckLength(utf8);
         if (sharedStrings is not null)
         {
+            if (sharedStrings.ByteSize + utf8.Length > int.MaxValue)
+                throw Refuse("the shared strings would exceed 2 GiB; write with SharedStrings off");
             Open(0, "s"u8);
-            xml.Int(sharedStrings.Add(utf8));
+            xml.Int(sharedStrings.GetOrAdd(utf8));
+            SharedStringReferences++;
             Close();
             return;
         }

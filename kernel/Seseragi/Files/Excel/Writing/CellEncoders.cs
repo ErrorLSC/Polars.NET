@@ -5,13 +5,14 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Files.Excel.Writing;
 
 /// <summary>
 /// Writes the values of one Arrow column as cells. <see cref="Bind"/> takes each batch's array;
-/// <see cref="Encode"/> writes one value (nothing for null) and returns its width in characters for autofit (-1 for
-/// null).
+/// <see cref="Encode"/> writes one value (nothing for null) and, when asked to measure, returns the width it shows at in
+/// characters, for autofit (-1 for null; 0 when not measuring).
 /// </summary>
 internal abstract class CellEncoder
 {
@@ -19,7 +20,7 @@ internal abstract class CellEncoder
 
     public virtual void Bind(IArrowArray array) => Array = array;
 
-    public abstract int Encode(int index, CellSink sink);
+    public abstract int Encode(int index, CellSink sink, bool measure);
 
     protected static ReadOnlySpan<T> Values<T>(IArrowArray a) where T : unmanaged =>
         MemoryMarshal.Cast<byte, T>(a.Data.Buffers[1].Span)[a.Offset..];
@@ -37,8 +38,8 @@ internal abstract class CellEncoder
         UInt32Type => new SmallIntegerEncoder<uint>(),
         Int64Type => new Int64Encoder(),
         UInt64Type => new UInt64Encoder(),
-        HalfFloatType => new HalfEncoder(),
-        FloatType => new FloatEncoder(),
+        HalfFloatType => new SingleEncoder<Half>(),
+        FloatType => new SingleEncoder<float>(),
         DoubleType => new DoubleEncoder(),
         Decimal32Type d => new DecimalEncoder(4, d.Scale),
         Decimal64Type d => new DecimalEncoder(8, d.Scale),
@@ -58,20 +59,6 @@ internal abstract class CellEncoder
         _ => null,
     };
 
-    /// <summary>Microseconds of a value in <paramref name="unit"/>; false when a nanosecond value has a sub-microsecond part.</summary>
-    protected static bool TryMicros(long value, TimeUnit unit, out long micros)
-    {
-        switch (unit)
-        {
-            case TimeUnit.Second: micros = checked(value * 1_000_000); return true;
-            case TimeUnit.Millisecond: micros = checked(value * 1_000); return true;
-            case TimeUnit.Microsecond: micros = value; return true;
-            default:
-                micros = Math.DivRem(value, 1000, out long rem);
-                return rem == 0;
-        }
-    }
-
     protected static int Digits(long v)
     {
         ulong u = v < 0 ? (ulong)(-(v + 1)) + 1 : (ulong)v;
@@ -83,16 +70,22 @@ internal abstract class CellEncoder
         }
         return n;
     }
+
+    /// <summary>How wide a number shows: its integral digits, and a few for a fraction (12 at most).</summary>
+    protected static int NumberWidth(double v) => Math.Abs(v) < 1e15 ? Math.Min(12, Digits((long)v) + (v == Math.Floor(v) ? 0 : 7)) : 12;
+
+    /// <summary>How wide text shows: its UTF-16 characters.</summary>
+    protected static int TextWidth(ReadOnlySpan<byte> utf8) => Encoding.UTF8.GetCharCount(utf8);
 }
 
 internal sealed class NullEncoder : CellEncoder
 {
-    public override int Encode(int index, CellSink sink) => -1;
+    public override int Encode(int index, CellSink sink, bool measure) => -1;
 }
 
 internal sealed class BooleanEncoder : CellEncoder
 {
-    public override int Encode(int index, CellSink sink)
+    public override int Encode(int index, CellSink sink, bool measure)
     {
         if (Array.IsNull(index)) return -1;
         bool v = ((BooleanArray)Array).GetValue(index)!.Value;
@@ -103,12 +96,12 @@ internal sealed class BooleanEncoder : CellEncoder
 
 internal sealed class SmallIntegerEncoder<T> : CellEncoder where T : unmanaged, IBinaryInteger<T>
 {
-    public override int Encode(int index, CellSink sink)
+    public override int Encode(int index, CellSink sink, bool measure)
     {
         if (Array.IsNull(index)) return -1;
         long v = long.CreateTruncating(Values<T>(Array)[index]);
         sink.Integer(v);
-        return Digits(v);
+        return measure ? Digits(v) : 0;
     }
 }
 
@@ -117,14 +110,14 @@ internal sealed class Int64Encoder : CellEncoder
 {
     private const long Exact = 1L << 53;
 
-    public override int Encode(int index, CellSink sink)
+    public override int Encode(int index, CellSink sink, bool measure)
     {
         if (Array.IsNull(index)) return -1;
         long v = Values<long>(Array)[index];
         if (v is >= -Exact and <= Exact)
         {
             sink.Integer(v);
-            return Digits(v);
+            return measure ? Digits(v) : 0;
         }
         Span<byte> text = stackalloc byte[20];
         Utf8Formatter.TryFormat(v, text, out int n);
@@ -133,55 +126,45 @@ internal sealed class Int64Encoder : CellEncoder
     }
 }
 
+/// <summary>UInt64 by value: a number up to 2^53 (exact as a double), text beyond.</summary>
 internal sealed class UInt64Encoder : CellEncoder
 {
-    public override int Encode(int index, CellSink sink)
+    public override int Encode(int index, CellSink sink, bool measure)
     {
         if (Array.IsNull(index)) return -1;
         ulong v = Values<ulong>(Array)[index];
+        if (v <= 1UL << 53)
+        {
+            sink.UnsignedInteger(v);
+            return measure ? Digits((long)v) : 0;
+        }
         Span<byte> text = stackalloc byte[20];
         Utf8Formatter.TryFormat(v, text, out int n);
-        if (v <= 1UL << 53) sink.UnsignedInteger(v);
-        else sink.String(text[..n]);
+        sink.String(text[..n]);
         return n;
     }
 }
 
-internal sealed class HalfEncoder : CellEncoder
+/// <summary>Float16 and Float32: numbers in their shortest single-precision form; NaN and infinities #NUM!.</summary>
+internal sealed class SingleEncoder<T> : CellEncoder where T : unmanaged, IBinaryFloatingPointIeee754<T>
 {
-    public override int Encode(int index, CellSink sink)
+    public override int Encode(int index, CellSink sink, bool measure)
     {
         if (Array.IsNull(index)) return -1;
-        float v = (float)Values<Half>(Array)[index];
+        float v = float.CreateTruncating(Values<T>(Array)[index]);
         if (!float.IsFinite(v))
         {
             sink.NumError();
             return 5;
         }
         sink.Single(v);
-        return Math.Abs(v) < 1e15f ? Math.Min(12, Digits((long)v) + (v == MathF.Floor(v) ? 0 : 7)) : 12;
-    }
-}
-
-internal sealed class FloatEncoder : CellEncoder
-{
-    public override int Encode(int index, CellSink sink)
-    {
-        if (Array.IsNull(index)) return -1;
-        float v = Values<float>(Array)[index];
-        if (!float.IsFinite(v))
-        {
-            sink.NumError();
-            return 5;
-        }
-        sink.Single(v);
-        return Math.Abs(v) < 1e15f ? Math.Min(12, Digits((long)v) + (v == MathF.Floor(v) ? 0 : 7)) : 12;
+        return measure ? NumberWidth(v) : 0;
     }
 }
 
 internal sealed class DoubleEncoder : CellEncoder
 {
-    public override int Encode(int index, CellSink sink)
+    public override int Encode(int index, CellSink sink, bool measure)
     {
         if (Array.IsNull(index)) return -1;
         double v = Values<double>(Array)[index];
@@ -191,7 +174,7 @@ internal sealed class DoubleEncoder : CellEncoder
             return 5;
         }
         sink.Number(v);
-        return Math.Abs(v) < 1e15 ? Math.Min(12, Digits((long)v) + (v == Math.Floor(v) ? 0 : 7)) : 12;
+        return measure ? NumberWidth(v) : 0;
     }
 }
 
@@ -201,15 +184,29 @@ internal sealed class DoubleEncoder : CellEncoder
 /// </summary>
 internal sealed class DecimalEncoder(int width, int scale) : CellEncoder
 {
-    public override int Encode(int index, CellSink sink)
+    public override int Encode(int index, CellSink sink, bool measure)
     {
         if (Array.IsNull(index)) return -1;
         var bytes = Array.Data.Buffers[1].Span.Slice((Array.Offset + index) * width, width);
-        BigInteger unscaled = new(bytes, isUnsigned: false, isBigEndian: false);
-        Span<byte> text = stackalloc byte[100];
-        int n = Format(unscaled, scale, text);
-        var exact = text[..n];
-        if (double.TryParse(exact, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) && double.IsFinite(d))
+        Span<byte> text = stackalloc byte[DecimalText.MaxFormatBytes];
+        scoped ReadOnlySpan<byte> exact;
+        if (width <= 16 && scale >= 0)
+        {
+            Int128 unscaled = width switch
+            {
+                4 => MemoryMarshal.Read<int>(bytes),
+                8 => MemoryMarshal.Read<long>(bytes),
+                _ => MemoryMarshal.Read<Int128>(bytes),
+            };
+            exact = text[..DecimalText.Format(unscaled, scale, strip: false, text)];
+        }
+        else
+        {
+            // Decimal256 (or a negative scale): through BigInteger.
+            exact = Encoding.ASCII.GetBytes(DecimalText.Format(new BigInteger(bytes, isUnsigned: false, isBigEndian: false), scale, strip: false));
+        }
+        int n = exact.Length;
+        if (FastDouble.TryParse(exact, out double d) && double.IsFinite(d))
         {
             Span<byte> shortest = stackalloc byte[32];
             d.TryFormat(shortest, out int m, default, CultureInfo.InvariantCulture);
@@ -223,35 +220,21 @@ internal sealed class DecimalEncoder(int width, int scale) : CellEncoder
         return n;
     }
 
-    private static int Format(BigInteger unscaled, int scale, Span<byte> dest)
+    /// <summary>Whether two decimal texts (optionally with an exponent) denote the same value.</summary>
+    internal static bool SameValue(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
     {
-        bool negative = unscaled.Sign < 0;
-        string digits = BigInteger.Abs(unscaled).ToString(CultureInfo.InvariantCulture);
-        int n = 0;
-        if (negative) dest[n++] = (byte)'-';
-        if (scale <= 0)
-        {
-            n += Encoding.ASCII.GetBytes(digits, dest[n..]);
-            for (int i = 0; i < -scale && digits != "0"; i++) dest[n++] = (byte)'0';
-            return n;
-        }
-        if (digits.Length <= scale) digits = new string('0', scale - digits.Length + 1) + digits;
-        n += Encoding.ASCII.GetBytes(digits.AsSpan(0, digits.Length - scale), dest[n..]);
-        dest[n++] = (byte)'.';
-        n += Encoding.ASCII.GetBytes(digits.AsSpan(digits.Length - scale), dest[n..]);
-        return n;
+        Span<byte> da = stackalloc byte[a.Length], db = stackalloc byte[b.Length];
+        var (na, la, ea) = Normalize(a, da);
+        var (nb, lb, eb) = Normalize(b, db);
+        return na == nb && ea == eb && da[..la].SequenceEqual(db[..lb]);
     }
 
-    // Whether two decimal texts (optionally with an exponent) denote the same value.
-    internal static bool SameValue(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b) => Normalize(a) == Normalize(b);
-
-    private static (bool Negative, string Digits, int Exponent) Normalize(ReadOnlySpan<byte> text)
+    // The sign, the significant digits (no zeros at either end) into digits, and the exponent of the last one.
+    private static (bool Negative, int Length, int Exponent) Normalize(ReadOnlySpan<byte> text, Span<byte> digits)
     {
         bool negative = false;
-        int i = 0;
+        int i = 0, n = 0, exponent = 0;
         if (i < text.Length && text[i] is (byte)'-' or (byte)'+') negative = text[i++] == (byte)'-';
-        var digits = new StringBuilder();
-        int exponent = 0;
         bool afterPoint = false;
         for (; i < text.Length; i++)
         {
@@ -264,52 +247,51 @@ internal sealed class DecimalEncoder(int width, int scale) : CellEncoder
             }
             else
             {
-                digits.Append((char)c);
+                if (n > 0 || c != (byte)'0') digits[n++] = c;
                 if (afterPoint) exponent--;
             }
         }
-        string d = digits.ToString().TrimStart('0');
-        int trailing = d.Length - d.TrimEnd('0').Length;
-        d = d.TrimEnd('0');
-        if (d.Length == 0) return (false, "0", 0);
-        return (negative, d, exponent + trailing);
+        int end = n;
+        while (end > 0 && digits[end - 1] == (byte)'0') end--;
+        if (end == 0) return (false, 0, 0);
+        return (negative, end, exponent + n - end);
     }
 }
 
 internal sealed class StringEncoder : CellEncoder
 {
-    public override int Encode(int index, CellSink sink)
+    public override int Encode(int index, CellSink sink, bool measure)
     {
         if (Array.IsNull(index)) return -1;
         var offsets = Values<int>(Array);
         int start = offsets[index];
         var bytes = Array.Data.Buffers[2].Span.Slice(start, offsets[index + 1] - start);
         sink.String(bytes);
-        return bytes.Length;
+        return measure ? TextWidth(bytes) : 0;
     }
 }
 
 internal sealed class LargeStringEncoder : CellEncoder
 {
-    public override int Encode(int index, CellSink sink)
+    public override int Encode(int index, CellSink sink, bool measure)
     {
         if (Array.IsNull(index)) return -1;
         var offsets = Values<long>(Array);
         long start = offsets[index];
         var bytes = Array.Data.Buffers[2].Span.Slice(checked((int)start), checked((int)(offsets[index + 1] - start)));
         sink.String(bytes);
-        return bytes.Length;
+        return measure ? TextWidth(bytes) : 0;
     }
 }
 
 internal sealed class StringViewEncoder : CellEncoder
 {
-    public override int Encode(int index, CellSink sink)
+    public override int Encode(int index, CellSink sink, bool measure)
     {
         if (Array.IsNull(index)) return -1;
         var bytes = ((BinaryViewArray)Array).GetBytes(index);
         sink.String(bytes);
-        return bytes.Length;
+        return measure ? TextWidth(bytes) : 0;
     }
 }
 
@@ -321,12 +303,12 @@ internal sealed class DictionaryEncoder<TIndex>(CellEncoder values) : CellEncode
         values.Bind(((DictionaryArray)array).Dictionary);
     }
 
-    public override int Encode(int index, CellSink sink)
+    public override int Encode(int index, CellSink sink, bool measure)
     {
         if (Array.IsNull(index)) return -1;
         var indices = ((DictionaryArray)Array).Indices;
         int at = int.CreateChecked(MemoryMarshal.Cast<byte, TIndex>(indices.Data.Buffers[1].Span)[indices.Offset + index]);
-        return values.Encode(at, sink);
+        return values.Encode(at, sink, measure);
     }
 }
 
@@ -349,7 +331,7 @@ internal static class DictionaryEncoder
 /// <summary>Date32 (days) or Date64 (milliseconds, midnight only) as a serial number with the date format.</summary>
 internal sealed class DateEncoder(ExcelStyle style, long perDay) : CellEncoder
 {
-    public override int Encode(int index, CellSink sink)
+    public override int Encode(int index, CellSink sink, bool measure)
     {
         if (Array.IsNull(index)) return -1;
         long days;
@@ -363,7 +345,11 @@ internal sealed class DateEncoder(ExcelStyle style, long perDay) : CellEncoder
             if (rem != 0) throw sink.Refuse("a Date64 value is not at midnight");
         }
         if (!ExcelDates.TryToSerial(days, 0, out double serial))
-            throw sink.Refuse($"the date {DateOnly.FromDayNumber((int)(days + 719_162)):yyyy-MM-dd} is outside Excel's dates (1900-01-01 to 9999-12-31)");
+        {
+            Span<byte> date = stackalloc byte[IsoTemporal.MaxDateBytes];
+            string text = Encoding.ASCII.GetString(date[..IsoTemporal.FormatDate(days, date)]);
+            throw sink.Refuse($"the date {text} is outside Excel's dates (1900-01-01 to 9999-12-31)");
+        }
         sink.Integer((long)serial, style.Index); // whole days: integer formatting is much cheaper than a double's
         return style.Width;
     }
@@ -372,49 +358,57 @@ internal sealed class DateEncoder(ExcelStyle style, long perDay) : CellEncoder
 /// <summary>Timestamps of any unit; a zoned value is written as the wall-clock time in its zone.</summary>
 internal sealed class TimestampEncoder(ExcelStyle style, TimestampType type) : CellEncoder
 {
-    private readonly TimeZoneInfo? _zone = string.IsNullOrEmpty(type.Timezone) ? null : Reading.TimeZones.Find(type.Timezone);
+    // Instants a day beyond Excel's dates on either side: past them nothing is written, and the arithmetic fits a long.
+    private static readonly Int128 MinMicros = (Int128)(-25_568 - 1) * ExcelDates.MicrosPerDay;
+    private static readonly Int128 MaxMicros = (Int128)(ExcelDates.MaxUnixDay + 2) * ExcelDates.MicrosPerDay;
 
-    public override int Encode(int index, CellSink sink)
+    private readonly TimeZoneOffsets? _zone = string.IsNullOrEmpty(type.Timezone) ? null
+        : TimeZoneOffsets.For(type.Timezone) ?? throw new ArgumentException($"Unknown time zone '{type.Timezone}'.");
+
+    public override int Encode(int index, CellSink sink, bool measure)
     {
         if (Array.IsNull(index)) return -1;
-        if (!TryMicros(Values<long>(Array)[index], type.Unit, out long micros))
+        if (!ExcelDates.TryToMicros(Values<long>(Array)[index], type.Unit, out Int128 exact))
             throw sink.Refuse("a timestamp has a sub-microsecond part, which Excel cannot hold");
-        if (_zone is not null && _zone != TimeZoneInfo.Utc)
-        {
-            var utc = new DateTime(DateTime.UnixEpoch.Ticks + micros * 10, DateTimeKind.Utc);
-            micros = (TimeZoneInfo.ConvertTimeFromUtc(utc, _zone).Ticks - DateTime.UnixEpoch.Ticks) / 10;
-        }
+        if (exact < MinMicros || exact > MaxMicros) throw OutOfRange(sink);
+        long micros = (long)exact;
+        if (_zone is not null) micros += _zone.OffsetAt(IsoTemporal.FloorSeconds(micros, 1_000_000, out _)) * 1_000_000L;
         var (days, ofDay) = ExcelDates.SplitMicros(micros);
-        if (!ExcelDates.TryToSerial(days, ofDay, out double serial))
-            throw sink.Refuse("a timestamp is outside Excel's dates (1900-01-01 to 9999-12-31)");
+        if (!ExcelDates.TryToSerial(days, ofDay, out double serial)) throw OutOfRange(sink);
         if (ofDay == 0) sink.Integer((long)serial, style.Index);
         else sink.Number(serial, style.Index);
         return style.Width;
+
+        static NotSupportedException OutOfRange(CellSink sink) => sink.Refuse("a timestamp is outside Excel's dates (1900-01-01 to 9999-12-31)");
     }
 }
 
+/// <summary>Times of day of any unit, in [00:00, 24:00).</summary>
 internal sealed class TimeEncoder(ExcelStyle style, TimeUnit unit, int width) : CellEncoder
 {
-    public override int Encode(int index, CellSink sink)
+    public override int Encode(int index, CellSink sink, bool measure)
     {
         if (Array.IsNull(index)) return -1;
         long raw = width == 4 ? Values<int>(Array)[index] : Values<long>(Array)[index];
-        if (!TryMicros(raw, unit, out long micros))
+        if (!ExcelDates.TryToMicros(raw, unit, out Int128 micros))
             throw sink.Refuse("a time has a sub-microsecond part, which Excel cannot hold");
-        sink.Number(micros / (double)ExcelDates.MicrosPerDay, style.Index);
+        if (micros < 0 || micros >= ExcelDates.MicrosPerDay)
+            throw sink.Refuse("a time of day is outside 00:00 to 24:00");
+        sink.Number((long)micros / (double)ExcelDates.MicrosPerDay, style.Index);
         return style.Width;
     }
 }
 
+/// <summary>Durations of any unit and sign, as days.</summary>
 internal sealed class DurationEncoder(ExcelStyle style, TimeUnit unit) : CellEncoder
 {
-    public override int Encode(int index, CellSink sink)
+    public override int Encode(int index, CellSink sink, bool measure)
     {
         if (Array.IsNull(index)) return -1;
-        if (!TryMicros(Values<long>(Array)[index], unit, out long micros))
+        if (!ExcelDates.TryToMicros(Values<long>(Array)[index], unit, out Int128 micros))
             throw sink.Refuse("a duration has a sub-microsecond part, which Excel cannot hold");
-        long days = Math.DivRem(micros, ExcelDates.MicrosPerDay, out long rem);
-        sink.Number(days + rem / (double)ExcelDates.MicrosPerDay, style.Index);
+        var (days, rem) = Int128.DivRem(micros, ExcelDates.MicrosPerDay);
+        sink.Number((long)days + (long)rem / (double)ExcelDates.MicrosPerDay, style.Index);
         return style.Width;
     }
 }

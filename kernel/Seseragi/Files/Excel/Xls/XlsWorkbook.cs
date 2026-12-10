@@ -17,6 +17,7 @@ internal sealed class XlsWorkbook : WorkbookSource
     private readonly long[] _offsets;      // stream offset of each sheet's BOF
     private readonly ExcelValueKind[] _kinds; // by XF index (cell and style XFs alike, [MS-XLS] 2.5.168)
     private readonly long _sstOffset;      // -1 without an SST record
+    private readonly string _streamName;
     private SharedStringStore? _sharedStrings;
 
     private XlsWorkbook(CompoundFile file, string streamName, bool date1904, List<ExcelSheetInfo> sheets, long[] offsets, ExcelValueKind[] kinds, long sstOffset)
@@ -37,8 +38,6 @@ internal sealed class XlsWorkbook : WorkbookSource
     public override IReadOnlyList<ExcelSheetInfo> Sheets { get; }
 
     public override IReadOnlyList<ExcelTableInfo> Tables => []; // BIFF8 has no tables (list objects)
-
-    private readonly string _streamName;
 
     /// <summary>The workbook stream of a compound file: "Workbook" ([MS-XLS] 2.1.7.20), else "Book", the BIFF5 name,
     /// which some writers also give BIFF8 streams (the BOF record tells the version). Null when there is neither.</summary>
@@ -91,13 +90,7 @@ internal sealed class XlsWorkbook : WorkbookSource
                     int state = x.U8() & 3;
                     int type = x.U8();
                     if (!TryUnicodeString(ref x, wideCount: false, out string? name)) throw new ExcelFormatException("A sheet name does not fit its BoundSheet8 record.");
-                    var visibility = state switch
-                    {
-                        1 => ExcelSheetVisibility.Hidden,
-                        2 => ExcelSheetVisibility.VeryHidden,
-                        _ => ExcelSheetVisibility.Visible,
-                    };
-                    bound.Add((name, visibility, type, offset));
+                    bound.Add((name, Visibility((uint)state), type, offset));
                     break;
                 }
                 case Rt.Sst when sst < 0:
@@ -205,7 +198,7 @@ internal sealed class XlsWorkbook : WorkbookSource
         }
         catch
         {
-            await stream.DisposeAsync().ConfigureAwait(false);
+            stream.Dispose();
             throw;
         }
     }

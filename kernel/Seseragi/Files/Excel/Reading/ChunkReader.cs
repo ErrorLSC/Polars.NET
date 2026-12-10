@@ -65,10 +65,9 @@ internal sealed class ChunkReader(Stream stream, bool xml = true, int initialSiz
         if (!_bomChecked && _end - _start >= 3)
         {
             _bomChecked = true;
-            var b = _buffer.Span[_start.._end];
-            if (b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) _start += 3;
-            else if (b[0] is 0xFE or 0xFF && b[1] is 0xFE or 0xFF)
-                throw new ExcelFormatException("UTF-16 encoded workbook parts are not supported.");
+            int start = Xml.XmlText.Utf8Start(_buffer.Span[_start.._end]);
+            if (start < 0) throw Xml.XmlText.Utf16Part();
+            _start += start;
         }
         return true;
     }

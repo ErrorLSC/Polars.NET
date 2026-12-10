@@ -50,7 +50,7 @@ internal static class XlsbSharedStrings
                 var x = new RecordReader(data, Brt.SstItem);
                 x.Skip(1); // fRichStr, fExtStr
                 var utf16 = x.WideStringBytes();
-                long start = store.Length;
+                int start = store.Length;
                 int n = WideText.ToUtf8(utf16, store.Reserve(WideText.MaxUtf8(utf16.Length)));
                 store.Truncate(start + n);
                 store.EndString();

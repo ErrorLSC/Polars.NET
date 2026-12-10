@@ -24,4 +24,12 @@ internal abstract class WorkbookSource : IDisposable
     public abstract ValueTask<SheetSource> OpenSheetAsync(int index, bool useAsync, CancellationToken cancellationToken);
 
     public abstract void Dispose();
+
+    /// <summary>A sheet's visibility as the binary formats store it (BIFF8 and BIFF12: 1 hidden, 2 very hidden).</summary>
+    protected static ExcelSheetVisibility Visibility(uint state) => state switch
+    {
+        1 => ExcelSheetVisibility.Hidden,
+        2 => ExcelSheetVisibility.VeryHidden,
+        _ => ExcelSheetVisibility.Visible,
+    };
 }

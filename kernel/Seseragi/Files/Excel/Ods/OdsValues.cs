@@ -1,3 +1,6 @@
+using System.Buffers.Text;
+using Kaminari.Sazanami.Text;
+
 namespace Kaminari.Seseragi.Files.Excel.Ods;
 
 /// <summary>
@@ -22,7 +25,7 @@ internal static class OdsValues
         if (s.Length < 10 || s[4] != '-' || s[7] != '-') return false;
         if (!Digits(s[..4], out int year) || !Digits(s.Slice(5, 2), out int month) || !Digits(s.Slice(8, 2), out int day)) return false;
         if (year < 1 || month is < 1 or > 12 || day < 1 || day > DateTime.DaysInMonth(year, month)) return false;
-        long days = new DateOnly(year, month, day).DayNumber - 719_162L;
+        long days = IsoTemporal.DaysFromCivil(year, month, day);
         var rest = s[10..];
         long ofDay = 0;
         if (!rest.IsEmpty && rest[0] == 'T')
@@ -66,7 +69,7 @@ internal static class OdsValues
         if (s.IsEmpty || s[0] != 'P') return false;
         s = s[1..];
         bool inTime = false, any = false;
-        decimal total = 0;
+        Int128 total = 0;
         while (!s.IsEmpty)
         {
             if (s[0] == 'T')
@@ -76,15 +79,22 @@ internal static class OdsValues
                 s = s[1..];
                 continue;
             }
-            int n = 0;
-            while (n < s.Length && ((uint)(s[n] - '0') <= 9 || s[n] == '.')) n++;
-            if (n == 0 || n >= s.Length || n > 28) return false;
-            if (!decimal.TryParse(System.Text.Encoding.ASCII.GetString(s[..n]), System.Globalization.NumberStyles.AllowDecimalPoint,
-                    System.Globalization.CultureInfo.InvariantCulture, out decimal value))
-                return false;
-            byte unit = s[n];
-            bool fractional = s[..n].Contains((byte)'.');
-            decimal perUnit = (inTime, unit) switch
+            int digits = 0;
+            while (digits < s.Length && (uint)(s[digits] - '0') <= 9) digits++;
+            if (digits is 0 or > 18 || !Utf8Parser.TryParse(s[..digits], out long value, out _)) return false;
+            s = s[digits..];
+            long fraction = 0;
+            if (!s.IsEmpty && s[0] == '.')
+            {
+                int end = 1;
+                while (end < s.Length && (uint)(s[end] - '0') <= 9) end++;
+                if (end == 1) return false;
+                fraction = FractionMicros(s[1..end]);
+                s = s[end..];
+                if (s.IsEmpty || s[0] != 'S') return false; // a fraction on the seconds only
+            }
+            if (s.IsEmpty) return false;
+            long perUnit = (inTime, s[0]) switch
             {
                 (false, (byte)'Y') or (false, (byte)'M') when value == 0 => 0,
                 (false, (byte)'D') => MicrosPerDay,
@@ -93,15 +103,14 @@ internal static class OdsValues
                 (true, (byte)'S') => MicrosPerSecond,
                 _ => -1,
             };
-            if (perUnit < 0 || fractional && unit != 'S') return false;
-            total += value * perUnit;
+            if (perUnit < 0) return false;
+            total += (Int128)value * perUnit + fraction;
             if (total > long.MaxValue / 2) return false;
             any = true;
-            s = s[(n + 1)..];
+            s = s[1..];
         }
         if (!any) return false;
-        long result = (long)decimal.Round(total, MidpointRounding.AwayFromZero);
-        micros = negative ? -result : result;
+        micros = negative ? -(long)total : (long)total;
         return true;
     }
 

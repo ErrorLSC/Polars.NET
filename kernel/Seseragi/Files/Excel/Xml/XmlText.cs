@@ -1,15 +1,36 @@
-using System.Buffers;
 using System.Buffers.Text;
 using System.Globalization;
 using System.Text;
+using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Files.Excel.Xml;
 
 /// <summary>Attribute lookup and text decoding for <see cref="XmlSpanScanner"/>.</summary>
 internal static class XmlText
 {
-    /// <summary>XML whitespace.</summary>
-    public static readonly SearchValues<byte> Whitespace = SearchValues.Create(" \t\r\n"u8);
+    /// <summary>
+    /// Where the UTF-8 text of an XML part starts: after a UTF-8 byte order mark (3), else at 0; -1 when it starts with
+    /// a UTF-16 byte order mark.
+    /// </summary>
+    public static int Utf8Start(ReadOnlySpan<byte> head) =>
+        head.StartsWith(Utf8Text.ByteOrderMark) ? Utf8Text.ByteOrderMark.Length
+        : head.StartsWith((ReadOnlySpan<byte>)[0xFF, 0xFE]) || head.StartsWith((ReadOnlySpan<byte>)[0xFE, 0xFF]) ? -1
+        : 0;
+
+    /// <summary>The refusal of a part that is not UTF-8.</summary>
+    public static ExcelFormatException Utf16Part() => new("UTF-16 encoded workbook parts are not supported.");
+
+    /// <summary>
+    /// Raw character data into <paramref name="destination"/> (at least as long): copied as it is from CDATA, else with
+    /// its entities decoded. Returns the bytes written.
+    /// </summary>
+    public static int Decode(ReadOnlySpan<byte> raw, bool cdata, Span<byte> destination)
+    {
+        if (!cdata) return DecodeEntities(raw, destination);
+        raw.CopyTo(destination);
+        return raw.Length;
+    }
 
     /// <summary>Finds an attribute by local name in raw attribute text; the value is raw (entities not decoded).</summary>
     public static bool TryGetAttribute(ReadOnlySpan<byte> attributes, ReadOnlySpan<byte> localName, out ReadOnlySpan<byte> value)
@@ -61,7 +82,7 @@ internal static class XmlText
                     throw new ExcelFormatException("Malformed XML: an invalid character reference.");
                 written += rune.EncodeToUtf8(destination[written..]);
             }
-            else throw new ExcelFormatException($"Malformed XML: unknown entity '&{Encoding.UTF8.GetString(entity)};'.");
+            else throw new ExcelFormatException($"Malformed XML: unknown entity '&{Utf8Text.Shown(entity)};'.");
             raw = raw[(semi + 1)..];
             amp = raw.IndexOf((byte)'&');
             if (amp < 0)
@@ -117,28 +138,34 @@ internal static class XmlText
     public static string DecodeString(ReadOnlySpan<byte> raw, bool escapes = true)
     {
         if (raw.IsEmpty) return "";
-        byte[]? rented = raw.Length > 512 ? ArrayPool<byte>.Shared.Rent(raw.Length) : null;
-        Span<byte> buffer = rented ?? stackalloc byte[512];
-        try
+        if (raw.Length <= 512) return Decoded(raw, escapes, stackalloc byte[512]);
+        using var buffer = new NativeByteBuffer(raw.Length);
+        return Decoded(raw, escapes, buffer.Span);
+
+        static string Decoded(ReadOnlySpan<byte> raw, bool escapes, Span<byte> buffer)
         {
             int n = DecodeEntities(raw, buffer);
             if (escapes) n = DecodeEscapes(buffer[..n]);
             return Encoding.UTF8.GetString(buffer[..n]);
-        }
-        finally
-        {
-            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
         }
     }
 
     /// <summary>Text without leading and trailing ASCII whitespace.</summary>
     public static ReadOnlySpan<byte> Trim(ReadOnlySpan<byte> text) => text[Ascii.Trim(text)];
 
-    /// <summary>An xsd:boolean (<c>1</c>, <c>true</c>, <c>0</c>, <c>false</c>, <c>on</c> in some writers).</summary>
+    /// <summary>An xsd:boolean attribute (<c>1</c>, <c>true</c>, <c>on</c> in some writers, anything else false).</summary>
     public static bool ParseBoolean(ReadOnlySpan<byte> raw)
     {
         var v = Trim(raw);
         return v.SequenceEqual("1"u8) || v.SequenceEqual("true"u8) || v.SequenceEqual("on"u8);
+    }
+
+    /// <summary>An xsd:boolean value (<c>1</c>, <c>true</c>, <c>0</c>, <c>false</c>); false when it is none of them.</summary>
+    public static bool TryParseBoolean(ReadOnlySpan<byte> raw, out bool value)
+    {
+        var v = Trim(raw);
+        value = v.SequenceEqual("1"u8) || v.SequenceEqual("true"u8);
+        return value || v.SequenceEqual("0"u8) || v.SequenceEqual("false"u8);
     }
 
     /// <summary>A non-negative integer attribute; false when absent or malformed.</summary>
@@ -173,6 +200,9 @@ internal static class XmlText
     {
         var v = Trim(raw);
         if (Utf8Parser.TryParse(v, out value, out int used) && used == v.Length) return true;
-        return double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+        if (v.SequenceEqual("INF"u8) || v.SequenceEqual("+INF"u8)) value = double.PositiveInfinity;
+        else if (v.SequenceEqual("-INF"u8)) value = double.NegativeInfinity;
+        else return double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out value);
+        return true;
     }
 }

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using Kaminari.Seseragi.Files.Excel.Reading;
 using Kaminari.Seseragi.Files.Excel.Xlsb;
 
@@ -185,7 +186,7 @@ internal sealed class XlsSheetSource : SheetSource
                     for (int i = 0; i < count; i++)
                     {
                         int ixfe = x.U16();
-                        Number(row, first + i, XlsbSheetSource.Rk(x.U32()), Kind(ixfe));
+                        row.AddNumber(first + i, XlsbSheetSource.Rk(x.U32()), Kind(ixfe));
                     }
                 }
                 return Step.Next;
@@ -230,23 +231,14 @@ internal sealed class XlsSheetSource : SheetSource
         switch (type)
         {
             case Rt.Number:
-                Number(row, col, x.F64(), Kind(ixfe));
+                row.AddNumber(col, x.F64(), Kind(ixfe));
                 return;
             case Rt.Rk:
-                Number(row, col, XlsbSheetSource.Rk(x.U32()), Kind(ixfe));
+                row.AddNumber(col, XlsbSheetSource.Rk(x.U32()), Kind(ixfe));
                 return;
             case Rt.LabelSst:
-            {
-                uint index = x.U32();
-                // Empty text is an empty cell; an index beyond the table fails when the value is read.
-                if (_sharedStrings is not null && index < (uint)_sharedStrings.Count && _sharedStrings.Get((int)index).IsEmpty) return;
-                if (index > int.MaxValue) throw new ExcelFormatException($"Invalid shared string index {index}.");
-                ref Cell cell = ref row.Add();
-                cell.Column = col;
-                cell.Type = CellType.SharedString;
-                cell.Offset = (int)index;
+                row.AddSharedString(col, x.U32(), _sharedStrings);
                 return;
-            }
             case Rt.Label:
             {
                 int chars = x.U16();
@@ -264,21 +256,19 @@ internal sealed class XlsSheetSource : SheetSource
             {
                 // Bes (2.5.10): bBoolErr, fError.
                 byte value = x.U8();
-                bool error = x.U8() != 0;
-                ref Cell cell = ref row.Add();
-                cell.Column = col;
-                cell.Type = error ? CellType.Error : CellType.Boolean;
-                cell.Number = !error && value != 0 ? 1 : 0;
+                if (x.U8() != 0) row.AddError(col);
+                else row.AddBoolean(col, value != 0);
                 return;
             }
             case Rt.Formula:
             {
-                // FormulaValue (2.5.133): an Xnum unless the last two bytes are 0xFFFF; then byte 1 is the type
-                // (0 string in a String record, 1 boolean, 2 error, 3 empty string) and byte 3 the boolean or error.
+                // FormulaValue (2.5.133): an Xnum unless the last two bytes are 0xFFFF; then value[0] (the spec's Byte1)
+                // is the type (0 string in a String record, 1 boolean, 2 error, 3 empty string) and value[2] (Byte3)
+                // the boolean or error.
                 var value = x.Bytes(8);
                 if (value[6] != 0xFF || value[7] != 0xFF)
                 {
-                    Number(row, col, BitConverter.ToDouble(value), Kind(ixfe));
+                    row.AddNumber(col, BinaryPrimitives.ReadDoubleLittleEndian(value), Kind(ixfe));
                     return;
                 }
                 switch (value[0])
@@ -291,14 +281,12 @@ internal sealed class XlsSheetSource : SheetSource
                         _pendingString = row.Count - 1;
                         return;
                     }
-                    case 1 or 2:
-                    {
-                        ref Cell cell = ref row.Add();
-                        cell.Column = col;
-                        cell.Type = value[0] == 2 ? CellType.Error : CellType.Boolean;
-                        cell.Number = value[0] == 1 && value[2] != 0 ? 1 : 0;
+                    case 1:
+                        row.AddBoolean(col, value[2] != 0);
                         return;
-                    }
+                    case 2:
+                        row.AddError(col);
+                        return;
                     case 3:
                         return; // an empty string: an empty cell
                     default:
@@ -325,7 +313,7 @@ internal sealed class XlsSheetSource : SheetSource
     // Fills the string cell at index from the decoded characters; empty text leaves no cell (it is the last one).
     private void FinishText(RowBuffer row, int index)
     {
-        if (_text.Chars.IsEmpty)
+        if (_text.IsEmpty)
         {
             row.RemoveLast();
             return;
@@ -341,18 +329,10 @@ internal sealed class XlsSheetSource : SheetSource
     private ExcelFormatException MissingString(RowBuffer row) =>
         new($"Sheet '{_sheet}' has a formula in {ExcelCellReference.Format(_row, row[_pendingString].Column)} whose string result is missing or cut short.");
 
-    private static void Number(RowBuffer row, int column, double value, ExcelValueKind kind)
-    {
-        ref Cell cell = ref row.Add();
-        cell.Column = column;
-        cell.Type = CellType.Number;
-        cell.Number = value;
-        cell.Kind = kind;
-    }
-
     public override void Dispose()
     {
         _records.Dispose();
         _stream.Dispose();
+        _text.Dispose();
     }
 }

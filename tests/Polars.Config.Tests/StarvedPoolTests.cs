@@ -4,6 +4,7 @@ using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Files.Csv;
+using Kaminari.Seseragi.Files.Excel;
 using Kaminari.Seseragi.Files.Ipc;
 using Kaminari.Seseragi.Files.Json;
 using Kaminari.Seseragi.Files.Orc;
@@ -49,6 +50,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "request gate, a place freed by another thread", "csv typed reader", "json typed reader",
         "database read (prefetched batches)", "ordered maps, stopped early",
         "iceberg compaction, groups side by side", "delta optimize, bins side by side",
+        "excel writer", "excel reader", "excel reader, stream that cannot seek",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -285,6 +287,21 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         }
     }
 
+    // Rows of an integer and a string column, for Excel (written with shared strings).
+    private static RecordBatch ExcelBatch()
+    {
+        var ids = new Int64Array.Builder();
+        var names = new StringArray.Builder();
+        for (int i = 0; i < Rows; i++)
+        {
+            ids.Append(i);
+            names.Append($"name {i % 100}");
+        }
+        Int64Array id = ids.Build();
+        StringArray name = names.Build();
+        return new RecordBatch(new Schema([new Apache.Arrow.Field("id", id.Data.DataType, true), new Apache.Arrow.Field("name", name.Data.DataType, true)], null), [id, name], Rows);
+    }
+
     private static Row[] Make(int count, int from = 0) =>
         [.. Enumerable.Range(from, count).Select(i => new Row(i, $"p{i % 4}", i * 0.5, $"row {i}"))];
 
@@ -388,6 +405,15 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     writer.WriteRows(Make(Rows));
                     writer.Complete();
                 };
+            case "excel writer":
+                return () => ExcelWriter.Write(At("w.xlsx"), ExcelBatch().Schema, [ExcelBatch()]);
+            case "excel reader":
+                Written("r.xlsx", path => ExcelWriter.Write(path, ExcelBatch().Schema, [ExcelBatch()]));
+                return () => { using var reader = ExcelReader.Open(At("r.xlsx")); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "excel reader, stream that cannot seek":
+                // Copied into native memory first (NativeCopy), then read at offsets.
+                Written("r.xlsx", path => ExcelWriter.Write(path, ExcelBatch().Schema, [ExcelBatch()]));
+                return () => { using var reader = ExcelReader.Open(new ForwardOnly(File.OpenRead(At("r.xlsx")))); Assert.Equal(Rows, Count(reader.ReadBatches())); };
             case "csv writer":
                 return () => { using var writer = CsvWriter<Row>.Create(At("w.csv")); writer.WriteRows(Make(Rows)); writer.Complete(); };
             case "json writer":

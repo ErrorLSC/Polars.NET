@@ -265,8 +265,8 @@ public class ExcelReadTests
         Assert.Equal([$"{Micros(new DateTime(2023, 10, 1, 14, 30, 0))}"], ArrowRender.Rows(reader.ReadBatches()));
     }
 
-    // A sheet given as rows of (column, inline string) cells, row 1 first.
-    private static MemoryStream Sheet(string workbookPr, params string[] rows)
+    // A sheet given as rows of cells, row 1 first; cell formats: 0 general, 1 a date (14), 2 a time (21).
+    internal static MemoryStream Sheet(string workbookPr, params string[] rows)
     {
         var ms = new MemoryStream();
         using (var z = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Create, true))
@@ -279,14 +279,14 @@ public class ExcelReadTests
             Part("_rels/.rels", """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="r" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>""");
             Part("xl/workbook.xml", $"""<workbook xmlns:r="r">{workbookPr}<sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>""");
             Part("xl/_rels/workbook.xml.rels", """<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="s.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>""");
-            Part("xl/styles.xml", """<styleSheet><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></styleSheet>""");
+            Part("xl/styles.xml", """<styleSheet><cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="21"/></cellXfs></styleSheet>""");
             Part("xl/s.xml", $"""<worksheet><sheetData>{string.Concat(rows.Select((r, i) => $"<row r=\"{i + 1}\">{r}</row>"))}</sheetData></worksheet>""");
         }
         ms.Position = 0;
         return ms;
     }
 
-    private static string Num(string cell, string value, int style = 0) => $"<c r=\"{cell}\" s=\"{style}\"><v>{value}</v></c>";
+    internal static string Num(string cell, string value, int style = 0) => $"<c r=\"{cell}\" s=\"{style}\"><v>{value}</v></c>";
 
     [Fact]
     public void A_value_right_of_the_known_columns_names_its_cell()
