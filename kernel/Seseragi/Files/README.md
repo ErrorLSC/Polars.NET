@@ -423,120 +423,11 @@ united by the first file's).
 
 ## Arrow IPC
 
-**Files** (`IpcFile`): the IPC file format (`.arrow`, Feather v2), opened from a path, memory, a stream (one that
-cannot seek is copied into native memory first) or an `IRandomAccess` source, sync or async. The footer is read and
-checked on open (every block inside the data); `Schema` (with the schema's custom metadata), `FileMetadata` (the
-footer's), `BatchCount`, `ReadBatch(index)`, `GetBatchMetadata(index)` (a batch message's custom metadata). Only the
-footer locates messages: the stream embedded after the magic is never parsed (Polars writes its schema message there
-without a prefix). Data in the stream format (`.arrows`, the `.arrow` files of Hugging Face datasets) opens too
-(`IsStream`): its schema message is read on open, its other messages scanned as far as reading needs them (their
-prefixes and metadata, bodies passed over by their length: in place in memory, through the mapping of a file opened by
-path — the mapping its reader then shares; a dataset reader with `MemoryMap.Off` does not map —, else 64 KiB reads
-locally, 1 MiB on a store; open a `Stream` for no mapping at all), the whole stream when `BatchCount` is asked, giving
-the blocks a footer would; its batches are read at offsets as a file's, each with the dictionaries the stream sent
-before it. A read that stops early leaves the rest unscanned. A missing end-of-stream marker ends it; a damaged
-message, or data ending inside one, is an error once reading reaches it (the batches before it read). Feather v1 files and other data are refused by name.
-
-**Reading** (`IpcFile.OpenReader`, `IpcReader`, `IpcReadOptions`): `ReadBatch(index)`, `ReadBatches` /
-`ReadBatchesAsync`, `ReadArrowStream`. `Columns` selects top-level columns (the buffers of the others are never read,
-decompressed or checked; byte gaps up to 1 MiB between the needed buffers are read rather than skipped); `MaxRows`
-cuts the rows; `MemoryMap` (`IpcMemoryMap`: `Auto` by default, as `On` today) reads a local file opened by path
-through a mapping: messages are parsed in it, uncompressed batches point into it, compressed ones are decompressed out
-of it; the mapping lives while a batch does. Dictionaries are read on the first batch, in footer order (deltas appended; a second non-delta dictionary of an
-id is refused, as the format says), only those the selected columns reach (dictionary values may themselves be
-dictionary-encoded); a stream's in order as far as each batch needs (replacements and deltas), the dictionaries of the
-batches delivered let go as a read goes on (read again from the stream's start for a batch read at random before them). `ValidateUtf8` checks strings (off by default, as pyarrow and Polars read).
-`MaxDegreeOfParallelism` (all cores by default): batches read and decoded side by side ahead of the consumer, in order
-(bounded by their body sizes; a consumer that stops early frees what was decoded ahead), and the compressed buffers of
-a large batch decompressed side by side.
-
-**Row filters** (`Filter`, `FilterRows`): a filter in Samidare's IR (as Parquet's), evaluated within each batch (IPC
-data has no statistics to skip batches by, so without `FilterRows` it does nothing): the columns it reads are decoded
-first (read even when not selected), the other selected columns only for batches where it keeps a row, then filtered
-(Sazanami's `ArrowFilter`); batches keeping no row are passed over, `MaxRows` counts the rows delivered.
-`FiltersExactly` tells whether every conjunct was evaluated. List views, unions and run-end encoded columns cannot be
-selected with `FilterRows` (refused on open).
-
-**Row index** (`IpcReadOptions.RowIndexColumn`): an Int64 column put first, numbering every row in the order of the data
-before any filter, in both readers (a single batch read alone numbered after the batches before it).
-
-**Datasets** (`IpcDataset`, `IpcDatasetOptions`, `IpcDatasetReader`, `IpcDatasetFile`): many IPC files read as one
-table, as Parquet datasets are (the same `DatasetOptions`: paths, directories, globs, stores, Hive partitions and file
-paths pruned by the filter, schema modes, missing columns, lossy casts, Enums, unified dictionaries, file path column, files and
-requests in flight). Strings, binaries and lists in several layouts (plain, large, view) unite to the first file's;
-dictionaries unite to dictionaries with indices holding both (a dictionary beside plain values to plain values);
-columns sharing a name are refused. Batches of several files are read and decoded side by side ahead of the consumer within a byte budget, files
-opened and their dictionaries read ahead, requests to remote stores bounded apart; on one thread from local files, file
-after file. Rows are numbered across the files (files left out by their partitions counted, their batches' messages
-read only then); on a store a file opens with one read of its tail, a large file's footer kept between reads. Files in
-the stream format join any dataset, beside files (told apart by their content, not their extension): scanned in the
-background once opened, a chunk at a time, their batches joining the read as they are found (a read that stops early
-stops their scans), their whole scans kept on stores between reads (with their versions), counted from their scans for
-the row index. Typed
-rows: `IpcDataset.OpenReader<T>(where)`, `ReadList<T>` / `ReadListAsync`. Written by `IpcDatasetWriter`
-(`IpcDatasetWriteOptions`) as Parquet datasets are (see Parquet's "Writing datasets"): files in the file format
-(`.arrow`) or the stream format (`.arrows`); runs of 64 Ki rows or more are written as record batches as they are,
-shorter ones (a partition's rows of each batch, small batches) gathered into record batches of 64 Ki rows or 8 MiB.
-Rows of `T` are written by `IpcDatasetWriter<T>` as by `ParquetDatasetWriter<T>` (dictionaries as lists of key / value
-structs).
-
-**Typed rows** (`IpcReader<T>`, `IpcFile.OpenReader<T>(where)`, `IpcFile.ReadList<T>` / `ReadListAsync`;
-`IpcStreamReader<T>.Open(stream, where)`: a stream's rows, read once, its columns chosen once its schema is read;
-`IpcWriter<T>`, `IpcWriter.WriteRows<T>` / `WriteRowsAsync`): as Parquet's typed API: members mapped by name over
-Sazanami's `ArrowRowMapper<T>` / `ArrowRowBuilder<T>`, the `where` predicate translated by Samidare and evaluated by
-the reader (the rest on the rows, as the client evaluation policy allows), batches turned into rows in parallel; rows
-written in record batches of 16 Ki rows (an array's or a list's batches made in parallel), the output depending on the
-rows alone; a failed write to a path deletes the file.
-
-**Streams** (`IpcStreamReader`): the stream format from any `Stream`, forward only, sync or async (`ReadNext`,
-`ReadBatches`, `ReadBatchesAsync`, `ReadArrowStream`); dictionary replacements and deltas apply from the next batch;
-the end-of-stream marker or the end of the data ends it; the buffers of unselected columns are skipped (seeked past, or
-read through a small scratch); `SchemaMessageMetadata` and `BatchMetadata`. Above one thread the stream is read ahead
-by a task of the reader's own (messages in order; dictionary batches applied there, each record batch decoded on the
-thread pool against a snapshot of the dictionaries): a batch is delivered as soon as it is decoded, never waiting for
-later messages, so the stream's position runs ahead of the batches delivered.
-
-**What is read**: metadata V4 (unions with their old validity buffer, refused when it holds nulls) and V5; the
-pre-0.15 framing (no continuation marker); every type of the columnar format 1.5: null, booleans, integers, floats
-(half to double), decimals of 32 to 256 bits, dates, times, timestamps (with zones), durations, the three interval
-kinds, binary and strings plain, large and as views (any number of variadic buffers), fixed-size binary, list, large
-list, list view, large list view, fixed-size list, struct, map, sparse and dense unions, run-end encoding, dictionaries
-of every index type (a dictionary a stream sends after an all-null batch reads as empty), extension types (as their
-storage, the extension kept in the field metadata). Polars' Int128 / UInt128 (an Arrow `Int` of 128 bits) read as
-`decimal128(38, 0)` / `decimal256(39, 0)`. Bodies compressed with LZ4 frames (linked or independent blocks, checksums
-verified) or Zstandard, buffers stored raw (`-1`) or empty without a length. Refused by name: big-endian data, metadata
-before V4, tensor messages, buffers over 2 GiB, types Apache.Arrow cannot hold (a struct without fields, fixed-size
-binary of width 0). Apache.Arrow names map fields canonically (`entries`, `key`, `value`).
-
-**Writing** (`IpcWriter`, `IpcWriteOptions`): record batches as the file format (default) or the stream format
-(`IpcFormat`), to a stream, a path or an `IBufferWriter<byte>` (a compressed batch written once compressed whole: a
-buffer writer cannot be written back into), sync or async (`Write`, `WriteAsync`, a batch's message metadata as an extra
-argument, `Complete`, `Abort`, `BytesWritten`; `IpcWriter.Write(path | stream, schema, batches)` / `WriteAsync` in one
-call; disposing completes unless aborted or failed, `LeaveOpen`). Metadata V5, little-endian; schema, field, message and
-footer (`FileMetadata`) metadata; extension types written as their storage with the `ARROW:extension:*` keys. Buffers
-64-byte aligned (bodies too, from where writing began); compression `NoCompression` (default), `Lz4FrameCompression`
-(independent 64 KiB blocks, no checksums, as Arrow C++ writes) or `ZstandardCompression(level)`, each buffer on its own;
-the work runs on up to `MaxDegreeOfParallelism` threads in units (an LZ4 buffer's 64 KiB blocks, a Zstandard buffer's
-frames of 32 MiB: a larger buffer is several frames one after the other, which every reader decompresses whole) with
-the same bytes for any degree; a buffer that does not shrink is stored as it is (`-1`). With compression a batch is
-compressed before `Write` returns and written to the stream while the next one is compressed (a failure of the stream
-then surfaces from the next call). With `BatchOwnership = Writer` (the shared `BatchOwnership` enum, as Parquet's
-writer takes it) the writer takes every batch: `Write` returns once the batch is checked and its dictionaries settled,
-up to `MaxDegreeOfParallelism` batches (512 MiB of their buffers) are compressed side by side and written in order,
-each disposed once written (also on failure, abort or dispose); the bytes are the same. `IpcWriter<T>` always hands
-its batches over this way. Arrays are written from where they are: a slice as its own rows (offsets rebased, bitmaps shifted, run ends
-cut; view data buffers and list-view children whole). Dictionaries: each written with the first batch that uses it
-(after the dictionaries its values use), then compared with the last one written: the same is not written again, one
-whose first values are the last one's is written as a delta, another is a replacement in the stream format and refused
-in the file format (which allows none). A batch that does not match the schema is refused before anything is written.
-
-**Validation**: every array is checked before it is handed out, in O(n), vectorized where the data allows: buffers
-inside the body and long enough for their lengths, null counts against validity bitmaps, offsets non-decreasing and
-within their data, views (length, buffer index, offset, inline prefix), list views, union type ids and dense offsets,
-run ends increasing, dictionary indices within their dictionary, map keys not null, exactly the nodes, buffers and
-variadic counts the schema takes, decompressed sizes as declared (and declared sizes within what the codec can expand
-to, so a forged length allocates nothing). Values themselves (decimal precision, date64 whole days) are not checked.
-Damaged or invalid data fails with `IpcFormatException`.
+Arrow IPC data read as record batches (the file format and stream-format data from a path, a stream, memory or a
+store, read at offsets, through a mapping, side by side; a forward reader of any `Stream`; selected columns, row
+filters, a row index), written from them (either format, compression, write-behind, batches the writer owns), as rows
+of a type, and as datasets of files. The codec is Sazanami's `Arrow/Ipc`. See [Ipc/README.md](Ipc/README.md), and
+its folder's README.
 
 ## ORC
 
@@ -705,14 +596,8 @@ streaming. See [Excel/README.md](Excel/README.md), and its folders' READMEs.
 | `IO/LineSkip.cs`, `IO/RandomAccessSlice.cs` | Raw lines passed over at the start of a text input (memory, ranged sources, streams; a CRLF split between chunks), and a source read from an offset (local sources stay local: memory sliced, mapping shifted). |
 | `Excel/` | Excel: workbooks (xlsx, xlsb, xls, ods) read, xlsx written. See [Excel/README.md](Excel/README.md). |
 | `IO/RandomAccessSource.cs`, `IO/NativeCopy.cs` | A seekable stream read at offsets by several readers (`RandomAccessSource`: a file handle, bytes in memory, or any stream under a gate) and a read-only stream over a range of a source (`RandomAccessStream`); a stream that cannot seek copied into native memory (`NativeCopy`). |
-| `Ipc/IpcFile.cs`, `IpcReader.cs`, `IpcStreamReader.cs`, `IpcReadOptions.cs`, `IpcFormatException.cs` | Public Arrow IPC API: the file (footer, blocks, format detection), its reader (dictionaries, a stream's by batch, projection, mapping), the stream reader (framing, skipping unselected buffers), options, the exception. |
-| `Ipc/IpcStreamIndex.cs` | The scan of data in the stream format read at offsets: blocks, rows and dictionary batches before each record batch, kept as bytes by datasets. |
-| `Ipc/IpcWriter.cs`, `IpcWriteOptions.cs` | Public IPC writer and its options (`IpcFormat`); messages written with their bodies' padding, the footer's blocks. The codec's writing half is Sazanami's `Arrow/Ipc`: `FlatBufferWriter` (front to back), `IpcMetadataWriter` (schema, messages, footer), `IpcBatchEncoder` (arrays to nodes and buffers, compression, layout), `IpcMessageEncoder` (batches to messages, dictionaries as written, framing), `IpcSchemaMessage` (Parquet's `ARROW:schema`). |
+| `Ipc/` | Arrow IPC: files and stream-format data read, streams read forward, writing, typed rows, datasets. See [Ipc/README.md](Ipc/README.md). |
 | `Datasets/` | What datasets of every format share (see the structure above): `DatasetOptions`, `DatasetFiles`, `Partitions`, `DatasetShape`, `KeptFooters`, `DatasetLimits`. |
-| `Ipc/Datasets/` | The Arrow IPC dataset: `IpcDataset` (opening, schema modes, footers kept), `IpcDatasetReader` (sequential reading, the window of record batches across files, the row index across files), `IpcDatasetReader<T>`, `IpcDatasetTypes`, `IpcDatasetOptions` / `IpcDatasetFile`. |
-| `Ipc/IpcDecoding.cs` | What a reader decodes from each batch: the selection, the row filter lowered by Samidare (its columns decoded first, the others when it keeps a row, then filtered), the dictionaries reached; shared by both readers and immutable (batches decode on several threads). |
-| `Ipc/IpcReaderOfT.cs`, `IpcStreamReaderOfT.cs`, `IpcWriterOfT.cs` | `IpcReader<T>`, `IpcStreamReader<T>` and `IpcWriter<T>`: typed rows over the shared `TypedRows` and `RowBatcher`. |
-| `Ipc/IpcIO.cs` | Messages and bodies read at offsets (the needed ranges into native memory, or the mapping), decoding batches and dictionaries, errors as `IpcFormatException`. The codec itself is Sazanami's `Arrow/Ipc`: FlatBuffer metadata (`IpcMetadata`, `FlatBufferTable`), framing and ranges (`IpcFraming`), bodies (`IpcBody`: compressed buffers of a large batch decompressed side by side before the walk), the decoder (`IpcBatchDecoder`), checks (`IpcValidation`), dictionaries (`IpcDictionaries`, with snapshots for batches decoded ahead), arrays as native slices (`IpcArray`); LZ4 frames and Zstandard in `Compression`. |
 | `Parquet/ParquetMetadata.cs` | Parquet footer metadata (`ParquetMetadata`: schema elements, row groups, column statistics) parsed from the Thrift compact encoding: `Parse` (a footer), `FromFile` (a whole file in memory), `FooterRange` (where the footer lies, from a file's last bytes; reading them is the caller's, e.g. Lakehouse's `ParquetFooters` over its file systems). |
 | `Parquet/ParquetReaderOfT.cs`, `Parquet/TypedRows.cs`, `TypedRows.cs` | `ParquetReader<T>`: the rows as objects over Sazanami's `ArrowRowMapper<T>`; `TypedRows` (shared with `ParquetDatasetReader<T>` and `IpcReader<T>`; `ParquetTypedRows` maps Parquet's options onto it): the `where` predicate translated by Samidare and pushed into the read, the rest evaluated on the rows by the client policy; batches turned into rows in parallel (`OrderedParallel`), `ReadList` copying the batches' rows once into an exact-size list. |
 | `Parquet/ParquetDecryptionOptions.cs`, `ParquetEncryptionOptions.cs`, `Parquet/Encryption/` | Parquet modular encryption: the keys to read (`ParquetDecryptionOptions`) and how to write (`ParquetEncryptionOptions`, `ParquetEncryptionAlgorithm`); `FileDecryptor` (a file's algorithm, AAD and keys: footer decryption and signature check, column metadata, a `ColumnDecryptor` per chunk reader) and `FileEncryptor` (a random file id, which columns are encrypted with which key, footer sealing or signing, a `ColumnEncryptor` per chunk); `ModuleCipher` / `ModuleSeal` (a module's length, nonce, ciphertext and tag; its AAD of module type and ordinals). Pages are decrypted in `PageReader`, sealed when a row group is laid out (`ParquetWriter.SealPages`, the offset index rebuilt); `FooterBuilder` writes each chunk's `crypto_metadata` and `encrypted_column_metadata` (statistics left out of a plaintext footer). |
