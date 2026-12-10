@@ -240,4 +240,24 @@ public class OrcRleWriterTests(ITestOutputHelper output)
         }
         return values;
     }
+
+    [Fact]
+    public void Closest_fixed_bits_are_the_narrowest_width_code_that_holds_them()
+    {
+        // The reader's patches and the writer's runs share one table: the first width code at or above the bits (0 as 1);
+        // past 64 (only a damaged patch's widths add up so) the bits themselves.
+        for (int bits = 0; bits <= 72; bits++)
+        {
+            int expected = bits;
+            foreach (byte width in OrcRle.Widths)
+            {
+                if (width >= Math.Max(bits, 1))
+                {
+                    expected = width;
+                    break;
+                }
+            }
+            Assert.Equal(expected, OrcRle.ClosestFixedBits(bits));
+        }
+    }
 }

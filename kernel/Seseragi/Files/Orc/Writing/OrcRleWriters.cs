@@ -361,7 +361,7 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
                 all |= (ulong)r;
             }
             _brBits95p = PercentileBits(reduced, 0.95);
-            _brBits100p = ClosestFixedBits(NumBits((long)all));
+            _brBits100p = OrcRle.ClosestFixedBits(NumBits((long)all));
             // (Java's Math.abs(min) < 2^56, without its long.MinValue case, whose base would not fit the header)
             if (_brBits100p - _brBits95p != 0 && _min > -BaseValueLimit && _min < BaseValueLimit)
             {
@@ -449,14 +449,14 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
             foreach (long l in literals) all |= (ulong)l;
         }
         // The 100th percentile: the width of the widest value, the width of all of them OR-ed.
-        _zzBits100p = ClosestFixedBits(NumBits((long)all));
+        _zzBits100p = OrcRle.ClosestFixedBits(NumBits((long)all));
         return zigzagged;
     }
 
     private void PreparePatchedBlob()
     {
         long mask = (1L << _brBits95p) - 1;
-        _patchWidth = ClosestFixedBits(_brBits100p - _brBits95p);
+        _patchWidth = OrcRle.ClosestFixedBits(_brBits100p - _brBits95p);
         // A 64-bit patch could not share a word with its gap.
         if (_patchWidth == 64)
         {
@@ -554,8 +554,8 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
         span[1] = (byte)(((_patchGapWidth - 1) << 5) | _patchLength);
         for (int i = 0; i < baseBytes; i++) span[2 + i] = (byte)((ulong)@base >> ((baseBytes - 1 - i) * 8));
         _output.Advance(2 + baseBytes);
-        Pack(BaseReduced[.._count], ClosestFixedBits(width));
-        PackUnsigned(GapVsPatch[.._patchLength], ClosestFixedBits(_patchGapWidth + _patchWidth));
+        Pack(BaseReduced[.._count], OrcRle.ClosestFixedBits(width));
+        PackUnsigned(GapVsPatch[.._patchLength], OrcRle.ClosestFixedBits(_patchGapWidth + _patchWidth));
         _variableRunLength = 0;
     }
 
@@ -639,31 +639,22 @@ internal sealed class IntegerRleV2Writer(OrcOutStream output, bool signed, bool 
         for (int n = 64; n >= 0; n--)
         {
             left -= histogram[n];
-            if (left < 0) return ClosestFixedBits(n);
+            if (left < 0) return OrcRle.ClosestFixedBits(n);
         }
         return 0;
     }
 
     private static int NumBits(long value) => 64 - BitOperations.LeadingZeroCount((ulong)value);
 
-    private static int ClosestNumBits(long value) => ClosestFixedBits(NumBits(value));
-
-    /// <summary>The width of the 5-bit width codes that holds <paramref name="n"/> bits (0–64; 0 counts as 1).</summary>
-    internal static int ClosestFixedBits(int n) => FixedBits[n];
+    private static int ClosestNumBits(long value) => OrcRle.ClosestFixedBits(NumBits(value));
 
     /// <summary>The width of 1, 2, 4, 8, 16, 24, … 64 bits (whole bytes past 8) that holds <paramref name="n"/> bits (0–64).</summary>
     private static int ClosestAlignedFixedBits(int n) => AlignedBits[n];
 
     /// <summary>The 5-bit code of the width that holds <paramref name="n"/> bits (0–64).</summary>
-    internal static int EncodeBitWidth(int n) => WidthCodes[n];
+    private static int EncodeBitWidth(int n) => WidthCodes[n];
 
-    // By bit count 0–64: the width codes' widths (1–24, 26, 28, 30, 32, 40, 48, 56, 64), their codes, and the aligned widths.
-    private static ReadOnlySpan<byte> FixedBits =>
-    [
-        1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 26, 28, 28, 30, 30, 32, 32,
-        40, 40, 40, 40, 40, 40, 40, 40, 48, 48, 48, 48, 48, 48, 48, 48, 56, 56, 56, 56, 56, 56, 56, 56, 64, 64, 64, 64, 64, 64, 64, 64,
-    ];
-
+    // By bit count 0–64: the width codes (of the widths OrcRle.ClosestFixedBits gives), and the aligned widths.
     private static ReadOnlySpan<byte> WidthCodes =>
     [
         0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 24, 25, 25, 26, 26, 27, 27,

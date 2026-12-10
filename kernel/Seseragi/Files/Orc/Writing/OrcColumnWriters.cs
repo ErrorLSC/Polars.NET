@@ -168,16 +168,8 @@ internal abstract class OrcColumnWriter : IDisposable
         head[n++] = 3 << 3 | 2;
         n += Varint.Write(head[n..], (ulong)bytes);
         _bloomStream!.Write(head[..n]);
-        if (BitConverter.IsLittleEndian) _bloomStream.Write(MemoryMarshal.AsBytes(bloom.Words));
-        else
-        {
-            Span<byte> word = stackalloc byte[8];
-            foreach (ulong w in bloom.Words)
-            {
-                BinaryPrimitives.WriteUInt64LittleEndian(word, w);
-                _bloomStream.Write(word);
-            }
-        }
+        bloom.CopyTo(_bloomStream.GetSpan(bytes));
+        _bloomStream.Advance(bytes);
         bloom.Clear();
     }
 
@@ -243,7 +235,8 @@ internal abstract class OrcColumnWriter : IDisposable
 
     /// <summary>
     /// Writes slots <paramref name="slots"/> of <paramref name="array"/> (indices of its own, its offset aside; those
-    /// whose parents have a value), nulls and values.
+    /// whose parents have a value), nulls and values. A slot is null by the array's validity alone: a dictionary array's
+    /// dictionary holds no nulls (as Polars exports them).
     /// </summary>
     public void Write(IArrowArray array, ReadOnlySpan<int> slots)
     {
@@ -536,7 +529,7 @@ internal sealed class IntegerColumnWriter : OrcColumnWriter
                 Gather(a.Values, positions, longs);
                 foreach (ref long nanos in longs)
                 {
-                    if (nanos % 1000 != 0) throw Refused($"{TimeSpan.FromTicks(nanos / 100)} has a fraction finer than the microseconds ORC times keep");
+                    if (nanos % 1000 != 0) throw Refused($"{TimeText(nanos)} has a fraction finer than the microseconds ORC times keep");
                     nanos /= 1000;
                 }
                 break;
@@ -553,6 +546,15 @@ internal sealed class IntegerColumnWriter : OrcColumnWriter
         static void Gather<T>(ReadOnlySpan<T> values, ReadOnlySpan<int> positions, Span<long> longs) where T : unmanaged, IBinaryInteger<T>
         {
             for (int i = 0; i < positions.Length; i++) longs[i] = long.CreateTruncating(values[positions[i]]);
+        }
+
+        // A time of day in nanoseconds as text, every digit of its fraction kept (outside a day: the nanoseconds).
+        static string TimeText(long nanos)
+        {
+            if (nanos is < 0 or >= 86_400_000_000_000) return $"{nanos} nanoseconds";
+            Span<byte> text = stackalloc byte[18];
+            int n = IsoTemporal.FormatTime((int)(nanos / 1_000_000_000), (int)(nanos % 1_000_000_000), text);
+            return System.Text.Encoding.UTF8.GetString(text[..n]);
         }
     }
 
@@ -619,27 +621,6 @@ internal sealed class FloatColumnWriter : OrcColumnWriter
     protected override void FinishStreams(List<OrcStreamOut> streams) => streams.Add(new(OrcStreamKind.Data, Column, _data));
 }
 
-/// <summary>The bytes of string and binary values, whatever the array's layout (offsets, large offsets, views, fixed size, dictionary).</summary>
-internal static class OrcBytes
-{
-    public static ReadOnlySpan<byte> Of(IArrowArray array, int i) => array is DictionaryArray dictionary
-        ? ArrowBytes.Of(dictionary.Dictionary, Index(dictionary.Indices, i))
-        : ArrowBytes.Of(array, i);
-
-    private static int Index(IArrowArray indices, int i) => indices switch
-    {
-        Int8Array a => a.Values[i],
-        UInt8Array a => a.Values[i],
-        Int16Array a => a.Values[i],
-        UInt16Array a => a.Values[i],
-        Int32Array a => a.Values[i],
-        UInt32Array a => checked((int)a.Values[i]),
-        Int64Array a => checked((int)a.Values[i]),
-        UInt64Array a => checked((int)a.Values[i]),
-        _ => throw new NotSupportedException($"Dictionary indices of type {indices.Data.DataType.Name} are not read."),
-    };
-}
-
 /// <summary>BINARY: the values' bytes and lengths (DIRECT_V2).</summary>
 internal sealed class BinaryColumnWriter : OrcColumnWriter
 {
@@ -655,9 +636,10 @@ internal sealed class BinaryColumnWriter : OrcColumnWriter
 
     protected override void WriteValues(IArrowArray array, ReadOnlySpan<int> positions)
     {
-        if (array is DictionaryArray)
+        if (array is DictionaryArray dictionary)
         {
-            foreach (int p in positions) Add(OrcBytes.Of(array, p));
+            var entries = new ArrowByteValues(dictionary.Dictionary);
+            foreach (int p in positions) Add(entries.Get(ArrowDictionaries.Index(dictionary, p)));
             return;
         }
         var values = new ArrowByteValues(array);
@@ -732,9 +714,10 @@ internal sealed class StringColumnWriter : OrcColumnWriter
     protected override void WriteValues(IArrowArray array, ReadOnlySpan<int> positions)
     {
         long bytes = 0;
-        if (array is DictionaryArray)
+        if (array is DictionaryArray dictionary)
         {
-            foreach (int p in positions) bytes += Add(OrcBytes.Of(array, p));
+            var entries = new ArrowByteValues(dictionary.Dictionary);
+            foreach (int p in positions) bytes += Add(entries.Get(ArrowDictionaries.Index(dictionary, p)));
         }
         else
         {
@@ -1051,7 +1034,7 @@ internal sealed class TimestampColumnWriter : OrcColumnWriter
     /// the milliseconds its statistics take: the value's milliseconds cut toward zero, then floored back where they are
     /// negative and the fraction reaches a millisecond (as its readers correct them).
     /// </summary>
-    internal static (long Stored, long Millis) Split(long seconds, int nanos)
+    private static (long Stored, long Millis) Split(long seconds, int nanos)
     {
         long millis = seconds * 1000 + nanos / 1_000_000;
         long stored = millis / 1000;
@@ -1061,7 +1044,7 @@ internal sealed class TimestampColumnWriter : OrcColumnWriter
     }
 
     /// <summary>Nanoseconds as ORC stores them: trailing zeros past the first two counted in the low 3 bits.</summary>
-    internal static long FormatNanos(int nanos)
+    private static long FormatNanos(int nanos)
     {
         if (nanos == 0) return 0;
         if (nanos % 100 != 0) return (long)nanos << 3;
@@ -1204,6 +1187,7 @@ internal sealed class ListColumnWriter : OrcColumnWriter
     private readonly OrcOutStream _lengthStream;
     private readonly IntegerRleV2Writer _lengths;
     private readonly OrcColumnWriter _items;
+    private readonly OrcColumnWriter[] _children;
     private readonly NativeArray<int> _childSlots = new(0);
 
     public ListColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor, OrcColumnWriter items) : base(node, column, compressor)
@@ -1211,9 +1195,10 @@ internal sealed class ListColumnWriter : OrcColumnWriter
         _lengthStream = Stream(OrcStreamKind.Length);
         _lengths = Integers(_lengthStream, signed: false);
         _items = items;
+        _children = [items];
     }
 
-    public override IReadOnlyList<OrcColumnWriter> Children => [_items];
+    public override IReadOnlyList<OrcColumnWriter> Children => _children;
 
     public override long PendingBytes => base.PendingBytes + _items.PendingBytes;
 
@@ -1246,6 +1231,7 @@ internal sealed class MapColumnWriter : OrcColumnWriter
     private readonly OrcOutStream _lengthStream;
     private readonly IntegerRleV2Writer _lengths;
     private readonly OrcColumnWriter _keys, _values;
+    private readonly OrcColumnWriter[] _children;
     private readonly NativeArray<int> _childSlots = new(0);
 
     public MapColumnWriter(OrcWriteNode node, int column, OrcCompressor compressor, OrcColumnWriter keys, OrcColumnWriter values) : base(node, column, compressor)
@@ -1253,9 +1239,10 @@ internal sealed class MapColumnWriter : OrcColumnWriter
         _lengthStream = Stream(OrcStreamKind.Length);
         _lengths = Integers(_lengthStream, signed: false);
         (_keys, _values) = (keys, values);
+        _children = [keys, values];
     }
 
-    public override IReadOnlyList<OrcColumnWriter> Children => [_keys, _values];
+    public override IReadOnlyList<OrcColumnWriter> Children => _children;
 
     public override long PendingBytes => base.PendingBytes + _keys.PendingBytes + _values.PendingBytes;
 

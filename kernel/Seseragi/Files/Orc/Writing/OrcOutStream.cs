@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.IO.Compression;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Compression;
 using Kaminari.Sazanami.Concurrency;
@@ -53,9 +52,6 @@ internal sealed class OrcOutStream(OrcCompressor compressor, OrcStreamKind? kind
             return bytes;
         }
     }
-
-    /// <summary>Whether nothing was written.</summary>
-    public bool IsEmpty => Length == 0;
 
     /// <summary>The native memory it holds.</summary>
     public long HeldBytes
@@ -352,36 +348,16 @@ internal sealed class OrcCompressor : IDisposable
         OrcCompression.Snappy => Snappy.GetMaxCompressedLength(length),
         OrcCompression.Zstd => ZstdBlock.MaxCompressedLength(length),
         OrcCompression.Lz4 => Lz4Block.MaxCompressedLength(length),
-        _ => length + length / 1000 + 64,
+        _ => DeflateBlock.MaxCompressedLength(length),
     };
 
-    // The compressed length of the block in the target (at least its own length: no smaller, stored as it is).
-    private unsafe int Compress(ReadOnlySpan<byte> block, Span<byte> target, bool fastest)
+    // The compressed length of the block in the target (at least its own length: no smaller, stored as it is). zlib
+    // writes raw DEFLATE (no zlib header), at its fastest level (1) or its default.
+    private int Compress(ReadOnlySpan<byte> block, Span<byte> target, bool fastest) => Codec switch
     {
-        switch (Codec)
-        {
-            case OrcCompression.Snappy:
-                return Snappy.Compress(block, target);
-            case OrcCompression.Zstd:
-                return ZstdBlock.Compress(block, target, ZstdLevel);
-            case OrcCompression.Lz4:
-                return Lz4Block.Compress(block, target);
-            default:
-                // zlib: raw DEFLATE (no zlib header). A deflater that would pass the target's end gives up: stored as it is.
-                fixed (byte* p = target)
-                {
-                    using var output = new UnmanagedMemoryStream(p, 0, target.Length, FileAccess.Write);
-                    try
-                    {
-                        using (var deflater = new DeflateStream(output, fastest ? CompressionLevel.Fastest : CompressionLevel.Optimal, leaveOpen: true))
-                            deflater.Write(block);
-                    }
-                    catch (NotSupportedException)
-                    {
-                        return int.MaxValue;
-                    }
-                    return (int)output.Position;
-                }
-        }
-    }
+        OrcCompression.Snappy => Snappy.Compress(block, target),
+        OrcCompression.Zstd => ZstdBlock.Compress(block, target, ZstdLevel),
+        OrcCompression.Lz4 => Lz4Block.Compress(block, target),
+        _ => DeflateBlock.Compress(block, target, fastest ? 1 : -1),
+    };
 }

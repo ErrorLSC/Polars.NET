@@ -271,12 +271,7 @@ internal sealed class OrcWriter : IDisposable
     {
         int type = proto.Begin(4);
         proto.Varint(1, (ulong)node.Kind);
-        if (node.Subtypes.Length > 0)
-        {
-            Span<ulong> subtypes = stackalloc ulong[node.Subtypes.Length];
-            for (int i = 0; i < subtypes.Length; i++) subtypes[i] = (ulong)node.Subtypes[i];
-            proto.Packed(2, subtypes);
-        }
+        proto.Packed(2, node.Subtypes);
         foreach (string name in node.FieldNames) proto.String(3, name);
         if (node.Precision is int precision) proto.Varint(5, (ulong)precision);
         if (node.Scale is int scale) proto.Varint(6, (ulong)scale);

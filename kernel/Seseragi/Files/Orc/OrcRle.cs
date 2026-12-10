@@ -178,14 +178,18 @@ internal static class OrcRle
         return pos + bytes;
     }
 
-    private static int ClosestFixedBits(int bits)
-    {
-        foreach (byte width in Widths)
-        {
-            if (width >= bits) return width;
-        }
-        return bits;
-    }
+    /// <summary>
+    /// The width of the 5-bit width codes (<see cref="Widths"/>) that holds <paramref name="bits"/> bits (0 counts as 1);
+    /// past 64, <paramref name="bits"/> itself (no code holds them: only a damaged patch's gap and patch widths add up so).
+    /// </summary>
+    internal static int ClosestFixedBits(int bits) => (uint)bits < (uint)FixedBits.Length ? FixedBits[bits] : bits;
+
+    // By bit count 0–64: the width of the codes that holds it.
+    private static ReadOnlySpan<byte> FixedBits =>
+    [
+        1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 26, 28, 28, 30, 30, 32, 32,
+        40, 40, 40, 40, 40, 40, 40, 40, 48, 48, 48, 48, 48, 48, 48, 48, 56, 56, 56, 56, 56, 56, 56, 56, 64, 64, 64, 64, 64, 64, 64, 64,
+    ];
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static long ReadVarint(ReadOnlySpan<byte> stream, ref int pos, bool signed) =>

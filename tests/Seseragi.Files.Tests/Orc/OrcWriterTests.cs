@@ -308,9 +308,78 @@ public class OrcWriterTests
             ("t32", Fixed<int>(new Time32Type(TimeUnit.Millisecond), [0, 86_399_999, null, 1]), true));
         var (bytes, _) = Write("time", new OrcWriteOptions(), batch);
         Assert.Equal(["0 | 0 | 0", "86399999999 | 86399999999 | 86399999000", "null | null | null", "1 | 1 | 1000"], Read(bytes));
-        RecordBatch finer = Batch(("t", Fixed<long>(new Time64Type(TimeUnit.Nanosecond), [1L]), true));
-        var e = Assert.Throws<OrcValueException>(() => Write("time_fine", new OrcWriteOptions(), finer));
-        Assert.Contains("'t'", e.Message);
+        // The refusal names the value with every digit of its fraction (a time of day; else its nanoseconds).
+        foreach ((long nanos, string text) in (ReadOnlySpan<(long, string)>)[(1, "00:00:00.000000001"), (3_600_000_000_099, "01:00:00.000000099"),
+                     (86_399_999_999_999, "23:59:59.999999999"), (86_400_000_000_001, "86400000000001 nanoseconds"), (-1, "-1 nanoseconds")])
+        {
+            RecordBatch finer = Batch(("t", Fixed<long>(new Time64Type(TimeUnit.Nanosecond), [nanos]), true));
+            var e = Assert.Throws<OrcValueException>(() => Write("time_fine", new OrcWriteOptions(), finer));
+            Assert.Equal($"The value of ORC column 't' {text} has a fraction finer than the microseconds ORC times keep.", e.Message);
+        }
+    }
+
+    [Fact]
+    public void Dictionary_columns_are_written_as_their_values()
+    {
+        // Indices of several integer types (nulls at any index, out of range ones too) into sliced dictionaries of large
+        // strings and binaries (string views: Everything's categoricals): each the bytes of the plain column it stands for.
+        string[] words = ["", "apple", "a value longer than twelve bytes", "ünïcode"];
+        var largeStrings = new LargeStringArray.Builder();
+        var binaries = new BinaryArray.Builder();
+        foreach (string w in (string[])["zz", .. words])
+        {
+            largeStrings.Append(w);
+            binaries.Append(System.Text.Encoding.UTF8.GetBytes(w));
+        }
+        int rows = 40;
+        int?[] at = [.. Enumerable.Range(0, rows).Select(static i => i % 5 == 3 ? (int?)null : i % 4)];
+        IArrowArray Indices(IArrowType type) => type switch
+        {
+            Int8Type => Fixed(Int8Type.Default, [.. at.Select(static i => (sbyte?)i)]),
+            UInt16Type => Fixed(UInt16Type.Default, [.. at.Select(static i => (ushort?)i)]),
+            _ => Fixed(UInt64Type.Default, [.. at.Select(static i => (ulong?)i)]),
+        };
+        // A null row's index may point anywhere: one past the dictionary's end.
+        IArrowArray OutOfRange(IArrowArray indices)
+        {
+            ArrayData d = indices.Data;
+            byte[] values = d.Buffers[1].Span.ToArray();
+            int width = values.Length / rows;
+            for (int i = 0; i < rows; i++)
+            {
+                if (at[i] is null) values[i * width] = 99;
+            }
+            return ArrowArrayFactory.BuildArray(new ArrayData(d.DataType, d.Length, d.NullCount, d.Offset, [d.Buffers[0], new ArrowBuffer(values)]));
+        }
+        IArrowArray Dictionary(IArrowType index, IArrowArray values) =>
+            new DictionaryArray(new DictionaryType(index, values.Data.DataType, false), OutOfRange(Indices(index)), ArrowArrayFactory.Slice(values, 1, 4));
+        IArrowArray large = largeStrings.Build();
+        RecordBatch batch = Batch(
+            ("large", Dictionary(Int8Type.Default, large), true),
+            ("binary", Dictionary(UInt16Type.Default, binaries.Build()), true),
+            ("unsigned", Dictionary(UInt64Type.Default, large), true));
+        RecordBatch plain = Batch(
+            ("large", Strings([.. at.Select(i => i is int k ? words[k] : null)]), true),
+            ("binary", Binaries([.. at.Select(i => i is int k ? System.Text.Encoding.UTF8.GetBytes(words[k]) : null)]), true),
+            ("unsigned", Strings([.. at.Select(i => i is int k ? words[k] : null)]), true));
+        foreach (OrcCompression codec in (ReadOnlySpan<OrcCompression>)[OrcCompression.None, OrcCompression.Zstd])
+        {
+            var (bytes, _) = Write("dictionaries", new OrcWriteOptions { Compression = codec, RowIndexStride = 8, BloomFilterColumns = "*" }, batch);
+            var (expected, _) = Write("dictionaries_plain", new OrcWriteOptions { Compression = codec, RowIndexStride = 8, BloomFilterColumns = "*" }, plain);
+            Assert.Equal(Read(expected), Read(bytes));
+            Assert.Equal(expected, bytes);
+        }
+
+        static IArrowArray Binaries(byte[]?[] values)
+        {
+            var builder = new BinaryArray.Builder();
+            foreach (byte[]? v in values)
+            {
+                if (v is null) builder.AppendNull();
+                else builder.Append(v);
+            }
+            return builder.Build();
+        }
     }
 
     [Fact]
