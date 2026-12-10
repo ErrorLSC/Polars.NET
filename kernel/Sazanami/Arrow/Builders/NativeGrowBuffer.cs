@@ -13,38 +13,36 @@ internal unsafe struct NativeGrowBuffer
 {
     internal const int Alignment = NativeMemoryPool.Alignment;
 
-    private byte* _ptr;
-    private long _length;
     private long _capacity;
     private long _hint; // size of the last detached buffer: the next one starts there instead of doubling up again
 
-    public readonly long Length => _length;
-    public readonly byte* Pointer => _ptr;
+    public long Length { readonly get; private set; }
+    public byte* Pointer { readonly get; private set; }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public byte* Reserve(long bytes)
     {
-        long needed = _length + bytes;
+        long needed = Length + bytes;
         if (needed > _capacity) Grow(needed);
-        byte* at = _ptr + _length;
-        _length = needed;
+        byte* at = Pointer + Length;
+        Length = needed;
         return at;
     }
 
     /// <summary>Makes room for <paramref name="bytes"/> more bytes at once, so the appends that follow do not regrow.</summary>
     public void EnsureAdditional(long bytes)
     {
-        long needed = _length + bytes;
+        long needed = Length + bytes;
         if (needed > _capacity) Grow(needed);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Append<T>(T value) where T : unmanaged
     {
-        long needed = _length + sizeof(T);
+        long needed = Length + sizeof(T);
         if (needed > _capacity) Grow(needed);
-        Unsafe.WriteUnaligned(_ptr + _length, value);
-        _length = needed;
+        Unsafe.WriteUnaligned(Pointer + Length, value);
+        Length = needed;
     }
 
     public void Append(ReadOnlySpan<byte> bytes)
@@ -65,8 +63,8 @@ internal unsafe struct NativeGrowBuffer
     /// <summary>Shrinks or grows the logical length; new bytes are zeroed.</summary>
     public void SetLength(long length)
     {
-        if (length > _length) AppendZeros(length - _length);
-        else _length = length;
+        if (length > Length) AppendZeros(length - Length);
+        else Length = length;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -74,12 +72,12 @@ internal unsafe struct NativeGrowBuffer
     {
         long capacity = Math.Max(Math.Max(needed, _capacity * 2), Math.Max(_hint, Alignment));
         byte* next = NativeMemoryPool.Alloc(capacity);
-        if (_ptr != null)
+        if (Pointer != null)
         {
-            Buffer.MemoryCopy(_ptr, next, capacity, _length);
-            NativeMemoryPool.Free(_ptr);
+            Buffer.MemoryCopy(Pointer, next, capacity, Length);
+            NativeMemoryPool.Free(Pointer);
         }
-        _ptr = next;
+        Pointer = next;
         _capacity = NativeMemoryPool.UsableSize(next);
     }
 
@@ -94,24 +92,24 @@ internal unsafe struct NativeGrowBuffer
     /// <param name="length">The number of bytes written into the allocation.</param>
     public byte* Detach(out long length)
     {
-        length = _length;
-        if (_ptr == null) Grow(Alignment);
-        byte* p = _ptr;
+        length = Length;
+        if (Pointer == null) Grow(Alignment);
+        byte* p = Pointer;
         // Batches of one column tend to have similar sizes; leave a little headroom so the next fill rarely reallocates.
-        _hint = _length + (_length >> 3);
-        _ptr = null;
-        _length = 0;
+        _hint = Length + (Length >> 3);
+        Pointer = null;
+        Length = 0;
         _capacity = 0;
         return p;
     }
 
-    public void Clear() => _length = 0;
+    public void Clear() => Length = 0;
 
     public void Free()
     {
-        NativeMemoryPool.Free(_ptr);
-        _ptr = null;
-        _length = 0;
+        NativeMemoryPool.Free(Pointer);
+        Pointer = null;
+        Length = 0;
         _capacity = 0;
     }
 }
@@ -120,11 +118,9 @@ internal unsafe struct NativeGrowBuffer
 internal unsafe struct NativeBitmap
 {
     private NativeGrowBuffer _bytes;
-    private long _bitLength;
-    private long _unsetCount;
 
-    public readonly long Length => _bitLength;
-    public readonly long UnsetCount => _unsetCount;
+    public long Length { readonly get; private set; }
+    public long UnsetCount { readonly get; private set; }
 
     /// <summary>Makes room for <paramref name="bits"/> more bits at once.</summary>
     public void EnsureAdditional(long bits) => _bytes.EnsureAdditional((bits + 8) >> 3);
@@ -132,18 +128,18 @@ internal unsafe struct NativeBitmap
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Append(bool set)
     {
-        long bit = _bitLength;
+        long bit = Length;
         if ((bit & 7) == 0) _bytes.Append<byte>(0);
         if (set) _bytes.Pointer[bit >> 3] |= (byte)(1 << (int)(bit & 7));
-        else _unsetCount++;
-        _bitLength = bit + 1;
+        else UnsetCount++;
+        Length = bit + 1;
     }
 
     public void AppendMany(bool set, long count)
     {
         if (count <= 0) return;
         // Finish the partial byte bit by bit, then fill whole bytes at once.
-        while ((_bitLength & 7) != 0 && count > 0)
+        while ((Length & 7) != 0 && count > 0)
         {
             Append(set);
             count--;
@@ -153,8 +149,8 @@ internal unsafe struct NativeBitmap
         {
             byte* at = _bytes.Reserve(bytes);
             new Span<byte>(at, checked((int)bytes)).Fill(set ? (byte)0xFF : (byte)0);
-            _bitLength += bytes << 3;
-            if (!set) _unsetCount += bytes << 3;
+            Length += bytes << 3;
+            if (!set) UnsetCount += bytes << 3;
         }
         for (long i = 0; i < (count & 7); i++) Append(set);
     }
@@ -163,7 +159,7 @@ internal unsafe struct NativeBitmap
     public void AppendMask(ReadOnlySpan<byte> mask)
     {
         int i = 0;
-        while ((_bitLength & 7) != 0 && i < mask.Length) Append(mask[i++] != 0);
+        while ((Length & 7) != 0 && i < mask.Length) Append(mask[i++] != 0);
         int whole = (mask.Length - i) >> 3;
         if (whole > 0)
         {
@@ -201,8 +197,8 @@ internal unsafe struct NativeBitmap
                 }
             }
             i += whole << 3;
-            _bitLength += (long)whole << 3;
-            _unsetCount += ((long)whole << 3) - set;
+            Length += (long)whole << 3;
+            UnsetCount += ((long)whole << 3) - set;
         }
         while (i < mask.Length) Append(mask[i++] != 0);
     }
@@ -216,7 +212,7 @@ internal unsafe struct NativeBitmap
         if (count <= 0) return;
         if ((firstBit + count + 7) >> 3 > source.Length) throw new ArgumentOutOfRangeException(nameof(count));
         // Up to a byte boundary of this bitmap bit by bit, then a byte at a time, then the rest.
-        while ((_bitLength & 7) != 0 && count > 0)
+        while ((Length & 7) != 0 && count > 0)
         {
             Append((source[(int)(firstBit >> 3)] >> (int)(firstBit & 7) & 1) != 0);
             firstBit++;
@@ -243,9 +239,9 @@ internal unsafe struct NativeBitmap
             var bytes = new ReadOnlySpan<byte>(at, (int)whole);
             int k = 0;
             for (; k + 8 <= bytes.Length; k += 8) set += System.Numerics.BitOperations.PopCount(Unsafe.ReadUnaligned<ulong>(at + k));
-            for (; k < bytes.Length; k++) set += System.Numerics.BitOperations.PopCount((uint)bytes[k]);
-            _bitLength += whole << 3;
-            _unsetCount += (whole << 3) - set;
+            for (; k < bytes.Length; k++) set += System.Numerics.BitOperations.PopCount(bytes[k]);
+            Length += whole << 3;
+            UnsetCount += (whole << 3) - set;
             firstBit += whole << 3;
             count -= whole << 3;
         }
@@ -258,15 +254,15 @@ internal unsafe struct NativeBitmap
     /// <param name="length">The number of bytes of the bitmap.</param>
     public byte* Detach(out long length)
     {
-        _bitLength = 0;
-        _unsetCount = 0;
+        Length = 0;
+        UnsetCount = 0;
         return _bytes.Detach(out length);
     }
 
     public void Free()
     {
         _bytes.Free();
-        _bitLength = 0;
-        _unsetCount = 0;
+        Length = 0;
+        UnsetCount = 0;
     }
 }

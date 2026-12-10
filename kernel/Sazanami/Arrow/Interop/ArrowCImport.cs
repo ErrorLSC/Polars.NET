@@ -293,7 +293,6 @@ internal static unsafe class ArrowCImport
 internal sealed unsafe class ArrowCStreamReader : IArrowArrayStream
 {
     private CArrowArrayStream* _stream;
-    private Schema? _schema;
 
     /// <summary>Takes the stream (leaving <paramref name="source"/> released).</summary>
     public ArrowCStreamReader(CArrowArrayStream* source)
@@ -308,7 +307,7 @@ internal sealed unsafe class ArrowCStreamReader : IArrowArrayStream
     {
     }
 
-    public Schema Schema => _schema ??= ReadSchema();
+    public Schema Schema => field ??= ReadSchema();
 
     /// <summary>
     /// Imports the stream's schema (the C schema's address; the caller releases it afterwards): Apache.Arrow's importer

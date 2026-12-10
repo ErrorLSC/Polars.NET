@@ -187,7 +187,7 @@ public static class ClrTypeHelper
     /// </summary>
     public static Expression BuildUnwrapExpression(Expression propertyAccess, [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)] Type propertyType, Type targetType)
     {
-        var (coreType, kind) = GetOptionalInfo(propertyType);
+        var (_, kind) = GetOptionalInfo(propertyType);
 
         switch (kind)
         {

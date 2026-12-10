@@ -87,7 +87,7 @@ internal static partial class IsoTemporal
     public static int FormatDate(long days, Span<byte> destination)
     {
         var (year, month, day) = CivilFromDays(days);
-        int at = 0;
+        int at;
         if (year is >= 0 and <= 9999) at = FormatDigits(year, 4, destination);
         else
         {

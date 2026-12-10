@@ -112,7 +112,7 @@ internal readonly ref struct FlatBufferTable
     private static int Target(ReadOnlySpan<byte> buffer, int at)
     {
         if (at < 0 || at > buffer.Length - 4) throw Damaged("an offset outside the buffer");
-        long to = at + (long)BinaryPrimitives.ReadUInt32LittleEndian(buffer[at..]);
+        long to = at + BinaryPrimitives.ReadUInt32LittleEndian(buffer[at..]);
         if (to >= buffer.Length) throw Damaged("an offset pointing past the buffer");
         return (int)to;
     }

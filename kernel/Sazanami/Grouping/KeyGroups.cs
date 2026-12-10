@@ -49,7 +49,6 @@ internal sealed class KeyGroups : IDisposable
     // Per key column, of the batch being grouped: each row's value (-1: null) and image, read once by the hash pass.
     private readonly NativeArray<int>[] _at;
     private readonly NativeArray<UInt128>[] _images;
-    private int _count;
 
     /// <param name="keyCount">The key columns (at least one).</param>
     /// <param name="emptyIsNull">Per key column, whether an empty string or binary is null (none: no column).</param>
@@ -69,7 +68,7 @@ internal sealed class KeyGroups : IDisposable
     }
 
     /// <summary>The distinct keys seen so far, over all batches (the next new key gets this id).</summary>
-    public int Count => _count;
+    public int Count { get; private set; }
 
     /// <summary>
     /// Groups the rows of one batch by its key columns. <paramref name="ids"/> receives each row's group within the
@@ -169,7 +168,7 @@ internal sealed class KeyGroups : IDisposable
             if (keys[c].Length != rows) throw new ArgumentException($"Key column {c} has {keys[c].Length} rows; column 0 has {rows}.", nameof(keys));
         }
         if (groups.Length < rows) throw new ArgumentException($"The groups take {rows} entries.", nameof(groups));
-        if (_count == 0)
+        if (Count == 0)
         {
             groups[..rows].Fill(-1);
             return 0;
@@ -232,7 +231,7 @@ internal sealed class KeyGroups : IDisposable
     /// <summary>Forgets every key (and the columns' kinds); keeps the memory.</summary>
     public void Clear()
     {
-        _count = 0;
+        Count = 0;
         _slots.AsSpan(0, _slotCount).Clear();
         foreach (StoredKeys stored in _stored) stored.Reset();
     }
@@ -339,14 +338,14 @@ internal sealed class KeyGroups : IDisposable
     /// <summary>Adds row <paramref name="row"/>'s key (hash <paramref name="hash"/>) as a new group, in empty slot <paramref name="slot"/>.</summary>
     private int Add(ulong hash, int row, int slot)
     {
-        int group = _count;
+        int group = Count;
         for (int c = 0; c < _stored.Length; c++) _stored[c].Append(group, in _batch[c], _at[c].At(row), _images[c].At(row));
         _groupHashes.Grow(group + 1, group);
         _groupHashes.At(group) = hash;
         _localOf.Grow(group + 1, group);
         _localOf.At(group) = 0;
-        _slots.At(slot) = ++_count;
-        if (_count * 2 > _slotCount) Rehash();
+        _slots.At(slot) = ++Count;
+        if (Count * 2 > _slotCount) Rehash();
         return group;
     }
 
@@ -372,7 +371,7 @@ internal sealed class KeyGroups : IDisposable
     {
         EmptyTable(_slotCount * 2);
         int mask = _slotCount - 1;
-        for (int group = 0; group < _count; group++)
+        for (int group = 0; group < Count; group++)
         {
             int slot = (int)_groupHashes.At(group) & mask;
             while (_slots.At(slot) != 0) slot = (slot + 1) & mask;

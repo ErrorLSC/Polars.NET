@@ -17,7 +17,7 @@ internal static class SparkDates
     public static bool TryParseDate(string text, out int days)
     {
         days = 0;
-        if (!TryDatePart(text, out long year, out int month, out int day, out int end, dateOnly: true)) return false;
+        if (!TryDatePart(text, out long year, out int month, out int day, out int end)) return false;
         if (end < text.Length && text[end] is not (' ' or 'T')) return false;
         long d = DaysFromCivil(year, month, day);
         if (d is < int.MinValue or > int.MaxValue) return false;
@@ -28,7 +28,7 @@ internal static class SparkDates
     public static bool TryParseTimestamp(string text, bool local, out long micros)
     {
         micros = 0;
-        if (!TryDatePart(text, out long year, out int month, out int day, out int at, dateOnly: false)) return false;
+        if (!TryDatePart(text, out long year, out int month, out int day, out int at)) return false;
         long ofDay = 0;
         int i = at;
         if (i < text.Length && text[i] is ' ' or 'T' && i + 1 < text.Length && char.IsAsciiDigit(text[i + 1]))
@@ -72,7 +72,7 @@ internal static class SparkDates
         return true;
     }
 
-    private static bool TryDatePart(string text, out long year, out int month, out int day, out int end, bool dateOnly)
+    private static bool TryDatePart(string text, out long year, out int month, out int day, out int end)
     {
         year = 0;
         month = day = 1;

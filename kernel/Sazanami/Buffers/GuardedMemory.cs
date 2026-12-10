@@ -20,15 +20,14 @@ internal static unsafe class GuardedMemory
     /// </summary>
     internal static bool Enabled
     {
-        get => s_enabled;
+        get;
         set
         {
             if (value && !OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("Guard pages are made with Linux mmap.");
-            s_enabled = value;
+            field = value;
         }
     }
 
-    private static bool s_enabled;
 
     /// <summary>
     /// <paramref name="length"/> bytes (rounded up to <paramref name="alignment"/>, a power of two) ending at a guard
@@ -60,7 +59,7 @@ internal static unsafe class GuardedMemory
         munmap(map, (nuint)(guard + page - map));
     }
 
-    private static long Size(long length, int alignment) => (Math.Max(length, 0) + alignment - 1) & ~(long)(alignment - 1);
+    private static long Size(long length, int alignment) => (Math.Max(length, 0) + alignment - 1) & ~(alignment - 1);
 
     /// <summary>
     /// A block of exactly its length ending at a guard page, as <see cref="Memory{T}"/>; unmapped when disposed (no

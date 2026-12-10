@@ -114,17 +114,16 @@ public sealed class RoaringBitmap64 : IDisposable
     public sealed class Builder(int initialCapacity = 0) : IDisposable
     {
         private readonly NativeArray<long> _rows = new(initialCapacity);
-        private int _length;
 
         /// <summary>The rows added since the last build, repeats included.</summary>
-        public int Count => _length;
+        public int Count { get; private set; }
 
         /// <exception cref="ArgumentOutOfRangeException"><paramref name="row"/> is negative.</exception>
         public void Add(long row)
         {
             ArgumentOutOfRangeException.ThrowIfNegative(row);
-            _rows.Grow(_length + 1, _length);
-            _rows.At(_length++) = row;
+            _rows.Grow(Count + 1, Count);
+            _rows.At(Count++) = row;
         }
 
         /// <exception cref="ArgumentException">A row is negative.</exception>
@@ -132,22 +131,22 @@ public sealed class RoaringBitmap64 : IDisposable
         {
             if (rows.Length == 0) return;
             if (rows.IndexOfAnyInRange(long.MinValue, -1) >= 0) throw new ArgumentException("Row numbers are not negative.", nameof(rows));
-            _rows.Grow(_length + rows.Length, _length);
-            rows.CopyTo(_rows.AsSpan(_length, rows.Length));
-            _length += rows.Length;
+            _rows.Grow(Count + rows.Length, Count);
+            rows.CopyTo(_rows.AsSpan(Count, rows.Length));
+            Count += rows.Length;
         }
 
         /// <summary>The bitmap of the rows added; the builder is empty after.</summary>
         public RoaringBitmap64 Build()
         {
-            Span<long> rows = _rows.AsSpan(0, _length);
+            Span<long> rows = _rows.AsSpan(0, Count);
             rows.Sort();
             int n = 0;
             for (int i = 0; i < rows.Length; i++)
             {
                 if (n == 0 || rows[i] != rows[n - 1]) rows[n++] = rows[i];
             }
-            _length = 0;
+            Count = 0;
             return FromSorted(rows[..n]);
         }
 

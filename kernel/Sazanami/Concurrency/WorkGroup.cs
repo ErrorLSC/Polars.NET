@@ -636,8 +636,6 @@ internal abstract class Work
     // TaskCompletionSource a thread waiting for the item made (completed as the item is done).
     private object? _signal;
     private static readonly object Signalled = new();
-    private Exception? _failure;
-    private bool _ran;
 
     protected abstract void Execute();
 
@@ -687,10 +685,10 @@ internal abstract class Work
     internal bool IsWaiting => State == Waiting;
 
     /// <summary>Whether it ran (it was not dropped before it started).</summary>
-    public bool Ran => _ran;
+    public bool Ran { get; private set; }
 
     /// <summary>Its failure, once done (null: none).</summary>
-    public Exception? Failure => _failure;
+    public Exception? Failure { get; private set; }
 
     /// <summary>Completes (successfully) when the item is done, whatever its outcome (a task made only when it is not done yet).</summary>
     internal Task Done
@@ -711,12 +709,12 @@ internal abstract class Work
     {
         try
         {
-            _ran = true;
+            Ran = true;
             Execute();
         }
         catch (Exception e)
         {
-            _failure = e;
+            Failure = e;
         }
         finally
         {
@@ -744,7 +742,7 @@ internal abstract class Work
 
     internal void ThrowIfFailed()
     {
-        if (_failure is { } failure) ExceptionDispatchInfo.Throw(failure);
+        if (Failure is { } failure) ExceptionDispatchInfo.Throw(failure);
     }
 
     /// <summary>
@@ -771,8 +769,8 @@ internal abstract class Work
         while (State == Claimed && Volatile.Read(ref _signal) == Signalled) spin.SpinOnce();
         long current = Volatile.Read(ref _state);
         if ((current & StateBits) != Finished) throw new InvalidOperationException("Only an item that is done is reset.");
-        _failure = null;
-        _ran = false;
+        Failure = null;
+        Ran = false;
         _signal = null;
         Group = null;
         Volatile.Write(ref _state, (current & ~StateBits) | Idle);
@@ -782,9 +780,7 @@ internal abstract class Work
 /// <summary>An item that makes a result.</summary>
 internal sealed class Work<T>(Func<T> body) : Work
 {
-    private T _result = default!;
-
-    protected override void Execute() => _result = body();
+    protected override void Execute() => Result = body();
 
     /// <summary>The result once done; its failure rethrown.</summary>
     internal T Result
@@ -793,9 +789,10 @@ internal sealed class Work<T>(Func<T> body) : Work
         {
             ThrowIfFailed();
             if (!Ran) throw new InvalidOperationException("The work was dropped before it ran: it has no result.");
-            return _result;
+            return field;
         }
-    }
+        private set;
+    } = default!;
 }
 
 internal sealed class ActionWork(Action body) : Work

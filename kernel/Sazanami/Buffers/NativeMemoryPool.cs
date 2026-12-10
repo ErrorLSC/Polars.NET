@@ -162,7 +162,7 @@ internal static unsafe class NativeMemoryPool
     /// <summary>A block that ends (within the alignment) at a guard page: writing or reading past its end faults.</summary>
     private static byte* AllocGuarded(long bytes)
     {
-        long usable = (Math.Max(bytes, 8) + Alignment - 1) & ~(long)(Alignment - 1);
+        long usable = (Math.Max(bytes, 8) + Alignment - 1) & ~(Alignment - 1);
         byte* p = GuardedMemory.Alloc(usable + Header, Alignment);
         *(int*)p = Guarded;
         *(long*)(p + 8) = usable;

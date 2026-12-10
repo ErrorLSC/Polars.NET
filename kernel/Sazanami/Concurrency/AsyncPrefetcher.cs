@@ -12,21 +12,19 @@ public static class PrefetchOptions
     /// <summary>The environment variable that holds the default buffer size.</summary>
     public const string EnvKey = "SAZANAMI_PREFETCH_SIZE";
 
-    private static int _defaultBufferSize = ReadDefaultFromEnv();
-
     /// <summary>
     /// Background async prefetch batch count. Default is 2. Can be set by the environment variable <see cref="EnvKey"/>.
     /// </summary>
     public static int DefaultBufferSize
     {
-        get => _defaultBufferSize;
+        get;
         set
         {
             if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value), "Must be greater than 0");
-            _defaultBufferSize = value;
+            field = value;
             Environment.SetEnvironmentVariable(EnvKey, value.ToString());
         }
-    }
+    } = ReadDefaultFromEnv();
 
     private static int ReadDefaultFromEnv() =>
         int.TryParse(Environment.GetEnvironmentVariable(EnvKey), out int size) && size > 0 ? size : 2;
@@ -123,7 +121,7 @@ public static class PrefetchExtensions
             // Stop the producer and wait for it (a running thread: at most its read under way), so that the source is
             // never disposed while it reads, and no batch comes after those freed here.
             _cts.Cancel();
-            ((Task)_producer).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult(); // Produce keeps its failures
+            _producer.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult(); // Produce keeps its failures
 
             _current?.Dispose();
             while (_buffer.TryTake(out RecordBatch? batch)) batch.Dispose();

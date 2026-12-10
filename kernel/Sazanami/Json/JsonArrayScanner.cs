@@ -127,7 +127,7 @@ internal struct JsonArrayScanner
         }
         return Vector128.IsHardwareAccelerated && !Scalar
             ? ScanVector(data, ref position, cutFrom, final, ref elements)
-            : ScanScalar(data, ref position, cutFrom, final, ref elements);
+            : ScanScalar(data, ref position, cutFrom, ref elements);
     }
 
     // Before the document's first byte: whitespace (and a byte order mark), then '[' opens the array; anything else
@@ -157,7 +157,7 @@ internal struct JsonArrayScanner
     }
 
     /// <summary>The scan one structural byte at a time (the reference the vectorized scan is tested against).</summary>
-    internal int ScanScalar(ReadOnlySpan<byte> data, ref int position, int cutFrom, bool final, ref long elements)
+    internal int ScanScalar(ReadOnlySpan<byte> data, ref int position, int cutFrom, ref long elements)
     {
         int at = position;
         while (at < data.Length)

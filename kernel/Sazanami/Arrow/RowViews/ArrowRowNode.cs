@@ -58,7 +58,7 @@ internal sealed class ArrowRowNode(IArrowArray array, Field field, string path, 
         if (typeof(T) == typeof(decimal) || typeof(T) == typeof(decimal?)) return As<decimal, T>(ReadDecimal(index, typeof(T)));
         if (typeof(T) == typeof(DateOnly) || typeof(T) == typeof(DateOnly?)) return As<DateOnly, T>(ReadDate(index, typeof(T)));
         if (typeof(T) == typeof(DateTimeOffset) || typeof(T) == typeof(DateTimeOffset?)) return As<DateTimeOffset, T>(ReadTimestamp(index, typeof(T)));
-        if (typeof(T) == typeof(DateTime) || typeof(T) == typeof(DateTime?)) return As<DateTime, T>(ReadDateTime(index, typeof(T)));
+        if (typeof(T) == typeof(DateTime) || typeof(T) == typeof(DateTime?)) return As<DateTime, T>(ReadDateTime(index));
         if (typeof(T) == typeof(Guid) || typeof(T) == typeof(Guid?)) return As<Guid, T>(ReadGuid(index, typeof(T)));
         if (typeof(T) == typeof(SqlDecimal) || typeof(T) == typeof(SqlDecimal?)) return As<SqlDecimal, T>(ReadSqlDecimal(index, typeof(T)));
         throw new NotSupportedException($"Values cannot be read as {typeof(T)}.");
@@ -193,7 +193,7 @@ internal sealed class ArrowRowNode(IArrowArray array, Field field, string path, 
             : throw Mismatch(target);
 
     // Zoned → DateTimeKind.Utc (the instant), zone-less → DateTimeKind.Unspecified (the wall-clock time).
-    private DateTime ReadDateTime(int index, Type target) => TypeId == ArrowTypeId.Timestamp
+    private DateTime ReadDateTime(int index) => TypeId == ArrowTypeId.Timestamp
         ? new DateTime(TimestampTicks(index), string.IsNullOrEmpty(((TimestampType)Array.Data.DataType).Timezone)
             ? DateTimeKind.Unspecified
             : DateTimeKind.Utc)

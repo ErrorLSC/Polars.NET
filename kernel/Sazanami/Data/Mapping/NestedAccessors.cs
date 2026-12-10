@@ -637,7 +637,7 @@ internal sealed class MapAccessor<TKey, TValue> : TypedColumnAccessor<Dictionary
     {
         var (start, end) = _array switch
         {
-            ListArray list => ((long)list.ValueOffsets[index], (long)list.ValueOffsets[index + 1]),
+            ListArray list => (list.ValueOffsets[index], list.ValueOffsets[index + 1]),
             LargeListArray largeList => (largeList.ValueOffsets[index], largeList.ValueOffsets[index + 1]),
             _ => throw new InvalidDataException("Invalid map array."),
         };

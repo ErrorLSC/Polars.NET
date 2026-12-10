@@ -38,12 +38,11 @@ internal sealed class LegacyText : TextDecoder
 
     private readonly Tables _tables;
 
-    private readonly bool _doubleByte;
 
     private LegacyText(Tables tables, bool replace) : base(replace)
     {
         _tables = tables;
-        _doubleByte = System.Array.IndexOf(tables.Single, Lead) >= 0;
+        DoubleByte = System.Array.IndexOf(tables.Single, Lead) >= 0;
     }
 
     public override TextLayout Layout => TextLayout.AsciiCompatible;
@@ -51,7 +50,7 @@ internal sealed class LegacyText : TextDecoder
     public int CodePage => _tables.CodePage;
 
     /// <summary>Whether the page has two-byte characters (a lead byte's trail may be any byte from 0x40 up).</summary>
-    public bool DoubleByte => _doubleByte;
+    public bool DoubleByte { get; }
 
     public override int FirstInvalid(ReadOnlySpan<byte> source)
     {
@@ -85,7 +84,7 @@ internal sealed class LegacyText : TextDecoder
         AllowList.Contains(codePage) ? new LegacyText(Built.GetOrAdd(codePage, static cp => Tables.Build(cp)), replace) : null;
 
     public override OperationStatus Decode(ReadOnlySpan<byte> source, Span<byte> destination, bool final, out int consumed, out int written) =>
-        _doubleByte ? DecodePairs(source, destination, final, out consumed, out written) : DecodeSingles(source, destination, out consumed, out written);
+        DoubleByte ? DecodePairs(source, destination, final, out consumed, out written) : DecodeSingles(source, destination, out consumed, out written);
 
     // A single-byte page: every byte its own character, read through the table one by one (accented text has short
     // ASCII runs: a vector search per run costs more than the run), long ASCII runs copied by vectors.

@@ -16,7 +16,6 @@ namespace Kaminari.Sazanami.Buffers;
 /// </remarks>
 internal static class NativeLeakTracking
 {
-    private static bool _enabled;
     private static ConcurrentDictionary<nint, Allocation>? _live;
 
     /// <summary>
@@ -25,12 +24,12 @@ internal static class NativeLeakTracking
     /// </summary>
     internal static bool Enabled
     {
-        get => _enabled;
+        get;
         set
         {
             // Made on first use: code that never tracks keeps no record at all.
             if (value) Interlocked.CompareExchange(ref _live, new(), null);
-            _enabled = value;
+            field = value;
         }
     }
 
@@ -52,7 +51,7 @@ internal static class NativeLeakTracking
     /// </summary>
     internal static bool Allocated(nint address, Type type)
     {
-        if (!_enabled) return false;
+        if (!Enabled) return false;
         _live!.TryAdd(address, new Allocation(type, Context?.Invoke(), Stacks ? new StackTrace(1, false) : null));
         return true;
     }

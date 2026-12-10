@@ -12,16 +12,13 @@ namespace Kaminari.Sazanami.Kernels;
 internal readonly ref struct SlotMask
 {
     private readonly ReadOnlySpan<byte> _data;  // the bytes, or the bitmap
-    private readonly long _firstBit;
-    private readonly int _length;
-    private readonly bool _bits;                // false for bytes, so that the default is the empty mask
 
     private SlotMask(ReadOnlySpan<byte> data, long firstBit, int length, bool bits)
     {
         _data = data;
-        _firstBit = firstBit;
-        _length = length;
-        _bits = bits;
+        FirstBit = firstBit;
+        Length = length;
+        IsBits = bits;
     }
 
     /// <summary>A mask of one byte per slot (an empty span: every slot valid).</summary>
@@ -41,13 +38,13 @@ internal readonly ref struct SlotMask
     public static implicit operator SlotMask(byte[] bytes) => FromBytes(bytes);
 
     /// <summary>Whether every slot is valid (no mask at all).</summary>
-    public bool IsEmpty => !_bits && _data.IsEmpty;
+    public bool IsEmpty => !IsBits && _data.IsEmpty;
 
     /// <summary>Whether the mask is bits of a bitmap (else bytes).</summary>
-    public bool IsBits => _bits;
+    public bool IsBits { get; }
 
     /// <summary>The number of slots.</summary>
-    public int Length => _length;
+    public int Length { get; }
 
     /// <summary>The bytes of a byte mask.</summary>
     public ReadOnlySpan<byte> Bytes => IsBits ? throw new InvalidOperationException("The mask is a bitmap.") : _data;
@@ -55,23 +52,23 @@ internal readonly ref struct SlotMask
     /// <summary>The bitmap of a bit mask (slot 0 at <see cref="FirstBit"/>).</summary>
     public ReadOnlySpan<byte> Bitmap => IsBits ? _data : throw new InvalidOperationException("The mask is bytes.");
 
-    public long FirstBit => _firstBit;
+    public long FirstBit { get; }
 
     /// <summary>Whether slot <paramref name="i"/> is valid.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool IsValid(int i) => IsBits ? Bits.Get(_data, _firstBit + i) : _data[i] != 0;
+    public bool IsValid(int i) => IsBits ? Bits.Get(_data, FirstBit + i) : _data[i] != 0;
 
     /// <summary>The number of valid slots.</summary>
-    public int CountValid() => IsBits ? (int)Bits.Count(_data, _firstBit, _length) : _length - _data.Count((byte)0);
+    public int CountValid() => IsBits ? (int)Bits.Count(_data, FirstBit, Length) : Length - _data.Count((byte)0);
 
     /// <summary>Slots [<paramref name="at"/>, +64) as a word, bit k set where slot at + k is valid.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ulong Word(int at) =>
-        IsBits ? Bits.Word(_data, _firstBit + at) : MaskExpand.Word(ref Unsafe.Add(ref MemoryMarshal.GetReference(_data), at));
+        IsBits ? Bits.Word(_data, FirstBit + at) : MaskExpand.Word(ref Unsafe.Add(ref MemoryMarshal.GetReference(_data), at));
 
     /// <summary>Slots [<paramref name="at"/>, + <paramref name="count"/>) (fewer than 64) as a word.</summary>
     public ulong PartialWord(int at, int count) =>
-        IsBits ? Bits.Word(_data, _firstBit + at) & ((1UL << count) - 1) : MaskExpand.PartialWord(ref Unsafe.Add(ref MemoryMarshal.GetReference(_data), at), count);
+        IsBits ? Bits.Word(_data, FirstBit + at) & ((1UL << count) - 1) : MaskExpand.PartialWord(ref Unsafe.Add(ref MemoryMarshal.GetReference(_data), at), count);
 
     /// <summary>
     /// The mask as one byte per slot (1 = valid): its own bytes, or the bits unpacked into <paramref name="scratch"/>
@@ -80,8 +77,8 @@ internal readonly ref struct SlotMask
     public ReadOnlySpan<byte> ToBytes(Span<byte> scratch)
     {
         if (!IsBits) return _data;
-        Span<byte> bytes = scratch[.._length];
-        BitUnpacking.Unpack(_data, _firstBit, 1, bytes);
+        Span<byte> bytes = scratch[..Length];
+        BitUnpacking.Unpack(_data, FirstBit, 1, bytes);
         return bytes;
     }
 }

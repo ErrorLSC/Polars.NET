@@ -14,8 +14,6 @@ namespace Kaminari.Sazanami.Buffers;
 internal sealed unsafe class NativeByteBuffer : MemoryManager<byte>, INativeMemory
 {
     private readonly bool _pooled;
-    private byte* _ptr;
-    private int _capacity;
 
     /// <param name="initialCapacity">The bytes allocated up front.</param>
     /// <param name="pooled">
@@ -26,8 +24,8 @@ internal sealed unsafe class NativeByteBuffer : MemoryManager<byte>, INativeMemo
     {
         _pooled = pooled;
         if (initialCapacity <= 0) return;
-        _ptr = pooled ? NativeMemoryPool.Alloc(initialCapacity) : (byte*)NativeMemory.Alloc((nuint)initialCapacity);
-        _capacity = initialCapacity;
+        Pointer = pooled ? NativeMemoryPool.Alloc(initialCapacity) : (byte*)NativeMemory.Alloc((nuint)initialCapacity);
+        Capacity = initialCapacity;
         Allocated();
     }
 
@@ -35,59 +33,59 @@ internal sealed unsafe class NativeByteBuffer : MemoryManager<byte>, INativeMemo
     private bool _tracked;
 
     // Recorded by address: called once the memory is held, and before it is given up (its address may be handed out again at once).
-    private void Allocated() => _tracked = NativeLeakTracking.Allocated((nint)_ptr, typeof(NativeByteBuffer));
+    private void Allocated() => _tracked = NativeLeakTracking.Allocated((nint)Pointer, typeof(NativeByteBuffer));
 
     private void Freed()
     {
         if (!_tracked) return;
         _tracked = false;
-        NativeLeakTracking.Freed((nint)_ptr);
+        NativeLeakTracking.Freed((nint)Pointer);
     }
 
-    public int Capacity => _capacity;
+    public int Capacity { get; private set; }
 
     /// <summary>The whole buffer (its capacity).</summary>
-    public Span<byte> Span => new(_ptr, _capacity);
+    public Span<byte> Span => new(Pointer, Capacity);
 
     /// <summary>Grows to at least <paramref name="size"/> bytes, keeping the current contents.</summary>
     public void EnsureCapacity(long size)
     {
-        if (size <= _capacity) return;
+        if (size <= Capacity) return;
         if (size > Array.MaxLength) throw new InvalidOperationException("A native buffer cannot exceed 2 GB.");
-        long next = Math.Min(Math.Max(size, (long)_capacity * 2), Array.MaxLength);
+        long next = Math.Min(Math.Max(size, (long)Capacity * 2), Array.MaxLength);
         Freed(); // the memory moves
         if (_pooled)
         {
             byte* grown = NativeMemoryPool.Alloc(next);
-            if (_ptr != null)
+            if (Pointer != null)
             {
-                Buffer.MemoryCopy(_ptr, grown, next, _capacity);
-                NativeMemoryPool.Free(_ptr);
+                Buffer.MemoryCopy(Pointer, grown, next, Capacity);
+                NativeMemoryPool.Free(Pointer);
             }
-            _ptr = grown;
+            Pointer = grown;
         }
-        else _ptr = (byte*)NativeMemory.Realloc(_ptr, (nuint)next);
+        else Pointer = (byte*)NativeMemory.Realloc(Pointer, (nuint)next);
         Allocated();
-        _capacity = (int)next;
+        Capacity = (int)next;
     }
 
     public override Span<byte> GetSpan() => Span;
 
     /// <summary>Where the memory starts (it moves when the buffer grows: taken only once it is written).</summary>
-    public byte* Pointer => _ptr;
+    public byte* Pointer { get; private set; }
 
-    public override MemoryHandle Pin(int elementIndex = 0) => new(_ptr + elementIndex);
+    public override MemoryHandle Pin(int elementIndex = 0) => new(Pointer + elementIndex);
 
     public override void Unpin() { }
 
     protected override void Dispose(bool disposing)
     {
-        if (_ptr == null) return;
+        if (Pointer == null) return;
         Freed();
-        if (_pooled) NativeMemoryPool.Free(_ptr);
-        else NativeMemory.Free(_ptr);
-        _ptr = null;
-        _capacity = 0;
+        if (_pooled) NativeMemoryPool.Free(Pointer);
+        else NativeMemory.Free(Pointer);
+        Pointer = null;
+        Capacity = 0;
     }
 
     /// <summary>
@@ -97,10 +95,10 @@ internal sealed unsafe class NativeByteBuffer : MemoryManager<byte>, INativeMemo
     public byte* Detach()
     {
         if (_pooled) throw new InvalidOperationException("A pooled buffer cannot be detached.");
-        byte* p = _ptr;
+        byte* p = Pointer;
         if (p != null) Freed();
-        _ptr = null;
-        _capacity = 0;
+        Pointer = null;
+        Capacity = 0;
         return p;
     }
 

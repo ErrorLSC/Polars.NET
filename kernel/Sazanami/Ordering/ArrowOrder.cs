@@ -920,10 +920,9 @@ public sealed class OrderCheck(IReadOnlyList<SortKey> order) : IDisposable
     private readonly int[] _keptLength = new int[order.Count]; // -1: null
     private readonly IArrowType[] _keptType = new IArrowType[order.Count];
     private bool _keeps;
-    private long _rows;
 
     /// <summary>The rows checked since the start (or the last <see cref="Restart"/>).</summary>
-    public long Rows => _rows;
+    public long Rows { get; private set; }
 
     /// <summary>
     /// Checks rows <paramref name="start"/> .. +<paramref name="count"/> of a batch's key columns (in the order's
@@ -939,13 +938,13 @@ public sealed class OrderCheck(IReadOnlyList<SortKey> order) : IDisposable
         if (_keeps && Boundary(columns, start, out int k) > 0)
         {
             string previous = _keptLength[k] < 0 ? "null" : ArrowOrder.FormatKept(_keptType[k], _kept[k].AsSpan(0, _keptLength[k]));
-            broken = new OrderBreak(_rows, k, previous, ArrowOrder.Format(keys[k], start));
+            broken = new OrderBreak(Rows, k, previous, ArrowOrder.Format(keys[k], start));
             return false;
         }
         int row = ArrowOrder.FirstOutOfOrder(columns, _order, start, count, out int key);
         if (row >= 0)
         {
-            broken = new OrderBreak(_rows + (row - start), key, ArrowOrder.Format(keys[key], row - 1), ArrowOrder.Format(keys[key], row));
+            broken = new OrderBreak(Rows + (row - start), key, ArrowOrder.Format(keys[key], row - 1), ArrowOrder.Format(keys[key], row));
             return false;
         }
         int last = start + count - 1;
@@ -955,7 +954,7 @@ public sealed class OrderCheck(IReadOnlyList<SortKey> order) : IDisposable
             _keptType[c] = columns[c].FieldType;
         }
         _keeps = true;
-        _rows += count;
+        Rows += count;
         return true;
     }
 
@@ -979,7 +978,7 @@ public sealed class OrderCheck(IReadOnlyList<SortKey> order) : IDisposable
     public void Restart()
     {
         _keeps = false;
-        _rows = 0;
+        Rows = 0;
     }
 
     /// <inheritdoc/>

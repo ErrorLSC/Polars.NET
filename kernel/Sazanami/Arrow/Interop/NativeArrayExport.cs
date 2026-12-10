@@ -365,38 +365,36 @@ internal sealed unsafe class NativeBatchMemory : NativeMemoryOwner
 /// </summary>
 internal sealed unsafe class NativeBufferMemory : MemoryManager<byte>, INativeMemory
 {
-    private readonly NativeMemoryOwner _owner;
-    private readonly byte* _pointer;
     private readonly int _length;
     private int _disposed;
 
     public NativeBufferMemory(NativeMemoryOwner owner, byte* pointer, int length)
     {
-        _owner = owner;
-        _pointer = pointer;
+        Owner = owner;
+        Pointer = pointer;
         _length = length;
         owner.AddBuffer();
     }
 
     /// <summary>The memory of the batch this buffer belongs to.</summary>
-    internal NativeMemoryOwner Owner => _owner;
+    internal NativeMemoryOwner Owner { get; }
 
     /// <summary>Where the buffer's memory starts.</summary>
-    public byte* Pointer => _pointer;
+    public byte* Pointer { get; }
 
-    public override Span<byte> GetSpan() => new(_pointer, _length);
+    public override Span<byte> GetSpan() => new(Pointer, _length);
 
     public override MemoryHandle Pin(int elementIndex = 0)
     {
-        _owner.AddBuffer();
-        return new(_pointer + elementIndex, default, this);
+        Owner.AddBuffer();
+        return new(Pointer + elementIndex, default, this);
     }
 
-    public override void Unpin() => _owner.Release();
+    public override void Unpin() => Owner.Release();
 
     protected override void Dispose(bool disposing)
     {
-        if (Interlocked.Exchange(ref _disposed, 1) == 0) _owner.Release();
+        if (Interlocked.Exchange(ref _disposed, 1) == 0) Owner.Release();
     }
 }
 

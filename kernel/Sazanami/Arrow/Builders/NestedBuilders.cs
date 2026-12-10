@@ -20,10 +20,9 @@ internal sealed unsafe class NativeListBuilder : NativeColumnBuilder
 
     public NativeColumnBuilder Values { get; }
 
-    private long _end; // the last offset appended
 
     /// <summary>The items the lists appended so far span (the last offset).</summary>
-    public long ItemCount => _end;
+    public long ItemCount { get; private set; }
 
     /// <summary>
     /// Appends one list per entry of <paramref name="lengths"/> (counts, never negative: their items appended to
@@ -31,7 +30,7 @@ internal sealed unsafe class NativeListBuilder : NativeColumnBuilder
     /// </summary>
     public void AppendLists(ReadOnlySpan<int> lengths, ReadOnlySpan<byte> mask = default)
     {
-        long end = _end;
+        long end = ItemCount;
         byte* at = _offsets.Reserve((long)lengths.Length * sizeof(int));
         var offsets = new Span<int>(at, lengths.Length);
         // Checked once at the end: lengths are counts (never negative), so an offset past 2^31 - 1 makes the last one so.
@@ -41,7 +40,7 @@ internal sealed unsafe class NativeListBuilder : NativeColumnBuilder
             offsets[i] = (int)end;
         }
         if (end > int.MaxValue) throw new InvalidOperationException("A list column holds more than 2^31 items in one batch; use a smaller batch size.");
-        _end = end;
+        ItemCount = end;
         if (mask.IsEmpty) MarkValid(lengths.Length);
         else MarkMask(mask);
     }
@@ -59,7 +58,7 @@ internal sealed unsafe class NativeListBuilder : NativeColumnBuilder
         long end = Values.Length;
         if (end > int.MaxValue) throw new InvalidOperationException("A list column holds more than 2^31 items in one batch; use a smaller batch size.");
         _offsets.Append((int)end);
-        _end = end;
+        ItemCount = end;
     }
 
     public override void AppendNull()
@@ -83,7 +82,7 @@ internal sealed unsafe class NativeListBuilder : NativeColumnBuilder
         var a = export.NewArray(Length, nulls, [validity, offsets], [(nint)child]);
         Length = 0;
         _offsets.Append(0);
-        _end = 0;
+        ItemCount = 0;
         return a;
     }
 

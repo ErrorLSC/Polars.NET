@@ -232,7 +232,7 @@ internal static class Masks
     {
         bytes = bytes[..length];
         ReadOnlySpan<ushort> chunks = MemoryMarshal.Cast<ulong, ushort>(mask);
-        Vector128<byte> bitOf = Vector128.Create((byte)1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128);
+        Vector128<byte> bitOf = Vector128.Create(1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128);
         int i = 0;
         for (; i + 16 <= length; i += 16)
         {

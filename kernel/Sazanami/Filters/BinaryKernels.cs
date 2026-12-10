@@ -213,7 +213,7 @@ internal static class BinaryKernels
         int compared = inline ? literal.Length : 4;
         literal.AsSpan(0, compared).CopyTo(head[4..]);
         keep[..(4 + compared)].Fill(0xFF);
-        Vector128<byte> expected = Vector128.Create((ReadOnlySpan<byte>)head), bytes = Vector128.Create((ReadOnlySpan<byte>)keep);
+        Vector128<byte> expected = Vector128.Create(head), bytes = Vector128.Create(keep);
         if (views.Length < length * 16) throw new ArgumentException("Fewer views than rows.", nameof(views));
         ref byte first = ref MemoryMarshal.GetReference(views);
         int words = Masks.Words(length);

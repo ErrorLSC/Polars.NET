@@ -132,7 +132,7 @@ internal static class QuoteSegments
         var odd = new bool[segments];
         var candidates = new long[segments];
         // The prefix after each line end (made once: the prefix may be long).
-        T[][] patterns = [.. (rules.LineEnd is { } e ? (T[])[e] : (T[])[rules.Lf, rules.Cr]).Select(end => (T[])[end, .. prefix])];
+        T[][] patterns = [.. (rules.LineEnd is { } e ? (T[])[e] : [rules.Lf, rules.Cr]).Select(end => (T[])[end, .. prefix])];
         WorkGroup.For(0, segments, maxDegreeOfParallelism, s =>
         {
             long from = first + (long)s * segment, to = Math.Min(length, from + segment);

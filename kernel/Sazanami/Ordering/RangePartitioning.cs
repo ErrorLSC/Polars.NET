@@ -232,7 +232,7 @@ public static class ClusteringKeys
     /// <param name="ranges">The column's number of ranges.</param>
     /// <param name="bits">The width, 1 to 32 bits.</param>
     public static ulong Scaled(uint id, int ranges, int bits) =>
-        ranges <= 1 ? 0 : (ulong)id * ((1UL << bits) - 1) / (ulong)(ranges - 1);
+        ranges <= 1 ? 0 : id * ((1UL << bits) - 1) / (ulong)(ranges - 1);
 
     /// <summary>
     /// The Z-order key of every row of <paramref name="columns"/>: each value's range id (from the column's

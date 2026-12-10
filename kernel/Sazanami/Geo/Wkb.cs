@@ -277,22 +277,21 @@ internal ref struct WkbReader(ReadOnlySpan<byte> wkb)
     internal const int MaxDepth = 64;
 
     private readonly ReadOnlySpan<byte> _wkb = wkb;
-    private int _at;
 
-    public readonly int Position => _at;
+    public int Position { readonly get; private set; }
 
     /// <summary>Reads one geometry into <paramref name="sink"/> (its vertices, path by path); its ISO type code.</summary>
     public int Geometry<TSink>(ref TSink sink, int depth) where TSink : struct, IWkbSink
     {
         if (depth > MaxDepth) throw Damaged($"nests geometries more than {MaxDepth} deep");
-        int start = _at;
+        int start = Position;
         bool little = Need(1)[0] switch
         {
             0 => false,
             1 => true,
             var b => throw Damaged($"has byte order {b} at byte {start} (0 or 1 expected)"),
         };
-        _at++;
+        Position++;
         uint raw = UInt32(little);
         if (raw > 3017 || raw % 1000 is 0 or > 17)
             throw Damaged(raw >= 0x1000_0000
@@ -331,7 +330,7 @@ internal ref struct WkbReader(ReadOnlySpan<byte> wkb)
     {
         int size = PointSize(z, m);
         ReadOnlySpan<byte> coordinates = Need((long)count * size);
-        _at += count * size;
+        Position += count * size;
         sink.BeginPath(ring);
         for (int i = 0; i < coordinates.Length; i += size)
         {
@@ -355,25 +354,25 @@ internal ref struct WkbReader(ReadOnlySpan<byte> wkb)
     /// <summary>A count of items of at least <paramref name="minSize"/> bytes each, checked against the bytes left.</summary>
     private int Count(bool little, int minSize)
     {
-        int at = _at;
+        int at = Position;
         uint count = UInt32(little);
-        if ((long)count * minSize > _wkb.Length - _at)
-            throw Damaged(string.Create(CultureInfo.InvariantCulture, $"counts {count} items at byte {at}, more than the {_wkb.Length - _at} bytes left hold"));
+        if (count * minSize > _wkb.Length - Position)
+            throw Damaged(string.Create(CultureInfo.InvariantCulture, $"counts {count} items at byte {at}, more than the {_wkb.Length - Position} bytes left hold"));
         return (int)count;
     }
 
     private uint UInt32(bool little)
     {
         ReadOnlySpan<byte> bytes = Need(4);
-        _at += 4;
+        Position += 4;
         return little ? BinaryPrimitives.ReadUInt32LittleEndian(bytes) : BinaryPrimitives.ReadUInt32BigEndian(bytes);
     }
 
     private readonly ReadOnlySpan<byte> Need(long length)
     {
-        if (length > _wkb.Length - _at)
-            throw Damaged(string.Create(CultureInfo.InvariantCulture, $"is cut short: {length} bytes needed at byte {_at}, {_wkb.Length - _at} left"));
-        return _wkb.Slice(_at, (int)length);
+        if (length > _wkb.Length - Position)
+            throw Damaged(string.Create(CultureInfo.InvariantCulture, $"is cut short: {length} bytes needed at byte {Position}, {_wkb.Length - Position} left"));
+        return _wkb.Slice(Position, (int)length);
     }
 
     private readonly InvalidDataException Damaged(string what) => new($"The well-known binary geometry {what}.");

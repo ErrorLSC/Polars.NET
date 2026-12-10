@@ -226,8 +226,6 @@ internal sealed unsafe class GlobalDictionary : IDisposable
     private const int ViewBlock = 1 << 20;
     private const int Remembered = 4;
 
-    private readonly IArrowType _type;
-    private readonly string _path;
     private readonly int _width;                        // bytes of a fixed-width value; 0 for strings and binaries
     private readonly ByteArrayDictionary _lookup = new();
     private readonly AppendOnlyBuffer _values;          // fixed-width values; string bytes (plain, large); views (view layout)
@@ -240,8 +238,8 @@ internal sealed unsafe class GlobalDictionary : IDisposable
 
     public GlobalDictionary(IArrowType type, string path)
     {
-        _type = type;
-        _path = path;
+        Type = type;
+        Path = path;
         switch (type)
         {
             case StringType or BinaryType:
@@ -266,10 +264,10 @@ internal sealed unsafe class GlobalDictionary : IDisposable
         }
     }
 
-    public IArrowType Type => _type;
+    public IArrowType Type { get; }
 
     /// <summary>The column's path (in messages).</summary>
-    public string Path => _path;
+    public string Path { get; }
 
     public int Count => _lookup.Count;
 
@@ -338,13 +336,13 @@ internal sealed unsafe class GlobalDictionary : IDisposable
     private int Add(ReadOnlySpan<byte> value)
     {
         int before = _lookup.Count;
-        if (before == int.MaxValue) throw new OverflowException($"'{_path}': more than {int.MaxValue} distinct dictionary values.");
+        if (before == int.MaxValue) throw new OverflowException($"'{Path}': more than {int.MaxValue} distinct dictionary values.");
         int id = _lookup.GetOrAdd(value);
         if (id < before) return id;
-        switch (_type)
+        switch (Type)
         {
             case StringType or BinaryType:
-                if (_values.Length + value.Length > int.MaxValue) throw new OverflowException($"'{_path}': the distinct dictionary values pass 2 GB (a large or view layout holds more).");
+                if (_values.Length + value.Length > int.MaxValue) throw new OverflowException($"'{Path}': the distinct dictionary values pass 2 GB (a large or view layout holds more).");
                 _values.Append(value);
                 _offsets!.Append((int)_values.Length);
                 break;
@@ -379,7 +377,7 @@ internal sealed unsafe class GlobalDictionary : IDisposable
     public NativeCArray* Snapshot(NativeBatchExport export)
     {
         int count = Count;
-        switch (_type)
+        switch (Type)
         {
             case StringType or BinaryType:
                 return export.NewArray(count, 0, [0, _offsets!.Share(export, (count + 1) * 4L), _values.Share(export, _values.Length)], []);

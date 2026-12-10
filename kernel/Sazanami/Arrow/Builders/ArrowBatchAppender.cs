@@ -460,7 +460,7 @@ internal sealed unsafe class ArrowBatchAppender : IDisposable
         public override long Bytes => base.Bytes + child.Bytes;
 
         public override bool Accepts(ArrayData data, int start, int count) =>
-            (Length + count) * (long)size <= int.MaxValue && child.Accepts(data.Children[0], (data.Offset + start) * size, count * size);
+            (Length + count) * size <= int.MaxValue && child.Accepts(data.Children[0], (data.Offset + start) * size, count * size);
 
         protected override void AppendValues(ArrayData data, int start, int count) =>
             child.Append(data.Children[0], (data.Offset + start) * size, count * size);

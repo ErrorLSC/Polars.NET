@@ -31,16 +31,12 @@ internal ref struct JsonTokenReader
     /// <summary>The deepest nesting read: objects and arrays inside one another, the outermost at depth 1.</summary>
     public const int MaxDepth = 512;
 
-    private readonly ReadOnlySpan<byte> _bytes;
     private readonly bool _lines;
-    private int _position;      // the next byte to read
     private int _depth;
     private bool _inObject;     // the innermost open value is an object
     private Expect _expect;
     private int _newlines;      // newlines passed (lines)
-    private int _tokenStart, _valueStart, _valueLength;
-    private JsonTokenType _type;
-    private bool _escaped;
+    private int _valueStart, _valueLength;
     private Levels _levels;     // a bit per depth: 1 for an object
 
     private enum Expect : byte { Value, ValueOrEndArray, NameOrEndObject, Name, After }
@@ -53,7 +49,7 @@ internal ref struct JsonTokenReader
 
     private JsonTokenReader(ReadOnlySpan<byte> bytes, bool lines)
     {
-        _bytes = bytes;
+        Source = bytes;
         _lines = lines;
         _expect = lines ? Expect.After : Expect.Value;
     }
@@ -65,30 +61,30 @@ internal ref struct JsonTokenReader
     public static JsonTokenReader Value(ReadOnlySpan<byte> bytes) => new(bytes, lines: false);
 
     /// <summary>The bytes read.</summary>
-    public readonly ReadOnlySpan<byte> Source => _bytes;
+    public ReadOnlySpan<byte> Source { get; }
 
-    public readonly JsonTokenType TokenType => _type;
+    public JsonTokenType TokenType { readonly get; private set; }
 
     /// <summary>The token's bytes: a string's or name's content without its quotes (escaped as written), a number's or literal's text, a bracket.</summary>
-    public readonly ReadOnlySpan<byte> ValueSpan => _bytes.Slice(_valueStart, _valueLength);
+    public readonly ReadOnlySpan<byte> ValueSpan => Source.Slice(_valueStart, _valueLength);
 
     /// <summary>Whether the string or name holds an escape (its <see cref="ValueSpan"/> is then not its value).</summary>
-    public readonly bool ValueIsEscaped => _escaped;
+    public bool ValueIsEscaped { readonly get; private set; }
 
     /// <summary>The offset of the token's first byte (a string's opening quote).</summary>
-    public readonly int TokenStartIndex => _tokenStart;
+    public int TokenStartIndex { readonly get; private set; }
 
     /// <summary>The offset after the token read (after a name's colon).</summary>
-    public readonly int BytesConsumed => _position;
+    public int BytesConsumed { readonly get; private set; }
 
     /// <summary>The depth of the token: 0 for a record's own value, its start and its end.</summary>
-    public readonly int CurrentDepth => _type is JsonTokenType.StartObject or JsonTokenType.StartArray ? _depth - 1 : _depth;
+    public readonly int CurrentDepth => TokenType is JsonTokenType.StartObject or JsonTokenType.StartArray ? _depth - 1 : _depth;
 
     /// <summary>
     /// Lines: the line the reader is on, from 1 (a failure inside a record is on the record's line); the lines entered
     /// so far once the records end (a last line without its newline counted).
     /// </summary>
-    public readonly int Line => _newlines + (_position < _bytes.Length || (_bytes.Length > 0 && _bytes[^1] != '\n') ? 1 : 0);
+    public readonly int Line => _newlines + (BytesConsumed < Source.Length || (Source.Length > 0 && Source[^1] != '\n') ? 1 : 0);
 
     /// <summary>
     /// Lines: moves past the end of the record read (if any) and the blank lines after it, to the next record (its first
@@ -96,8 +92,8 @@ internal ref struct JsonTokenReader
     /// </summary>
     public bool NextRecord()
     {
-        ReadOnlySpan<byte> b = _bytes;
-        int p = _position;
+        ReadOnlySpan<byte> b = Source;
+        int p = BytesConsumed;
         while (p < b.Length)
         {
             byte c = b[p];
@@ -105,9 +101,9 @@ internal ref struct JsonTokenReader
             else if (c is not ((byte)' ' or (byte)'\t' or (byte)'\r')) break;
             p++;
         }
-        _position = p;
+        BytesConsumed = p;
         _expect = Expect.Value;
-        _type = JsonTokenType.None;
+        TokenType = JsonTokenType.None;
         return p < b.Length;
     }
 
@@ -115,14 +111,14 @@ internal ref struct JsonTokenReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool Read()
     {
-        ReadOnlySpan<byte> b = _bytes;
-        int p = _position;
+        ReadOnlySpan<byte> b = Source;
+        int p = BytesConsumed;
         if (_expect == Expect.After && _depth == 0)
         {
             if (!_lines) return false;
             if (p < b.Length && b[p] <= ' ') p = White(p);
             if (p < b.Length && b[p] != '\n') throw Fail("A line of newline-delimited JSON holds one object.", p);
-            _position = p;
+            BytesConsumed = p;
             return false;
         }
         if (p < b.Length && b[p] <= ' ') p = White(p);
@@ -159,8 +155,8 @@ internal ref struct JsonTokenReader
     /// </summary>
     public void Skip()
     {
-        if (_type == JsonTokenType.PropertyName) Read();
-        if (_type is not (JsonTokenType.StartObject or JsonTokenType.StartArray)) return;
+        if (TokenType == JsonTokenType.PropertyName) Read();
+        if (TokenType is not (JsonTokenType.StartObject or JsonTokenType.StartArray)) return;
         int depth = _depth;
         while (_depth >= depth) Read();
     }
@@ -200,9 +196,9 @@ internal ref struct JsonTokenReader
     /// <summary>The unescaped UTF-8 of the string or name read, written to <paramref name="destination"/> (at least <see cref="ValueSpan"/>'s length): its length.</summary>
     public readonly int CopyString(Span<byte> destination)
     {
-        if (_type is not (JsonTokenType.String or JsonTokenType.PropertyName))
-            throw new InvalidOperationException($"Cannot get the value of a token type '{_type}' as a string.");
-        if (!_escaped)
+        if (TokenType is not (JsonTokenType.String or JsonTokenType.PropertyName))
+            throw new InvalidOperationException($"Cannot get the value of a token type '{TokenType}' as a string.");
+        if (!ValueIsEscaped)
         {
             ValueSpan.CopyTo(destination);
             return _valueLength;
@@ -213,21 +209,21 @@ internal ref struct JsonTokenReader
     /// <summary>The string or name read; null for a null.</summary>
     public readonly string? GetString()
     {
-        if (_type == JsonTokenType.Null) return null;
-        if (!_escaped && _type is JsonTokenType.String or JsonTokenType.PropertyName) return Encoding.UTF8.GetString(ValueSpan);
+        if (TokenType == JsonTokenType.Null) return null;
+        if (!ValueIsEscaped && TokenType is JsonTokenType.String or JsonTokenType.PropertyName) return Encoding.UTF8.GetString(ValueSpan);
         byte[] buffer = new byte[_valueLength];
         return Encoding.UTF8.GetString(buffer, 0, CopyString(buffer));
     }
 
     private readonly void RequireNumber()
     {
-        if (_type != JsonTokenType.Number) throw new InvalidOperationException($"Cannot get the value of a token type '{_type}' as a number.");
+        if (TokenType != JsonTokenType.Number) throw new InvalidOperationException($"Cannot get the value of a token type '{TokenType}' as a number.");
     }
 
     // Past white space from p (b[p] <= ' '): its end. A newline ends a record (lines) and must come after its value.
     private int White(int p)
     {
-        ReadOnlySpan<byte> b = _bytes;
+        ReadOnlySpan<byte> b = Source;
         for (; p < b.Length; p++)
         {
             byte c = b[p];
@@ -247,11 +243,11 @@ internal ref struct JsonTokenReader
     {
         int depth = --_depth;
         _inObject = depth > 0 && (_levels[(depth - 1) >> 6] >> ((depth - 1) & 63) & 1) != 0;
-        _type = type;
-        _tokenStart = _valueStart = p;
+        TokenType = type;
+        TokenStartIndex = _valueStart = p;
         _valueLength = 1;
-        _escaped = false;
-        _position = p + 1;
+        ValueIsEscaped = false;
+        BytesConsumed = p + 1;
         _expect = Expect.After;
         return true;
     }
@@ -265,24 +261,24 @@ internal ref struct JsonTokenReader
         word = isObject ? word | bit : word & ~bit;
         _depth = depth + 1;
         _inObject = isObject;
-        _type = isObject ? JsonTokenType.StartObject : JsonTokenType.StartArray;
-        _tokenStart = _valueStart = p;
+        TokenType = isObject ? JsonTokenType.StartObject : JsonTokenType.StartArray;
+        TokenStartIndex = _valueStart = p;
         _valueLength = 1;
-        _escaped = false;
-        _position = p + 1;
+        ValueIsEscaped = false;
+        BytesConsumed = p + 1;
         _expect = isObject ? Expect.NameOrEndObject : Expect.ValueOrEndArray;
     }
 
     private bool Value(int p)
     {
-        ReadOnlySpan<byte> b = _bytes;
+        ReadOnlySpan<byte> b = Source;
         if (p >= b.Length || (_lines && b[p] == '\n')) throw _depth == 0 && _lines ? Fail("Expected a value, found the line's end.", p) : NotClosed(p);
         switch (b[p])
         {
             case (byte)'"':
-                _tokenStart = p;
+                TokenStartIndex = p;
                 String(p);
-                _type = JsonTokenType.String;
+                TokenType = JsonTokenType.String;
                 _expect = Expect.After;
                 return true;
             case (byte)'{':
@@ -310,33 +306,33 @@ internal ref struct JsonTokenReader
 
     private void Scalar(int p, int end, JsonTokenType type)
     {
-        _type = type;
-        _tokenStart = _valueStart = p;
+        TokenType = type;
+        TokenStartIndex = _valueStart = p;
         _valueLength = end - p;
-        _escaped = false;
-        _position = end;
+        ValueIsEscaped = false;
+        BytesConsumed = end;
         _expect = Expect.After;
     }
 
     private bool Name(int p)
     {
-        ReadOnlySpan<byte> b = _bytes;
+        ReadOnlySpan<byte> b = Source;
         if (p >= b.Length || b[p] != '"')
         {
             if (p >= b.Length || (_lines && b[p] == '\n')) throw NotClosed(p);
             throw Fail($"Expected a property name (a string), found {Shown(p)}.", p);
         }
-        _tokenStart = p;
+        TokenStartIndex = p;
         String(p);
-        _type = JsonTokenType.PropertyName;
-        p = _position;
+        TokenType = JsonTokenType.PropertyName;
+        p = BytesConsumed;
         if (p < b.Length && b[p] <= ' ') p = White(p);
         if (p >= b.Length || b[p] != ':')
         {
             if (p >= b.Length || (_lines && b[p] == '\n')) throw NotClosed(p);
             throw Fail($"Expected ':' after a property name, found {Shown(p)}.", p);
         }
-        _position = p + 1;
+        BytesConsumed = p + 1;
         _expect = Expect.Value;
         return true;
     }
@@ -344,7 +340,7 @@ internal ref struct JsonTokenReader
     // The string whose opening quote is at p: its content, the position after its closing quote.
     private void String(int p)
     {
-        ReadOnlySpan<byte> b = _bytes;
+        ReadOnlySpan<byte> b = Source;
         int i = JsonStrings.Stop(b, p + 1);
         bool escaped = false, wide = false;
         while (true)
@@ -370,14 +366,14 @@ internal ref struct JsonTokenReader
         if (wide && !Utf8.IsValid(b[(p + 1)..i])) throw Fail("The input is not UTF-8.", p);
         _valueStart = p + 1;
         _valueLength = i - p - 1;
-        _escaped = escaped;
-        _position = i + 1;
+        ValueIsEscaped = escaped;
+        BytesConsumed = i + 1;
     }
 
     // The escape whose backslash is at i: the position after it.
     private readonly int Escape(int i)
     {
-        ReadOnlySpan<byte> b = _bytes;
+        ReadOnlySpan<byte> b = Source;
         if (i + 1 < b.Length)
         {
             switch (b[i + 1])
@@ -406,7 +402,7 @@ internal ref struct JsonTokenReader
     // A number in JSON's grammar at p (b[p] is '-' or a digit), followed by a delimiter: its end.
     private readonly int Number(int p)
     {
-        ReadOnlySpan<byte> b = _bytes;
+        ReadOnlySpan<byte> b = Source;
         int i = p;
         if (b[i] == '-') i++;
         if (i >= b.Length) throw Fail($"Invalid number {Shown(p)}.", p);
@@ -434,7 +430,7 @@ internal ref struct JsonTokenReader
     // by a delimiter (else the next token fails anyway: this failure names the literal); a document's value is not.
     private readonly int Literal(int p, ReadOnlySpan<byte> literal)
     {
-        ReadOnlySpan<byte> b = _bytes;
+        ReadOnlySpan<byte> b = Source;
         int end = p + literal.Length;
         if (!b[p..].StartsWith(literal) || (end < b.Length && (_depth > 0 || _lines) && !IsDelimiter(b[end])))
             throw Fail($"{Shown(p)} is not a JSON literal (true, false or null).", p);
@@ -450,7 +446,7 @@ internal ref struct JsonTokenReader
     // where the input was cut into units.
     private readonly string Shown(int p)
     {
-        ReadOnlySpan<byte> b = _bytes;
+        ReadOnlySpan<byte> b = Source;
         if (p >= b.Length) return _lines ? "the line's end" : "the end of the input";
         if (_lines && b[p] == '\n') return "the line's end";
         // A string up to its closing quote; anything else up to a delimiter or the start of a string or a nested value.

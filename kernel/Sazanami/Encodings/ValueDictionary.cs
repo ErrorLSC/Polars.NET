@@ -18,7 +18,6 @@ internal sealed class FixedValueDictionary<T> : IDisposable where T : unmanaged
     private readonly NativeArray<T> _values = new(64);
     private readonly NativeArray<int> _slots = new(); // index + 1 of the value in each slot, 0 when empty
     private int _slotCount; // a power of two (the array may hold more)
-    private int _count;
 
     public FixedValueDictionary() => DictionarySlots.Empty(_slots, ref _slotCount, 128);
 
@@ -26,10 +25,10 @@ internal sealed class FixedValueDictionary<T> : IDisposable where T : unmanaged
     // value's every bit in the top ones).
     private int Home(T value) => (int)((Bits(value) * 0x9E3779B97F4A7C15UL) >> (64 - BitOperations.Log2((uint)_slotCount)));
 
-    public int Count => _count;
+    public int Count { get; private set; }
 
     /// <summary>The values, by index.</summary>
-    public ReadOnlySpan<T> Values => _values.AsSpan(0, _count);
+    public ReadOnlySpan<T> Values => _values.AsSpan(0, Count);
 
     /// <summary>The index of <paramref name="value"/>, added at the end when new.</summary>
     public int GetOrAdd(T value)
@@ -41,11 +40,11 @@ internal sealed class FixedValueDictionary<T> : IDisposable where T : unmanaged
             int entry = slots[slot];
             if (entry == 0)
             {
-                if (_count == _values.Capacity) _values.Grow(_count + 1, _count);
-                _values.At(_count) = value;
-                slots[slot] = ++_count;
-                if (_count * 2 > slots.Length) Rehash();
-                return _count - 1;
+                if (Count == _values.Capacity) _values.Grow(Count + 1, Count);
+                _values.At(Count) = value;
+                slots[slot] = ++Count;
+                if (Count * 2 > slots.Length) Rehash();
+                return Count - 1;
             }
             if (Same(_values.At(entry - 1), value)) return entry - 1;
         }
@@ -54,7 +53,7 @@ internal sealed class FixedValueDictionary<T> : IDisposable where T : unmanaged
     /// <summary>Empties it (disposed, it takes the small table a new one starts with).</summary>
     public void Clear()
     {
-        _count = 0;
+        Count = 0;
         if (_slotCount == 0) DictionarySlots.Empty(_slots, ref _slotCount, 128);
         else _slots.AsSpan(0, _slotCount).Clear();
     }
@@ -66,7 +65,7 @@ internal sealed class FixedValueDictionary<T> : IDisposable where T : unmanaged
     public void Trim()
     {
         _values.Dispose();
-        _count = 0;
+        Count = 0;
         _slots.Dispose();
         DictionarySlots.Empty(_slots, ref _slotCount, 128);
     }
@@ -75,14 +74,14 @@ internal sealed class FixedValueDictionary<T> : IDisposable where T : unmanaged
     {
         _values.Dispose();
         _slots.Dispose();
-        _count = _slotCount = 0;
+        Count = _slotCount = 0;
     }
 
     private void Rehash()
     {
         DictionarySlots.Empty(_slots, ref _slotCount, _slotCount * 2);
         Span<int> slots = _slots.AsSpan(0, _slotCount);
-        ReadOnlySpan<T> values = _values.AsSpan(0, _count);
+        ReadOnlySpan<T> values = _values.AsSpan(0, Count);
         int mask = slots.Length - 1;
         for (int i = 0; i < values.Length; i++)
         {
@@ -124,11 +123,10 @@ internal sealed class ByteArrayDictionary : IDisposable
     private readonly NativeArray<uint> _hashes = new(64);
     private readonly NativeArray<ulong> _slots = new(); // each slot's entry: its hash (low half) and index + 1 (high), 0 when empty
     private int _slotCount; // a power of two (the array may hold more)
-    private int _count;
 
     public ByteArrayDictionary() => DictionarySlots.Empty(_slots, ref _slotCount, 128);
 
-    public int Count => _count;
+    public int Count { get; private set; }
 
     /// <summary>The bytes of all values together.</summary>
     public long ByteSize => _arenaLength;
@@ -155,9 +153,9 @@ internal sealed class ByteArrayDictionary : IDisposable
             if (entry == 0)
             {
                 Append(value, hash);
-                slots[slot] = Entry(hash, _count);
-                if (_count * 2 > slots.Length) Rehash();
-                return _count - 1;
+                slots[slot] = Entry(hash, Count);
+                if (Count * 2 > slots.Length) Rehash();
+                return Count - 1;
             }
             int index = (int)(entry >> 32) - 1;
             if ((uint)entry == hash && Same(this[index], value)) return index;
@@ -182,7 +180,7 @@ internal sealed class ByteArrayDictionary : IDisposable
     /// <summary>Empties it (disposed, it takes the small table and first offset a new one starts with).</summary>
     public void Clear()
     {
-        _count = 0;
+        Count = 0;
         _arenaLength = 0;
         if (_slotCount != 0)
         {
@@ -205,7 +203,7 @@ internal sealed class ByteArrayDictionary : IDisposable
         _offsets.Reserve(1); // the first offset is kept as values are added
         _slots.Dispose();
         DictionarySlots.Empty(_slots, ref _slotCount, 128);
-        _count = _arenaLength = 0;
+        Count = _arenaLength = 0;
     }
 
     public void Dispose()
@@ -214,26 +212,26 @@ internal sealed class ByteArrayDictionary : IDisposable
         _offsets.Dispose();
         _hashes.Dispose();
         _slots.Dispose();
-        _count = _arenaLength = _slotCount = 0;
+        Count = _arenaLength = _slotCount = 0;
     }
 
     private void Append(ReadOnlySpan<byte> value, uint hash)
     {
         _arena.Grow(checked(_arenaLength + value.Length), _arenaLength);
         value.CopyTo(_arena.AsSpan(_arenaLength));
-        if (_count == _hashes.Capacity) _hashes.Grow(_count + 1, _count);
-        _offsets.Grow(_count + 2, _count + 1);
-        _offsets.At(_count) = _arenaLength;
+        if (Count == _hashes.Capacity) _hashes.Grow(Count + 1, Count);
+        _offsets.Grow(Count + 2, Count + 1);
+        _offsets.At(Count) = _arenaLength;
         _arenaLength += value.Length;
-        _hashes.At(_count) = hash;
-        _offsets.At(++_count) = _arenaLength;
+        _hashes.At(Count) = hash;
+        _offsets.At(++Count) = _arenaLength;
     }
 
     private void Rehash()
     {
         DictionarySlots.Empty(_slots, ref _slotCount, _slotCount * 2);
         Span<ulong> slots = _slots.AsSpan(0, _slotCount);
-        ReadOnlySpan<uint> hashes = _hashes.AsSpan(0, _count);
+        ReadOnlySpan<uint> hashes = _hashes.AsSpan(0, Count);
         int mask = slots.Length - 1;
         for (int i = 0; i < hashes.Length; i++)
         {

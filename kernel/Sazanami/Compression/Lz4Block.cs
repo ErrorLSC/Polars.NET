@@ -337,7 +337,7 @@ internal static class Lz4Block
         {
             *op++ = (byte)(last << 4);
         }
-        Buffer.MemoryCopy(anchor, op, (long)(oend - op), (long)last);
+        Buffer.MemoryCopy(anchor, op, oend - op, (long)last);
         return op + last;
     }
 
