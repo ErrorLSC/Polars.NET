@@ -56,4 +56,39 @@ public class WriterBudgetTests
             writer.Complete();
         }
     }
+
+    /// <summary>
+    /// An asynchronous write's helpers take a thread of the budget once they start, never while they wait in the pool's
+    /// queue: on a pool with no worker free, the caller encodes its batch alone and leaves every thread of the budget
+    /// free for other writers while its queued helper waits.
+    /// </summary>
+    [Fact]
+    public async Task AnAsyncWritesQueuedHelpers_HoldNoThreadOfTheBudget()
+    {
+        var random = new Random(6);
+        var schema = new Schema([new Apache.Arrow.Field("d", DoubleType.Default, true)], null);
+        var values = new DoubleArray.Builder();
+        values.AppendRange(Enumerable.Range(0, 20_000).Select(_ => random.NextDouble() * 1000));
+        using var batch = new RecordBatch(schema, [values.Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance)], 20_000);
+        var shared = new EncodeBudget(2);
+        var options = new CsvWriteOptions { MaxDegreeOfParallelism = 2, PieceBytes = 4096, WindowPieces = 256, Budget = shared };
+        using var output = new MemoryStream();
+        using var writer = CsvWriter.Create(output, schema, options);
+        Task write = Task.CompletedTask;
+        int free = -1;
+        bool pending = false;
+        var own = new Thread(() => StarvedPoolTests.OnAFullPool(() =>
+        {
+            write = writer.WriteAsync(batch).AsTask(); // the caller's batch: encoded by the caller, its helper queued
+            pending = !write.IsCompleted;
+            free = shared.Free;
+        }));
+        own.Start();
+        own.Join();
+        await write;
+        await writer.CompleteAsync();
+        Assert.True(pending, "the write waits for its queued helper");
+        Assert.Equal(2, free);
+        Assert.Equal(20_001, System.Text.Encoding.UTF8.GetString(output.ToArray()).Split('\n', StringSplitOptions.RemoveEmptyEntries).Length);
+    }
 }

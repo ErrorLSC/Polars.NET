@@ -251,8 +251,7 @@ internal sealed class RowWriter<TCell>
             {
                 var (written, done) = _ahead.Dequeue();
                 _aheadBytes -= done;
-                if (useAsync) await written.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-                else written.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+                await written.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                 ThrowIfFailed();
             }
         }
@@ -286,27 +285,18 @@ internal sealed class RowWriter<TCell>
         else
         {
             // The caller's batch (encoded alone: the batches before it are): the caller, waiting for its pieces anyway,
-            // encodes them with the workers — sharing threads, the caller holding one, helpers on those free now.
+            // encodes them with the workers — sharing threads, the caller holding one, helpers on those free once they
+            // start (as many queued as are free now).
             EncodeBudget? budget = _settings.Budget;
-            if (budget is not null)
-            {
-                if (useAsync) await budget.EnterAsync().ConfigureAwait(false);
-                else budget.Enter();
-            }
+            if (budget is not null) await budget.EnterAsync().ConfigureAwait(false);
             Task[] tasks;
             try
             {
                 int helpers = Math.Min(threads, pieces) - 1;
-                if (budget is not null)
-                {
-                    int free = 0;
-                    while (free < helpers && budget.TryEnter()) free++;
-                    helpers = free;
-                }
+                if (budget is not null) helpers = Math.Min(helpers, budget.Free);
                 tasks = new Task[helpers];
-                for (int w = 0; w < tasks.Length; w++) tasks[w] = Task.Run(budget is null ? () => EncodeRunAsync(run, true) : () => HelpAsync(run, budget));
-                if (useAsync) await EncodeRunAsync(run, true).ConfigureAwait(false);
-                else EncodeRunAsync(run, false).GetAwaiter().GetResult();
+                for (int w = 0; w < tasks.Length; w++) tasks[w] = Task.Run(budget is null ? () => EncodeRunAsync(run) : () => HelpAsync(run, budget));
+                await EncodeRunAsync(run).ConfigureAwait(false);
             }
             finally
             {
@@ -315,8 +305,7 @@ internal sealed class RowWriter<TCell>
             Task encoded = Task.WhenAll(tasks);
             // The caller's batch is free once its pieces are encoded (they are written behind); a piece's failure fails
             // this call (the first in order).
-            if (useAsync) await encoded.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            else encoded.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+            await encoded.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             foreach (TaskCompletionSource<EncodedPiece?> slot in slots)
                 if (slot.Task.Result?.Error is { } error)
                 {
@@ -328,17 +317,19 @@ internal sealed class RowWriter<TCell>
     }
 
     // A caller's batch's pieces taken in turn by the caller and its workers.
-    private async Task EncodeRunAsync(PieceRun run, bool asynchronous)
+    private async Task EncodeRunAsync(PieceRun run)
     {
-        for (int k; (k = Interlocked.Increment(ref run.Next) - 1) < run.Count;) await EncodePieceAsync(run, k, asynchronous).ConfigureAwait(false);
+        for (int k; (k = Interlocked.Increment(ref run.Next) - 1) < run.Count;) await EncodePieceAsync(run, k).ConfigureAwait(false);
     }
 
-    // A helper on a thread of the budget: a caller's batch's pieces taken in turn, then the thread given back.
+    // A helper of a caller's batch: its pieces taken in turn on a thread of the budget, taken once it starts, when one is
+    // free then (never while it waits in the pool's queue), then given back.
     private async Task HelpAsync(PieceRun run, EncodeBudget budget)
     {
+        if (!budget.TryEnter()) return;
         try
         {
-            await EncodeRunAsync(run, true).ConfigureAwait(false);
+            await EncodeRunAsync(run).ConfigureAwait(false);
         }
         finally
         {
@@ -363,20 +354,16 @@ internal sealed class RowWriter<TCell>
                 }
                 k = run.Next++;
             }
-            await EncodePieceAsync(run, k, true).ConfigureAwait(false);
+            await EncodePieceAsync(run, k).ConfigureAwait(false);
         }
     }
 
     // A piece encoded once the window lets it start; after a failure in order (or once the writer stops) dropped, not
     // encoded. Every piece taken is settled (its slot set, the batch released once).
-    private async ValueTask EncodePieceAsync(PieceRun run, int k, bool asynchronous)
+    private async ValueTask EncodePieceAsync(PieceRun run, int k)
     {
         Task admitted = _window.WaitAsync(run.Number + k);
-        if (!admitted.IsCompleted)
-        {
-            if (asynchronous) await admitted.ConfigureAwait(false);
-            else admitted.GetAwaiter().GetResult();
-        }
+        if (!admitted.IsCompleted) await admitted.ConfigureAwait(false);
         if (_stopping || Volatile.Read(ref _failure) is not null)
         {
             run.Cells.Release();

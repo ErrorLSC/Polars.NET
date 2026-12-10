@@ -14,8 +14,11 @@ internal sealed class EncodeBudget(int threads)
     /// <summary>The threads in all.</summary>
     public int Threads { get; } = Math.Max(1, threads);
 
+    /// <summary>The threads free now.</summary>
+    public int Free => _slots.CurrentCount;
+
     /// <summary>Whether a caller entering now would find a helper too (two threads free).</summary>
-    public bool CanHelp => _slots.CurrentCount >= 2;
+    public bool CanHelp => Free >= 2;
 
     /// <summary>The most threads encoding at once so far (tests: never more than <see cref="Threads"/>).</summary>
     public int Peak => Volatile.Read(ref _peak);
