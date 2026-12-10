@@ -30,395 +30,91 @@ writer: the caller ends it. A reader that stops fails the writer with an `IOExce
 
 ## Parquet
 
-**Files** (`ParquetFile`): opened from a path, memory (`ReadOnlyMemory<byte>`, read in place), a stream (memory
-streams, visible buffer or not, and unmanaged memory streams over a pointer are read in place; one that cannot seek is
-copied into native memory first) or any `IRandomAccess` source (data read at offsets, such as an object in a store),
-synchronously or asynchronously.
-The footer is read with one ranged read for most files (two when it is longer than 64 KiB); a file of up to 64 KiB is
-held whole by that read and never read again. The footer is checked: the schema
-tree must account for every element and each row group must hold a chunk per leaf. Damaged footers fail with
-`ParquetFormatException`.
+Parquet files read as record batches (any source; the footer, schema and metadata; columns and field paths, row
+groups, rows by number; row groups pruned by statistics, Bloom filters and page indexes; row filters with late
+materialization; row groups, columns and slices decoded side by side; memory mapping; variants and geospatial types;
+modular encryption) and written from them (every Arrow type Parquet holds, nested ones too; encodings, codecs,
+statistics, page indexes, Bloom filters, declared orders; columns and row groups encoded side by side, the same bytes
+whatever the threads), as rows of a type, and as datasets of files (matched by name or Iceberg field id). See
+[Parquet/README.md](Parquet/README.md), and its folders' READMEs.
 
-**Encryption** (Parquet modular encryption, keys given directly): files are opened with `ParquetDecryptionOptions`
-(`ParquetFile.Open(..., decryption)`, `ParquetDatasetOptions.Decryption`) and written with
-`ParquetWriteOptions.Encryption` (`ParquetEncryptionOptions`): `AES_GCM_V1` and `AES_GCM_CTR_V1` (pages with AES-CTR),
-16-, 24- and 32-byte keys, uniform or by column (dot-separated paths; the other columns in plain), an encrypted
-footer (`PARE`) or a signed plaintext one, an AAD prefix stored or supplied. Every module is decrypted or sealed:
-the footer, column metadata, page headers and pages, column and offset indexes, Bloom filter headers and bitsets;
-statistics, page indexes and Bloom filters prune as in plain files. A file with a plaintext footer opens without
-keys (its columns that are not encrypted read); a column without its key can be left out of a read; an encrypted
-file opened without keys, a wrong key or AAD prefix, or a footer whose signature does not match is refused, naming
-the reason. AES-GCM is the BCL's; AES-CTR is made from its block cipher (Sazanami `Crypto/AesCtr`). Keys managed by a
-KMS are not unwrapped.
-One stream holds one file: data the footer does not describe before it (beyond the metadata copy some writers leave
-there, or zero padding) is refused as files joined together, a source cheap to read at its start must begin with
-`PAR1`, and column chunks reaching into the footer are refused when read.
+## Datasets and stores (every format)
 
-**Datasets** (`ParquetDataset`, `ParquetDatasetOptions`, `ParquetDatasetReader`): many files read as one table, from
-paths, directories (every file below them), globs (`*`, `?`, `[...]`, `**` as a whole segment) or a list of files
-known beforehand (`ParquetDatasetFile`: size, rows to read, footer read before), expanded as Polars expands them (each
-glob's or directory's files in path order, inputs in the order given, empty files left out, hidden and `_` files
-read unless `IgnorePrefixes` says otherwise, a directory given alone holding one extension). The columns (nullable)
-are the first file's (`DatasetSchemaMode.FirstFile`, the default), every file's united by name in first-appearance
-order with the narrowest type holding each (`UnionByName`: every footer read when the dataset opens), or given
-(`Schema`: no file read to open; string layouts follow the reader). Files' columns convert to the dataset's types:
-as they are, by lossless widenings (wider integers, floats holding the integers, decimals of 32 to 256 bits into
-decimals of no fewer integer digits and no smaller scale — united as wide as the widest, wider when the digits need
-it —, integers into decimals, dates into timestamps, finer time units — values beyond the range fail —,
-timestamps of another zone, struct fields matched by name, list and map elements, dictionaries to and from their
-values and into wider indices, plain, large and view layouts of strings, binaries and lists), or with `AllowLossyCasts` by approximating ones (integers and decimals into floats,
-narrower floats, coarser time units rounded down); wall-clock times and instants, strings and numbers never mix.
-Columns and struct fields beyond the dataset's are not read; those a file lacks are an error naming the file and the
-way out, or nulls (`AllowMissingColumns`; always when united). With `FieldMatching = ParquetFieldMatching.ByFieldId`
-(and a given `Schema` whose columns and struct fields carry `PARQUET:field_id`) files' columns and struct fields match
-by field id instead, as Iceberg tables do: renamed, reordered, dropped and re-added columns read right, at any depth
-(through lists and maps), under the schema's names; fields without a matching id are not read; files written without
-ids take theirs from a `NameMapping` (Iceberg's `schema.name-mapping.default`, `NameMapping.Parse`). `Defaults`
-(`ColumnDefault`: a path of names and a value) gives columns and struct fields a file lacks a value instead of nulls,
-as Iceberg's `initial-default` does: at any depth (fields of list elements and map values too), a struct's default
-`ColumnDefault.Struct` making a struct of its fields' own defaults; a field with a default may be missing without
-`AllowMissingColumns`; a file's own nulls stay null. A file's own `Defaults` (`ParquetDatasetFile`, `IpcDatasetFile`,
-`CsvDatasetFile`) come before the dataset's. Filters read a missing column as its default, so a file whose default
-rules the filter out is not read. JSON datasets take none (their files have no columns of their own). `CaseInsensitiveNames`
-(every format) matches files' columns and struct fields to the dataset's ignoring case, at any depth, as Spark and
-DuckDB do: an exact name first, else the one equal ignoring case; batches use the dataset's spelling (a given
-schema's, the first file's, the first seen when united); two names of a file matching one that way, and dataset
-columns differing in case alone, are refused. A `FooterCache` (`DatasetOptions.FooterCache`, off by default) shares Parquet
-and Arrow IPC footers between scans: files of a store another scan opened (same size, and the same ETag or time
-written where the listing or the store tells them; files of a table's log by path and size) are opened at that
-version without their footer read; only footers that cost a request of their own are kept (remote files beyond the
-first read of a tail), as raw bytes in native memory, least recently used out first. Polars Enums (at any depth) must have the same
-categories in every file, and an Enum never meets a column that is none, unless the given `Schema` declares the column
-as plain values. `UnifyDictionaries` reads every dictionary column (at any depth) with one dictionary for the dataset:
-values numbered as first seen, indices of the type the given `Schema` declares (else Int32; more distinct values than
-it reaches are an error), each batch carrying the dictionary as it then is (row groups' and files' dictionaries alike). Filters prune each file on its own types; columns it
-lacks become nulls folded into the filter; conjuncts over lossily converted columns do not prune; where a file's own
-filtering cannot be exact the dataset filters its rows after converting, so `FiltersExactly` holds across files.
-`CountRows` / `CountRowsAsync` give the rows a read delivers: from the footers (row groups' counts, rows selected,
-`MaxRows`, footers read only until it is reached) when no filter over the files' columns is given, else by reading
-the rows and counting them.
-Files are read in order with the reader options; with several threads the row groups of several files decode side
-by side ahead of the consumer, on one scheduler and within one reader's in-flight memory (the row group waited for
-always starts), files opened and planned ahead (`MaxFilesInFlight`; by default enough to keep the threads busy,
-more for stores other than local files and memory, so that the files after one whose request is slow keep being
-read), columns converted and filtered on those threads; requests to such stores are bounded apart
-(`MaxRequestsInFlight`, those of the files read first let in first). With one thread, file after file on the
-caller's from local files and memory, and from other stores fetched ahead as with several, decoded on one. The row index numbers rows across files and comes first, `MaxRows` counts
-across files, `FilePathColumn` adds each row's file and `FileRowIndexColumn` (every format) each row's number in its
-own file (from 0, before filters and deletion vectors, as Iceberg's `_pos`): filters over it select a Parquet file's
-rows before they are read (comparisons, `In`, their `And`/`Or`/`Not`), other shapes and formats filter after, and
-files a partition filter leaves out are never opened for it; `RowGroups` and `Rows` (per-file numbers) are refused. Errors
-name their file and surface after the rows of the files before it. Rows come typed too
-(`ParquetDataset.OpenReader<T>`, `ParquetDatasetReader<T>`, `ParquetDataset.ReadList<T>`): members map columns and
-partitions by name, a `where` predicate is pushed down (conjuncts over partitions and the file path decide the files
-read), the rest evaluated on the rows as the query compiler's client evaluation policy allows. Files come from an `IFileStore`
-(`IO/`): the local file system by default (`LocalFileStore`), HTTP(S) URLs
-(`HttpFileStore`, chosen for http(s) URLs when no store is given), Hugging Face Hub repositories (`HuggingFaceFileStore`,
-chosen for `hf://datasets/…` and `hf://spaces/…`), object stores (`CloudFileStore.Open("s3://bucket")` of the lakehouse
-library: S3, Azure Blob Storage, Google Cloud Storage through its managed clients, read asynchronously, files opened by
-their ends and read at the version first seen; a path without a trailing '/' names a file), or a store of the caller.
-Over HTTP a file is opened with one ranged request for its last bytes (its size and footer; explicit ranges where a
-server has no suffix ranges), never a HEAD (presigned URLs are signed for GET only); later ranges require the version
-first seen (`If-Match`, else `If-Unmodified-Since`), so a file changed while read fails; answers must not be compressed;
-a server ignoring ranges gives small files whole (`HttpFileStoreOptions.WholeFileLimit`). A plain server cannot list
-(files are named by URL); the Hub lists through its tree API, so globs and directories work there. Footers of large
-files on such stores are kept between reads with their sizes and versions: a dataset read again opens them without a
-request. A store's failure names the file and surfaces in order; a hung request ends with the caller's cancellation.
-`Glob = false` reads wildcard characters as names (Polars' `glob=False`).
+**Stores.** Dataset files come from an `IFileStore` (`IO/`): the local file system by default (`LocalFileStore`),
+HTTP(S) URLs (`HttpFileStore`, chosen for http(s) URLs when no store is given), Hugging Face Hub repositories
+(`HuggingFaceFileStore`, chosen for `hf://datasets/…` and `hf://spaces/…`), object stores (`CloudFileStore.Open("s3://bucket")`
+of the lakehouse library: S3, Azure Blob Storage, Google Cloud Storage through its managed clients, read
+asynchronously, files opened by their ends and read at the version first seen; a path without a trailing '/' names a
+file), or a store of the caller. Over HTTP a file is opened with one ranged request for its last bytes (its size and
+footer; explicit ranges where a server has no suffix ranges), never a HEAD (presigned URLs are signed for GET only);
+later ranges require the version first seen (`If-Match`, else `If-Unmodified-Since`), so a file changed while read
+fails; answers must not be compressed; a server ignoring ranges gives small files whole
+(`HttpFileStoreOptions.WholeFileLimit`). A plain server cannot list (files are named by URL); the Hub lists through its
+tree API, so globs and directories work there. A store's failure names the file and surfaces in order; a hung request
+ends with the caller's cancellation. Paths are expanded as Polars expands them (each glob's or directory's files in
+path order, inputs in the order given, empty files left out, hidden and `_` files read unless `IgnorePrefixes` says
+otherwise, a directory given alone holding one extension); `Glob = false` reads wildcard characters as names. A
+`FooterCache` (`DatasetOptions.FooterCache`, off by default) shares Parquet and Arrow IPC footers between scans: files
+of a store another scan opened (same size, and the same ETag or time written where the listing or the store tells
+them; files of a table's log by path and size) are opened at that version without their footer read; only footers
+that cost a request of their own are kept, as raw bytes in native memory, least recently used out first.
 
-**Writing datasets** (`ParquetDatasetWriter`, `ParquetDatasetWriteOptions`, `ParquetWrittenFile`; `DatasetWriteOptions`,
-`DatasetWriteResult`, shared with the IPC writer): record batches written as files under a path (a directory, or a
-prefix of an `IWritableFileStore`), sync or async, or in one call (`Write`, `WriteAsync`). `PartitionBy` splits the
-rows into Hive partitions: a directory `key=value/` per column, in order, values rendered as Polars renders them
-(floats by their shortest digits, timestamps with their unit's digits and their zone's offset, decimals with their
-scale's digits, times with their fraction), escaped as Hive and Spark escape them, a null `__HIVE_DEFAULT_PARTITION__`
-and an empty string an empty value (two partitions); integers, floats, decimals, booleans, strings, dates, times,
-timestamps and dictionaries of them. The partition columns stay out of the files unless `IncludePartitionColumns`.
-Each batch's rows are grouped by their keys and gathered once (a large batch in slices that stay in the caches), and
-the partitions' files are written side by side; a file written alone, not cut by size, encodes several row groups
-side by side (holding references to the caller's batches, which may be disposed once written).
-Files are cut by rows
-(`MaxRowsPerFile`, exactly) and by size on disk (`ApproxBytesPerFile`: rows cut to fit, the size of the rows to come
-estimated from those written), named `part-00000-<write id>.parquet` and so on (the index sorts the files of one write
-in the order written; the write's id keeps them apart from any other write's; `FileName` names them otherwise) and
-published whole (a file appears with its footer or not at all). Files under the path already fail the write
-(`ExistingData.Error`, the default; a store that cannot list cannot be checked), are kept (`Append`) or replaced
-(`ReplacePartitions`: those of the partitions written — or every file without partitions — deleted once every new
-file is published; the other partitions stay). A failed write gives its open files up and deletes
-the files it published, so the path is as it was; `DatasetWriteException` lists what it could not delete. Each file
-takes the writer's options (`Writer`: compression, row groups, encodings, statistics); the dataset decides the threads
-and owns the streams, batches stay the caller's. The files open at once hold their bytes within a memory budget
-(`MemoryBudget`: an eighth of the memory the process may use by default): files being published are waited for, then
-the largest files' row groups ended early (as many as it takes), then the largest files closed early. The result lists
-each file with its partition's values, rows, size and footer.
-
-**Rows as objects, written as a dataset** (`ParquetDatasetWriter<T>.Create(path, options)`,
-`ParquetDatasetWriter.WriteRows<T>` / `WriteRowsAsync`; IPC: `IpcDatasetWriter<T>`, `IpcDatasetWriter.WriteRows<T>`):
-rows of `T` (`WriteRow`, `WriteRows`, `WriteRowsAsync` over sequences or async streams) laid out as `ParquetWriter<T>`
-lays them out (dictionaries as MAP groups), gathered into native batches (an array's or a list's made in parallel) and
-written as the record-batch writer writes them; `PartitionBy` names members (an enum's partition is its member name;
-a `Guid`, bytes or collections cannot partition). The files depend on the rows alone. `PartitionSchema` gives the
-partition columns' types for reading the dataset back as `T` (`ParquetDatasetReader<T>`). A row the layout refuses
-gives the write up (what it published deleted); a null row is refused alone. Disposing an uncompleted writer gives the
-write up.
-
-**Partitions** (`HivePartitioning`, `PartitionSchema`, `ParseHiveDates`, `ParquetDatasetFile.PartitionValues`): Hive
+**Partitions** (`HivePartitioning`, `PartitionSchema`, `ParseHiveDates`, a dataset file's `PartitionValues`): Hive
 `key=value` directories give partition columns as Polars reads them — by default for a directory given alone, on
 request for globs and files (their whole path); values percent-decoded, `__HIVE_DEFAULT_PARTITION__` null, an empty
 value null (an empty string for strings); the keys are the first path's and every path must hold them all. A key's
 type is the partition schema's, else the files' column of that name, else inferred over all values with Polars' CSV
 rules (booleans, floats, integers — beyond Int64 a decimal(38, 0) — dates and timestamps, strings; dates parsed by
-default; times of day and mixed date orders stay strings: a partition schema reads times too). Values may also come with a list of files (typed by the
-partition schema; strings read as Hive values). Partition columns follow the files' columns; a key the files hold
-takes that column's place with the path's value. A filter's conjuncts over partition columns (and the file path column,
-a value per file as well: `file == "…"`, prefixes, suffixes, pieces, comparisons, lists) only decide which files are read (the IR's
-semantics, evaluated on a table of one row per file); conjuncts over both these and file columns get each file's values
-as literals, folded (`FilterShapes.foldConstants`) before the file is read. Row numbers count the rows of files left
-out.
+default; times of day and mixed date orders stay strings: a partition schema reads times too). Values may also come
+with a list of files (typed by the partition schema; strings read as Hive values). Partition columns follow the
+files' columns; a key the files hold takes that column's place with the path's value. A filter's conjuncts over
+partition columns (and the file path column, a value per file as well: `file == "…"`, prefixes, suffixes, pieces,
+comparisons, lists) only decide which files are read (the IR's semantics, evaluated on a table of one row per file);
+conjuncts over both these and file columns get each file's values as literals, folded (`FilterShapes.foldConstants`)
+before the file is read. Row numbers count the rows of files left out.
 
-**Metadata** (`ParquetMetadata`): the footer as a read-only view (schema elements with their annotations, row count,
-row groups, per-chunk statistics, `CreatedBy`, `KeyValueMetadata`), also parsed from footer bytes alone
-(`FooterRange`, `Parse`) for the lakehouse kernels. Inside, the full `parquet.thrift` model (footer, page headers,
-column and offset indexes, bloom filter headers) is read and written with one Thrift compact protocol layer
-(`Parquet/Thrift`, `Parquet/Metadata`); fields, enum values and logical types the model does not know are kept or
-skipped, never refused at this level.
+**Writing datasets** (`DatasetWriteOptions`, `DatasetWriteResult`, shared by every format's dataset writer): record
+batches written as files under a path (a directory, or a prefix of an `IWritableFileStore`), sync or async, or in one
+call. `PartitionBy` splits the rows into Hive partitions: a directory `key=value/` per column, in order, values
+rendered as Polars renders them (floats by their shortest digits, timestamps with their unit's digits and their zone's
+offset, decimals with their scale's digits, times with their fraction), escaped as Hive and Spark escape them, a null
+`__HIVE_DEFAULT_PARTITION__` and an empty string an empty value (two partitions); integers, floats, decimals,
+booleans, strings, dates, times, timestamps and dictionaries of them. The partition columns stay out of the files
+unless `IncludePartitionColumns`. Each batch's rows are grouped by their keys and gathered once (a large batch in
+slices that stay in the caches), and the partitions' files are written side by side. Files are cut by rows
+(`MaxRowsPerFile`, exactly) and by size on disk (`ApproxBytesPerFile`: rows cut to fit, the size of the rows to come
+estimated from those written), named `part-00000-<write id>.<extension>` and so on (the index sorts the files of one
+write in the order written; the write's id keeps them apart from any other write's; `FileName` names them otherwise)
+and published whole (a file appears with its footer or not at all). Files under the path already fail the write
+(`ExistingData.Error`, the default; a store that cannot list cannot be checked), are kept (`Append`) or replaced
+(`ReplacePartitions`: those of the partitions written — or every file without partitions — deleted once every new
+file is published; the other partitions stay). A failed write gives its open files up and deletes the files it
+published, so the path is as it was; `DatasetWriteException` lists what it could not delete. The files open at once
+hold their bytes within a memory budget (`MemoryBudget`: an eighth of the memory the process may use by default):
+files being published are waited for, then the largest files' row groups ended early (as many as it takes), then the
+largest files closed early. Rows of a type are gathered into native batches and written the same way; a row the
+layout refuses gives the write up, a null row is refused alone, disposing an uncompleted writer gives the write up.
 
-**Schema** (`ParquetFile.Schema`): the Arrow schema of the file. Leaves map by their logical type, else their
-converted type, else their physical type (an annotation that does not fit the physical type is ignored, as the
-specification asks): integers of every width and sign, decimals (INT32, INT64, fixed or variable big-endian bytes;
-Decimal128, Decimal256 above 38 digits), dates, times, timestamps (UTC-adjusted ones with the zone `UTC`; INT96 and
-12-byte carriers too), FLOAT16, INTERVAL (month-day-nanosecond), UUID and other fixed-length bytes, strings (STRING,
-ENUM, JSON), binaries (BSON; GEOMETRY and GEOGRAPHY: see Geospatial), UNKNOWN as null. Groups map to structs, lists and maps, with the
-backward-compatibility rules for old list and map layouts. An Arrow schema stored by the writer (`ARROW:schema`)
-refines the mapping where Parquet cannot say it: time zone names of UTC-adjusted timestamps, durations, the unit and
-zone of INT96 timestamps, fixed-size lists, dictionary-encoded columns and field metadata. Where it disagrees with the
-Parquet types, they win, as in pyarrow: a timestamp keeps the unit it is stored in (seconds written as milliseconds
-read as milliseconds, nanoseconds of format 1.0 as microseconds), an unannotated INT64 or INT32 stays a 64- or 32-bit
-signed integer; a local timestamp never becomes an instant nor an instant local. Parquet field ids become
-`PARQUET:field_id` field metadata.
-
-**Variants** (VARIANT groups, the Parquet Variant encoding and shredding specifications): read as
-`struct<metadata, value>` tagged `arrow.parquet.variant`, the same type whether a file shreds its values or how;
-shredded values are put back together (Sazanami `Variants/VariantShredding`), data the shredding specification forbids
-refused with the column and row. `ParquetReadOptions.VariantFields` (`VariantField`) takes values out at a path in
-Spark's syntax (`$.a['b c'][0]`), as variants or converted to a type as Spark's `try_variant_get` converts them
-(Sazanami `Variants/VariantGet`); of a shredded column only the leaves the path needs are read, from a dataset's files
-each as it shreds its values. Written from structs
-tagged `arrow.parquet.variant`, unshredded or shredded (`VariantShredder.Shred` lays values out in a shredding layout),
-the layout and each batch's rows checked against the specification.
-
-**Geospatial** (GEOMETRY, GEOGRAPHY, and the WKB columns of GeoParquet's `geo` key): read as binaries tagged
-`geoarrow.wkb`, the CRS and edges in the extension metadata (mapped as Arrow C++ maps them; PROJJSON keys resolved
-through the file's key-value metadata); `ParquetSchemaElement.Geo` names the annotation. The chunks' geospatial
-statistics (`ParquetColumnChunk.Geospatial`: a bounding box that may wrap around the antimeridian, the geometry
-types) prune row groups for a box (`ParquetMetadata.RowGroupsIntersecting`, Sazanami `Geo/GeoBox`, `Geo/WkbBounds`).
-Written from binaries tagged `geoarrow.wkb`: GEOMETRY, or GEOGRAPHY when the metadata names edges, with null counts
-and geospatial statistics, no min / max: a geometry's planar box, a spherical geography's box on the sphere as S2 bounds
-it (Sazanami `Geo/GeographyBoundsBuilder`: arcs, rings around a pole, longitudes wrapping the antimeridian), other
-geographies' types only.
-
-Typed rows (`ParquetReader<T>`, `ParquetWriter<T>`) map Sazanami's `Variant` and `Wkb` members (also nested, in
-lists, maps and options; a `string` member reads a VARIANT as JSON). Rows read one at a time point into their batch
-without copying, readable until the reader moves past it (`Copy()` keeps a value); `ReadList` copies each batch's
-values once. `[Geometry(crs)]` and `[Geography(crs)]` (with `Edges`) give a written column its CRS and edges.
-
-**Reading** (`ParquetFile.OpenReader`, `ParquetReader`, `ParquetReadOptions`): every column, flat or nested, as record
-batches of `BatchSize` rows in native memory, synchronously or asynchronously, in row group order. The unit of work is
-a column of a row group (a nested column's leaves together), decoded from its first page to its last; units run side
-by side on `MaxDegreeOfParallelism` threads (all cores by default; 1 reads on the calling thread), and up to that many
-decoded row groups (fewer when large) are held ahead of the consumer. `ReadArrowStream`
-hands the batches out as an Arrow stream that owns them (each disposed at the next read; an export keeps its memory),
-for Polars' or another library's import. Strings and binaries come in Arrow's view layout by default (`ViewTypes`:
-`Utf8View`, `BinaryView`; dictionary pages shared, not copied per value; any size per batch), or as `Utf8` / `Binary`
-(at most 2 GiB of values per batch). Nested columns
-are assembled from their repetition and definition levels into structs, lists (the old two-level and unannotated
-layouts included), maps (a map without values as the list of its keys) and fixed-size lists (from the stored Arrow
-schema or FINITE_VECTOR, when their items are leaves; others read as lists; a null entry holds placeholders); leaves under one repeated field must agree, a null map key
-or a fixed-size list of another length is an error. Variants read as the struct they are stored as (unshredded:
-`metadata` and `value`; shredded: with `typed_value`), marked `arrow.parquet.variant`. Columns are projected whole
-(`Columns`) or by field path (`ColumnPaths`: only the struct fields on the paths, through lists and map keys and
-values, a map keeping its key and value whatever the path; other leaves are not read), and row groups chosen (`RowGroups`).
-Column chunks are read as the source suits: sliced when it lives in memory, page by page from a local file, and fetched
-with few ranged reads (nearby chunks coalesced) from other sources; a local file can also be read through a memory
-mapping (`MemoryMap`: automatic by default — Snappy-compressed chunks, uncompressed fixed-width ones, and uncompressed
-strings without a dictionary of at most 16 bytes a value —, on, or off; only
-files opened by path are mapped, never a stream; a mapped file must not be truncated while read). Pages: data pages v1 and v2, dictionary pages; PLAIN, dictionary (RLE and the
-deprecated PLAIN_DICTIONARY), RLE booleans, DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY and
-BYTE_STREAM_SPLIT (on every physical type the spec allows them for); levels in the RLE / bit-packing hybrid or the deprecated BIT_PACKED;
-codecs uncompressed, Snappy, GZIP (several members), Brotli, Zstandard, LZ4_RAW and the deprecated Hadoop-framed LZ4;
-page CRCs checked on request (`VerifyChecksums`). `BinaryAsString` reads unannotated binaries as strings; INT96
-timestamps read in microseconds exactly as Spark reads them (its wrapping 64-bit arithmetic, which brings back the
-dates beyond 2262 Spark wrote wrapped; nanoseconds below a microsecond are dropped), or in nanoseconds (`Int96Unit`,
-checked). Strings are validated as UTF-8; values that do not fit their Arrow type (narrowed integers, decimals over
-their precision, timestamps beyond 64 bits) are an error, never truncated. ALP and LZO, and column chunks in other
-files, are refused. Damaged files are refused with `ParquetFormatException`, never another exception; a damaged
-stored Arrow schema is ignored (it only refines the mapping). The reader and its unsafe kernels are fuzzed with guard
-pages after every buffer (`tests/Seseragi.Files.Fuzz`).
-
-**Pushdown**: `Filter` takes a row filter in the query compiler's IR (Samidare `ScalarExpr`, its semantics: Kleene
-logic, NaN above every number, strings in code point order) as a hint. Row groups whose statistics show that no row can
-pass are not read; the statistics are used as their column order allows (with column orders only `min_value` /
-`max_value`, without only the signed legacy bounds of fixed-width types), literals are compared in the stored
-representation (converted by Samidare's `LiteralConversion`, shared with its filter lowering), and whatever cannot be
-decided keeps the row group. Equality tests also ask the chunks' split block
-Bloom filters (`BloomFilters`, on by default); column indexes prune pages, and the offset indexes of the chunks read
-then skip the pages without a selected row unread on every way of reading chunks (fetches take only the dictionary
-page and the pages needed). Indexes and filters that do not parse or do not describe the chunk are ignored; a page
-read must agree with its offset index. `Rows` selects rows by their number in the file (Sazanami `RowRanges`, as a
-deletion vector's complement); pages wholly between selected rows are passed over by their headers when there is no
-offset index. `RowIndexColumn` puts each row's number first, `MaxRows` stops after that many rows, and
-`ParquetFile.Open(source, metadata)` reopens a file with a footer read before. By default rows are not filtered: the
-batches hold the rows of what is kept, for the caller's filter. With `FilterRows` the reader filters them itself (late
-materialization): the filter is lowered by Samidare's `FilterLowering` into a Sazanami `FilterProgram` over the
-columns as read, the columns it tests are decoded first (struct fields by path), the program is evaluated batch by
-batch, and the selected columns are then read for the rows kept only: masked (the filter's mask goes into decoding,
-so the columns' readers append only the rows kept; the filter's own columns are reused, filtered with `ArrowFilter`,
-as are columns of booleans or nulls) or sparsely (by row ranges, skipping pages by the offset index): masked when
-nearly every page read holds a kept row (by the offset indexes; without them, by how scattered the rows kept are).
-Conjuncts that cannot be evaluated here are left to the caller (`FiltersExactly` is then false); `MaxRows` then
-counts the rows delivered.
-
-**Rows as objects**: `ParquetFile.OpenReader<T>(where, options)` gives a `ParquetReader<T>` that reads the rows as `T`
-(records, classes, structs, F# records and tuples, mapped by member name ignoring case as `DataFrame.Rows<T>()` maps
-them: Sazanami's `ArrowRowMapper<T>`), only the columns its members map, batch by batch (`ReadRows`,
-`ReadRowsAsync`; batches turned into rows on up to `MaxDegreeOfParallelism` threads at once, in order, through
-Sazanami's `OrderedParallel`); `ParquetFile.ReadList<T>(path, where)` / `ReadListAsync` read a file in one call. The `where`
-predicate (`Expression<Func<T, bool>>`) is translated by Samidare as the LINQ provider translates it (captured values
-evaluated first) and pushed into the read as `Filter` with `FilterRows`; the conjuncts it cannot translate, or that
-the reader cannot evaluate, are evaluated on the rows as `T` when Samidare's client evaluation policy allows it
-(Strict, the default, refuses them). An enum member stored as its names (a dictionary of names, strings, a partition
-path) is compared by its names: equality with the constant's names, an ordering as the names whose values satisfy it,
-so that enum predicates prune and filter exactly. Filters reach pruning and lowering in canonical shapes (`FilterShapes.canonical`:
-a starts-with or ends-with call as the operator, an IN over a collection as an IN over literals), whoever built them.
-
-**Writing** (`ParquetWriter`, `ParquetWriteOptions`): Arrow record batches as a Parquet file, to a stream, a path or an
-`IBufferWriter<byte>` (see "Buffer writers" below)
-(`Create`, then `Write` / `WriteAsync` batch by batch and `Complete`; or the static `Write` / `WriteAsync` of a whole
-sequence, which delete a partial file on failure). Disposing an incomplete writer completes the file unless writing
-failed or the caller gave it up with `Abort` (a failure outside the writer: then nothing buffered is encoded or written,
-and the stream keeps no footer). Flat columns of every Arrow type Parquet holds: booleans, integers
-of every width and sign (annotated), half, single and double floats, dates (date64 in whole days), times, timestamps
-(seconds stored in milliseconds, a zone as UTC-adjusted; `TimestampUnit` coerces exactly, `Int96Timestamps` writes
-the legacy layout), durations, decimals of 32 to 256 bits (in INT32 up to 9 digits, INT64 up to 18, else the shortest
-fixed-length bytes), strings and binary in every layout (large, view), fixed-size binary, dictionary columns (by their
-values), intervals (as INTERVAL when exact) and the null type. Nested columns up to 255 optional or repeated levels
-(deeper ones are refused): structs as groups, lists of every layout (list, large, fixed-size, list views) as
-three-level LIST groups (`list` / `element`), maps as MAP
-groups (`key_value` / `key` / `value`, keys required), run-end encoded arrays and dictionaries of nested values by
-the values they stand for (the stored Arrow schema keeps their layout); unions are refused (Parquet has no form for
-them). Definition and repetition levels follow the Dremel rules (as pyarrow and Spark write them, null counts
-included); pages break only between rows. Field ids are written from the Arrow fields' `PARQUET:field_id` (struct
-children, list elements, map keys and values; never the `list` / `key_value` wrappers). Values Parquet
-cannot hold exactly (a date64 that is not a whole day, a decimal with more digits than its precision, an inexact
-interval or timestamp coercion) and nulls where the schema says non-nullable, at any depth, are refused before
-anything is written, never changed. Each row group is
-buffered until `RowGroupRows` or `RowGroupBytes` (checked after each segment of a batch the columns take at once, at
-most 16 384 rows; or `EndRowGroup`), then written column chunk by column chunk.
-With `MaxDegreeOfParallelism` above 1 (the processor count by default) the columns of a segment are encoded on several
-threads, pages are compressed by helper threads (a few in flight a column, the total of busy threads kept to the
-degree), a full row group is sealed and finished (last pages, dictionary pages, indexes) by a task while the next one
-fills another set of column writers, and goes to the stream while the next one is encoded; the file is the same, byte
-for byte, whatever the degree. `BatchOwnership` is a choice of speed or memory: with `Writer` the writer takes the batches (reading them after `Write` returns,
-disposing each once its rows are encoded, also on failure) and, on several threads, encodes several row groups at once
-straight from them (each by column writers of its own, encoding its rows as they come; the rows waiting for encoders
-and the row groups at once bounded by their bytes, two row groups at least), writing them in order; row groups are then closed on rows or on the rows' logical Arrow bytes (what a compact copy of them
-takes, however their buffers are shared) on any number of threads, so that the file is again the same whatever the
-degree, and the one the caller's batches give whenever that bytes rule does not decide. An explicit `EndRowGroup` returns once its row group is in the stream. Pages
-close at `DataPageRows` or `DataPageBytes`, in format 1 or 2 (`DataPageVersion`), compressed by any codec of
-`IParquetCompression` (none, Snappy, Zstandard, Gzip, Brotli, LZ4_RAW) and checksummed (`WriteChecksums`). Columns are
-dictionary-encoded (PLAIN dictionary page, RLE_DICTIONARY pages) unless the first page holding values shows the dictionary does not
-pay (smaller than the plain values, judged as it is mapped; for fixed-width values compressed afterwards, at most three quarters of them, as
-bit-packed indices hardly compress where plain values do); one outgrowing `DictionaryPageBytes` goes on plainly. Statistics follow the type-defined order of every column
-(signed, unsigned, IEEE floats with NaN counts and zeros as -0 / +0, decimals as numbers), with the deprecated fields
-for signed orders; string and binary bounds are cut to `StatisticsTruncateLength` (the upper bound rounded up, marked
-inexact); floating chunks holding NaN get no bounds (Spark orders NaN above every number and ignores NaN counts).
-Chunks carry a page index (`PageIndex`; the offset index always, the column index with statistics, except for chunks
-holding a NaN or of a type without order) and size statistics (`SizeStatistics`: the value bytes of strings and
-binary, level histograms where they say more than the null count). `Columns` sets columns apart by their dotted Parquet
-path (`s.x`, `l.list.element`, `m.key_value.key`; a struct, list or map path applies to every leaf under it, the
-longest path winning): the encoding of pages written without the dictionary (`ParquetValueEncoding`:
-DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY, BYTE_STREAM_SPLIT, RLE booleans), the dictionary on or
-off, and a Bloom filter (split blocks of XXH64 hashes, sized for each chunk's distinct values, at most `DistinctValues`,
-cut to `MaxBytes`); settings a leaf's type cannot take are refused. Bloom filters, then column and offset indexes, follow
-the row groups. The footer stores the Arrow schema (`ARROW:schema`, `StoreArrowSchema`) and extra key-value metadata; `Metadata` is the
-footer written, `BytesWritten` and `PendingBytes` what is in the stream and what the row groups not there yet will take
-(sealed row groups exactly, waiting for them; with the writer owning batches on several threads, those still being encoded too: exactly once encoded, else
-estimated from the compression of those laid out), so that their sum can drive splitting files by size. View columns
-(`string_view`, `binary_view`, as Polars exports strings) are copied from their views and data buffers in runs, like
-plain and large strings.
-
-**Rows as objects, written**: `ParquetWriter<T>.Create(path | stream, options)` writes rows of `T` (`WriteRow`,
-`WriteRows` / `WriteRowsAsync` of a sequence or an async sequence, `EndRowGroup`, `Complete`, `Abort`);
-`ParquetWriter.WriteRows<T>(path | stream, rows)` / `WriteRowsAsync` write a whole sequence (a partial file deleted on
-failure). One column per public readable property, laid out as `DataFrame.From<T>` lays them out (Sazanami's
-`ArrowRowBuilder<T>`: strings as string views, collections as large lists, nested records as structs, enums as
-dictionaries of their member names carrying the engine's Enum metadata, decimals as decimal(38, 18), `Guid` as 16 bytes,
-`Int128` / `UInt128` as decimal(38, 0) marked as 128-bit integers (exact everywhere; values of more than 38 digits are
-refused — for bit patterns such as hashes use `Guid` or `byte[]`; Apache.Arrow has no 128-bit integer type yet, and once
-it has one this layout will change to it),
-value-type columns non-nullable, list items and members of nested records nullable); dictionaries (`Dictionary`, `IDictionary`, `IReadOnlyDictionary`, F# `Map`, at any depth) are
-written as Parquet MAP groups, and stored as Arrow maps in `ARROW:schema` (Spark, DuckDB, pyarrow and Python Polars read
-maps); any other `T` is one column named `value`. Rows are gathered into batches of 16 384 in native
-memory, each written and freed. Speed or memory is the options' `BatchOwnership`: `Caller` (the default) encodes
-each batch before the next, the least memory; `Writer` hands the batches over and encodes several row groups side by
-side, up to twice as fast where the columns are few or cheap, for some hundreds of MiB more. Either way the file
-depends on the rows alone, not on how they were passed nor on the threads. The batches of an array or a list are made on up to `MaxDegreeOfParallelism` threads at once and handed
-over in order (rows passed one by one or by a lazy sequence are read as they come, on the caller's thread: a producer
-may reuse one object for every row). A null
-row is refused (the writer goes on); a value the layout refuses (a decimal that does not fit exactly, an undefined enum
-value) aborts the file. `ParquetReader<T>` reads the rows back. UUID columns (FIXED_LEN_BYTE_ARRAY(16) annotated UUID,
-as DuckDB and pyarrow write them) are read as the `Guid` those engines show; maps (and lists of key / value structs) are
-read into dictionary members (RFC 4122 byte order); an Arrow
-`arrow.uuid` field is written annotated UUID.
-
-Everything the writer holds per page and per chunk lives in native memory (`NativeMemoryPool`, through
-`NativeBufferWriter` and `NativeArray<T>`): page values, levels and dictionary indices, shredded levels, string arenas,
-dictionaries and their hash tables, Bloom hashes and bitsets, page bytes, compressed bodies and dictionary pages. The
-column writers and shredders are freed when the writer is disposed; only metadata (headers, statistics, indexes) is
-managed. For many writers open at once (one per partition of a sink), internal hooks let them share one budget of
-threads (and then not seal row groups, which would double what each holds), tell what they hold without waiting for
-pages being compressed (pending pages at their largest, plus the scratch their column writers keep), and give that
-scratch back to the pool between row groups (grown again as rows come; the file is the same).
-
-Delta checkpoints are written by `ParquetWriter` from Arrow batches the lakehouse builds straight into native column
-builders; their schema, described by `ParquetNode`s, becomes the Arrow schema through `ParquetNodeArrow`, whose types
-write back to the same Parquet types. Tests write such files with a small writer of their own over the same nodes.
-
-Layout of `Parquet/`: `Thrift/` (compact protocol), `Metadata/` (the `parquet.thrift` structs), `Schema/` (schema tree,
-leaf types, Arrow mapping with each node's level rules, projection by path), `Codecs/` (page codecs; Snappy blocks are
-decoded by Sazanami's own decoder), `Encodings/` (RLE / bit-packing hybrid, DELTA_BINARY_PACKED,
-the delta byte arrays, and their encoders; bit packing and unpacking (BIT_PACKED levels too), varints and byte stream split are Sazanami's), `Reading/` (pages, leaf readers by
-value kind, value converters, the nested assembler), `Writing/` (Arrow → Parquet schema mapping with value sources,
-column writers by physical type with their dictionaries and statistics, page assembly and page index entries,
-page compression jobs and the thread budget, column settings, Bloom filter builders), `Pruning/` (the IR filter compiled to outcome sets over statistics,
-literals in the stored representation, page pruning), `PageIndexes.cs` and `BloomFilters.cs` (per-file caches of
-checked page indexes and Bloom filters); `ParquetFile`, `ParquetReader`, `ParquetWriter` and the options at the top.
-Pages in the non-PLAIN value encodings are decoded whole when entered, into PLAIN layout, so every value kind reads
-them as PLAIN; string readers take delta byte arrays as data, starts and lengths instead.
-
-`IO/` holds what the formats share for reading at offsets: `IRandomAccess`, the stream-backed source (in-memory
-streams sliced without a lock), the native copy of streams that cannot seek, the text inputs cut into units of whole
-records (`TextUnits`: blocks that find their own record starts, inputs in place cut at starts planned beforehand,
-streams cut at their last record start; a format's `UnitCut` says where its records end: JSON lines, CSV records with
-quotes), and the file stores datasets list and
-open (`IFileStore`, `StoredFile`, `LocalFileStore`, `HttpFileStore` over Sazanami's `HttpSender`,
-`HuggingFaceFileStore`); and for writing, the stores files are written to (`IWritableFileStore`: local files here,
-cloud file systems through the lakehouse's `FileSystemStore`; an internal memory store for tests) and `FileWriteStream`, a file that appears whole
-at its commit or not at all (locally a hidden temporary file renamed into place; create-only commits atomic against
-other writers). `Datasets/` holds what datasets of every format share: their options and files
-(`DatasetOptions`, `DatasetFile`, `HivePartitioning`, `DatasetSchemaMode`), path expansion, stores, partitions and
-schemas united by name, files opened at the version first read (`DatasetFiles`), partition values (`Partitions`: Hive paths or given values as a typed table of
+**The shared folders.** `IO/` holds what the formats share for reading at offsets: `IRandomAccess`, the stream-backed
+source (in-memory streams sliced without a lock), the native copy of streams that cannot seek, coalesced ranged reads,
+the text inputs cut into units of whole records (`TextUnits`: blocks that find their own record starts, inputs in
+place cut at starts planned beforehand, streams cut at their last record start; a format's `UnitCut` says where its
+records end: JSON lines, CSV records with quotes), and the file stores datasets list and open (`IFileStore`,
+`StoredFile`, `LocalFileStore`, `HttpFileStore` over Sazanami's `HttpSender`, `HuggingFaceFileStore`); and for writing,
+the stores files are written to (`IWritableFileStore`: local files here, cloud file systems through the lakehouse's
+`FileSystemStore`; an internal memory store for tests) and `FileWriteStream`, a file that appears whole at its commit
+or not at all (locally a hidden temporary file renamed into place; create-only commits atomic against other writers).
+`Datasets/` holds what datasets of every format share: their options and files (`DatasetOptions`, `DatasetFile`,
+`HivePartitioning`, `DatasetSchemaMode`), path expansion, stores, partitions and schemas united by name, files opened at
+the version first read (`DatasetFiles`), partition values (`Partitions`: Hive paths or given values as a typed table of
 one row per file), the columns, filter split and batch conversion around each file's reader (`DatasetShape`), footers
 kept between reads (`KeptFooters`) and how far readers read ahead (`DatasetLimits`); for writing, the options and
-results (`DatasetWriteOptions`), the sink every format's dataset writer writes through (`DatasetSink`: rows split by their keys' values, files cut, written side by side within a memory budget and
-published while the next rows are written), the format seam (`DatasetFileFormat`), the write around it
-(`DatasetWriting`: partitions, existing files, names, undoing a failed write), typed rows written through it
-(`DatasetRows`: `RowBatcher` batches handed to the write, a refused row giving it up) and Hive partition paths (`HivePaths`:
-values rendered and escaped, shared with the Delta writer). `Parquet/Datasets/` holds the
-Parquet dataset (`ParquetDataset`; `ParquetDatasetReader`: shape plans per file schema, filters per file, the window
-of row groups across files; `ParquetDatasetReader<T>`: typed rows); `Ipc/Datasets/` the Arrow IPC one (`IpcDataset`;
-`IpcDatasetReader`: the window of record batches across files; `IpcDatasetReader<T>`; `IpcDatasetTypes`: layouts
-united by the first file's).
+results (`DatasetWriteOptions`), the sink every format's dataset writer writes through (`DatasetSink`: rows split by
+their keys' values, files cut, written side by side within a memory budget and published while the next rows are
+written), the format seam (`DatasetFileFormat`), the write around it (`DatasetWriting`: partitions, existing files,
+names, undoing a failed write), typed rows written through it (`DatasetRows`: `RowBatcher` batches handed to the
+write, a refused row giving it up) and Hive partition paths (`HivePaths`: values rendered and escaped, shared with the
+Delta writer). Each format's datasets live in its own `Datasets/` folder.
 
 ## Arrow IPC
 
@@ -515,25 +211,11 @@ streaming. See [Excel/README.md](Excel/README.md), and its folders' READMEs.
 | `IO/OwningBatchStream.cs` | A reader's batches as an Arrow stream that owns them (the `ReadArrowStream` of the IPC, Parquet, ORC and Avro readers): each batch disposed when the next is read or the stream is. |
 | `IO/RandomAccessSource.cs`, `IO/NativeCopy.cs` | A seekable stream read at offsets by several readers (`RandomAccessSource`: a file handle, bytes in memory, or any stream under a gate) and a read-only stream over a range of a source (`RandomAccessStream`); a stream that cannot seek copied into native memory (`NativeCopy`). |
 | `Ipc/` | Arrow IPC: files and stream-format data read, streams read forward, writing, typed rows, datasets. See [Ipc/README.md](Ipc/README.md). |
-| `Datasets/` | What datasets of every format share (see the structure above): `DatasetOptions`, `DatasetFiles`, `Partitions`, `DatasetShape`, `KeptFooters`, `DatasetLimits`. |
-| `Parquet/ParquetMetadata.cs` | Parquet footer metadata (`ParquetMetadata`: schema elements, row groups, column statistics) parsed from the Thrift compact encoding: `Parse` (a footer), `FromFile` (a whole file in memory), `FooterRange` (where the footer lies, from a file's last bytes; reading them is the caller's, e.g. Lakehouse's `ParquetFooters` over its file systems). |
-| `Parquet/ParquetReaderOfT.cs`, `Parquet/TypedRows.cs`, `TypedRows.cs` | `ParquetReader<T>`: the rows as objects over Sazanami's `ArrowRowMapper<T>`; `TypedRows` (shared with `ParquetDatasetReader<T>` and `IpcReader<T>`; `ParquetTypedRows` maps Parquet's options onto it): the `where` predicate translated by Samidare and pushed into the read, the rest evaluated on the rows by the client policy; batches turned into rows in parallel (`OrderedParallel`), `ReadList` copying the batches' rows once into an exact-size list. |
-| `Parquet/ParquetDecryptionOptions.cs`, `ParquetEncryptionOptions.cs`, `Parquet/Encryption/` | Parquet modular encryption: the keys to read (`ParquetDecryptionOptions`) and how to write (`ParquetEncryptionOptions`, `ParquetEncryptionAlgorithm`); `FileDecryptor` (a file's algorithm, AAD and keys: footer decryption and signature check, column metadata, a `ColumnDecryptor` per chunk reader) and `FileEncryptor` (a random file id, which columns are encrypted with which key, footer sealing or signing, a `ColumnEncryptor` per chunk); `ColumnCipher` (their shared base: AES instances and the chunk's AAD buffer), `ModuleCipher` / `ModuleSeal` (a module's length, nonce, ciphertext and tag; its AAD of module type and ordinals). Pages are decrypted in `PageReader`, sealed when a row group is laid out (`ParquetWriter.SealPages`, the offset index rebuilt); `FooterBuilder` writes each chunk's `crypto_metadata` and `encrypted_column_metadata` (statistics left out of a plaintext footer). |
-| `Parquet/ReadBudget.cs` | The threads (one scheduler), scratch buffers and in-flight bytes several readers share when a dataset drives them unit by unit. |
+| `Datasets/` | What datasets of every format share (see "Datasets and stores" above): `DatasetOptions`, `DatasetFiles`, `Partitions`, `DatasetShape`, `KeptFooters`, `DatasetLimits`. |
+| `Parquet/` | Parquet: files and metadata read, reading, writing, typed rows, datasets, encryption. See [Parquet/README.md](Parquet/README.md). |
+| `TypedRows.cs` | Typed rows read (every format's `XReader<T>` and dataset reader of `T`): the `where` predicate translated by Samidare and pushed into the read, the rest evaluated on the rows by the client policy; batches turned into rows in parallel (`OrderedParallel`), `ReadList` copying the batches' rows once into an exact-size list. |
 | `BatchOwnership.cs` | Who owns the batches given to a writer (Parquet's and Arrow IPC's): the caller, or the writer, which then encodes several side by side and disposes them. |
-| `Parquet/ParquetWriterOfT.cs`, `RowBatcher.cs` | `ParquetWriter<T>` over `RowBatcher<T>` (shared with `IpcWriter<T>`): rows gathered into native batches by Sazanami's `ArrowRowBuilder<T>` (an array's or a list's whole batches made in parallel by a pool of builders, up to its first null row, handed in order to the writer, which takes them with `BatchOwnership.Writer`); a refused value aborts the output. |
-| `Parquet/ParquetWriter.cs`, `ParquetWriteOptions.cs` | The writer: batches checked (types, lengths, nulls of required columns) before anything is written; segments of a batch written column by column in parallel (`MaxDegreeOfParallelism`, the first column's error reported), row groups closed on rows or (per segment) bytes, finished in parallel and written chunk by chunk while the next group is encoded (with several threads sealed: finished by a task on a second set of column writers); with the writer owning the batches, row groups encoded side by side (sets of column writers, one column scheduler, reference-counted batches, laid out and written in order); Bloom filters, column indexes, offset indexes and the footer (schema, row groups, column orders, `ARROW:schema`) at completion; failure handling as `AvroWriter`'s. |
-| `Parquet/ParquetColumnOptions.cs` | Settings by column (`ParquetWriteOptions.Columns`): the encoding of pages written without the dictionary (`ParquetValueEncoding`), the dictionary on or off, Bloom filters (`ParquetBloomFilterOptions`: false positive rate, a cap on the distinct values sized for, the largest size). |
-| `Parquet/Writing/WriteSchema.cs` | The Arrow schema as a Parquet schema tree (groups, LIST and MAP nodes, field ids) with each leaf's levels and shredding steps; Arrow fields to Parquet leaves: physical type, annotations, the value source of each Arrow type (conversions checked only on valid rows; dictionary columns through their values), statistics order. |
-| `Parquet/Writing/Shredding.cs` | The Dremel shredder: the steps from a top-level array to a leaf (struct, list in every layout, map, remapping layouts — run-end encoding, dictionaries of nested values — and the leaf), walked row by row into definition and repetition levels and the positions of the values present (each step's array built once per call; the validating walk run only when a non-nullable node's array holds nulls); children from the parents' raw data (offsets of parents applied, nulls of parents hiding their children); the same walk validates nullability. |
-| `Parquet/Writing/ColumnSettings.cs` | Which `Columns` entry applies to each leaf (dotted Parquet paths, an ancestor's applying to the leaves below, the longest winning) and what each physical type takes (encodings, Bloom filters); unknown paths and impossible settings refused. |
-| `Parquet/Writing/PageJobs.cs` | Encoded pages waiting for compression (compressed and checksummed by a helper thread or by their column writer, whichever comes first) and the budget of busy threads. |
-| `Parquet/Writing/BloomBuilder.cs` | A chunk's Bloom filter: XXH64 of each value's PLAIN bytes as it enters a page, the distinct hashes kept, the filter sized for them at the chunk's end. |
-| `Parquet/Writing/ColumnWriter.cs`, `TypedColumnWriters.cs` | A leaf column per row group: levels and values page by page, dictionary judged on the first page holding values (in steps, dropped as soon as it cannot pay) and dropped when it outgrows its budget, scratch given back between row groups on request, pages encoded then handed to compression jobs (`PageJobs.cs`) and kept in order, the dictionary page first; fixed-width, byte-array and boolean values (runs copied straight from Arrow buffers where no conversion is needed, validity read by words) with their statistics (vector bounds for numbers; string bounds at page end, from the distinct dictionary entries of dictionary pages) and bound truncation. |
-| `Parquet/Encodings/RleBitPackedEncoder.cs` | The RLE / bit-packing hybrid written: runs of 8 or more as RLE, the rest in bit-packed groups of 8. |
-| `Parquet/Encodings/DeltaEncoders.cs` | DELTA_BINARY_PACKED written (blocks of 128 in four miniblocks, INT32 deltas wrapped to 32 bits), DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY (prefixes shared with the value before). |
-| `Parquet/ParquetNode.cs` | A Parquet schema described as nodes (`ParquetNode`: fields, structs, three-level lists, maps of strings; leaves with their annotations): the Delta checkpoint schema. |
-| `Parquet/ParquetNodeArrow.cs` | `ParquetNode`s as the Arrow schema `ParquetWriter` writes back to the same Parquet types (the Delta checkpoint schema): annotated leaves (strings, int8/int16, dates, decimals, UTC and local microsecond timestamps), structs, lists, string maps. |
+| `RowBatcher.cs` | Typed rows written (every format's `XWriter<T>` and dataset writers of `T`): rows gathered into native batches by Sazanami's `ArrowRowBuilder<T>` (an array's or a list's whole batches made in parallel by a pool of builders, up to its first null row), handed in order to the writer; a refused value aborts the output. |
 | `Orc/OrcProto.cs` | The protobuf messages of the file tail, stripe footers and row indexes (postscript, footer, metadata, types, stripes, streams, encodings, statistics, encryption), read with Sazanami's `ProtobufReader`; unknown fields skipped. |
 | `Orc/OrcCodec.cs` | Compressed streams: 3-byte chunk headers (length, original flag), each chunk decompressed with Sazanami's codecs (raw DEFLATE, Snappy, LZO1X, LZ4, Zstandard) into native scratch. |
 | `Orc/OrcStreamWindow.cs` | A stream read front to back, its chunks decompressed into a small window as the reading reaches them (an uncompressed stream read in place): the bytes ahead, taken, and the most the stream holds. |
