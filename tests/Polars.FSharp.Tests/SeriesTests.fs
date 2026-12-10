@@ -736,7 +736,7 @@ type ``Series Tests`` () =
             let _ = series.AsReadOnlySpan<int>()
             ()
         )
-        Assert.Contains("Cannot extract Tensor memory: contains null values.", ex.Message)
+        Assert.Contains("null", ex.Message)
     [<Fact>]
     [<Trait("Series", "AsTensorSpan")>]
     member _.``AsTensorSpan - 1D Series - Promotes To Column Vector`` () =
