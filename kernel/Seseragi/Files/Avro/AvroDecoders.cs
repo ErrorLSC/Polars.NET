@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Seseragi.Files.Avro;
 
@@ -256,9 +257,7 @@ internal sealed class Decimal128Decoder(NativeFixedWidthBuilder<Int128> b, int f
     public override void Decode(ref AvroSpanReader r)
     {
         var bytes = fixedSize >= 0 ? r.ReadFixed(fixedSize) : r.ReadBytes();
-        Span<byte> le = stackalloc byte[16];
-        DecimalBytes.SignExtendLittleEndian(bytes, le);
-        b.Append(BinaryPrimitives.ReadInt128LittleEndian(le));
+        b.Append(TwosComplement.TryReadInt128(bytes, out Int128 value) ? value : throw DecimalBytes.TooWide(bytes.Length));
     }
 }
 
@@ -267,41 +266,30 @@ internal sealed class Decimal256Decoder(NativeFixedWidthBuilder<Int256Bits> b, i
     public override void Decode(ref AvroSpanReader r)
     {
         var bytes = fixedSize >= 0 ? r.ReadFixed(fixedSize) : r.ReadBytes();
-        Int256Bits value = default;
-        DecimalBytes.SignExtendLittleEndian(bytes, System.Runtime.InteropServices.MemoryMarshal.AsBytes(new Span<Int256Bits>(ref value)));
-        b.Append(value);
+        b.Append(TwosComplement.TryReadInt256(bytes, out Int256Bits value) ? value : throw DecimalBytes.TooWide(bytes.Length));
     }
 }
 
 internal static class DecimalBytes
 {
-    /// <summary>Writes a little-endian two's-complement decimal as Avro <c>bytes</c>: the shortest big-endian two's complement.</summary>
+    /// <summary>
+    /// Writes a little-endian two's-complement decimal (of an Arrow decimal's 4 to 32 bytes) as Avro <c>bytes</c>: the
+    /// shortest big-endian two's complement. (Kept here, not in Sazanami's TwosComplement: a call per value there cost a
+    /// decimal write 1.4 % inlined, 2.5 % not; A/B 2026-12-11.)
+    /// </summary>
     public static void WriteShortestBigEndian(ReadOnlySpan<byte> le, AvroBufferWriter w)
     {
         byte sign = (le[^1] & 0x80) != 0 ? (byte)0xFF : (byte)0;
         int length = le.Length;
-        // Drop leading sign bytes while the next byte still carries the sign bit.
+        // A top byte goes while it is the sign extension of the next.
         while (length > 1 && le[length - 1] == sign && ((le[length - 2] ^ sign) & 0x80) == 0) length--;
         Span<byte> be = stackalloc byte[length];
         for (int i = 0; i < length; i++) be[i] = le[length - 1 - i];
         w.WriteBytes(be);
     }
 
-    /// <summary>Converts big-endian two's complement to sign-extended little endian of <c>dest.Length</c> bytes.</summary>
-    public static void SignExtendLittleEndian(ReadOnlySpan<byte> bigEndian, Span<byte> dest)
-    {
-        byte sign = bigEndian.Length > 0 && (bigEndian[0] & 0x80) != 0 ? (byte)0xFF : (byte)0;
-        if (bigEndian.Length > dest.Length)
-        {
-            // Wider than the target: the extra leading bytes must be pure sign extension.
-            int extra = bigEndian.Length - dest.Length;
-            if (bigEndian[..extra].ContainsAnyExcept(sign) || ((bigEndian[extra] ^ sign) & 0x80) != 0)
-                throw new AvroFormatException($"An Avro decimal of {bigEndian.Length} bytes does not fit its declared precision.");
-            bigEndian = bigEndian[extra..];
-        }
-        dest.Fill(sign);
-        for (int i = 0; i < bigEndian.Length; i++) dest[i] = bigEndian[bigEndian.Length - 1 - i];
-    }
+    /// <summary>An Avro decimal of <paramref name="length"/> bytes that its Arrow decimal cannot hold.</summary>
+    public static AvroFormatException TooWide(int length) => new($"An Avro decimal of {length} bytes does not fit its declared precision.");
 }
 
 internal sealed class RecordDecoder(NativeStructBuilder b, AvroDecoder[] fields) : AvroDecoder

@@ -35,7 +35,7 @@ public class Int256MathTests
             }
             BigInteger expected = length == 0 ? BigInteger.Zero : new BigInteger(bytes, isUnsigned: false, isBigEndian: true);
             bool fits = expected >= min && expected <= max;
-            Assert.Equal(fits, Int256Math.TryFromBigEndian(bytes, out Int256Bits value));
+            Assert.Equal(fits, TwosComplement.TryReadInt256(bytes, out Int256Bits value));
             if (!fits) continue;
             Assert.Equal(expected, Of(value));
             Assert.Equal(expected < 0, Int256Math.IsNegative(value));
@@ -55,7 +55,7 @@ public class Int256MathTests
         BigInteger bound = BigInteger.Pow(10, digits);
         foreach (BigInteger v in (BigInteger[])[bound - 1, bound, -(bound - 1), -bound])
         {
-            Assert.True(Int256Math.TryFromBigEndian(v.ToByteArray(isUnsigned: false, isBigEndian: true), out Int256Bits value));
+            Assert.True(TwosComplement.TryReadInt256(v.ToByteArray(isUnsigned: false, isBigEndian: true), out Int256Bits value));
             Assert.Equal(BigInteger.Abs(v) < bound, Int256Math.FitsDigits(value, digits));
         }
         Assert.Equal(bound, Of(PowersOfTen.Int256s[digits]));

@@ -287,6 +287,14 @@ internal sealed class AvroBufferWriter(int initialCapacity = 64 * 1024) : IDispo
         Length += value.Length;
     }
 
+    /// <summary>A fixed of <paramref name="length"/> bytes, written: the span to fill them in (before the next write).</summary>
+    public Span<byte> WriteFixed(int length)
+    {
+        Span<byte> span = GetSpan(length)[..length];
+        Length += length;
+        return span;
+    }
+
     public void Dispose()
     {
         _buffer.Release();

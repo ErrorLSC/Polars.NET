@@ -173,11 +173,11 @@ public class ParquetDecimalTests
     public void Values_wider_than_128_bits_do_not_fit()
     {
         byte[] fits = [0xFF, 0xFF, 0x80, .. new byte[15]], positive = [0x00, 0x80, .. new byte[15]], negative = [0xFF, 0x7F, .. Enumerable.Repeat((byte)0xFF, 15)];
-        Assert.True(Decimals.TryInt128(fits, out Int128 value));
+        Assert.True(Kaminari.Sazanami.Kernels.TwosComplement.TryReadInt128(fits, out Int128 value));
         Assert.Equal(Int128.MinValue, value);
-        Assert.False(Decimals.TryInt128(positive, out _)); // 2^127
-        Assert.False(Decimals.TryInt128(negative, out _)); // -2^127 - 1
-        Assert.False(Decimals.TryInt128([0x01, .. new byte[16]], out _));
+        Assert.False(Kaminari.Sazanami.Kernels.TwosComplement.TryReadInt128(positive, out _)); // 2^127
+        Assert.False(Kaminari.Sazanami.Kernels.TwosComplement.TryReadInt128(negative, out _)); // -2^127 - 1
+        Assert.False(Kaminari.Sazanami.Kernels.TwosComplement.TryReadInt128([0x01, .. new byte[16]], out _));
     }
 
     [Theory]

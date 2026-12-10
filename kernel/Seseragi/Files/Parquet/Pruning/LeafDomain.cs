@@ -4,6 +4,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 using TimeUnit = Apache.Arrow.Types.TimeUnit;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Seseragi.Files.Parquet.Pruning;
 
@@ -222,13 +223,11 @@ internal sealed class LeafDomain
                 if (BigEndianDecimal)
                 {
                     if (Physical != ParquetType.FixedLenByteArray || TypeLength is <= 0 or > 16) return [];
-                    Span<byte> full = stackalloc byte[16];
-                    BinaryPrimitives.WriteInt128BigEndian(full, v);
-                    // The value must fit the width: the bytes dropped are sign extension.
-                    byte sign = (byte)(v < 0 ? 0xFF : 0);
-                    foreach (byte b in full[..(16 - TypeLength)]) if (b != sign) return [];
-                    if (TypeLength < 16 && ((full[16 - TypeLength] & 0x80) != 0) != (v < 0)) return [];
-                    return [full[(16 - TypeLength)..].ToArray()];
+                    Span<byte> little = stackalloc byte[16];
+                    BinaryPrimitives.WriteInt128LittleEndian(little, v);
+                    // The value must fit the width (the bytes dropped are sign extension).
+                    byte[] bytes = new byte[TypeLength];
+                    return TwosComplement.TryWriteBigEndian(little, bytes) ? [bytes] : [];
                 }
                 bool fits = (Physical, Unsigned) switch
                 {
@@ -306,7 +305,7 @@ internal sealed class LeafDomain
     {
         value = default;
         // A decimal's bound in big-endian bytes (an empty one is no bound).
-        if (BigEndianDecimal) return !b.IsEmpty && Reading.Decimals.TryInt128(b, out value);
+        if (BigEndianDecimal) return !b.IsEmpty && TwosComplement.TryReadInt128(b, out value);
         switch (Physical)
         {
             case ParquetType.Boolean when b.Length == 1:

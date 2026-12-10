@@ -1040,4 +1040,36 @@ public class ParquetPruningTests
             _ => null,
         };
     }
+
+    /// <summary>
+    /// The Bloom filter keys of a decimal literal in a fixed-length column: its big-endian bytes at the column's width,
+    /// sign-extended; none for a literal no stored value can equal (wider than the column's bytes).
+    /// </summary>
+    [Fact]
+    public void ADecimalLiteralHasBloomKeysOnlyAtTheColumnsWidth()
+    {
+        var type = new Decimal128Type(20, 0);
+        var schema = new Schema([new Field("d", type, true)], null);
+        var values = new Decimal128Array.Builder(type);
+        values.Append(5m);
+        using var batch = new RecordBatch(schema, [values.Build()], 1);
+        var output = new MemoryStream();
+        using (var writer = ParquetWriter.Create(output, schema, new ParquetWriteOptions { LeaveOpen = true }))
+        {
+            writer.Write(batch);
+            writer.Complete();
+        }
+        using var file = ParquetFile.Open(output.ToArray().AsMemory());
+        var leaf = file.Tree.Leaves[0];
+        Assert.Equal(9, leaf.Element.TypeLength); // the fewest bytes of precision 20
+        var domain = Kaminari.Seseragi.Files.Parquet.Pruning.LeafDomain.Create(leaf,
+            Kaminari.Seseragi.Files.Parquet.Schema.LeafTypes.Resolve(leaf.Element, new ParquetReadOptions()), file.Thrift.ColumnOrders, 1)!;
+        byte[][] Keys(Int128 v) => domain.BloomKeys(new Kaminari.Seseragi.Files.Parquet.Pruning.Bound(Integer: v));
+        Assert.Equal([[0, 0, 0, 0, 0, 0, 0, 0, 5]], Keys(5));
+        Assert.Equal([[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]], Keys(-1));
+        Assert.Equal([[0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]], Keys(((Int128)1 << 71) - 1)); // the largest 9 bytes hold
+        Assert.Empty(Keys((Int128)1 << 71));
+        Assert.Empty(Keys(-((Int128)1 << 71) - 1));
+        Assert.Empty(Keys((Int128)1 << 100));
+    }
 }

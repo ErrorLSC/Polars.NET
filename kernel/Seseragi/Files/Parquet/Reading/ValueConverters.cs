@@ -97,7 +97,7 @@ internal readonly struct FixedBytesDecimal128 : IValueConverter<Int128>
                 long v = (long)BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref start, i * width))) >> shift;
                 destination[i] = bound.Checked(v);
             }
-            for (int i = loads; i < n; i++) destination[i] = bound.Checked(Decimals.Long(plain.Slice(i * width, width)));
+            for (int i = loads; i < n; i++) destination[i] = bound.Checked(TwosComplement.ReadLong(plain.Slice(i * width, width)));
         }
         else if (width is > 8 and <= 16)
         {
@@ -234,37 +234,10 @@ internal static class Decimals
         private Int128 Refuse(long value) => throw TooWide(value.ToString(System.Globalization.CultureInfo.InvariantCulture), _type);
     }
 
-    /// <summary>Big-endian two's complement of 1 to 8 bytes, byte by byte.</summary>
-    public static long Long(ReadOnlySpan<byte> bigEndian)
-    {
-        long value = (sbyte)bigEndian[0];
-        for (int i = 1; i < bigEndian.Length; i++) value = value << 8 | bigEndian[i];
-        return value;
-    }
-
-    /// <summary>
-    /// Big-endian two's complement of any length as Int128 (an empty span is 0); false when it does not fit (bytes beyond
-    /// the last 16 that are not sign extension).
-    /// </summary>
-    public static bool TryInt128(ReadOnlySpan<byte> bigEndian, out Int128 value)
-    {
-        value = 0;
-        if (bigEndian.IsEmpty) return true;
-        if (bigEndian.Length > 16)
-        {
-            bool negative = (sbyte)bigEndian[0] < 0;
-            int extra = bigEndian.Length - 16;
-            if (bigEndian[..extra].ContainsAnyExcept(negative ? (byte)0xFF : (byte)0) || (sbyte)bigEndian[extra] < 0 != negative) return false;
-            bigEndian = bigEndian[extra..];
-        }
-        value = bigEndian.Length <= 8 ? Long(bigEndian) : new Int128((ulong)Long(bigEndian[..^8]), BinaryPrimitives.ReadUInt64BigEndian(bigEndian[^8..]));
-        return true;
-    }
-
     /// <summary>Big-endian two's complement (any length) to Int128, checked against the precision.</summary>
     public static Int128 ToInt128(ReadOnlySpan<byte> bigEndian, LeafType type)
     {
-        if (!TryInt128(bigEndian, out Int128 value))
+        if (!TwosComplement.TryReadInt128(bigEndian, out Int128 value))
             throw TooWide(new BigInteger(bigEndian, isBigEndian: true).ToString(System.Globalization.CultureInfo.InvariantCulture), type);
         Int128 bound = Bound(type.Precision);
         if (value >= bound || value <= -bound) throw TooWide(value.ToString(System.Globalization.CultureInfo.InvariantCulture), type);
@@ -273,7 +246,7 @@ internal static class Decimals
 
     /// <summary>Big-endian two's complement to a 256-bit little-endian value, checked against the precision (nothing allocated but for an error).</summary>
     public static Int256Bits ToInt256(ReadOnlySpan<byte> bigEndian, LeafType type) =>
-        Int256Math.TryFromBigEndian(bigEndian, out Int256Bits value) && Int256Math.FitsDigits(value, type.Precision)
+        TwosComplement.TryReadInt256(bigEndian, out Int256Bits value) && Int256Math.FitsDigits(value, type.Precision)
             ? value
             : throw TooWide(new BigInteger(bigEndian, isBigEndian: true).ToString(System.Globalization.CultureInfo.InvariantCulture), type);
 }

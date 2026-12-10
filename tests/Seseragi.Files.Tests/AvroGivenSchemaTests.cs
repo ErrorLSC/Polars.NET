@@ -37,6 +37,11 @@ public class AvroGivenSchemaTests
     private static Schema WithIds(params (string Name, IArrowType Type, bool Nullable, int Id)[] fields) =>
         new([.. fields.Select(f => ArrowFieldIds.With(new Field(f.Name, f.Type, f.Nullable), f.Id))], null);
 
+    // The values of an array under another decimal type, its buffers as they are (a value may then hold more digits than
+    // the type's precision: Arrow does not check stored values).
+    private static Decimal128Array Retyped(Decimal128Array array, Decimal128Type type) =>
+        new(new ArrayData(type, array.Length, array.NullCount, array.Offset, array.Data.Buffers));
+
     private static Decimal128Array Decimals(Decimal128Type type, params decimal?[] values)
     {
         var b = new Decimal128Array.Builder(type);
@@ -198,6 +203,8 @@ public class AvroGivenSchemaTests
         { "uint64 → long beyond range", Fixed(UInt64Type.Default, [(ulong?)ulong.MaxValue]), S.Long, null },
         { "decimal(12,2) → decimal(4,2), too many digits", Decimals(new Decimal128Type(12, 2), 100m), S.DecimalBytes(4, 2), null },
         { "decimal(12,2) → decimal(4,2), too many digits, negative", Decimals(new Decimal128Type(12, 2), -100m), S.DecimalBytes(4, 2), null },
+        { "decimal(9,2) holding more digits → decimal(9,2) fixed(4), too narrow", Retyped(Decimals(new Decimal128Type(18, 2), 99_999_999_999.99m), new Decimal128Type(9, 2)), S.DecimalFixed("d", 9, 2), null },
+        { "decimal(9,2) holding more digits → decimal(9,2) fixed(4), negative, too narrow", Retyped(Decimals(new Decimal128Type(18, 2), -21_474_836.49m), new Decimal128Type(9, 2)), S.DecimalFixed("d", 9, 2), null },
         { "decimal256(40,2) → decimal(4,2), too many digits", new Decimal256Array.Builder(new Decimal256Type(40, 2)).Append(-100m).Build(), S.DecimalBytes(4, 2), null },
         { "ns → micros, not whole", Fixed(new TimestampType(TimeUnit.Nanosecond, "UTC"), [(long?)5_001]), S.TimestampMicros(), null },
         { "binary → string, not UTF-8", new BinaryArray.Builder().Append((ReadOnlySpan<byte>)[0xFF]).Build(), S.String, null },

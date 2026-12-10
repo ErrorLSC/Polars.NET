@@ -517,21 +517,10 @@ internal sealed class CheckedDecimalEncoder(int width, int fixedSize, int? maxDi
             DecimalBytes.WriteShortestBigEndian(le, w);
             return;
         }
-        byte sign = (le[width - 1] & 0x80) != 0 ? (byte)0xFF : (byte)0;
-        // Bytes beyond the fixed must be sign bytes, and the fixed's top bit must carry the sign.
-        for (int i = fixedSize; i < width; i++)
-        {
-            if (le[i] != sign) throw TooWide();
-        }
-        if (fixedSize < width && ((le[fixedSize - 1] ^ sign) & 0x80) != 0) throw TooWide();
-        // The sign bytes a fixed wider than the value starts with (its size is the schema's, any), then the value's
-        // bytes big-endian.
-        Span<byte> be = stackalloc byte[32];
-        int bytes = Math.Min(fixedSize, width);
-        be.Fill(sign);
-        for (int pad = fixedSize - bytes; pad > 0; pad -= be.Length) w.WriteFixed(be[..Math.Min(pad, be.Length)]);
-        for (int i = 0; i < bytes; i++) be[i] = le[bytes - 1 - i];
-        w.WriteFixed(be[..bytes]);
+        // Sign-extended into a wider fixed (its size is the schema's, any), or the bytes dropped from a narrower one sign
+        // extension.
+        if (!TwosComplement.FitsIn(le, fixedSize)) throw TooWide();
+        TwosComplement.TryWriteBigEndian(le, w.WriteFixed(fixedSize));
     }
 
     private bool TooManyDigits(ReadOnlySpan<byte> le)

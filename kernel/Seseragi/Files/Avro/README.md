@@ -190,7 +190,7 @@ Sazanami's `ArrowRows` reads the batches row by row, by name or by field id.
 
 * **Sazanami** — `Arrow/Builders` (the native column builders the decoders append to, batches exported without a
   copy), `Buffers` (`NativeByteBuffer`, `NativeByteBufferStream`), `Compression` (`SnappyBlock`, `ZstdBlock`),
-  `Encodings` (`Varint`, `ByteHash`), `Kernels` (`PowersOfTen`), `Arrow/TypeSystem` (`ArrowFieldIds`, `ArrowTypes`),
+  `Encodings` (`Varint`, `ByteHash`), `Kernels` (`PowersOfTen`, `TwosComplement`), `Arrow/TypeSystem` (`ArrowFieldIds`, `ArrowTypes`),
   `Arrow/Compute` (`RowNumbers`, `ArrowFilter`, `ArrowBatches`, `ArrowBytes`), `Rows` (`RowRanges`), `Concurrency`
   (`WorkGroup`, `DedicatedThreads`, `OrderedUnits`, `DualMode`), `Network` (`RequestGate`), `Text` (`Utf8Text`),
   `Data/Building` (`ArrowRowBuilder<T>`).

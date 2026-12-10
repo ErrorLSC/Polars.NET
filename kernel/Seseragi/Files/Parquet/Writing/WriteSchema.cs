@@ -529,7 +529,7 @@ internal static class WriteSchema
         {
             ReadOnlySpan<byte> raw = ArrowValues.Raw(a, offset + i, width);
             int value = BinaryPrimitives.ReadInt32LittleEndian(raw);
-            if ((!SignExtends(raw, 4, value < 0) || Math.Abs((long)value) >= limit) && !a.IsNull(offset + i)) throw DecimalTooWide(column);
+            if ((!TwosComplement.FitsIn(raw, 4) || Math.Abs((long)value) >= limit) && !a.IsNull(offset + i)) throw DecimalTooWide(column);
             destination[i] = value;
         }
     }
@@ -542,7 +542,7 @@ internal static class WriteSchema
         {
             ReadOnlySpan<byte> raw = ArrowValues.Raw(a, offset + i, width);
             long value = width == 4 ? BinaryPrimitives.ReadInt32LittleEndian(raw) : BinaryPrimitives.ReadInt64LittleEndian(raw);
-            if (((width > 8 && !SignExtends(raw, 8, value < 0)) || value <= -limit || value >= limit) && !a.IsNull(offset + i)) throw DecimalTooWide(column);
+            if (((width > 8 && !TwosComplement.FitsIn(raw, 8)) || value <= -limit || value >= limit) && !a.IsNull(offset + i)) throw DecimalTooWide(column);
             destination[i] = value;
         }
     }
@@ -626,17 +626,6 @@ internal static class WriteSchema
         if (raw.Length != 16) return Int256Math.FitsDigits(MemoryMarshal.Read<Int256Bits>(raw), precision);
         Int128 value = BinaryPrimitives.ReadInt128LittleEndian(raw), limit = PowersOfTen.Int128s[precision];
         return value > -limit && value < limit;
-    }
-
-    /// <summary>Whether the bytes from <paramref name="from"/> on are all the sign extension of the value below them.</summary>
-    private static bool SignExtends(ReadOnlySpan<byte> raw, int from, bool negative)
-    {
-        byte fill = negative ? (byte)0xFF : (byte)0;
-        foreach (byte b in raw[from..])
-        {
-            if (b != fill) return false;
-        }
-        return true;
     }
 
     private static NotSupportedException WideIntegerTooWide(string column, bool unsigned) =>

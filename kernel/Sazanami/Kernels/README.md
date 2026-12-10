@@ -19,7 +19,8 @@ comparison of your own.
 | A short byte string copied without a call per value | `ShortCopy.Copy` (up to `MaxInline` bytes inline) |
 | An offset added to every int; the largest int read as unsigned; the n-th zero byte | `VectorKernels` (`AddInPlace`, `MaxUnsigned`, `IndexOfNthZero`) |
 | 10^n as `long` (n ≤ 18), `Int128` (n ≤ 38) or 256 bits (n ≤ 76) | `PowersOfTen` (`Longs`, `Int128s`, `Int256s`) |
-| A big-endian two's complement decimal as Decimal256's 256 bits, checked against a precision | `Int256Math` (`TryFromBigEndian`, `FitsDigits`, `Negate`) |
+| A big-endian two's complement decimal of any length as a `long`, an `Int128` or Decimal256's 256 bits; a little-endian value checked against a width and written big-endian at any width | `TwosComplement` (`ReadLong`, `TryReadInt128`, `TryReadInt256`, `FitsIn`, `TryWriteBigEndian`) |
+| Decimal256's 256 bits checked against a precision, negated | `Int256Math` (`FitsDigits`, `Negate`) |
 
 Row masks of 64-bit words and their algebra (`And`, `Or`, `Not`, `Count`) are `Filters.Masks`.
 
@@ -48,7 +49,11 @@ Row masks of 64-bit words and their algebra (`And`, `Or`, `Not`, `Count`) are `F
 
 ## Wide integers
 
-* **`Int256Math`** reads a big-endian two's complement value of any length (Parquet's and Avro's decimals) into
-  `Int256Bits`, Decimal256's 256 bits as little-endian words; bytes beyond the last 32 must be sign extension.
-  `FitsDigits` compares the magnitude with `PowersOfTen.Int256s` (the most negative value reads as 2^255, beyond every
-  precision); nothing is allocated per value.
+* **`TwosComplement`** reads big-endian two's complement values of any length (Parquet's, Avro's and Iceberg's
+  decimals): `TryReadInt128` and `TryReadInt256` refuse bytes beyond the last 16 or 32 that are not sign extension (an
+  empty span is 0); `ReadLong` takes 1 to 8 bytes. Back the other way, `TryWriteBigEndian` writes a little-endian value
+  (Arrow's decimals) big-endian into a span of any width, sign-extended into a wider one, refused (nothing written)
+  when it does not hold in a narrower one (`FitsIn`). Nothing is allocated.
+* **`Int256Math`** works on `Int256Bits`, Decimal256's 256 bits as little-endian words: `FitsDigits` compares the
+  magnitude with `PowersOfTen.Int256s` (the most negative value reads as 2^255, beyond every precision); nothing is
+  allocated per value.
