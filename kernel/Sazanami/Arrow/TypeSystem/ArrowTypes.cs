@@ -50,6 +50,26 @@ internal static class ArrowTypes
         _ => type.Name,
     };
 
+    /// <summary>
+    /// What a value of a number type must be, as the readers' refusals word it: <c>an Int32 integer</c>, <c>a UInt8
+    /// integer</c>, <c>a Float64 number</c>; the type's name for any other type.
+    /// </summary>
+    public static string ValueLabel(IArrowType type) => type switch
+    {
+        Int8Type => "an Int8 integer",
+        Int16Type => "an Int16 integer",
+        Int32Type => "an Int32 integer",
+        Int64Type => "an Int64 integer",
+        UInt8Type => "a UInt8 integer",
+        UInt16Type => "a UInt16 integer",
+        UInt32Type => "a UInt32 integer",
+        UInt64Type => "a UInt64 integer",
+        HalfFloatType => "a Float16 number",
+        FloatType => "a Float32 number",
+        DoubleType => "a Float64 number",
+        _ => type.Name,
+    };
+
     /// <summary>Nanoseconds in one <paramref name="unit"/>: 1 000 000 000 in a second, 1 in a nanosecond.</summary>
     public static long NanosPerUnit(TimeUnit unit) => unit switch
     {

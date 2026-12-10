@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Data.Building;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files;
 
@@ -88,7 +89,7 @@ internal sealed class DatasetRows<[DynamicallyAccessedMembers(DynamicallyAccesse
     /// <summary>Writes the open batch, then completes the write.</summary>
     public DatasetWriteResult<TFile> Complete()
     {
-        _rows.FlushAsync(false, default).AsTask().GetAwaiter().GetResult();
+        DualMode.Sync(_rows.FlushAsync(false, default));
         return _writing.Complete();
     }
 

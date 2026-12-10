@@ -60,7 +60,7 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
         // other partition columns, then the file path.
         List<Field> fields = [.. fileSchema.FieldsList.Select(f => partitions?.IndexOf(f.Name) is int p and >= 0
             ? PartitionField(p, views: true)
-            : f.IsNullable ? f : new Field(f.Name, f.DataType, nullable: true, f.Metadata))];
+            : DatasetFiles.Nullable(f))];
         for (int p = 0; p < (partitions?.Fields.Length ?? 0); p++)
         {
             if (fileSchema.GetFieldIndex(partitions!.Fields[p].Name) < 0) fields.Add(PartitionField(p, views: true));

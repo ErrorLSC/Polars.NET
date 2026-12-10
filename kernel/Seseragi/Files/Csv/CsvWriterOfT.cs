@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
 using Kaminari.Sazanami.Data.Building;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Csv;
 
@@ -90,7 +91,7 @@ public sealed class CsvWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMem
 
     /// <summary>Adds rows (an array or a <see cref="List{T}"/> is read as a span).</summary>
     /// <inheritdoc cref="WriteRow"/>
-    public void WriteRows(IEnumerable<T> rows) => _rows.WriteRowsAsync(rows, false, default).AsTask().GetAwaiter().GetResult();
+    public void WriteRows(IEnumerable<T> rows) => DualMode.Sync(_rows.WriteRowsAsync(rows, false, default));
 
     /// <inheritdoc cref="WriteRows"/>
     public ValueTask WriteRowsAsync(IEnumerable<T> rows, CancellationToken cancellationToken = default) => _rows.WriteRowsAsync(rows, true, cancellationToken);
@@ -101,7 +102,7 @@ public sealed class CsvWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMem
     /// <summary>Writes the rows so far (the open batch included) to the output (<see cref="CsvWriter.Flush"/>).</summary>
     public void Flush()
     {
-        _rows.FlushAsync(false, default).AsTask().GetAwaiter().GetResult();
+        DualMode.Sync(_rows.FlushAsync(false, default));
         _writer.Flush();
     }
 
@@ -115,7 +116,7 @@ public sealed class CsvWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMem
     /// <summary>Writes the rows not written yet and ends the output (the header alone when there were none).</summary>
     public void Complete()
     {
-        _rows.FlushAsync(false, default).AsTask().GetAwaiter().GetResult();
+        DualMode.Sync(_rows.FlushAsync(false, default));
         _writer.Complete();
     }
 
@@ -136,7 +137,7 @@ public sealed class CsvWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMem
         _disposed = true;
         try
         {
-            if (_writer.IsWritable) _rows.FlushAsync(false, default).AsTask().GetAwaiter().GetResult();
+            if (_writer.IsWritable) DualMode.Sync(_rows.FlushAsync(false, default));
         }
         finally
         {

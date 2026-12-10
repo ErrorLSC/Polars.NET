@@ -133,17 +133,7 @@ internal sealed class IntegerAppender<T>(IArrowType type) : ColumnAppender(Nativ
     private static readonly double MaxExclusive = double.CreateTruncating(T.MaxValue) + 1.0;
 
     // As the CSV and JSON readers name the types in their refusals.
-    private readonly string _label = type switch
-    {
-        Int8Type => "an Int8 integer",
-        Int16Type => "an Int16 integer",
-        Int32Type => "an Int32 integer",
-        Int64Type => "an Int64 integer",
-        UInt8Type => "a UInt8 integer",
-        UInt16Type => "a UInt16 integer",
-        UInt32Type => "a UInt32 integer",
-        _ => "a UInt64 integer",
-    };
+    private readonly string _label = ArrowTypes.ValueLabel(type);
 
     public override void Append(RowBuffer row, in Cell cell, AppendContext context)
     {

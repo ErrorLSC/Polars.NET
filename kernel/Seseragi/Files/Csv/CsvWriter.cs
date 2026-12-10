@@ -4,6 +4,7 @@ using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.Csv.Writing;
 using Kaminari.Seseragi.Files.IO.Writing;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Csv;
 
@@ -216,7 +217,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         }
         catch
         {
-            sink.CloseAsync(false).GetAwaiter().GetResult();
+            DualMode.Sync(sink.CloseAsync(false));
             throw;
         }
     }

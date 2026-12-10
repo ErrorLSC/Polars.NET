@@ -11,6 +11,7 @@ of your own.
 |---|---|
 | Whether two Arrow types hold their values the same way | `ArrowTypes.SameType` |
 | A type as messages show it (`int32`, `decimal128(10, 2)`, `timestamp[us, UTC]`) | `ArrowTypes.Describe` |
+| What a value of a number type must be, as the readers' refusals word it (`an Int32 integer`, `a Float64 number`) | `ArrowTypes.ValueLabel` |
 | The precision and scale of any decimal type | `ArrowTypes.DecimalParameters` |
 | Nanoseconds in a time unit; how many of a unit make a second | `ArrowTypes.NanosPerUnit` / `ArrowTypes.UnitsPerSecond` |
 | The item field of a list of any layout (list, large, view, large view, fixed size) | `ArrowTypes.ListItem` |

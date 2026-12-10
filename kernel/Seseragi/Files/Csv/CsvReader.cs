@@ -79,7 +79,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
 
     /// <summary>Opens a file.</summary>
     public static CsvReader Open(string path, CsvReadOptions? options = null) =>
-        OpenPathAsync(path, options ?? new CsvReadOptions(), useAsync: false, default).GetAwaiter().GetResult();
+        DualMode.Sync(OpenPathAsync(path, options ?? new CsvReadOptions(), useAsync: false, default));
 
     /// <inheritdoc cref="Open(string, CsvReadOptions?)"/>
     public static Task<CsvReader> OpenAsync(string path, CsvReadOptions? options = null, CancellationToken cancellationToken = default) =>
@@ -87,7 +87,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
 
     /// <summary>Opens a stream (read from its position; left open with <see cref="CsvReadOptions.LeaveOpen"/>).</summary>
     public static CsvReader Open(Stream stream, CsvReadOptions? options = null) =>
-        OpenStreamAsync(stream, options ?? new CsvReadOptions(), useAsync: false, default).GetAwaiter().GetResult();
+        DualMode.Sync(OpenStreamAsync(stream, options ?? new CsvReadOptions(), useAsync: false, default));
 
     /// <inheritdoc cref="Open(Stream, CsvReadOptions?)"/>
     public static Task<CsvReader> OpenAsync(Stream stream, CsvReadOptions? options = null, CancellationToken cancellationToken = default) =>
@@ -95,7 +95,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
 
     /// <summary>Opens data read at offsets (an object in a store, memory); the caller keeps it open while reading.</summary>
     public static CsvReader Open(IRandomAccess source, CsvReadOptions? options = null) =>
-        OpenSourceAsync(source, null, options ?? new CsvReadOptions(), mappable: false, useAsync: false, default).GetAwaiter().GetResult();
+        DualMode.Sync(OpenSourceAsync(source, null, options ?? new CsvReadOptions(), mappable: false, useAsync: false, default));
 
     /// <inheritdoc cref="Open(IRandomAccess, CsvReadOptions?)"/>
     public static Task<CsvReader> OpenAsync(IRandomAccess source, CsvReadOptions? options = null, CancellationToken cancellationToken = default) =>
@@ -103,7 +103,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
 
     /// <summary>Opens bytes in memory, read in place: the caller keeps them unchanged while reading.</summary>
     public static CsvReader Open(ReadOnlyMemory<byte> bytes, CsvReadOptions? options = null) =>
-        OpenSourceAsync(new MemoryRandomAccess(bytes), null, options ?? new CsvReadOptions(), mappable: false, useAsync: false, default).GetAwaiter().GetResult();
+        DualMode.Sync(OpenSourceAsync(new MemoryRandomAccess(bytes), null, options ?? new CsvReadOptions(), mappable: false, useAsync: false, default));
 
     /// <summary>
     /// Opens text (a string): it is encoded to UTF-8 once (long text in pieces side by side, on the threads the options
@@ -117,7 +117,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
         var source = new MemoryRandomAccess(buffer.Memory[..length]);
         // The text is UTF-8 now, whatever encoding the options name.
         CsvReadOptions utf8 = options with { Encoding = null, InvalidText = CsvInvalidText.Error };
-        return OpenSourceAsync(source, buffer, utf8, mappable: false, useAsync: false, default).GetAwaiter().GetResult();
+        return DualMode.Sync(OpenSourceAsync(source, buffer, utf8, mappable: false, useAsync: false, default));
     }
 
     private static ValueTask<CsvReader> OpenPathAsync(string path, CsvReadOptions options, bool useAsync, CancellationToken ct)
@@ -853,7 +853,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
             batch = unit.Batches[_batch]!;
             unit.Batches[_batch++] = null;
             if (reader._settings.Indexed is not null) RowNumbers.Shift(batch.Column(0), Records + firstRow);
-            if (Rows + batch.Length > Max) batch = RowFilter.First(batch, (int)(Max - Rows));
+            if (Rows + batch.Length > Max) batch = ArrowBatches.Head(batch, (int)(Max - Rows));
             Rows += batch.Length;
             return true;
         }

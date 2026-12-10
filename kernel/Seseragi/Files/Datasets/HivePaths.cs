@@ -5,6 +5,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Text;
+using Kaminari.Sazanami.Arrow.Compute;
 
 namespace Kaminari.Seseragi.Files;
 
@@ -71,7 +72,7 @@ internal static class HivePaths
         if (array.IsNull(row)) return null;
         return array switch
         {
-            DictionaryArray d => Render(d.Dictionary, Index(d.Indices, row)),
+            DictionaryArray d => Render(d.Dictionary, ArrowDictionaries.Index(d, row)),
             BooleanArray b => b.GetValue(row)!.Value ? "true" : "false",
             Int8Array a => Integer(a.GetValue(row)!.Value),
             Int16Array a => Integer(a.GetValue(row)!.Value),
@@ -96,19 +97,6 @@ internal static class HivePaths
             _ => throw new NotSupportedException($"Values of {array.Data.DataType.Name} cannot be partition keys."),
         };
     }
-
-    private static int Index(IArrowArray indices, int row) => indices switch
-    {
-        Int8Array a => a.GetValue(row)!.Value,
-        Int16Array a => a.GetValue(row)!.Value,
-        Int32Array a => a.GetValue(row)!.Value,
-        Int64Array a => checked((int)a.GetValue(row)!.Value),
-        UInt8Array a => a.GetValue(row)!.Value,
-        UInt16Array a => a.GetValue(row)!.Value,
-        UInt32Array a => checked((int)a.GetValue(row)!.Value),
-        UInt64Array a => checked((int)a.GetValue(row)!.Value),
-        _ => throw new NotSupportedException($"Dictionary indices of {indices.Data.DataType.Name}."),
-    };
 
     private static string Integer<T>(T value) where T : IFormattable => value.ToString(null, CultureInfo.InvariantCulture);
 

@@ -170,7 +170,7 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
     internal JsonDataset Typed(Schema rows)
     {
         HashSet<string> partitions = new(Partitions?.Fields.Select(f => f.Name) ?? [], StringComparer.OrdinalIgnoreCase);
-        var schema = new Schema([.. rows.FieldsList.Where(f => !partitions.Contains(f.Name)).Select(Nullable)], null);
+        var schema = new Schema([.. rows.FieldsList.Where(f => !partitions.Contains(f.Name)).Select(DatasetFiles.Nullable)], null);
         return new JsonDataset(Store, Options, [.. Files], Versions, schema, inferred: false, Partitions);
     }
 
@@ -224,7 +224,7 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
         Schema schema;
         bool inferred = options.Schema is null;
         var versions = new FileVersions(files.Length);
-        if (options.Schema is { } declared) schema = new Schema([.. declared.FieldsList.Select(Nullable)], declared.Metadata);
+        if (options.Schema is { } declared) schema = DatasetFiles.Nullable(declared);
         else
         {
             using JsonShape root = options.SchemaMode == DatasetSchemaMode.UnionByName
@@ -238,9 +238,6 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
         Partitions? partitions = DatasetFiles.PartitionsOf(files, options, hiveStart, schema);
         return new JsonDataset(store, options, files, versions, schema, inferred, partitions);
     }
-
-    // A dataset's columns are nullable (a file's record may lack any field).
-    private static Field Nullable(Field field) => field.IsNullable ? field : new Field(field.Name, field.DataType, nullable: true, field.Metadata);
 
     // The first records of the first file that holds any (a document of no element, or a file of no line, is passed over).
     private static async ValueTask<JsonShape> FirstAsync(IFileStore store, JsonDatasetOptions options, JsonDatasetFile[] files, FileVersions versions, bool useAsync,

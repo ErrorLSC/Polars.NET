@@ -871,7 +871,7 @@ internal sealed class RowWriter<TCell>
         bool full;
         try
         {
-            full = AppendHoldingAsync(cells, start, count, useAsync: false).GetAwaiter().GetResult();
+            full = DualMode.Sync(AppendHoldingAsync(cells, start, count, useAsync: false));
         }
         catch (Exception e)
         {

@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.IO.Pipelines;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.IO;
 
@@ -60,7 +61,7 @@ internal sealed class BufferWriterStream(IBufferWriter<byte> output) : Stream
     {
         if (_pipe is null) return;
         _unflushed = 0;
-        PipeFlush.FlushAsync(_pipe, useAsync: false, default).GetAwaiter().GetResult();
+        DualMode.Sync(PipeFlush.FlushAsync(_pipe, useAsync: false, default));
     }
 
     public override async Task FlushAsync(CancellationToken cancellationToken)

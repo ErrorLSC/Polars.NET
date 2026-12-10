@@ -718,7 +718,7 @@ internal sealed class DatasetShape
                             root = ConstantArrays.String(_pathOf(index), length, _views); // the file path column
                             constants.Add(root);
                         }
-                        arguments[a] = Descend(root, column.Path);
+                        arguments[a] = ArrowProjection.Below(root, column.Path.AsSpan(1));
                     }
                     try
                     {
@@ -733,7 +733,7 @@ internal sealed class DatasetShape
                 if (exclusion is not null)
                 {
                     // The file's rows left out by key, over the converted keys.
-                    IArrowArray[] keys = [.. exclusion.Keys.Select(k => Descend(filterArrays[System.Array.IndexOf(AfterRoots, k[0])], k))];
+                    IArrowArray[] keys = [.. exclusion.Keys.Select(k => ArrowProjection.Below(filterArrays[System.Array.IndexOf(AfterRoots, k[0])], k.AsSpan(1)))];
                     exclusion.Exclude(keys, length, mask);
                     kept = Masks.Count(mask);
                 }
@@ -960,18 +960,6 @@ internal sealed class DatasetShape
             return source;
         }
         return plan.Conversion.Convert(source);
-    }
-
-    /// <summary>The struct field a filter column names below its top-level column.</summary>
-    private static IArrowArray Descend(IArrowArray column, string[] path)
-    {
-        IArrowArray current = column;
-        for (int i = 1; i < path.Length; i++)
-        {
-            var parent = (StructArray)current;
-            current = parent.Fields[((StructType)parent.Data.DataType).GetFieldIndex(path[i])];
-        }
-        return current;
     }
 
     // ---- filters --------------------------------------------------------------------------------------------------

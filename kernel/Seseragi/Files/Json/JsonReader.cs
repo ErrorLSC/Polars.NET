@@ -55,7 +55,7 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
 
     /// <summary>Opens a file.</summary>
     public static JsonReader Open(string path, JsonReadOptions? options = null) =>
-        OpenPathAsync(path, options ?? new JsonReadOptions(), useAsync: false, default).GetAwaiter().GetResult();
+        DualMode.Sync(OpenPathAsync(path, options ?? new JsonReadOptions(), useAsync: false, default));
 
     /// <inheritdoc cref="Open(string, JsonReadOptions?)"/>
     public static Task<JsonReader> OpenAsync(string path, JsonReadOptions? options = null, CancellationToken cancellationToken = default) =>
@@ -63,7 +63,7 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
 
     /// <summary>Opens a stream (read from its position; left open with <see cref="JsonReadOptions.LeaveOpen"/>).</summary>
     public static JsonReader Open(Stream stream, JsonReadOptions? options = null) =>
-        OpenStreamAsync(stream, options ?? new JsonReadOptions(), useAsync: false, default).GetAwaiter().GetResult();
+        DualMode.Sync(OpenStreamAsync(stream, options ?? new JsonReadOptions(), useAsync: false, default));
 
     /// <inheritdoc cref="Open(Stream, JsonReadOptions?)"/>
     public static Task<JsonReader> OpenAsync(Stream stream, JsonReadOptions? options = null, CancellationToken cancellationToken = default) =>
@@ -71,7 +71,7 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
 
     /// <summary>Opens data read at offsets (an object in a store, memory); the caller keeps it open while reading.</summary>
     public static JsonReader Open(IRandomAccess source, JsonReadOptions? options = null) =>
-        OpenSourceAsync(source, null, options ?? new JsonReadOptions(), mappable: false, useAsync: false, default).GetAwaiter().GetResult();
+        DualMode.Sync(OpenSourceAsync(source, null, options ?? new JsonReadOptions(), mappable: false, useAsync: false, default));
 
     /// <inheritdoc cref="Open(IRandomAccess, JsonReadOptions?)"/>
     public static Task<JsonReader> OpenAsync(IRandomAccess source, JsonReadOptions? options = null, CancellationToken cancellationToken = default) =>
@@ -79,7 +79,7 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
 
     /// <summary>Opens bytes in memory (UTF-8), read in place: the caller keeps them unchanged while reading.</summary>
     public static JsonReader Open(ReadOnlyMemory<byte> bytes, JsonReadOptions? options = null) =>
-        OpenSourceAsync(new MemoryRandomAccess(bytes), null, options ?? new JsonReadOptions(), mappable: false, useAsync: false, default).GetAwaiter().GetResult();
+        DualMode.Sync(OpenSourceAsync(new MemoryRandomAccess(bytes), null, options ?? new JsonReadOptions(), mappable: false, useAsync: false, default));
 
     /// <summary>
     /// Opens JSON text (a string): it is encoded to UTF-8 once (long text in pieces side by side, on the threads the
@@ -92,7 +92,7 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
             throw new JsonFormatException($"The text holds an unpaired surrogate at character {invalid}.");
         // The reader owns the bytes from here (released with it, or when opening fails).
         var source = new MemoryRandomAccess(buffer.Memory[..length]);
-        return OpenSourceAsync(source, buffer, options, mappable: false, useAsync: false, default).GetAwaiter().GetResult();
+        return DualMode.Sync(OpenSourceAsync(source, buffer, options, mappable: false, useAsync: false, default));
     }
 
     /// <summary>Reads the records of the file at <paramref name="path"/> as rows of <typeparamref name="T"/> (see <see cref="JsonReader{T}"/>).</summary>
@@ -394,7 +394,7 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
                     unit.Batches[k] = null;
                     if (_settings.Indexed is not null) RowNumbers.Shift(batch.Column(0), records);
                     // Filtered rows are counted as they are delivered: the last batch is cut to the limit.
-                    if (rows + batch.Length > max) batch = RowFilter.First(batch, (int)(max - rows));
+                    if (rows + batch.Length > max) batch = ArrowBatches.Head(batch, (int)(max - rows));
                     rows += batch.Length;
                     yield return batch;
                 }

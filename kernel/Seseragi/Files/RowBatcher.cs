@@ -54,7 +54,7 @@ internal sealed class RowBatcher<[DynamicallyAccessedMembers(DynamicallyAccessed
     public void WriteRow(T row)
     {
         Append(row);
-        if (_rows.Count == batchRows) FlushAsync(false, default).AsTask().GetAwaiter().GetResult();
+        if (_rows.Count == batchRows) DualMode.Sync(FlushAsync(false, default));
     }
 
     /// <summary>Adds rows (an array or a <see cref="List{T}"/> is read as a span).</summary>

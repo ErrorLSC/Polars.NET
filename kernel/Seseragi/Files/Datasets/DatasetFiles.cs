@@ -180,8 +180,10 @@ internal static class DatasetFiles
         + "(CaseInsensitiveNames): rename one of them, or read the files with exact names.";
 
     /// <summary>A file's columns as a dataset's: every one nullable (the dataset's files may declare them differently).</summary>
-    internal static Schema Nullable(Schema schema) =>
-        new([.. schema.FieldsList.Select(f => f.IsNullable ? f : new Field(f.Name, f.DataType, nullable: true, f.Metadata))], schema.Metadata);
+    internal static Schema Nullable(Schema schema) => new([.. schema.FieldsList.Select(Nullable)], schema.Metadata);
+
+    /// <summary>A column as a dataset's: nullable (a file may lack it, or declare it otherwise).</summary>
+    internal static Field Nullable(Field field) => field.IsNullable ? field : new Field(field.Name, field.DataType, nullable: true, field.Metadata);
 
     /// <summary>
     /// Refuses columns sharing a name (a dataset's columns have names of their own), naming the file they come from and

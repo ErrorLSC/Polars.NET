@@ -81,7 +81,7 @@ internal sealed class RowFilter
             mask = new ulong[Masks.Words(length)];
             try
             {
-                IArrowArray[] arguments = [.. _arguments.Select(a => Argument(batch.Column(a.Column), a.Fields))];
+                IArrowArray[] arguments = [.. _arguments.Select(a => ArrowProjection.Below(batch.Column(a.Column), a.Fields))];
                 count = Program.Evaluate(arguments, length, mask);
             }
             catch
@@ -113,7 +113,7 @@ internal sealed class RowFilter
             var mask = new ulong[Masks.Words(length)];
             try
             {
-                IArrowArray[] arguments = [.. _arguments.Select(a => Argument(batch.Column(a.Column), a.Fields))];
+                IArrowArray[] arguments = [.. _arguments.Select(a => ArrowProjection.Below(batch.Column(a.Column), a.Fields))];
                 Program.Evaluate(arguments, length, mask);
             }
             catch
@@ -138,13 +138,6 @@ internal sealed class RowFilter
     /// </summary>
     public static RecordBatch Keep(RecordBatch batch, ulong[] rows, int count) => count == batch.Length ? batch : Take(batch, rows, count, null);
 
-    /// <summary>The first <paramref name="rows"/> rows of <paramref name="batch"/> (of the selected columns, disposed here).</summary>
-    public static RecordBatch First(RecordBatch batch, int rows)
-    {
-        ulong[] mask = new ulong[Masks.Words(batch.Length)];
-        Masks.SetRange(mask, 0, rows);
-        return Take(batch, mask, rows, null);
-    }
 
     // The selected columns of a batch keeping all its rows: the others are freed.
     private RecordBatch Select(RecordBatch batch)
@@ -181,17 +174,5 @@ internal sealed class RowFilter
         {
             batch.Dispose();
         }
-    }
-
-    // A struct field of a column, down the field names.
-    private static IArrowArray Argument(IArrowArray column, string[] fields)
-    {
-        IArrowArray current = column;
-        foreach (string name in fields)
-        {
-            var parent = (StructArray)current;
-            current = parent.Fields[((Apache.Arrow.Types.StructType)parent.Data.DataType).GetFieldIndex(name)];
-        }
-        return current;
     }
 }

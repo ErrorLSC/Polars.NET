@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.IO.Pipelines;
 using System.Text.Unicode;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Compression;
 
 namespace Kaminari.Seseragi.Files.IO.Writing;
 
@@ -234,7 +235,7 @@ internal sealed class EncodedPiece(NativeBufferWriter? bytes, Exception? error, 
                 {
                     using var buffer = new NativeByteBuffer(Math.Max(64, raw.WrittenCount / 4), pooled: true);
                     var stream = new NativeByteBufferStream(buffer);
-                    using (var gzip = new GZipStream(stream, GzipLevel(level), leaveOpen: true)) gzip.Write(raw.WrittenSpan);
+                    using (var gzip = new GZipStream(stream, GzipBlock.Level(level ?? -1), leaveOpen: true)) gzip.Write(raw.WrittenSpan);
                     ReadOnlySpan<byte> member = buffer.Span[..(int)stream.Length];
                     member.CopyTo(packed.GetSpan(member.Length));
                     packed.Advance(member.Length);
@@ -249,16 +250,6 @@ internal sealed class EncodedPiece(NativeBufferWriter? bytes, Exception? error, 
         }
         finally { raw.Dispose(); }
     }
-
-    // gzip's levels 0–9 as .NET's (whose library version has no numeric levels): store, fastest, default, smallest.
-    private static CompressionLevel GzipLevel(int? level) => level switch
-    {
-        null => CompressionLevel.Optimal,
-        0 => CompressionLevel.NoCompression,
-        <= 3 => CompressionLevel.Fastest,
-        <= 6 => CompressionLevel.Optimal,
-        _ => CompressionLevel.SmallestSize,
-    };
 }
 
 /// <summary>The compression of the pieces a writer writes: each a gzip member or Zstandard frame of its own.</summary>

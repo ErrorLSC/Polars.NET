@@ -113,17 +113,17 @@ internal abstract class JsonColumn(NativeColumnBuilder builder, string path, Jso
     {
         NullType => new NullColumn(builder, path, c),
         BooleanType => new BooleanColumn(builder, path, c),
-        Int8Type => new IntegerColumn<sbyte>(builder, path, c, "an Int8 integer"),
-        Int16Type => new IntegerColumn<short>(builder, path, c, "an Int16 integer"),
-        Int32Type => new IntegerColumn<int>(builder, path, c, "an Int32 integer"),
-        Int64Type => new IntegerColumn<long>(builder, path, c, "an Int64 integer"),
-        UInt8Type => new IntegerColumn<byte>(builder, path, c, "a UInt8 integer"),
-        UInt16Type => new IntegerColumn<ushort>(builder, path, c, "a UInt16 integer"),
-        UInt32Type => new IntegerColumn<uint>(builder, path, c, "a UInt32 integer"),
+        Int8Type => new IntegerColumn<sbyte>(builder, path, c),
+        Int16Type => new IntegerColumn<short>(builder, path, c),
+        Int32Type => new IntegerColumn<int>(builder, path, c),
+        Int64Type => new IntegerColumn<long>(builder, path, c),
+        UInt8Type => new IntegerColumn<byte>(builder, path, c),
+        UInt16Type => new IntegerColumn<ushort>(builder, path, c),
+        UInt32Type => new IntegerColumn<uint>(builder, path, c),
         UInt64Type => new UInt64Column(builder, path, c),
-        HalfFloatType => new FloatColumn<Half>(builder, path, c, "a Float16 number"),
-        FloatType => new FloatColumn<float>(builder, path, c, "a Float32 number"),
-        DoubleType => new FloatColumn<double>(builder, path, c, "a Float64 number"),
+        HalfFloatType => new FloatColumn<Half>(builder, path, c),
+        FloatType => new FloatColumn<float>(builder, path, c),
+        DoubleType => new FloatColumn<double>(builder, path, c),
         Decimal128Type when WideIntegers.KindOf(field) is { } kind => new WideIntegerColumn(builder, path, c, kind == WideIntegers.Unsigned),
         Decimal128Type d => new DecimalColumn(d, builder, path, c),
         StringType or LargeStringType or StringViewType when field.Metadata?.TryGetValue(EnumKey, out string? members) == true
@@ -221,7 +221,7 @@ internal sealed class BooleanColumn(NativeColumnBuilder b, string path, JsonColu
 }
 
 /// <summary>Integers up to 64 bits (signed, or unsigned below 2^63): whole numbers in range only, never fractions or exponents.</summary>
-internal sealed class IntegerColumn<T>(NativeColumnBuilder b, string path, JsonColumnContext context, string type) : JsonColumn(b, path, context)
+internal sealed class IntegerColumn<T>(NativeColumnBuilder b, string path, JsonColumnContext context) : JsonColumn(b, path, context)
     where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T>
 {
     private static readonly long Min = long.CreateSaturating(T.MinValue), Max = long.CreateSaturating(T.MaxValue);
@@ -232,7 +232,7 @@ internal sealed class IntegerColumn<T>(NativeColumnBuilder b, string path, JsonC
         if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt64(out long v) && v >= Min && v <= Max)
             _b.Append(T.CreateTruncating(v));
         else if (reader.TokenType == JsonTokenType.Null) _b.AppendNull();
-        else Mismatch(ref reader, type, reader.TokenType == JsonTokenType.Number ? "out of range, or not a whole number" : null);
+        else Mismatch(ref reader, ArrowTypes.ValueLabel(_b.Type), reader.TokenType == JsonTokenType.Number ? "out of range, or not a whole number" : null);
     }
 }
 
@@ -283,7 +283,7 @@ internal sealed class WideIntegerColumn(NativeColumnBuilder b, string path, Json
 }
 
 /// <summary>Floating-point numbers (finite; rounded to the type as any decimal text is).</summary>
-internal sealed class FloatColumn<T>(NativeColumnBuilder b, string path, JsonColumnContext context, string type) : JsonColumn(b, path, context)
+internal sealed class FloatColumn<T>(NativeColumnBuilder b, string path, JsonColumnContext context) : JsonColumn(b, path, context)
     where T : unmanaged, IFloatingPoint<T>
 {
     private readonly NativeFixedWidthBuilder<T> _b = (NativeFixedWidthBuilder<T>)b;
@@ -293,7 +293,7 @@ internal sealed class FloatColumn<T>(NativeColumnBuilder b, string path, JsonCol
         if (reader.TokenType == JsonTokenType.Number && reader.TryGetDouble(out double v) && T.CreateSaturating(v) is var value && T.IsFinite(value))
             _b.Append(value);
         else if (reader.TokenType == JsonTokenType.Null) _b.AppendNull();
-        else Mismatch(ref reader, type, reader.TokenType == JsonTokenType.Number ? "out of range" : null);
+        else Mismatch(ref reader, ArrowTypes.ValueLabel(_b.Type), reader.TokenType == JsonTokenType.Number ? "out of range" : null);
     }
 }
 

@@ -180,7 +180,7 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
         HashSet<string> partitions = new(Partitions?.Fields.Select(f => f.Name) ?? [], StringComparer.OrdinalIgnoreCase);
         // Members the dataset fills itself (the file path, the file row index) are not the files' columns either.
         var schema = new Schema([.. rows.FieldsList.Where(f => !partitions.Contains(f.Name) && f.Name != Options.FilePathColumn && f.Name != Options.FileRowIndexColumn)
-            .Select(f => f.IsNullable ? f : new Field(f.Name, f.DataType, nullable: true, f.Metadata))], null);
+            .Select(DatasetFiles.Nullable)], null);
         CsvDatasetOptions options = Options with
         {
             IgnoreExtraColumns = true,
@@ -224,7 +224,7 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
         Schema schema;
         int inferredFrom = 0;
         if (options.Schema is { } declared)
-            schema = new Schema([.. declared.FieldsList.Select(f => f.IsNullable ? f : new Field(f.Name, f.DataType, nullable: true, f.Metadata))], declared.Metadata);
+            schema = DatasetFiles.Nullable(declared);
         else
         {
             int count = options.SchemaMode == DatasetSchemaMode.UnionByName ? files.Length : Math.Min(files.Length, options.InferSchemaFiles);

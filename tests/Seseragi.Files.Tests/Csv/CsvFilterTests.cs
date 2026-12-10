@@ -393,7 +393,7 @@ public partial class CsvFilterTests
                     }
                     RecordBatch? kept = rowFilter.Apply(batch);
                     if (kept is null) continue;
-                    if (count + kept.Length > rows) kept = RowFilter.First(kept, (int)(rows - count));
+                    if (count + kept.Length > rows) kept = Kaminari.Sazanami.Arrow.Compute.ArrowBatches.Head(kept, (int)(rows - count));
                     count += kept.Length;
                     if (dropIndex)
                     {

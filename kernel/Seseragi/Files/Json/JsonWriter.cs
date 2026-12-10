@@ -4,6 +4,7 @@ using Apache.Arrow;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Files.IO.Writing;
 using Kaminari.Seseragi.Files.Json.Writing;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Json;
 
@@ -86,7 +87,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
         }
         catch
         {
-            sink.CloseAsync(false).GetAwaiter().GetResult();
+            DualMode.Sync(sink.CloseAsync(false));
             throw;
         }
     }

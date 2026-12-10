@@ -273,14 +273,14 @@ internal abstract class CsvColumn(NativeColumnBuilder builder, string name, CsvV
         return field.DataType switch
         {
             BooleanType => new BooleanColumn(builder, name, rules),
-            Int8Type => new IntegerColumn<sbyte>(builder, name, rules, "an Int8 integer"),
-            Int16Type => new IntegerColumn<short>(builder, name, rules, "an Int16 integer"),
-            Int32Type => new IntegerColumn<int>(builder, name, rules, "an Int32 integer"),
-            Int64Type => new IntegerColumn<long>(builder, name, rules, "an Int64 integer"),
-            UInt8Type => new IntegerColumn<byte>(builder, name, rules, "a UInt8 integer"),
-            UInt16Type => new IntegerColumn<ushort>(builder, name, rules, "a UInt16 integer"),
-            UInt32Type => new IntegerColumn<uint>(builder, name, rules, "a UInt32 integer"),
-            UInt64Type => new IntegerColumn<ulong>(builder, name, rules, "a UInt64 integer"),
+            Int8Type => new IntegerColumn<sbyte>(builder, name, rules),
+            Int16Type => new IntegerColumn<short>(builder, name, rules),
+            Int32Type => new IntegerColumn<int>(builder, name, rules),
+            Int64Type => new IntegerColumn<long>(builder, name, rules),
+            UInt8Type => new IntegerColumn<byte>(builder, name, rules),
+            UInt16Type => new IntegerColumn<ushort>(builder, name, rules),
+            UInt32Type => new IntegerColumn<uint>(builder, name, rules),
+            UInt64Type => new IntegerColumn<ulong>(builder, name, rules),
             Decimal128Type when WideIntegers.KindOf(field) is { } kind => new WideIntegerColumn(builder, name, rules, kind == WideIntegers.Unsigned),
             Decimal128Type d => new DecimalColumn(builder, name, rules, d),
             DoubleType => new DoubleColumn(builder, name, rules),
@@ -327,7 +327,7 @@ internal sealed class BooleanColumn(NativeColumnBuilder b, string name, CsvValue
 }
 
 /// <summary>Integers of up to 64 bits: optional leading spaces, a sign ('-' for signed types only), decimal digits.</summary>
-internal sealed class IntegerColumn<T>(NativeColumnBuilder b, string name, CsvValueRules rules, string kind) : CsvColumn(b, name, rules)
+internal sealed class IntegerColumn<T>(NativeColumnBuilder b, string name, CsvValueRules rules) : CsvColumn(b, name, rules)
     where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T>
 {
     private readonly NativeFixedWidthBuilder<T> _b = (NativeFixedWidthBuilder<T>)b;
@@ -352,7 +352,7 @@ internal sealed class IntegerColumn<T>(NativeColumnBuilder b, string name, CsvVa
             }
             ReadOnlySpan<byte> trimmed = TrimStart(text);
             if (Number(trimmed, stack, out ReadOnlySpan<byte> number) && Parse(number, unit, out T value)) _b.Append(value);
-            else if (!Refuse(text, $"{{value}} is not {kind}{Why(number)}", out error)) return r;
+            else if (!Refuse(text, $"{{value}} is not {ArrowTypes.ValueLabel(_b.Type)}{Why(number)}", out error)) return r;
         }
         return -1;
     }
