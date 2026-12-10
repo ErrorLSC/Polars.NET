@@ -462,12 +462,11 @@ public class ArrowOrderTests
     }
 
     [Fact]
-    public void SegmentsCheckedSideBySideFindTheFirstBreak()
+    public void BreaksAroundChunkEdgesAreFound()
     {
-        // 300 000 rows in segments: breaks at a segment's first row, its last, inside, several at once.
+        // 300 000 rows in chunks: breaks at a chunk's first row, its last, inside, several at once.
         Assert.Equal(4096, ArrowOrder.SegmentRows);
         const int n = 300_000;
-        var random = new Random(11);
         foreach (int[] breaks in (int[][])[[], [4096], [4095], [4097], [16_384], [65_537, 200_000], [299_999], [5, 250_000], [196_608], [32_768, 4_099]])
         {
             long[] a = [.. Enumerable.Range(0, n).Select(i => (long)(i / 3))];
@@ -480,13 +479,10 @@ public class ArrowOrderTests
             int serial = ArrowOrder.FirstOutOfOrder(keys, order, 0, n, out int serialKey);
             int expected = breaks.Where(at => at % 3 != 0).DefaultIfEmpty(-1).Min();
             Assert.Equal(expected, serial);
-            foreach (int threads in (int[])[2, 4, 8])
-            {
-                int start = random.Next(2) == 0 ? 0 : 1;
-                int parallel = ArrowOrder.FirstOutOfOrder(keys, order, start, n - start, new WorkBudget(threads), out int key);
-                Assert.Equal(serial, parallel);
-                Assert.Equal(serialKey, key);
-            }
+            Assert.Equal(expected < 0 ? -1 : 1, serialKey);
+            int shifted = ArrowOrder.FirstOutOfOrder(keys, order, 1, n - 1, out int shiftedKey); // chunks a row later
+            Assert.Equal(expected, shifted); // no break at row 1
+            Assert.Equal(serialKey, shiftedKey);
         }
     }
 

@@ -21,7 +21,7 @@ internal sealed class FooterBuilder : IDisposable
     private readonly NativeBufferWriter _offsetIndexes = new(1 << 12);
     private readonly NativeArray<Chunk> _chunks = new();
     private readonly NativeArray<Group> _groups = new();
-    private int _chunkCount, _groupCount;
+    private int _chunkCount;
     private List<ChunkCrypto>? _crypto; // an encrypted file: how each chunk is encrypted
 
     /// <summary>
@@ -33,7 +33,7 @@ internal sealed class FooterBuilder : IDisposable
         short StrippedHeadLast, short StrippedTailLast);
 
     /// <summary>The row groups closed so far (the ordinal of the one being laid out).</summary>
-    public int GroupCount => _groupCount;
+    public int GroupCount { get; private set; }
 
     /// <summary>Keeps how each chunk is encrypted from now on (before the first chunk).</summary>
     public void EnableEncryption() => _crypto = [];
@@ -134,8 +134,8 @@ internal sealed class FooterBuilder : IDisposable
     /// <summary>Closes the row group whose chunks were added since the last one.</summary>
     public void AddGroup(long totalByteSize, long rows, long fileOffset, long totalCompressedSize)
     {
-        _groups.Grow(_groupCount + 1, _groupCount);
-        _groups[_groupCount++] = new Group { TotalByteSize = totalByteSize, NumRows = rows, FileOffset = fileOffset, TotalCompressedSize = totalCompressedSize };
+        _groups.Grow(GroupCount + 1, GroupCount);
+        _groups[GroupCount++] = new Group { TotalByteSize = totalByteSize, NumRows = rows, FileOffset = fileOffset, TotalCompressedSize = totalCompressedSize };
     }
 
     /// <summary>Places chunk <paramref name="chunk"/>'s Bloom filter (its header and bitset) in the file.</summary>
@@ -180,9 +180,9 @@ internal sealed class FooterBuilder : IDisposable
         w.BeginListField(2, ThriftType.Struct, schema.Length);
         foreach (SchemaElement e in schema) e.Write(w);
         w.I64Field(3, rows);
-        w.BeginListField(4, ThriftType.Struct, _groupCount);
+        w.BeginListField(4, ThriftType.Struct, GroupCount);
         ReadOnlySpan<byte> metadata = _metadata.WrittenSpan;
-        for (int g = 0; g < _groupCount; g++)
+        for (int g = 0; g < GroupCount; g++)
         {
             Group group = _groups[g];
             w.BeginStruct();
@@ -298,7 +298,7 @@ internal sealed class FooterBuilder : IDisposable
         _offsetIndexes.Dispose();
         _chunks.Dispose();
         _groups.Dispose();
-        _chunkCount = _groupCount = 0;
+        _chunkCount = GroupCount = 0;
         _crypto = null;
     }
 }

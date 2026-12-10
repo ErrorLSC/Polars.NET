@@ -8,7 +8,9 @@ using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Geo;
-using Kaminari.Sazanami.Variants;
+using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Seseragi.Files.Parquet.Writing;
 
@@ -19,7 +21,7 @@ internal static class ArrowValues
     public static int NullCount(IArrowArray a) => a is DictionaryArray { Dictionary.NullCount: > 0 } ? int.MaxValue : a.NullCount;
 
     /// <summary>Whether row <paramref name="i"/> is null (in a dictionary column: its index, or the value it points to).</summary>
-    public static bool IsNull(IArrowArray a, int i) => a.IsNull(i) || (a is DictionaryArray d && d.Dictionary.IsNull(Index(d, i)));
+    public static bool IsNull(IArrowArray a, int i) => a.IsNull(i) || (a is DictionaryArray d && d.Dictionary.IsNull(ArrowDictionaries.Index(d, i)));
 
     /// <summary>The values buffer of a fixed-width array, from its first row.</summary>
     public static ReadOnlySpan<T> Values<T>(IArrowArray a) where T : unmanaged =>
@@ -27,19 +29,6 @@ internal static class ArrowValues
 
     /// <summary>The fixed-width bytes of row <paramref name="i"/>.</summary>
     public static ReadOnlySpan<byte> Raw(IArrowArray a, int i, int width) => a.Data.Buffers[1].Span.Slice((a.Data.Offset + i) * width, width);
-
-    public static int Index(DictionaryArray d, int i) => d.Indices.Data.DataType.TypeId switch
-    {
-        ArrowTypeId.Int8 => Values<sbyte>(d.Indices)[i],
-        ArrowTypeId.UInt8 => Values<byte>(d.Indices)[i],
-        ArrowTypeId.Int16 => Values<short>(d.Indices)[i],
-        ArrowTypeId.UInt16 => Values<ushort>(d.Indices)[i],
-        ArrowTypeId.Int32 => Values<int>(d.Indices)[i],
-        ArrowTypeId.UInt32 => checked((int)Values<uint>(d.Indices)[i]),
-        ArrowTypeId.Int64 => checked((int)Values<long>(d.Indices)[i]),
-        ArrowTypeId.UInt64 => checked((int)Values<ulong>(d.Indices)[i]),
-        _ => throw new NotSupportedException($"Dictionary indices of type {d.Indices.Data.DataType.Name} are not supported."),
-    };
 }
 
 /// <summary>INT96: nanoseconds of the day and the Julian day, little-endian.</summary>
@@ -265,21 +254,22 @@ internal static class WriteSchema
             TypeLength = length, Scale = scale, Precision = precision, FieldId = id,
         };
 
-        // Values taken as they are (Copy) are read straight from the array when it is not a dictionary.
+        // Values taken as they are (Copy) are read straight from the array when it is not a dictionary (a dictionary's
+        // values are converted by the column writer, once per dictionary).
         LeafPlan Int32(FixedSource<int> source, SchemaElement element, bool unsigned = false, bool legacy = true)
         {
             bool direct = !dictionary && source == Copy<int>;
             return unsigned
-                ? new(element, s => new FixedColumnWriter<int, UnsignedOrder32>(s, maxDef, maxRep, Fixed(source, dictionary), default, direct))
-                : new(element, s => new FixedColumnWriter<int, SignedOrder<int>>(s, maxDef, maxRep, Fixed(source, dictionary), new SignedOrder<int>(legacy), direct));
+                ? new(element, s => new FixedColumnWriter<int, UnsignedOrder32>(s, maxDef, maxRep, source, default, direct))
+                : new(element, s => new FixedColumnWriter<int, SignedOrder<int>>(s, maxDef, maxRep, source, new SignedOrder<int>(legacy), direct));
         }
 
         LeafPlan Int64(FixedSource<long> source, SchemaElement element, bool unsigned = false, bool legacy = true)
         {
             bool direct = !dictionary && source == Copy<long>;
             return unsigned
-                ? new(element, s => new FixedColumnWriter<long, UnsignedOrder64>(s, maxDef, maxRep, Fixed(source, dictionary), default, direct))
-                : new(element, s => new FixedColumnWriter<long, SignedOrder<long>>(s, maxDef, maxRep, Fixed(source, dictionary), new SignedOrder<long>(legacy), direct));
+                ? new(element, s => new FixedColumnWriter<long, UnsignedOrder64>(s, maxDef, maxRep, source, default, direct))
+                : new(element, s => new FixedColumnWriter<long, SignedOrder<long>>(s, maxDef, maxRep, source, new SignedOrder<long>(legacy), direct));
         }
 
         LeafPlan Bytes(BytesSource source, SchemaElement element, int length, BytesOrder order, bool utf8 = false, bool direct = false) =>
@@ -297,17 +287,17 @@ internal static class WriteSchema
             UInt32Type => Int32(Copy<int>, Element(ParquetType.Int32, Integer(32, false), ConvertedType.UInt32), unsigned: true),
             Int64Type => Int64(Copy<long>, Element(ParquetType.Int64)),
             UInt64Type => Int64(Copy<long>, Element(ParquetType.Int64, Integer(64, false), ConvertedType.UInt64), unsigned: true),
-            FloatType => new(Element(ParquetType.Float), s => new FixedColumnWriter<float, FloatOrder>(s, maxDef, maxRep, Fixed<float>(Copy<float>, dictionary), default, !dictionary)),
-            DoubleType => new(Element(ParquetType.Double), s => new FixedColumnWriter<double, DoubleOrder>(s, maxDef, maxRep, Fixed<double>(Copy<double>, dictionary), default, !dictionary)),
+            FloatType => new(Element(ParquetType.Float), s => new FixedColumnWriter<float, FloatOrder>(s, maxDef, maxRep, Copy<float>, default, !dictionary)),
+            DoubleType => new(Element(ParquetType.Double), s => new FixedColumnWriter<double, DoubleOrder>(s, maxDef, maxRep, Copy<double>, default, !dictionary)),
             HalfFloatType => Bytes(static (a, i, _) => ArrowValues.Raw(a, i, 2), Element(ParquetType.FixedLenByteArray, new LogicalType(LogicalTypeKind.Float16), length: 2),
                 2, BytesOrder.Float16),
             Date32Type => Int32(Copy<int>, Element(ParquetType.Int32, new LogicalType(LogicalTypeKind.Date), ConvertedType.Date)),
             Date64Type => Int32((a, o, n, dest) => Date64(a, o, n, dest, where), Element(ParquetType.Int32, new LogicalType(LogicalTypeKind.Date), ConvertedType.Date)),
-            Time32Type t => Int32(t.Unit == TimeUnit.Second ? static (a, o, n, dest) => Scale(a, o, n, dest, 1000) : Copy<int>,
+            Time32Type t => Int32(t.Unit == TimeUnit.Second ? (a, o, n, dest) => SecondsToMillis(a, o, n, dest, where) : Copy<int>,
                 Element(ParquetType.Int32, Time(ParquetTimeUnit.Millis))),
             Time64Type t => TimePlan(t),
             TimestampType t when options.Int96Timestamps => new(Element(ParquetType.Int96), s => new FixedColumnWriter<Int96, NoOrder<Int96>>(s, maxDef, maxRep,
-                Fixed<Int96>((a, o, n, dest) => ToInt96(a, o, n, dest, t.Unit, where), dictionary), default)),
+                (a, o, n, dest) => ToInt96(a, o, n, dest, t.Unit, where), default)),
             TimestampType t => TimestampPlan(t),
             DurationType => Int64(Copy<long>, Element(ParquetType.Int64)),
             Decimal32Type or Decimal64Type or Decimal128Type or Decimal256Type => DecimalPlan(),
@@ -373,7 +363,7 @@ internal static class WriteSchema
                     {
                         ReadOnlySpan<byte> raw = ArrowValues.Raw(a, i, 16);
                         if ((unsigned && (sbyte)raw[15] < 0) || !WithinPrecision(raw, precision)) throw WideIntegerTooWide(where, unsigned);
-                        return DecimalToBigEndian(a, i, scratch, width, bytes, precision, where);
+                        return BigEndian(raw, bytes, scratch);
                     },
                     Element(ParquetType.FixedLenByteArray, logical, ConvertedType.Decimal, bytes, scale, precision), bytes, BytesOrder.SignedDecimal);
             }
@@ -410,29 +400,10 @@ internal static class WriteSchema
     // Sources (null rows may hold anything: checks that fail look at the row's validity first)
     // ------------------------------------------------------------------
 
-    /// <summary>A fixed source for a dictionary column: the dictionary's values converted once per dictionary, gathered by index.</summary>
-    private static FixedSource<T> Fixed<T>(FixedSource<T> values, bool dictionary) where T : unmanaged
-    {
-        if (!dictionary) return values;
-        IArrowArray? converted = null;
-        T[] cache = [];
-        return (array, offset, count, destination) =>
-        {
-            var d = (DictionaryArray)array;
-            if (!ReferenceEquals(converted, d.Dictionary))
-            {
-                cache = new T[d.Dictionary.Length];
-                values(d.Dictionary, 0, cache.Length, cache);
-                converted = d.Dictionary;
-            }
-            for (int i = 0; i < count; i++) destination[i] = d.IsNull(offset + i) ? default : cache[ArrowValues.Index(d, offset + i)];
-        };
-    }
-
     private static BytesSource DictionaryBytes(BytesSource values) => (array, i, scratch) =>
     {
         var d = (DictionaryArray)array;
-        return values(d.Dictionary, ArrowValues.Index(d, i), scratch);
+        return values(d.Dictionary, ArrowDictionaries.Index(d, i), scratch);
     };
 
     private static void Copy<T>(IArrowArray a, int offset, int count, Span<T> destination) where T : unmanaged =>
@@ -444,10 +415,17 @@ internal static class WriteSchema
         for (int i = 0; i < values.Length; i++) destination[i] = int.CreateTruncating(values[i]);
     }
 
-    private static void Scale(IArrowArray a, int offset, int count, Span<int> destination, int factor)
+    /// <summary>Times of day in seconds as milliseconds (a value beyond 32-bit milliseconds refused).</summary>
+    private static void SecondsToMillis(IArrowArray a, int offset, int count, Span<int> destination, string column)
     {
         ReadOnlySpan<int> values = ArrowValues.Values<int>(a).Slice(offset, count);
-        for (int i = 0; i < values.Length; i++) destination[i] = unchecked(values[i] * factor);
+        for (int i = 0; i < values.Length; i++)
+        {
+            long millis = values[i] * 1000L;
+            if (millis != (int)millis && !a.IsNull(offset + i))
+                throw new NotSupportedException($"Column '{column}' holds a time32 value ({values[i]} s) beyond the range of 32-bit milliseconds, which Parquet stores times in.");
+            destination[i] = (int)millis;
+        }
     }
 
     private static void Date64(IArrowArray a, int offset, int count, Span<int> destination, string column)
@@ -497,7 +475,13 @@ internal static class WriteSchema
         ReadOnlySpan<long> values = ArrowValues.Values<long>(a).Slice(offset, count);
         if (from == TimeUnit.Microsecond)
         {
-            for (int i = 0; i < values.Length; i++) destination[i] = unchecked(values[i] * 1000);
+            for (int i = 0; i < values.Length; i++)
+            {
+                long v = values[i];
+                if (v is > long.MaxValue / 1000 or < long.MinValue / 1000 && !a.IsNull(offset + i))
+                    throw new NotSupportedException($"Column '{column}' holds a time64 value ({v} us) beyond the range of 64-bit nanoseconds.");
+                destination[i] = unchecked(v * 1000);
+            }
             return;
         }
         for (int i = 0; i < values.Length; i++)
@@ -539,7 +523,7 @@ internal static class WriteSchema
 
     private static void DecimalToInt32(IArrowArray a, int offset, int count, Span<int> destination, int width, int precision, string column)
     {
-        long limit = Pow10(precision);
+        long limit = PowersOfTen.Longs[precision];
         if (DecimalWords(a, offset, count, destination, width, limit)) return;
         for (int i = 0; i < count; i++)
         {
@@ -552,7 +536,7 @@ internal static class WriteSchema
 
     private static void DecimalToInt64(IArrowArray a, int offset, int count, Span<long> destination, int width, int precision, string column)
     {
-        long limit = Pow10(precision);
+        long limit = PowersOfTen.Longs[precision];
         if (DecimalWords(a, offset, count, destination, width, limit)) return;
         for (int i = 0; i < count; i++)
         {
@@ -620,30 +604,28 @@ internal static class WriteSchema
     private static ReadOnlySpan<byte> DecimalToBigEndian(IArrowArray a, int i, Span<byte> scratch, int width, int bytes, int precision, string column)
     {
         ReadOnlySpan<byte> raw = ArrowValues.Raw(a, i, width);
-        bool negative = (raw[^1] & 0x80) != 0;
         if (!WithinPrecision(raw, precision)) throw DecimalTooWide(column);
+        return BigEndian(raw, bytes, scratch);
+    }
+
+    /// <summary>
+    /// The low <paramref name="bytes"/> of a little-endian two's complement value, big-endian (a value within its
+    /// precision fits them: they are the fewest that hold every decimal of the precision).
+    /// </summary>
+    private static ReadOnlySpan<byte> BigEndian(ReadOnlySpan<byte> raw, int bytes, Span<byte> scratch)
+    {
         Span<byte> output = scratch[..bytes];
-        for (int k = 0; k < bytes; k++) output[k] = k < width ? raw[bytes - 1 - k] : (negative ? (byte)0xFF : (byte)0);
+        raw[..bytes].CopyTo(output);
+        output.Reverse();
         return output;
     }
 
-    private static long Pow10(int digits)
-    {
-        long p = 1;
-        for (int k = 0; k < digits; k++) p *= 10;
-        return p;
-    }
-
-    /// <summary>Whether a little-endian two's complement decimal has at most <paramref name="precision"/> digits.</summary>
+    /// <summary>Whether a little-endian two's complement decimal of 16 or 32 bytes has at most <paramref name="precision"/> digits.</summary>
     private static bool WithinPrecision(ReadOnlySpan<byte> raw, int precision)
     {
-        if (raw.Length == 16)
-        {
-            Int128 value = BinaryPrimitives.ReadInt128LittleEndian(raw), limit = Int128.One;
-            for (int k = 0; k < precision; k++) limit *= 10;
-            return value > -limit && value < limit;
-        }
-        return BigInteger.Abs(new BigInteger(raw, isUnsigned: false, isBigEndian: false)) < BigInteger.Pow(10, precision);
+        if (raw.Length != 16) return Int256Math.FitsDigits(MemoryMarshal.Read<Int256Bits>(raw), precision);
+        Int128 value = BinaryPrimitives.ReadInt128LittleEndian(raw), limit = PowersOfTen.Int128s[precision];
+        return value > -limit && value < limit;
     }
 
     /// <summary>Whether the bytes from <paramref name="from"/> on are all the sign extension of the value below them.</summary>
@@ -670,9 +652,9 @@ internal static class WriteSchema
         (long months, long days, long millis) = unit switch
         {
             IntervalUnit.YearMonth => ((long)BinaryPrimitives.ReadInt32LittleEndian(raw), 0L, 0L),
-            IntervalUnit.DayTime => (0L, (long)BinaryPrimitives.ReadInt32LittleEndian(raw), (long)BinaryPrimitives.ReadInt32LittleEndian(raw[4..])),
+            IntervalUnit.DayTime => (0L, BinaryPrimitives.ReadInt32LittleEndian(raw), BinaryPrimitives.ReadInt32LittleEndian(raw[4..])),
             _ when BinaryPrimitives.ReadInt64LittleEndian(raw[8..]) % 1_000_000 == 0 =>
-                ((long)BinaryPrimitives.ReadInt32LittleEndian(raw), (long)BinaryPrimitives.ReadInt32LittleEndian(raw[4..]), BinaryPrimitives.ReadInt64LittleEndian(raw[8..]) / 1_000_000),
+                (BinaryPrimitives.ReadInt32LittleEndian(raw), BinaryPrimitives.ReadInt32LittleEndian(raw[4..]), BinaryPrimitives.ReadInt64LittleEndian(raw[8..]) / 1_000_000),
             _ => throw IntervalInexact(column),
         };
         if (months < 0 || days < 0 || millis is < 0 or > uint.MaxValue) throw IntervalInexact(column);

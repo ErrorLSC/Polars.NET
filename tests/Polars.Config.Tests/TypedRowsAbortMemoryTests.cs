@@ -1,5 +1,6 @@
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Parquet;
 
 namespace Polars.Config.Tests;
@@ -27,6 +28,52 @@ public class TypedRowsAbortMemoryTests
             var writer = ParquetWriter<Order>.Create(stream, new ParquetWriteOptions { MaxDegreeOfParallelism = threads });
             Assert.Throws<ArgumentException>(() => writer.WriteRows(rows));
             writer.Dispose();
+        }
+        Assert.Equal(batches, NativeBatchMemory.Live);
+        Assert.Equal(owners, NativeMemoryOwner.Live);
+    }
+
+    public sealed record Timed(long Id, TimeOnly At, string Note);
+
+    /// <summary>
+    /// A value refused by the Parquet writer while it encodes (not by the row builder): every batch is let go, those
+    /// the writer owns (row groups encoded side by side) and those the caller does.
+    /// </summary>
+    [Theory]
+    [InlineData(BatchOwnership.Writer, 8, false)]
+    [InlineData(BatchOwnership.Writer, 8, true)]
+    [InlineData(BatchOwnership.Writer, 1, false)]
+    [InlineData(BatchOwnership.Caller, 8, false)]
+    [InlineData(BatchOwnership.Caller, 8, true)]
+    public async Task A_value_refused_while_encoding_frees_every_batch(BatchOwnership ownership, int threads, bool useAsync)
+    {
+        Timed[] rows = [.. Enumerable.Range(0, 200_000).Select(i => new Timed(i, TimeOnly.FromTimeSpan(TimeSpan.FromSeconds(i % 86_400)), $"note {i % 50}"))];
+        rows[120_000] = rows[120_000] with { At = new TimeOnly(1) }; // 100 ns: microseconds cannot hold it
+        long batches = NativeBatchMemory.Live, owners = NativeMemoryOwner.Live;
+        using (var stream = new MemoryStream())
+        {
+            var writer = ParquetWriter<Timed>.Create(stream, new ParquetWriteOptions
+            {
+                MaxDegreeOfParallelism = threads, BatchOwnership = ownership, TimeOfDayUnit = Apache.Arrow.Types.TimeUnit.Microsecond, RowGroupRows = 50_000,
+            });
+            if (useAsync)
+            {
+                await Assert.ThrowsAsync<NotSupportedException>(async () =>
+                {
+                    await writer.WriteRowsAsync(rows);
+                    await writer.CompleteAsync();
+                });
+                await writer.DisposeAsync();
+            }
+            else
+            {
+                Assert.Throws<NotSupportedException>(() =>
+                {
+                    writer.WriteRows(rows);
+                    writer.Complete();
+                });
+                writer.Dispose();
+            }
         }
         Assert.Equal(batches, NativeBatchMemory.Live);
         Assert.Equal(owners, NativeMemoryOwner.Live);

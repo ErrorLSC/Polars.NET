@@ -7,7 +7,6 @@ using Apache.Arrow;
 using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Buffers;
-using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Kernels;
 
@@ -50,7 +49,7 @@ public static class ArrowOrder
     /// <summary>The pairs of rows a chunk compares (64 bitmap words).</summary>
     private const int ChunkPairs = 4096;
 
-    /// <summary>The rows a helper thread checks at once.</summary>
+    /// <summary>The rows a chunk checks (callers deciding whether a check is worth a thread of its own count in them).</summary>
     internal const int SegmentRows = ChunkPairs;
 
     /// <summary>Whether values of <paramref name="type"/> have an order here.</summary>
@@ -88,96 +87,21 @@ public static class ArrowOrder
     /// <param name="key">The key that orders that row wrongly.</param>
     /// <exception cref="ArgumentException">The keys and their order differ in number.</exception>
     /// <exception cref="NotSupportedException">A key's values have no order here (<see cref="CanOrder"/>).</exception>
-    public static int FirstOutOfOrder(ReadOnlySpan<OrderColumn> keys, ReadOnlySpan<SortKey> order, int start, int count, out int key) =>
-        FirstOutOfOrder(keys, order, start, count, null, out key);
-
-    /// <summary>
-    /// <see cref="FirstOutOfOrder(ReadOnlySpan{OrderColumn}, ReadOnlySpan{SortKey}, int, int, out int)"/>, segments of
-    /// many rows checked side by side by helpers <paramref name="budget"/> has threads for (the caller's thread counted in it).
-    /// </summary>
-    internal static int FirstOutOfOrder(ReadOnlySpan<OrderColumn> keys, ReadOnlySpan<SortKey> order, int start, int count, WorkBudget? budget, out int key)
+    public static int FirstOutOfOrder(ReadOnlySpan<OrderColumn> keys, ReadOnlySpan<SortKey> order, int start, int count, out int key)
     {
         if (keys.Length != order.Length) throw new ArgumentException("Every key needs its order.", nameof(order));
         key = -1;
         if (count < 2) return -1;
-        return FirstOutOfOrder(Columns(keys), [.. order], start, count, budget, out key);
+        return FirstOutOfOrder(Columns(keys), [.. order], start, count, out key);
     }
 
     /// <summary>The same over a batch's key columns made already (<see cref="Columns"/>).</summary>
-    internal static int FirstOutOfOrder(Column[] columns, SortKey[] order, int start, int count, WorkBudget? budget, out int key)
+    internal static int FirstOutOfOrder(Column[] columns, SortKey[] order, int start, int count, out int key)
     {
         key = -1;
         if (count < 2) return -1;
         foreach (Column column in columns) column.RowsChecked = count;
-        if (budget is null || budget.Max == 1 || count < 2 * SegmentRows) return Chunks(columns, order, start, count, out key);
-        return SideBySide(columns, order, start, count, budget, out key);
-    }
-
-    /// <summary>Segments of the rows checked by the caller and the helpers the budget allows; the first break of all.</summary>
-    private static int SideBySide(Column[] columns, SortKey[] order, int start, int count, WorkBudget budget, out int key)
-    {
-        int segments = (count + SegmentRows - 1) / SegmentRows;
-        var rows = new int[segments];
-        var keys = new int[segments];
-        int next = -1, first = int.MaxValue; // the next segment to take; the first segment with a break
-        Exception? failure = null;
-        List<Task> helpers = [];
-        budget.Enter(); // the caller's thread, counted while it checks
-        for (int h = 1; h < segments && budget.TryEnter(); h++)
-        {
-            helpers.Add(Task.Run(() =>
-            {
-                try
-                {
-                    Take();
-                }
-                finally
-                {
-                    budget.Exit();
-                }
-            }));
-        }
-        try
-        {
-            Take();
-        }
-        finally
-        {
-            budget.Exit();
-        }
-        Task.WaitAll([.. helpers]);
-        if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
-        if (first == int.MaxValue)
-        {
-            key = -1;
-            return -1;
-        }
-        key = keys[first];
-        return rows[first];
-
-        void Take()
-        {
-            try
-            {
-                for (int s; (s = Interlocked.Increment(ref next)) < segments;)
-                {
-                    if (s > Volatile.Read(ref first)) return; // a break before it is found: it cannot be the first
-                    // Each segment's pairs start at its first row, so the row before it is compared too.
-                    int from = s == 0 ? start : start + s * SegmentRows - 1;
-                    int end = Math.Min(start + count, start + (s + 1) * SegmentRows);
-                    rows[s] = Chunks(columns, order, from, end - from, out keys[s]);
-                    if (rows[s] < 0) continue;
-                    for (int seen = Volatile.Read(ref first); s < seen; seen = Volatile.Read(ref first))
-                    {
-                        if (Interlocked.CompareExchange(ref first, s, seen) == seen) break;
-                    }
-                }
-            }
-            catch (Exception e)
-            {
-                Interlocked.CompareExchange(ref failure, e, null);
-            }
-        }
+        return Chunks(columns, order, start, count, out key);
     }
 
     /// <summary>The rows checked chunk by chunk, key by key (see the remarks).</summary>
@@ -1006,13 +930,7 @@ public sealed class OrderCheck(IReadOnlyList<SortKey> order) : IDisposable
     /// keys' order) after the rows checked before; false with where they stop following it (<see cref="OrderBreak.Row"/>
     /// counts from the first row checked). Rows after a break are not checked, and the check does not go on.
     /// </summary>
-    public bool Check(ReadOnlySpan<OrderColumn> keys, int start, int count, out OrderBreak broken) => Check(keys, start, count, null, out broken);
-
-    /// <summary>
-    /// <see cref="Check(ReadOnlySpan{OrderColumn}, int, int, out OrderBreak)"/>, many rows checked side by side by the
-    /// helpers <paramref name="budget"/> has threads for.
-    /// </summary>
-    internal bool Check(ReadOnlySpan<OrderColumn> keys, int start, int count, WorkBudget? budget, out OrderBreak broken)
+    public bool Check(ReadOnlySpan<OrderColumn> keys, int start, int count, out OrderBreak broken)
     {
         if (keys.Length != _order.Length) throw new ArgumentException("Every key needs its order.", nameof(keys));
         broken = default;
@@ -1024,7 +942,7 @@ public sealed class OrderCheck(IReadOnlyList<SortKey> order) : IDisposable
             broken = new OrderBreak(_rows, k, previous, ArrowOrder.Format(keys[k], start));
             return false;
         }
-        int row = ArrowOrder.FirstOutOfOrder(columns, _order, start, count, budget, out int key);
+        int row = ArrowOrder.FirstOutOfOrder(columns, _order, start, count, out int key);
         if (row >= 0)
         {
             broken = new OrderBreak(_rows + (row - start), key, ArrowOrder.Format(keys[key], row - 1), ArrowOrder.Format(keys[key], row));

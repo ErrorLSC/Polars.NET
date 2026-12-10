@@ -37,8 +37,9 @@ rows; everything here is internal.
   needed), narrowed or widened, rescaled (timestamps to `TimestampUnit`, times of day to `TimeOfDayUnit`, dates of
   milliseconds to days, INT96), or made into bytes (decimals wider than 18 digits as big-endian two's complement of
   the fewest bytes their precision needs, intervals, half floats). A value the stored type cannot hold exactly is
-  refused with `NotSupportedException`, checked on valid rows only. A dictionary column is written by its values (the
-  dictionary converted once per dictionary, gathered by index).
+  refused with `NotSupportedException`, checked on valid rows only. A dictionary column is written by its values: the
+  column writer converts each dictionary once and gathers the rows' values by index; an entry the stored type cannot
+  hold is refused only where a row holds it.
 * **Annotated types.** A 16-byte fixed binary tagged `arrow.uuid` (or below a variant's typed values) is UUID; a
   decimal(38, 0) marked as a 128-bit integer (Sazanami `WideIntegers`) refuses values beyond 38 digits; a binary
   tagged `geoarrow.wkb` is GEOMETRY, or GEOGRAPHY when its metadata names edges, with its CRS; a struct tagged

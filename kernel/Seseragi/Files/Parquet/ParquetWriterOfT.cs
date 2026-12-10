@@ -1,8 +1,8 @@
 using System.Buffers;
 using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Building;
-using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Seseragi.Files.IO;
 
 namespace Kaminari.Seseragi.Files.Parquet;
@@ -48,7 +48,6 @@ public sealed class ParquetWriter<[DynamicallyAccessedMembers(DynamicallyAccesse
 
     /// <summary>Whether the batches are handed over to the writer (else freed here once written): exactly when it owns them (tests).</summary>
     internal bool HandsOverBatches => _sink.TakesBatches;
-
 
     /// <summary>The Parquet writer as the batches' sink; with <see cref="BatchOwnership.Writer"/> it owns them (and frees them, also when writing fails).</summary>
     /// <remarks>
@@ -118,7 +117,7 @@ public sealed class ParquetWriter<[DynamicallyAccessedMembers(DynamicallyAccesse
 
     /// <summary>Adds rows (an array or a <see cref="List{T}"/> is read as a span).</summary>
     /// <inheritdoc cref="WriteRow"/>
-    public void WriteRows(IEnumerable<T> rows) => _rows.WriteRowsAsync(rows, false, default).AsTask().GetAwaiter().GetResult();
+    public void WriteRows(IEnumerable<T> rows) => DualMode.Sync(_rows.WriteRowsAsync(rows, false, default));
 
     /// <inheritdoc cref="WriteRows"/>
     public ValueTask WriteRowsAsync(IEnumerable<T> rows, CancellationToken cancellationToken = default) => _rows.WriteRowsAsync(rows, true, cancellationToken);
@@ -131,7 +130,7 @@ public sealed class ParquetWriter<[DynamicallyAccessedMembers(DynamicallyAccesse
     /// <summary>Closes the open row group now, with the rows written so far (<see cref="ParquetWriter.EndRowGroup"/>).</summary>
     public void EndRowGroup()
     {
-        FlushAsync(false, default).AsTask().GetAwaiter().GetResult();
+        DualMode.Sync(FlushAsync(false, default));
         _writer.EndRowGroup();
     }
 
@@ -145,7 +144,7 @@ public sealed class ParquetWriter<[DynamicallyAccessedMembers(DynamicallyAccesse
     /// <summary>Writes the rows not written yet, the last row group and the footer, and flushes the stream.</summary>
     public void Complete()
     {
-        FlushAsync(false, default).AsTask().GetAwaiter().GetResult();
+        DualMode.Sync(FlushAsync(false, default));
         _writer.Complete();
     }
 
@@ -169,7 +168,7 @@ public sealed class ParquetWriter<[DynamicallyAccessedMembers(DynamicallyAccesse
         _disposed = true;
         try
         {
-            if (_writer.IsWritable) FlushAsync(false, default).AsTask().GetAwaiter().GetResult();
+            if (_writer.IsWritable) DualMode.Sync(FlushAsync(false, default));
         }
         finally
         {

@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Kernels;
@@ -148,7 +149,7 @@ internal sealed class Shredder(ShredStep[] steps) : IDisposable
                         Null(remap, def, rep);
                         return;
                     }
-                    Walk(dictionary.Dictionary, ArrowValues.Index(dictionary, i), s + 1, def, rep);
+                    Walk(dictionary.Dictionary, ArrowDictionaries.Index(dictionary, i), s + 1, def, rep);
                 }
                 else
                 {

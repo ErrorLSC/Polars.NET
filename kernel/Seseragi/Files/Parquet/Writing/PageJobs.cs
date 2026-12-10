@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.IO.Hashing;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
@@ -121,18 +120,8 @@ internal sealed class PageJob : Work
         Values = _taken = values;
     }
 
-    /// <summary>Compresses (and seals) the page and checksums it; its raw buffer goes back to the pool.</summary>
-    protected override void Execute()
-    {
-        try
-        {
-            Compress();
-        }
-        finally
-        {
-            Seal?.Dispose();
-        }
-    }
+    /// <summary>Compresses (and seals) the page and checksums it; its raw buffer goes back to the pool (its encryptor once released).</summary>
+    protected override void Execute() => Compress();
 
     private void Compress()
     {

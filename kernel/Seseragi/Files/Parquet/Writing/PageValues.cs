@@ -17,7 +17,6 @@ namespace Kaminari.Seseragi.Files.Parquet.Writing;
 internal abstract class PageValues : IDisposable
 {
     private readonly NativeArray<uint> _local = new(), _remap = new();
-    private bool _mapped, _pays = true;
 
     /// <summary>The page's values (nulls are levels only).</summary>
     public abstract int Count { get; }
@@ -26,10 +25,10 @@ internal abstract class PageValues : IDisposable
     public abstract long PlainBytes { get; }
 
     /// <summary>Whether every value is mapped to the page's dictionary.</summary>
-    public bool Mapped => _mapped;
+    public bool Mapped { get; private set; }
 
     /// <summary>For the page judging the dictionary: whether a dictionary of its values makes it smaller (false when mapping stopped part way).</summary>
-    public bool Pays => _pays;
+    public bool Pays { get; private set; } = true;
 
     /// <summary>The distinct values of the page's dictionary, in order of first appearance.</summary>
     protected abstract int LocalCount { get; }
@@ -53,8 +52,8 @@ internal abstract class PageValues : IDisposable
         int count = Count;
         _local.Reserve(count);
         Span<uint> indices = _local.AsSpan(0, count);
-        _mapped = false;
-        _pays = true;
+        Mapped = false;
+        Pays = true;
         if (worth is long limit)
         {
             for (int first = 0; first < count; first += JudgeStep)
@@ -62,13 +61,13 @@ internal abstract class PageValues : IDisposable
                 MapRange(indices.Slice(first, Math.Min(JudgeStep, count - first)), first);
                 if (LocalPlainBytes + 1 + RleBitPackedEncoder.MaxBytes(count, Width(LocalCount)) >= limit)
                 {
-                    _pays = false;
+                    Pays = false;
                     return;
                 }
             }
         }
         else MapRange(indices, 0);
-        _mapped = true;
+        Mapped = true;
     }
 
     /// <summary>The values of the judging page mapped before it is judged again.</summary>
@@ -122,8 +121,8 @@ internal abstract class PageValues : IDisposable
     /// </summary>
     public virtual void Clear()
     {
-        _mapped = false;
-        _pays = true;
+        Mapped = false;
+        Pays = true;
     }
 
     /// <summary>Takes the memory a new page starts with again, after <see cref="Trim"/> (the values of an earlier page reused for a new one).</summary>

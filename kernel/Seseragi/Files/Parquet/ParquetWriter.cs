@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
@@ -7,7 +6,6 @@ using System.Runtime.ExceptionServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
-using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Files.IO;
@@ -80,7 +78,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     private long _lastGroupBytes;              // the logical bytes of the last row group closed (the next one's guess)
     private readonly SemaphoreSlim _progress = new(0); // released by encoders as rows are encoded (the backlog went down)
     private long _openBytes;                   // their batches' logical Arrow bytes
-    private long _rowGroupRows, _totalRows, _position;
+    private long _rowGroupRows, _totalRows;
     private bool _started, _completed, _faulted, _aborted, _disposed;
     private ParquetFooter? _footerHeld; // once completed: the footer, its bytes in native memory (until taken or disposed)
     private FloatingBounds?[]? _exact; // the exact bounds of the FLOAT and DOUBLE leaves so far, by column (see ParquetFooter.Exact)
@@ -245,7 +243,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     /// the last few row groups closed by <see cref="Write(RecordBatch)"/> may still be on their way to the stream until
     /// later ones close, <see cref="EndRowGroup"/> is called or the file completes).
     /// </summary>
-    public long BytesWritten => _position;
+    public long BytesWritten { get; private set; }
 
     /// <summary>
     /// About how many bytes the row groups not in <see cref="BytesWritten"/> yet will take: the open one (its pages so
@@ -633,7 +631,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     /// <see cref="BatchOwnership.Writer"/> the writer takes it (in every case, also when this fails) and disposes
     /// it once its rows are encoded, perhaps after this returns.
     /// </summary>
-    public void Write(RecordBatch batch) => WriteCoreAsync(batch, false, default).AsTask().GetAwaiter().GetResult();
+    public void Write(RecordBatch batch) => DualMode.Sync(WriteCoreAsync(batch, false, default));
 
     /// <summary>
     /// Writes rows <paramref name="start"/> .. +<paramref name="count"/> of a batch, as <see cref="Write(RecordBatch)"/>
@@ -648,7 +646,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(start);
         ArgumentOutOfRangeException.ThrowIfNegative(count);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(count, batch.Length - start);
-        WriteNowAsync(batch, start, count, false, default).AsTask().GetAwaiter().GetResult();
+        DualMode.Sync(WriteNowAsync(batch, start, count, false, default));
     }
 
     /// <inheritdoc cref="Write(RecordBatch)"/>
@@ -658,13 +656,13 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     /// Closes the open row group now (nothing happens when it holds no rows); its bytes, and those of the row groups
     /// before it, are written to the stream before this returns (a failure to write them surfaces here).
     /// </summary>
-    public void EndRowGroup() => EndRowGroupCoreAsync(false, default).AsTask().GetAwaiter().GetResult();
+    public void EndRowGroup() => DualMode.Sync(EndRowGroupCoreAsync(false, default));
 
     /// <inheritdoc cref="EndRowGroup"/>
     public ValueTask EndRowGroupAsync(CancellationToken cancellationToken = default) => EndRowGroupCoreAsync(true, cancellationToken);
 
     /// <summary>Writes the last row group and the footer, and flushes the stream.</summary>
-    public void Complete() => CompleteCoreAsync(false, default).AsTask().GetAwaiter().GetResult();
+    public void Complete() => DualMode.Sync(CompleteCoreAsync(false, default));
 
     /// <inheritdoc cref="Complete"/>
     public ValueTask CompleteAsync(CancellationToken cancellationToken = default) => CompleteCoreAsync(true, cancellationToken);
@@ -700,12 +698,14 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         ArgumentNullException.ThrowIfNull(batch);
         if (_options.BatchOwnership == BatchOwnership.Caller)
         {
+            ct.ThrowIfCancellationRequested();
             await WriteNowAsync(batch, 0, batch.Length, useAsync, ct).ConfigureAwait(false);
             return;
         }
         var taken = new Taken(batch);
         try
         {
+            ct.ThrowIfCancellationRequested(); // the batch taken all the same (let go below)
             // On one thread encoded at once, row groups cut as on several (by the rows' logical bytes).
             if (_lanes is null) await WriteNowAsync(batch, 0, batch.Length, useAsync, ct, logical: true).ConfigureAwait(false);
             else await WriteTakenAsync(taken, useAsync, ct).ConfigureAwait(false);
@@ -1142,7 +1142,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         if (_orderCheck is null) return null;
         if (_budget.Max == 1 || count < 2 * ArrowOrder.SegmentRows)
         {
-            CheckOrder(batch, start, count, _budget);
+            CheckOrder(batch, start, count);
             return null;
         }
         taken?.Read();
@@ -1151,7 +1151,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         {
             try
             {
-                if (run.Claim()) CheckOrder(batch, start, count, budget: null);
+                if (run.Claim()) CheckOrder(batch, start, count);
             }
             finally
             {
@@ -1170,7 +1170,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         if (run is null) return;
         if (run.Claim())
         {
-            CheckOrder(batch, start, count, budget: null);
+            CheckOrder(batch, start, count);
             return;
         }
         if (useAsync) await run.Task.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
@@ -1460,8 +1460,11 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         await _writing.ConfigureAwait(false);
     }
 
-    /// <summary>Lets go of the rows not written (a writer given up): the open row group's batches, the row groups being encoded.</summary>
-    private void Abandon()
+    /// <summary>
+    /// Lets go of the rows not written (a writer given up): the open row group's batches, the row groups being encoded
+    /// or sealed (asynchronously awaited: no thread blocks on work another runs).
+    /// </summary>
+    private async ValueTask AbandonAsync(bool useAsync)
     {
         if (_openGroup is { } open)
         {
@@ -1475,7 +1478,8 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         {
             try
             {
-                foreach (FinishedChunk chunk in WaitEncoded(pending.Group)) chunk.Release();
+                FinishedChunk[] chunks = useAsync ? await EncodedAsync(pending.Group).ConfigureAwait(false) : WaitEncoded(pending.Group);
+                foreach (FinishedChunk chunk in chunks) chunk.Release();
             }
             catch (Exception)
             {
@@ -1487,7 +1491,8 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             // Finished all the same (here when no helper has started it): its column writers go back to the spares.
             try
             {
-                foreach (FinishedChunk chunk in _behind.Join(sealing.Sealing)) chunk.Release();
+                FinishedChunk[] chunks = useAsync ? await _behind.JoinAsync(sealing.Sealing).ConfigureAwait(false) : _behind.Join(sealing.Sealing);
+                foreach (FinishedChunk chunk in chunks) chunk.Release();
             }
             catch (Exception)
             {
@@ -1497,10 +1502,6 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// The batch's columns have the writer's types and lengths, and no null where the schema says non-nullable, at
-    /// any depth (checked before anything is written).
-    /// </summary>
-    /// <summary>
     /// With <see cref="ParquetWriteOptions.VerifySortingColumns"/>, rows <paramref name="start"/> .. +<paramref name="count"/>
     /// follow the declared order after the rows before them (the caller fails the file when they do not).
     /// </summary>
@@ -1508,15 +1509,14 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     /// <param name="batch">The batch.</param>
     /// <param name="start">Its first row to check.</param>
     /// <param name="count">The rows to check.</param>
-    /// <param name="budget">The threads segments of the rows may be checked side by side on (null: this thread alone).</param>
-    private void CheckOrder(RecordBatch batch, int start, int count, WorkBudget? budget)
+    private void CheckOrder(RecordBatch batch, int start, int count)
     {
         if (_orderCheck is not { } check) return;
         SortingKeys sorting = _sorting!;
         long before = _totalRowsChecked;
         OrderColumn[] keys = _orderKeys ??= new OrderColumn[sorting.Columns.Length]; // one array for every call (a sink calls with a few rows at a time)
         for (int k = 0; k < keys.Length; k++) keys[k] = new OrderColumn(batch.Column(sorting.Columns[k].Column), sorting.Columns[k].Fields);
-        if (!check.Check(keys, start, count, budget, out OrderBreak broken))
+        if (!check.Check(keys, start, count, out OrderBreak broken))
         {
             SortKey key = sorting.Order[broken.Key];
             string order = $"{(key.Descending ? "descending" : "ascending")}, nulls {(key.NullsFirst ? "first" : "last")}";
@@ -1582,7 +1582,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                 }
                 catch (ArgumentException e)
                 {
-                    throw new ArgumentException(e.Message, nameof(batch));
+                    throw new ArgumentException(e.Message, nameof(batch), e);
                 }
             }
             else if (_plans[c].Leaf.Element.Repetition == FieldRepetition.Required && ArrowValues.NullCount(column) > 0)
@@ -1613,11 +1613,11 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             FixedSizeListType l => Mismatch(l.ValueDataType, data.Children[0], where + "[]"),
             ListViewType l => Mismatch(l.ValueDataType, data.Children[0], where + "[]"),
             LargeListViewType l => Mismatch(l.ValueDataType, data.Children[0], where + "[]"),
-            MapType m when data.Children.Length != 1 => $"'{where}' has no entries array",
+            MapType when data.Children.Length != 1 => $"'{where}' has no entries array",
             MapType m => Mismatch(m.KeyValueType, data.Children[0], where),
-            RunEndEncodedType r when data.Children.Length != 2 => $"'{where}' has no run ends and values arrays",
+            RunEndEncodedType when data.Children.Length != 2 => $"'{where}' has no run ends and values arrays",
             RunEndEncodedType r => Mismatch(r.RunEndsDataType, data.Children[0], where + ".run_ends") ?? Mismatch(r.ValuesDataType, data.Children[1], where + ".values"),
-            DictionaryType d when data.Dictionary is null => $"'{where}' has no dictionary",
+            DictionaryType when data.Dictionary is null => $"'{where}' has no dictionary",
             DictionaryType d => Mismatch(d.ValueType, data.Dictionary, where + ".dictionary"),
             _ => null,
         };
@@ -1640,6 +1640,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     private async ValueTask EndRowGroupCoreAsync(bool useAsync, CancellationToken ct)
     {
         CheckWritable();
+        ct.ThrowIfCancellationRequested();
         if (_orderCheck is { } check)
         {
             // The declaration orders rows within a row group: the next one starts over.
@@ -1676,7 +1677,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             Fills(_columns, _groupsStarted);
             _rowGroupRows = 0;
             // Its bytes as far as known without waiting (the pages in flight at their largest), for PendingBytesBound.
-            _sealed.Enqueue((_behind.Fork(() => Finish(set, spare: true)), rows, set.Item1.Sum(c => c.BufferedBytesBound)));
+            _sealed.Enqueue((_behind.Fork(() => Finish(set, spare: true)), rows, set._columns.Sum(c => c.BufferedBytesBound)));
             PeakRowGroupsInFlight = Math.Max(PeakRowGroupsInFlight, _sealed.Count);
             return;
         }
@@ -1724,18 +1725,18 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         try
         {
             await StartAsync(useAsync, ct).ConfigureAwait(false);
-            groupStart = _position;
+            groupStart = BytesWritten;
             int ordinal = _footer.GroupCount;
             for (int c = 0; c < finished.Length; c++)
             {
                 FinishedChunk chunk = finished[c];
-                long start = _position;
+                long start = BytesWritten;
                 using ColumnEncryptor? encryptor = _encryptor?.ForChunk(_paths[c], ordinal, c);
                 // Sealed in the order the row groups were flushed or opened, which is the order they are laid out in.
                 if (encryptor is not null && chunk.SealedGroup != ordinal)
                     throw new InvalidOperationException($"An encrypted chunk sealed for row group {chunk.SealedGroup} was laid out as row group {ordinal}.");
                 long size = chunk.CompressedSize;
-                _position += size;
+                BytesWritten += size;
                 SchemaElement element = _plans[c].Leaf.Element;
                 var meta = new ColumnMetaData
                 {
@@ -1791,11 +1792,13 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         else if (useAsync)
         {
             _written = null;
+            // Not cancelled by this call's token: the call returns before its row group is written, which belongs to
+            // the file from now on (a token cancelled later would leave the file without it).
             _writing = Task.Run(async () =>
             {
                 try
                 {
-                    await WritePiecesAsync(finished, useAsync: true, ct).ConfigureAwait(false);
+                    await WritePiecesAsync(finished, useAsync: true, CancellationToken.None).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -1859,7 +1862,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                         header = encryptor.Encrypt(ParquetModule.BloomFilterHeader, -1, thrift.WrittenSpan);
                         encryptor.Encrypt(ParquetModule.BloomFilterBitset, -1, bitset.WrittenSpan, bits.Span[..bitsLength]);
                     }
-                    _footer.PlaceBloomFilter(chunk, _position, header.Length + bitsLength);
+                    _footer.PlaceBloomFilter(chunk, BytesWritten, header.Length + bitsLength);
                     await WriteBytesAsync(header, useAsync, ct).ConfigureAwait(false);
                     await WriteBytesAsync(bits.Memory[..bitsLength], useAsync, ct).ConfigureAwait(false);
                 }
@@ -1869,7 +1872,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
                 }
                 continue;
             }
-            _footer.PlaceBloomFilter(chunk, _position, thrift.WrittenSpan.Length + bitset.WrittenCount);
+            _footer.PlaceBloomFilter(chunk, BytesWritten, thrift.WrittenSpan.Length + bitset.WrittenCount);
             await WriteBytesAsync(thrift.WrittenMemory, useAsync, ct).ConfigureAwait(false); // written before the next Clear
             await WriteBytesAsync(bitset.WrittenMemory, useAsync, ct).ConfigureAwait(false);
         }
@@ -1882,8 +1885,8 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     /// </summary>
     private async ValueTask WritePageIndexesAsync(bool useAsync, CancellationToken ct)
     {
-        await WriteBytesAsync(_footer.PlaceColumnIndexes(_position), useAsync, ct).ConfigureAwait(false);
-        await WriteBytesAsync(_footer.PlaceOffsetIndexes(_position), useAsync, ct).ConfigureAwait(false);
+        await WriteBytesAsync(_footer.PlaceColumnIndexes(BytesWritten), useAsync, ct).ConfigureAwait(false);
+        await WriteBytesAsync(_footer.PlaceOffsetIndexes(BytesWritten), useAsync, ct).ConfigureAwait(false);
     }
 
     private async ValueTask StartAsync(bool useAsync, CancellationToken ct)
@@ -1895,7 +1898,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
-    /// Writes the chunks' pages (laid out beforehand: <see cref="_position"/> already counts them), small ones gathered
+    /// Writes the chunks' pages (laid out beforehand: <see cref="BytesWritten"/> already counts them), small ones gathered
     /// into one write, large ones as they are.
     /// </summary>
     private async Task WritePiecesAsync(FinishedChunk[] chunks, bool useAsync, CancellationToken ct)
@@ -1935,7 +1938,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     private async ValueTask WriteBytesAsync(ReadOnlyMemory<byte> bytes, bool useAsync, CancellationToken ct)
     {
         await RawWriteAsync(bytes, useAsync, ct).ConfigureAwait(false);
-        _position += bytes.Length;
+        BytesWritten += bytes.Length;
     }
 
     private async ValueTask RawWriteAsync(ReadOnlyMemory<byte> bytes, bool useAsync, CancellationToken ct)
@@ -1951,6 +1954,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         if (_completed) return;
         if (_aborted) throw new InvalidOperationException("The Parquet writer was aborted; the file cannot be completed.");
         if (_faulted) throw new InvalidOperationException("The Parquet writer failed earlier; the file cannot be completed.");
+        ct.ThrowIfCancellationRequested();
         try
         {
             await EndOpenRowGroupAsync(useAsync, ct).ConfigureAwait(false);
@@ -2029,18 +2033,40 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
     /// <summary>The Arrow IPC schema message, as Arrow writers store it in <c>ARROW:schema</c>.</summary>
     private static byte[] ArrowSchemaMessage(Apache.Arrow.Schema schema) => Kaminari.Sazanami.Arrow.Ipc.IpcSchemaMessage.Write(schema);
 
-    /// <summary>Lets a row group still on its way to the stream finish (its failure was or will be reported elsewhere).</summary>
-    private void WaitForWrites()
+    /// <summary>
+    /// Lets the row group still on its way to the stream finish (its failure was or will be reported elsewhere):
+    /// awaited by an asynchronous dispose; a blocking one runs it when no helper has started it, else waits.
+    /// </summary>
+    private async ValueTask WaitForWritesAsync(bool useAsync)
     {
-        if (_written is { } written) _behind.Wait(written); // its failure kept: reported where it was awaited
-        try
+        if (_written is { } written)
         {
-            _writing.Wait();
+            if (!useAsync) _behind.Wait(written); // its failure kept: reported where it was awaited
+            else
+            {
+                try
+                {
+                    await _behind.JoinAsync(written).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // Reported where it was awaited (or the file is being given up anyway).
+                }
+            }
         }
-        catch (AggregateException)
-        {
-            // A failed write faulted the writer where it was awaited (or the file is being given up anyway).
-        }
+        // A failed write faulted the writer where it was awaited (or the file is being given up anyway). Blocking here
+        // only when writes were asynchronous and the dispose is not.
+        if (useAsync) await _writing.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        else _writing.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+    }
+
+    /// <summary>What disposing does after completing (or giving up) the file: the rows and writes in flight let go, the memory freed.</summary>
+    private async ValueTask LetGoAsync(bool useAsync)
+    {
+        ReleaseFooter();
+        await AbandonAsync(useAsync).ConfigureAwait(false);
+        await WaitForWritesAsync(useAsync).ConfigureAwait(false);
+        FreeColumns();
     }
 
     /// <summary>
@@ -2057,10 +2083,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         finally
         {
             _disposed = true;
-            ReleaseFooter();
-            Abandon();
-            WaitForWrites();
-            FreeColumns();
+            DualMode.Sync(LetGoAsync(useAsync: false));
             if (!_options.LeaveOpen) _stream.Dispose();
         }
     }
@@ -2088,10 +2111,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         finally
         {
             _disposed = true;
-            ReleaseFooter();
-            Abandon();
-            WaitForWrites();
-            FreeColumns();
+            await LetGoAsync(useAsync: true).ConfigureAwait(false);
             if (!_options.LeaveOpen) await _stream.DisposeAsync().ConfigureAwait(false);
         }
     }

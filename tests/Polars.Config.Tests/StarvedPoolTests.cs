@@ -52,6 +52,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "database read (prefetched batches)", "ordered maps, stopped early",
         "iceberg compaction, groups side by side", "delta optimize, bins side by side",
         "excel writer", "excel reader", "excel reader, stream that cannot seek",
+        "parquet writer, Bloom filters and order checked", "parquet writer, encrypted",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -106,6 +107,72 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     }
 
     public static IEnumerable<object[]> AllPlaces() => Places.Select(place => (object[])[place]);
+
+    private static readonly string[] ManagedAsyncWrites = ["parquet writer async, caller's batches", "parquet writer async, writer's batches", "parquet typed writer async"];
+
+    public static IEnumerable<object[]> ManagedAsynchronous() => ManagedAsyncWrites.SelectMany(call => Places.Select(place => (object[])[call, place]));
+
+    /// <summary>
+    /// A managed asynchronous write (its row groups written behind as tasks), waited for with one worker of the pool
+    /// free, finishes.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(ManagedAsynchronous))]
+    public void A_managed_async_write_finishes_with_one_worker_to_spare(string call, string place)
+    {
+        Directory.CreateDirectory(_dir);
+        TimeSpan took = Measure(() =>
+        {
+            using var stream = File.Create(At("w.parquet"));
+            switch (call)
+            {
+                case "parquet typed writer async":
+                    ParquetWriter.WriteRowsAsync(stream, AsyncRows(Make(Rows)), new ParquetWriteOptions { RowGroupRows = 4096, BatchOwnership = BatchOwnership.Writer })
+                        .GetAwaiter().GetResult();
+                    break;
+                default:
+                    var ownership = call.EndsWith("caller's batches") ? BatchOwnership.Caller : BatchOwnership.Writer;
+                    ParquetWriter.WriteAsync(stream, SortedIds(1000).Schema, Batches(), new ParquetWriteOptions { RowGroupRows = 30_000, BatchOwnership = ownership })
+                        .GetAwaiter().GetResult();
+                    break;
+            }
+        }, place, spare: 1);
+        output.WriteLine($"{call} {place}: {took.TotalMilliseconds:F0} ms");
+        Assert.True(took < Limit, $"{call} {place} waited for a second thread-pool worker ({took.TotalSeconds:F1} s).");
+
+        static async IAsyncEnumerable<RecordBatch> Batches()
+        {
+            for (int k = 0; k < 8; k++)
+            {
+                await Task.Yield();
+                yield return SortedIds(20_000);
+            }
+        }
+
+        static async IAsyncEnumerable<Row> AsyncRows(Row[] rows)
+        {
+            foreach (Row row in rows)
+            {
+                if (row.Id % 4096 == 0) await Task.Yield();
+                yield return row;
+            }
+        }
+    }
+
+    // Rows of increasing ids and a few strings.
+    private static RecordBatch SortedIds(int rows)
+    {
+        var ids = new Int64Array.Builder();
+        var names = new StringArray.Builder();
+        for (int i = 0; i < rows; i++)
+        {
+            ids.Append(i);
+            names.Append($"name {i % 100}");
+        }
+        Int64Array id = ids.Build();
+        StringArray name = names.Build();
+        return new RecordBatch(new Schema([new Apache.Arrow.Field("id", id.Data.DataType, false), new Apache.Arrow.Field("name", name.Data.DataType, true)], null), [id, name], rows);
+    }
 
     /// <summary>
     /// An asynchronous read of an IPC stream that reads ahead (a task reading the stream asynchronously, the decodes as
@@ -433,6 +500,23 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                 return () =>
                 {
                     using var writer = ParquetWriter<Row>.Create(File.Create(At("w.parquet")), new ParquetWriteOptions { BatchOwnership = ownership, RowGroupRows = 4096 });
+                    writer.WriteRows(Make(Rows));
+                    writer.Complete();
+                };
+            case "parquet writer, Bloom filters and order checked":
+                // A chunk of many distinct values (its filter finished in parts by helpers), its order checked beside its encoding.
+                return () => ParquetWriter.Write(At("w.parquet"), SortedIds(300_000).Schema, [SortedIds(300_000)], new ParquetWriteOptions
+                {
+                    RowGroupRows = 400_000, SortingColumns = [new ParquetSortingColumn("id")], VerifySortingColumns = true,
+                    Columns = new Dictionary<string, ParquetColumnOptions> { ["id"] = new() { BloomFilter = new() } },
+                });
+            case "parquet writer, encrypted":
+                return () =>
+                {
+                    using var writer = ParquetWriter<Row>.Create(File.Create(At("w.parquet")), new ParquetWriteOptions
+                    {
+                        RowGroupRows = 4096, Encryption = new ParquetEncryptionOptions("0123456789012345"u8.ToArray()),
+                    });
                     writer.WriteRows(Make(Rows));
                     writer.Complete();
                 };

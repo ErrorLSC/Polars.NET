@@ -5,9 +5,9 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Apache.Arrow;
-using Array = System.Array;
 using Kaminari.Sazanami.Encodings;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Filters;
@@ -216,7 +216,7 @@ internal sealed class FixedColumnWriter<T, TOrder>(PageSettings settings, int ma
         if (nulls == 0)
         {
             if (direct) ArrowValues.Values<T>(array).Slice(offset, count).CopyTo(page[at..]);
-            else source(array, offset, count, page.Slice(at, count));
+            else Values(array, offset, count, page.Slice(at, count));
             at += count;
         }
         else
@@ -227,7 +227,7 @@ internal sealed class FixedColumnWriter<T, TOrder>(PageSettings settings, int ma
             else
             {
                 _scratch.Reserve(count);
-                source(array, offset, count, _scratch.AsSpan(0, count));
+                Values(array, offset, count, _scratch.AsSpan(0, count));
                 all = _scratch.AsSpan(0, count);
             }
             ReadOnlySpan<ulong> validity = Validity;
@@ -275,13 +275,55 @@ internal sealed class FixedColumnWriter<T, TOrder>(PageSettings settings, int ma
         {
             int run = 1;
             while (k + run < indices.Length && indices[k + run] == indices[k] + run) run++;
-            source(array, indices[k], run, page.Slice(at, run));
+            Values(array, indices[k], run, page.Slice(at, run));
             at += run;
             k += run;
         }
         open.Length = at;
         if (Settings.Statistics && order.HasBounds) Bounds(page[start..at]);
         if (Bloom is { } bloom) Hash(bloom, page[start..at]);
+    }
+
+    // A dictionary column's values: its dictionary converted once (into native memory), the rows gathered by index.
+    private readonly NativeArray<T> _dictionaryValues = new();
+    private IArrowArray? _converted; // the dictionary converted last (the same array object for a batch's rows)
+    private bool _convertedWhole;    // whether every entry converted (else rows convert their entries one by one)
+
+    /// <summary>
+    /// The values of rows <paramref name="offset"/> .. +<paramref name="count"/> in the physical type (anything for null
+    /// rows): converted by the source, a dictionary column's from its converted dictionary. An entry the physical type
+    /// cannot hold is refused only where a row holds it.
+    /// </summary>
+    private void Values(IArrowArray array, int offset, int count, Span<T> destination)
+    {
+        if (array is not DictionaryArray d)
+        {
+            source(array, offset, count, destination);
+            return;
+        }
+        IArrowArray dictionary = d.Dictionary;
+        if (!ReferenceEquals(dictionary, _converted))
+        {
+            _converted = null;
+            _dictionaryValues.Reserve(dictionary.Length);
+            try
+            {
+                source(dictionary, 0, dictionary.Length, _dictionaryValues.AsSpan(0, dictionary.Length));
+                _convertedWhole = true;
+            }
+            catch (NotSupportedException)
+            {
+                _convertedWhole = false; // an entry no row may hold: the rows' own entries, one by one
+            }
+            _converted = dictionary;
+        }
+        ReadOnlySpan<T> values = _dictionaryValues.AsSpan(0, dictionary.Length);
+        for (int i = 0; i < count; i++)
+        {
+            if (d.IsNull(offset + i)) destination[i] = default;
+            else if (_convertedWhole) destination[i] = values[ArrowDictionaries.Index(d, offset + i)];
+            else source(dictionary, ArrowDictionaries.Index(d, offset + i), 1, destination.Slice(i, 1));
+        }
     }
 
     private static void Hash(BloomBuilder bloom, ReadOnlySpan<T> values)
@@ -461,13 +503,15 @@ internal sealed class FixedColumnWriter<T, TOrder>(PageSettings settings, int ma
     }
 
     protected override long ValueScratchBytes =>
-        _open.ScratchBytes + (long)_scratch.Capacity * Unsafe.SizeOf<T>() + _dictionary.ScratchBytes;
+        _open.ScratchBytes + (long)(_scratch.Capacity + _dictionaryValues.Capacity) * Unsafe.SizeOf<T>() + _dictionary.ScratchBytes;
 
     protected override void TrimValues()
     {
         _open.Trim();
         _scratch.Dispose();
         _dictionary.Trim();
+        _dictionaryValues.Dispose();
+        _converted = null;
     }
 
     public override void Dispose()
@@ -476,16 +520,18 @@ internal sealed class FixedColumnWriter<T, TOrder>(PageSettings settings, int ma
         _open.Dispose();
         _scratch.Dispose();
         _dictionary.Dispose();
+        _dictionaryValues.Dispose();
+        _converted = null;
     }
 }
 
-/// <summary>How byte-array statistics order their values.</summary>
 /// <summary>
 /// Whether a byte array column holds geometries: GEOMETRY (planar bounds and types), GEOGRAPHY with spherical edges
 /// (bounds on the sphere, as S2 makes them, and types), GEOGRAPHY of other edges (types: no bounds known to be right).
 /// </summary>
 internal enum GeoColumn { None, Geometry, SphericalGeography, Geography }
 
+/// <summary>How byte-array statistics order their values.</summary>
 internal enum BytesOrder
 {
     /// <summary>No bounds (INTERVAL, whose order is undefined).</summary>
@@ -821,7 +867,7 @@ internal sealed class BytesColumnWriter(PageSettings settings, int maxDef, int m
         if (array is BinaryArray binary)
         {
             ReadOnlySpan<int> offsets = binary.ValueOffsets.Slice(start, count + 1);
-            CopyBytes(open, binary.ValueBuffer.Span.Slice(offsets[0], offsets[count] - offsets[0]));
+            CopyBytes(open, binary.ValueBuffer.Span[offsets[0]..offsets[count]]);
             int shift = open.ArenaLength - offsets[0];
             Span<int> into = open.Offsets.AsSpan(first + 1, count);
             for (int k = 0; k < count; k++) into[k] = offsets[k + 1] + shift;

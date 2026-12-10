@@ -120,12 +120,12 @@ made only when the owner must wait for a helper.
   rethrows its failure.
 * **`Drop()`** skips it if no one started it, else waits.
 * **`Reset()`** readies it for its next run.
-* **`Help(budget)`** queues a pool item that runs it on a slot the caller already took (`TryEnter`).
-* **`Offer(budget)`** queues a pool item that takes a slot when it starts, if one is free.
-* Work reused by owners of different budgets (a pool of page jobs shared by writers) may be queued while a helper of
+* **`Offer(budget)`** queues a pool item that takes a slot when it starts, if one is free (a slot is never held by a
+  helper still queued).
+* Work reused by owners of different budgets (a pool of page jobs shared by writers) may be offered while a helper of
   an earlier run has not started yet: the work stays the pool's item only while every helper waiting to start was
-  queued the same way within the same budget; otherwise that helper carries its own (allocated), so each gives its
-  thread back to its own budget.
+  queued within the same budget; otherwise that helper carries its own (allocated), so each gives its thread back to
+  its own budget.
 
 Either way the work is offered **once**: when the pool item finds no slot, or someone claimed the work first, the
 owner runs it when it calls `Complete`. Use `ClaimedWork` for work its owner will reach anyway, where a helper only

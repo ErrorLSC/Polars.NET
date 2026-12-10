@@ -4,7 +4,6 @@ using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using Kaminari.Sazanami.Encodings;
 using Kaminari.Sazanami.Buffers;
-using Kaminari.Sazanami.Kernels;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Ordering;
 using Kaminari.Sazanami.Concurrency;
@@ -20,7 +19,7 @@ namespace Kaminari.Seseragi.Files.Parquet.Writing;
 /// stays in the caches (Sazanami's <see cref="FixedValueDictionary{T}"/>); past <see cref="TableLimit"/>, every hash is
 /// appended and the chunk's hashes are sorted and deduplicated at the end by buckets of their top bits (Sazanami's
 /// <see cref="HashKeys"/>), then inserted in that order, the order of the filter's blocks. Either way the filter is the
-/// same (a set of hashes, bits or-ed in). Large chunks finish on helper threads the writer's budget lends: bucket
+/// same (a set of hashes, bits or-ed in). Large chunks finish in parts, items of a group of the writer's budget: bucket
 /// ranges are independent, and ranges of whole blocks fill apart. Hashes, buckets and the bitsets are in native memory
 /// (each bitset handed to its chunk, the rest freed by <see cref="Dispose"/>).
 /// </summary>
@@ -128,52 +127,44 @@ internal sealed class BloomBuilder(ParquetBloomFilterOptions options, WorkBudget
     private static Span<byte> Bits(NativeBufferWriter bitset) => MemoryMarshal.AsMemory(bitset.WrittenMemory).Span;
 
     /// <summary>
-    /// Runs the <see cref="Parts"/> parts of <paramref name="work"/> on this thread and on the helpers the budget lends
-    /// (a helper that starts late finds none left: only the parts are waited for).
+    /// Runs the <see cref="Parts"/> parts of <paramref name="work"/>: the first here, the others as items of a group of
+    /// the budget, which a helper of the pool runs when it starts with a thread of the budget free, else this thread
+    /// joining them; the failure of the first part that failed rethrown, once every part is done.
     /// </summary>
     private void Run(Action<int> work)
     {
-        if (budget is not { Max: > 1 } lender || _count < 2 * TableLimit)
+        if (budget is not { Max: > 1 } || _count < 2 * TableLimit)
         {
             for (int part = 0; part < Parts; part++) work(part);
             return;
         }
-        int next = -1, completed = 0;
-        Exception? failure = null;
-        using var done = new ManualResetEventSlim(false); // set by the thread completing the last part, before Wait returns
-        for (int helper = 1; helper < Parts && lender.TryEnter(); helper++)
+        var group = new WorkGroup(budget);
+        var parts = new Work[Parts - 1];
+        for (int part = 1; part < Parts; part++)
         {
-            ThreadPool.UnsafeQueueUserWorkItem<object?>(_ =>
-            {
-                try
-                {
-                    Take();
-                }
-                finally
-                {
-                    lender.Exit();
-                }
-            }, null, preferLocal: false);
+            int p = part;
+            parts[part - 1] = group.Fork(() => work(p));
         }
-        Take();
-        done.Wait();
-        if (failure is not null) ExceptionDispatchInfo.Throw(failure);
-
-        void Take()
+        Exception? failure = null;
+        try
         {
-            int part;
-            while ((part = Interlocked.Increment(ref next)) < Parts)
+            work(0);
+        }
+        catch (Exception e)
+        {
+            failure = e;
+        }
+        foreach (Work part in parts)
+        {
+            try
             {
-                try
-                {
-                    work(part);
-                }
-                catch (Exception e)
-                {
-                    Interlocked.CompareExchange(ref failure, e, null);
-                }
-                if (Interlocked.Increment(ref completed) == Parts) done.Set();
+                group.Join(part);
+            }
+            catch (Exception e)
+            {
+                failure ??= e;
             }
         }
+        if (failure is not null) ExceptionDispatchInfo.Throw(failure);
     }
 }

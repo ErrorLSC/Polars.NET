@@ -93,21 +93,16 @@ public class ClaimedWorkTests
     });
 
     [Fact]
-    public Task Reused_work_helped_within_one_budget_and_offered_within_another_gives_each_its_threads_back() => OnOwnThread(() =>
+    public Task Reused_work_offered_within_two_budgets_gives_each_its_threads_back() => OnOwnThread(() =>
     {
-        // One work, reused run after run, queued for helpers alternately within two budgets, the two ways (helped: a
-        // thread taken by the caller; offered: one the helper takes), its earlier helpers often not started yet: each
-        // helper gives back to its own budget the thread its way says, and the work runs once a run.
+        // One work, reused run after run, offered to helpers alternately within two budgets, its earlier helpers often
+        // not started yet: each helper gives back to its own budget the thread it took, and the work runs once a run.
         var helped = new WorkBudget(1);
         var offered = new WorkBudget(1);
         var work = new Probe();
         for (int run = 0; run < 400; run++)
         {
-            if (run % 2 == 0)
-            {
-                if (helped.TryEnter()) work.Help(helped);
-            }
-            else work.Offer(offered);
+            work.Offer(run % 2 == 0 ? helped : offered);
             work.Complete();
             work.Again();
         }

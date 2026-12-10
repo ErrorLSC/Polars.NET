@@ -19,11 +19,10 @@ internal abstract class ClaimedWork : IThreadPoolWorkItem
     private object? _signal;
     private static readonly object Signalled = new();
     private Exception? _error;
-    // The budget of the helpers this work is queued for as the pool's item, and whether they took its thread before
-    // they were queued (Help) or take it as they start (Offer); changed only while no such helper waits to start.
+    // The budget of the helpers this work is queued for as the pool's item (each takes a thread of it as it starts);
+    // changed only while no such helper waits to start.
     private WorkBudget? _helpers;
-    private bool _taken;
-    private int _pending; // helpers queued as the pool's item that have not read the two above yet
+    private int _pending; // helpers queued as the pool's item that have not read it yet
     private long _queuedFor = -1; // the last run queued for a helper
 
     /// <summary>The work itself; its exception is kept for <see cref="Complete"/>.</summary>
@@ -132,23 +131,16 @@ internal abstract class ClaimedWork : IThreadPoolWorkItem
     /// <paramref name="budget"/> has a thread left, which it holds while it runs; else it leaves the work to whoever
     /// needs it. The thread is taken when the helper starts, never while it is queued.
     /// </summary>
-    public void Offer(WorkBudget budget) => Queue(budget, taken: false);
-
-    /// <summary>Queues the work for a helper on the thread pool, which holds a thread of <paramref name="budget"/> (taken by the caller) while it runs.</summary>
-    public void Help(WorkBudget budget) => Queue(budget, taken: true);
-
-    // The work is the pool's item (nothing allocated) when every helper of it still waiting to start was queued the
-    // same way, within the same budget: each takes or gives back its thread as it says. Queued otherwise meanwhile (work
-    // reused by another owner before an earlier helper started), a helper of its own carries the way (allocated).
-    // Only the owner queues: never two at once.
-    private void Queue(WorkBudget budget, bool taken)
+    // The work is the pool's item (nothing allocated) when every helper of it still waiting to start was queued within
+    // the same budget. Queued within another meanwhile (work reused by another owner before an earlier helper started),
+    // a helper of its own carries its budget (allocated). Only the owner queues: never two at once.
+    public void Offer(WorkBudget budget)
     {
         Volatile.Write(ref _queuedFor, Volatile.Read(ref _state) >> 2);
-        if (Volatile.Read(ref _pending) == 0) (_helpers, _taken) = (budget, taken);
-        else if (_helpers != budget || _taken != taken)
+        if (Volatile.Read(ref _pending) == 0) _helpers = budget;
+        else if (_helpers != budget)
         {
-            ThreadPool.UnsafeQueueUserWorkItem(static state => state.Work.RunAsHelper(state.Budget, state.Taken), (Work: this, Budget: budget, Taken: taken),
-                preferLocal: false);
+            ThreadPool.UnsafeQueueUserWorkItem(static state => state.Work.RunAsHelper(state.Budget), (Work: this, Budget: budget), preferLocal: false);
             return;
         }
         Interlocked.Increment(ref _pending);
@@ -157,25 +149,13 @@ internal abstract class ClaimedWork : IThreadPoolWorkItem
 
     void IThreadPoolWorkItem.Execute()
     {
-        (WorkBudget budget, bool taken) = (_helpers!, _taken);
-        Interlocked.Decrement(ref _pending); // after reading them: the owner may change them from now on
-        RunAsHelper(budget, taken);
+        WorkBudget budget = _helpers!;
+        Interlocked.Decrement(ref _pending); // after reading it: the owner may change it from now on
+        RunAsHelper(budget);
     }
 
-    private void RunAsHelper(WorkBudget budget, bool taken)
+    private void RunAsHelper(WorkBudget budget)
     {
-        if (taken)
-        {
-            try
-            {
-                if (TryClaimQueued()) Run();
-            }
-            finally
-            {
-                budget.Exit();
-            }
-            return;
-        }
         if (State != 0 || !budget.TryEnter()) return;
         try
         {
