@@ -4,7 +4,6 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
-using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Kernels;
 using Kaminari.Seseragi.Files.Parquet.Schema;
@@ -243,36 +242,38 @@ internal static class Decimals
         return value;
     }
 
+    /// <summary>
+    /// Big-endian two's complement of any length as Int128 (an empty span is 0); false when it does not fit (bytes beyond
+    /// the last 16 that are not sign extension).
+    /// </summary>
+    public static bool TryInt128(ReadOnlySpan<byte> bigEndian, out Int128 value)
+    {
+        value = 0;
+        if (bigEndian.IsEmpty) return true;
+        if (bigEndian.Length > 16)
+        {
+            bool negative = (sbyte)bigEndian[0] < 0;
+            int extra = bigEndian.Length - 16;
+            if (bigEndian[..extra].ContainsAnyExcept(negative ? (byte)0xFF : (byte)0) || (sbyte)bigEndian[extra] < 0 != negative) return false;
+            bigEndian = bigEndian[extra..];
+        }
+        value = bigEndian.Length <= 8 ? Long(bigEndian) : new Int128((ulong)Long(bigEndian[..^8]), BinaryPrimitives.ReadUInt64BigEndian(bigEndian[^8..]));
+        return true;
+    }
+
     /// <summary>Big-endian two's complement (any length) to Int128, checked against the precision.</summary>
     public static Int128 ToInt128(ReadOnlySpan<byte> bigEndian, LeafType type)
     {
-        if (bigEndian.IsEmpty) return 0;
-        Int128 value;
-        if (bigEndian.Length <= 8) value = Long(bigEndian);
-        else if (bigEndian.Length <= 16) value = new Int128((ulong)Long(bigEndian[..^8]), BinaryPrimitives.ReadUInt64BigEndian(bigEndian[^8..]));
-        else
-        {
-            value = (sbyte)bigEndian[0] < 0 ? -1 : 0;
-            for (int i = 0; i < bigEndian.Length; i++)
-            {
-                if (i < bigEndian.Length - 16 && bigEndian[i] != ((sbyte)bigEndian[0] < 0 ? 0xFF : 0)) throw TooWide(new BigInteger(bigEndian, isBigEndian: true).ToString(System.Globalization.CultureInfo.InvariantCulture), type);
-                value = (value << 8) | bigEndian[i];
-            }
-            if (((sbyte)bigEndian[^16] < 0) != ((sbyte)bigEndian[0] < 0)) throw TooWide(new BigInteger(bigEndian, isBigEndian: true).ToString(System.Globalization.CultureInfo.InvariantCulture), type);
-        }
+        if (!TryInt128(bigEndian, out Int128 value))
+            throw TooWide(new BigInteger(bigEndian, isBigEndian: true).ToString(System.Globalization.CultureInfo.InvariantCulture), type);
         Int128 bound = Bound(type.Precision);
         if (value >= bound || value <= -bound) throw TooWide(value.ToString(System.Globalization.CultureInfo.InvariantCulture), type);
         return value;
     }
 
-    /// <summary>Big-endian two's complement to a 256-bit little-endian value, checked against the precision.</summary>
-    public static Int256Bits ToInt256(ReadOnlySpan<byte> bigEndian, LeafType type)
-    {
-        var value = new BigInteger(bigEndian, isBigEndian: true);
-        if (BigInteger.Abs(value) >= BigInteger.Pow(10, type.Precision)) throw TooWide(value.ToString(System.Globalization.CultureInfo.InvariantCulture), type);
-        Span<byte> bytes = stackalloc byte[32];
-        bytes.Fill(value.Sign < 0 ? (byte)0xFF : (byte)0);
-        value.TryWriteBytes(bytes, out _, isUnsigned: false, isBigEndian: false);
-        return MemoryMarshal.Read<Int256Bits>(bytes);
-    }
+    /// <summary>Big-endian two's complement to a 256-bit little-endian value, checked against the precision (nothing allocated but for an error).</summary>
+    public static Int256Bits ToInt256(ReadOnlySpan<byte> bigEndian, LeafType type) =>
+        Int256Math.TryFromBigEndian(bigEndian, out Int256Bits value) && Int256Math.FitsDigits(value, type.Precision)
+            ? value
+            : throw TooWide(new BigInteger(bigEndian, isBigEndian: true).ToString(System.Globalization.CultureInfo.InvariantCulture), type);
 }

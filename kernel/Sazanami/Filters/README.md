@@ -13,6 +13,7 @@ a vectorized comparison over a column, or a Bloom filter of your own.
 | The predicate checked and compiled once, then evaluated on each batch into a mask of the rows where it is true | `FilterProgram` (`Create`, `Evaluate`, `Columns`, `TakesDictionaries`) |
 | Row masks as 64-bit words, and their algebra | `Masks` (`Words`, `LastWord`, `Fill`, `SetRange`, `And`, `Or`, `AndNot`, `Not`, `Count`, `IsZero`, `IsFull`) |
 | The first set bits of a mask kept, the rest cleared (a row limit after a filter) | `Masks.KeepFirst` |
+| The next set or clear bit of a mask in a range (runs of set bits walked) | `Masks.NextSet` / `Masks.NextClear` |
 | An Arrow bitmap at a bit offset as a mask; a mask as one byte per row (definition levels) | `Masks.Load` / `Masks.ToBytes` |
 | A word of bits where 64 bytes or ints equal a value | `Masks.Equal` |
 | A test of every value of a fixed-width column against a scalar, or of two columns pairwise, into a mask | `CompareKernels.Run` with a `ValueTests` test (`Eq`, `Lt`, `TotalLt`, `IsNaN`, …) |
@@ -65,8 +66,9 @@ value), so callers combine its result with the validity.
 ## Bloom filters
 
 * **`SplitBlockBloomFilter`** is Parquet's (blocks of 256 bits in eight 32-bit words). The caller hashes: Parquet takes
-  XXH64 with seed 0 of the value's PLAIN encoding. Its bitset is a `byte[]` of whole blocks; `BlocksFor(distinct,
-  falsePositiveRate)` sizes it (a power of two).
+  XXH64 with seed 0 of the value's PLAIN encoding. Its bitset is whole blocks of native memory (a copy of the bytes
+  given, or `Empty(blocks)`): dispose it. `BlocksFor(distinct, falsePositiveRate)` sizes it (a power of two); the
+  static `Insert(bitset, hash)` writes a bitset that lives elsewhere (a writer's).
 * **`HiveBloomFilter`** is ORC's (`BloomFilter` / `BloomFilterUtf8`), sized as Java sizes it (`Size`): longs hash by
   Thomas Wang's mix (`LongHash`), doubles by their bits with every NaN as one (`DoubleBits`), bytes by Hive's 64-bit
   Murmur3 (`Hashing.Murmur3.Hash64`). Its words are native memory: dispose it. `CopyTo` writes them as ORC stores them;

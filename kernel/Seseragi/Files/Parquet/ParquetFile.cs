@@ -41,9 +41,6 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
     /// <summary>The page indexes of the column chunks, read as readers ask for them and kept for every reader.</summary>
     internal PageIndexes PageIndexes => LazyInitializer.EnsureInitialized(ref field, () => new PageIndexes(this));
 
-    /// <summary>The Bloom filters of the column chunks, read as readers ask for them and kept for every reader.</summary>
-    internal BloomFilters BloomFilters => LazyInitializer.EnsureInitialized(ref field, () => new BloomFilters(this));
-
     private SchemaShape? _shape;
     private Apache.Arrow.Schema? _schema;
 

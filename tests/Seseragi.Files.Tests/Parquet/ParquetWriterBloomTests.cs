@@ -29,6 +29,7 @@ public sealed class ParquetWriterBloomTests : IDisposable
     private static readonly ParquetColumnOptions Bloom = new() { BloomFilter = new ParquetBloomFilterOptions() };
 
     /// <summary>The filter of a chunk, read from the file's bytes (null when it has none).</summary>
+    // The chunk's filter (the caller disposes it), or null.
     private static SplitBlockBloomFilter? Filter(byte[] file, ColumnChunk chunk)
     {
         ColumnMetaData meta = chunk.MetaData!;
@@ -36,7 +37,7 @@ public sealed class ParquetWriterBloomTests : IDisposable
         BloomFilterHeader header = BloomFilterHeader.Parse(file.AsSpan((int)offset), out int length);
         Assert.Equal((1, 1, 1), (header.Algorithm, header.Hash, header.Compression)); // split blocks, XXH64, uncompressed
         Assert.Equal(length + header.NumBytes, meta.BloomFilterLength);
-        return new SplitBlockBloomFilter(file.AsSpan((int)offset + length, header.NumBytes).ToArray());
+        return new SplitBlockBloomFilter(file.AsSpan((int)offset + length, header.NumBytes));
     }
 
     private static ulong Hash(ReadOnlySpan<byte> plain) => XxHash64.HashToUInt64(plain);
@@ -148,7 +149,7 @@ public sealed class ParquetWriterBloomTests : IDisposable
             for (int k = 0; k < leaves.Length; k++)
             {
                 ColumnChunk chunk = group.Columns[k];
-                SplitBlockBloomFilter filter = Filter(bytes, chunk) ?? throw new Xunit.Sdk.XunitException($"leaf {k} has no Bloom filter");
+                using SplitBlockBloomFilter filter = Filter(bytes, chunk) ?? throw new Xunit.Sdk.XunitException($"leaf {k} has no Bloom filter");
                 IArrowArray leaf = leaves[k].Leaf(batch.Column(leaves[k].Column));
                 HashSet<ulong> hashes = [.. PlainValues(leaf, (int)groupStart, (int)group.NumRows).Select(v => Hash(v))];
                 foreach (ulong h in hashes) Assert.True(filter.MightContain(h), $"leaf {k} row group {group.Ordinal}: a value the chunk holds is ruled out");
@@ -182,7 +183,7 @@ public sealed class ParquetWriterBloomTests : IDisposable
         });
         byte[] bytes = File.ReadAllBytes(path);
         using var file = ParquetFile.Open(path);
-        SplitBlockBloomFilter filter = Filter(bytes, file.Metadata.Thrift!.RowGroups[0].Columns[0])!;
+        using SplitBlockBloomFilter filter = Filter(bytes, file.Metadata.Thrift!.RowGroups[0].Columns[0])!;
         Assert.All(values, v => Assert.True(filter.MightContain(Hash(Le(v!.Value)))));
         int probes = 400_000, passed = 0;
         for (long i = 0; i < probes; i++)
@@ -220,9 +221,10 @@ public sealed class ParquetWriterBloomTests : IDisposable
         ColumnChunk[] chunks = [.. file.Metadata.Thrift!.RowGroups[0].Columns];
         foreach (var (chunk, blocks) in (IEnumerable<(ColumnChunk, int)>)[(chunks[0], Math.Min(SplitBlockBloomFilter.BlocksFor(distinct, 0.01), 32_768)), (chunks[1], 8)])
         {
-            var expected = SplitBlockBloomFilter.Empty(blocks);
+            using var expected = SplitBlockBloomFilter.Empty(blocks);
+            using SplitBlockBloomFilter written = Filter(bytes, chunk)!;
             for (long v = 0; v < distinct; v++) expected.Insert(Hash(Le(v)));
-            Assert.True(expected.Bitset.SequenceEqual(Filter(bytes, chunk)!.Bitset), $"{distinct} distinct values, {blocks} blocks");
+            Assert.True(expected.Bitset.SequenceEqual(written.Bitset), $"{distinct} distinct values, {blocks} blocks");
         }
     }
 
@@ -246,12 +248,12 @@ public sealed class ParquetWriterBloomTests : IDisposable
         });
         byte[] bytes = File.ReadAllBytes(path);
         using var file = ParquetFile.Open(path);
-        int[] sizes = [.. file.Metadata.Thrift!.RowGroups[0].Columns.Select(c => Filter(bytes, c)!.Bitset.Length)];
+        int[] sizes = [.. file.Metadata.Thrift!.RowGroups[0].Columns.Select(c => { using SplitBlockBloomFilter f = Filter(bytes, c)!; return f.Bitset.Length; })];
         int counted = SplitBlockBloomFilter.BlocksFor(50_000, 0.01) * 32;
         Assert.Equal([counted, counted, SplitBlockBloomFilter.BlocksFor(1000, 0.01) * 32, 4096, 32], sizes);
         foreach (ColumnChunk chunk in file.Metadata.Thrift!.RowGroups[0].Columns)
         {
-            SplitBlockBloomFilter filter = Filter(bytes, chunk)!;
+            using SplitBlockBloomFilter filter = Filter(bytes, chunk)!;
             Assert.All(Enumerable.Range(0, 50_000), v => Assert.True(filter.MightContain(Hash(Le((long)v)))));
         }
     }
@@ -286,7 +288,7 @@ public sealed class ParquetWriterBloomTests : IDisposable
         {
             ColumnChunk[] chunks = file.Metadata.Thrift!.RowGroups[0].Columns;
             Assert.Equal([false, false, false, false, false, false, false, false, false, false, true, false, true],
-                chunks.Select(c => Filter(bytes, c) is not null));
+                chunks.Select(c => c.MetaData!.BloomFilterOffset is not null));
         }
 
         void Refused(string why, Dictionary<string, ParquetColumnOptions> columns, RecordBatch? other = null)

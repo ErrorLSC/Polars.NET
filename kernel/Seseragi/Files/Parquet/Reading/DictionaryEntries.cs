@@ -40,7 +40,6 @@ internal sealed class ByteArrayEntries : DictionaryEntries
 {
     private NativeScratch<int> _offsets;
     private NativeScratch<byte> _data;
-    private readonly int _length;
 
     /// <summary>The PLAIN BYTE_ARRAY values of a dictionary page (checked to be UTF-8 when <paramref name="utf8"/>).</summary>
     public ByteArrayEntries(ReadOnlySpan<byte> plain, int count, bool utf8) : base(count)
@@ -67,7 +66,7 @@ internal sealed class ByteArrayEntries : DictionaryEntries
                 at += value.Length;
                 ends[i + 1] = at;
             }
-            _length = at;
+            Length = at;
         }
         catch
         {
@@ -78,10 +77,10 @@ internal sealed class ByteArrayEntries : DictionaryEntries
 
     public ReadOnlySpan<int> Offsets => _offsets.AsSpan(0, Count + 1);
 
-    public ReadOnlySpan<byte> Data => _data.AsSpan(0, _length);
+    public ReadOnlySpan<byte> Data => _data.AsSpan(0, Length);
 
     /// <summary>The bytes of all entries.</summary>
-    public int Length => _length;
+    public int Length { get; }
 
     /// <summary>Entry <paramref name="e"/>.</summary>
     public ReadOnlySpan<byte> this[int e] => Data[_offsets[e].._offsets[e + 1]];

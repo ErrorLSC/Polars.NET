@@ -16,17 +16,17 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// </summary>
 public sealed class ParquetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
-    private readonly ParquetReader _reader;
     private readonly TypedRows<T> _rows;
 
     internal ParquetReader(ParquetFile file, Expression<Func<T, bool>>? where, ParquetReadOptions? options)
     {
         options ??= new ParquetReadOptions();
-        TypedRead<T> read = ParquetTypedRows.Plan(where, [.. file.Schema.FieldsList.Select(f => f.Name)],
-            o => new Apache.Arrow.Schema([.. file.Mapping(o).Columns.Select(c => c.Field)], null), options, "file");
-        _reader = file.OpenReader(read.Options);
-        FiltersExactly = read.Exact ?? _reader.FiltersExactly;
-        _rows = new TypedRows<T>(_reader.ReadBatches, _reader.ReadBatchesAsync, read.Client, read.MaxRows, options.MaxDegreeOfParallelism);
+        // The predicate lowered over the columns as the file maps them for the options.
+        TypedPlan<T> plan = TypedRows.Plan(where, [.. file.Schema.FieldsList.Select(f => f.Name)],
+            columns => new Apache.Arrow.Schema([.. file.Mapping(options with { Columns = columns }).Columns.Select(c => c.Field)], null), options.TypedRequest, "file");
+        Inner = file.OpenReader(options.Typed(plan));
+        FiltersExactly = plan.Exact ?? Inner.FiltersExactly;
+        _rows = new TypedRows<T>(Inner.ReadBatches, Inner.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.MaxDegreeOfParallelism);
     }
 
     /// <summary>
@@ -38,10 +38,10 @@ public sealed class ParquetReader<[DynamicallyAccessedMembers(DynamicallyAccesse
     public bool FiltersExactly { get; }
 
     /// <summary>The reader of the batches (tests).</summary>
-    internal ParquetReader Inner => _reader;
+    internal ParquetReader Inner { get; }
 
     /// <summary>The batches' schema: the columns read for the members of <typeparamref name="T"/>.</summary>
-    public Apache.Arrow.Schema Schema => _reader.Schema;
+    public Apache.Arrow.Schema Schema => Inner.Schema;
 
     /// <summary>
     /// Reads the rows, batch by batch (each batch's memory freed once its rows are made, or, when they point into it — Variant and Wkb members — once the consumer is past them: such a value is read before the reader moves on, or kept with Copy(); ReadList keeps them all). With
@@ -60,9 +60,9 @@ public sealed class ParquetReader<[DynamicallyAccessedMembers(DynamicallyAccesse
     /// <inheritdoc cref="ReadList"/>
     internal Task<List<T>> ReadListAsync(CancellationToken cancellationToken) => _rows.ReadListAsync(cancellationToken);
 
-    /// <summary>Disposes the reader (batches being decoded are dropped).</summary>
-    public void Dispose() => _reader.Dispose();
+    /// <summary>Disposes the reader: rows being read end with <see cref="ObjectDisposedException"/> at the next batch.</summary>
+    public void Dispose() => Inner.Dispose();
 
     /// <inheritdoc cref="Dispose"/>
-    public ValueTask DisposeAsync() => _reader.DisposeAsync();
+    public ValueTask DisposeAsync() => Inner.DisposeAsync();
 }

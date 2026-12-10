@@ -1,7 +1,6 @@
 using System.Runtime.CompilerServices;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
-using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 

@@ -1,12 +1,9 @@
-using System.Buffers;
 using System.Buffers.Binary;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Unicode;
 using Kaminari.Sazanami.Encodings;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
-using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Kernels;
@@ -169,8 +166,7 @@ internal sealed class FixedLeafReader<T, TConvert>(PageReader pages, SchemaNode 
 
     protected override void AppendPlain(int rows, SlotMask mask, int valid, ReadOnlySpan<byte> values, ref int position)
     {
-        int bytes = valid * TConvert.Width(Type);
-        if (bytes > values.Length - position) throw new ParquetFormatException($"the page holds fewer values than its {valid} present ones.");
+        int bytes = PlainBytes(valid, TConvert.Width(Type), values.Length - position);
         ReadOnlySpan<byte> plain = values.Slice(position, bytes);
         if (mask.IsEmpty)
         {
@@ -189,12 +185,8 @@ internal sealed class FixedLeafReader<T, TConvert>(PageReader pages, SchemaNode 
         position += bytes;
     }
 
-    protected override void SkipPlain(int valid, ReadOnlySpan<byte> values, ref int position)
-    {
-        int bytes = valid * TConvert.Width(Type);
-        if (bytes > values.Length - position) throw new ParquetFormatException($"the page holds fewer values than its {valid} present ones.");
-        position += bytes;
-    }
+    protected override void SkipPlain(int valid, ReadOnlySpan<byte> values, ref int position) =>
+        position += PlainBytes(valid, TConvert.Width(Type), values.Length - position);
 
     protected override void AppendFromDictionary(int rows, SlotMask mask, ReadOnlySpan<int> indices)
     {
@@ -353,11 +345,6 @@ internal sealed class BinaryLeafReader(PageReader pages, SchemaNode leaf, LeafTy
         _builder.AppendValues(data, starts, lengths, MaskBytes(mask), total);
     }
 
-    protected override void SkipPlain(int valid, ReadOnlySpan<byte> values, ref int position)
-    {
-        for (int i = 0; i < valid; i++) LeafReaders.NextByteArray(values, ref position);
-    }
-
     public override void Dispose()
     {
         PlainScratch.Return(ref _starts, ref _lengths);
@@ -427,11 +414,6 @@ internal sealed class BinaryViewLeafReader(PageReader pages, SchemaNode leaf, Le
         var (_, longBytes) = LeafReaders.Totals(lengths, NativeBinaryViewBuilder.MaxInline);
         if (_utf8) LeafReaders.ValidateUtf8(data, starts, lengths);
         _builder.AppendValues(data, starts, lengths, mask, longBytes);
-    }
-
-    protected override void SkipPlain(int valid, ReadOnlySpan<byte> values, ref int position)
-    {
-        for (int i = 0; i < valid; i++) LeafReaders.NextByteArray(values, ref position);
     }
 
     public override void Dispose()
@@ -570,11 +552,6 @@ internal sealed class DictionaryOutputLeafReader(PageReader pages, SchemaNode le
         base.Dispose();
     }
 
-    protected override void SkipPlain(int valid, ReadOnlySpan<byte> values, ref int position)
-    {
-        for (int i = 0; i < valid; i++) LeafReaders.NextByteArray(values, ref position);
-    }
-
     protected override void AppendFromDictionary(int rows, SlotMask mask, ReadOnlySpan<int> indices)
     {
         if (!deduplicate && DictionaryCount <= WholeDictionaryEntries)
@@ -655,8 +632,7 @@ internal sealed class FixedBinaryLeafReader(PageReader pages, SchemaNode leaf, L
 
     protected override void AppendPlain(int rows, SlotMask mask, int valid, ReadOnlySpan<byte> values, ref int position)
     {
-        int bytes = valid * _width;
-        if (bytes > values.Length - position) throw new ParquetFormatException($"the page holds fewer values than its {valid} present ones.");
+        int bytes = PlainBytes(valid, _width, values.Length - position);
         ReadOnlySpan<byte> present = MaskBytes(mask);
         Span<byte> slots = _builder.AppendSlots(rows, present);
         values.Slice(position, bytes).CopyTo(slots);
@@ -664,12 +640,7 @@ internal sealed class FixedBinaryLeafReader(PageReader pages, SchemaNode leaf, L
         SpreadBytes(slots, valid, present);
     }
 
-    protected override void SkipPlain(int valid, ReadOnlySpan<byte> values, ref int position)
-    {
-        int bytes = valid * _width;
-        if (bytes > values.Length - position) throw new ParquetFormatException($"the page holds fewer values than its {valid} present ones.");
-        position += bytes;
-    }
+    protected override void SkipPlain(int valid, ReadOnlySpan<byte> values, ref int position) => position += PlainBytes(valid, _width, values.Length - position);
 
     protected override void AppendFromDictionary(int rows, SlotMask mask, ReadOnlySpan<int> indices)
     {
@@ -734,11 +705,6 @@ internal sealed class ByteArrayDecimalLeafReader<T>(PageReader pages, SchemaNode
             if (!mask.IsEmpty && present[i] == 0) continue;
             slots[i] = convert(LeafReaders.NextByteArray(values, ref position), Type);
         }
-    }
-
-    protected override void SkipPlain(int valid, ReadOnlySpan<byte> values, ref int position)
-    {
-        for (int i = 0; i < valid; i++) LeafReaders.NextByteArray(values, ref position);
     }
 
     protected override void AppendFromDictionary(int rows, SlotMask mask, ReadOnlySpan<int> indices)

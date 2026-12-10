@@ -2,6 +2,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Compression;
 using Kaminari.Sazanami.Encodings;
+using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet;
@@ -43,20 +44,33 @@ public class ParquetReaderTests
     [InlineData("matrix/enc_spark_v2.parquet")]
     public async Task RowRanges_ReadWhatAFullReadSlices(string name)
     {
+        // Each row group fetched (whole, or the pages holding the rows) and read whole, then by ranges of its rows.
         using var file = ParquetFile.Open(ParquetFixtures.FullPath(name));
-        using var reader = file.OpenReader(new() { BatchSize = 13 });
+        long first = 0;
         for (int g = 0; g < file.Thrift.RowGroups.Length; g++)
         {
             long rows = file.Thrift.RowGroups[g].NumRows;
-            List<string> full;
-            using (var chunks = await reader.Fetch(g, useAsync: true, default)) full = Rows(reader.Decode(g, chunks));
+            var options = new ParquetReadOptions { BatchSize = 13, RowGroups = [g], Reading = ChunkReading.Fetch, MaxDegreeOfParallelism = 1 };
+            List<string> full = await RowsAsync(options);
             Assert.Equal(rows, full.Count);
             (long Start, long Count)[] ranges = [(1, 3), (rows / 3, 17), (rows / 2 + 5, 1), (rows - 2, 2)];
-            ranges = [.. ranges.Where(r => r.Start + r.Count <= rows).DistinctBy(r => r.Start).OrderBy(r => r.Start)];
+            ranges = [.. ranges.Where(r => r.Start >= 0 && r.Start + r.Count <= rows).DistinctBy(r => r.Start).OrderBy(r => r.Start)];
             ranges = [.. ranges.Where((r, i) => i == 0 || r.Start >= ranges[i - 1].Start + ranges[i - 1].Count)];
-            List<string> sliced;
-            using (var chunks = await reader.Fetch(g, useAsync: false, default)) sliced = Rows(reader.Decode(g, chunks, ranges));
-            Assert.Equal([.. ranges.SelectMany(r => full.Skip((int)r.Start).Take((int)r.Count))], sliced);
+            if (ranges.Length > 0)
+            {
+                using ParquetReader reader = file.OpenReader(options with { Rows = RowRanges.Of([.. ranges.Select(r => (first + r.Start, r.Count))]) });
+                List<string> sliced = Rows(reader.ReadBatches());
+                Assert.Equal([.. ranges.SelectMany(r => full.Skip((int)r.Start).Take((int)r.Count))], sliced);
+            }
+            first += rows;
+        }
+
+        async Task<List<string>> RowsAsync(ParquetReadOptions options)
+        {
+            await using ParquetReader reader = file.OpenReader(options);
+            List<RecordBatch> batches = [];
+            await foreach (RecordBatch b in reader.ReadBatchesAsync()) batches.Add(b);
+            return Rows(batches);
         }
     }
 

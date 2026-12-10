@@ -21,14 +21,16 @@ public sealed class ParquetDatasetReader<[DynamicallyAccessedMembers(Dynamically
     {
         options ??= new ParquetReadOptions();
         string? path = dataset.Options.FilePathColumn;
-        TypedRead<T> read = ParquetTypedRows.Plan(where, [.. dataset.Schema.FieldsList.Select(f => f.Name)], dataset.FilterSchema, options, "dataset");
+        TypedPlan<T> plan = TypedRows.Plan(where, [.. dataset.Schema.FieldsList.Select(f => f.Name)],
+            columns => dataset.FilterSchema(options with { Columns = columns }), options.TypedRequest, "dataset");
+        ParquetReadOptions typed = options.Typed(plan);
         // The file path column is not selected: every batch carries it.
-        ParquetReadOptions selected = path is not null && read.Options.Columns is { } columns && columns.Contains(path)
-            ? read.Options with { Columns = [.. columns.Where(c => c != path)] }
-            : read.Options;
+        ParquetReadOptions selected = path is not null && typed.Columns is { } columns && columns.Contains(path)
+            ? typed with { Columns = [.. columns.Where(c => c != path)] }
+            : typed;
         _reader = dataset.OpenReader(selected);
-        FiltersExactly = read.Exact ?? _reader.FiltersExactly;
-        _rows = new TypedRows<T>(_reader.ReadBatches, _reader.ReadBatchesAsync, read.Client, read.MaxRows, options.MaxDegreeOfParallelism);
+        FiltersExactly = plan.Exact ?? _reader.FiltersExactly;
+        _rows = new TypedRows<T>(_reader.ReadBatches, _reader.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.MaxDegreeOfParallelism);
     }
 
     /// <inheritdoc cref="ParquetReader{T}.FiltersExactly"/>

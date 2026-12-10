@@ -178,6 +178,16 @@ public sealed record ParquetReadOptions
     /// <summary>Whether a column's slices that start in one page decode as one (for measurements).</summary>
     internal bool MergeCoarseSlices { get; init; } = true;
 
+    /// <summary>What a typed reader asks of its plan: these options' columns (or paths), filter and rows.</summary>
+    internal TypedRequest TypedRequest => new(Columns, ColumnPaths is not null, Filter, MaxRows, "Parquet");
+
+    /// <summary>The options a typed reader reads its batches with: the plan's columns, rows and filter.</summary>
+    internal ParquetReadOptions Typed<T>(TypedPlan<T> plan)
+    {
+        ParquetReadOptions chosen = this with { Columns = plan.Columns, MaxRows = plan.MaxRows };
+        return plan.FilterRows ? chosen with { Filter = plan.Filter, FilterRows = true } : chosen;
+    }
+
     internal void Validate()
     {
         if (BatchSize <= 0) throw new ArgumentOutOfRangeException(nameof(BatchSize), BatchSize, "The batch size must be positive.");

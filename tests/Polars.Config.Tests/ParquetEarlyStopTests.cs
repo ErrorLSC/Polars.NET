@@ -74,6 +74,57 @@ public class ParquetEarlyStopTests
     }
 
     /// <summary>
+    /// A column failing while the others of its row group decode side by side (blocking, and asynchronously): what the
+    /// other columns made is freed, none waits for the finalizer.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AColumnFailingBesideOthers_LeavesNoBatchMemoryBehind(bool async)
+    {
+        // Three columns of one row group; a byte in the middle of y's chunk flipped, found by its page's checksum.
+        var schema = new Schema([new Apache.Arrow.Field("x", Apache.Arrow.Types.Int64Type.Default, false), new Apache.Arrow.Field("y", Apache.Arrow.Types.Int64Type.Default, false),
+            new Apache.Arrow.Field("z", Apache.Arrow.Types.Int64Type.Default, false)], null);
+        var columns = new Int64Array.Builder[3];
+        for (int c = 0; c < 3; c++)
+        {
+            columns[c] = new Int64Array.Builder();
+            for (int i = 0; i < 20_000; i++) columns[c].Append(i * (c + 1));
+        }
+        byte[] bytes;
+        using (var batch = new RecordBatch(schema, [.. columns.Select(b => (IArrowArray)b.Build())], 20_000))
+        using (var memory = new MemoryStream())
+        {
+            ParquetWriter.Write(memory, schema, [batch], new ParquetWriteOptions { Compression = Kaminari.Seseragi.Files.NoCompression.Instance, Dictionary = false, DataPageRows = 1000, LeaveOpen = true });
+            bytes = memory.ToArray();
+        }
+        using (var file = ParquetFile.Open(bytes.AsMemory()))
+        {
+            var y = file.Thrift.RowGroups[0].Columns[1].MetaData!;
+            bytes[y.DataPageOffset + y.TotalCompressedSize / 2] ^= 0x55;
+        }
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        long before = NativeBatchMemory.Live;
+        for (int round = 0; round < 3; round++)
+        {
+            using var file = ParquetFile.Open(bytes.AsMemory());
+            using var reader = file.OpenReader(new() { MaxDegreeOfParallelism = 4, VerifyChecksums = true });
+            var e = async
+                ? await Assert.ThrowsAsync<Kaminari.Seseragi.Files.Parquet.ParquetFormatException>(async () =>
+                {
+                    await foreach (RecordBatch b in reader.ReadBatchesAsync()) b.Dispose();
+                })
+                : Assert.Throws<Kaminari.Seseragi.Files.Parquet.ParquetFormatException>(() =>
+                {
+                    foreach (RecordBatch b in reader.ReadBatches()) b.Dispose();
+                });
+            Assert.Contains("CRC", e.Message);
+        }
+        Assert.Equal(before, NativeBatchMemory.Live);
+    }
+
+    /// <summary>
     /// A consumer of typed rows that stops early leaves no batch memory behind: the batches being turned into rows on
     /// other threads are waited for and freed, the rows not taken dropped.
     /// </summary>

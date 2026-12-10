@@ -1,9 +1,7 @@
-using System.Buffers;
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Kaminari.Sazanami.Arrow.Builders;
-using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Encodings;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Buffers;
@@ -49,7 +47,6 @@ internal abstract class LeafReader : IDisposable
     private bool _ownsEntries;
     private SharedDictionary? _sharedDictionary; // a slice's dictionary, not taken yet
     private bool _dictionaryFirst;               // taken before the first data page (else at the first one encoded by it)
-    private int _dictionariesLoaded;
     private NativeScratch<int> _indices;
     private int _indexAt;
 
@@ -183,8 +180,22 @@ internal abstract class LeafReader : IDisposable
     /// <summary>Appends <paramref name="rows"/> slots (null where <paramref name="mask"/> says so; all valid when it is empty) from PLAIN values.</summary>
     protected abstract void AppendPlain(int rows, SlotMask mask, int valid, ReadOnlySpan<byte> values, ref int position);
 
-    /// <summary>Skips <paramref name="valid"/> PLAIN values.</summary>
-    protected abstract void SkipPlain(int valid, ReadOnlySpan<byte> values, ref int position);
+    /// <summary>Skips <paramref name="valid"/> PLAIN values: BYTE_ARRAY values (a length, then the bytes) unless a kind of other values says how.</summary>
+    protected virtual void SkipPlain(int valid, ReadOnlySpan<byte> values, ref int position)
+    {
+        for (int i = 0; i < valid; i++) LeafReaders.NextByteArray(values, ref position);
+    }
+
+    /// <summary>
+    /// The bytes of <paramref name="valid"/> PLAIN values of <paramref name="width"/> bytes, at most the
+    /// <paramref name="left"/> bytes left in the page.
+    /// </summary>
+    /// <exception cref="ParquetFormatException">The page holds fewer.</exception>
+    protected static int PlainBytes(int valid, int width, int left)
+    {
+        long bytes = (long)valid * width;
+        return bytes <= left ? (int)bytes : throw new ParquetFormatException($"the page holds fewer values than its {valid} present ones.");
+    }
 
     /// <summary>Appends slots from dictionary entries (the indices of the valid ones, checked against the dictionary).</summary>
     protected abstract void AppendFromDictionary(int rows, SlotMask mask, ReadOnlySpan<int> indices);
@@ -320,7 +331,7 @@ internal abstract class LeafReader : IDisposable
     }
 
     /// <summary>The dictionaries this reader loaded (for tests and measurements): 0 or 1, none when it took another slice's.</summary>
-    public int DictionariesLoaded => _dictionariesLoaded;
+    public int DictionariesLoaded { get; private set; }
 
     /// <summary>Whether this slice's reader took the chunk's shared dictionary (for tests and measurements).</summary>
     public bool TookSharedDictionary { get; private set; }
@@ -336,7 +347,7 @@ internal abstract class LeafReader : IDisposable
             throw new ParquetFormatException($"a dictionary page is encoded with {d.Encoding}, not PLAIN.");
         if (d.NumValues < 0) throw new ParquetFormatException($"a dictionary page has {d.NumValues} values.");
         DictionaryEntries? entries = LoadDictionary(page.Body.Span, d.NumValues);
-        _dictionariesLoaded++;
+        DictionariesLoaded++;
         return entries;
     }
 
@@ -1018,6 +1029,5 @@ internal abstract class LeafReader : IDisposable
         _deltaScratch.Dispose();
         _keep = null;
         Builder.Dispose();
-        GC.SuppressFinalize(this);
     }
 }

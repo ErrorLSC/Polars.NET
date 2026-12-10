@@ -88,7 +88,7 @@ internal sealed class PageIndexes(ParquetFile file)
     private readonly ConcurrentDictionary<(int Group, int Leaf), OffsetIndex?> _offsets = new();
     private readonly ConcurrentDictionary<(int Group, int Leaf), ColumnIndex?> _columns = new();
 
-    /// <summary>The checked index of a chunk loaded before (null when it has none or it is unusable).</summary>
+    /// <summary>The checked index of a chunk loaded before (null when it has none, or it or the chunk is unusable).</summary>
     /// <param name="group">The row group.</param>
     /// <param name="leaf">The leaf (column chunk) in it.</param>
     /// <param name="withColumns">Whether its column index is wanted (it must have been loaded).</param>
@@ -98,9 +98,9 @@ internal sealed class PageIndexes(ParquetFile file)
         ColumnIndex? columns = withColumns && _columns.TryGetValue((group, leaf), out ColumnIndex? c) ? c : null;
         RowGroup g = file.Thrift.RowGroups[group];
         ColumnMetaData? meta = g.Columns[leaf].MetaData;
-        if (meta is null) return null;
-        (long start, long length) = ParquetReader.ChunkRange(meta, file.DataEnd, "", ParquetReader.IsOldParquetMr(file.Thrift.CreatedBy));
-        return ChunkPageIndex.Create(offsets, columns, g.NumRows, start, length);
+        // A chunk lying outside the file's data has no usable index: reading the chunk reports it, naming the column.
+        if (meta is null || ParquetReader.TryChunkRange(meta, file.DataEnd, ParquetReader.IsOldParquetMr(file.Thrift.CreatedBy)) is not { } chunk) return null;
+        return ChunkPageIndex.Create(offsets, columns, g.NumRows, chunk.Start, chunk.Length);
     }
 
     /// <summary>Loads the offset indexes of <paramref name="offsets"/> and the column indexes of <paramref name="columns"/> not loaded yet.</summary>

@@ -413,7 +413,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
     /// <summary>The scratch buffer, at least <paramref name="bytes"/> long (taken from the pool on first use).</summary>
     private NativeByteBuffer Scratch(int bytes)
     {
-        if (_scratch is null) _scratch = _pool?.Rent(bytes) ?? new NativeByteBuffer(0, pooled: true);
+        _scratch ??= Rent(_pool, bytes);
         _scratch.EnsureCapacity(bytes);
         return _scratch;
     }
@@ -439,7 +439,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
             // A header parsed for a page read ahead: its helper reads the body itself, so only the header is read.
             long wanted = header || _headerAhead ? count : Math.Max(count + HeaderRoom, ReadAhead);
             long length = Math.Min(wanted, Math.Max(ReadLimit(from), from + count) - from);
-            _window ??= _pool?.Rent(length) ?? new NativeByteBuffer(0, pooled: true);
+            _window ??= Rent(_pool, length);
             _window.EnsureCapacity(length); // keeps what it holds
             long kept = from >= _windowStart && from < _windowEnd ? _windowEnd - from : 0;
             if (kept > 0) _window.Span.Slice((int)(from - _windowStart), (int)kept).CopyTo(_window.Span);
@@ -568,7 +568,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
         int stored = ModuleCipher.StoredLength(Bytes(_position, 4).Span, rest, $"a page header of column '{crypto.Name}'");
         ReadOnlySpan<byte> module = Bytes(_position, stored).Span;
         int length = crypto.PlainLength(ParquetModule.DataPageHeader, module);
-        _plainHeader ??= _pool?.Rent(length) ?? new NativeByteBuffer(0, pooled: true);
+        _plainHeader ??= Rent(_pool, length);
         _plainHeader.EnsureCapacity(length);
         Span<byte> plain = _plainHeader.Span[..length];
         int ordinal = _index is null ? _dataOrdinal : _nextPage;
@@ -586,7 +586,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
         ColumnDecryptor crypto = _crypto!;
         ParquetModule type = header.Type == PageType.DictionaryPage ? ParquetModule.DictionaryPage : ParquetModule.DataPage;
         int length = crypto.PlainLength(type, stored.Span);
-        _plainPage ??= _pool?.Rent(length) ?? new NativeByteBuffer(0, pooled: true);
+        _plainPage ??= Rent(_pool, length);
         _plainPage.EnsureCapacity(length);
         if (!crypto.TryDecrypt(type, _headerOrdinal, stored.Span, _plainPage.Span[..length])) throw crypto.WrongKey();
         return _plainPage.Memory[..length];
@@ -653,7 +653,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
             _peeked = null;
         }
         else if (!TryNextIndexed(out header, out headerLength)) return false;
-        int compressed = CompressedSize(header, headerLength), uncompressed = header.UncompressedPageSize;
+        int compressed = CompressedSize(header, headerLength);
         ReadOnlyMemory<byte> stored = Bytes(_position, headerLength + compressed)[headerLength..];
         _position += headerLength + compressed;
         // Fuzzing: the page's bytes end at a guard page, so that a decoder reading past them faults.
@@ -867,7 +867,7 @@ internal sealed class PageReader : IDisposable, IPageMemory
 
         private NativeByteBuffer Buffer(NativeByteBuffer? buffer, int bytes)
         {
-            buffer ??= reader._pool?.Rent(bytes) ?? new NativeByteBuffer(0, pooled: true);
+            buffer ??= Rent(reader._pool, bytes);
             buffer.EnsureCapacity(Math.Max(bytes, 1));
             return buffer;
         }
@@ -905,6 +905,9 @@ internal sealed class PageReader : IDisposable, IPageMemory
         ((IDisposable?)_guardedBody)?.Dispose();
         _guardedStored = _guardedBody = null;
     }
+
+    /// <summary>A buffer of the read's pool (one of its own when there is none), at least <paramref name="bytes"/> long or growing to it.</summary>
+    private static NativeByteBuffer Rent(NativeBufferPool? pool, long bytes) => pool?.Rent(bytes) ?? new NativeByteBuffer(0, pooled: true);
 
     private void Return(ref NativeByteBuffer? buffer)
     {

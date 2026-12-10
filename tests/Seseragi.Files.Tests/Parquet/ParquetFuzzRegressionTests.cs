@@ -214,4 +214,165 @@ public class ParquetFuzzRegressionTests
             return null;
         }
     }
+
+    /// <summary>
+    /// A chunk whose range lies outside the file's data, found while the filter's page indexes are planned: its index is
+    /// no index (reading the column reports the chunk, naming it), and a read that does not take the column reads.
+    /// </summary>
+    [Fact]
+    public void AChunkOutsideTheFile_HasNoIndex_AndOnlyItsReadFails()
+    {
+        var schema = new Apache.Arrow.Schema([new Field("x", Apache.Arrow.Types.Int64Type.Default, false), new Field("y", Apache.Arrow.Types.Int64Type.Default, true)], null);
+        var x = new Int64Array.Builder();
+        var y = new Int64Array.Builder();
+        for (int i = 0; i < 1000; i++)
+        {
+            x.Append(i);
+            y.Append(i * 3);
+        }
+        byte[] file;
+        using (var batch = new RecordBatch(schema, [x.Build(), y.Build()], 1000))
+        using (var memory = new MemoryStream())
+        {
+            ParquetWriter.Write(memory, schema, [batch], new ParquetWriteOptions { DataPageRows = 100, LeaveOpen = true });
+            file = memory.ToArray();
+        }
+        var (offset, length) = ParquetMetadata.FooterRange(file, file.Length, "file");
+        FileMetaData meta = FileMetaData.Parse(file.AsSpan((int)offset, length));
+        // x's chunk said to run far past the footer (init-only: set as a damaged footer would give it).
+        typeof(ColumnMetaData).GetProperty(nameof(ColumnMetaData.TotalCompressedSize))!.SetValue(meta.RowGroups[0].Columns[0].MetaData, (long)file.Length * 4);
+        var footer = new Kaminari.Seseragi.Files.Parquet.Thrift.ThriftCompactWriter();
+        meta.Write(footer);
+        byte[] size = new byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(size, footer.WrittenSpan.Length);
+        byte[] damaged = [.. file.AsSpan(0, (int)offset), .. footer.WrittenSpan, .. size, .. "PAR1"u8];
+        var filter = Kaminari.Samidare.IR.ScalarExpr.NewBinary(Kaminari.Samidare.IR.BinaryOp.GtEq, Kaminari.Samidare.IR.ScalarExpr.NewColumn("x"),
+            Kaminari.Samidare.IR.ScalarExpr.NewLiteral(Kaminari.Samidare.IR.LiteralValue.NewInt64(500)));
+
+        using ParquetFile parquet = ParquetFile.Open(damaged.AsMemory());
+        using (ParquetReader reader = parquet.OpenReader(new ParquetReadOptions { Filter = filter, Columns = ["y"] }))
+        {
+            long rows = 0;
+            foreach (RecordBatch b in reader.ReadBatches())
+            {
+                rows += b.Length;
+                b.Dispose();
+            }
+            Assert.Equal(1000, rows);
+        }
+        using (ParquetReader reader = parquet.OpenReader(new ParquetReadOptions { Filter = filter }))
+        {
+            var e = Assert.Throws<ParquetFormatException>(() =>
+            {
+                foreach (RecordBatch b in reader.ReadBatches()) b.Dispose();
+            });
+            Assert.StartsWith("Column 'x' gives a chunk of", e.Message);
+        }
+    }
+
+    /// <summary>
+    /// FIXED_LEN_BYTE_ARRAY values of a width whose product with the values overflows 32 bits: the page holds fewer values
+    /// than it says, read, skipped, kept by a filter, or as decimals (the product once wrapped to nothing, or to a negative
+    /// position that escaped as ArgumentOutOfRangeException).
+    /// </summary>
+    [Theory]
+    [InlineData("read")]
+    [InlineData("skip")]
+    [InlineData("kept")]
+    [InlineData("decimal")]
+    public void WideFixedLengths_InAPageTooShort_AreRefused(string path)
+    {
+        int width = 1 << 30;
+        SchemaElement flba = path == "decimal"
+            ? new SchemaElement { Name = "f", Type = ParquetType.FixedLenByteArray, Repetition = FieldRepetition.Required, TypeLength = width, ConvertedType = ConvertedType.Decimal, Precision = 10, Scale = 0 }
+            : new SchemaElement { Name = "f", Type = ParquetType.FixedLenByteArray, Repetition = FieldRepetition.Required, TypeLength = width };
+        SchemaElement[] schema = [HandBuiltParquet.Group("schema", 2, repetition: null), flba, HandBuiltParquet.Leaf("x", ParquetType.Int32, FieldRepetition.Required)];
+        byte[] file = HandBuiltParquet.Build(schema, 4,
+            new HandBuiltParquet.Column(["f"], ParquetType.FixedLenByteArray, 0, 0, [], [0, 0, 0, 0], []),
+            new HandBuiltParquet.Column(["x"], ParquetType.Int32, 0, 0, [], [0, 0, 0, 0], HandBuiltParquet.Int32s(1, 2, 3, 4)));
+        ParquetReadOptions options = path switch
+        {
+            "skip" => new() { Rows = RowRanges.Of([(3, 1)]), MaxDegreeOfParallelism = 1 },
+            "kept" => new()
+            {
+                Filter = Kaminari.Samidare.IR.ScalarExpr.NewBinary(Kaminari.Samidare.IR.BinaryOp.GtEq, Kaminari.Samidare.IR.ScalarExpr.NewColumn("x"),
+                    Kaminari.Samidare.IR.ScalarExpr.NewLiteral(Kaminari.Samidare.IR.LiteralValue.NewInt32(3))),
+                FilterRows = true, LateMaterialization = LateMaterialization.Masked, MaxDegreeOfParallelism = 1,
+            },
+            _ => new() { MaxDegreeOfParallelism = 1 },
+        };
+        using ParquetFile parquet = ParquetFile.Open(new MemoryStream(file));
+        using ParquetReader reader = parquet.OpenReader(options);
+        var e = Assert.Throws<ParquetFormatException>(() =>
+        {
+            foreach (RecordBatch b in reader.ReadBatches()) b.Dispose();
+        });
+        Assert.Matches(@"^Column 'f': the page holds fewer values than its [1-4] present ones\.$", e.Message);
+    }
+
+    /// <summary>
+    /// A decimal column (FIXED_LEN_BYTE_ARRAY) whose statistics give an empty lower bound: no bound, so a filter below
+    /// every value it holds keeps the row group (read as 0, the bound would rule it out).
+    /// </summary>
+    [Fact]
+    public void AnEmptyDecimalBound_IsNoBound()
+    {
+        var type = new Apache.Arrow.Types.Decimal128Type(20, 2);
+        var values = new Decimal128Array.Builder(type);
+        for (int i = 1; i <= 100; i++) values.Append(i);
+        var schema = new Apache.Arrow.Schema([new Field("d", type, false)], null);
+        byte[] file;
+        using (var batch = new RecordBatch(schema, [values.Build()], 100))
+        using (var memory = new MemoryStream())
+        {
+            ParquetWriter.Write(memory, schema, [batch], new ParquetWriteOptions { PageIndex = false, LeaveOpen = true });
+            file = memory.ToArray();
+        }
+        var (offset, length) = ParquetMetadata.FooterRange(file, file.Length, "file");
+        FileMetaData meta = FileMetaData.Parse(file.AsSpan((int)offset, length));
+        Statistics statistics = meta.RowGroups[0].Columns[0].MetaData!.Statistics!;
+        Assert.NotNull(meta.ColumnOrders);
+        Assert.Equal(9, statistics.MinValue!.Length); // the decimal's bytes
+        typeof(Statistics).GetProperty(nameof(Statistics.MinValue))!.SetValue(statistics, (byte[])[]);
+        var footer = new Kaminari.Seseragi.Files.Parquet.Thrift.ThriftCompactWriter();
+        meta.Write(footer);
+        byte[] size = new byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(size, footer.WrittenSpan.Length);
+        byte[] damaged = [.. file.AsSpan(0, (int)offset), .. footer.WrittenSpan, .. size, .. "PAR1"u8];
+        var below = Kaminari.Samidare.IR.ScalarExpr.NewBinary(Kaminari.Samidare.IR.BinaryOp.Lt, Kaminari.Samidare.IR.ScalarExpr.NewColumn("d"),
+            Kaminari.Samidare.IR.ScalarExpr.NewLiteral(Kaminari.Samidare.IR.LiteralValue.NewDecimal(0m)));
+        using ParquetFile undamaged = ParquetFile.Open(file.AsMemory());
+        using (ParquetReader reader = undamaged.OpenReader(new ParquetReadOptions { Filter = below })) Assert.Empty(reader.RowGroupsRead);
+        using ParquetFile parquet = ParquetFile.Open(damaged.AsMemory());
+        using (ParquetReader reader = parquet.OpenReader(new ParquetReadOptions { Filter = below })) Assert.Equal([0], reader.RowGroupsRead);
+    }
+
+    /// <summary>
+    /// A column failing while the others of its row group decode side by side (blocking, and asynchronously): the
+    /// failure reaches the reader, and what the other columns made is freed (the leak check of the run).
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AColumnFailingBesideOthers_FreesWhatTheyMade(bool async)
+    {
+        SchemaElement[] schema = [HandBuiltParquet.Group("schema", 3, repetition: null), HandBuiltParquet.Leaf("x", ParquetType.Int32, FieldRepetition.Required),
+            HandBuiltParquet.Leaf("y", ParquetType.Int32, FieldRepetition.Required), HandBuiltParquet.Leaf("z", ParquetType.Int32, FieldRepetition.Required)];
+        byte[] file = HandBuiltParquet.Build(schema, 4,
+            new HandBuiltParquet.Column(["x"], ParquetType.Int32, 0, 0, [], [0, 0, 0, 0], HandBuiltParquet.Int32s(1, 2, 3, 4)),
+            new HandBuiltParquet.Column(["y"], ParquetType.Int32, 0, 0, [], [0, 0, 0, 0], HandBuiltParquet.Int32s(1, 2)), // two values of four
+            new HandBuiltParquet.Column(["z"], ParquetType.Int32, 0, 0, [], [0, 0, 0, 0], HandBuiltParquet.Int32s(5, 6, 7, 8)));
+        using ParquetFile parquet = ParquetFile.Open(new MemoryStream(file));
+        using ParquetReader reader = parquet.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = 4 });
+        var e = async
+            ? await Assert.ThrowsAsync<ParquetFormatException>(async () =>
+            {
+                await foreach (RecordBatch b in reader.ReadBatchesAsync()) b.Dispose();
+            })
+            : Assert.Throws<ParquetFormatException>(() =>
+            {
+                foreach (RecordBatch b in reader.ReadBatches()) b.Dispose();
+            });
+        Assert.StartsWith("Column 'y':", e.Message);
+    }
 }

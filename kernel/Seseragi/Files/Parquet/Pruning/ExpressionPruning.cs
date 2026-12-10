@@ -194,18 +194,21 @@ internal sealed class LeafPairNode(LeafDomain left, LeafTest test, LeafDomain ri
 
 internal static class ComparePruning
 {
+    /// <summary>The signs of <c>left - right</c> for which a comparison holds (<see cref="LeafTest.GtEq"/> for any other test).</summary>
+    public static Signs Satisfying(LeafTest test) => test switch
+    {
+        LeafTest.Eq or LeafTest.EqMissing => Signs.Equal,
+        LeafTest.NotEq => Signs.Less | Signs.Greater,
+        LeafTest.Lt => Signs.Less,
+        LeafTest.LtEq => Signs.Less | Signs.Equal,
+        LeafTest.Gt => Signs.Greater,
+        _ => Signs.Greater | Signs.Equal,
+    };
+
     /// <summary>The outcomes of a comparison from the signs <c>left - right</c> may take and each side's nulls and values.</summary>
     public static Outcomes Outcomes(Signs signs, LeafTest test, bool leftNulls, bool leftValues, bool rightNulls, bool rightValues, bool nullsEqual)
     {
-        Signs satisfying = test switch
-        {
-            LeafTest.Eq => Signs.Equal,
-            LeafTest.NotEq => Signs.Less | Signs.Greater,
-            LeafTest.Lt => Signs.Less,
-            LeafTest.LtEq => Signs.Less | Signs.Equal,
-            LeafTest.Gt => Signs.Greater,
-            _ => Signs.Greater | Signs.Equal,
-        };
+        Signs satisfying = Satisfying(test);
         Outcomes r = Pruning.Outcomes.None;
         if (leftValues && rightValues)
         {

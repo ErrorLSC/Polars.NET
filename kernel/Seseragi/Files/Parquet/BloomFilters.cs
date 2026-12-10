@@ -1,5 +1,5 @@
-using System.Collections.Concurrent;
 using System.IO.Hashing;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet.Encryption;
@@ -8,19 +8,19 @@ using Kaminari.Seseragi.Files.Parquet.Metadata;
 namespace Kaminari.Seseragi.Files.Parquet;
 
 /// <summary>
-/// The Bloom filters of a file's column chunks, read when first asked for (nearby ones in one read) and kept for every
-/// reader of the file. A filter that is missing, lies outside the file, is not a split block filter of XXH64 hashes
-/// over uncompressed bits, or does not parse, is taken as absent: it then rules nothing out.
+/// The Bloom filters of some of a file's column chunks, loaded for one reader's plan (nearby ones in one read), their
+/// bitsets in native memory until this is disposed. A filter that is missing, lies outside the file, is not a split
+/// block filter of XXH64 hashes over uncompressed bits, or does not parse, is taken as absent: it then rules nothing out.
 /// </summary>
-internal sealed class BloomFilters(ParquetFile file)
+internal sealed class BloomFilters(ParquetFile file) : IDisposable
 {
     private const int MaxBytes = 128 << 20;
     private const int HeaderGuess = 64; // a header takes about 15 bytes; writers that give no length are read in two steps
 
-    private readonly ConcurrentDictionary<(int Group, int Leaf), SplitBlockBloomFilter?> _filters = new();
+    private readonly Dictionary<(int Group, int Leaf), SplitBlockBloomFilter?> _filters = [];
 
     /// <summary>The filter of a chunk loaded before (null when it has none or it is unusable).</summary>
-    public SplitBlockBloomFilter? Get(int group, int leaf) => _filters.TryGetValue((group, leaf), out SplitBlockBloomFilter? f) ? f : null;
+    public SplitBlockBloomFilter? Get(int group, int leaf) => _filters.GetValueOrDefault((group, leaf));
 
     /// <summary>Whether a chunk's metadata points at a Bloom filter.</summary>
     public bool Has(int group, int leaf) => file.Thrift.RowGroups[group].Columns[leaf].MetaData?.BloomFilterOffset is long offset && offset >= 0;
@@ -42,7 +42,7 @@ internal sealed class BloomFilters(ParquetFile file)
                 int bytes = meta.BloomFilterLength is int l && l > 0 && l <= MaxBytes + 1024 && offset <= length - l ? l : (int)Math.Min(HeaderGuess, length - offset);
                 wanted.Add((offset, bytes, key));
             }
-            else _filters.TryAdd(key, null);
+            else _filters[key] = null;
         }
         if (wanted.Count == 0) return;
         // One read for filters that lie close together; small, and read while planning (under the dataset's place for
@@ -52,7 +52,7 @@ internal sealed class BloomFilters(ParquetFile file)
         for (int i = 0; i < wanted.Count; i++)
         {
             var (at, _, key) = wanted[i];
-            _filters.TryAdd(key, await LoadAsync(key, reads.Memory(i), at, useAsync, ct).ConfigureAwait(false));
+            _filters[key] = await LoadAsync(key, reads.Memory(i), at, useAsync, ct).ConfigureAwait(false);
         }
     }
 
@@ -66,15 +66,32 @@ internal sealed class BloomFilters(ParquetFile file)
         if (crypto is null) return await ParseAsync(bytes, offset, useAsync, ct).ConfigureAwait(false);
         try
         {
-            byte[] headerModule = await ModuleAtAsync(bytes, offset, useAsync, ct).ConfigureAwait(false);
-            BloomFilterHeader header = BloomFilterHeader.Parse(crypto.Decrypt(ParquetModule.BloomFilterHeader, -1, headerModule), out _);
+            BloomFilterHeader header;
+            int headerStored;
+            using (Module headerModule = await ModuleAtAsync(bytes, offset, useAsync, ct).ConfigureAwait(false))
+            {
+                headerStored = headerModule.Length;
+                using var plain = new NativeByteBuffer(crypto.PlainLength(ParquetModule.BloomFilterHeader, headerModule.Span));
+                if (!crypto.TryDecrypt(ParquetModule.BloomFilterHeader, -1, headerModule.Span, plain.Span)) throw crypto.WrongKey();
+                header = BloomFilterHeader.Parse(plain.Span, out _);
+            }
             if (header.Algorithm != 1 || header.Hash != 1 || header.Compression != 1) return null;
             int n = header.NumBytes;
             if (n <= 0 || n > MaxBytes || n % SplitBlockBloomFilter.BlockBytes != 0) return null;
-            long bitsetAt = offset + headerModule.Length;
-            ReadOnlyMemory<byte> rest = bytes.Length > headerModule.Length ? bytes[headerModule.Length..] : ReadOnlyMemory<byte>.Empty;
-            byte[] bitset = crypto.Decrypt(ParquetModule.BloomFilterBitset, -1, await ModuleAtAsync(rest, bitsetAt, useAsync, ct).ConfigureAwait(false));
-            return bitset.Length == n ? new SplitBlockBloomFilter(bitset) : null;
+            ReadOnlyMemory<byte> rest = bytes.Length > headerStored ? bytes[headerStored..] : ReadOnlyMemory<byte>.Empty;
+            using Module bitsetModule = await ModuleAtAsync(rest, offset + headerStored, useAsync, ct).ConfigureAwait(false);
+            if (crypto.PlainLength(ParquetModule.BloomFilterBitset, bitsetModule.Span) != n) return null;
+            var filter = SplitBlockBloomFilter.Unwritten(n);
+            bool opened = false;
+            try
+            {
+                opened = crypto.TryDecrypt(ParquetModule.BloomFilterBitset, -1, bitsetModule.Span, filter.Memory.Span);
+            }
+            finally
+            {
+                if (!opened) filter.Dispose();
+            }
+            return opened ? filter : throw crypto.WrongKey();
         }
         catch (ParquetFormatException)
         {
@@ -82,22 +99,35 @@ internal sealed class BloomFilters(ParquetFile file)
         }
     }
 
+    /// <summary>An encrypted module read into native memory: its stored bytes.</summary>
+    private readonly record struct Module(NativeByteBuffer Buffer, int Length) : IDisposable
+    {
+        public ReadOnlySpan<byte> Span => Buffer.Span[..Length];
+
+        public void Dispose() => Buffer.Release();
+    }
+
     /// <summary>The encrypted module at <paramref name="offset"/> (its length first), from <paramref name="bytes"/> read there when they hold it.</summary>
-    private async ValueTask<byte[]> ModuleAtAsync(ReadOnlyMemory<byte> bytes, long offset, bool useAsync, CancellationToken ct)
+    private async ValueTask<Module> ModuleAtAsync(ReadOnlyMemory<byte> bytes, long offset, bool useAsync, CancellationToken ct)
     {
         long available = file.Source.Length - offset;
-        if (bytes.Length < 4)
+        var module = new NativeByteBuffer(4);
+        try
         {
-            if (available < 4) throw new ParquetFormatException("An encrypted Bloom filter runs past the end of the file.");
-            byte[] start = new byte[4];
-            await ParquetFile.ReadExactlyAsync(file.Source, offset, start, useAsync, ct).ConfigureAwait(false);
-            bytes = start;
+            if (bytes.Length >= 4) bytes.Span[..4].CopyTo(module.Span);
+            else if (available < 4) throw new ParquetFormatException("An encrypted Bloom filter runs past the end of the file.");
+            else await ParquetFile.ReadExactlyAsync(file.Source, offset, module.Memory[..4], useAsync, ct).ConfigureAwait(false);
+            int stored = ModuleCipher.StoredLength(module.Span[..4], Math.Min(available, MaxBytes + 1024), "a Bloom filter");
+            module.EnsureCapacity(stored);
+            if (bytes.Length >= stored) bytes.Span[..stored].CopyTo(module.Span);
+            else await ParquetFile.ReadExactlyAsync(file.Source, offset, module.Memory[..stored], useAsync, ct).ConfigureAwait(false);
+            return new Module(module, stored);
         }
-        int stored = ModuleCipher.StoredLength(bytes.Span, Math.Min(available, MaxBytes + 1024), "a Bloom filter");
-        if (bytes.Length >= stored) return bytes[..stored].ToArray();
-        byte[] module = new byte[stored];
-        await ParquetFile.ReadExactlyAsync(file.Source, offset, module, useAsync, ct).ConfigureAwait(false);
-        return module;
+        catch
+        {
+            module.Release();
+            throw;
+        }
     }
 
     /// <summary>A filter from its header and bitset at <paramref name="offset"/>; reads the bitset when only the header came.</summary>
@@ -117,9 +147,24 @@ internal sealed class BloomFilters(ParquetFile file)
         if (header.Algorithm != 1 || header.Hash != 1 || header.Compression != 1) return null;
         int n = header.NumBytes;
         if (n <= 0 || n > MaxBytes || n % SplitBlockBloomFilter.BlockBytes != 0 || offset + headerLength > file.Source.Length - n) return null;
-        byte[] bitset = new byte[n];
-        if (bytes.Length >= headerLength + n) bytes.Slice(headerLength, n).CopyTo(bitset);
-        else await ParquetFile.ReadExactlyAsync(file.Source, offset + headerLength, bitset, useAsync, ct).ConfigureAwait(false);
-        return new SplitBlockBloomFilter(bitset);
+        var filter = SplitBlockBloomFilter.Unwritten(n);
+        try
+        {
+            if (bytes.Length >= headerLength + n) bytes.Slice(headerLength, n).CopyTo(filter.Memory);
+            else await ParquetFile.ReadExactlyAsync(file.Source, offset + headerLength, filter.Memory, useAsync, ct).ConfigureAwait(false);
+            return filter;
+        }
+        catch
+        {
+            filter.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Frees the filters' bitsets.</summary>
+    public void Dispose()
+    {
+        foreach (SplitBlockBloomFilter? filter in _filters.Values) filter?.Dispose();
+        _filters.Clear();
     }
 }

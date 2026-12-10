@@ -200,15 +200,7 @@ internal sealed class LeafNode(LeafDomain domain, LeafTest test, Bound literal, 
         }
 
         Signs signs = values ? domain.PossibleSigns(s, literal, excludeNaN) : Signs.None;
-        Signs satisfying = test switch
-        {
-            LeafTest.Eq or LeafTest.EqMissing => Signs.Equal,
-            LeafTest.NotEq => Signs.Less | Signs.Greater,
-            LeafTest.Lt => Signs.Less,
-            LeafTest.LtEq => Signs.Less | Signs.Equal,
-            LeafTest.Gt => Signs.Greater,
-            _ => Signs.Greater | Signs.Equal,
-        };
+        Signs satisfying = ComparePruning.Satisfying(test);
         Outcomes r = Outcomes.None;
         if ((signs & satisfying) != 0 && (test is not (LeafTest.Eq or LeafTest.EqMissing) || unit.MightContain(domain.Leaf, domain, literal)))
             r |= Outcomes.True;

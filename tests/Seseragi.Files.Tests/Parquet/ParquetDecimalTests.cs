@@ -1,6 +1,7 @@
 using System.Numerics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Files.Parquet.Reading;
@@ -142,6 +143,41 @@ public class ParquetDecimalTests
         }
         if (bound <= BigInteger.Pow(2, 8 * length - 1) - 1)
             Assert.Contains($"value {-bound} (unscaled)", Assert.Throws<ParquetFormatException>(() => Decimals.ToInt128(BigEndian(-bound, length), type)).Message);
+    }
+
+    /// <summary>Decimal256 values (big-endian, sign-extended to any length) read as their bytes; one more digit than the precision is refused.</summary>
+    [Theory]
+    [InlineData(39, 17)]
+    [InlineData(50, 22)]
+    [InlineData(76, 32)]
+    [InlineData(76, 40)]
+    public void Wide_decimal_values_read_and_are_checked_against_the_precision(int precision, int length)
+    {
+        var random = new Random(precision * 100 + length);
+        BigInteger bound = BigInteger.Pow(10, precision);
+        LeafType type = new(new Decimal256Type(precision, 0), ValueKind.DecimalFromBytes) { Precision = precision };
+        Span<byte> little = stackalloc byte[32];
+        for (int i = 0; i < 50; i++)
+        {
+            BigInteger v = i switch { 0 => bound - 1, 1 => 1 - bound, 2 => 0, _ => RandomBelow(random, bound) };
+            Int256Bits read = Decimals.ToInt256(BigEndian(v, length), type);
+            System.Runtime.InteropServices.MemoryMarshal.Write(little, in read);
+            Assert.Equal(v, new BigInteger(little, isUnsigned: false, isBigEndian: false));
+        }
+        foreach (BigInteger tooWide in (BigInteger[])[bound, -bound])
+            Assert.Contains($"value {tooWide} (unscaled)", Assert.Throws<ParquetFormatException>(() => Decimals.ToInt256(BigEndian(tooWide, Math.Max(length, 33)), type)).Message);
+    }
+
+    /// <summary>Bytes beyond the last 16 must be sign extension, the 17th from the end's sign included, for a value to fit 128 bits.</summary>
+    [Fact]
+    public void Values_wider_than_128_bits_do_not_fit()
+    {
+        byte[] fits = [0xFF, 0xFF, 0x80, .. new byte[15]], positive = [0x00, 0x80, .. new byte[15]], negative = [0xFF, 0x7F, .. Enumerable.Repeat((byte)0xFF, 15)];
+        Assert.True(Decimals.TryInt128(fits, out Int128 value));
+        Assert.Equal(Int128.MinValue, value);
+        Assert.False(Decimals.TryInt128(positive, out _)); // 2^127
+        Assert.False(Decimals.TryInt128(negative, out _)); // -2^127 - 1
+        Assert.False(Decimals.TryInt128([0x01, .. new byte[16]], out _));
     }
 
     [Theory]

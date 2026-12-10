@@ -305,7 +305,8 @@ internal sealed class LeafDomain
     internal bool TryDecodeInteger(ReadOnlySpan<byte> b, out Int128 value)
     {
         value = default;
-        if (BigEndianDecimal) return TryBigEndian(b, out value);
+        // A decimal's bound in big-endian bytes (an empty one is no bound).
+        if (BigEndianDecimal) return !b.IsEmpty && Reading.Decimals.TryInt128(b, out value);
         switch (Physical)
         {
             case ParquetType.Boolean when b.Length == 1:
@@ -320,25 +321,6 @@ internal sealed class LeafDomain
                 return true;
             default:
                 return false;
-        }
-
-        static bool TryBigEndian(ReadOnlySpan<byte> b, out Int128 value)
-        {
-            value = default;
-            if (b.IsEmpty) return false;
-            int sign = (sbyte)b[0] < 0 ? 0xFF : 0;
-            // Leading bytes beyond 16 must be sign extension.
-            while (b.Length > 16)
-            {
-                if (b[0] != sign) return false;
-                b = b[1..];
-            }
-            if (b.Length == 16 && ((sbyte)b[0] < 0 ? 0xFF : 0) != sign) return false;
-            Span<byte> full = stackalloc byte[16];
-            full.Fill((byte)sign);
-            b.CopyTo(full[(16 - b.Length)..]);
-            value = BinaryPrimitives.ReadInt128BigEndian(full);
-            return true;
         }
     }
 

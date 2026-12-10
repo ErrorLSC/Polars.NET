@@ -41,6 +41,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "parquet writer, caller's batches", "parquet dataset writer partitioned", "ipc dataset writer", "avro dataset writer",
         "ipc reader", "ipc stream reader", "avro reader", "avro typed reader", "polars ReadAvro, a stream", "csv reader", "csv reader, UTF-16 stream", "json reader", "csv parse, long text", "json parse, long text", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
         "orc reader, source not local", "parquet reader, source not local", "parquet reader, nested pages counted",
+        "parquet typed reader", "parquet reader, rows filtered", "parquet reader, source not local, rows by the page index", "parquet reader, a row group in slices",
         "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
         "avro dataset reader", "orc dataset reader", "orc dataset reader, a stripe in slices", "orc dataset reader, one thread", "parquet dataset united", "csv dataset united", "json dataset united", "ipc dataset united", "avro dataset united",
         "orc dataset united", "dataset readers, one request at a time", "iceberg read", "iceberg delete merge-on-read", "iceberg delete copy-on-write", "iceberg merge",
@@ -491,6 +492,56 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     Assert.Equal(20, reader.PagesCounted);
                     Assert.Equal(5, reader.SlicesDecoded);
                 };
+            case "parquet typed reader":
+                // Batches turned into rows side by side, the predicate pushed into the read.
+                Written("w.parquet", path => { using var writer = ParquetWriter<Row>.Create(File.Create(path), new ParquetWriteOptions { RowGroupRows = 2048 }); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () => Assert.Equal(Rows - 100, ParquetFile.ReadList<Row>(At("w.parquet"), r => r.Id >= 100, new ParquetReadOptions { MaxDegreeOfParallelism = 4, BatchSize = 1000 }).Count);
+            case "parquet reader, rows filtered":
+                // The filter's columns decoded first, the others for the rows it keeps (late materialization).
+                Written("w.parquet", path => { using var writer = ParquetWriter<Row>.Create(File.Create(path), new ParquetWriteOptions { RowGroupRows = 2048 }); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () =>
+                {
+                    using ParquetFile file = ParquetFile.Open(At("w.parquet"));
+                    var filter = Kaminari.Samidare.IR.ScalarExpr.NewBinary(Kaminari.Samidare.IR.BinaryOp.GtEq, Kaminari.Samidare.IR.ScalarExpr.NewColumn("Id"),
+                        Kaminari.Samidare.IR.ScalarExpr.NewLiteral(Kaminari.Samidare.IR.LiteralValue.NewInt64(5000)));
+                    using ParquetReader reader = file.OpenReader(new ParquetReadOptions { Filter = filter, FilterRows = true });
+                    Assert.Equal(Rows - 5000, Count(reader.ReadBatches()));
+                };
+            case "parquet reader, source not local, rows by the page index":
+            {
+                // Rows selected from a source that is not local: only the pages holding them fetched (by the offset index).
+                Written("big.parquet", path =>
+                {
+                    using var writer = ParquetWriter<Row>.Create(File.Create(path), new ParquetWriteOptions { RowGroupRows = 100_000, Compression = NoCompression.Instance, Dictionary = false });
+                    writer.WriteRows(Make(400_000));
+                    writer.Complete();
+                });
+                return () =>
+                {
+                    using var source = new NotLocal(At("big.parquet"));
+                    using ParquetFile file = ParquetFile.Open(source);
+                    using ParquetReader reader = file.OpenReader(new ParquetReadOptions { Rows = Kaminari.Sazanami.Rows.RowRanges.Of([(1000, 5000), (150_000, 70_000), (390_000, 10)]) });
+                    Assert.Equal(75_010, Count(reader.ReadBatches()));
+                    Assert.True(reader.PagesSkipped > 0, "no page was skipped by the offset index");
+                };
+            }
+            case "parquet reader, a row group in slices":
+            {
+                // One row group of a local file, its columns decoded in slices (a dictionary shared by them, pages read ahead).
+                Written("one.parquet", path =>
+                {
+                    using var writer = ParquetWriter<Row>.Create(File.Create(path), new ParquetWriteOptions { RowGroupRows = 400_000 });
+                    writer.WriteRows(Make(400_000));
+                    writer.Complete();
+                });
+                return () =>
+                {
+                    using ParquetFile file = ParquetFile.Open(At("one.parquet"));
+                    using ParquetReader reader = file.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = 4, BatchSize = 10_000, SliceTarget = 50_000 });
+                    Assert.Equal(400_000, Count(reader.ReadBatches()));
+                    Assert.True(reader.SlicesDecoded > 0, "the row group was not decoded in slices");
+                };
+            }
             case "avro reader":
                 // Read ahead by a thread of the reader's own, the runs of blocks decoded by the consumer when no helper is free.
                 Written("w.avro", path => AvroWriter.WriteRows(path, Make(Rows), new AvroWriteOptions { BlockSize = 16 * 1024 }));
