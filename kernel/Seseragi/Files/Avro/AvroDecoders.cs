@@ -149,12 +149,14 @@ internal abstract class AvroDecoder
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    protected static int ReadBranch(ref AvroSpanReader r, int count)
-    {
-        long index = r.ReadLong();
-        if ((ulong)index >= (ulong)count) throw new AvroFormatException($"Avro union branch index {index} is out of range (the union has {count} branches).");
-        return (int)index;
-    }
+    protected static int ReadBranch(ref AvroSpanReader r, int count) => Branch(r.ReadLong(), count);
+
+    /// <summary>A union branch index read, checked against the union's <paramref name="count"/> branches.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int Branch(long index, int count) =>
+        (ulong)index < (ulong)count
+            ? (int)index
+            : throw new AvroFormatException($"Avro union branch index {index} is out of range (the union has {count} branches).");
 }
 
 internal sealed class NullDecoder(NativeColumnBuilder b) : AvroDecoder
@@ -273,6 +275,18 @@ internal sealed class Decimal256Decoder(NativeFixedWidthBuilder<Int256Bits> b, i
 
 internal static class DecimalBytes
 {
+    /// <summary>Writes a little-endian two's-complement decimal as Avro <c>bytes</c>: the shortest big-endian two's complement.</summary>
+    public static void WriteShortestBigEndian(ReadOnlySpan<byte> le, AvroBufferWriter w)
+    {
+        byte sign = (le[^1] & 0x80) != 0 ? (byte)0xFF : (byte)0;
+        int length = le.Length;
+        // Drop leading sign bytes while the next byte still carries the sign bit.
+        while (length > 1 && le[length - 1] == sign && ((le[length - 2] ^ sign) & 0x80) == 0) length--;
+        Span<byte> be = stackalloc byte[length];
+        for (int i = 0; i < length; i++) be[i] = le[length - 1 - i];
+        w.WriteBytes(be);
+    }
+
     /// <summary>Converts big-endian two's complement to sign-extended little endian of <c>dest.Length</c> bytes.</summary>
     public static void SignExtendLittleEndian(ReadOnlySpan<byte> bigEndian, Span<byte> dest)
     {
@@ -376,20 +390,24 @@ internal sealed class MapDecoder(NativeListBuilder list, NativeStructBuilder ent
     }
 }
 
-/// <summary>A union read as one column: a null branch appends null, other branches decode into the builder.</summary>
 /// <summary>A record without fields: no bytes, a null of the null column it is read as.</summary>
 internal sealed class EmptyRecordDecoder(NativeColumnBuilder b) : AvroDecoder
 {
     public override void Decode(ref AvroSpanReader r) => b.AppendNull();
 }
 
-internal sealed class UnionDecoder(NativeColumnBuilder b, AvroDecoder?[] branches) : AvroDecoder
+/// <summary>
+/// A union read as one column: a branch decodes into the builder, the null branch appends null; with
+/// <paramref name="errors"/> (resolution), a branch the reader cannot hold fails with its error.
+/// </summary>
+internal sealed class UnionDecoder(NativeColumnBuilder b, AvroDecoder?[] branches, string?[]? errors = null) : AvroDecoder
 {
     public override void Decode(ref AvroSpanReader r)
     {
-        var branch = branches[ReadBranch(ref r, branches.Length)];
-        if (branch is null) b.AppendNull();
-        else branch.Decode(ref r);
+        int index = ReadBranch(ref r, branches.Length);
+        if (branches[index] is { } branch) branch.Decode(ref r);
+        else if (errors?[index] is { } error) throw new AvroResolutionException(error + ".");
+        else b.AppendNull();
     }
 }
 
@@ -402,22 +420,28 @@ internal sealed class RequiredUnionDecoder(AvroDecoder?[] branches) : AvroDecode
         .Decode(ref r);
 }
 
-/// <summary>A general union read as a struct of nullable members; the struct is null for the null branch.</summary>
-internal sealed class MemberStructUnionDecoder(NativeStructBuilder b, AvroDecoder?[] branches, int[] memberOf) : AvroDecoder
+/// <summary>
+/// A general union read as a struct of nullable members; the struct is null for the null branch. With
+/// <paramref name="errors"/> (resolution), a branch the reader cannot hold fails with its error.
+/// </summary>
+internal sealed class MemberStructUnionDecoder(NativeStructBuilder b, AvroDecoder?[] branches, int[] memberOf, string?[]? errors = null) : AvroDecoder
 {
     public override void Decode(ref AvroSpanReader r)
     {
         int index = ReadBranch(ref r, branches.Length);
+        if (errors?[index] is { } error) throw new AvroResolutionException(error + ".");
         int member = memberOf[index];
-        if (member < 0)
-        {
-            b.AppendNull();
-            return;
-        }
+        if (member < 0) b.AppendNull();
+        else DecodeMember(b, member, branches[index]!, ref r);
+    }
+
+    /// <summary>One member of a member struct decoded, the others null.</summary>
+    internal static void DecodeMember(NativeStructBuilder b, int member, AvroDecoder decoder, ref AvroSpanReader r)
+    {
         var children = b.Children;
         for (int m = 0; m < children.Length; m++)
         {
-            if (m == member) branches[index]!.Decode(ref r);
+            if (m == member) decoder.Decode(ref r);
             else children[m].AppendNull();
         }
         b.EndStruct();
@@ -505,9 +529,7 @@ internal abstract class AvroSkipper
     {
         public override void Skip(ref AvroSpanReader r)
         {
-            long index = r.ReadLong();
-            if ((ulong)index >= (ulong)branches.Length) throw new AvroFormatException($"Avro union branch index {index} is out of range.");
-            branches[index].Skip(ref r);
+            branches[AvroDecoder.Branch(r.ReadLong(), branches.Length)].Skip(ref r);
         }
     }
 
@@ -521,8 +543,7 @@ internal abstract class AvroSkipper
                 count = r.ReadBlockCountForSkip(out bool skipped);
                 if (skipped) continue;
                 if (count == 0) return;
-                if (minItemBytes > 0 ? count > r.Remaining / minItemBytes : count > int.MaxValue)
-                    throw new AvroFormatException($"Avro block count {count} exceeds the remaining data.");
+                AvroDecoder.CheckBlockCount(count, minItemBytes, ref r);
                 for (long i = 0; i < count; i++)
                 {
                     keys?.Skip(ref r);

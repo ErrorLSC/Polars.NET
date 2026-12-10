@@ -167,7 +167,7 @@ internal static class AvroSchemaJsonWriter
                 w.WriteNumber("scale"u8, s.Scale);
                 return;
             default:
-                w.WriteString("logicalType"u8, LogicalName(s.Logical));
+                w.WriteString("logicalType"u8, AvroSchemaParser.LogicalTypeNames[s.Logical]);
                 if (s.Timezone is { } tz) w.WriteString(AvroSchema.TimezoneProperty, tz);
                 return;
         }
@@ -184,22 +184,5 @@ internal static class AvroSchemaJsonWriter
         AvroType.Bytes => "bytes",
         AvroType.String => "string",
         _ => throw new InvalidOperationException($"{t} is not a primitive Avro type."),
-    };
-
-    private static string LogicalName(AvroLogicalKind k) => k switch
-    {
-        AvroLogicalKind.Uuid => "uuid",
-        AvroLogicalKind.Date => "date",
-        AvroLogicalKind.TimeMillis => "time-millis",
-        AvroLogicalKind.TimeMicros => "time-micros",
-        AvroLogicalKind.TimestampMillis => "timestamp-millis",
-        AvroLogicalKind.TimestampMicros => "timestamp-micros",
-        AvroLogicalKind.TimestampNanos => "timestamp-nanos",
-        AvroLogicalKind.LocalTimestampMillis => "local-timestamp-millis",
-        AvroLogicalKind.LocalTimestampMicros => "local-timestamp-micros",
-        AvroLogicalKind.LocalTimestampNanos => "local-timestamp-nanos",
-        AvroLogicalKind.Duration => "duration",
-        AvroLogicalKind.Map => "map",
-        _ => throw new InvalidOperationException($"No logicalType name for {k}."),
     };
 }

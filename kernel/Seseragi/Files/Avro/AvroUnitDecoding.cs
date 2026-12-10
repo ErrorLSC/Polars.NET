@@ -62,7 +62,7 @@ internal static class AvroUnitDecoding
                         if (decoder.Length == batchSize) Flush();
                     }
                 }
-                if (!r.IsAtEnd) throw new AvroFormatException($"An Avro block has {r.Remaining} bytes left after its last record.");
+                if (!r.IsAtEnd) throw AvroContainer.BytesLeft(r.Remaining);
             }
             if (decoder.Length > 0) Flush();
             return output;

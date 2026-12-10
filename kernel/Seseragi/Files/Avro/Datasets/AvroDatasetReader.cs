@@ -122,24 +122,7 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable
     /// surfaces after the rows of the files before it.
     /// </exception>
     /// <exception cref="FileNotFoundException">A file named does not exist.</exception>
-    public IEnumerable<RecordBatch> ReadBatches()
-    {
-        IAsyncEnumerator<RecordBatch> batches = ReadCoreAsync(useAsync: false, default).GetAsyncEnumerator();
-        try
-        {
-            while (DualMode.Sync(batches.MoveNextAsync())) yield return batches.Current;
-        }
-        finally
-        {
-            DualMode.Sync(Done(batches.DisposeAsync()));
-        }
-
-        static async ValueTask<bool> Done(ValueTask disposing)
-        {
-            await disposing.ConfigureAwait(false);
-            return true;
-        }
-    }
+    public IEnumerable<RecordBatch> ReadBatches() => DualMode.Blocking(ReadCoreAsync(useAsync: false, default));
 
     /// <inheritdoc cref="ReadBatches"/>
     public IAsyncEnumerable<RecordBatch> ReadBatchesAsync(CancellationToken cancellationToken = default) => ReadCoreAsync(useAsync: true, cancellationToken);
@@ -323,8 +306,7 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable
                 (filter, _) = Filter(after);
             }
             if (after) Interlocked.Increment(ref _filteredAfter);
-            IReadOnlyList<string> selected = columns.Lists[after ? 1 : 0].Columns;
-            Schema chosen = new([.. file.FieldsList.Where(f => selected.Contains(f.Name))], null);
+            Schema chosen = Chosen(after);
             IReadOnlyList<string> decoded = filter is null ? [.. chosen.FieldsList.Select(f => f.Name)] : [.. filter.Decoded.FieldsList.Select(f => f.Name)];
             PreparedRead prepared;
             try
@@ -337,18 +319,23 @@ public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable
             }
             Schema columnsOut = filter?.Selected ?? prepared.Schema;
             bool numbered = _shape.NumbersColumn is not null;
-            Schema delivered = numbered ? new Schema([new Field(_shape.NumbersColumn!, Int64Type.Default, nullable: false), .. columnsOut.FieldsList], null) : columnsOut;
+            Schema delivered = numbered ? new Schema([new Field(_shape.NumbersColumn, Int64Type.Default, nullable: false), .. columnsOut.FieldsList], null) : columnsOut;
             return new FilePlan(prepared, head.Codec ?? "null", filter, delivered, _shape.Conversions(delivered, after, path, index), after, numbered);
 
             (RowFilter? Filter, bool Exact) Filter(bool after) => _options.FilterRows && fileFilter is { } given ? FilterOver(after, given) : (null, true);
 
-            (RowFilter? Filter, bool Exact) FilterOver(bool after, ScalarExpr given)
+            // The file's columns the dataset selects (with the filter's when the dataset filters after converting).
+            Schema Chosen(bool after)
             {
                 IReadOnlyList<string> selected = columns.Lists[after ? 1 : 0].Columns;
-                Schema chosen = new([.. file.FieldsList.Where(f => selected.Contains(f.Name))], null);
+                return new([.. file.FieldsList.Where(f => selected.Contains(f.Name))], null);
+            }
+
+            (RowFilter? Filter, bool Exact) FilterOver(bool after, ScalarExpr given)
+            {
                 try
                 {
-                    RowFilter made = RowFilter.Create(file, chosen, given, out bool exact);
+                    RowFilter made = RowFilter.Create(file, Chosen(after), given, out bool exact);
                     return (made, exact);
                 }
                 catch (ArgumentException e)

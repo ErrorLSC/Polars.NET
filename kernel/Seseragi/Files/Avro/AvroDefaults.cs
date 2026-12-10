@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Encodings;
 using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Files.Avro;
@@ -56,7 +57,7 @@ internal static class AvroDefaults
 
             case AvroEnumSchema e:
                 if (v.ValueKind != JsonValueKind.String) return Fail(out error, $"enum '{e.FullName}' needs a symbol string");
-                int symbol = IndexOf(e.Symbols, v.GetString()!);
+                int symbol = AvroLists.IndexOf(e.Symbols, v.GetString()!);
                 if (symbol < 0) return Fail(out error, $"'{v.GetString()}' is not a symbol of enum '{e.FullName}'");
                 WriteLong(w, symbol);
                 return true;
@@ -120,6 +121,7 @@ internal static class AvroDefaults
                 return true;
             case AvroType.Float:
                 if (v.ValueKind != JsonValueKind.Number || !v.TryGetDouble(out double fd)) return Fail(out error, "float needs a number");
+                if (!float.IsFinite((float)fd)) return Fail(out error, "float needs a number within float's range");
                 BinaryPrimitives.WriteSingleLittleEndian(w.GetSpan(4), (float)fd);
                 w.Advance(4);
                 return true;
@@ -157,13 +159,6 @@ internal static class AvroDefaults
         return true;
     }
 
-    private static int IndexOf(IReadOnlyList<string> symbols, string symbol)
-    {
-        for (int i = 0; i < symbols.Count; i++)
-            if (symbols[i] == symbol) return i;
-        return -1;
-    }
-
     private static void WriteString(ArrayBufferWriter<byte> w, string s)
     {
         int count = Encoding.UTF8.GetByteCount(s);
@@ -172,19 +167,8 @@ internal static class AvroDefaults
         w.Advance(count);
     }
 
-    private static void WriteLong(ArrayBufferWriter<byte> w, long value)
-    {
-        ulong n = (ulong)((value << 1) ^ (value >> 63));
-        Span<byte> span = w.GetSpan(10);
-        int length = 0;
-        while (n >= 0x80)
-        {
-            span[length++] = (byte)(n | 0x80);
-            n >>= 7;
-        }
-        span[length++] = (byte)n;
-        w.Advance(length);
-    }
+    private static void WriteLong(ArrayBufferWriter<byte> w, long value) =>
+        w.Advance(Varint.Write(w.GetSpan(Varint.MaxLength), Varint.ToZigZag(value)));
 
     private static bool Fail(out string? error, string message)
     {

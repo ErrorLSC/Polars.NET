@@ -1,6 +1,4 @@
-using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
-using Kaminari.Sazanami.Arrow.Compute;
 
 namespace Kaminari.Seseragi.Files.Avro;
 
@@ -68,7 +66,7 @@ internal static class AvroResolver
             (AvroMapSchema wm, AvroMapSchema rm) => Collapse(new MapNode(Resolve(wm.Values, rm.Values, path + ".value"), rm)),
             _ when w.Type == r.Type && w is AvroPrimitiveSchema => Logical(w, r, path),
             _ when Promotion(w.Type, r.Type) => Promote(w, r, path),
-            _ => throw Mismatch(path, $"{Describe(w)} cannot be read as {Describe(r)}"),
+            _ => throw Mismatch(path, $"{w.Described} cannot be read as {r.Described}"),
         };
 
         // ---- records ----------------------------------------------------------------------------------------------
@@ -165,7 +163,7 @@ internal static class AvroResolver
                 int match = FindBranch(wb, r);
                 if (match < 0)
                 {
-                    branches[i] = BranchPlan.Error($"'{path}' holds {Describe(wb)}, which no branch of the reader's union matches");
+                    branches[i] = BranchPlan.Error($"'{path}' holds {wb.Described}, which no branch of the reader's union matches");
                     continue;
                 }
                 branches[i] = Target(wb, r, match, shape, readerBranches, path);
@@ -184,7 +182,7 @@ internal static class AvroResolver
                     : throw Mismatch(path, "null cannot be read by a union without a null branch");
             }
             int match = FindBranch(w, r);
-            if (match < 0) throw Mismatch(path, $"{Describe(w)} matches no branch of the reader's union");
+            if (match < 0) throw Mismatch(path, $"{w.Described} matches no branch of the reader's union");
             var shape = AvroReadSchema.ShapeOf(r, out var readerBranches);
             return new FixedBranchNode(Target(w, r, match, shape, readerBranches, path), shape);
         }
@@ -209,11 +207,11 @@ internal static class AvroResolver
                 else
                 {
                     branches[i] = BranchPlan.Error(wb.Type == AvroType.Null
-                        ? $"'{path}' is null, but the reader's type is {Describe(r)}, which cannot be null"
-                        : $"'{path}' holds {Describe(wb)}, which cannot be read as {Describe(r)}");
+                        ? $"'{path}' is null, but the reader's type is {r.Described}, which cannot be null"
+                        : $"'{path}' holds {wb.Described}, which cannot be read as {r.Described}");
                 }
             }
-            if (!any) throw Mismatch(path, $"no branch of the writer's union can be read as {Describe(r)}");
+            if (!any) throw Mismatch(path, $"no branch of the writer's union can be read as {r.Described}");
             return new UnionNode(branches, AvroReadSchema.UnionShape.Single);
         }
 
@@ -224,16 +222,9 @@ internal static class AvroResolver
             // [int, long] / [float, double] (± null) read as one long / double column.
             AvroReadSchema.UnionShape.PromoteToLong => new BranchPlan(Resolve(w, AvroSchema.Long, path), -1, null),
             AvroReadSchema.UnionShape.PromoteToDouble => new BranchPlan(Resolve(w, AvroSchema.Double, path), -1, null),
-            AvroReadSchema.UnionShape.MemberStruct => new BranchPlan(Resolve(w, r.Branches[match], path), IndexOf(readerBranches, match), null),
+            AvroReadSchema.UnionShape.MemberStruct => new BranchPlan(Resolve(w, r.Branches[match], path), AvroLists.IndexOf(readerBranches, match), null),
             _ => new BranchPlan(Resolve(w, r.Branches[match], path), -1, null),
         };
-
-        private static int IndexOf(IReadOnlyList<int> list, int value)
-        {
-            for (int i = 0; i < list.Count; i++)
-                if (list[i] == value) return i;
-            return -1;
-        }
 
         /// <summary>The reader branch for a writer type: among named types of the writer's kind, the one with the
         /// same unqualified name first (the one place names count: telling record branches apart), else the first
@@ -293,7 +284,7 @@ internal static class AvroResolver
         {
             if (w.Logical == AvroLogicalKind.None || r.Logical == AvroLogicalKind.None) return;
             if (Meaning(w) != Meaning(r))
-                throw Mismatch(path, $"{Describe(w)} cannot be read as {Describe(r)}: the logical types differ");
+                throw Mismatch(path, $"{w.Described} cannot be read as {r.Described}: the logical types differ");
         }
 
         private static (AvroLogicalKind Kind, bool Wall) Meaning(AvroSchema s) => s.Logical switch
@@ -326,21 +317,14 @@ internal static class AvroResolver
         private static ResolvedNode Enum(AvroEnumSchema w, AvroEnumSchema r, string path)
         {
             if (w.Symbols.SequenceEqual(r.Symbols)) return new DirectNode(r);
-            int readerDefault = r.Default is { } d ? IndexOfSymbol(r.Symbols, d) : -1;
+            int readerDefault = r.Default is { } d ? AvroLists.IndexOf(r.Symbols, d) : -1;
             var map = new int[w.Symbols.Count];
             for (int i = 0; i < map.Length; i++)
             {
-                int at = IndexOfSymbol(r.Symbols, w.Symbols[i]);
+                int at = AvroLists.IndexOf(r.Symbols, w.Symbols[i]);
                 map[i] = at >= 0 ? at : readerDefault; // -1: an error when the symbol is read
             }
             return new EnumNode(map, r.Symbols, w.Symbols, path);
-        }
-
-        private static int IndexOfSymbol(IReadOnlyList<string> symbols, string symbol)
-        {
-            for (int i = 0; i < symbols.Count; i++)
-                if (symbols[i] == symbol) return i;
-            return -1;
         }
 
         private ResolvedNode Array(AvroArraySchema w, AvroArraySchema r, string path)
@@ -352,7 +336,7 @@ internal static class AvroResolver
                 var key = entries.Fields[0];
                 AvroField nonNullKey = new(key.Name, AvroArraySchema.MapKey(entries)!, 0) { Properties = key.Properties };
                 if (w.Items is not AvroRecordSchema writerEntries)
-                    throw Mismatch(path, $"{Describe(w.Items)} items cannot be read as map entries");
+                    throw Mismatch(path, $"{w.Items.Described} items cannot be read as map entries");
                 var node = Record(writerEntries, [nonNullKey, entries.Fields[1]], path, topLevel: false);
                 // The identity reads with the reader array's own (map) decoder, which refuses null keys too.
                 return node is DirectNode ? new DirectNode(r) : new ArrayNode(node, minItemBytes, r);
@@ -368,13 +352,6 @@ internal static class AvroResolver
         };
 
         private static string Join(string path, string name) => path.Length == 0 ? name : $"{path}.{name}";
-
-        private static string Describe(AvroSchema s) => s switch
-        {
-            AvroNamedSchema n => $"{s.Type.ToString().ToLowerInvariant()} '{n.FullName}'",
-            { Logical: not AvroLogicalKind.None } => $"{s.Type.ToString().ToLowerInvariant()} ({s.Logical})",
-            _ => s.Type.ToString().ToLowerInvariant(),
-        };
 
         private static AvroResolutionException Mismatch(string path, string what) =>
             new($"'{(path.Length == 0 ? "(top level)" : path)}': {what}.");
@@ -528,14 +505,14 @@ internal sealed class UnionNode(BranchPlan[] branches, AvroReadSchema.UnionShape
                 errors[i] = plan.ErrorMessage;
                 if (plan.Node is not null) decoders[i] = plan.Node.Compile(members.Children[plan.Member]);
             }
-            return new ResolvedMemberUnionDecoder(members, decoders, memberOf, errors);
+            return new MemberStructUnionDecoder(members, decoders, memberOf, errors);
         }
         for (int i = 0; i < branches.Length; i++)
         {
             errors[i] = branches[i].ErrorMessage;
             if (branches[i].Node is { } node) decoders[i] = node.Compile(b);
         }
-        return new ResolvedUnionDecoder(b, decoders, errors);
+        return new UnionDecoder(b, decoders, errors);
     }
 }
 
@@ -645,50 +622,8 @@ internal sealed class EnumRemapDecoder : AvroDecoder
     }
 }
 
-internal sealed class ResolvedUnionDecoder(NativeColumnBuilder b, AvroDecoder?[] branches, string?[] errors) : AvroDecoder
-{
-    public override void Decode(ref AvroSpanReader r)
-    {
-        int index = ReadBranch(ref r, branches.Length);
-        if (branches[index] is { } branch) branch.Decode(ref r);
-        else if (errors[index] is { } error) throw new AvroResolutionException(error + ".");
-        else b.AppendNull();
-    }
-}
-
-internal sealed class ResolvedMemberUnionDecoder(NativeStructBuilder b, AvroDecoder?[] branches, int[] memberOf, string?[] errors) : AvroDecoder
-{
-    public override void Decode(ref AvroSpanReader r)
-    {
-        int index = ReadBranch(ref r, branches.Length);
-        if (errors[index] is { } error) throw new AvroResolutionException(error + ".");
-        int member = memberOf[index];
-        if (member < 0)
-        {
-            b.AppendNull();
-            return;
-        }
-        var children = b.Children;
-        for (int m = 0; m < children.Length; m++)
-        {
-            if (m == member) branches[index]!.Decode(ref r);
-            else children[m].AppendNull();
-        }
-        b.EndStruct();
-    }
-}
-
 /// <summary>A non-union writer value read into one member of a member-struct reader union.</summary>
 internal sealed class FixedMemberDecoder(NativeStructBuilder b, int member, AvroDecoder decoder) : AvroDecoder
 {
-    public override void Decode(ref AvroSpanReader r)
-    {
-        var children = b.Children;
-        for (int m = 0; m < children.Length; m++)
-        {
-            if (m == member) decoder.Decode(ref r);
-            else children[m].AppendNull();
-        }
-        b.EndStruct();
-    }
+    public override void Decode(ref AvroSpanReader r) => MemberStructUnionDecoder.DecodeMember(b, member, decoder, ref r);
 }

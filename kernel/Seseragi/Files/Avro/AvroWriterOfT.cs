@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Seseragi.Files.IO;
 
@@ -73,7 +74,7 @@ public sealed class AvroWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMe
     public void WriteRow(T row) => _rows.WriteRow(row);
 
     /// <summary>Adds rows.</summary>
-    public void WriteRows(IEnumerable<T> rows) => _rows.WriteRowsAsync(rows, false, default).AsTask().GetAwaiter().GetResult();
+    public void WriteRows(IEnumerable<T> rows) => DualMode.Sync(_rows.WriteRowsAsync(rows, false, default));
 
     /// <inheritdoc cref="WriteRows(IEnumerable{T})"/>
     public ValueTask WriteRowsAsync(IEnumerable<T> rows, CancellationToken cancellationToken = default) => _rows.WriteRowsAsync(rows, true, cancellationToken);
@@ -82,7 +83,7 @@ public sealed class AvroWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMe
     public ValueTask WriteRowsAsync(IAsyncEnumerable<T> rows, CancellationToken cancellationToken = default) => _rows.WriteRowsAsync(rows, cancellationToken);
 
     /// <summary>Hands the rows gathered so far to the writer (their block is written once full, or on completion).</summary>
-    public void Flush() => _rows.FlushAsync(false, default).AsTask().GetAwaiter().GetResult();
+    public void Flush() => DualMode.Sync(_rows.FlushAsync(false, default));
 
     /// <inheritdoc cref="Flush"/>
     public ValueTask FlushAsync(CancellationToken cancellationToken = default) => _rows.FlushAsync(true, cancellationToken);
@@ -90,7 +91,7 @@ public sealed class AvroWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMe
     /// <summary>Writes the rows gathered and the last block: the file is complete.</summary>
     public void Complete()
     {
-        _rows.FlushAsync(false, default).AsTask().GetAwaiter().GetResult();
+        DualMode.Sync(_rows.FlushAsync(false, default));
         _writer.Complete();
     }
 
@@ -111,7 +112,7 @@ public sealed class AvroWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMe
         _disposed = true;
         try
         {
-            if (_writer.IsWritable) _rows.FlushAsync(false, default).AsTask().GetAwaiter().GetResult();
+            if (_writer.IsWritable) DualMode.Sync(_rows.FlushAsync(false, default));
         }
         finally
         {

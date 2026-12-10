@@ -34,6 +34,8 @@ internal ref struct AvroSpanReader(ReadOnlySpan<byte> data)
         return ReadLongSlow();
     }
 
+    // Sazanami's Varint decodes the same way; reading through it (or its bit helpers) read a file of a million rows 4-5 %
+    // slower: the calls into the other assembly are not inlined on this path, which most timestamps and large longs take.
     [MethodImpl(MethodImplOptions.NoInlining)]
     private long ReadLongSlow()
     {
@@ -68,17 +70,15 @@ internal ref struct AvroSpanReader(ReadOnlySpan<byte> data)
     private long ReadLongBytewise()
     {
         ulong value = 0;
-        int shift = 0;
-        while (true)
+        for (int shift = 0; ; shift += 7)
         {
             if ((uint)_position >= (uint)_data.Length) throw Truncated();
             byte b = _data[_position++];
+            // The tenth byte may only hold the 64th bit.
+            if (shift == 63 && b > 1) throw new AvroFormatException("An Avro varint is longer than 10 bytes, or holds more than 64 bits.");
             value |= (ulong)(b & 0x7F) << shift;
-            if (b < 0x80) break;
-            shift += 7;
-            if (shift > 63) throw new AvroFormatException("Avro varint is longer than 10 bytes.");
+            if (b < 0x80) return (long)(value >> 1) ^ -(long)(value & 1);
         }
-        return (long)(value >> 1) ^ -(long)(value & 1);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -183,36 +183,34 @@ internal ref struct AvroSpanReader(ReadOnlySpan<byte> data)
         return count;
     }
 
-    internal static AvroFormatException Truncated() => new("Unexpected end of Avro data.");
+    /// <summary>The message of <see cref="Truncated"/>.</summary>
+    internal const string TruncatedMessage = "Unexpected end of Avro data.";
+
+    internal static AvroFormatException Truncated() => new(TruncatedMessage);
 }
 
 /// <summary>Encodes Avro binary values into a growable native buffer.</summary>
 internal sealed class AvroBufferWriter(int initialCapacity = 64 * 1024) : IDisposable
 {
     private readonly NativeByteBuffer _buffer = new(initialCapacity);
-    private int _length;
+    public int Length { get; private set; }
+    public ReadOnlySpan<byte> WrittenSpan => _buffer.Span[..Length];
+    public ReadOnlyMemory<byte> WrittenMemory => _buffer.Memory[..Length];
 
-    public int Length => _length;
-    public ReadOnlySpan<byte> WrittenSpan => _buffer.Span[.._length];
-    public ReadOnlyMemory<byte> WrittenMemory => _buffer.Memory[.._length];
-
-    public void Clear() => _length = 0;
-
-    /// <summary>Truncates back to an earlier length (used to undo a partly written row).</summary>
-    public void Truncate(int length) => _length = length;
+    public void Clear() => Length = 0;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private Span<byte> GetSpan(int size)
     {
-        if (_buffer.Capacity - _length < size) Grow(size);
-        return _buffer.Span[_length..];
+        if (_buffer.Capacity - Length < size) Grow(size);
+        return _buffer.Span[Length..];
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void Grow(int size)
     {
-        if ((long)_length + size > Array.MaxLength) throw new InvalidOperationException("An Avro block exceeds 2 GB.");
-        _buffer.EnsureCapacity((long)_length + size);
+        if ((long)Length + size > Array.MaxLength) throw new InvalidOperationException("An Avro block exceeds 2 GB.");
+        _buffer.EnsureCapacity((long)Length + size);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -223,7 +221,7 @@ internal sealed class AvroBufferWriter(int initialCapacity = 64 * 1024) : IDispo
         if (n < 0x80)
         {
             span[0] = (byte)n;
-            _length++;
+            Length++;
             return;
         }
         if (n < 1UL << 56)
@@ -232,7 +230,7 @@ internal sealed class AvroBufferWriter(int initialCapacity = 64 * 1024) : IDispo
             int length = (64 - System.Numerics.BitOperations.LeadingZeroCount(n) + 6) / 7;
             ulong continuation = 0x8080808080808080UL & ((1UL << ((length - 1) * 8)) - 1);
             BinaryPrimitives.WriteUInt64LittleEndian(span, SpreadSevenBitGroups(n) | continuation);
-            _length += length;
+            Length += length;
             return;
         }
         int i = 0;
@@ -242,7 +240,7 @@ internal sealed class AvroBufferWriter(int initialCapacity = 64 * 1024) : IDispo
             n >>= 7;
         }
         span[i++] = (byte)n;
-        _length += i;
+        Length += i;
     }
 
     /// <summary>Spreads 56 bits into the low 7 bits of 8 little-endian bytes (inverse of
@@ -256,27 +254,24 @@ internal sealed class AvroBufferWriter(int initialCapacity = 64 * 1024) : IDispo
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void WriteInt(int value) => WriteLong(value);
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteBoolean(bool value)
     {
         GetSpan(1)[0] = value ? (byte)1 : (byte)0;
-        _length++;
+        Length++;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteFloat(float value)
     {
         BinaryPrimitives.WriteSingleLittleEndian(GetSpan(4), value);
-        _length += 4;
+        Length += 4;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteDouble(double value)
     {
         BinaryPrimitives.WriteDoubleLittleEndian(GetSpan(8), value);
-        _length += 8;
+        Length += 8;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -290,12 +285,12 @@ internal sealed class AvroBufferWriter(int initialCapacity = 64 * 1024) : IDispo
     public void WriteFixed(ReadOnlySpan<byte> value)
     {
         value.CopyTo(GetSpan(value.Length));
-        _length += value.Length;
+        Length += value.Length;
     }
 
     public void Dispose()
     {
         _buffer.Release();
-        _length = 0;
+        Length = 0;
     }
 }

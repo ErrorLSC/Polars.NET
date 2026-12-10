@@ -14,7 +14,6 @@ namespace Kaminari.Seseragi.Files.Avro;
 /// </summary>
 public sealed class AvroDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
-    private readonly AvroDatasetReader _reader;
     private readonly TypedRows<T> _rows;
 
     internal AvroDatasetReader(AvroDataset dataset, Expression<Func<T, bool>>? where, AvroReadOptions? options)
@@ -22,24 +21,23 @@ public sealed class AvroDatasetReader<[DynamicallyAccessedMembers(DynamicallyAcc
         options ??= new AvroReadOptions();
         string? path = dataset.Options.FilePathColumn;
         TypedPlan<T> plan = TypedRows.Plan(where, [.. dataset.Schema.FieldsList.Select(f => f.Name)], _ => dataset.FilterSchema(),
-            new TypedRequest(options.Columns, false, options.Filter, options.MaxRows, "Avro"), "dataset");
+            options.TypedRequest(dataset.Schema), "dataset");
         // The file path column is not selected: every batch carries it.
         IReadOnlyList<string>? columns = path is not null && plan.Columns is { } named && named.Contains(path) ? [.. named.Where(c => c != path)] : plan.Columns;
-        options = options with { Columns = columns, MaxRows = plan.MaxRows };
-        if (plan.FilterRows) options = options with { Filter = plan.Filter, FilterRows = true };
-        _reader = dataset.OpenReader(options);
-        FiltersExactly = plan.Exact ?? _reader.FiltersExactly;
-        _rows = new TypedRows<T>(_reader.ReadBatches, _reader.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.Threads);
+        options = options.Typed(plan, columns);
+        Inner = dataset.OpenReader(options);
+        FiltersExactly = plan.Exact ?? Inner.FiltersExactly;
+        _rows = new TypedRows<T>(Inner.ReadBatches, Inner.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.Threads);
     }
 
     /// <summary>Whether the rows delivered are exactly those <c>where</c> keeps (as far as the reader and the compiler tell).</summary>
     public bool FiltersExactly { get; }
 
     /// <summary>The batches' schema: the columns read for the members of <typeparamref name="T"/>.</summary>
-    public Apache.Arrow.Schema Schema => _reader.Schema;
+    public Apache.Arrow.Schema Schema => Inner.Schema;
 
     /// <summary>The reader of the batches (tests).</summary>
-    internal AvroDatasetReader Inner => _reader;
+    internal AvroDatasetReader Inner { get; }
 
     /// <summary>Reads the rows, in file order.</summary>
     public IEnumerable<T> ReadRows() => _rows.ReadRows();
@@ -54,8 +52,8 @@ public sealed class AvroDatasetReader<[DynamicallyAccessedMembers(DynamicallyAcc
     internal Task<List<T>> ReadListAsync(CancellationToken cancellationToken) => _rows.ReadListAsync(cancellationToken);
 
     /// <summary>Disposes the reader.</summary>
-    public void Dispose() => _reader.Dispose();
+    public void Dispose() => Inner.Dispose();
 
     /// <inheritdoc cref="Dispose"/>
-    public ValueTask DisposeAsync() => _reader.DisposeAsync();
+    public ValueTask DisposeAsync() => Inner.DisposeAsync();
 }

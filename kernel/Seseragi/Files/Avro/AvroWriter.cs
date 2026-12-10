@@ -3,7 +3,9 @@ using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography;
 using System.Text;
 using Apache.Arrow;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.IO;
 
 namespace Kaminari.Seseragi.Files.Avro;
@@ -322,13 +324,13 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
         WriteCoreAsync(batch, true, cancellationToken);
 
     /// <summary>Appends a batch synchronously.</summary>
-    public void Write(RecordBatch batch) => WriteCoreAsync(batch, false, default).AsTask().GetAwaiter().GetResult();
+    public void Write(RecordBatch batch) => DualMode.Sync(WriteCoreAsync(batch, false, default));
 
     /// <summary>Writes the last block (and the header of an empty file) and flushes the stream.</summary>
     public ValueTask CompleteAsync(CancellationToken cancellationToken = default) => CompleteCoreAsync(true, cancellationToken);
 
     /// <summary>Writes the last block and flushes the stream synchronously.</summary>
-    public void Complete() => CompleteCoreAsync(false, default).AsTask().GetAwaiter().GetResult();
+    public void Complete() => DualMode.Sync(CompleteCoreAsync(false, default));
 
     private async ValueTask WriteCoreAsync(RecordBatch batch, bool useAsync, CancellationToken ct)
     {
@@ -366,7 +368,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
             var expected = Schema.FieldsList[i].DataType;
             var actual = batch.Column(i).Data.DataType;
             if (!AvroWriteSchema.SameEncoding(expected, actual))
-                throw new ArgumentException($"Column {i} ('{Schema.FieldsList[i].Name}') is {actual.Name} in the batch but {expected.Name} in the writer schema.", nameof(batch));
+                throw new ArgumentException($"Column {i} ('{Schema.FieldsList[i].Name}') is {ArrowTypes.Describe(actual)} in the batch but {ArrowTypes.Describe(expected)} in the writer schema.", nameof(batch));
         }
     }
 
@@ -398,7 +400,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
         [
             ("avro.schema", _schemaJson),
             ("avro.codec", Encoding.UTF8.GetBytes(_codec.Name)),
-            .. (_options.Metadata ?? new Dictionary<string, byte[]>()).Select(kv => (kv.Key, kv.Value)),
+            .. _options.Metadata?.Select(kv => (kv.Key, kv.Value)) ?? [],
         ];
         header.WriteLong(metadata.Count);
         foreach (var (key, value) in metadata)
@@ -440,16 +442,14 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
 
     private ValueTask WriteToStreamAsync(ReadOnlyMemory<byte> data, bool useAsync, CancellationToken ct)
     {
-        _written += data.Length;
+        BytesWritten += data.Length;
         if (useAsync) return _stream.WriteAsync(data, ct);
         _stream.Write(data.Span);
         return ValueTask.CompletedTask;
     }
 
-    private long _written;
-
     /// <summary>The bytes written to the stream so far (the header once a block is written, the blocks written).</summary>
-    internal long BytesWritten => _written;
+    internal long BytesWritten { get; private set; }
 
     /// <summary>Whether batches may still be written: not completed, failed or disposed.</summary>
     internal bool IsWritable => !_completed && !_faulted && !_disposed;
@@ -461,7 +461,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
     internal void FlushBlock()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        FlushBlockAsync(false, default).AsTask().GetAwaiter().GetResult();
+        DualMode.Sync(FlushBlockAsync(false, default));
     }
 
     /// <summary>Gives the file up: nothing more is written (the stream is left as it is, released unless left open).</summary>

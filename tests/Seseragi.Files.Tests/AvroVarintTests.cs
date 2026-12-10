@@ -73,4 +73,15 @@ public class AvroVarintTests
         byte[] truncated = [0x80, 0x80];
         Assert.Throws<AvroFormatException>(() => new AvroSpanReader(truncated).ReadLong());
     }
+
+    [Fact]
+    public void A_tenth_byte_beyond_the_64th_bit_is_refused()
+    {
+        // Nine continuation bytes, then a tenth holding more than the 64th bit: refused, not wrapped around.
+        byte[] wide = [.. Enumerable.Repeat((byte)0xFF, 9), 0x02];
+        Assert.Contains("more than 64 bits", Assert.Throws<AvroFormatException>(() => new AvroSpanReader(wide).ReadLong()).Message);
+        byte[] widest = [.. Enumerable.Repeat((byte)0xFF, 9), 0x01];
+        Assert.Equal(long.MinValue, new AvroSpanReader(widest).ReadLong());
+        Assert.Contains("Unexpected end", Assert.Throws<AvroFormatException>(() => new AvroSpanReader([0x80, 0x80]).ReadLong()).Message);
+    }
 }

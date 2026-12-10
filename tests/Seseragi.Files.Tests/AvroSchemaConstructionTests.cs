@@ -113,4 +113,11 @@ public class AvroSchemaConstructionTests
         using JsonDocument e = JsonDocument.Parse(expected), a = JsonDocument.Parse(actual);
         Assert.True(JsonElement.DeepEquals(e.RootElement, a.RootElement), $"expected {expected}\nactual   {actual}");
     }
+
+    [Fact]
+    public void A_float_default_beyond_floats_range_is_refused()
+    {
+        Assert.Contains("float's range", Assert.Throws<ArgumentException>(() => Required("f", AvroSchema.Float, defaultJson: "1e40")).Message);
+        Assert.Equal(3.4e38, Required("f", AvroSchema.Float, defaultJson: "3.4e38").Default!.Value.GetDouble());
+    }
 }

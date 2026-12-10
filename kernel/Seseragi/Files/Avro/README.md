@@ -48,10 +48,15 @@ The public types live in `Kaminari.Seseragi.Files.Avro`, those of the datasets t
 * **What is read.** `Columns` or `ColumnIndices` select top-level columns, delivered in file order: the others are
   passed over without being decoded (an array or map block whose writer recorded its size is passed over whole).
   `MaxRows` stops after that many rows.
-* **Side by side** (`MaxDegreeOfParallelism`: 1 by default, -1 for one thread per processor). Above 1, runs of whole
-  blocks of up to `BatchSize` rows are decompressed and decoded on the thread pool, each by a decoding context of its
-  own (builders, decoders, codec, buffers) reused across runs, the batches delivered in file order; a batch then holds
-  at most `BatchSize` rows (it ends where a run ends). Disposing waits for the runs in flight.
+* **Side by side** (`MaxDegreeOfParallelism`: 1 by default, -1 for one thread per processor). Above 1, the file is read
+  ahead in runs of whole blocks of up to `BatchSize` rows (as many runs as threads), decompressed and decoded side by
+  side, each by a decoding context of its own (builders, decoders, codec, buffers) reused across runs, the batches
+  delivered in file order; a batch then holds at most `BatchSize` rows (it ends where a run ends). Begun by a blocking
+  read, the stream is read ahead on a dedicated thread (Sazanami's `DedicatedThreads`) and each run decoded as a work
+  item, by a helper of the pool when one is free, else by the consumer when it reaches the run: a blocking read never
+  waits for the pool. Begun by an asynchronous read, the stream is read ahead by a task and the runs decoded by tasks of
+  the pool. Disposing stops the read-ahead and frees what it holds (a read that blocks finishes in the background,
+  then frees it).
 * **Row filters** (`Filter` in Samidare's IR, with `FilterRows`). Avro data has no statistics to skip blocks by:
   without `FilterRows` the filter does nothing. The columns the filter reads are decoded with the selected ones, the
   rows it rules out left out of each batch; `FiltersExactly` tells whether every conjunct was evaluated. `MaxRows` then
@@ -185,11 +190,12 @@ Sazanami's `ArrowRows` reads the batches row by row, by name or by field id.
 
 * **Sazanami** — `Arrow/Builders` (the native column builders the decoders append to, batches exported without a
   copy), `Buffers` (`NativeByteBuffer`, `NativeByteBufferStream`), `Compression` (`SnappyBlock`, `ZstdBlock`),
-  `Arrow/TypeSystem` (`ArrowFieldIds`, `ArrowTypes`), `Arrow/Compute` (`RowNumbers`, `ArrowFilter`), `Rows`
-  (`RowRanges`), `Concurrency` (`OrderedUnits`, `WorkGroup`, `DualMode`), `Network` (`RequestGate`), `Text`
-  (`Utf8Text`), `Data/Building` (`ArrowRowBuilder<T>`).
+  `Encodings` (`Varint`, `ByteHash`), `Kernels` (`PowersOfTen`), `Arrow/TypeSystem` (`ArrowFieldIds`, `ArrowTypes`),
+  `Arrow/Compute` (`RowNumbers`, `ArrowFilter`, `ArrowBatches`, `ArrowBytes`), `Rows` (`RowRanges`), `Concurrency`
+  (`WorkGroup`, `DedicatedThreads`, `OrderedUnits`, `DualMode`), `Network` (`RequestGate`), `Text` (`Utf8Text`),
+  `Data/Building` (`ArrowRowBuilder<T>`).
 * **Files** — `IO`: the row filter (`RowFilter`), sources (`IRandomAccess`, `RandomAccessStream`, `MemoryRandomAccess`),
-  outputs (`OverwrittenFile`, `BufferWriterStream`). The package root: the codec objects (`CompressionType`,
+  outputs (`OverwrittenFile`, `BufferWriterStream`), `OwningBatchStream`. The package root: the codec objects (`CompressionType`,
   `IAvroCompression`), typed rows (`TypedRows`, `TypedPlan`, `RowBatcher`, `IBatchSink`). `Datasets`: file listing,
   partitions, shapes, field-id renaming and dataset writing.
 * Snappy blocks are compressed with Snappier, deflate blocks by the BCL's `DeflateStream`.
@@ -208,10 +214,10 @@ Sazanami's `ArrowRows` reads the batches row by row, by name or by field id.
 | `AvroDecoders.cs` | Decoders compiled once per schema, appending to native builders (arrays of long, int, float and double without a call per item); skippers for values passed over |
 | `AvroResolution.cs` | `AvroFieldMatching`, `AvroResolutionException`; the resolver (`AvroResolver`) and its immutable plan (`ResolvedNode` and subclasses), compiled per decoding context; the decoders resolution adds (promotions, defaults, enum remaps, unions) |
 | `AvroReadCache.cs` | `AvroReadCache` and what it keeps (`PreparedRead`) |
-| `AvroReader.cs` | `AvroReadOptions` and `AvroReader`: the header, the block loop, batching, projection, the row limit, side-by-side decoding, the reader schema, the row filter and row index on delivery, options chosen once the header is read (typed readers) |
+| `AvroReader.cs` | `AvroReadOptions` and `AvroReader`: the header, the block loop, batching, projection, the row limit, the read-ahead (a producer reading runs of blocks, their decodes as work items or tasks), the reader schema, the row filter and row index on delivery, options chosen once the header is read (typed readers) |
 | `AvroBlockDecoder.cs` | One decoding context (builders, row decoder, record skipper, codec, decompression buffer); runs of records decoded, or counted when no column is |
-| `AvroBlocks.cs` | A file's header read at offsets (`AvroFileHead`) and its blocks found front to back in units of whole blocks (`AvroBlockUnits`, `AvroUnit`), for datasets |
-| `AvroUnitDecoding.cs` | A unit decoded: the records outside the rows kept passed over (blocks holding none not decompressed), rows numbered, the row filter applied |
+| `AvroBlocks.cs` | The container's framing and its errors (`AvroContainer`), a file's header (`AvroFileHead`: parsed from the bytes buffered, or read at offsets) and its blocks found front to back in units of whole blocks (`AvroBlockUnits`, `AvroUnit`) |
+| `AvroUnitDecoding.cs` | A unit decoded (a run the reader read ahead, a dataset's unit): the records outside the rows kept passed over (blocks holding none not decompressed), rows numbered, the row filter applied |
 | `AvroReaderOfT.cs` | `AvroReader<T>`: typed rows over `TypedRows` |
 | `AvroWriter.cs` | `AvroWriteOptions` and `AvroWriter`: blocks by size, the header with the first block, failure handling, the one-call `Write` and `WriteRows` families |
 | `AvroWriteSchema.cs` | Arrow → Avro mapping and the encoders for it; the per-batch type check (`SameEncoding`) |

@@ -39,7 +39,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     [
         "nothing queued (control)", "iceberg append", "iceberg append partitioned", "iceberg append orc", "delta append", "delta read from a checkpoint",
         "parquet writer, caller's batches", "parquet dataset writer partitioned", "ipc dataset writer", "avro dataset writer",
-        "ipc reader", "ipc stream reader", "csv reader", "csv reader, UTF-16 stream", "json reader", "csv parse, long text", "json parse, long text", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
+        "ipc reader", "ipc stream reader", "avro reader", "avro typed reader", "polars ReadAvro, a stream", "csv reader", "csv reader, UTF-16 stream", "json reader", "csv parse, long text", "json parse, long text", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
         "orc reader, source not local", "parquet reader, source not local", "parquet reader, nested pages counted",
         "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
         "avro dataset reader", "orc dataset reader", "orc dataset reader, a stripe in slices", "orc dataset reader, one thread", "parquet dataset united", "csv dataset united", "json dataset united", "ipc dataset united", "avro dataset united",
@@ -491,6 +491,17 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
                     Assert.Equal(20, reader.PagesCounted);
                     Assert.Equal(5, reader.SlicesDecoded);
                 };
+            case "avro reader":
+                // Read ahead by a thread of the reader's own, the runs of blocks decoded by the consumer when no helper is free.
+                Written("w.avro", path => AvroWriter.WriteRows(path, Make(Rows), new AvroWriteOptions { BlockSize = 16 * 1024 }));
+                return () => { using AvroReader reader = AvroReader.Open(At("w.avro"), new AvroReadOptions { MaxDegreeOfParallelism = 4, BatchSize = 1000 }); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "avro typed reader":
+                Written("w.avro", path => AvroWriter.WriteRows(path, Make(Rows), new AvroWriteOptions { BlockSize = 16 * 1024 }));
+                return () => Assert.Equal(Rows, AvroReader.ReadList<Row>(At("w.avro"), options: new AvroReadOptions { MaxDegreeOfParallelism = 4, BatchSize = 1000 }).Count);
+            case "polars ReadAvro, a stream":
+                // DataFrame.ReadAvro decodes in parallel by default.
+                Written("w.avro", path => AvroWriter.WriteRows(path, Make(Rows), new AvroWriteOptions { BlockSize = 16 * 1024 }));
+                return () => { using var stream = File.OpenRead(At("w.avro")); using DataFrame frame = DataFrame.ReadAvro(stream); Assert.Equal(Rows, (int)frame.Height); };
             case "ipc reader":
                 Written("w.arrow", path => { using var writer = IpcWriter<Row>.Create(File.Create(path)); writer.WriteRows(Make(Rows)); writer.Complete(); });
                 return () => { using IpcFile file = IpcFile.Open(At("w.arrow")); using IpcReader reader = file.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };

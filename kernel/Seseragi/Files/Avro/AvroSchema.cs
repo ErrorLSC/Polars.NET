@@ -147,11 +147,32 @@ public abstract partial class AvroSchema
     public string ToJson() => AvroSchemaJsonWriter.Write(this);
 
     // The JSON, worked out once: schemas are immutable once built, so it identifies the content (cache keys).
-    private string? _json;
-    internal string CanonicalJson => _json ??= ToJson();
+    internal string CanonicalJson => field ??= ToJson();
 
     /// <inheritdoc cref="ToJson"/>
     public override string ToString() => ToJson();
+
+    /// <summary>
+    /// The type as messages show it: <c>long (timestamp-micros)</c>, <c>bytes (decimal(10, 2))</c>, <c>fixed 'uuid_fixed'
+    /// (uuid)</c>, <c>record 'r'</c>, with <c>adjust-to-utc</c> when the attribute is given.
+    /// </summary>
+    internal string Described
+    {
+        get
+        {
+            string kind = Type.ToString().ToLowerInvariant();
+            string named = this is AvroNamedSchema n ? $"{kind} '{n.FullName}'" : kind;
+            if (Logical == AvroLogicalKind.None) return named;
+            string logical = Logical switch
+            {
+                AvroLogicalKind.Decimal => $"decimal({Precision}, {Scale})",
+                AvroLogicalKind.SparkDayTimeInterval => "Spark's day-time interval",
+                AvroLogicalKind.SparkYearMonthInterval => "Spark's year-month interval",
+                _ => AvroSchemaParser.LogicalTypeNames[Logical],
+            };
+            return AdjustToUtc is bool adjust ? $"{named} ({logical}, adjust-to-utc {(adjust ? "true" : "false")})" : $"{named} ({logical})";
+        }
+    }
 }
 
 /// <summary>A primitive type (<c>null</c>, <c>boolean</c>, <c>int</c>, <c>long</c>, <c>float</c>, <c>double</c>,
@@ -370,6 +391,18 @@ internal static class AvroProperties
     }
 }
 
+/// <summary>Lookups in the schema model's lists.</summary>
+internal static class AvroLists
+{
+    /// <summary>The position of <paramref name="value"/> in <paramref name="list"/>; -1 when it is not there.</summary>
+    public static int IndexOf<T>(IReadOnlyList<T> list, T value) where T : IEquatable<T>
+    {
+        for (int i = 0; i < list.Count; i++)
+            if (list[i].Equals(value)) return i;
+        return -1;
+    }
+}
+
 /// <summary>Parses Avro schema JSON (Utf8 JSON DOM, no reflection).</summary>
 internal static class AvroSchemaParser
 {
@@ -385,21 +418,27 @@ internal static class AvroSchemaParser
         ["string"] = AvroType.String,
     }.ToFrozenDictionary();
 
-    private static readonly FrozenDictionary<string, AvroLogicalKind> LogicalNames = new Dictionary<string, AvroLogicalKind>
+    /// <summary>The <c>logicalType</c> names, by the kind each stands for (written back by the schema writer).</summary>
+    internal static readonly FrozenDictionary<AvroLogicalKind, string> LogicalTypeNames = new Dictionary<AvroLogicalKind, string>
     {
-        ["decimal"] = AvroLogicalKind.Decimal,
-        ["uuid"] = AvroLogicalKind.Uuid,
-        ["date"] = AvroLogicalKind.Date,
-        ["time-millis"] = AvroLogicalKind.TimeMillis,
-        ["time-micros"] = AvroLogicalKind.TimeMicros,
-        ["timestamp-millis"] = AvroLogicalKind.TimestampMillis,
-        ["timestamp-micros"] = AvroLogicalKind.TimestampMicros,
-        ["timestamp-nanos"] = AvroLogicalKind.TimestampNanos,
-        ["local-timestamp-millis"] = AvroLogicalKind.LocalTimestampMillis,
-        ["local-timestamp-micros"] = AvroLogicalKind.LocalTimestampMicros,
-        ["local-timestamp-nanos"] = AvroLogicalKind.LocalTimestampNanos,
-        ["duration"] = AvroLogicalKind.Duration,
+        [AvroLogicalKind.Decimal] = "decimal",
+        [AvroLogicalKind.Uuid] = "uuid",
+        [AvroLogicalKind.Date] = "date",
+        [AvroLogicalKind.TimeMillis] = "time-millis",
+        [AvroLogicalKind.TimeMicros] = "time-micros",
+        [AvroLogicalKind.TimestampMillis] = "timestamp-millis",
+        [AvroLogicalKind.TimestampMicros] = "timestamp-micros",
+        [AvroLogicalKind.TimestampNanos] = "timestamp-nanos",
+        [AvroLogicalKind.LocalTimestampMillis] = "local-timestamp-millis",
+        [AvroLogicalKind.LocalTimestampMicros] = "local-timestamp-micros",
+        [AvroLogicalKind.LocalTimestampNanos] = "local-timestamp-nanos",
+        [AvroLogicalKind.Duration] = "duration",
+        [AvroLogicalKind.Map] = "map",
     }.ToFrozenDictionary();
+
+    // The logical types of primitives and fixed (an array's "map" is read apart, by ParseArray).
+    private static readonly FrozenDictionary<string, AvroLogicalKind> LogicalNames =
+        LogicalTypeNames.Where(kv => kv.Key != AvroLogicalKind.Map).ToFrozenDictionary(kv => kv.Value, kv => kv.Key);
 
     // Attributes each kind of node interprets itself; every other attribute is kept in Properties.
     internal static readonly FrozenSet<string> PrimitiveKeys = FrozenSet.ToFrozenSet(["type"]);

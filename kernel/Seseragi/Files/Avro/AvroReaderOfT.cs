@@ -22,13 +22,12 @@ namespace Kaminari.Seseragi.Files.Avro;
 /// </remarks>
 public sealed class AvroReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
-    private readonly AvroReader _reader;
     private readonly TypedRows<T> _rows;
     private bool _read;
 
     private AvroReader(AvroReader reader, TypedPlan<T> plan, int parallelism)
     {
-        _reader = reader;
+        Inner = reader;
         FiltersExactly = plan.Exact ?? reader.FiltersExactly;
         _rows = new TypedRows<T>(reader.ReadBatches, reader.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, parallelism);
     }
@@ -67,15 +66,8 @@ public sealed class AvroReader<[DynamicallyAccessedMembers(DynamicallyAccessedMe
         {
             // The columns asked for (ColumnIndices: positions among the file's columns), then those T reads and the filter
             // its where lowers to, over the file's columns.
-            IReadOnlyList<string>? asked = options.ColumnIndices is { } indices
-                ? [.. indices.Select(i => (uint)i < (uint)columns.FieldsList.Count
-                    ? columns.FieldsList[i].Name
-                    : throw new ArgumentOutOfRangeException(nameof(options), $"Column index {i} is out of range (the file has {columns.FieldsList.Count} columns)."))]
-                : options.Columns;
-            plan = TypedRows.Plan(where, [.. columns.FieldsList.Select(f => f.Name)], _ => columns,
-                new TypedRequest(asked, false, options.Filter, options.MaxRows, "Avro"), "file");
-            AvroReadOptions chosen = options with { Columns = plan.Columns, ColumnIndices = null, MaxRows = plan.MaxRows };
-            return plan.FilterRows ? chosen with { Filter = plan.Filter, FilterRows = true } : chosen;
+            plan = TypedRows.Plan(where, [.. columns.FieldsList.Select(f => f.Name)], _ => columns, options.TypedRequest(columns), "file");
+            return options.Typed(plan, plan.Columns);
         }, useAsync, ct).ConfigureAwait(false);
         return new AvroReader<T>(reader, plan!, options.Threads);
     }
@@ -87,9 +79,9 @@ public sealed class AvroReader<[DynamicallyAccessedMembers(DynamicallyAccessedMe
     public bool FiltersExactly { get; }
 
     /// <summary>The schema of the batches the rows are made from: the columns <typeparamref name="T"/> reads.</summary>
-    public Schema Schema => _reader.Schema;
+    public Schema Schema => Inner.Schema;
 
-    internal AvroReader Inner => _reader;
+    internal AvroReader Inner { get; }
 
     /// <summary>The rows, in file order (read once).</summary>
     public IEnumerable<T> ReadRows() => Once()._rows.ReadRows();
@@ -111,8 +103,8 @@ public sealed class AvroReader<[DynamicallyAccessedMembers(DynamicallyAccessedMe
     }
 
     /// <summary>Releases the reader (and the stream, unless <see cref="AvroReadOptions.LeaveOpen"/>).</summary>
-    public void Dispose() => _reader.Dispose();
+    public void Dispose() => Inner.Dispose();
 
     /// <inheritdoc cref="Dispose"/>
-    public ValueTask DisposeAsync() => _reader.DisposeAsync();
+    public ValueTask DisposeAsync() => Inner.DisposeAsync();
 }

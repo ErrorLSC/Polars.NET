@@ -231,6 +231,14 @@ public class AvroEdgeCaseTests
     }
 
     [Fact]
+    public async Task Bad_union_branch_in_a_column_passed_over_is_detected()
+    {
+        var data = new Bytes().Long(0).Long(0).Long(5).ToArray(); // z (not read) branch 5 of 2
+        var e = await Assert.ThrowsAsync<AvroFormatException>(() => Read(Container(ArrayMapSchema, [(1, data)]), new AvroReadOptions { Columns = ["a"] }));
+        Assert.Contains("branch index 5 is out of range (the union has 2 branches)", e.Message);
+    }
+
+    [Fact]
     public async Task Huge_array_count_on_little_data_fails_fast()
     {
         var data = new Bytes().Long(long.MaxValue / 4).Long(1).ToArray();
@@ -390,5 +398,30 @@ public class AvroEdgeCaseTests
 
         public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken) =>
             ValueTask.FromResult(ReadAt(offset, destination.Span));
+    }
+
+    [Fact]
+    public async Task A_header_that_is_cut_or_damaged_is_named_as_such()
+    {
+        byte[] file = Container(ArrayMapSchema, [(2, NegativeBlockRows())]);
+        Assert.Contains("bad magic", (await Assert.ThrowsAsync<AvroFormatException>(() => Read([]))).Message);
+        Assert.Contains("bad magic", (await Assert.ThrowsAsync<AvroFormatException>(() => Read("Ob"u8.ToArray()))).Message);
+        Assert.Contains("bad magic", (await Assert.ThrowsAsync<AvroFormatException>(() => Read("XY"u8.ToArray()))).Message);
+        Assert.Contains("ends within its header", (await Assert.ThrowsAsync<AvroFormatException>(() => Read(file[..40]))).Message);
+        // A damaged length in the header is named as damaged, not as an early end.
+        byte[] negative = new Bytes().Raw("Obj\u0001"u8).Long(1).Long(-5).Raw(new byte[64]).ToArray();
+        Assert.Contains("Negative Avro bytes length", (await Assert.ThrowsAsync<AvroFormatException>(() => Read(negative))).Message);
+        // Read a byte at a time, the header still opens.
+        await using var reader = await AvroReader.OpenAsync(new Trickle(file), new() { LeaveOpen = false });
+        Assert.Equal(2, (await reader.ReadBatchesAsync().ToListAsync()).Sum(b => { int n = b.Length; b.Dispose(); return n; }));
+    }
+
+    /// <summary>A stream giving one byte per read.</summary>
+    private sealed class Trickle(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override int Read(Span<byte> buffer) => base.Read(buffer[..Math.Min(1, buffer.Length)]);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            base.ReadAsync(buffer[..Math.Min(1, buffer.Length)], cancellationToken);
     }
 }

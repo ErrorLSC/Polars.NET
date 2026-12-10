@@ -184,6 +184,9 @@ public class AvroGivenSchemaTests
         { "double → float, exact", Fixed(DoubleType.Default, [(double?)0.5]), S.Float, "0.5" },
         { "int64 → double, exact", Fixed(Int64Type.Default, [(long?)(1L << 53)]), S.Double, "9007199254740992" },
         { "decimal(12,2) → decimal(4,2), fitting", Decimals(new Decimal128Type(12, 2), 99.99m), S.DecimalBytes(4, 2), "99.99" },
+        { "decimal(12,2) → decimal(4,2), negative fitting", Decimals(new Decimal128Type(12, 2), -99.99m), S.DecimalBytes(4, 2), "-99.99" },
+        { "decimal256(40,2) → decimal(4,2), fitting", new Decimal256Array.Builder(new Decimal256Type(40, 2)).Append(-99.99m).Build(), S.DecimalBytes(4, 2), "-99.99" },
+        { "string → enum, a symbol", Strings(["B"]), S.Enum("E", ["A", "B"]), "\"B\"" },
         { "ns → micros, whole", Fixed(new TimestampType(TimeUnit.Nanosecond, "UTC"), [(long?)5_000]), S.TimestampMicros(), "5" },
         // checked per value, refused
         { "int64 → int out of range", Fixed(Int64Type.Default, [(long?)int.MaxValue + 1]), S.Int, null },
@@ -191,6 +194,8 @@ public class AvroGivenSchemaTests
         { "int64 → double, inexact", Fixed(Int64Type.Default, [(long?)((1L << 53) + 1)]), S.Double, null },
         { "uint64 → long beyond range", Fixed(UInt64Type.Default, [(ulong?)ulong.MaxValue]), S.Long, null },
         { "decimal(12,2) → decimal(4,2), too many digits", Decimals(new Decimal128Type(12, 2), 100m), S.DecimalBytes(4, 2), null },
+        { "decimal(12,2) → decimal(4,2), too many digits, negative", Decimals(new Decimal128Type(12, 2), -100m), S.DecimalBytes(4, 2), null },
+        { "decimal256(40,2) → decimal(4,2), too many digits", new Decimal256Array.Builder(new Decimal256Type(40, 2)).Append(-100m).Build(), S.DecimalBytes(4, 2), null },
         { "ns → micros, not whole", Fixed(new TimestampType(TimeUnit.Nanosecond, "UTC"), [(long?)5_001]), S.TimestampMicros(), null },
         { "binary → string, not UTF-8", new BinaryArray.Builder().Append((ReadOnlySpan<byte>)[0xFF]).Build(), S.String, null },
         { "binary → fixed(2), 3 bytes", new BinaryArray.Builder().Append((ReadOnlySpan<byte>)[1, 2, 3]).Build(), S.Fixed("f", 2), null },
@@ -246,5 +251,40 @@ public class AvroGivenSchemaTests
         await Assert.ThrowsAsync<NotSupportedException>(() => AvroWriter.WriteAsync(path, batch.Schema, ((RecordBatch[])[batch]).ToAsyncEnumerable(),
             new() { WriterSchema = S.Record("r", [Required("v", S.Float)]) }));
         Assert.False(System.IO.File.Exists(path));
+    }
+
+    [Fact]
+    public void Refusals_name_the_types_as_each_side_writes_them()
+    {
+        var zoned = new Schema([new Field("v", new TimestampType(TimeUnit.Microsecond, "UTC"), false)], null);
+        string local = Assert.Throws<ArgumentException>(() => AvroWriter.Create(new MemoryStream(), zoned,
+            new() { WriterSchema = S.Record("r", [Required("v", S.LocalTimestampMicros)]) })).Message;
+        Assert.Contains("The column 'v' (timestamp[us, UTC]) cannot be written as long (local-timestamp-micros).", local);
+        string wall = Assert.Throws<ArgumentException>(() => AvroWriter.Create(new MemoryStream(), zoned,
+            new() { WriterSchema = S.Record("r", [Required("v", S.TimestampMicros(adjustToUtc: false))]) })).Message;
+        Assert.Contains("long (timestamp-micros, adjust-to-utc false)", wall);
+        string fixedDecimal = Assert.Throws<ArgumentException>(() => AvroWriter.Create(new MemoryStream(), zoned,
+            new() { WriterSchema = S.Record("r", [Required("v", S.DecimalFixed("d", 9, 2))]) })).Message;
+        Assert.Contains("fixed 'd' (decimal(9, 2))", fixedDecimal);
+    }
+
+    [Fact]
+    public void A_batch_of_other_types_is_refused_naming_both()
+    {
+        var micros = new Schema([new Field("v", new TimestampType(TimeUnit.Microsecond, "UTC"), true)], null);
+        using var writer = AvroWriter.Create(new MemoryStream(), micros);
+        var millis = new TimestampArray.Builder(new TimestampType(TimeUnit.Millisecond, "UTC")).Append(DateTimeOffset.UnixEpoch).Build();
+        using var batch = new RecordBatch(new Schema([new Field("v", millis.Data.DataType, true)], null), [millis], 1);
+        Assert.Contains("Column 0 ('v') is timestamp[ms, UTC] in the batch but timestamp[us, UTC] in the writer schema.",
+            Assert.Throws<ArgumentException>(() => writer.Write(batch)).Message);
+    }
+
+    [Fact]
+    public async Task An_enum_value_that_is_no_symbol_is_shown_shortened()
+    {
+        var batch = Batch(("v", Strings([new string('x', 200)]), false));
+        var e = await Assert.ThrowsAsync<NotSupportedException>(() => Write(batch, S.Record("r", [Required("v", S.Enum("E", ["A", "B"]))])));
+        Assert.Contains("as an Avro enum: 'xxxx", e.Message);
+        Assert.Contains("…' is not one of its symbols", e.Message);
     }
 }

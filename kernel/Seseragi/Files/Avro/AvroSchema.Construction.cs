@@ -91,7 +91,7 @@ public abstract partial class AvroSchema
     /// <summary><c>decimal</c> on <c>bytes</c>.</summary>
     public static AvroPrimitiveSchema DecimalBytes(int precision, int scale)
     {
-        AvroConstruction.CheckDecimal(precision, scale, int.MaxValue);
+        AvroConstruction.CheckDecimal(precision, scale);
         return new(AvroType.Bytes) { Logical = AvroLogicalKind.Decimal, Precision = precision, Scale = scale };
     }
 
@@ -103,7 +103,7 @@ public abstract partial class AvroSchema
     /// <param name="ns">The namespace, or null.</param>
     public static AvroFixedSchema DecimalFixed(string name, int precision, int scale, int? size = null, string? ns = null)
     {
-        AvroConstruction.CheckDecimal(precision, scale, int.MaxValue);
+        AvroConstruction.CheckDecimal(precision, scale);
         int bytes = size ?? AvroConstruction.MinimalDecimalSize(precision);
         if (bytes <= 0 || AvroSchemaParser.MaxDecimalDigits(bytes) < precision)
             throw new ArgumentException($"A fixed of {bytes} bytes cannot hold {precision} decimal digits.", nameof(size));
@@ -356,9 +356,9 @@ internal static class AvroConstruction
         return (name, string.IsNullOrEmpty(ns) ? null : ns);
     }
 
-    public static void CheckDecimal(int precision, int scale, int maxPrecision)
+    public static void CheckDecimal(int precision, int scale)
     {
-        if (precision <= 0 || precision > maxPrecision) throw new ArgumentOutOfRangeException(nameof(precision), "Precision must be positive.");
+        if (precision <= 0) throw new ArgumentOutOfRangeException(nameof(precision), "Precision must be positive.");
         if (scale < 0 || scale > precision) throw new ArgumentOutOfRangeException(nameof(scale), "Scale must be between 0 and the precision.");
     }
 

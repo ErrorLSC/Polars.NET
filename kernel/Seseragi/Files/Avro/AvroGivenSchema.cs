@@ -1,10 +1,15 @@
 using System.Buffers.Binary;
+using System.Collections.Frozen;
 using System.Numerics;
 using System.Text;
+using System.Text.Unicode;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using Kaminari.Sazanami.Arrow.Interop;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Encodings;
+using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Files.Avro;
 
@@ -120,7 +125,7 @@ internal static class AvroGivenSchema
         private AvroEncoder Type(IArrowType t, AvroSchema a, string path)
         {
             // Dictionaries write their values (an enum looks the value up among its symbols).
-            if (t is DictionaryType d) return Dictionary(d, Type(d.ValueType, a, path), path);
+            if (t is DictionaryType d) return AvroEncoder.Dictionary(d, Type(d.ValueType, a, path), path);
             return a switch
             {
                 AvroRecordSchema r when t is StructType s => Record(s, r, path),
@@ -198,7 +203,7 @@ internal static class AvroGivenSchema
         private static AvroEncoder Integer(IArrowType t, AvroPrimitiveSchema p, string path)
         {
             bool toInt = p.Type == AvroType.Int;
-            string what = $"column '{path}' ({t.Name})";
+            string what = $"column '{path}' ({ArrowTypes.Describe(t)})";
             long factorNs = (p.Logical, t) switch
             {
                 (AvroLogicalKind.None, _) => 0,                                 // the stored number
@@ -289,23 +294,10 @@ internal static class AvroGivenSchema
             Decimal64Type d => (d.Precision, d.Scale, 8),
             Decimal128Type d => (d.Precision, d.Scale, 16),
             Decimal256Type d => (d.Precision, d.Scale, 32),
-            _ => throw new InvalidOperationException($"{t.Name} is not a decimal."),
+            _ => throw new InvalidOperationException($"{ArrowTypes.Describe(t)} is not a decimal."),
         };
 
         // ---- helpers ----------------------------------------------------------------------------------------------
-
-        private static AvroEncoder Dictionary(DictionaryType d, AvroEncoder values, string path) => d.IndexType switch
-        {
-            Int8Type => new DictionaryEncoder<sbyte>(values),
-            Int16Type => new DictionaryEncoder<short>(values),
-            Int32Type => new DictionaryEncoder<int>(values),
-            Int64Type => new DictionaryEncoder<long>(values),
-            UInt8Type => new DictionaryEncoder<byte>(values),
-            UInt16Type => new DictionaryEncoder<ushort>(values),
-            UInt32Type => new DictionaryEncoder<uint>(values),
-            UInt64Type => new DictionaryEncoder<ulong>(values),
-            _ => throw new NotSupportedException($"'{path}': dictionary indices of {d.IndexType.Name} are not supported."),
-        };
 
         private static AvroEncoder Binary(IArrowType t) => t switch
         {
@@ -324,14 +316,7 @@ internal static class AvroGivenSchema
         private static string Display(string path) => path.Length == 0 ? "(top level)" : path;
 
         private static ArgumentException Mismatch(string path, IArrowType t, AvroSchema a) =>
-            new($"The column '{path}' ({t.Name}) cannot be written as {Show(a)}.");
-
-        private static string Show(AvroSchema a) => a switch
-        {
-            AvroNamedSchema n => $"{a.Type.ToString().ToLowerInvariant()} '{n.FullName}'" + (a.Logical == AvroLogicalKind.None ? "" : $" ({a.Logical})"),
-            { Logical: not AvroLogicalKind.None } => $"{a.Type.ToString().ToLowerInvariant()} ({a.Logical}{(a.AdjustToUtc is bool adj ? $", adjust-to-utc {adj.ToString().ToLowerInvariant()}" : "")})",
-            _ => a.Type.ToString().ToLowerInvariant(),
-        };
+            new($"The column '{path}' ({ArrowTypes.Describe(t)}) cannot be written as {a.Described}.");
     }
 }
 
@@ -446,8 +431,6 @@ internal sealed class IntegerToFloatingEncoder(bool toDouble, string path) : Avr
 /// <summary>Binary written as a string only when it is valid UTF-8.</summary>
 internal sealed class Utf8CheckedEncoder(AvroEncoder inner, string path) : AvroEncoder
 {
-    private static readonly UTF8Encoding Strict = new(false, true);
-
     public override void Bind(IArrowArray array)
     {
         base.Bind(array);
@@ -462,21 +445,8 @@ internal sealed class Utf8CheckedEncoder(AvroEncoder inner, string path) : AvroE
 
     public override void Encode(int index, AvroBufferWriter w)
     {
-        ReadOnlySpan<byte> bytes = Array switch
-        {
-            BinaryArray a => a.GetBytes(index),
-            LargeBinaryArray a => a.GetBytes(index),
-            BinaryViewArray a => a.GetBytes(index),
-            _ => throw new InvalidOperationException($"Unexpected {Array.GetType().Name}."),
-        };
-        try
-        {
-            Strict.GetCharCount(bytes);
-        }
-        catch (DecoderFallbackException)
-        {
+        if (!Utf8.IsValid(ArrowBytes.Of(Array, index)))
             throw new NotSupportedException($"Cannot write the column '{path}' as an Avro string: a value is not valid UTF-8.");
-        }
         inner.Encode(index, w);
     }
 }
@@ -492,36 +462,40 @@ internal sealed class FixedFromBinaryEncoder(int size, string path) : AvroEncode
 {
     public override void Encode(int index, AvroBufferWriter w)
     {
-        ReadOnlySpan<byte> bytes = Array switch
-        {
-            BinaryArray a => a.GetBytes(index),
-            LargeBinaryArray a => a.GetBytes(index),
-            BinaryViewArray a => a.GetBytes(index),
-            _ => throw new InvalidOperationException($"Unexpected {Array.GetType().Name}."),
-        };
+        ReadOnlySpan<byte> bytes = ArrowBytes.Of(Array, index);
         if (bytes.Length != size)
             throw new NotSupportedException($"Cannot write the column '{path}' as fixed({size}): a value has {bytes.Length} bytes.");
         w.WriteFixed(bytes);
     }
 }
 
-/// <summary>An enum from strings: each value must be one of the symbols.</summary>
-internal sealed class EnumEncoder(IReadOnlyList<string> symbols, string path) : AvroEncoder
+/// <summary>An enum from strings: each value must be one of the symbols (looked up by its UTF-8 bytes).</summary>
+internal sealed class EnumEncoder : AvroEncoder
 {
-    private readonly Dictionary<string, int> _index = symbols.Select((s, i) => (s, i)).ToDictionary(x => x.s, x => x.i, StringComparer.Ordinal);
+    private readonly byte[][] _symbols;
+    private readonly FrozenDictionary<uint, int[]> _byHash; // the symbols of each hash of their bytes
+    private readonly string _path;
+
+    public EnumEncoder(IReadOnlyList<string> symbols, string path)
+    {
+        _symbols = [.. symbols.Select(Encoding.UTF8.GetBytes)];
+        _byHash = Enumerable.Range(0, _symbols.Length).GroupBy(i => ByteHash.Of(_symbols[i])).ToFrozenDictionary(g => g.Key, g => g.ToArray());
+        _path = path;
+    }
 
     public override void Encode(int index, AvroBufferWriter w)
     {
-        string value = Array switch
+        ReadOnlySpan<byte> value = ArrowBytes.Of(Array, index);
+        if (_byHash.TryGetValue(ByteHash.Of(value), out int[]? candidates))
         {
-            StringArray a => a.GetString(index),
-            LargeStringArray a => a.GetString(index),
-            StringViewArray a => a.GetString(index),
-            _ => throw new InvalidOperationException($"Unexpected {Array.GetType().Name}."),
-        } ?? "";
-        if (!_index.TryGetValue(value, out int symbol))
-            throw new NotSupportedException($"Cannot write the column '{path}' as an Avro enum: '{value}' is not one of its symbols.");
-        w.WriteLong(symbol);
+            foreach (int symbol in candidates)
+            {
+                if (!value.SequenceEqual(_symbols[symbol])) continue;
+                w.WriteLong(symbol);
+                return;
+            }
+        }
+        throw new NotSupportedException($"Cannot write the column '{_path}' as an Avro enum: '{Utf8Text.Shown(value)}' is not one of its symbols.");
     }
 }
 
@@ -529,23 +503,21 @@ internal sealed class EnumEncoder(IReadOnlyList<string> symbols, string path) : 
 /// value with more than <paramref name="maxDigits"/> digits or too wide for the fixed.</summary>
 internal sealed class CheckedDecimalEncoder(int width, int fixedSize, int? maxDigits, string path) : AvroEncoder
 {
-    private readonly BigInteger? _limit = maxDigits is int digits ? BigInteger.Pow(10, digits) : null;
+    // The bound of the digits allowed: 10^maxDigits as an Int128 for values of up to 16 bytes (and up to 38 digits), else
+    // as a BigInteger.
+    private readonly Int128? _bound = maxDigits is int d && width <= 16 && d <= 38 ? PowersOfTen.Int128s[d] : null;
+    private readonly BigInteger? _wideBound = maxDigits is int digits && !(width <= 16 && digits <= 38) ? BigInteger.Pow(10, digits) : null;
 
     public override void Encode(int index, AvroBufferWriter w)
     {
         ReadOnlySpan<byte> le = Array.Data.Buffers[1].Span.Slice((Array.Offset + index) * width, width);
-        if (_limit is { } limit && BigInteger.Abs(new BigInteger(le, isUnsigned: false, isBigEndian: false)) >= limit)
-            throw new NotSupportedException($"Cannot write the column '{path}': a value has more than {maxDigits} digits.");
-        byte sign = (le[width - 1] & 0x80) != 0 ? (byte)0xFF : (byte)0;
+        if (TooManyDigits(le)) throw new NotSupportedException($"Cannot write the column '{path}': a value has more than {maxDigits} digits.");
         if (fixedSize < 0)
         {
-            int length = width;
-            while (length > 1 && le[length - 1] == sign && ((le[length - 2] ^ sign) & 0x80) == 0) length--;
-            Span<byte> be = stackalloc byte[length];
-            for (int i = 0; i < length; i++) be[i] = le[length - 1 - i];
-            w.WriteBytes(be);
+            DecimalBytes.WriteShortestBigEndian(le, w);
             return;
         }
+        byte sign = (le[width - 1] & 0x80) != 0 ? (byte)0xFF : (byte)0;
         // Bytes beyond the fixed must be sign bytes, and the fixed's top bit must carry the sign.
         for (int i = fixedSize; i < width; i++)
         {
@@ -555,6 +527,19 @@ internal sealed class CheckedDecimalEncoder(int width, int fixedSize, int? maxDi
         Span<byte> fixedBe = stackalloc byte[fixedSize];
         for (int i = 0; i < fixedSize; i++) fixedBe[i] = i < fixedSize - width ? sign : le[fixedSize - 1 - i];
         w.WriteFixed(fixedBe);
+    }
+
+    private bool TooManyDigits(ReadOnlySpan<byte> le)
+    {
+        if (_bound is Int128 bound)
+        {
+            Span<byte> wide = stackalloc byte[16];
+            wide.Fill((le[^1] & 0x80) != 0 ? (byte)0xFF : (byte)0);
+            le.CopyTo(wide);
+            Int128 value = BinaryPrimitives.ReadInt128LittleEndian(wide);
+            return value >= bound || value <= -bound;
+        }
+        return _wideBound is { } limit && BigInteger.Abs(new BigInteger(le, isUnsigned: false, isBigEndian: false)) >= limit;
     }
 
     private NotSupportedException TooWide() =>

@@ -1,7 +1,6 @@
 using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 
 namespace Kaminari.Seseragi.Files.Avro;
@@ -116,7 +115,7 @@ internal static class AvroWriteSchema
 
         private (AvroSchema, AvroEncoder) MapType(IArrowType type, string parentFullName, string fieldName, string path)
         {
-            string what = $"column '{path}' ({type.Name})";
+            string what = $"column '{path}' ({ArrowTypes.Describe(type)})";
             return type switch
             {
                 NullType => (P(AvroType.Null), new NullEncoder()),
@@ -208,19 +207,7 @@ internal static class AvroWriteSchema
             (AvroSchema, AvroEncoder) Dictionary(DictionaryType d)
             {
                 var (valueSchema, valueEncoder) = MapType(d.ValueType, parentFullName, fieldName, path);
-                AvroEncoder encoder = d.IndexType switch
-                {
-                    Int8Type => new DictionaryEncoder<sbyte>(valueEncoder),
-                    Int16Type => new DictionaryEncoder<short>(valueEncoder),
-                    Int32Type => new DictionaryEncoder<int>(valueEncoder),
-                    Int64Type => new DictionaryEncoder<long>(valueEncoder),
-                    UInt8Type => new DictionaryEncoder<byte>(valueEncoder),
-                    UInt16Type => new DictionaryEncoder<ushort>(valueEncoder),
-                    UInt32Type => new DictionaryEncoder<uint>(valueEncoder),
-                    UInt64Type => new DictionaryEncoder<ulong>(valueEncoder),
-                    _ => throw Unsupported(what),
-                };
-                return (valueSchema, encoder);
+                return (valueSchema, AvroEncoder.Dictionary(d, valueEncoder, path));
             }
 
             (AvroSchema, AvroEncoder) Map(MapType m)

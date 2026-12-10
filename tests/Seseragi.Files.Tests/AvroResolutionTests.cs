@@ -265,4 +265,25 @@ public class AvroResolutionTests
         Assert.Equal("0 | \"s0\"", sequential[0]); // reader order: a, b
         Assert.Equal(sequential, parallel);
     }
+
+    [Fact]
+    public async Task Mismatches_name_the_logical_types_as_Avro_writes_them()
+    {
+        byte[] file = File(Record(F("t", """{"type": "long", "logicalType": "timestamp-micros"}""")), new Bytes().Long(5));
+        var local = await Assert.ThrowsAsync<AvroResolutionException>(() => ReadAs(file, S.Record("r", [Required("t", S.LocalTimestampMicros)])));
+        Assert.Contains("'t': long (timestamp-micros) cannot be read as long (local-timestamp-micros): the logical types differ.", local.Message);
+        var date = await Assert.ThrowsAsync<AvroResolutionException>(() => ReadAs(file, S.Record("r", [Required("t", S.Date)])));
+        Assert.Contains("long (timestamp-micros) cannot be read as int (date)", date.Message);
+    }
+
+    [Fact]
+    public async Task A_writer_branch_a_member_union_lacks_fails_when_read()
+    {
+        // The reader's [null, int, string] reads as a struct of members; the writer's boolean branch has no member.
+        string writer = Record(F("u", """["null", "int", "string", "boolean"]"""));
+        var reader = S.Record("r", [Required("u", S.Union(S.Null, S.Int, S.String))]);
+        Assert.Equal(2, (await ReadAs(File(writer, new Bytes().Long(1).Long(7), new Bytes().Long(0)), reader)).Count);
+        var e = await Assert.ThrowsAsync<AvroResolutionException>(() => ReadAs(File(writer, new Bytes().Long(3).Raw([1])), reader));
+        Assert.Contains("'u' holds boolean, which no branch of the reader's union matches.", e.Message);
+    }
 }

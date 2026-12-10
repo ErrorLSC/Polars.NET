@@ -132,4 +132,66 @@ public class AvroParallelTests
     public async Task Invalid_parallelism_is_refused(int dop) =>
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
             AvroReader.OpenAsync(AvroReadTests.Fixture("primitives"), new() { MaxDegreeOfParallelism = dop }));
+
+    /// <summary>
+    /// Blocks of a few records and empty blocks between them, read ahead in runs cut by the batch size, the row limit
+    /// falling inside a run, a row index: the same rows, numbers and batch bounds as read on one thread, blocking or not.
+    /// </summary>
+    [Theory]
+    [InlineData(7, null)]
+    [InlineData(7, 23L)]
+    [InlineData(3, 1L)]
+    [InlineData(50, 40L)]
+    public async Task Runs_of_blocks_read_ahead_match_one_thread(int batchSize, long? limit)
+    {
+        const string schema = """{"type":"record","name":"r","fields":[{"name":"i","type":"long"}]}""";
+        List<(long Count, byte[] Data)> blocks = [];
+        long next = 0;
+        for (int b = 0; b < 30; b++)
+        {
+            if (b % 5 == 2)
+            {
+                blocks.Add((0, []));
+                continue;
+            }
+            int count = 1 + b % 4;
+            var data = new AvroEdgeCaseTests.Bytes();
+            for (int i = 0; i < count; i++) data.Long(next++);
+            blocks.Add((count, data.ToArray()));
+        }
+        byte[] file = AvroEdgeCaseTests.Container(schema, blocks);
+        var options = new AvroReadOptions { BatchSize = batchSize, MaxRows = limit, RowIndexColumn = "n" };
+        List<string> one;
+        using (AvroReader single = AvroReader.Open(file, options)) one = ArrowRender.Rows(single.ReadBatches());
+        Assert.Equal(limit is long l ? (int)Math.Min(l, next) : (int)next, one.Count);
+        foreach (int dop in (int[])[2, 4])
+        {
+            using (AvroReader blocking = AvroReader.Open(file, options with { MaxDegreeOfParallelism = dop }))
+            {
+                List<RecordBatch> batches = [.. blocking.ReadBatches()];
+                Assert.All(batches, b => Assert.InRange(b.Length, 1, batchSize));
+                Assert.Equal(one, ArrowRender.Rows(batches));
+            }
+            await using AvroReader asynchronous = await AvroReader.OpenAsync(new MemoryStream(file), options with { MaxDegreeOfParallelism = dop });
+            Assert.Equal(one, ArrowRender.Rows(await asynchronous.ReadBatchesAsync().ToListAsync()));
+        }
+    }
+
+    /// <summary>A failure while reading ahead (a damaged block) comes after the batches of the blocks before it.</summary>
+    [Fact]
+    public void A_damaged_block_fails_after_the_rows_before_it()
+    {
+        const string schema = """{"type":"record","name":"r","fields":[{"name":"i","type":"long"}]}""";
+        List<(long Count, byte[] Data)> blocks = [.. Enumerable.Range(0, 10).Select(b => (1L, new AvroEdgeCaseTests.Bytes().Long(b).ToArray()))];
+        byte[] file = AvroEdgeCaseTests.Container(schema, blocks);
+        file[^1] ^= 0xFF; // the last block's sync marker
+        using AvroReader reader = AvroReader.Open(file, new AvroReadOptions { BatchSize = 1, MaxDegreeOfParallelism = 3 });
+        long rows = 0;
+        var e = Assert.Throws<AvroFormatException>(() =>
+        {
+            foreach (RecordBatch batch in reader.ReadBatches()) using (batch) rows += batch.Length;
+        });
+        Assert.Contains("sync marker", e.Message);
+        Assert.Equal(9, rows);
+    }
 }

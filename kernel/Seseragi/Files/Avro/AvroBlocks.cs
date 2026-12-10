@@ -1,14 +1,54 @@
 using System.Text;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Encodings;
 using Kaminari.Seseragi.Files.IO;
 
 namespace Kaminari.Seseragi.Files.Avro;
 
-/// <summary>An object container file's header, read at offsets: its metadata, codec and sync marker, and where its blocks start.</summary>
+/// <summary>The object container format's framing: the magic, the sync marker, block headers; their errors.</summary>
+internal static class AvroContainer
+{
+    /// <summary>The bytes a file starts with.</summary>
+    public static ReadOnlySpan<byte> Magic => "Obj\u0001"u8;
+
+    /// <summary>The bytes of the sync marker that ends the header and each block.</summary>
+    public const int SyncSize = 16;
+
+    /// <summary>The longest block header: two varints (the block's records and bytes).</summary>
+    public const int LongestBlockHeader = 2 * Varint.MaxLength;
+
+    /// <summary>Checks a block header's record count and byte size (<paramref name="header"/>: the header's own bytes).</summary>
+    /// <exception cref="AvroFormatException">A negative count, or a size out of range.</exception>
+    public static void CheckBlock(long count, long size, int header)
+    {
+        if (count < 0) throw new AvroFormatException($"Negative Avro block record count {count}.");
+        if (size < 0 || size > Array.MaxLength - SyncSize - header) throw new AvroFormatException($"Invalid Avro block size {size}.");
+    }
+
+    /// <summary>A block ends without the file's sync marker.</summary>
+    public static AvroFormatException SyncMismatch() => new("Avro sync marker mismatch: the file is corrupt.");
+
+    /// <summary>A block's records end before its bytes do.</summary>
+    public static AvroFormatException BytesLeft(int left) => new($"An Avro block has {left} bytes left after its last record.");
+
+    /// <summary>The writer schema of a header (<c>avro.schema</c>), parsed.</summary>
+    /// <exception cref="AvroFormatException">It is not valid JSON, or not a valid Avro schema.</exception>
+    public static AvroSchema ParseSchema(byte[] schema)
+    {
+        try
+        {
+            return AvroSchema.Parse(schema);
+        }
+        catch (System.Text.Json.JsonException e)
+        {
+            throw new AvroFormatException("The avro.schema in the file header is not valid JSON.", e);
+        }
+    }
+}
+
+/// <summary>An object container file's header: its metadata, codec and sync marker, and where its blocks start.</summary>
 internal sealed class AvroFileHead
 {
-    private const int SyncSize = 16;
-
     private AvroFileHead(IReadOnlyDictionary<string, byte[]> metadata, byte[] schema, string? codec, byte[] sync, long dataStart)
     {
         Metadata = metadata;
@@ -46,7 +86,7 @@ internal sealed class AvroFileHead
                 int read = useAsync ? await source.ReadAtAsync(0, buffer.Memory[..want], ct).ConfigureAwait(false) : source.ReadAt(0, buffer.Span[..want]);
                 if (Parse(buffer.Span[..read]) is { } head) return head;
                 if (read < want) throw Truncated(read, source.Length); // a read comes short only at the end: reading more gives nothing
-                if (read >= source.Length) throw new AvroFormatException("The Avro file ends within its header.");
+                if (read >= source.Length) throw EndsInHeader();
                 want = (int)Math.Min(source.Length, Math.Min((long)want * 4, Array.MaxLength));
             }
         }
@@ -60,11 +100,15 @@ internal sealed class AvroFileHead
     internal static AvroFormatException Truncated(long end, long length) =>
         new($"The Avro file ends at byte {end}, before its length of {length} bytes: it was cut short (or changed while read), or its size is given larger than it is.");
 
-    /// <summary>The header of a file starting with <paramref name="data"/>; null when the header goes on past it.</summary>
-    private static AvroFileHead? Parse(ReadOnlySpan<byte> data)
+    /// <summary>
+    /// The header of a file starting with <paramref name="data"/> (<see cref="DataStart"/> counted from its start); null
+    /// when the header goes on past it.
+    /// </summary>
+    /// <exception cref="AvroFormatException">The data is not an Avro object container file, or its header is damaged.</exception>
+    internal static AvroFileHead? Parse(ReadOnlySpan<byte> data)
     {
-        if (data.Length < 4) return null;
-        if (!data[..4].SequenceEqual("Obj\u0001"u8)) throw new AvroFormatException("Not an Avro object container file (bad magic bytes).");
+        if (data.Length < 4) return data.SequenceEqual(AvroContainer.Magic[..data.Length]) ? null : throw NotAvro();
+        if (!data[..4].SequenceEqual(AvroContainer.Magic)) throw NotAvro();
         var r = new AvroSpanReader(data[4..]);
         var metadata = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         try
@@ -84,18 +128,24 @@ internal sealed class AvroFileHead
                     metadata[key] = r.ReadBytes().ToArray();
                 }
             }
-            if (r.Remaining < SyncSize) return null;
+            if (r.Remaining < AvroContainer.SyncSize) return null;
         }
-        catch (AvroFormatException)
+        catch (AvroFormatException e) when (e.Message == AvroSpanReader.TruncatedMessage)
         {
             return null; // the data ends within the header: the caller reads more (or reports the file truncated)
         }
         int at = 4 + r.Position;
-        byte[] sync = data.Slice(at, SyncSize).ToArray();
+        byte[] sync = data.Slice(at, AvroContainer.SyncSize).ToArray();
         if (!metadata.TryGetValue("avro.schema", out byte[]? schema)) throw new AvroFormatException("The Avro file header has no avro.schema.");
         string? codec = metadata.TryGetValue("avro.codec", out byte[]? name) ? Encoding.UTF8.GetString(name) : null;
-        return new AvroFileHead(metadata, schema, codec, sync, at + SyncSize);
+        return new AvroFileHead(metadata, schema, codec, sync, at + AvroContainer.SyncSize);
     }
+
+    /// <summary>The data does not start with the magic.</summary>
+    private static AvroFormatException NotAvro() => new("Not an Avro object container file (bad magic bytes).");
+
+    /// <summary>The data ends within the header.</summary>
+    internal static AvroFormatException EndsInHeader() => new("The Avro file ends within its header.");
 }
 
 /// <summary>A block of a unit: where its (still compressed) bytes are in the unit's memory, and its records.</summary>
@@ -128,13 +178,10 @@ internal sealed class AvroUnit(NativeByteBuffer bytes, int length, AvroBlock[] b
 /// </summary>
 internal sealed class AvroBlockUnits(IRandomAccess source, AvroFileHead head, int unitBytes)
 {
-    private const int SyncSize = 16;
-    private const int LongestHeader = 20; // two varints
+    private const int SyncSize = AvroContainer.SyncSize;
+    private const int LongestHeader = AvroContainer.LongestBlockHeader;
     private long _position = head.DataStart;
     private long _rows;
-
-    /// <summary>The records of the units found so far.</summary>
-    public long RowsFound => _rows;
 
     /// <summary>Whether every unit was found.</summary>
     public bool Over => _position >= source.Length;
@@ -165,8 +212,7 @@ internal sealed class AvroBlockUnits(IRandomAccess source, AvroFileHead head, in
                     read = await GrowAsync(bytes, read, (int)Math.Min(left, read + LongestHeader), useAsync, ct).ConfigureAwait(false);
                     continue;
                 }
-                if (count < 0) throw new AvroFormatException($"Negative Avro block record count {count}.");
-                if (size < 0 || size > Array.MaxLength - SyncSize - header) throw new AvroFormatException($"Invalid Avro block size {size}.");
+                AvroContainer.CheckBlock(count, size, header);
                 long end = at + header + size + SyncSize;
                 if (end > read)
                 {
@@ -176,7 +222,7 @@ internal sealed class AvroBlockUnits(IRandomAccess source, AvroFileHead head, in
                     continue;
                 }
                 if (!bytes.Span.Slice(at + header + (int)size, SyncSize).SequenceEqual(head.Sync))
-                    throw new AvroFormatException("Avro sync marker mismatch: the file is corrupt.");
+                    throw AvroContainer.SyncMismatch();
                 blocks.Add(new AvroBlock(at + header, (int)size, count));
                 rows += count;
                 at = (int)end;

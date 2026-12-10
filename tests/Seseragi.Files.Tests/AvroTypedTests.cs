@@ -144,7 +144,7 @@ public sealed class AvroTypedTests : IDisposable
             Assert.Equal(["Id", "Symbol"], byIndex.Schema.FieldsList.Select(f => f.Name)); // in the file's order
             Assert.Equal([new Narrow(1, "a"), new Narrow(2, "b")], byIndex.ReadList());
         }
-        Assert.Contains("Column index 2 is out of range (the file has 2 columns)",
+        Assert.Contains("Column index 2 is out of range (2 columns)",
             Assert.Throws<ArgumentOutOfRangeException>(() => AvroReader<Narrow>.Open(path, options: new AvroReadOptions { ColumnIndices = [2] })).Message);
         using AvroReader<Narrow> idOnly = AvroReader<Narrow>.Open(path, options: new AvroReadOptions { Columns = ["Id"] });
         Assert.Equal(["Id"], idOnly.Schema.FieldsList.Select(f => f.Name));
@@ -223,4 +223,16 @@ public sealed class AvroTypedTests : IDisposable
     public sealed record Venued(long Id, string Venue);
 
     public sealed record Missing(long Id, string Nowhere);
+
+    [Fact]
+    public void A_typed_dataset_reader_takes_column_indices()
+    {
+        string dir = Path("indexed");
+        AvroDatasetWriter.WriteRows(dir, [new Narrow(1, "a"), new Narrow(2, "b")]);
+        // Positions in the dataset's schema: the members it leaves out stay at their defaults.
+        Assert.Equal([new Narrow(1, null!), new Narrow(2, null!)], AvroDataset.ReadList<Narrow>(dir, readOptions: new AvroReadOptions { ColumnIndices = [0] }));
+        Assert.Equal([new Narrow(0, "a"), new Narrow(0, "b")], AvroDataset.ReadList<Narrow>(dir, readOptions: new AvroReadOptions { ColumnIndices = [1] }));
+        Assert.Contains("Column index 2 is out of range (2 columns)",
+            Assert.Throws<ArgumentOutOfRangeException>(() => AvroDataset.ReadList<Narrow>(dir, readOptions: new AvroReadOptions { ColumnIndices = [2] })).Message);
+    }
 }

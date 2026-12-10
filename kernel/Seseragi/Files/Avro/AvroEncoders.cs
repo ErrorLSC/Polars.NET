@@ -54,6 +54,21 @@ internal abstract unsafe class AvroEncoder
 
     protected static NotSupportedException Lossy(string what) =>
         new($"Cannot write {what} to Avro without losing data.");
+
+    /// <summary>A dictionary column written as its values, which <paramref name="values"/> encodes.</summary>
+    /// <exception cref="NotSupportedException">Indices of a type that is not an integer.</exception>
+    public static AvroEncoder Dictionary(Apache.Arrow.Types.DictionaryType d, AvroEncoder values, string path) => d.IndexType switch
+    {
+        Apache.Arrow.Types.Int8Type => new DictionaryEncoder<sbyte>(values),
+        Apache.Arrow.Types.Int16Type => new DictionaryEncoder<short>(values),
+        Apache.Arrow.Types.Int32Type => new DictionaryEncoder<int>(values),
+        Apache.Arrow.Types.Int64Type => new DictionaryEncoder<long>(values),
+        Apache.Arrow.Types.UInt8Type => new DictionaryEncoder<byte>(values),
+        Apache.Arrow.Types.UInt16Type => new DictionaryEncoder<ushort>(values),
+        Apache.Arrow.Types.UInt32Type => new DictionaryEncoder<uint>(values),
+        Apache.Arrow.Types.UInt64Type => new DictionaryEncoder<ulong>(values),
+        _ => throw new NotSupportedException($"'{path}': dictionary indices of {Kaminari.Sazanami.Arrow.TypeSystem.ArrowTypes.Describe(d.IndexType)} are not supported."),
+    };
 }
 
 /// <summary><c>["null", T]</c>: branch 0 for null, branch 1 followed by the value (other branch numbers for a given
@@ -324,17 +339,8 @@ internal sealed unsafe class DecimalEncoder(int width) : AvroEncoder
         _data = Pin(1) + (long)array.Offset * width;
     }
 
-    public override void Encode(int index, AvroBufferWriter w)
-    {
-        var le = new ReadOnlySpan<byte>(_data + (long)index * width, width);
-        byte sign = (le[width - 1] & 0x80) != 0 ? (byte)0xFF : (byte)0;
-        int length = width;
-        // Drop leading sign bytes while the next byte still carries the sign bit.
-        while (length > 1 && le[length - 1] == sign && ((le[length - 2] ^ sign) & 0x80) == 0) length--;
-        Span<byte> be = stackalloc byte[length];
-        for (int i = 0; i < length; i++) be[i] = le[length - 1 - i];
-        w.WriteBytes(be);
-    }
+    public override void Encode(int index, AvroBufferWriter w) =>
+        DecimalBytes.WriteShortestBigEndian(new ReadOnlySpan<byte>(_data + (long)index * width, width), w);
 }
 
 /// <summary>Arrow day-time interval (days, milliseconds) as Avro <c>duration</c>.</summary>
