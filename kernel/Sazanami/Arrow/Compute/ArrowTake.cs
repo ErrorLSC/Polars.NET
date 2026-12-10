@@ -1,6 +1,5 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
-using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -33,6 +32,7 @@ internal static unsafe class ArrowTake
     public const int NullRow = -1;
 
     /// <summary>The rows <paramref name="rows"/> names of <paramref name="array"/>, in that order.</summary>
+    /// <param name="array">The array taken from.</param>
     /// <param name="rows">Row indices into <paramref name="array"/>: 0 ≤ i &lt; its length, or <see cref="NullRow"/>.</param>
     /// <param name="shareViewData">Long view values: true shares the input's data buffers, false copies the values
     /// taken, null shares when the rows taken are at least <see cref="ArrowFilter.ShareViewDataFrom"/> of the input's.</param>
@@ -134,8 +134,12 @@ internal static unsafe class ArrowTake
         }
     }
 
+    /// <param name="export">The export that owns the arrays built.</param>
+    /// <param name="data">The array taken from.</param>
     /// <param name="rows">The indices (<see cref="NullRow"/> included when <paramref name="nullRows"/>).</param>
     /// <param name="safe">The same indices without null rows (taking row 0 instead).</param>
+    /// <param name="nullRows">Whether the indices hold null rows.</param>
+    /// <param name="shareViewData">As <c>Take</c>'s.</param>
     private static NativeCArray* Build(NativeBatchExport export, ArrayData data, ReadOnlySpan<int> rows, ReadOnlySpan<int> safe, bool nullRows, bool? shareViewData)
     {
         int count = rows.Length, length = data.Length;

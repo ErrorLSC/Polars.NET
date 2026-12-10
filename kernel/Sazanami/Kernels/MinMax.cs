@@ -6,7 +6,7 @@ namespace Kaminari.Sazanami.Kernels;
 
 /// <summary>
 /// The smallest and largest of a run of numbers, for statistics: portable vectors (<see cref="Vector128{T}"/>, the
-/// order of <typeparamref name="T"/>: signed or unsigned integers, IEEE floats), the tail and machines without vector
+/// order of the values: signed or unsigned integers, IEEE floats), the tail and machines without vector
 /// support value by value. Floating values skip NaN (counted); -0 is below +0 (Java's <c>Float.compare</c> order, as
 /// Iceberg's metrics bound zeros), so a zero bound has the sign of the zeros among the values.
 /// </summary>

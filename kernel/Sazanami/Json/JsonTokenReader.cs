@@ -16,7 +16,7 @@ namespace Kaminari.Sazanami.Json;
 /// <para>
 /// Two framings: <see cref="Lines"/> reads newline-delimited records, one value per line (<see cref="NextRecord"/>
 /// moves to the next one, blank lines passed over; a newline inside a value or anything after it on its line is an
-/// error); <see cref="Value"/> reads the one value at the span's start and nothing after it (a document's element).
+/// error); <see cref="Value(ReadOnlySpan{byte})"/> reads the one value at the span's start and nothing after it (a document's element).
 /// </para>
 /// <para>
 /// The input is checked as JSON's grammar asks: strict numbers and literals, escapes, no control bytes in strings, no

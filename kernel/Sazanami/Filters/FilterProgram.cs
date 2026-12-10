@@ -2,7 +2,6 @@ using System.Buffers;
 using System.Numerics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Expressions;
 using Kaminari.Sazanami.Kernels;

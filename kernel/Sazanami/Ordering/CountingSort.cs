@@ -1,7 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Kaminari.Sazanami.Kernels;
-using Kaminari.Sazanami.Arrow.Interop;
 
 namespace Kaminari.Sazanami.Ordering;
 
@@ -11,7 +10,7 @@ namespace Kaminari.Sazanami.Ordering;
 /// buffer (native scratch reused batch after batch): nothing is allocated here.
 /// </summary>
 /// <remarks>
-/// The permutation feeds <see cref="Arrow.ArrowTake"/>, which gathers the rows into group order; the starts cut the
+/// The permutation feeds <see cref="Arrow.Compute.ArrowTake"/>, which gathers the rows into group order; the starts cut the
 /// result into groups. TODO: a parallel version for whole-batch inputs (radix-partitioned joins and aggregations,
 /// exchange): counts per segment on each thread, merged into per-segment cursors, then the segments scattered side by
 /// side. Not needed while callers work in chunks of about a row group (the managed sink: well under a millisecond each).
@@ -25,6 +24,8 @@ internal static class CountingSort
     /// already (ids never going down): the permutation is then the identity, and a caller may skip the gather.
     /// </summary>
     /// <param name="groups">A group id per row: 0 ≤ id &lt; starts.Length − 1 (checked once, up front).</param>
+    /// <param name="starts">Where each group starts in the permutation, the row count last (the group count + 1 entries).</param>
+    /// <param name="permutation">The row numbers in group order (at least one entry per row).</param>
     /// <exception cref="ArgumentOutOfRangeException">An id outside the groups.</exception>
     /// <exception cref="ArgumentException">The permutation is shorter than the rows, or the starts are empty.</exception>
     public static bool Permutation(ReadOnlySpan<int> groups, Span<int> starts, Span<int> permutation)

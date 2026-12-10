@@ -15,6 +15,8 @@ internal static class ArrowNames
     /// For each source name, the target it matches (-1: none): the target of the same name; else the only target equal
     /// to it ignoring case that no source names exactly (none when two targets are).
     /// </summary>
+    /// <param name="sources">The names matched.</param>
+    /// <param name="targets">The names they are matched against.</param>
     /// <param name="twice">The error of two sources matching one target, neither exactly: (first source, second source, target).</param>
     public static int[] Match(IReadOnlyList<string> sources, IReadOnlyList<string> targets, Func<string, string, string, Exception> twice)
     {
@@ -58,6 +60,8 @@ internal static class ArrowNames
     /// <paramref name="source"/>'s fields named as <paramref name="target"/>'s they match ignoring case (see
     /// <see cref="Match"/>), at every level; fields matching none keep their names. Types and metadata are kept.
     /// </summary>
+    /// <param name="source">The schema whose fields are named anew.</param>
+    /// <param name="target">The fields whose names they take.</param>
     /// <param name="twice">The error of two fields matching one, neither exactly: (path of the level, first, second, target).</param>
     public static Schema Respell(Schema source, IReadOnlyList<Field> target, Func<string, string, string, string, Exception> twice) =>
         new([.. Respell(source.FieldsList, target, "", twice)], source.Metadata);

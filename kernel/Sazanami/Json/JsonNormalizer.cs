@@ -107,8 +107,8 @@ internal static class JsonNormalizeHelper
     /// <param name="element">The JSON element to convert.</param>
     /// <returns>
     /// A boxed primitive (string, long, double, bool), null,
-    /// a <see cref="Dictionary{string, object?}"/> for JSON objects,
-    /// or an <see cref="List{object?}"/> for JSON arrays.
+    /// a <see cref="Dictionary{TKey, TValue}"/> for JSON objects,
+    /// or an <see cref="List{T}"/> for JSON arrays.
     /// </returns>
     public static object? ConvertJsonElement(JsonElement element)
     {
@@ -154,7 +154,7 @@ internal static class JsonNormalizeHelper
         return list;
     }
     /// <summary>
-    /// Converts a JSON object element into an <see cref="IDictionary{string, object?}"/>.
+    /// Converts a JSON object element into an <see cref="IDictionary{TKey, TValue}"/>.
     /// </summary>
     public static IDictionary<string, object?> ConvertJsonElementToDict(JsonElement element)
     {

@@ -7,6 +7,10 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <IsPackable>true</IsPackable>
+    <!-- The package's XML docs; also what lets the style build report unused usings (IDE0005). Members written for other
+         assemblies of the repo (F# helpers, data reader overrides) are not all documented: CS1591 stays off. -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
 
     <PackageId>Kaminari.Sazanami</PackageId>
     <AssemblyName>Kaminari.Sazanami</AssemblyName>

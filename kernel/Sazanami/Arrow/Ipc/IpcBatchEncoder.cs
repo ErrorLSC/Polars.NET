@@ -6,7 +6,6 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Compression;
-using Kaminari.Sazanami.Kernels;
 using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Sazanami.Arrow.Ipc;

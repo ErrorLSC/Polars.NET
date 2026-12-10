@@ -101,7 +101,7 @@ public static class BoolPacker
     );
 
     /// <summary>
-    /// Compress bool?[] into Values Bitmask & Validity Bitmask.
+    /// Compress bool?[] into Values Bitmask and Validity Bitmask.
     /// Fixed: Uses ref byte for validity array to ensure GC safety.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]

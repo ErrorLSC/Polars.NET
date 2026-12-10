@@ -60,7 +60,12 @@ internal sealed record ArrowConversionError(string Path, string Message, ArrowCo
 internal static class ArrowWidening
 {
     /// <summary>The conversion from <paramref name="from"/> to <paramref name="to"/>, or the reason there is none.</summary>
+    /// <param name="from">The source type.</param>
+    /// <param name="to">The target type.</param>
+    /// <param name="rules">The conversions allowed.</param>
     /// <param name="root">The path of the converted value in messages (a column's name).</param>
+    /// <param name="conversion">The conversion, when there is one.</param>
+    /// <param name="error">Why there is none, otherwise.</param>
     /// <param name="defaults">The defaults of the struct fields below the value that the source may lack (the value's own is not used).</param>
     public static bool TryCompile(IArrowType from, IArrowType to, ArrowConversionRules rules, string root,
         [NotNullWhen(true)] out ArrowConversion? conversion, [NotNullWhen(false)] out ArrowConversionError? error, ArrowDefaults? defaults = null)

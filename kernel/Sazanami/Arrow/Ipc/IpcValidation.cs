@@ -16,7 +16,7 @@ namespace Kaminari.Sazanami.Arrow.Ipc;
 /// </summary>
 internal static class IpcValidation
 {
-    /// <summary>Offsets of <paramref name="length"/> + 1 entries: from 0 or more, non-decreasing, the last within <paramref name="limit"/>.</summary>
+    /// <summary>Offsets (one more than the values): from 0 or more, non-decreasing, the last within <paramref name="limit"/>.</summary>
     public static void Offsets<T>(ReadOnlySpan<T> offsets, long limit, string where) where T : unmanaged, IBinaryInteger<T>
     {
         if (offsets.IsEmpty) return;

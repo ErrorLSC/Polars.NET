@@ -4,7 +4,7 @@ using Apache.Arrow.Types;
 
 namespace Kaminari.Sazanami.Expressions;
 
-/// <summary>Builds something for the storage type <typeparamref name="T"/> of a fixed-width Arrow type (see <see cref="ValueTypes.Visit{TVisitor, TResult}"/>).</summary>
+/// <summary>Builds something for the storage type (<c>Visit</c>'s <c>T</c>) of a fixed-width Arrow type (see <see cref="ValueTypes.Visit{TVisitor, TResult}"/>).</summary>
 internal interface INumericVisitor<out TResult>
 {
     /// <param name="floating">Whether the type is a floating one (Float16, Float32, Float64).</param>

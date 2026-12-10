@@ -1,5 +1,3 @@
-using Kaminari.Sazanami.Arrow.Interop;
-
 namespace Kaminari.Sazanami.Arrow.RowViews;
 
 /// <summary>

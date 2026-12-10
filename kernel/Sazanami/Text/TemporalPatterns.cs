@@ -69,7 +69,7 @@ internal struct TemporalColumn
 /// interpreter of the chrono 0.4 rules they rely on — numbers skip leading (Unicode) whitespace and take 1 to 2 digits
 /// (years 1 to 4, or any count after a sign), a space in a pattern matches any whitespace or none, <c>%.f</c> takes '.'
 /// and 1 to 9 digits (more are skipped), offsets are Z or ±hh[[:]mm], second 60 is a leap second (+1 s), dates are
-/// proleptic Gregorian within years −262143…262142. <see cref="Infer"/> is <c>infer_pattern_single</c>; the parsers
+/// proleptic Gregorian within years −262143…262142. <see cref="Infer(ReadOnlySpan{byte})"/> is <c>infer_pattern_single</c>; the parsers
 /// read a value of a column whose group is known: the group's first pattern, else, when the engine's regex gate for the
 /// group admits the text, its first pattern that reads it.
 /// </summary>

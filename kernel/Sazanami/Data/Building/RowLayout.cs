@@ -4,15 +4,10 @@ using System.Diagnostics.CodeAnalysis;
 using System.Diagnostics;
 using System.Linq.Expressions;
 using System.Reflection;
-using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
-using Microsoft.FSharp.Core;
 using Kaminari.Sazanami.Arrow.Builders;
-using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Marshalling;
-using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Geo;
 using Kaminari.Sazanami.Variants;
 

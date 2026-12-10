@@ -4,7 +4,6 @@ using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Kernels;
-using Kaminari.Sazanami.Arrow.Interop;
 
 namespace Kaminari.Sazanami.Arrow.Compute;
 

@@ -17,8 +17,11 @@ internal sealed class IpcDictionaries : IDisposable
     public int Count => _byId.Count;
 
     /// <summary>The dictionary <paramref name="id"/> for <paramref name="field"/>.</summary>
+    /// <param name="id">The dictionary's id.</param>
+    /// <param name="field">The field whose values index it.</param>
     /// <param name="allNull">The field's values are all null: a dictionary not defined yet reads as empty (the format allows a
     /// stream to send it after such a batch).</param>
+    /// <param name="where">The field, as messages name it.</param>
     /// <exception cref="InvalidDataException">The dictionary is not defined (and the values are not all null).</exception>
     public IpcArray Get(long id, IpcField field, bool allNull, string where)
     {

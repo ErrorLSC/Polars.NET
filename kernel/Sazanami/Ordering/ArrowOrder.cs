@@ -84,6 +84,10 @@ public static class ArrowOrder
     /// The first row of <paramref name="start"/> .. +<paramref name="count"/> that sorts before the row above it by
     /// <paramref name="keys"/> in <paramref name="order"/>, -1 when the rows follow the order (ties are in order).
     /// </summary>
+    /// <param name="keys">The key columns.</param>
+    /// <param name="order">Each key's direction and place of nulls.</param>
+    /// <param name="start">The first row.</param>
+    /// <param name="count">The rows checked.</param>
     /// <param name="key">The key that orders that row wrongly.</param>
     /// <exception cref="ArgumentException">The keys and their order differ in number.</exception>
     /// <exception cref="NotSupportedException">A key's values have no order here (<see cref="CanOrder"/>).</exception>
@@ -147,6 +151,11 @@ public static class ArrowOrder
     /// How row <paramref name="a"/> of keys <paramref name="x"/> compares with row <paramref name="b"/> of keys
     /// <paramref name="y"/> (columns of the same types) in <paramref name="order"/>: negative before, 0 tied, positive after.
     /// </summary>
+    /// <param name="x">The first row's key columns.</param>
+    /// <param name="a">The row of <paramref name="x"/>.</param>
+    /// <param name="y">The second row's key columns.</param>
+    /// <param name="b">The row of <paramref name="y"/>.</param>
+    /// <param name="order">Each key's direction and place of nulls.</param>
     /// <param name="key">The first key that does not tie (-1 when all do).</param>
     public static int Compare(ReadOnlySpan<OrderColumn> x, int a, ReadOnlySpan<OrderColumn> y, int b, ReadOnlySpan<SortKey> order, out int key)
     {

@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Numerics;
-using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
@@ -20,7 +19,7 @@ namespace Kaminari.Sazanami.Arrow.Builders;
 /// Layouts: flat values (fixed widths, booleans, fixed-size binaries, strings and binaries plain, large and as views:
 /// long view values copied into a data buffer of the appender's), structs, lists, large lists, maps, fixed-size lists
 /// and dictionaries (the dictionary of the rows appended so far kept; rows of another dictionary are refused: take the
-/// batch first). Other types (unions, run-end encoded, list views) are not supported (<see cref="Supports"/>).
+/// batch first). Other types (unions, run-end encoded, list views) are not supported (<see cref="Supports(Schema)"/>).
 /// </remarks>
 internal sealed unsafe class ArrowBatchAppender : IDisposable
 {

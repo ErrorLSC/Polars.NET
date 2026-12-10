@@ -27,6 +27,9 @@ internal sealed unsafe class IpcBody(IpcBodyMemory memory, long length, IpcBodyS
     /// threads at once, for <see cref="Slice(int, IpcBuffer, IpcCompression, string)"/> to hand out. A buffer that fails
     /// is left for the walk to decompress again, which then reports it with its field.
     /// </summary>
+    /// <param name="header">The batch's header: its buffers and codec.</param>
+    /// <param name="needed">Per buffer of the header, whether it is read.</param>
+    /// <param name="parallelism">The most threads decompressing at once.</param>
     /// <param name="from">The compressed bytes of the needed buffers from which they are decompressed side by side.</param>
     public void Prepare(IpcRecordBatch header, bool[] needed, int parallelism, long from = ParallelFrom)
     {

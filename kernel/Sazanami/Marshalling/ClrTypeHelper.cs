@@ -8,7 +8,6 @@ using System.Linq.Expressions;
 using System.Reflection;
 using Microsoft.FSharp.Core;
 using Microsoft.FSharp.Reflection;
-using Kaminari.Sazanami.Data.Mapping;
 
 public enum OptionalKind
 {
@@ -294,7 +293,7 @@ public static class ClrTypeHelper
 
     /// <summary>
     /// Checks whether the specified type represents a supported primitive or scalar value
-    /// (e.g. primitives, string, decimal, DateOnly, DateTime, TimeSpan, etc., including Nullable<T> equivalents).
+    /// (e.g. primitives, string, decimal, DateOnly, DateTime, TimeSpan, etc., including <see cref="Nullable{T}"/> equivalents).
     /// </summary>
     public static bool IsScalarType(Type type)
     {

@@ -70,7 +70,7 @@ public static partial class ArrayHelper
     }
 
     /// <summary>
-    /// [Scalar Extreme] ReadOnlySpan<TimeOnly?> -> (Int64[], Validity)
+    /// [Scalar Extreme] <c>ReadOnlySpan&lt;TimeOnly?&gt;</c> -> (Int64[], Validity)
     /// Layout: 16 Bytes [Bool(1), Pad(7), Ticks(8)]
     /// Logic: Ticks * 100 -> Nanoseconds
     /// </summary>

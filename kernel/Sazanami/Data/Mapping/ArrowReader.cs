@@ -10,9 +10,7 @@ using Microsoft.FSharp.Collections;
 using Microsoft.FSharp.Core;
 using Microsoft.FSharp.Reflection;
 using Kaminari.Sazanami.Marshalling;
-using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Arrow.TypeSystem;
-using Kaminari.Sazanami.Data.Building;
 
 namespace Kaminari.Sazanami.Data.Mapping;
 
@@ -921,7 +919,7 @@ internal static class FastAccessorBuilder
     }
 
     /// <summary>
-    /// Solve Nullable<T> <=> T generic type conversion
+    /// A getter of <c>Nullable&lt;TValue&gt;</c> as one of <c>TProp</c> (the value type itself or its nullable form).
     /// </summary>
     private static Func<int, TProp> CastGetter<TValue, TProp>(Func<int, TValue?> getter, bool isNullable) where TValue : struct
     {

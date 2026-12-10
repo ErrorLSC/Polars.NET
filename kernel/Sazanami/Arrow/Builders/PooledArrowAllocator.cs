@@ -2,7 +2,6 @@ using System.Buffers;
 using System.Runtime.InteropServices;
 using Apache.Arrow.Memory;
 using Kaminari.Sazanami.Buffers;
-using Kaminari.Sazanami.Arrow.Interop;
 
 namespace Kaminari.Sazanami.Arrow.Builders;
 

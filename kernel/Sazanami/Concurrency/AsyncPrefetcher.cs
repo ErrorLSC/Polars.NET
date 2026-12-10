@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using Apache.Arrow;
-using Kaminari.Sazanami.Arrow.Interop;
 
 namespace Kaminari.Sazanami.Concurrency;
 

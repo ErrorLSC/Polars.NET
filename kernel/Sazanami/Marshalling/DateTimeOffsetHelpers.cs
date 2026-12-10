@@ -6,7 +6,7 @@ namespace Kaminari.Sazanami.Marshalling;
 public static partial class ArrayHelper
 {
     /// <summary>
-    /// [ILP Optimized] ReadOnlySpan<DateTimeOffset> -> UTC Microseconds (long[])
+    /// [ILP Optimized] <c>ReadOnlySpan&lt;DateTimeOffset&gt;</c> -> UTC Microseconds (long[])
     /// Calc (UtcTicks - Epoch) / 10
     /// Unified to UTC。
     /// </summary>
@@ -47,7 +47,7 @@ public static partial class ArrayHelper
         return values;
     }
     /// <summary>
-    /// ReadOnlySpan<DateTimeOffset?> -> (Microseconds[], Validity[])
+    /// <c>ReadOnlySpan&lt;DateTimeOffset?&gt;</c> -> (Microseconds[], Validity[])
     /// Extracts UtcTicks and calculates microseconds since Unix epoch.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

@@ -6,7 +6,7 @@ namespace Kaminari.Sazanami.Marshalling;
 public static partial class ArrayHelper
 {
     /// <summary>
-    /// [ILP Optimized] ReadOnlySpan<TimeSpan> -> Int64[] (Microseconds)
+    /// [ILP Optimized] <c>ReadOnlySpan&lt;TimeSpan&gt;</c> -> Int64[] (Microseconds)
     /// Logic: Ticks / 10
     /// Use Unroll 8 to hide integer division latency.
     /// </summary>
@@ -52,7 +52,7 @@ public static partial class ArrayHelper
     }
 
     /// <summary>
-    /// [Scalar Extreme] ReadOnlySpan<TimeSpan?> -> (Int64[], Validity)
+    /// [Scalar Extreme] <c>ReadOnlySpan&lt;TimeSpan?&gt;</c> -> (Int64[], Validity)
     /// Layout: 16 Bytes [Bool(1), Pad(7), Ticks(8)]
     /// Logic: Ticks / 10 -> Microseconds
     /// </summary>

@@ -1,15 +1,12 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Data;
 using System.Data.Common;
-using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Apache.Arrow.Arrays;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
-using Kaminari.Sazanami.Data.Database;
-using Kaminari.Sazanami.Data.Mapping;
 
 namespace Kaminari.Sazanami.Data.Building;
 

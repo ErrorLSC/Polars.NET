@@ -213,7 +213,7 @@ public static unsafe class FSharpHelper
     // ========================================================================
 
     /// <summary>
-    /// Pack ReadOnlySpan<FSharpValueOption<bool>> directly to Arrow Bitmaps (Values + Validity)
+    /// Pack <c>ReadOnlySpan&lt;FSharpValueOption&lt;bool&gt;&gt;</c> directly to Arrow Bitmaps (Values + Validity)
     /// Zero-Allocation intermediate.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -324,7 +324,7 @@ public static unsafe class FSharpHelper
     // ========================================================================
 
     /// <summary>
-    /// Unwrap FSharpOption<string>[] -> string[] (null for None)
+    /// Unwrap <c>FSharpOption&lt;string&gt;[]</c> -> string[] (null for None)
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static string?[] UnwrapOptionString(ReadOnlySpan<FSharpOption<string>> data)
@@ -385,7 +385,7 @@ public static unsafe class FSharpHelper
     // ========================================================================
 
     /// <summary>
-    /// Pack FSharpOption<DateTime>[] directly to Microseconds[]
+    /// Pack <c>FSharpOption&lt;DateTime&gt;[]</c> directly to Microseconds[]
     /// (Zero-Allocation, Pointer-based Unzip)
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -486,7 +486,7 @@ public static unsafe class FSharpHelper
     // ========================================================================
 
     /// <summary>
-    /// Pack FSharpOption<DateOnly>[] directly to Int32[] (Days since 1970-01-01)
+    /// Pack <c>FSharpOption&lt;DateOnly&gt;[]</c> directly to Int32[] (Days since 1970-01-01)
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static (int[] values, byte[]? validity) UnzipOptionDateOnlyToInt32(ReadOnlySpan<FSharpOption<DateOnly>> data)
@@ -585,7 +585,7 @@ public static unsafe class FSharpHelper
     // ========================================================================
 
     /// <summary>
-    /// Pack FSharpOption<DateTimeOffset>[] directly to UTC Microseconds[]
+    /// Pack <c>FSharpOption&lt;DateTimeOffset&gt;[]</c> directly to UTC Microseconds[]
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static (long[] values, byte[]? validity) UnzipOptionDateTimeOffsetToUs(ReadOnlySpan<FSharpOption<DateTimeOffset>> data)
@@ -686,7 +686,7 @@ public static unsafe class FSharpHelper
     // ========================================================================
 
     /// <summary>
-    /// Pack FSharpOption<TimeOnly>[] directly to Int64[] (Nanoseconds)
+    /// Pack <c>FSharpOption&lt;TimeOnly&gt;[]</c> directly to Int64[] (Nanoseconds)
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static (long[] values, byte[]? validity) UnzipOptionTimeOnlyToNs(ReadOnlySpan<FSharpOption<TimeOnly>> data)

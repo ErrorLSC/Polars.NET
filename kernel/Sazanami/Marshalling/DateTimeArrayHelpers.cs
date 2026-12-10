@@ -6,7 +6,7 @@ namespace Kaminari.Sazanami.Marshalling;
 public static partial class ArrayHelper
 {
     /// <summary>
-    /// ReadOnlySpan<DateTime> -> Microseconds[] (long[])
+    /// <c>ReadOnlySpan&lt;DateTime&gt;</c> -> Microseconds[] (long[])
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static unsafe long[] UnzipDateTimeToUs(ReadOnlySpan<DateTime> data)

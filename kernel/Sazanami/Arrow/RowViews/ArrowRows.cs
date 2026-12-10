@@ -1,5 +1,4 @@
 using Apache.Arrow;
-using Kaminari.Sazanami.Arrow.Interop;
 
 namespace Kaminari.Sazanami.Arrow.RowViews;
 
@@ -57,6 +56,7 @@ public sealed class ArrowRows
     }
 
     /// <summary>A view over the rows of <paramref name="batch"/>.</summary>
+    /// <param name="batch">The batch whose rows are viewed.</param>
     /// <param name="fieldIdKey">The field-metadata key that holds field ids, or null when ids are not used.</param>
     public static ArrowRows Over(RecordBatch batch, string? fieldIdKey = null)
     {
@@ -65,6 +65,7 @@ public sealed class ArrowRows
     }
 
     /// <summary>A view over the rows of <paramref name="array"/>; a null struct is a null row.</summary>
+    /// <param name="array">The struct array whose rows are viewed.</param>
     /// <param name="fieldIdKey">The field-metadata key that holds field ids, or null when ids are not used.</param>
     public static ArrowRows Over(StructArray array, string? fieldIdKey = null)
     {

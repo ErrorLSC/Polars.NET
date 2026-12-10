@@ -11,7 +11,6 @@ using Apache.Arrow;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Data.Mapping;
 using Kaminari.Sazanami.Marshalling;
-using Kaminari.Sazanami.Arrow.Interop;
 
 /// <summary>
 /// Vectorized Arrow batch adapter for managed UDF callbacks invoked from the native engine.

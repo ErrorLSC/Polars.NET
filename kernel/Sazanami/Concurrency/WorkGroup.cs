@@ -299,6 +299,7 @@ internal sealed class WorkGroup(WorkBudget? budget = null, bool ordered = false,
     /// The item's result: run on this thread when no one has started it, else the group's other items run here
     /// meanwhile, oldest first (unless <paramref name="help"/> is false), then waited for; its failure rethrown.
     /// </summary>
+    /// <param name="work">An item of this group.</param>
     /// <param name="help">
     /// Whether to run the group's other items while a helper runs this one. A consumer taking items in order passes
     /// false: an item after its own, run meanwhile, would hold it past the moment its own is done (the item it waits for

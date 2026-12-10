@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -91,6 +90,8 @@ internal static class AdjacentBytes
     /// </summary>
     /// <param name="data">The values' bytes.</param>
     /// <param name="offsets">Where each value starts, and where the last ends (one more than the values); rising, within the data.</param>
+    /// <param name="prefixes">The shared prefix lengths, one per value.</param>
+    /// <param name="previous">The value before the first (empty: none).</param>
     /// <exception cref="ArgumentException">The offsets fall or leave the data.</exception>
     public static void Prefixes(ReadOnlySpan<byte> data, ReadOnlySpan<int> offsets, Span<int> prefixes, ReadOnlySpan<byte> previous = default)
     {

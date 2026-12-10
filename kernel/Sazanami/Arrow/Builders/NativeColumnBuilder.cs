@@ -1,6 +1,5 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Interop;
@@ -48,6 +47,7 @@ internal struct LazyValidity
     /// Appends one slot per slot of <paramref name="mask"/> (a byte per slot, valid where not zero, or the bits of a
     /// bitmap, copied as they are); the bitmap is materialized only once a null arrives.
     /// </summary>
+    /// <param name="mask">The slots' validity.</param>
     /// <param name="lengthBefore">Number of slots appended before these.</param>
     public void AppendMask(Kernels.SlotMask mask, long lengthBefore)
     {

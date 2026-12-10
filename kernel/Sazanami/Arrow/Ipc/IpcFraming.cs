@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using Apache.Arrow;
-using Apache.Arrow.Types;
 
 namespace Kaminari.Sazanami.Arrow.Ipc;
 

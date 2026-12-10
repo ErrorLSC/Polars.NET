@@ -7,7 +7,7 @@ namespace Kaminari.Sazanami.Arrow.Builders;
 
 /// <summary>
 /// A growable, 64-byte aligned buffer in native memory (from <see cref="NativeMemoryPool"/>). Column builders append
-/// into it and hand the finished allocation to an exported Arrow array without copying (<see cref="Detach"/>).
+/// into it and hand the finished allocation to an exported Arrow array without copying (<see cref="Detach()"/>).
 /// </summary>
 internal unsafe struct NativeGrowBuffer
 {

@@ -2,7 +2,6 @@ using System.Diagnostics.CodeAnalysis;
 using System.Collections;
 using System.Data;
 using System.Data.Common;
-using Kaminari.Sazanami.Data.Mapping;
 
 namespace Kaminari.Sazanami.Data.Database;
 /// <summary>

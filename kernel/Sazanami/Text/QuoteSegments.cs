@@ -32,6 +32,9 @@ internal readonly record struct RecordRules(byte? Quote, byte? LineEnd, byte[]? 
 /// <summary>
 /// <see cref="RecordRules"/> on the code units of the text cut: bytes (UTF-8) or UTF-16 code units, as they lie in memory.
 /// </summary>
+/// <param name="Quote">The quote's code unit (null: no quoting).</param>
+/// <param name="LineEnd">The line end's code unit, or null for LF, CR or CRLF.</param>
+/// <param name="CommentPrefix">The code units starting a comment line, or null.</param>
 /// <param name="Lf">The code unit of a line feed.</param>
 /// <param name="Cr">The code unit of a carriage return.</param>
 internal readonly record struct RecordRules<T>(T? Quote, T? LineEnd, T[]? CommentPrefix, T Lf, T Cr) where T : unmanaged, IEquatable<T>;
@@ -408,7 +411,7 @@ internal static class QuoteSegments
 /// being counted); the state at a segment follows by prefix XOR. Thread-safe. No comment prefix. Positions and sizes
 /// count code units (bytes, or UTF-16 code units).
 /// </summary>
-/// <remarks>The caller keeps <paramref name="data"/> readable while starts are asked for.</remarks>
+/// <remarks>The caller keeps the data cut readable while starts are asked for.</remarks>
 internal sealed unsafe class LazyCut<T> where T : unmanaged, IEquatable<T>
 {
     private const int Unknown = 0, Even = 1, Odd = 2, Counting = 3;
