@@ -442,4 +442,20 @@ public class ExcelReadTests
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
+
+    /// <summary>
+    /// Shared strings whose elements carry a prefix of any length (a crafted part: <c>&lt;p…p:si&gt;</c>) are read: the
+    /// end tag is found without a copy of the name on the stack.
+    /// </summary>
+    [Fact]
+    public async Task Shared_strings_with_a_prefix_of_any_length_are_read()
+    {
+        string prefix = new('p', 40 << 20);
+        byte[] xml = System.Text.Encoding.UTF8.GetBytes($"<sst><x:si><t>a</t></x:si><{prefix}:si><t>b</t></{prefix}:si><x:si><t>c</t><x:sis>d</x:sis></x:si></sst>");
+        using var store = await Kaminari.Seseragi.Files.Excel.Xlsx.XlsxSharedStrings.LoadAsync(new MemoryStream(xml), useAsync: true, default);
+        Assert.Equal(3, store.Count);
+        Assert.Equal("a", System.Text.Encoding.UTF8.GetString(store.Get(0)));
+        Assert.Equal("b", System.Text.Encoding.UTF8.GetString(store.Get(1)));
+        Assert.Equal("c", System.Text.Encoding.UTF8.GetString(store.Get(2))); // its end not taken at </x:sis>
+    }
 }

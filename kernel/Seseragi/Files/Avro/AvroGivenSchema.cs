@@ -524,9 +524,14 @@ internal sealed class CheckedDecimalEncoder(int width, int fixedSize, int? maxDi
             if (le[i] != sign) throw TooWide();
         }
         if (fixedSize < width && ((le[fixedSize - 1] ^ sign) & 0x80) != 0) throw TooWide();
-        Span<byte> fixedBe = stackalloc byte[fixedSize];
-        for (int i = 0; i < fixedSize; i++) fixedBe[i] = i < fixedSize - width ? sign : le[fixedSize - 1 - i];
-        w.WriteFixed(fixedBe);
+        // The sign bytes a fixed wider than the value starts with (its size is the schema's, any), then the value's
+        // bytes big-endian.
+        Span<byte> be = stackalloc byte[32];
+        int bytes = Math.Min(fixedSize, width);
+        be.Fill(sign);
+        for (int pad = fixedSize - bytes; pad > 0; pad -= be.Length) w.WriteFixed(be[..Math.Min(pad, be.Length)]);
+        for (int i = 0; i < bytes; i++) be[i] = le[bytes - 1 - i];
+        w.WriteFixed(be[..bytes]);
     }
 
     private bool TooManyDigits(ReadOnlySpan<byte> le)

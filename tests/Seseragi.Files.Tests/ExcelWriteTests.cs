@@ -258,5 +258,14 @@ public class ExcelWriteTests
         Assert.True(Kaminari.Seseragi.Files.Excel.Writing.DecimalEncoder.SameValue("1200"u8, "1.2E+3"u8));
         Assert.True(Kaminari.Seseragi.Files.Excel.Writing.DecimalEncoder.SameValue("-0.00"u8, "0"u8));
         Assert.False(Kaminari.Seseragi.Files.Excel.Writing.DecimalEncoder.SameValue("0.1000000000000000055"u8, "0.1"u8));
+        Assert.True(Kaminari.Seseragi.Files.Excel.Writing.DecimalEncoder.SameValue("120.0300"u8, "1.2003E2"u8)); // zeros inside kept
+        Assert.False(Kaminari.Seseragi.Files.Excel.Writing.DecimalEncoder.SameValue("1.2003"u8, "1.23"u8));
+        // A decimal of a scale far from 0 (its text as long): the digits compared, not copied (no stack buffer that long).
+        byte[] big = [(byte)'1', .. Enumerable.Repeat((byte)'0', 40 << 20)];
+        Assert.True(Kaminari.Seseragi.Files.Excel.Writing.DecimalEncoder.SameValue(big, "1E+41943040"u8));
+        byte[] small = [.. "0."u8, .. Enumerable.Repeat((byte)'0', 40 << 20), (byte)'5'];
+        Assert.True(Kaminari.Seseragi.Files.Excel.Writing.DecimalEncoder.SameValue(small, "5E-41943041"u8));
+        byte[] digits = [.. Enumerable.Repeat((byte)'7', 40)];
+        Assert.False(Kaminari.Seseragi.Files.Excel.Writing.DecimalEncoder.SameValue(digits, digits)); // past 32 significant digits: no double's
     }
 }

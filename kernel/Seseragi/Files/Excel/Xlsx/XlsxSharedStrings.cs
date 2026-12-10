@@ -137,15 +137,17 @@ internal sealed class XlsxSharedStrings
     }
 
     // The index just past "</name>" (name with its prefix) in s, or -1.
+    // (No copy of the tag: the name comes from the file, any length.)
     internal static int FindEnd(ReadOnlySpan<byte> s, ReadOnlySpan<byte> qualifiedName)
     {
-        Span<byte> tag = stackalloc byte[qualifiedName.Length + 3];
-        tag[0] = (byte)'<';
-        tag[1] = (byte)'/';
-        qualifiedName.CopyTo(tag[2..]);
-        tag[^1] = (byte)'>';
-        int i = s.IndexOf(tag);
-        return i < 0 ? -1 : i + tag.Length;
+        for (int at = 0, i; (i = s[at..].IndexOf("</"u8)) >= 0;)
+        {
+            at += i + 2;
+            ReadOnlySpan<byte> rest = s[at..];
+            if (rest.Length > qualifiedName.Length && rest.StartsWith(qualifiedName) && rest[qualifiedName.Length] == (byte)'>')
+                return at + qualifiedName.Length + 1;
+        }
+        return -1;
     }
 
     private static ExcelFormatException Truncated() => new("The shared string table is truncated.");

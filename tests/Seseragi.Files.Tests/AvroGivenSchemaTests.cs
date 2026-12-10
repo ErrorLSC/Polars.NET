@@ -178,6 +178,9 @@ public class AvroGivenSchemaTests
         { "decimal(9,2) → decimal(12,2) bytes", Decimals(new Decimal128Type(9, 2), 1.25m), S.DecimalBytes(12, 2), "1.25" },
         { "decimal(9,2) → decimal(12,2) fixed", Decimals(new Decimal128Type(9, 2), -1.25m), S.DecimalFixed("d", 12, 2), "-1.25" },
         { "decimal(9,2) → decimal(12,2) fixed(20), sign-extended", Decimals(new Decimal128Type(9, 2), -1.25m), S.DecimalFixed("d", 12, 2, size: 20), "-1.25" },
+        { "decimal(9,2) → decimal(12,2) fixed(100), sign-extended", Decimals(new Decimal128Type(9, 2), -1.25m), S.DecimalFixed("d", 12, 2, size: 100), "-1.25" },
+        // (a fixed of any size the schema gives: no stack buffer that wide)
+        { "decimal(9,2) → decimal(12,2) fixed(40 MiB), sign-extended", Decimals(new Decimal128Type(9, 2), 1.25m), S.DecimalFixed("d", 12, 2, size: 40 << 20), "1.25" },
         { "int64 → timestamp (a plain number takes the reader's meaning)", Fixed(Int64Type.Default, [(long?)1000]), S.TimestampMicros(), "1000" },
         // checked per value, fitting
         { "int64 → int in range", Fixed(Int64Type.Default, [(long?)int.MaxValue]), S.Int, "2147483647" },

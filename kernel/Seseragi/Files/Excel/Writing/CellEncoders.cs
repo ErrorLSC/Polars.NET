@@ -220,20 +220,24 @@ internal sealed class DecimalEncoder(int width, int scale) : CellEncoder
         return n;
     }
 
-    /// <summary>Whether two decimal texts (optionally with an exponent) denote the same value.</summary>
+    /// <summary>
+    /// Whether two decimal texts (optionally with an exponent) denote the same value; false when either has more than
+    /// 32 significant digits (a double's text has 17 at most).
+    /// </summary>
     internal static bool SameValue(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
     {
-        Span<byte> da = stackalloc byte[a.Length], db = stackalloc byte[b.Length];
-        var (na, la, ea) = Normalize(a, da);
-        var (nb, lb, eb) = Normalize(b, db);
-        return na == nb && ea == eb && da[..la].SequenceEqual(db[..lb]);
+        Span<byte> da = stackalloc byte[32], db = stackalloc byte[32];
+        return Normalize(a, da, out var x) && Normalize(b, db, out var y)
+               && x.Negative == y.Negative && x.Exponent == y.Exponent && da[..x.Length].SequenceEqual(db[..y.Length]);
     }
 
-    // The sign, the significant digits (no zeros at either end) into digits, and the exponent of the last one.
-    private static (bool Negative, int Length, int Exponent) Normalize(ReadOnlySpan<byte> text, Span<byte> digits)
+    // The sign, the significant digits (no zeros at either end) into digits, and the exponent of the last one; false when
+    // they do not fit. Zeros after a significant digit wait until another follows (the text may end in any number).
+    private static bool Normalize(ReadOnlySpan<byte> text, Span<byte> digits, out (bool Negative, int Length, int Exponent) value)
     {
+        value = default;
         bool negative = false;
-        int i = 0, n = 0, exponent = 0;
+        int i = 0, n = 0, zeros = 0, exponent = 0;
         if (i < text.Length && text[i] is (byte)'-' or (byte)'+') negative = text[i++] == (byte)'-';
         bool afterPoint = false;
         for (; i < text.Length; i++)
@@ -247,14 +251,23 @@ internal sealed class DecimalEncoder(int width, int scale) : CellEncoder
             }
             else
             {
-                if (n > 0 || c != (byte)'0') digits[n++] = c;
                 if (afterPoint) exponent--;
+                if (c == (byte)'0')
+                {
+                    if (n > 0) zeros++;
+                }
+                else
+                {
+                    if (n + zeros >= digits.Length) return false;
+                    digits.Slice(n, zeros).Fill((byte)'0');
+                    n += zeros;
+                    zeros = 0;
+                    digits[n++] = c;
+                }
             }
         }
-        int end = n;
-        while (end > 0 && digits[end - 1] == (byte)'0') end--;
-        if (end == 0) return (false, 0, 0);
-        return (negative, end, exponent + n - end);
+        if (n > 0) value = (negative, n, exponent + zeros);
+        return true;
     }
 }
 
