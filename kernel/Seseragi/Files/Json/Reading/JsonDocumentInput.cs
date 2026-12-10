@@ -1,5 +1,6 @@
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Json;
+using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.IO;
 
 namespace Kaminari.Seseragi.Files.Json.Reading;
@@ -24,7 +25,7 @@ namespace Kaminari.Seseragi.Files.Json.Reading;
 /// as read, and keeps a unit until <see cref="Release"/>.
 /// </para>
 /// </summary>
-internal sealed class DocumentInput : TextUnits
+internal sealed class JsonDocumentInput : TextUnits
 {
     private const int ReadStep = 64 << 10;
     private const int InPlaceAhead = 64;
@@ -72,7 +73,7 @@ internal sealed class DocumentInput : TextUnits
     // A segment summarized: its quotes and depth (JsonArrayScanner.Summarize), and its trailing run of backslashes.
     private readonly record struct Summary(bool Odd, long Outside, long Inside, long Trailing, bool AllBackslashes);
 
-    private DocumentInput(int unitBytes, IDisposable? owned, Stream stream, bool leaveOpen)
+    private JsonDocumentInput(int unitBytes, IDisposable? owned, Stream stream, bool leaveOpen)
     {
         _unitBytes = unitBytes;
         _owned = owned;
@@ -80,7 +81,7 @@ internal sealed class DocumentInput : TextUnits
         _leaveOpen = leaveOpen;
     }
 
-    private unsafe DocumentInput(int unitBytes, IDisposable? owned, ReadOnlyMemory<byte>? memory, MappedFile? map, byte* mapped,
+    private unsafe JsonDocumentInput(int unitBytes, IDisposable? owned, ReadOnlyMemory<byte>? memory, MappedFile? map, byte* mapped,
         IRandomAccess? source, long length, int ahead)
     {
         _unitBytes = unitBytes;
@@ -99,20 +100,20 @@ internal sealed class DocumentInput : TextUnits
     /// The document of a source read at offsets: in place (bytes in memory, a local file mapped when
     /// <paramref name="map"/>), else read a segment at a time, <paramref name="threads"/> × 2 segments ahead at most.
     /// </summary>
-    public static unsafe DocumentInput Of(IRandomAccess source, IDisposable? owned, bool map, int unitBytes, int threads)
+    public static unsafe JsonDocumentInput Of(IRandomAccess source, IDisposable? owned, bool map, int unitBytes, int threads)
     {
         long length = source.Length;
         if (source is ILocalSource local)
         {
-            if (local.TryGetMemory(out ReadOnlyMemory<byte> memory)) return new DocumentInput(unitBytes, owned, memory, null, null, null, length, InPlaceAhead);
+            if (local.TryGetMemory(out ReadOnlyMemory<byte> memory)) return new JsonDocumentInput(unitBytes, owned, memory, null, null, null, length, InPlaceAhead);
             if (map && local.Map(out long start) is { } mapped && mapped.TryAcquire())
-                return new DocumentInput(unitBytes, owned, null, mapped, mapped.At(start, length), null, length, InPlaceAhead);
+                return new JsonDocumentInput(unitBytes, owned, null, mapped, mapped.At(start, length), null, length, InPlaceAhead);
         }
-        return new DocumentInput(unitBytes, owned, null, null, null, source, length, Math.Max(2, 2 * threads));
+        return new JsonDocumentInput(unitBytes, owned, null, null, null, source, length, Math.Max(2, 2 * threads));
     }
 
     /// <summary>The document of a stream, read once.</summary>
-    public static DocumentInput Of(Stream stream, bool leaveOpen, int unitBytes) => new(unitBytes, null, stream, leaveOpen);
+    public static JsonDocumentInput Of(Stream stream, bool leaveOpen, int unitBytes) => new(unitBytes, null, stream, leaveOpen);
 
     public override int Count => -1;
 
@@ -160,7 +161,7 @@ internal sealed class DocumentInput : TextUnits
             if (_disposed)
             {
                 bytes?.Dispose();
-                throw new ObjectDisposedException(nameof(DocumentInput));
+                throw new ObjectDisposedException(nameof(JsonDocumentInput));
             }
             if (bytes is not null) _held[_units.Count] = bytes;
             _units.Add(new UnitSpan(start, end, elements, last));
@@ -292,7 +293,7 @@ internal sealed class DocumentInput : TextUnits
         // The first byte that is neither whitespace nor (at the start) a byte order mark.
         static int Next(ReadOnlySpan<byte> bytes, long at)
         {
-            int from = at == 0 && bytes.StartsWith("﻿"u8) ? 3 : 0;
+            int from = at == 0 && bytes.StartsWith(Utf8Text.ByteOrderMark) ? Utf8Text.ByteOrderMark.Length : 0;
             int i = bytes[from..].IndexOfAnyExcept(" \t\r\n"u8);
             return i < 0 ? -1 : from + i;
         }
@@ -454,7 +455,7 @@ internal sealed class DocumentInput : TextUnits
     }
 
     // A segment lent to a unit, returned when the unit is disposed.
-    private sealed class Lease(DocumentInput input, int segment) : IDisposable
+    private sealed class Lease(JsonDocumentInput input, int segment) : IDisposable
     {
         private int _returned;
 

@@ -1,7 +1,6 @@
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Kaminari.Samidare.IR;
-using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Files.IO;
@@ -602,9 +601,7 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable
             slot.Input.Release(unit);
             if (plan.CountOnly)
             {
-                // Only the records' number is wanted.
-                foreach (RecordBatch? batch in decoded.Batches) batch?.Dispose();
-                decoded.Batches.Clear();
+                decoded.Dispose(); // only the records' number is wanted
                 return new Output(null, slot.Index, plan, decoded, null, unit, raw: false);
             }
             try

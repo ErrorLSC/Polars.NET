@@ -34,7 +34,7 @@ public class DisposeDuringReadTests
     public async Task AJsonStreamDisposedDuringARead_FreesItsBuffer()
     {
         var stream = new ScriptedStream(["[1,2,3]"u8.ToArray()], waitAt: 0);
-        var input = DocumentInput.Of(stream, leaveOpen: true, unitBytes: 4);
+        var input = JsonDocumentInput.Of(stream, leaveOpen: true, unitBytes: 4);
         Task<TextUnitBytes?> first = Task.Run(() => input.GetAsync(0, true, default).AsTask());
         await stream.Waiting;
         input.Dispose();

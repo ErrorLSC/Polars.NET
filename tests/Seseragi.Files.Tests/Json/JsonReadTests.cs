@@ -699,4 +699,13 @@ public class JsonReadTests
         Assert.Equal(["1", "2", "3"], rows);
         Assert.Throws<JsonValueException>(() => Read(bytes, new JsonReadOptions { Schema = schema, MaxRows = 4, UnitBytes = unit }));
     }
+
+    [Fact]
+    public void ANameRepeatedInAnObject_CountsOnce_InTheOrderOfTheFields()
+    {
+        // The second object has more fields than known, so its order wins: b, then a (b once, its first value kept).
+        var (schema, rows) = Read("{\"a\":1}\n{\"b\":2,\"b\":3,\"a\":4}\n");
+        Assert.Equal("b: int64, a: int64", Types(schema));
+        Assert.Equal(["null | 1", "2 | 4"], rows);
+    }
 }

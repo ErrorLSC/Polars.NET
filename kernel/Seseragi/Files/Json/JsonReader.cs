@@ -7,7 +7,6 @@ using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
-using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Text;
@@ -168,7 +167,7 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
         var prefixed = new PrefixedStream(head[..got], stream, options.LeaveOpen);
         Stream data = StreamInput.Decompressed(prefixed, head.AsSpan(0, got), out _);
         TextUnits input = options.Format == JsonFormat.Document
-            ? DocumentInput.Of(data, leaveOpen: false, options.UnitBytes)
+            ? JsonDocumentInput.Of(data, leaveOpen: false, options.UnitBytes)
             : new StreamInput(data, leaveOpen: false, options.UnitBytes, JsonLinesCut.Instance);
         return await CreateAsync(input, null, options, useAsync, ct).ConfigureAwait(false);
     }
@@ -210,9 +209,9 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
         Stream decompressed = StreamInput.Decompressed(new RandomAccessStream(source, 0), head.AsSpan(0, got), out bool compressed);
         return (compressed, format) switch
         {
-            (true, JsonFormat.Document) => DocumentInput.Of(decompressed, leaveOpen: false, unitBytes),
+            (true, JsonFormat.Document) => JsonDocumentInput.Of(decompressed, leaveOpen: false, unitBytes),
             (true, _) => new StreamInput(decompressed, leaveOpen: false, unitBytes, JsonLinesCut.Instance),
-            (false, JsonFormat.Document) => DocumentInput.Of(source, null, map, unitBytes, threads),
+            (false, JsonFormat.Document) => JsonDocumentInput.Of(source, null, map, unitBytes, threads),
             _ => new BlockInput(source, null, map, unitBytes, JsonLinesCut.Instance),
         };
     }
@@ -337,7 +336,8 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
         }
     }
 
-    private static Schema Override(Schema schema, IReadOnlyDictionary<string, IArrowType> overrides)
+    /// <summary>The inferred <paramref name="schema"/> with the columns <paramref name="overrides"/> names typed so (each must be one of them).</summary>
+    internal static Schema Override(Schema schema, IReadOnlyDictionary<string, IArrowType> overrides)
     {
         var unknown = overrides.Keys.Where(k => schema.GetFieldIndex(k) < 0).ToList();
         if (unknown.Count > 0) throw new ArgumentException($"The inferred columns have none named {string.Join(", ", unknown)}.", nameof(overrides));
@@ -357,8 +357,9 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
     // Every column's type has a decoder (fails with NotSupportedException otherwise).
     private static void Validate(JsonDecodeSettings settings)
     {
+        using var scratch = new JsonScratch();
         using NativeStructBuilder? builder = settings.Builder();
-        using StructColumn? root = settings.Root(builder);
+        using StructColumn? root = settings.Root(builder, scratch);
     }
 
     /// <summary>The records as record batches (each the caller's to dispose); a stream is read once.</summary>

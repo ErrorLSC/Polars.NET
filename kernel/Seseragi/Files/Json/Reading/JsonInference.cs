@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Text;
 using System.Text.Json;
 using Apache.Arrow;
@@ -6,6 +5,7 @@ using Apache.Arrow.Types;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Encodings;
 using Kaminari.Sazanami.Json;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Files.Json.Reading;
 
@@ -20,8 +20,12 @@ namespace Kaminari.Seseragi.Files.Json.Reading;
 /// </summary>
 /// <param name="path">The place's dotted path ("" for the records).</param>
 /// <param name="ignoreCase">Fields equal ignoring case are one field (here and below), spelled as first seen.</param>
-internal sealed class JsonShape(string path, bool ignoreCase = false) : IDisposable
+/// <param name="scratch">Where escaped names are unescaped: the records' shape makes one, the places below share it.</param>
+internal sealed class JsonShape(string path, bool ignoreCase, JsonScratch? scratch) : IDisposable
 {
+    /// <summary>The shape of the records (<paramref name="path"/> "") or of a place, with a scratch of its own.</summary>
+    public JsonShape(string path, bool ignoreCase = false) : this(path, ignoreCase, null) { }
+
     [Flags]
     private enum Kinds
     {
@@ -37,6 +41,8 @@ internal sealed class JsonShape(string path, bool ignoreCase = false) : IDisposa
     private int _objects;
     private ByteArrayDictionary? _index;
     private JsonShape? _items;
+    private readonly JsonScratch _scratch = scratch ?? new JsonScratch();
+    private readonly bool _ownsScratch = scratch is null;
 
     /// <summary>The records taken in (at the top level).</summary>
     public long Records { get; set; }
@@ -55,7 +61,7 @@ internal sealed class JsonShape(string path, bool ignoreCase = false) : IDisposa
             case JsonTokenType.Number: _kinds |= Number(ref reader, path); break;
             case JsonTokenType.StartArray:
                 _kinds |= Kinds.Array;
-                while (reader.Read() && reader.TokenType != JsonTokenType.EndArray) (_items ??= new JsonShape(path + "[]", ignoreCase)).Observe(ref reader);
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndArray) (_items ??= new JsonShape(path + "[]", ignoreCase, _scratch)).Observe(ref reader);
                 break;
             case JsonTokenType.StartObject:
                 ObserveObject(ref reader);
@@ -68,44 +74,18 @@ internal sealed class JsonShape(string path, bool ignoreCase = false) : IDisposa
     {
         _kinds |= Kinds.Object;
         int expected = 0, known = _fields.Count;
-        int stamp = ++_objects;
-        _order.Clear();
-        Span<byte> scratch = stackalloc byte[256];
+        int stamp = Begin();
         while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
         {
-            byte[]? rented = null;
-            ReadOnlySpan<byte> name = reader.ValueIsEscaped
-                ? Copy(in reader, scratch, out rented)
-                : reader.ValueSpan;
+            ReadOnlySpan<byte> name = reader.ValueIsEscaped ? _scratch.Unescaped(in reader) : reader.ValueSpan;
             int index = expected < _fields.Count && name.SequenceEqual(_fields[expected].Name) ? expected : Find(name);
             if (index < 0) index = Add(name.ToArray());
-            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
-            if (index >= _stamp.Length) System.Array.Resize(ref _stamp, Math.Max(index + 1, _stamp.Length * 2));
-            if (_stamp[index] != stamp)
-            {
-                _stamp[index] = stamp;
-                _order.Add(index);
-            }
+            Seen(index, stamp);
             reader.Read();
             _fields[index].Shape.Observe(ref reader);
             expected = index + 1;
         }
-        // More fields than known before: the object's order, then the fields it lacks (as the reference engine merges struct types).
-        if (_order.Count > known && known > 0)
-        {
-            for (int i = 0; i < known; i++)
-                if (_stamp[i] != stamp) _order.Add(i);
-            Reorder(_order);
-        }
-
-        static ReadOnlySpan<byte> Copy(in JsonTokenReader reader, Span<byte> scratch, out byte[]? rented)
-        {
-            rented = null;
-            int max = reader.ValueSpan.Length;
-            Span<byte> buffer = scratch;
-            if (max > scratch.Length) buffer = rented = ArrayPool<byte>.Shared.Rent(max);
-            return buffer[..reader.CopyString(buffer)];
-        }
+        End(known, stamp);
     }
 
     /// <summary>
@@ -116,29 +96,44 @@ internal sealed class JsonShape(string path, bool ignoreCase = false) : IDisposa
     {
         _kinds |= other._kinds;
         Records += other.Records;
-        if (other._items is { } items) (_items ??= new JsonShape(path + "[]", ignoreCase)).Merge(items);
+        if (other._items is { } items) (_items ??= new JsonShape(path + "[]", ignoreCase, _scratch)).Merge(items);
         if (other._fields.Count == 0) return;
         int known = _fields.Count;
-        int stamp = ++_objects;
-        _order.Clear();
+        int stamp = Begin();
         foreach (var (name, shape) in other._fields)
         {
             int index = Find(name);
             if (index < 0) index = Add(name);
-            if (index >= _stamp.Length) System.Array.Resize(ref _stamp, Math.Max(index + 1, _stamp.Length * 2));
-            if (_stamp[index] != stamp)
-            {
-                _stamp[index] = stamp;
-                _order.Add(index);
-            }
+            Seen(index, stamp);
             _fields[index].Shape.Merge(shape);
         }
-        if (_order.Count > known && known > 0)
-        {
-            for (int i = 0; i < known; i++)
-                if (_stamp[i] != stamp) _order.Add(i);
-            Reorder(_order);
-        }
+        End(known, stamp);
+    }
+
+    // An object begins: its stamp, its fields' order empty.
+    private int Begin()
+    {
+        _order.Clear();
+        return ++_objects;
+    }
+
+    // Field index is in the object stamped stamp: put in its order once.
+    private void Seen(int index, int stamp)
+    {
+        if (index >= _stamp.Length) System.Array.Resize(ref _stamp, Math.Max(index + 1, _stamp.Length * 2));
+        if (_stamp[index] == stamp) return;
+        _stamp[index] = stamp;
+        _order.Add(index);
+    }
+
+    // The object ends: when it held more fields than known before, its order wins, the fields it lacks after them (as the
+    // reference engine merges struct types).
+    private void End(int known, int stamp)
+    {
+        if (_order.Count <= known || known == 0) return;
+        for (int i = 0; i < known; i++)
+            if (_stamp[i] != stamp) _order.Add(i);
+        Reorder(_order);
     }
 
     // The fields in the order of their indices in order (a permutation of them all).
@@ -158,7 +153,7 @@ internal sealed class JsonShape(string path, bool ignoreCase = false) : IDisposa
     private int Add(byte[] name)
     {
         string text = Encoding.UTF8.GetString(name);
-        _fields.Add((name, new JsonShape(path.Length == 0 ? text : path + "." + text, ignoreCase)));
+        _fields.Add((name, new JsonShape(path.Length == 0 ? text : path + "." + text, ignoreCase, _scratch)));
         _index?.GetOrAdd(name);
         if (_index is null && _fields.Count > LinearFields)
         {
@@ -199,10 +194,10 @@ internal sealed class JsonShape(string path, bool ignoreCase = false) : IDisposa
         if (text.IndexOfAny(".eE"u8) < 0)
         {
             if (Int128.TryParse(text, System.Globalization.NumberStyles.AllowLeadingSign, null, out _)) return Kinds.WideInteger;
-            throw new JsonValueException($"Column '{path}': the integer {Encoding.UTF8.GetString(text)} is beyond Int128.");
+            throw new JsonValueException($"Column '{path}': the integer {Utf8Text.Shown(text)} is beyond Int128.");
         }
         if (!reader.TryGetDouble(out double d) || !double.IsFinite(d))
-            throw new JsonValueException($"Column '{path}': the number {Encoding.UTF8.GetString(text)} is beyond Float64.");
+            throw new JsonValueException($"Column '{path}': the number {Utf8Text.Shown(text)} is beyond Float64.");
         return Kinds.Float;
     }
 
@@ -253,5 +248,6 @@ internal sealed class JsonShape(string path, bool ignoreCase = false) : IDisposa
         _index?.Dispose();
         foreach (var (_, shape) in _fields) shape.Dispose();
         _items?.Dispose();
+        if (_ownsScratch) _scratch.Dispose();
     }
 }

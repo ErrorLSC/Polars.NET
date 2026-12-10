@@ -57,7 +57,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         using var utf8 = new NativeBufferWriter(64 + 16 * schema.FieldsList.Count);
         if (_encoder is null)
         {
-            if (options.IncludeBom) utf8.Write("\uFEFF"u8); // EF BB BF
+            if (options.IncludeBom) utf8.Write(Utf8Text.ByteOrderMark);
             WriteUtf8Head(utf8, schema, options, syntax);
             _rows.Prepend(utf8.WrittenSpan);
             return;

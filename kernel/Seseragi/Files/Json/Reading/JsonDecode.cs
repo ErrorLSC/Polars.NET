@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Unicode;
 using Apache.Arrow;
@@ -14,9 +15,6 @@ internal static class JsonLines
 {
     /// <summary>The failure of a line holding something else than one object.</summary>
     public const string OneObject = "A line of newline-delimited JSON holds one object.";
-
-    /// <summary>The UTF-8 byte order mark, skipped at the start of the input.</summary>
-    public static ReadOnlySpan<byte> ByteOrderMark => [0xEF, 0xBB, 0xBF];
 
     /// <summary>
     /// The failure of the record that starts at <paramref name="start"/>: the input not being UTF-8 when the record's line
@@ -52,7 +50,7 @@ internal static class JsonLines
 
     /// <summary>The input's bytes with a leading byte order mark left out.</summary>
     public static ReadOnlySpan<byte> WithoutMark(ReadOnlySpan<byte> bytes, bool fileStart) =>
-        fileStart && bytes.StartsWith(ByteOrderMark) ? bytes[ByteOrderMark.Length..] : bytes;
+        fileStart && bytes.StartsWith(Utf8Text.ByteOrderMark) ? bytes[Utf8Text.ByteOrderMark.Length..] : bytes;
 
     /// <summary>The failure of a line holding the first byte that is not UTF-8.</summary>
     public static JsonFormatException NotUtf8() => new("The input is not UTF-8.");
@@ -109,7 +107,7 @@ internal sealed class JsonUnit : IDisposable
 /// <summary>What decoding takes: the columns, rows per batch, and how mismatched values and unknown fields are treated.</summary>
 internal sealed class JsonDecodeSettings
 {
-    private readonly HashSet<string> _passedOver;
+    private readonly JsonNames? _passedOver;
 
     /// <param name="schema">The columns read.</param>
     /// <param name="batchSize">Rows per record batch.</param>
@@ -123,9 +121,8 @@ internal sealed class JsonDecodeSettings
         BatchSize = batchSize;
         IgnoreErrors = ignoreErrors;
         Strict = strict;
-        PassedOver = passedOver;
         KeysIgnoreCase = keysIgnoreCase;
-        _passedOver = [.. passedOver];
+        _passedOver = passedOver.Count == 0 ? null : new JsonNames(passedOver);
         Type = schema.FieldsList.Count == 0 ? null : new StructType(schema.FieldsList);
     }
 
@@ -142,8 +139,6 @@ internal sealed class JsonDecodeSettings
     public bool IgnoreErrors { get; }
 
     public bool Strict { get; }
-
-    public IReadOnlyList<string> PassedOver { get; }
 
     public bool KeysIgnoreCase { get; }
 
@@ -167,9 +162,9 @@ internal sealed class JsonDecodeSettings
     /// <summary>The builder of a unit's records (null without columns).</summary>
     public NativeStructBuilder? Builder() => Type is null ? null : (NativeStructBuilder)NativeColumnBuilder.Create(Type);
 
-    /// <summary>The decoder of a unit's records over <paramref name="builder"/>.</summary>
-    public StructColumn? Root(NativeStructBuilder? builder) =>
-        builder is null ? null : new StructColumn(Type!, builder, "", IgnoreErrors, Strict, PassedOver, KeysIgnoreCase);
+    /// <summary>The decoder of a unit's records over <paramref name="builder"/>, unescaping into the unit's <paramref name="scratch"/>.</summary>
+    public StructColumn? Root(NativeStructBuilder? builder, JsonScratch scratch) =>
+        builder is null ? null : new StructColumn(Type!, builder, "", new JsonColumnContext(IgnoreErrors, Strict, KeysIgnoreCase, scratch), _passedOver);
 
     /// <summary>The batch of the rows built (a batch without columns has only its length).</summary>
     public RecordBatch Export(NativeStructBuilder? builder, int rows) => builder?.ExportBatch(Schema) ?? new RecordBatch(Schema, [], rows);
@@ -178,7 +173,7 @@ internal sealed class JsonDecodeSettings
     /// An object passed over when there are no columns (the reader on its start, left on its end); strict, its fields
     /// must be ones passed over.
     /// </summary>
-    public void SkipObject(ref JsonTokenReader reader)
+    public void SkipObject(ref JsonTokenReader reader, JsonScratch scratch)
     {
         if (!Strict)
         {
@@ -187,8 +182,8 @@ internal sealed class JsonDecodeSettings
         }
         while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
         {
-            string name = reader.GetString()!;
-            if (!_passedOver.Contains(name)) throw StructColumn.Extra("", name);
+            ReadOnlySpan<byte> name = reader.ValueIsEscaped ? scratch.Unescaped(in reader) : reader.ValueSpan;
+            if (_passedOver?.Contains(name) != true) throw StructColumn.Extra("", Encoding.UTF8.GetString(name));
             reader.Read();
             reader.Skip();
         }
@@ -206,8 +201,9 @@ internal static class JsonDecode
     {
         var unit = new JsonUnit();
         int batchSize = settings.BatchSize;
+        using var scratch = new JsonScratch();
         NativeStructBuilder? builder = settings.Builder();
-        StructColumn? root = settings.Root(builder);
+        StructColumn? root = settings.Root(builder, scratch);
         bytes = JsonLines.WithoutMark(bytes, fileStart);
         var reader = JsonTokenReader.Lines(bytes);
         int start = 0, inBatch = 0;
@@ -221,7 +217,7 @@ internal static class JsonDecode
                 start = reader.BytesConsumed;
                 if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
                     throw new JsonFormatException(JsonLines.OneObject);
-                if (root is null) settings.SkipObject(ref reader);
+                if (root is null) settings.SkipObject(ref reader, scratch);
                 else root.ReadObject(ref reader);
                 if (reader.Read()) throw new JsonFormatException(JsonLines.OneObject);
                 unit.Rows++;
@@ -274,8 +270,9 @@ internal static class JsonDecode
         ReadOnlySpan<byte> bytes = input.Memory.Span;
         var unit = new JsonUnit();
         int batchSize = settings.BatchSize;
+        using var scratch = new JsonScratch();
         NativeStructBuilder? builder = settings.Builder();
-        StructColumn? root = settings.Root(builder);
+        StructColumn? root = settings.Root(builder, scratch);
         try
         {
             int invalid = Utf8Text.FirstInvalid(bytes), inBatch = 0;
@@ -294,18 +291,18 @@ internal static class JsonDecode
                 }
                 catch (JsonFormatException e)
                 {
-                    return Failed(unit, bytes, elements.Position, e, -1, invalid);
+                    return Failed(unit, Failure(bytes, elements.Position, e, -1, invalid));
                 }
                 int end;
                 try
                 {
-                    end = start + ReadElement(bytes[start..], settings, root, null);
+                    end = start + ReadElement(bytes[start..], settings, root, null, scratch);
                 }
                 catch (ElementFailure f)
                 {
-                    return Failed(unit, bytes, start + f.Offset, f.InnerException!, elements.InArray ? unit.Rows : -1, invalid);
+                    return Failed(unit, Failure(bytes, start + f.Offset, f.InnerException!, elements.InArray ? unit.Rows : -1, invalid));
                 }
-                if (invalid >= 0 && invalid < end) return Failed(unit, bytes, invalid, JsonLines.NotUtf8(), elements.InArray ? unit.Rows : -1, invalid);
+                if (invalid >= 0 && invalid < end) return Failed(unit, Failure(bytes, invalid, JsonLines.NotUtf8(), elements.InArray ? unit.Rows : -1, invalid));
                 elements.Advance(end);
                 unit.Rows++;
                 if (++inBatch == batchSize)
@@ -343,7 +340,7 @@ internal static class JsonDecode
     public static (int Lines, UnitError? Error) ObserveDocument(JsonShape shape, TextUnitBytes input, long limit)
     {
         ReadOnlySpan<byte> bytes = input.Memory.Span;
-        var unit = new JsonUnit();
+        long rows = 0; // the unit's elements taken in
         int invalid = Utf8Text.FirstInvalid(bytes);
         var elements = new JsonElements(bytes, input.FileStart, input.FileEnd);
         while (shape.Records < limit)
@@ -355,20 +352,20 @@ internal static class JsonDecode
             }
             catch (JsonFormatException e)
             {
-                return (0, Failed(unit, bytes, elements.Position, e, -1, invalid).Error);
+                return (0, Failure(bytes, elements.Position, e, -1, invalid));
             }
             int end;
             try
             {
-                end = start + ReadElement(bytes[start..], null, null, shape);
+                end = start + ReadElement(bytes[start..], null, null, shape, null);
             }
             catch (ElementFailure f)
             {
-                return (0, Failed(unit, bytes, start + f.Offset, f.InnerException!, elements.InArray ? unit.Rows : -1, invalid).Error);
+                return (0, Failure(bytes, start + f.Offset, f.InnerException!, elements.InArray ? rows : -1, invalid));
             }
-            if (invalid >= 0 && invalid < end) return (0, Failed(unit, bytes, invalid, JsonLines.NotUtf8(), elements.InArray ? unit.Rows : -1, invalid).Error);
+            if (invalid >= 0 && invalid < end) return (0, Failure(bytes, invalid, JsonLines.NotUtf8(), elements.InArray ? rows : -1, invalid));
             elements.Advance(end);
-            unit.Rows++;
+            rows++;
             shape.Records++;
         }
         return (bytes.Count((byte)'\n'), null);
@@ -376,7 +373,7 @@ internal static class JsonDecode
 
     // One element (an object) from the start of rest, decoded (root, or passed over without columns) or taken in by the
     // inference (shape): the bytes it took, or an ElementFailure at its offset in rest.
-    private static int ReadElement(ReadOnlySpan<byte> rest, JsonDecodeSettings? settings, StructColumn? root, JsonShape? shape)
+    private static int ReadElement(ReadOnlySpan<byte> rest, JsonDecodeSettings? settings, StructColumn? root, JsonShape? shape, JsonScratch? scratch)
     {
         var reader = JsonTokenReader.Value(rest);
         try
@@ -386,7 +383,7 @@ internal static class JsonDecode
                 throw new JsonFormatException($"An array element is {Kind(reader.TokenType)}, not an object.");
             if (shape is not null) shape.ObserveObject(ref reader);
             else if (root is not null) root.ReadObject(ref reader);
-            else settings!.SkipObject(ref reader);
+            else settings!.SkipObject(ref reader, scratch!);
             return reader.BytesConsumed;
         }
         catch (JsonSyntaxException e)
@@ -409,16 +406,22 @@ internal static class JsonDecode
         };
     }
 
-    // The unit failed at offset at (the first byte that is not UTF-8 when it comes earlier).
-    private static JsonUnit Failed(JsonUnit unit, ReadOnlySpan<byte> bytes, int at, Exception error, long element, int invalid)
+    // The failure at offset at (the first byte that is not UTF-8 when it comes earlier), at its line in the unit.
+    private static UnitError Failure(ReadOnlySpan<byte> bytes, int at, Exception error, long element, int invalid)
     {
         if (invalid >= 0 && invalid < at)
         {
             error = JsonLines.NotUtf8();
             at = invalid;
         }
+        return new UnitError(bytes[..Math.Min(at, bytes.Length)].Count((byte)'\n') + 1, error, element);
+    }
+
+    // The unit failed: its batches dropped.
+    private static JsonUnit Failed(JsonUnit unit, UnitError error)
+    {
         unit.Dispose();
-        unit.Error = new UnitError(bytes[..Math.Min(at, bytes.Length)].Count((byte)'\n') + 1, error, element);
+        unit.Error = error;
         return unit;
     }
 
@@ -460,7 +463,7 @@ internal ref struct JsonElements(ReadOnlySpan<byte> bytes, bool fileStart, bool 
             switch (_state)
             {
                 case State.Head:
-                    _position = _bytes.StartsWith(JsonLines.ByteOrderMark) ? JsonLines.ByteOrderMark.Length : 0;
+                    _position = _bytes.StartsWith(Utf8Text.ByteOrderMark) ? Utf8Text.ByteOrderMark.Length : 0;
                     SkipWhitespace();
                     if (_position == _bytes.Length) throw new JsonFormatException("The input holds no JSON document.");
                     if (_bytes[_position] == '[')

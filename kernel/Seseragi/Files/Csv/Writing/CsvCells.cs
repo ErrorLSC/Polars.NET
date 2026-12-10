@@ -245,8 +245,8 @@ internal abstract unsafe class CsvCell
         BinaryViewType when field.Metadata?.ContainsKey(Reading.CsvRowColumns.GuidKey) == true => null,
         BinaryType or LargeBinaryType or BinaryViewType or FixedSizeBinaryType =>
             $"Column '{field.Name}' is binary, which CSV cannot hold as it is: encode it as text first (base64 or hex), or leave it out.",
-        NestedType => $"Column '{field.Name}' is {field.DataType.Name}: CSV holds no nested values (flatten it into columns, or write it as JSON text).",
-        _ => $"Column '{field.Name}': {field.DataType.Name} cannot be written to CSV.",
+        NestedType => $"Column '{field.Name}' is {ArrowTypes.Describe(field.DataType)}: CSV holds no nested values (flatten it into columns, or write it as JSON text).",
+        _ => $"Column '{field.Name}': {ArrowTypes.Describe(field.DataType)} cannot be written to CSV.",
     };
 
     /// <summary>Why a column's values cannot be written with the writer's formats, or null when they can.</summary>
@@ -305,7 +305,7 @@ internal abstract unsafe class CsvCell
         Time64Type t => new TimeCell(data, pins, field.Name, syntax, ArrowTypes.NanosPerUnit(t.Unit), wide: true),
         DurationType t => new DurationCell(data, pins, field.Name, syntax, ArrowTypes.NanosPerUnit(t.Unit)),
         DictionaryType d => new DictionaryCell(data, pins, field.Name, d.IndexType, For(data.Dictionary, new Field(field.Name, d.ValueType, true), pins, syntax)),
-        _ => throw new NotSupportedException(Refusal(field) ?? $"Column '{field.Name}': {field.DataType.Name} cannot be written to CSV."),
+        _ => throw new NotSupportedException(Refusal(field) ?? $"Column '{field.Name}': {ArrowTypes.Describe(field.DataType)} cannot be written to CSV."),
     };
 
 }
@@ -627,7 +627,7 @@ internal sealed unsafe class DateCell(ArrayData data, Pins pins, string name, Cs
 
     protected override int Format(long row, Span<byte> destination)
     {
-        long days = millis ? Math.DivRem(((long*)_values)[row + Offset], 86_400_000L, out long rest) - (rest < 0 ? 1 : 0) : ((int*)_values)[row + Offset];
+        long days = millis ? IsoTemporal.DaysOfMillis(((long*)_values)[row + Offset]) : ((int*)_values)[row + Offset];
         return _format is null ? IsoTemporal.FormatDate(days, destination) : _format.Format(new TemporalValue { Days = days }, destination);
     }
 }
@@ -654,32 +654,13 @@ internal sealed unsafe class TimestampCell(ArrayData data, Pins pins, string nam
 
     protected override int Format(long row, Span<byte> destination)
     {
-        long value = _values[row + Offset], rest;
-        // Constant divisors (multiplications), not a division by a variable per value.
-        long seconds = _digits switch
-        {
-            6 => Math.DivRem(value, 1_000_000L, out rest),
-            3 => Math.DivRem(value, 1_000L, out rest),
-            9 => Math.DivRem(value, 1_000_000_000L, out rest),
-            _ => Math.DivRem(value, 1L, out rest),
-        };
-        if (rest < 0)
-        {
-            seconds--;
-            rest += _perSecond;
-        }
+        long seconds = IsoTemporal.FloorSeconds(_values[row + Offset], _perSecond, out long rest);
         if (_format is not null) return Formatted(seconds, (int)(rest * (1_000_000_000 / _perSecond)), destination);
         int offset = zone?.OffsetAt(seconds) ?? 0;
-        seconds += offset;
-        long days = Math.DivRem(seconds, 86_400L, out long secondOfDay);
-        if (secondOfDay < 0)
-        {
-            days--;
-            secondOfDay += 86_400;
-        }
+        long days = IsoTemporal.FloorDays(seconds + offset, out int secondOfDay);
         int at = IsoTemporal.FormatDate(days, destination);
         destination[at++] = (byte)'T';
-        at += IsoTemporal.FormatClock((int)secondOfDay, destination[at..]);
+        at += IsoTemporal.FormatClock(secondOfDay, destination[at..]);
         if (_digits > 0)
         {
             destination[at++] = (byte)'.';
@@ -693,16 +674,10 @@ internal sealed unsafe class TimestampCell(ArrayData data, Pins pins, string nam
     private int Formatted(long seconds, int nanos, Span<byte> destination)
     {
         int offset = zone is null || _format!.Utc ? 0 : zone.OffsetAt(seconds);
-        long local = seconds + offset;
-        long days = Math.DivRem(local, 86_400L, out long secondOfDay);
-        if (secondOfDay < 0)
-        {
-            days--;
-            secondOfDay += 86_400;
-        }
+        long days = IsoTemporal.FloorDays(seconds + offset, out int secondOfDay);
         return _format!.Format(new TemporalValue
         {
-            Days = days, SecondOfDay = (int)secondOfDay, Nanosecond = nanos, Offset = offset, UnixSeconds = seconds,
+            Days = days, SecondOfDay = secondOfDay, Nanosecond = nanos, Offset = offset, UnixSeconds = seconds,
             Zone = _format.WritesZone ? zone?.AbbreviationAt(seconds) : null,
         }, destination);
     }

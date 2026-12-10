@@ -272,7 +272,7 @@ public class JsonDocumentTests
         // 40 elements of about 10 bytes after 30 bytes of whitespace, in segments of 16: a cut in nearly every segment
         // past the '[' (whitespace before it must not read as a closed array: the document would be one unit).
         string document = new string(' ', 30) + "[" + string.Join(",", Enumerable.Range(0, 40).Select(i => $"{{\"a\":{i,3}}}")) + "]";
-        using var input = Kaminari.Seseragi.Files.Json.Reading.DocumentInput.Of(new MemoryRandomAccess(Encoding.UTF8.GetBytes(document)), null, map: false, 16, threads: 4);
+        using var input = Kaminari.Seseragi.Files.Json.Reading.JsonDocumentInput.Of(new MemoryRandomAccess(Encoding.UTF8.GetBytes(document)), null, map: false, 16, threads: 4);
         Assert.True(input.InPlace);
         int units = 0;
         while (await input.GetAsync(units, useAsync: true, default) is { } bytes)
@@ -346,7 +346,7 @@ public class JsonDocumentTests
     {
         string document = new string(' ', 30) + "[" + string.Join(",", Enumerable.Range(0, 40).Select(i => $"{{\"a\":{i,3}}}")) + "]";
         byte[] bytes = Encoding.UTF8.GetBytes(document);
-        using (var input = Kaminari.Seseragi.Files.Json.Reading.DocumentInput.Of(new BytesAccess(bytes), null, map: false, 16, threads: 2))
+        using (var input = Kaminari.Seseragi.Files.Json.Reading.JsonDocumentInput.Of(new BytesAccess(bytes), null, map: false, 16, threads: 2))
         {
             Assert.False(input.InPlace);
             int units = 0;
@@ -364,7 +364,7 @@ public class JsonDocumentTests
             Assert.NotNull(again);
         }
         // Disposed half way: nothing kept.
-        var early = Kaminari.Seseragi.Files.Json.Reading.DocumentInput.Of(new BytesAccess(bytes), null, map: false, 16, threads: 2);
+        var early = Kaminari.Seseragi.Files.Json.Reading.JsonDocumentInput.Of(new BytesAccess(bytes), null, map: false, 16, threads: 2);
         using (await early.GetAsync(5, useAsync: true, default)) { }
         early.Dispose();
         Assert.Equal(0, early.HeldSegments);

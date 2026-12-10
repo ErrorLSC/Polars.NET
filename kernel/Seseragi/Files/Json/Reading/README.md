@@ -11,7 +11,7 @@ is internal; the public API is in the parent folder.
    * *Lines*: blocks of a source read at offsets, each unit the lines that start in its block (`BlockInput`, cut by
      `JsonLinesCut`), in place for memory and mapped files; compressed input or a stream read in order
      (`StreamInput`), the rest of a line carried into the next unit.
-   * *A document*: cut between the array's elements (`DocumentInput`), in parallel for a source read at offsets, in
+   * *A document*: cut between the array's elements (`JsonDocumentInput`), in parallel for a source read at offsets, in
      order for a stream or compressed input.
 2. **The columns** are given, or inferred (`JsonReader.ObserveAsync`: the first records of the units in input order
    taken into a `JsonShape`), then overridden or projected; `JsonReader.Prepare` makes the decode settings and the row
@@ -25,8 +25,8 @@ is internal; the public API is in the parent folder.
 
 | File | What it holds |
 |---|---|
-| `JsonInput.cs` | `JsonLinesCut`: units of lines end at newlines; an over-long line and damaged compressed input are `JsonFormatException`s |
-| `JsonDocumentInput.cs` | `DocumentInput`: a document cut into units of whole top-level array elements, in parallel (in place, or over segments read at offsets) or in order (a stream) |
+| `JsonLinesCut.cs` | `JsonLinesCut`: units of lines end at newlines; an over-long line and damaged compressed input are `JsonFormatException`s |
+| `JsonDocumentInput.cs` | `JsonDocumentInput`: a document cut into units of whole top-level array elements, in parallel (in place, or over segments read at offsets) or in order (a stream) |
 | `JsonDecode.cs` | `JsonDecode` (a unit of lines or of document elements into batches; the inference's walk over a document's unit), `JsonDecodeSettings` (the columns, batch size, strictness, columns passed over, the builders), `JsonElements` (a document's start, commas and end checked), `JsonUnit`, `UnitError`, `JsonLines` |
 | `JsonColumns.cs` | `JsonColumn` (`For`: the decoder of a type; mismatches, refusals, unescaped text) and a decoder per type; the metadata keys of typed rows' columns (`GuidKey`, `EntriesKey`, `EnumKey`) |
 | `JsonInference.cs` | `JsonShape`: what the values of a column, a struct field or a list's items held, merged and resolved to Arrow types |
@@ -81,7 +81,7 @@ held. A number beyond Int128, or beyond Float64, is refused as it is read. A dat
 
 ## Documents cut into units
 
-`DocumentInput` finds where the top-level array can be cut, with Sazanami's `JsonArrayScanner`: a unit ends before a
+`JsonDocumentInput` finds where the top-level array can be cut, with Sazanami's `JsonArrayScanner`: a unit ends before a
 comma between elements; the first unit holds the document's start, the last its end; a document that is not an array
 is one unit. The scan only picks the cuts: the decoder checks everything.
 

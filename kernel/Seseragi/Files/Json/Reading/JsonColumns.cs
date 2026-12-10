@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Text;
+using System.Collections.Frozen;
 using System.Numerics;
 using System.Text;
 using System.Text.Json;
@@ -7,6 +8,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Encodings;
 using Kaminari.Sazanami.Json;
@@ -19,17 +21,17 @@ namespace Kaminari.Seseragi.Files.Json.Reading;
 /// Decodes JSON values into one Arrow column (in native memory, see <see cref="NativeColumnBuilder"/>). A value that
 /// does not fit the column's type is a <see cref="JsonValueException"/>, or a null with <c>IgnoreErrors</c>.
 /// </summary>
-internal abstract class JsonColumn(NativeColumnBuilder builder, string path, bool ignoreErrors) : IDisposable
+internal abstract class JsonColumn(NativeColumnBuilder builder, string path, JsonColumnContext context) : IDisposable
 {
-    /// <summary>Unescaped strings of up to this many bytes are copied on the stack.</summary>
-    protected const int StackBytes = 256;
-
     public NativeColumnBuilder Builder { get; } = builder;
 
     /// <summary>The column's name (dotted through struct fields) for errors.</summary>
     public string Path { get; } = path;
 
-    protected bool IgnoreErrors { get; } = ignoreErrors;
+    /// <summary>How the unit's columns read their values, and the scratch they unescape strings into.</summary>
+    public JsonColumnContext Context { get; } = context;
+
+    protected bool IgnoreErrors => Context.IgnoreErrors;
 
     /// <summary>
     /// Reads the value the reader stands on (its first token) and leaves the reader on its last token.
@@ -83,40 +85,19 @@ internal abstract class JsonColumn(NativeColumnBuilder builder, string path, boo
 
     /// <summary>
     /// The unescaped UTF-8 of the string (or number) the reader stands on: its bytes in the input when nothing is
-    /// escaped, else a copy in <paramref name="rented"/>, to be returned to the pool.
+    /// escaped, else a copy in the unit's scratch (valid until the next value is read).
     /// </summary>
-    protected static ReadOnlySpan<byte> Text(in JsonTokenReader reader, out byte[]? rented)
-    {
-        rented = null;
-        if (!reader.ValueIsEscaped) return reader.ValueSpan;
-        rented = ArrayPool<byte>.Shared.Rent(reader.ValueSpan.Length);
-        return rented.AsSpan(0, reader.CopyString(rented));
-    }
+    protected ReadOnlySpan<byte> Text(in JsonTokenReader reader) =>
+        reader.ValueIsEscaped ? Context.Scratch.Unescaped(in reader) : reader.ValueSpan;
 
     /// <summary>
-    /// The unescaped UTF-8 of the string the reader stands on: its bytes in the input when nothing is escaped, else a
-    /// copy in <paramref name="scratch"/> (or in <paramref name="rented"/>, to be returned to the pool).
+    /// The decoder of a column of <paramref name="field"/>'s type over <paramref name="builder"/>, read as
+    /// <paramref name="context"/> says. A field that is not nullable takes no nulls (unless errors are ignored).
     /// </summary>
-    protected static ReadOnlySpan<byte> Unescaped(in JsonTokenReader reader, Span<byte> scratch, out byte[]? rented)
+    public static JsonColumn For(Field field, NativeColumnBuilder builder, string path, JsonColumnContext context)
     {
-        rented = null;
-        if (!reader.ValueIsEscaped) return reader.ValueSpan;
-        int max = reader.ValueSpan.Length;
-        Span<byte> buffer = scratch;
-        if (max > scratch.Length) buffer = rented = ArrayPool<byte>.Shared.Rent(max);
-        return buffer[..reader.CopyString(buffer)];
-    }
-
-    /// <summary>
-    /// The decoder of a column of <paramref name="field"/>'s type over <paramref name="builder"/>; with
-    /// <paramref name="strict"/>, an object's field its struct type lacks is an error (in structs, also in lists); with
-    /// <paramref name="keysIgnoreCase"/>, fields match struct members ignoring case when none matches exactly. A field
-    /// that is not nullable takes no nulls (unless <paramref name="ignoreErrors"/>).
-    /// </summary>
-    public static JsonColumn For(Field field, NativeColumnBuilder builder, string path, bool ignoreErrors, bool strict = false, bool keysIgnoreCase = false)
-    {
-        JsonColumn column = Of(field, builder, path, ignoreErrors, strict, keysIgnoreCase);
-        return field.IsNullable || ignoreErrors ? column : new RequiredColumn(column);
+        JsonColumn column = Of(field, builder, path, context);
+        return field.IsNullable || context.IgnoreErrors ? column : new RequiredColumn(column);
     }
 
     /// <summary>The metadata key of a binary column of 16-byte GUIDs (as .NET lays them out) written and read as GUID strings.</summary>
@@ -128,46 +109,93 @@ internal abstract class JsonColumn(NativeColumnBuilder builder, string path, boo
     /// <summary>The metadata key of a string column of an enum's member names, the members as <see cref="EnumNameColumn.Members"/> lists them.</summary>
     public const string EnumKey = "kaminari.json.enum";
 
-    private static JsonColumn Of(Field field, NativeColumnBuilder builder, string path, bool ignoreErrors, bool strict, bool keysIgnoreCase) => field.DataType switch
+    private static JsonColumn Of(Field field, NativeColumnBuilder builder, string path, JsonColumnContext c) => field.DataType switch
     {
-        NullType => new NullColumn(builder, path, ignoreErrors),
-        BooleanType => new BooleanColumn(builder, path, ignoreErrors),
-        Int8Type => new IntegerColumn<sbyte>(builder, path, ignoreErrors),
-        Int16Type => new IntegerColumn<short>(builder, path, ignoreErrors),
-        Int32Type => new IntegerColumn<int>(builder, path, ignoreErrors),
-        Int64Type => new IntegerColumn<long>(builder, path, ignoreErrors),
-        UInt8Type => new IntegerColumn<byte>(builder, path, ignoreErrors),
-        UInt16Type => new IntegerColumn<ushort>(builder, path, ignoreErrors),
-        UInt32Type => new IntegerColumn<uint>(builder, path, ignoreErrors),
-        UInt64Type => new UInt64Column(builder, path, ignoreErrors),
-        HalfFloatType => new FloatColumn<Half>(builder, path, ignoreErrors),
-        FloatType => new FloatColumn<float>(builder, path, ignoreErrors),
-        DoubleType => new FloatColumn<double>(builder, path, ignoreErrors),
-        Decimal128Type when WideIntegers.KindOf(field) is not null => new WideIntegerColumn(builder, path, ignoreErrors, WideIntegers.KindOf(field) == WideIntegers.Unsigned),
-        Decimal128Type d => new DecimalColumn(d, builder, path, ignoreErrors),
+        NullType => new NullColumn(builder, path, c),
+        BooleanType => new BooleanColumn(builder, path, c),
+        Int8Type => new IntegerColumn<sbyte>(builder, path, c, "an Int8 integer"),
+        Int16Type => new IntegerColumn<short>(builder, path, c, "an Int16 integer"),
+        Int32Type => new IntegerColumn<int>(builder, path, c, "an Int32 integer"),
+        Int64Type => new IntegerColumn<long>(builder, path, c, "an Int64 integer"),
+        UInt8Type => new IntegerColumn<byte>(builder, path, c, "a UInt8 integer"),
+        UInt16Type => new IntegerColumn<ushort>(builder, path, c, "a UInt16 integer"),
+        UInt32Type => new IntegerColumn<uint>(builder, path, c, "a UInt32 integer"),
+        UInt64Type => new UInt64Column(builder, path, c),
+        HalfFloatType => new FloatColumn<Half>(builder, path, c, "a Float16 number"),
+        FloatType => new FloatColumn<float>(builder, path, c, "a Float32 number"),
+        DoubleType => new FloatColumn<double>(builder, path, c, "a Float64 number"),
+        Decimal128Type when WideIntegers.KindOf(field) is { } kind => new WideIntegerColumn(builder, path, c, kind == WideIntegers.Unsigned),
+        Decimal128Type d => new DecimalColumn(d, builder, path, c),
         StringType or LargeStringType or StringViewType when field.Metadata?.TryGetValue(EnumKey, out string? members) == true
-            => new EnumNameColumn(builder, path, ignoreErrors, members),
-        StringType or LargeStringType or StringViewType => new StringColumn(builder, path, ignoreErrors),
-        BinaryType or LargeBinaryType or BinaryViewType when field.Metadata?.ContainsKey(GuidKey) == true => new GuidColumn(builder, path, ignoreErrors),
-        BinaryType or LargeBinaryType or BinaryViewType => new BinaryColumn(builder, path, ignoreErrors),
-        Date32Type => new DateColumn(builder, path, ignoreErrors, millis: false),
-        Date64Type => new DateColumn(builder, path, ignoreErrors, millis: true),
-        TimestampType t => new TemporalColumn(builder, path, ignoreErrors, TemporalKind.Timestamp, ArrowTypes.NanosPerUnit(t.Unit)),
-        Time32Type t => new TemporalColumn(builder, path, ignoreErrors, TemporalKind.Time32, ArrowTypes.NanosPerUnit(t.Unit)),
-        Time64Type t => new TemporalColumn(builder, path, ignoreErrors, TemporalKind.Time64, ArrowTypes.NanosPerUnit(t.Unit)),
-        DurationType t => new TemporalColumn(builder, path, ignoreErrors, TemporalKind.Duration, ArrowTypes.NanosPerUnit(t.Unit)),
-        DictionaryType { ValueType: StringType or BinaryType } d => new DictionaryColumn((NativeDictionaryBuilder)builder, path, ignoreErrors, d.ValueType is BinaryType),
-        MapType m => new MapColumn(m, (NativeListBuilder)builder, path, ignoreErrors, keysIgnoreCase),
-        ListType l => new ListColumn(builder, ((NativeListBuilder)builder).Values, l.ValueField, path, ignoreErrors, fixedSize: -1, strict, keysIgnoreCase),
-        LargeListType l => new ListColumn(builder, ((NativeLargeListBuilder)builder).Values, l.ValueField, path, ignoreErrors, fixedSize: -1, strict, keysIgnoreCase),
-        FixedSizeListType l => new ListColumn(builder, ((NativeFixedSizeListBuilder)builder).Values, l.ValueField, path, ignoreErrors, l.ListSize, strict, keysIgnoreCase),
-        StructType s => new StructColumn(s, (NativeStructBuilder)builder, path, ignoreErrors, strict, keysIgnoreCase: keysIgnoreCase),
-        _ => throw new NotSupportedException($"Column '{path}': JSON cannot be read as {field.DataType.Name}."),
+            => new EnumNameColumn(builder, path, c, members),
+        StringType or LargeStringType or StringViewType => new StringColumn(builder, path, c),
+        BinaryType or LargeBinaryType or BinaryViewType when field.Metadata?.ContainsKey(GuidKey) == true => new GuidColumn(builder, path, c),
+        BinaryType or LargeBinaryType or BinaryViewType => new BinaryColumn(builder, path, c),
+        Date32Type => new DateColumn(builder, path, c, millis: false),
+        Date64Type => new DateColumn(builder, path, c, millis: true),
+        TimestampType t => new TemporalColumn(builder, path, c, TemporalKind.Timestamp, ArrowTypes.NanosPerUnit(t.Unit)),
+        Time32Type t => new TemporalColumn(builder, path, c, TemporalKind.Time32, ArrowTypes.NanosPerUnit(t.Unit)),
+        Time64Type t => new TemporalColumn(builder, path, c, TemporalKind.Time64, ArrowTypes.NanosPerUnit(t.Unit)),
+        DurationType t => new TemporalColumn(builder, path, c, TemporalKind.Duration, ArrowTypes.NanosPerUnit(t.Unit)),
+        DictionaryType { ValueType: StringType or BinaryType } d => new DictionaryColumn((NativeDictionaryBuilder)builder, path, c, d.ValueType is BinaryType),
+        MapType m => new MapColumn(m, (NativeListBuilder)builder, path, c),
+        ListType l => new ListColumn(builder, ((NativeListBuilder)builder).Values, l.ValueField, path, c, fixedSize: -1),
+        LargeListType l => new ListColumn(builder, ((NativeLargeListBuilder)builder).Values, l.ValueField, path, c, fixedSize: -1),
+        FixedSizeListType l => new ListColumn(builder, ((NativeFixedSizeListBuilder)builder).Values, l.ValueField, path, c, l.ListSize),
+        StructType s => new StructColumn(s, (NativeStructBuilder)builder, path, c),
+        _ => throw new NotSupportedException($"Column '{path}': JSON cannot be read as {ArrowTypes.Describe(field.DataType)}."),
     };
-
 }
 
-internal sealed class NullColumn(NativeColumnBuilder b, string path, bool ignore) : JsonColumn(b, path, ignore)
+/// <summary>
+/// How the columns of a unit read their values: errors ignored, an object's fields its (inferred) struct type lacks
+/// refused (<paramref name="Strict"/>), fields matched ignoring case when none matches exactly; and the unit's scratch.
+/// </summary>
+internal sealed record JsonColumnContext(bool IgnoreErrors, bool Strict, bool KeysIgnoreCase, JsonScratch Scratch);
+
+/// <summary>
+/// The native memory a unit's decoders unescape strings (and decode base64) into: one growable block, reused for every
+/// value (a value's bytes are valid until the next value is read). Not thread-safe: a unit's own.
+/// </summary>
+internal sealed class JsonScratch : IDisposable
+{
+    private NativeScratch<byte> _bytes;
+
+    /// <summary>At least <paramref name="bytes"/> bytes (their contents undefined).</summary>
+    public Span<byte> Room(int bytes)
+    {
+        _bytes.Reserve(bytes);
+        return _bytes.Span[..bytes];
+    }
+
+    /// <summary>The unescaped UTF-8 of the string (or property name) the reader stands on.</summary>
+    public ReadOnlySpan<byte> Unescaped(in JsonTokenReader reader)
+    {
+        Span<byte> room = Room(reader.ValueSpan.Length);
+        return room[..reader.CopyString(room)];
+    }
+
+    public void Dispose() => _bytes.Dispose();
+}
+
+/// <summary>Names of fields, looked up by their UTF-8 bytes without making strings (read by many threads at once).</summary>
+internal sealed class JsonNames
+{
+    private readonly FrozenDictionary<uint, byte[][]> _byHash;
+
+    public JsonNames(IEnumerable<string> names) =>
+        _byHash = names.Select(Encoding.UTF8.GetBytes).GroupBy(n => ByteHash.Of(n)).ToFrozenDictionary(g => g.Key, g => g.ToArray());
+
+    public bool Contains(ReadOnlySpan<byte> name)
+    {
+        if (!_byHash.TryGetValue(ByteHash.Of(name), out byte[][]? candidates)) return false;
+        foreach (byte[] candidate in candidates)
+            if (name.SequenceEqual(candidate)) return true;
+        return false;
+    }
+}
+
+internal sealed class NullColumn(NativeColumnBuilder b, string path, JsonColumnContext context) : JsonColumn(b, path, context)
 {
     public override void Read(ref JsonTokenReader reader)
     {
@@ -176,7 +204,7 @@ internal sealed class NullColumn(NativeColumnBuilder b, string path, bool ignore
     }
 }
 
-internal sealed class BooleanColumn(NativeColumnBuilder b, string path, bool ignore) : JsonColumn(b, path, ignore)
+internal sealed class BooleanColumn(NativeColumnBuilder b, string path, JsonColumnContext context) : JsonColumn(b, path, context)
 {
     private readonly NativeBooleanBuilder _b = (NativeBooleanBuilder)b;
 
@@ -193,7 +221,7 @@ internal sealed class BooleanColumn(NativeColumnBuilder b, string path, bool ign
 }
 
 /// <summary>Integers up to 64 bits (signed, or unsigned below 2^63): whole numbers in range only, never fractions or exponents.</summary>
-internal sealed class IntegerColumn<T>(NativeColumnBuilder b, string path, bool ignore) : JsonColumn(b, path, ignore)
+internal sealed class IntegerColumn<T>(NativeColumnBuilder b, string path, JsonColumnContext context, string type) : JsonColumn(b, path, context)
     where T : unmanaged, IBinaryInteger<T>, IMinMaxValue<T>
 {
     private static readonly long Min = long.CreateSaturating(T.MinValue), Max = long.CreateSaturating(T.MaxValue);
@@ -204,11 +232,11 @@ internal sealed class IntegerColumn<T>(NativeColumnBuilder b, string path, bool 
         if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt64(out long v) && v >= Min && v <= Max)
             _b.Append(T.CreateTruncating(v));
         else if (reader.TokenType == JsonTokenType.Null) _b.AppendNull();
-        else Mismatch(ref reader, $"an {typeof(T).Name} integer", reader.TokenType == JsonTokenType.Number ? "out of range, or not a whole number" : null);
+        else Mismatch(ref reader, type, reader.TokenType == JsonTokenType.Number ? "out of range, or not a whole number" : null);
     }
 }
 
-internal sealed class UInt64Column(NativeColumnBuilder b, string path, bool ignore) : JsonColumn(b, path, ignore)
+internal sealed class UInt64Column(NativeColumnBuilder b, string path, JsonColumnContext context) : JsonColumn(b, path, context)
 {
     private readonly NativeFixedWidthBuilder<ulong> _b = (NativeFixedWidthBuilder<ulong>)b;
 
@@ -221,7 +249,7 @@ internal sealed class UInt64Column(NativeColumnBuilder b, string path, bool igno
 }
 
 /// <summary>128-bit integers (Sazanami's <see cref="WideIntegers"/> layout): whole numbers in range.</summary>
-internal sealed class WideIntegerColumn(NativeColumnBuilder b, string path, bool ignore, bool unsigned) : JsonColumn(b, path, ignore)
+internal sealed class WideIntegerColumn(NativeColumnBuilder b, string path, JsonColumnContext context, bool unsigned) : JsonColumn(b, path, context)
 {
     private readonly NativeFixedWidthBuilder<Int128> _b = (NativeFixedWidthBuilder<Int128>)b;
 
@@ -255,23 +283,22 @@ internal sealed class WideIntegerColumn(NativeColumnBuilder b, string path, bool
 }
 
 /// <summary>Floating-point numbers (finite; rounded to the type as any decimal text is).</summary>
-internal sealed class FloatColumn<T>(NativeColumnBuilder b, string path, bool ignore) : JsonColumn(b, path, ignore)
+internal sealed class FloatColumn<T>(NativeColumnBuilder b, string path, JsonColumnContext context, string type) : JsonColumn(b, path, context)
     where T : unmanaged, IFloatingPoint<T>
 {
     private readonly NativeFixedWidthBuilder<T> _b = (NativeFixedWidthBuilder<T>)b;
 
     public override void Read(ref JsonTokenReader reader)
     {
-        if (reader.TokenType == JsonTokenType.Number && reader.TryGetDouble(out double v)
-            && double.IsFinite(v) && T.IsFinite(T.CreateSaturating(v)))
-            _b.Append(T.CreateSaturating(v));
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetDouble(out double v) && T.CreateSaturating(v) is var value && T.IsFinite(value))
+            _b.Append(value);
         else if (reader.TokenType == JsonTokenType.Null) _b.AppendNull();
-        else Mismatch(ref reader, $"a {typeof(T).Name} number", reader.TokenType == JsonTokenType.Number ? "out of range" : null);
+        else Mismatch(ref reader, type, reader.TokenType == JsonTokenType.Number ? "out of range" : null);
     }
 }
 
 /// <summary>Decimal128: numbers and strings of decimal text, exact at the scale (more fraction digits or precision is refused).</summary>
-internal sealed class DecimalColumn(Decimal128Type type, NativeColumnBuilder b, string path, bool ignore) : JsonColumn(b, path, ignore)
+internal sealed class DecimalColumn(Decimal128Type type, NativeColumnBuilder b, string path, JsonColumnContext context) : JsonColumn(b, path, context)
 {
     private readonly NativeFixedWidthBuilder<Int128> _b = (NativeFixedWidthBuilder<Int128>)b;
 
@@ -284,10 +311,7 @@ internal sealed class DecimalColumn(Decimal128Type type, NativeColumnBuilder b, 
         }
         if (reader.TokenType is JsonTokenType.Number or JsonTokenType.String)
         {
-            ReadOnlySpan<byte> text = Text(in reader, out byte[]? rented);
-            bool ok = DecimalText.TryParse(text, type.Precision, type.Scale, out Int128 unscaled);
-            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
-            if (ok)
+            if (DecimalText.TryParse(Text(in reader), type.Precision, type.Scale, out Int128 unscaled))
             {
                 _b.Append(unscaled);
                 return;
@@ -301,7 +325,7 @@ internal sealed class DecimalColumn(Decimal128Type type, NativeColumnBuilder b, 
 /// Strings: JSON strings unescaped; any other value as its text in the input (numbers and booleans as written,
 /// objects and arrays as their source text).
 /// </summary>
-internal sealed class StringColumn(NativeColumnBuilder b, string path, bool ignore) : JsonColumn(b, path, ignore)
+internal sealed class StringColumn(NativeColumnBuilder b, string path, JsonColumnContext context) : JsonColumn(b, path, context)
 {
     private readonly IBytesBuilder _b = (IBytesBuilder)b;
 
@@ -310,13 +334,8 @@ internal sealed class StringColumn(NativeColumnBuilder b, string path, bool igno
         switch (reader.TokenType)
         {
             case JsonTokenType.String:
-            {
-                Span<byte> scratch = stackalloc byte[StackBytes];
-            ReadOnlySpan<byte> text = Unescaped(in reader, scratch, out byte[]? rented);
-                _b.Append(text);
-                if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+                _b.Append(Text(in reader));
                 break;
-            }
             case JsonTokenType.Null:
                 Builder.AppendNull();
                 break;
@@ -332,18 +351,10 @@ internal sealed class StringColumn(NativeColumnBuilder b, string path, bool igno
                 break;
         }
     }
-
-    private void AppendEscaped(in JsonTokenReader reader)
-    {
-        Span<byte> scratch = stackalloc byte[StackBytes];
-        ReadOnlySpan<byte> text = Unescaped(in reader, scratch, out byte[]? rented);
-        _b.Append(text);
-        if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
-    }
 }
 
 /// <summary>Binaries: strings of base64 text.</summary>
-internal sealed class BinaryColumn(NativeColumnBuilder b, string path, bool ignore) : JsonColumn(b, path, ignore)
+internal sealed class BinaryColumn(NativeColumnBuilder b, string path, JsonColumnContext context) : JsonColumn(b, path, context)
 {
     private readonly IBytesBuilder _b = (IBytesBuilder)b;
 
@@ -356,22 +367,30 @@ internal sealed class BinaryColumn(NativeColumnBuilder b, string path, bool igno
         }
         if (reader.TokenType == JsonTokenType.String)
         {
-            ReadOnlySpan<byte> text = Text(in reader, out byte[]? rented);
-            int max = Base64.GetMaxDecodedFromUtf8Length(text.Length);
-            byte[]? decoded = max > StackBytes ? ArrayPool<byte>.Shared.Rent(max) : null;
-            Span<byte> bytes = decoded ?? stackalloc byte[StackBytes];
-            bool ok = Base64.DecodeFromUtf8(text, bytes, out _, out int written) == OperationStatus.Done;
-            if (ok) _b.Append(bytes[..written]);
-            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
-            if (decoded is not null) ArrayPool<byte>.Shared.Return(decoded);
-            if (ok) return;
+            // Decoded into the scratch: from the input, or in place over the unescaped text there.
+            OperationStatus status;
+            int written;
+            if (reader.ValueIsEscaped)
+            {
+                Span<byte> text = Context.Scratch.Room(reader.ValueSpan.Length);
+                text = text[..reader.CopyString(text)];
+                status = Base64.DecodeFromUtf8InPlace(text, out written);
+                if (status == OperationStatus.Done) _b.Append(text[..written]);
+            }
+            else
+            {
+                Span<byte> bytes = Context.Scratch.Room(Base64.GetMaxDecodedFromUtf8Length(reader.ValueSpan.Length));
+                status = Base64.DecodeFromUtf8(reader.ValueSpan, bytes, out _, out written);
+                if (status == OperationStatus.Done) _b.Append(bytes[..written]);
+            }
+            if (status == OperationStatus.Done) return;
         }
         Mismatch(ref reader, "a binary", reader.TokenType == JsonTokenType.String ? "not base64 text" : "binaries are base64 strings");
     }
 }
 
 /// <summary>GUIDs: strings such as <c>0f8fad5b-d9cb-469f-a165-70867728950e</c>, kept as .NET's 16 bytes.</summary>
-internal sealed class GuidColumn(NativeColumnBuilder b, string path, bool ignore) : JsonColumn(b, path, ignore)
+internal sealed class GuidColumn(NativeColumnBuilder b, string path, JsonColumnContext context) : JsonColumn(b, path, context)
 {
     private readonly IBytesBuilder _b = (IBytesBuilder)b;
 
@@ -405,7 +424,7 @@ internal sealed class EnumNameColumn : JsonColumn
     private readonly IBytesBuilder _b;
     private readonly EnumNameLookup _members;
 
-    public EnumNameColumn(NativeColumnBuilder b, string path, bool ignore, string members) : base(b, path, ignore)
+    public EnumNameColumn(NativeColumnBuilder b, string path, JsonColumnContext context, string members) : base(b, path, context)
     {
         _b = (IBytesBuilder)b;
         _members = new EnumNameLookup(members);
@@ -426,14 +445,8 @@ internal sealed class EnumNameColumn : JsonColumn
                 if (reader.TryGetUInt64(out ulong unsigned) && Append(_members.Find(unsigned))) return;
                 break;
             case JsonTokenType.String:
-            {
-                Span<byte> scratch = stackalloc byte[StackBytes];
-                ReadOnlySpan<byte> text = Unescaped(in reader, scratch, out byte[]? rented);
-                bool done = Append(_members.Find(text.Trim(" \t\r\n"u8)));
-                if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
-                if (done) return;
+                if (Append(_members.Find(Text(in reader).Trim(" \t\r\n"u8)))) return;
                 break;
-            }
         }
         Mismatch(ref reader, "a member of the enum", "an enum is read from a member's name, in any case, or its number");
     }
@@ -449,7 +462,7 @@ internal sealed class EnumNameColumn : JsonColumn
 }
 
 /// <summary>A column that takes no nulls: a null or a missing field is an error.</summary>
-internal sealed class RequiredColumn(JsonColumn inner) : JsonColumn(inner.Builder, inner.Path, ignoreErrors: false)
+internal sealed class RequiredColumn(JsonColumn inner) : JsonColumn(inner.Builder, inner.Path, inner.Context)
 {
     public override void Read(ref JsonTokenReader reader)
     {
@@ -467,7 +480,7 @@ internal sealed class RequiredColumn(JsonColumn inner) : JsonColumn(inner.Builde
 }
 
 /// <summary>Dates: <c>yyyy-MM-dd</c> strings.</summary>
-internal sealed class DateColumn(NativeColumnBuilder b, string path, bool ignore, bool millis) : JsonColumn(b, path, ignore)
+internal sealed class DateColumn(NativeColumnBuilder b, string path, JsonColumnContext context, bool millis) : JsonColumn(b, path, context)
 {
     public override void Read(ref JsonTokenReader reader)
     {
@@ -478,10 +491,7 @@ internal sealed class DateColumn(NativeColumnBuilder b, string path, bool ignore
         }
         if (reader.TokenType == JsonTokenType.String)
         {
-            ReadOnlySpan<byte> text = Text(in reader, out byte[]? rented);
-            bool ok = IsoTemporal.TryParseDate(text, out int days);
-            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
-            if (ok)
+            if (IsoTemporal.TryParseDate(Text(in reader), out int days))
             {
                 if (millis) ((NativeFixedWidthBuilder<long>)Builder).Append(days * 86_400_000L);
                 else ((NativeFixedWidthBuilder<int>)Builder).Append(days);
@@ -499,7 +509,7 @@ internal enum TemporalKind { Timestamp, Time32, Time64, Duration }
 /// day (<c>HH:mm[:ss[.f]]</c>) and durations (ISO 8601, <c>PT1.5S</c>), in the column's unit exactly: a finer
 /// fraction than the unit holds is refused, never cut.
 /// </summary>
-internal sealed class TemporalColumn(NativeColumnBuilder b, string path, bool ignore, TemporalKind kind, long unitNanos) : JsonColumn(b, path, ignore)
+internal sealed class TemporalColumn(NativeColumnBuilder b, string path, JsonColumnContext context, TemporalKind kind, long unitNanos) : JsonColumn(b, path, context)
 {
     public override void Read(ref JsonTokenReader reader)
     {
@@ -511,15 +521,14 @@ internal sealed class TemporalColumn(NativeColumnBuilder b, string path, bool ig
         string? why = null;
         if (reader.TokenType == JsonTokenType.String)
         {
-            ReadOnlySpan<byte> text = Text(in reader, out byte[]? rented);
-            Int128 nanos = 0;
+            ReadOnlySpan<byte> text = Text(in reader);
+            Int128 nanos;
             bool parsed = kind switch
             {
                 TemporalKind.Timestamp => IsoTemporal.TryParseDatetime(text, out nanos, out _),
                 TemporalKind.Duration => IsoTemporal.TryParseDuration(text, out nanos) || IsoTemporal.TryParseClockDuration(text, out nanos),
                 _ => TryTime(text, out nanos),
             };
-            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
             if (parsed)
             {
                 Int128 value = Int128.DivRem(nanos, unitNanos).Quotient;
@@ -550,7 +559,7 @@ internal sealed class TemporalColumn(NativeColumnBuilder b, string path, bool ig
             _ => "times are HH:mm:ss[.f] strings",
         }));
 
-        // .NET's constant time span text, [-][d.]hh:mm:ss[.fffffff] (never a bare number: hours and minutes are there).
+        // A time of day (HH:mm[:ss[.f]]) as nanoseconds.
         static bool TryTime(ReadOnlySpan<byte> text, out Int128 nanos)
         {
             bool ok = IsoTemporal.TryParseTime(text, out long n);
@@ -561,7 +570,7 @@ internal sealed class TemporalColumn(NativeColumnBuilder b, string path, bool ig
 }
 
 /// <summary>Dictionary-encoded strings (or base64 binaries): each batch's distinct values in order of first appearance.</summary>
-internal sealed class DictionaryColumn(NativeDictionaryBuilder b, string path, bool ignore, bool binary) : JsonColumn(b, path, ignore)
+internal sealed class DictionaryColumn(NativeDictionaryBuilder b, string path, JsonColumnContext context, bool binary) : JsonColumn(b, path, context)
 {
     private readonly ByteArrayDictionary _values = new();
 
@@ -577,12 +586,10 @@ internal sealed class DictionaryColumn(NativeDictionaryBuilder b, string path, b
             Mismatch(ref reader, "a dictionary-encoded string", binary ? "dictionary-encoded binaries are not read" : null);
             return;
         }
-        Span<byte> scratch = stackalloc byte[StackBytes];
-            ReadOnlySpan<byte> text = Unescaped(in reader, scratch, out byte[]? rented);
+        ReadOnlySpan<byte> text = Text(in reader);
         int count = _values.Count;
         int index = _values.GetOrAdd(text);
         if (index == count) b.Entries.Append(text);
-        if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
         b.Append(index);
     }
 
@@ -597,11 +604,10 @@ internal sealed class ListColumn : JsonColumn
     private readonly JsonColumn _items;
     private readonly int _fixedSize;
 
-    public ListColumn(NativeColumnBuilder builder, NativeColumnBuilder values, Field item, string path, bool ignore, int fixedSize, bool strict,
-        bool keysIgnoreCase)
-        : base(builder, path, ignore)
+    public ListColumn(NativeColumnBuilder builder, NativeColumnBuilder values, Field item, string path, JsonColumnContext context, int fixedSize)
+        : base(builder, path, context)
     {
-        _items = For(item, values, path + "[]", ignore, strict, keysIgnoreCase);
+        _items = For(item, values, path + "[]", context);
         _fixedSize = fixedSize;
     }
 
@@ -650,14 +656,14 @@ internal sealed class MapColumn : JsonColumn
     private readonly IBytesBuilder _keys;
     private readonly JsonColumn _values;
 
-    public MapColumn(MapType type, NativeListBuilder builder, string path, bool ignore, bool keysIgnoreCase) : base(builder, path, ignore)
+    public MapColumn(MapType type, NativeListBuilder builder, string path, JsonColumnContext context) : base(builder, path, context)
     {
         if (type.KeyField.DataType is not (StringType or LargeStringType or StringViewType))
-            throw new NotSupportedException($"Column '{path}': the keys of a map read from JSON are strings, not {type.KeyField.DataType.Name}.");
+            throw new NotSupportedException($"Column '{path}': the keys of a map read from JSON are strings, not {ArrowTypes.Describe(type.KeyField.DataType)}.");
         _list = builder;
         _entries = (NativeStructBuilder)builder.Values;
         _keys = (IBytesBuilder)_entries.Children[0];
-        _values = For(type.ValueField, _entries.Children[1], path + "{}", ignore, keysIgnoreCase: keysIgnoreCase);
+        _values = For(type.ValueField, _entries.Children[1], path + "{}", context with { Strict = false });
     }
 
     public override void Read(ref JsonTokenReader reader)
@@ -674,9 +680,7 @@ internal sealed class MapColumn : JsonColumn
         }
         while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
         {
-            ReadOnlySpan<byte> key = Text(in reader, out byte[]? rented);
-            _keys.Append(key);
-            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+            _keys.Append(Text(in reader));
             reader.Read();
             _values.Read(ref reader);
             _entries.EndStruct();
@@ -705,8 +709,7 @@ internal sealed class StructColumn : JsonColumn
     private readonly JsonColumn[] _children;
     private readonly bool[] _seen;
     private readonly ByteArrayDictionary? _lookup;
-    private readonly bool _strict;
-    private readonly byte[][] _passedOver;
+    private readonly JsonNames? _passedOver;
     // Ignoring case: the members by name, and the field names met so far with the member each matches (-1: none).
     private readonly Dictionary<string, int>? _folded;
     private readonly ByteArrayDictionary? _met;
@@ -716,20 +719,17 @@ internal sealed class StructColumn : JsonColumn
     /// <param name="type">The struct type (the records' columns at the top).</param>
     /// <param name="builder">Its builder.</param>
     /// <param name="path">The struct's path ("" for the records).</param>
-    /// <param name="ignore">Values that do not fit their type are nulls.</param>
-    /// <param name="strict">An object's field the type lacks is an error (the type was inferred from other objects).</param>
+    /// <param name="context">How the values are read: strictly, an object's field the type lacks is an error (the type was
+    /// inferred from other objects); ignoring case, a field matches a member when none matches exactly.</param>
     /// <param name="passedOver">Fields passed over without an error even when strict (columns left out of a read).</param>
-    /// <param name="keysIgnoreCase">A field matches a member ignoring case when none matches exactly (here and below).</param>
-    public StructColumn(StructType type, NativeStructBuilder builder, string path, bool ignore, bool strict = false, IEnumerable<string>? passedOver = null,
-        bool keysIgnoreCase = false)
-        : base(builder, path, ignore)
+    public StructColumn(StructType type, NativeStructBuilder builder, string path, JsonColumnContext context, JsonNames? passedOver = null)
+        : base(builder, path, context)
     {
         _b = builder;
-        _strict = strict;
-        _passedOver = [.. (passedOver ?? []).Select(Encoding.UTF8.GetBytes)];
+        _passedOver = passedOver;
         _names = [.. type.Fields.Select(f => Encoding.UTF8.GetBytes(f.Name))];
-        _children = [.. type.Fields.Select((f, i) => For(f, builder.Children[i], path.Length == 0 ? f.Name : path + "." + f.Name, ignore, strict, keysIgnoreCase))];
-        if (keysIgnoreCase)
+        _children = [.. type.Fields.Select((f, i) => For(f, builder.Children[i], path.Length == 0 ? f.Name : path + "." + f.Name, context))];
+        if (context.KeysIgnoreCase)
         {
             _folded = new(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < type.Fields.Count; i++) _folded.TryAdd(type.Fields[i].Name, i);
@@ -764,7 +764,7 @@ internal sealed class StructColumn : JsonColumn
             int index = Find(in reader, expected);
             if (index < 0 || seen[index])
             {
-                if (index < 0 && _strict) Unknown(in reader);
+                if (index < 0 && Context.Strict) Unknown(in reader);
                 reader.Skip();
                 continue;
             }
@@ -783,14 +783,8 @@ internal sealed class StructColumn : JsonColumn
     // A field the inferred type lacks: an error, unless it is a column left out of the read.
     private void Unknown(in JsonTokenReader reader)
     {
-        string name = reader.GetString()!;
-        if (_passedOver.Length > 0)
-        {
-            byte[] bytes = Encoding.UTF8.GetBytes(name);
-            foreach (byte[] passed in _passedOver)
-                if (bytes.AsSpan().SequenceEqual(passed)) return;
-        }
-        throw Extra(Path, name);
+        ReadOnlySpan<byte> name = Text(in reader);
+        if (_passedOver?.Contains(name) != true) throw Extra(Path, Encoding.UTF8.GetString(name));
     }
 
     /// <summary>The error of a field first seen after the records the columns were inferred from.</summary>
@@ -819,12 +813,9 @@ internal sealed class StructColumn : JsonColumn
 
     private int FindEscaped(in JsonTokenReader reader)
     {
-        Span<byte> scratch = stackalloc byte[StackBytes];
-        ReadOnlySpan<byte> unescaped = Unescaped(in reader, scratch, out byte[]? rented);
+        ReadOnlySpan<byte> unescaped = Context.Scratch.Unescaped(in reader);
         int found = Exact(unescaped);
-        if (found < 0 && _folded is not null) found = IgnoringCase(unescaped);
-        if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
-        return found;
+        return found < 0 && _folded is not null ? IgnoringCase(unescaped) : found;
     }
 
     // The member a field matches ignoring case (-1: none), remembered for the field names met (records repeat them).

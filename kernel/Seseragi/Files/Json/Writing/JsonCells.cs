@@ -1,7 +1,5 @@
-using System.Buffers;
 using System.Buffers.Text;
 using System.Numerics;
-using System.Text.Unicode;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
@@ -63,7 +61,7 @@ internal abstract unsafe class JsonCell
             case TimestampType { Timezone: { Length: > 0 } zone } when TimeZoneOffsets.For(zone) is null:
                 throw new NotSupportedException($"Column '{path}': the time zone '{zone}' is not known.");
             case Decimal256Type:
-                throw new NotSupportedException($"Column '{path}': {field.DataType.Name} cannot be written as JSON.");
+                throw new NotSupportedException($"Column '{path}': {ArrowTypes.Describe(field.DataType)} cannot be written as JSON.");
             case MapType m when IsEntries(field):
                 Check(m.KeyField, path + "[].Key");
                 Check(m.ValueField, path + "[].Value");
@@ -71,7 +69,7 @@ internal abstract unsafe class JsonCell
             case MapType m:
                 if (m.KeyField.DataType is not (StringType or LargeStringType or StringViewType))
                     throw new NotSupportedException(
-                        $"Column '{path}': the keys of a map written as JSON are strings, not {m.KeyField.DataType.Name}. Cast the keys to text "
+                        $"Column '{path}': the keys of a map written as JSON are strings, not {ArrowTypes.Describe(m.KeyField.DataType)}. Cast the keys to text "
                         + "(through the map's entries: MapOps.Entries(), cast, List.ToMap()), or write the entries themselves (MapOps.Entries()).");
                 Check(m.ValueField, path + "{}");
                 break;
@@ -87,7 +85,7 @@ internal abstract unsafe class JsonCell
                 or TimestampType or Time32Type or Time64Type or DurationType:
                 break;
             default:
-                throw new NotSupportedException($"Column '{path}': {field.DataType.Name} cannot be written as JSON.");
+                throw new NotSupportedException($"Column '{path}': {ArrowTypes.Describe(field.DataType)} cannot be written as JSON.");
         }
     }
 
@@ -120,7 +118,7 @@ internal abstract unsafe class JsonCell
         FixedSizeBinaryType f => new FixedBinaryCell(data, pins, path, f.ByteWidth),
         Date32Type => new DateCell(data, pins, path, millis: false),
         Date64Type => new DateCell(data, pins, path, millis: true),
-        TimestampType t => new TimestampCell(data, pins, path, ArrowTypes.NanosPerUnit(t.Unit), t.Timezone is { Length: > 0 } zone ? TimeZoneOffsets.For(zone) : null),
+        TimestampType t => new TimestampCell(data, pins, path, t.Unit, t.Timezone is { Length: > 0 } zone ? TimeZoneOffsets.For(zone) : null),
         Time32Type t => new TimeCell(data, pins, path, ArrowTypes.NanosPerUnit(t.Unit), wide: false),
         Time64Type t => new TimeCell(data, pins, path, ArrowTypes.NanosPerUnit(t.Unit), wide: true),
         DurationType t => new DurationCell(data, pins, path, ArrowTypes.NanosPerUnit(t.Unit)),
@@ -136,7 +134,7 @@ internal abstract unsafe class JsonCell
         MapType m => new MapCell(data, pins, path, For(data.Children[0].Children[0], m.KeyField, pins, path + "{}"),
             For(data.Children[0].Children[1], m.ValueField, pins, path + "{}")),
         DictionaryType d => new DictionaryCell(data, pins, path, d.IndexType, For(data.Dictionary, new Field(field.Name, d.ValueType, true), pins, path)),
-        _ => throw new NotSupportedException($"Column '{path}': {field.DataType.Name} cannot be written as JSON."),
+        _ => throw new NotSupportedException($"Column '{path}': {ArrowTypes.Describe(field.DataType)} cannot be written as JSON."),
     };
 
     private static bool IsGuid(Field field) => field.Metadata?.ContainsKey(Reading.JsonColumn.GuidKey) == true;
@@ -214,7 +212,7 @@ internal sealed unsafe class DecimalCell(ArrayData data, Pins pins, string path,
     }
 }
 
-/// <summary>Strings (checked to be UTF-8) and binaries (as base64 strings).</summary>
+/// <summary>Strings (their bytes as they are: Arrow strings are UTF-8), binaries (as base64 strings) and GUIDs.</summary>
 internal abstract class TextCell(ArrayData data, Pins pins, string path, bool binary, bool guid = false) : JsonCell(data, pins, path)
 {
     protected void WriteValue(ref TextOut o, scoped ReadOnlySpan<byte> bytes)
@@ -296,7 +294,7 @@ internal sealed unsafe class DateCell(ArrayData data, Pins pins, string path, bo
 
     public override void Write(ref TextOut o, long row)
     {
-        long days = millis ? Math.DivRem(((long*)_values)[row + Offset], 86_400_000L, out long rest) - (rest < 0 ? 1 : 0) : ((int*)_values)[row + Offset];
+        long days = millis ? IsoTemporal.DaysOfMillis(((long*)_values)[row + Offset]) : ((int*)_values)[row + Offset];
         Span<byte> room = o.Room(IsoTemporal.MaxDateBytes + 2);
         room[0] = (byte)'"';
         int at = 1 + IsoTemporal.FormatDate(days, room[1..]);
@@ -309,34 +307,23 @@ internal sealed unsafe class DateCell(ArrayData data, Pins pins, string path, bo
 /// Timestamps: without a zone the wall clock (<c>yyyy-MM-dd HH:mm:ss.f</c>), with one the zone's local time and
 /// offset (<c>yyyy-MM-ddTHH:mm:ss.f±HH:MM</c>).
 /// </summary>
-internal sealed unsafe class TimestampCell(ArrayData data, Pins pins, string path, long unitNanos, TimeZoneOffsets? zone) : JsonCell(data, pins, path)
+internal sealed unsafe class TimestampCell(ArrayData data, Pins pins, string path, TimeUnit unit, TimeZoneOffsets? zone) : JsonCell(data, pins, path)
 {
     private readonly long* _values = (long*)pins.Pin(data.Buffers[1]);
+    private readonly long _perSecond = ArrowTypes.UnitsPerSecond(unit);
+    private readonly long _unitNanos = ArrowTypes.NanosPerUnit(unit);
 
     public override void Write(ref TextOut o, long row)
     {
-        long value = _values[row + Offset];
-        long perSecond = 1_000_000_000 / unitNanos;
-        long seconds = Math.DivRem(value, perSecond, out long rest);
-        if (rest < 0)
-        {
-            seconds--;
-            rest += perSecond;
-        }
-        int nanos = (int)(rest * unitNanos);
+        long seconds = IsoTemporal.FloorSeconds(_values[row + Offset], _perSecond, out long rest);
+        int nanos = (int)(rest * _unitNanos);
         int offset = zone?.OffsetAt(seconds) ?? 0;
-        seconds += offset;
-        long days = Math.DivRem(seconds, 86_400L, out long secondOfDay);
-        if (secondOfDay < 0)
-        {
-            days--;
-            secondOfDay += 86_400;
-        }
+        long days = IsoTemporal.FloorDays(seconds + offset, out int secondOfDay);
         Span<byte> room = o.Room(IsoTemporal.MaxDateBytes + 32);
         room[0] = (byte)'"';
         int at = 1 + IsoTemporal.FormatDate(days, room[1..]);
         room[at++] = zone is null ? (byte)' ' : (byte)'T';
-        at += IsoTemporal.FormatTime((int)secondOfDay, nanos, room[at..]);
+        at += IsoTemporal.FormatTime(secondOfDay, nanos, room[at..]);
         if (zone is not null) at += IsoTemporal.FormatOffset(offset, room[at..]);
         room[at++] = (byte)'"';
         o.Advance(at);

@@ -1,7 +1,7 @@
 using System.Buffers;
-using System.Globalization;
 using System.Numerics;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.IO.Writing;
 
@@ -37,35 +37,10 @@ internal static class JsonText
                 break;
             }
             o.Bytes(utf8[..i]);
-            o.Advance(Escape(utf8[i], o.Room(6)));
+            o.Advance(JsonStrings.Escape(utf8[i], o.Room(JsonStrings.MaxEscapeBytes)));
             utf8 = utf8[(i + 1)..];
         }
         o.Byte((byte)'"');
-    }
-
-    // One escaped byte: its two-character name, or \u00xx.
-    private static int Escape(byte b, Span<byte> room)
-    {
-        room[0] = (byte)'\\';
-        switch (b)
-        {
-            case (byte)'"': room[1] = (byte)'"'; return 2;
-            case (byte)'\\': room[1] = (byte)'\\'; return 2;
-            case (byte)'\b': room[1] = (byte)'b'; return 2;
-            case (byte)'\t': room[1] = (byte)'t'; return 2;
-            case (byte)'\n': room[1] = (byte)'n'; return 2;
-            case (byte)'\f': room[1] = (byte)'f'; return 2;
-            case (byte)'\r': room[1] = (byte)'r'; return 2;
-            default:
-                room[1] = (byte)'u';
-                room[2] = (byte)'0';
-                room[3] = (byte)'0';
-                room[4] = Hex(b >> 4);
-                room[5] = Hex(b & 0xF);
-                return 6;
-        }
-
-        static byte Hex(int nibble) => (byte)(nibble < 10 ? '0' + nibble : 'a' + nibble - 10);
     }
 
     /// <summary>A name as its quoted JSON string followed by a colon (<c>"name":</c>).</summary>

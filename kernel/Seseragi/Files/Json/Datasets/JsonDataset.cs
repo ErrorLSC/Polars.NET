@@ -170,8 +170,7 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
     internal JsonDataset Typed(Schema rows)
     {
         HashSet<string> partitions = new(Partitions?.Fields.Select(f => f.Name) ?? [], StringComparer.OrdinalIgnoreCase);
-        var schema = new Schema([.. rows.FieldsList.Where(f => !partitions.Contains(f.Name))
-            .Select(f => f.IsNullable ? f : new Field(f.Name, f.DataType, nullable: true, f.Metadata))], null);
+        var schema = new Schema([.. rows.FieldsList.Where(f => !partitions.Contains(f.Name)).Select(Nullable)], null);
         return new JsonDataset(Store, Options, [.. Files], Versions, schema, inferred: false, Partitions);
     }
 
@@ -225,7 +224,7 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
         Schema schema;
         bool inferred = options.Schema is null;
         var versions = new FileVersions(files.Length);
-        if (options.Schema is { } declared) schema = Nullable(declared);
+        if (options.Schema is { } declared) schema = new Schema([.. declared.FieldsList.Select(Nullable)], declared.Metadata);
         else
         {
             using JsonShape root = options.SchemaMode == DatasetSchemaMode.UnionByName
@@ -234,19 +233,14 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
             if (root.Records == 0 && options.Format == JsonFormat.Lines)
                 throw new JsonFormatException("The dataset's files hold no records to infer the columns from (give a schema).");
             schema = new Schema(root.Columns(options.ViewTypes), null);
-            if (options.SchemaOverrides is { } overrides)
-            {
-                var unknown = overrides.Keys.Where(k => schema.GetFieldIndex(k) < 0).ToList();
-                if (unknown.Count > 0) throw new ArgumentException($"The inferred columns have none named {string.Join(", ", unknown)}.", nameof(options));
-                schema = new Schema([.. schema.FieldsList.Select(f => overrides.TryGetValue(f.Name, out IArrowType? t) ? new Field(f.Name, t, true) : f)], null);
-            }
+            if (options.SchemaOverrides is { } overrides) schema = JsonReader.Override(schema, overrides);
         }
         Partitions? partitions = DatasetFiles.PartitionsOf(files, options, hiveStart, schema);
         return new JsonDataset(store, options, files, versions, schema, inferred, partitions);
-
-        static Schema Nullable(Schema schema) =>
-            new([.. schema.FieldsList.Select(f => f.IsNullable ? f : new Field(f.Name, f.DataType, nullable: true, f.Metadata))], schema.Metadata);
     }
+
+    // A dataset's columns are nullable (a file's record may lack any field).
+    private static Field Nullable(Field field) => field.IsNullable ? field : new Field(field.Name, field.DataType, nullable: true, field.Metadata);
 
     // The first records of the first file that holds any (a document of no element, or a file of no line, is passed over).
     private static async ValueTask<JsonShape> FirstAsync(IFileStore store, JsonDatasetOptions options, JsonDatasetFile[] files, FileVersions versions, bool useAsync,
