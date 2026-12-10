@@ -118,11 +118,11 @@ The public types live in `Kaminari.Seseragi.Files.Csv`; the machinery behind the
   (`TextEncodings`, the decoders and encoders, `ParallelTextDecodingStream`, `Utf16Utf8`), numbers (`FastDouble`,
   `AsciiDigits`, `DecimalText`, `FloatText`), temporal values (`TemporalPatterns`, `TemporalFormat`, `IsoTemporal`,
   `TimeZoneOffsets`) and inference (`ValueInference`, `TextValues`). `Arrow/Builders` for the columns,
-  `Concurrency` (`OrderedWindow`, `OrderedUnits`, `WorkGroup`, `DualMode`), `Filters` (`FilterProgram`, `Masks`),
+  `Arrow/TypeSystem` (`ArrowTypes`, `ArrowFields`), `Concurrency` (`OrderedWindow`, `OrderedUnits`, `WorkGroup`, `DualMode`), `Filters` (`FilterProgram`, `Masks`),
   `Encodings` (`ByteArrayDictionary`), `Marshalling` (`EnumNameLookup`), `Data/Building` (`ArrowRowBuilder<T>`).
 * **Files** — `IO`: the units of text (`TextUnits`, `StreamInput`), skipped lines (`LineSkip`), sources (`IRandomAccess`
-  and its kin), row filters (`RowFilter`) and the writing pipeline (`IO/Writing`: `RowWriter`, `BatchCells`, `TextOut`,
-  the byte sinks). The package root: typed rows (`TypedRows`, `TypedPlan`, `RowBatcher`). `Datasets`: file listing,
+  and its kin), row filters (`RowFilter`) and the writing pipeline (`IO/Writing`: `RowWriter`, `BatchCells`, `ArrayCell`,
+  `TextOut`, the byte sinks). The package root: typed rows (`TypedRows`, `TypedPlan`, `RowBatcher`). `Datasets`: file listing,
   partitions, shapes and dataset writing (`DatasetFiles`, `DatasetShape`, `Partitions`, `DatasetSink`).
 
 ## The folders

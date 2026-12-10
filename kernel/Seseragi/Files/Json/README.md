@@ -106,14 +106,15 @@ by strings as objects and other dictionaries as arrays of `{"Key": …, "Value":
 
 ## What it builds on
 
-* **Sazanami** — `Json`: `JsonTokenReader` (strict JSON in one pass, records framed by their lines) and
-  `JsonArrayScanner` (where a document's array is cut). `Text`: `IsoTemporal`, `DecimalText`, `FloatText`, `Utf8Text`,
+* **Sazanami** — `Json`: `JsonTokenReader` (strict JSON in one pass, records framed by their lines),
+  `JsonArrayScanner` (where a document's array is cut) and `JsonStrings` (escapes written). `Text`: `IsoTemporal`, `DecimalText`, `FloatText`, `Utf8Text`,
   `Utf16Utf8`, `TimeZoneOffsets`. `Arrow/Builders` for the columns, `Arrow/Compute` (`RowNumbers`, `ArrowBytes`),
+  `Arrow/TypeSystem` (`ArrowTypes`, `ArrowFields`),
   `Concurrency` (`OrderedWindow`, `OrderedUnits`, `WorkGroup`, `DualMode`), `Encodings` (`ByteArrayDictionary`),
   `Marshalling` (`EnumNameLookup`), `Data/Building` (`ArrowRowBuilder<T>`, `WideIntegers`).
 * **Files** — `IO`: the units of text (`TextUnits`, `BlockInput`, `StreamInput`), sources (`IRandomAccess`,
   `RandomAccessSource`), row filters (`RowFilter`) and the writing pipeline (`IO/Writing`: `RowWriter`, `BatchCells`,
-  `TextOut`, the byte sinks, `EncodeBudget`). The package root: typed rows (`TypedRows`, `TypedPlan`, `RowBatcher`).
+  `ArrayCell`, `TextOut`, the byte sinks, `EncodeBudget`). The package root: typed rows (`TypedRows`, `TypedPlan`, `RowBatcher`).
   `Datasets`: file listing, partitions, shapes and dataset writing (`DatasetFiles`, `DatasetShape`, `Partitions`,
   `DatasetWriting`, `DatasetFileFormat`, `DatasetRows`).
 

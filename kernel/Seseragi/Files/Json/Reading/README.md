@@ -28,7 +28,7 @@ is internal; the public API is in the parent folder.
 | `JsonLinesCut.cs` | `JsonLinesCut`: units of lines end at newlines; an over-long line and damaged compressed input are `JsonFormatException`s |
 | `JsonDocumentInput.cs` | `JsonDocumentInput`: a document cut into units of whole top-level array elements, in parallel (in place, or over segments read at offsets) or in order (a stream) |
 | `JsonDecode.cs` | `JsonDecode` (a unit of lines or of document elements into batches; the inference's walk over a document's unit), `JsonDecodeSettings` (the columns, batch size, strictness, columns passed over, the builders), `JsonElements` (a document's start, commas and end checked), `JsonUnit`, `UnitError`, `JsonLines` |
-| `JsonColumns.cs` | `JsonColumn` (`For`: the decoder of a type; mismatches, refusals, unescaped text) and a decoder per type; the metadata keys of typed rows' columns (`GuidKey`, `EntriesKey`, `EnumKey`) |
+| `JsonColumns.cs` | `JsonColumn` (`For`: the decoder of a type; mismatches, refusals, unescaped text) and a decoder per type; `JsonColumnContext` (errors ignored, strictness, names ignoring case, the unit's scratch), `JsonScratch` (the native block a unit's decoders unescape into), `JsonNames` (field names looked up by their bytes, shared by threads); the metadata keys of typed rows' columns (`GuidKey`, `EntriesKey`, `EnumKey`) |
 | `JsonInference.cs` | `JsonShape`: what the values of a column, a struct field or a list's items held, merged and resolved to Arrow types |
 
 ## Decoding a unit
@@ -50,6 +50,10 @@ is internal; the public API is in the parent folder.
 
 `JsonColumn.For` picks the decoder of a field's type (a type without one is refused when the reader opens); a field that
 is not nullable gets a `RequiredColumn` around it, which refuses nulls and missing fields.
+
+* **Escaped text** (strings, numbers' text, names, base64) is unescaped into the unit's `JsonScratch`, one block of native
+  memory reused for every value; text without escapes is read where it is. The names of columns left out of a read,
+  which a strict read passes over, are looked up by their bytes (`JsonNames`): no string is made per field.
 
 * **Numbers.** Integers of every width are whole JSON numbers in range (no fractions, no exponents); 128-bit integers
   (`WideIntegers` columns) beyond `long` are parsed from the number's text. Floats are finite and rounded to the type.
