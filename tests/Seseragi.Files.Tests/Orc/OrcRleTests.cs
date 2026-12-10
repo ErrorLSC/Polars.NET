@@ -157,7 +157,7 @@ public class OrcRleTests
         }
         var bytes = new NativeByteBuffer(Math.Max(stored.Count, 1));
         stored.CopyTo(bytes.Span);
-        OrcType[] types = [new(OrcTypeKind.Long, [], [], null, null, null, [])];
+        OrcType[] types = [new(OrcTypeKind.Long, [], [], null, null, [])];
         var footer = new OrcStripeFooter([new(OrcStreamKind.Data, 0, (ulong)stored.Count)], [new(OrcEncodingKind.DirectV2, 0)], null);
         return new OrcStripe(0, new OrcStripeInfo(0, 0, (ulong)stored.Count, 0, 1), footer, bytes, 0, types, OrcCompression.Zstd, blockSize);
     }

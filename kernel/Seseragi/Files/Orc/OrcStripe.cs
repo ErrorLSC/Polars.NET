@@ -169,9 +169,6 @@ internal sealed class OrcStripe : IDisposable
     /// <summary>The length of a stream (0 when the stripe has none).</summary>
     public long Length(int column, OrcStreamKind kind) => _streams.TryGetValue((column, kind), out var where) ? where.Length : 0;
 
-    /// <summary>The byte of the file a stream starts at (none: -1).</summary>
-    public long Start(int column, OrcStreamKind kind) => _streams.TryGetValue((column, kind), out var where) ? where.Start : -1;
-
     /// <summary>
     /// The positions of the row groups the stripe decodes from: as <see cref="Runs"/>, or, without runs, in slices of
     /// its groups side by side (null: decoded front to back, whole).
@@ -247,8 +244,11 @@ internal sealed class OrcStripe : IDisposable
 
     /// <summary>The range of the file holding the data streams of the columns in <paramref name="needed"/>, or null when there is none.</summary>
     public static (long Start, long End)? Range(int index, OrcStripeInfo info, OrcStripeFooter footer, int columns, Func<int, bool> needed) =>
-        Range(index, info, footer, columns, s => s.Kind is OrcStreamKind.Present or OrcStreamKind.Data or OrcStreamKind.Length or OrcStreamKind.DictionaryData
-            or OrcStreamKind.Secondary && needed(s.Column));
+        Range(index, info, footer, columns, s => IsData(s.Kind) && needed(s.Column));
+
+    /// <summary>Whether a stream of <paramref name="kind"/> holds a column's data (its values, lengths, nulls, dictionary), not an index.</summary>
+    public static bool IsData(OrcStreamKind kind) =>
+        kind is OrcStreamKind.Present or OrcStreamKind.Data or OrcStreamKind.Length or OrcStreamKind.DictionaryData or OrcStreamKind.Secondary;
 
     /// <summary>
     /// The index streams to read whole for a stripe's row groups: the row indexes (<c>ROW_INDEX</c>) of the columns in

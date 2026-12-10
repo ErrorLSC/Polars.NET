@@ -46,7 +46,7 @@ public sealed class IcebergOrcSchemaTests
             .SelectMany(static f => MetadataParser.Parse(Unzipped(File.ReadAllBytes(f))).Schemas)
             .SelectMany(static s => (IcebergSchema[])[s, RowLineage.WithColumns(s)])];
         OrcType[][] trees = [.. schemas.Select(static s => (OrcType[])[.. OrcWriteSchema.Of(IcebergOrcSchema.Annotate(IcebergArrow.Schema(Written(s)), Written(s))).Nodes
-            .Select(static n => new OrcType(n.Kind, n.Subtypes, n.FieldNames, null, (uint?)n.Precision, (uint?)n.Scale, n.Attributes))])];
+            .Select(static n => new OrcType(n.Kind, n.Subtypes, n.FieldNames, (uint?)n.Precision, (uint?)n.Scale, n.Attributes))])];
         OrcType[]? ours = trees.FirstOrDefault(t => Render(t) == expected);
         Assert.True(ours is not null, $"{relative}:\n{expected}\nnone of the table's schemas writes it; the last:\n{Render(trees[^1])}");
         // iceberg.required: the table's (as Java's own writers write it); Spark writes true for a column its rows hold no

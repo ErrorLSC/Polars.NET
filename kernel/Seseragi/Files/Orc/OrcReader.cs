@@ -3,6 +3,7 @@ using System.Runtime.ExceptionServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Network;
@@ -45,6 +46,7 @@ public sealed class OrcReader : IDisposable
     private readonly int[] _neededColumns; // the ORC columns decoded (their streams read)
     private readonly RootColumn? _root;
     private readonly long[] _starts; // per stripe, the number of its first row in the file
+    private readonly bool _fullChunks; // whether the file's writer fills every chunk of a stream but its last (OrcSeekIndex.FillsChunks)
     private OrcDecoding _decoding = new();
     private bool _disposed;
 
@@ -81,6 +83,7 @@ public sealed class OrcReader : IDisposable
                 if (_blooms) foreach (int c in _pruning.BloomColumns) _bloomed[c] = true;
             }
         }
+        _fullChunks = OrcSeekIndex.FillsChunks(file.Footer.Writer, file.Footer.SoftwareVersion);
         _starts = new long[file.StripeCount];
         for (int s = 1; s < _starts.Length; s++) _starts[s] = _starts[s - 1] + file.StripeRows(s - 1);
         var full = new Schema(fields, null);
@@ -132,18 +135,7 @@ public sealed class OrcReader : IDisposable
 
     /// <summary>Reads the batches in order (a stripe each, the empty ones left out).</summary>
     /// <exception cref="OrcFormatException">A stripe is damaged, or holds a value its Arrow type cannot hold exactly.</exception>
-    public IEnumerable<RecordBatch> ReadBatches()
-    {
-        var batches = ReadBatchesCoreAsync(useAsync: false, default).GetAsyncEnumerator();
-        try
-        {
-            while (DualMode.Sync(batches.MoveNextAsync())) yield return batches.Current;
-        }
-        finally
-        {
-            DualMode.Sync(batches.DisposeAsync());
-        }
-    }
+    public IEnumerable<RecordBatch> ReadBatches() => DualMode.Blocking(ReadBatchesCoreAsync(useAsync: false, default));
 
     /// <inheritdoc cref="ReadBatches"/>
     public IAsyncEnumerable<RecordBatch> ReadBatchesAsync(CancellationToken cancellationToken = default) => ReadBatchesCoreAsync(useAsync: true, cancellationToken);
@@ -157,7 +149,7 @@ public sealed class OrcReader : IDisposable
         {
             RecordBatch? kept = await ReadStripeAsync(s, max - delivered, useAsync, ct).ConfigureAwait(false);
             if (kept is null) continue;
-            if (kept.Length > max - delivered) kept = RowFilter.First(kept, (int)(max - delivered));
+            if (kept.Length > max - delivered) kept = ArrowBatches.Head(kept, (int)(max - delivered));
             delivered += kept.Length;
             yield return kept;
         }
@@ -302,8 +294,7 @@ public sealed class OrcReader : IDisposable
                 {
                     read = await _file.ReadPiecesAsync(index, footer, Whole(index, footer, indexes), groups, null, null, useAsync, ct, _options.FetchGap, gate, order)
                         .ConfigureAwait(false);
-                    if (OrcSeekIndex.Read(read, _neededColumns, Groups(_file.StripeRows(index)), _file.OrcSchema.Types,
-                        OrcSeekIndex.FillsChunks(_file.Footer.Writer, _file.Footer.SoftwareVersion), out _) is { } positions)
+                    if (OrcSeekIndex.Read(read, _neededColumns, Groups(_file.StripeRows(index)), _file.OrcSchema.Types, _fullChunks, out _) is { } positions)
                         read.Position(positions);
                     else read.NotSliced = true;
                     return read;
@@ -328,8 +319,7 @@ public sealed class OrcReader : IDisposable
             foreach (var (stream, _) in OrcStripe.Streams(index, _file.Footer.Stripes[index], footer, _needed.Length))
             {
                 var (column, kind, length) = (stream.Column, stream.Kind, (long)stream.Length);
-                if (length > 0 && _needed[column] && kind is OrcStreamKind.Present or OrcStreamKind.Data or OrcStreamKind.Length or OrcStreamKind.DictionaryData
-                    or OrcStreamKind.Secondary && seen.Add((column, kind)))
+                if (length > 0 && _needed[column] && OrcStripe.IsData(kind) && seen.Add((column, kind)))
                     pieces.Add((column, kind, 0, length));
             }
             return [.. pieces];
@@ -352,7 +342,7 @@ public sealed class OrcReader : IDisposable
             }
             runs[^1] = runs[^1] with { End = selected.End };
             if (runs is [{ Group: 0 }]) return null;
-            int groups = (int)((stripeRows + stride - 1) / stride);
+            int groups = Groups(stripeRows);
             for (int r = 0; r < runs.Count; r++)
             {
                 int next = (int)((runs[r].End - 1) / stride) + 1;
@@ -374,8 +364,7 @@ public sealed class OrcReader : IDisposable
             foreach (var (stream, _) in OrcStripe.Streams(index, _file.Footer.Stripes[index], footer, _needed.Length))
             {
                 var (column, kind, length) = (stream.Column, stream.Kind, (long)stream.Length);
-                if (length == 0 || !_needed[column] || kind is not (OrcStreamKind.Present or OrcStreamKind.Data or OrcStreamKind.Length
-                    or OrcStreamKind.DictionaryData or OrcStreamKind.Secondary) || !seen.Add((column, kind))) continue;
+                if (length == 0 || !_needed[column] || !OrcStripe.IsData(kind) || !seen.Add((column, kind))) continue;
                 if (!seek.Positions(column, kind))
                 {
                     pieces.Add((column, kind, 0, length));
@@ -416,7 +405,7 @@ public sealed class OrcReader : IDisposable
         if (OrcStripe.IndexPieces(index, info, footer, indexed.Length, c => indexed[c] || several && needed[c], c => bloomed[c]) is not { Length: > 0 } pieces)
             return (null, null, false);
         using OrcStripe read = await _file.ReadPiecesAsync(index, footer, pieces, null, null, null, useAsync, ct, _options.FetchGap, gate, order).ConfigureAwait(false);
-        int groups = (int)(((long)info.Rows + stride - 1) / stride);
+        int groups = Groups((long)info.Rows);
         int ruledOut;
         RowRanges? kept = _options.KeepGroups is { } keep ? Chosen(keep(index, groups), stride, (long)info.Rows, out ruledOut)
             : _pruning!.KeptGroups(read, stride, _blooms, indexed.Length, out ruledOut);
@@ -425,8 +414,7 @@ public sealed class OrcReader : IDisposable
         if (kept is { IsEmpty: true }) Interlocked.Increment(ref _stripesSkippedByGroups);
         bool asRuns = ruledOut > 0 && kept is not null && _options.SeekRowGroups;
         if (!several || kept is { IsEmpty: true } || !asRuns && !slicing) return (kept, null, false);
-        OrcSeekIndex? seek = OrcSeekIndex.Read(read, _neededColumns, groups, _file.OrcSchema.Types,
-            OrcSeekIndex.FillsChunks(_file.Footer.Writer, _file.Footer.SoftwareVersion), out _);
+        OrcSeekIndex? seek = OrcSeekIndex.Read(read, _neededColumns, groups, _file.OrcSchema.Types, _fullChunks, out _);
         if (seek is null && asRuns) Interlocked.Increment(ref _stripesNotSeekable);
         return (kept, seek, asRuns);
 
@@ -786,8 +774,7 @@ public sealed class OrcReader : IDisposable
         var bytes = new long[_needed.Length];
         foreach (OrcStreamInfo stream in stripe.Footer.Streams)
         {
-            if ((uint)stream.Column < (uint)bytes.Length && stream.Kind is OrcStreamKind.Present or OrcStreamKind.Data or OrcStreamKind.Length
-                or OrcStreamKind.DictionaryData or OrcStreamKind.Secondary)
+            if ((uint)stream.Column < (uint)bytes.Length && OrcStripe.IsData(stream.Kind))
                 bytes[stream.Column] += (long)stream.Length;
         }
         var weight = new long[_columns.Length];

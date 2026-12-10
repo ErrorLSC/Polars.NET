@@ -249,7 +249,7 @@ internal ref struct IntegerRuns
     public IntegerRuns(OrcStreamWindow window, bool v2, bool signed, Span<long> run) : this(window.Ahead(RunBytes), v2, signed, run) => _window = window;
 
     /// <summary>The bytes at hand once fewer than a run may take are: the window's from the position on (the position then 0).</summary>
-    private ReadOnlySpan<byte> AtHand(ReadOnlySpan<byte> stream, scoped ref int pos)
+    private readonly ReadOnlySpan<byte> AtHand(ReadOnlySpan<byte> stream, scoped ref int pos)
     {
         if (stream.Length - pos >= RunBytes || _window is null) return stream;
         _window.Advance(pos);

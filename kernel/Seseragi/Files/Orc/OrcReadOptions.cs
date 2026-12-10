@@ -7,8 +7,9 @@ public sealed record OrcReadOptions
 {
     /// <summary>
     /// The top-level columns to read, by name, returned in schema order (a name several columns share selects them
-    /// all); null reads every column. The streams of the other columns are not decompressed or decoded (those lying
-    /// between the columns read are read with them, in one range per stripe).
+    /// all); null reads every column. The streams of the other columns are not decompressed or decoded (nor read,
+    /// unless they lie between those read: a stripe read whole is read as one range, the pieces of a stripe read from
+    /// its row groups' positions as coalesced ranges).
     /// </summary>
     public IReadOnlyList<string>? Columns { get; init; }
 

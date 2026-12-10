@@ -92,20 +92,19 @@ internal enum OrcEncodingKind
 
 /// <summary>The postscript: the uncompressed end of the file that says how to read the rest.</summary>
 internal sealed record OrcPostScript(ulong FooterLength, OrcCompression Compression, ulong CompressionBlockSize, uint[] Version, ulong MetadataLength,
-    uint? WriterVersion, ulong StripeStatisticsLength, string? Magic);
+    uint? WriterVersion, string? Magic);
 
 /// <summary>A stripe's place in the file and its rows (<c>StripeInformation</c>).</summary>
 internal readonly record struct OrcStripeInfo(ulong Offset, ulong IndexLength, ulong DataLength, ulong FooterLength, ulong Rows);
 
 /// <summary>A type of the file's type tree (<c>Type</c>); its column id is its position in the tree (preorder).</summary>
-internal sealed record OrcType(OrcTypeKind Kind, int[] Subtypes, string[] FieldNames, uint? MaximumLength, uint? Precision, uint? Scale,
-    KeyValuePair<string, string>[] Attributes);
+internal sealed record OrcType(OrcTypeKind Kind, int[] Subtypes, string[] FieldNames, uint? Precision, uint? Scale, KeyValuePair<string, string>[] Attributes);
 
 /// <summary>A column's encryption: the key that encrypts it and the mask that hides it from readers without the key.</summary>
 internal readonly record struct OrcEncryptedColumn(int Root, string? Key, string? Mask);
 
 /// <summary>The file footer: stripes, types, user metadata and the row count.</summary>
-internal sealed record OrcFooter(ulong HeaderLength, ulong ContentLength, OrcStripeInfo[] Stripes, OrcType[] Types,
+internal sealed record OrcFooter(OrcStripeInfo[] Stripes, OrcType[] Types,
     KeyValuePair<string, byte[]>[] UserMetadata, ulong? Rows, ulong? RowIndexStride, uint? Writer, OrcEncryptedColumn[] Encrypted, int? Calendar,
     string? SoftwareVersion, OrcColumnStatistics[] Statistics);
 
@@ -191,7 +190,7 @@ internal static class OrcProto
 {
     public static OrcPostScript PostScript(ReadOnlySpan<byte> bytes) => Parse(bytes, "postscript", static bytes =>
     {
-        ulong footer = 0, block = 256 * 1024, metadata = 0, stripeStatistics = 0;
+        ulong footer = 0, block = 256 * 1024, metadata = 0;
         OrcCompression compression = OrcCompression.None;
         uint? writerVersion = null;
         string? magic = null;
@@ -207,17 +206,15 @@ internal static class OrcProto
                 case 4: Repeated(ref reader, type, version); break;
                 case 5: metadata = reader.ReadVarint(); break;
                 case 6: writerVersion = reader.ReadUInt32(); break;
-                case 7: stripeStatistics = reader.ReadVarint(); break;
                 case 8000: magic = Encoding.UTF8.GetString(reader.ReadBytes()); break;
                 default: reader.Skip(type); break;
             }
         }
-        return new OrcPostScript(footer, compression, block, [.. version], metadata, writerVersion, stripeStatistics, magic);
+        return new OrcPostScript(footer, compression, block, [.. version], metadata, writerVersion, magic);
     });
 
     public static OrcFooter Footer(ReadOnlySpan<byte> bytes) => Parse(bytes, "footer", static bytes =>
     {
-        ulong header = 0, content = 0;
         ulong? rows = null, stride = null;
         uint? writer = null;
         int? calendar = null;
@@ -232,8 +229,6 @@ internal static class OrcProto
         {
             switch (field)
             {
-                case 1: header = reader.ReadVarint(); break;
-                case 2: content = reader.ReadVarint(); break;
                 case 3: stripes.Add(Stripe(reader.ReadBytes())); break;
                 case 4: types.Add(Type(reader.ReadBytes())); break;
                 case 5: user.Add(UserMetadata(reader.ReadBytes())); break;
@@ -247,7 +242,7 @@ internal static class OrcProto
                 default: reader.Skip(type); break;
             }
         }
-        return new OrcFooter(header, content, [.. stripes], [.. types], [.. user], rows, stride, writer, encrypted, calendar, software, [.. statistics]);
+        return new OrcFooter([.. stripes], [.. types], [.. user], rows, stride, writer, encrypted, calendar, software, [.. statistics]);
     });
 
     /// <summary>The metadata section (<c>Metadata</c>): per stripe, its columns' statistics by column id.</summary>
@@ -514,7 +509,7 @@ internal static class OrcProto
         List<uint> subtypes = [];
         List<string> names = [];
         List<KeyValuePair<string, string>> attributes = [];
-        uint? maximumLength = null, precision = null, scale = null;
+        uint? precision = null, scale = null;
         var reader = new ProtobufReader(bytes);
         while (reader.TryNext(out int field, out var type))
         {
@@ -523,14 +518,13 @@ internal static class OrcProto
                 case 1: kind = (OrcTypeKind)reader.ReadUInt32(); break;
                 case 2: Repeated(ref reader, type, subtypes); break;
                 case 3: names.Add(Encoding.UTF8.GetString(reader.ReadBytes())); break;
-                case 4: maximumLength = reader.ReadUInt32(); break;
                 case 5: precision = reader.ReadUInt32(); break;
                 case 6: scale = reader.ReadUInt32(); break;
                 case 7: attributes.Add(Pair(reader.ReadBytes())); break;
                 default: reader.Skip(type); break;
             }
         }
-        return new OrcType(kind, [.. subtypes.Select(s => s > int.MaxValue ? -1 : (int)s)], [.. names], maximumLength, precision, scale, [.. attributes]);
+        return new OrcType(kind, [.. subtypes.Select(s => s > int.MaxValue ? -1 : (int)s)], [.. names], precision, scale, [.. attributes]);
     }
 
     private static KeyValuePair<string, string> Pair(ReadOnlySpan<byte> bytes)

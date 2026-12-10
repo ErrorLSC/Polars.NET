@@ -127,7 +127,7 @@ internal abstract class OrcColumn(int column, string path)
     internal IntegerRuns Runs(OrcDecoding decoding, OrcStreamKind kind, int values, bool signed, Span<long> run)
     {
         bool v2 = decoding.Stripe.Encoding(Column) is OrcEncodingKind.DirectV2 or OrcEncodingKind.DictionaryV2;
-        if (values == 0) return new(ReadOnlySpan<byte>.Empty, v2, signed, run);
+        if (values == 0) return new([], v2, signed, run);
         var runs = new IntegerRuns(decoding.Window(Column, kind), v2, signed, run);
         long skip = decoding.At(Column, kind).Skip;
         if (skip > 0)
@@ -309,7 +309,7 @@ internal sealed class OrcDecoding : IDisposable
 
     /// <summary>
     /// Scratch byte buffer <paramref name="slot"/> of <paramref name="owner"/>, at least <paramref name="length"/> long
-    /// (asked for again no longer than before, its contents kept: what a column keeps for a stripe's later runs).
+    /// (its contents are not kept between uses).
     /// </summary>
     public Span<byte> Bytes(OrcColumn owner, int slot, int length) => Scratch(_bytes, owner, slot, length);
 

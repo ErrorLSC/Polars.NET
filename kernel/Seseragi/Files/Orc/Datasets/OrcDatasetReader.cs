@@ -146,24 +146,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
     /// surfaces after the rows of the files before it.
     /// </exception>
     /// <exception cref="FileNotFoundException">A file named does not exist.</exception>
-    public IEnumerable<RecordBatch> ReadBatches()
-    {
-        IAsyncEnumerator<RecordBatch> batches = ReadCoreAsync(useAsync: false, default).GetAsyncEnumerator();
-        try
-        {
-            while (DualMode.Sync(batches.MoveNextAsync())) yield return batches.Current;
-        }
-        finally
-        {
-            DualMode.Sync(Done(batches.DisposeAsync()));
-        }
-
-        static async ValueTask<bool> Done(ValueTask disposing)
-        {
-            await disposing.ConfigureAwait(false);
-            return true;
-        }
-    }
+    public IEnumerable<RecordBatch> ReadBatches() => DualMode.Blocking(ReadCoreAsync(useAsync: false, default));
 
     /// <inheritdoc cref="ReadBatches"/>
     public IAsyncEnumerable<RecordBatch> ReadBatchesAsync(CancellationToken cancellationToken = default) => ReadCoreAsync(useAsync: true, cancellationToken);

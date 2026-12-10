@@ -186,4 +186,63 @@ public class OrcDamageTests
         byte[] file = File([new(Struct, [1], ["a"]), new(Int)], 2, [new(0, Present, Bits(true, false)), new(1, Data, Integers(true, 1))]);
         Assert.Contains("1 null rows at its root", Refused(file));
     }
+
+    /// <summary>A struct holding a column of <paramref name="lists"/> lists nested in each other, of ints; one row, a null.</summary>
+    private static byte[] Nested(int lists)
+    {
+        List<Node> types = [new(Struct, [1], ["a"])];
+        for (int c = 1; c <= lists; c++) types.Add(new(List, [c + 1]));
+        types.Add(new(Int));
+        return File([.. types], 1, [new(1, Present, Bits(false))]);
+    }
+
+    [Fact]
+    public void Types_nested_deeper_than_200_levels_are_refused_before_they_exhaust_the_stack()
+    {
+        // The int 200 levels below the root reads; 201 levels, and 50,000 (which overflowed the stack), are refused.
+        RecordBatch batch = Assert.Single(Read(Nested(199)));
+        Assert.Equal(1, batch.Column(0).NullCount);
+        batch.Dispose();
+        foreach (int lists in (int[])[200, 50_000])
+        {
+            string message = Assert.Throws<OrcFormatException>(() => OrcFile.Open(Nested(lists).AsMemory())).Message;
+            Assert.Contains("more than 200 levels below the root", message);
+        }
+    }
+
+    [Fact]
+    public async Task Stripe_statistics_that_do_not_decompress_are_no_statistics()
+    {
+        // A ZLIB file of 4 stripes (x 0..3999), the first chunk header of its metadata giving a length past the section.
+        var schema = new Schema([new Field("x", Int64Type.Default, nullable: true)], null);
+        var stream = new MemoryStream();
+        using (OrcWriter writer = OrcWriter.Create(stream, schema, new OrcWriteOptions { Compression = OrcCompression.Zlib, LeaveOpen = true }))
+        {
+            for (int s = 0; s < 4; s++)
+            {
+                using var batch = new RecordBatch(schema, [new Int64Array.Builder().AppendRange(Enumerable.Range(s * 1000, 1000).Select(i => (long)i)).Build()], 1000);
+                writer.Write(batch);
+                writer.FlushStripe();
+            }
+            writer.Complete();
+        }
+        byte[] bytes = stream.ToArray();
+        using (OrcFile intact = OrcFile.Open(bytes))
+        {
+            Assert.Equal(4, (await intact.ReadStripeStatisticsAsync(false, default)).Length);
+            long start = bytes.Length - 1 - bytes[^1] - (long)intact.PostScript.FooterLength - (long)intact.PostScript.MetadataLength;
+            int damaged = 0x3FFFFF << 1 | (bytes[start] & 1);
+            (bytes[start], bytes[start + 1], bytes[start + 2]) = ((byte)damaged, (byte)(damaged >> 8), (byte)(damaged >> 16));
+        }
+        using OrcFile file = OrcFile.Open(bytes);
+        Assert.Empty(await file.ReadStripeStatisticsAsync(true, default));
+        // A filtered read reads every stripe, as ORC Java's reader does (it never reads the metadata).
+        var filter = Kaminari.Samidare.IR.ScalarExpr.NewBinary(Kaminari.Samidare.IR.BinaryOp.Gt, Kaminari.Samidare.IR.ScalarExpr.NewColumn("x"),
+            Kaminari.Samidare.IR.ScalarExpr.NewLiteral(Kaminari.Samidare.IR.LiteralValue.NewInt64(2500)));
+        using OrcReader reader = file.OpenReader(new OrcReadOptions { Filter = filter, FilterRows = true });
+        List<RecordBatch> batches = [.. reader.ReadBatches()];
+        Assert.Equal(1499, batches.Sum(b => b.Length));
+        Assert.Equal(0, reader.StripesPruned);
+        foreach (RecordBatch batch in batches) batch.Dispose();
+    }
 }

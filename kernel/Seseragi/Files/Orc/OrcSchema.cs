@@ -21,6 +21,12 @@ internal sealed class OrcSchema
     /// <summary>The name of the column of a file whose root type is not a struct.</summary>
     internal const string ValueColumn = "value";
 
+    /// <summary>
+    /// The most levels a type lies below the root (the root at 0): the tree is walked recursively, and a deeper one (a
+    /// damaged file, or one made to exhaust the stack) is refused, as Parquet's schema is past 200 levels.
+    /// </summary>
+    internal const int MaxDepth = 200;
+
     private OrcSchema(Schema schema, int[] columns, OrcType[] types)
     {
         Schema = schema;
@@ -58,10 +64,14 @@ internal sealed class OrcSchema
         return new OrcSchema(new Schema(fields, null), root.Subtypes, types);
     }
 
-    /// <summary>Every subtype points to a later column and every column has exactly one parent (a preorder tree).</summary>
+    /// <summary>
+    /// Every subtype points to a later column and every column has exactly one parent (a preorder tree), at most
+    /// <see cref="MaxDepth"/> levels below the root.
+    /// </summary>
     private static void Check(OrcType[] types)
     {
         bool[] seen = new bool[types.Length];
+        int[] depths = new int[types.Length];
         for (int column = 0; column < types.Length; column++)
         {
             OrcType type = types[column];
@@ -82,6 +92,9 @@ internal sealed class OrcSchema
                 if (child <= column || child >= types.Length || seen[child])
                     throw new OrcFormatException($"ORC column {column} ({type.Kind}) has a subtype {child} that is not a column of its own after it.");
                 seen[child] = true;
+                // (a child comes after its parent: the parent's depth is known)
+                if ((depths[child] = depths[column] + 1) > MaxDepth)
+                    throw new OrcFormatException($"ORC column {child} lies more than {MaxDepth} levels below the root of the file's types, more than this reader reads: the file is damaged.");
             }
         }
     }

@@ -145,8 +145,8 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// The statistics of each stripe's columns (the metadata section), per stripe, by column id; empty when the writer
-    /// wrote none, or when they do not parse (as ORC Java takes them: the data may still read; nothing is known of the
-    /// stripes). Read when first asked for, then kept. A writer may have written them for fewer stripes or columns than
+    /// wrote none, or when they do not decompress or parse (as ORC Java's reader takes them: the data may still read;
+    /// nothing is known of the stripes). Read when first asked for, then kept. A writer may have written them for fewer stripes or columns than
     /// the file holds: a reader that uses them checks.
     /// </summary>
     internal async ValueTask<OrcColumnStatistics[][]> ReadStripeStatisticsAsync(bool useAsync, CancellationToken ct)
@@ -159,14 +159,14 @@ public sealed class OrcFile : IDisposable, IAsyncDisposable
             using var bytes = new NativeByteBuffer(0, pooled: true);
             await ReadAsync(Source, _metadataStart, bytes, length, useAsync, ct).ConfigureAwait(false);
             using var decompressed = new NativeByteBuffer(0, pooled: true);
-            ReadOnlySpan<byte> metadata = OrcCodec.Decompress(PostScript.Compression, CompressionBlockSize, bytes.Span[..length], decompressed, "metadata");
             try
             {
-                read = OrcProto.StripeStatistics(metadata);
+                read = OrcProto.StripeStatistics(OrcCodec.Decompress(PostScript.Compression, CompressionBlockSize, bytes.Span[..length], decompressed, "metadata"));
             }
             catch (OrcFormatException)
             {
-                // Messages that do not parse: no statistics (ORC Java's reading), not a file that cannot be read.
+                // Chunks that do not decompress, messages that do not parse: no statistics (ORC Java's row reader never
+                // reads them), not a file that cannot be read.
             }
         }
         return Interlocked.CompareExchange(ref _stripeStatistics, read, null) ?? read;
