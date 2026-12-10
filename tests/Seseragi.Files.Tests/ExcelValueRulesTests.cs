@@ -76,6 +76,10 @@ public class ExcelValueRulesTests
         foreach (string text in (string[])["01/02/2024 03:04", "Jan 2 2024", "13:00", "1:2:3"])
             Assert.Contains("not an ISO 8601 datetime", RefusedText(text, naive).Message);
         Assert.Contains("does not exist in time zone", RefusedText("2024-03-10T02:30:00", new TimestampType(TimeUnit.Second, "America/New_York")).Message);
+        // Nanoseconds end in 2262: later dates are refused, not wrapped around.
+        var nanos = new TimestampType(TimeUnit.Nanosecond, (string?)null);
+        Assert.Contains("outside what its timestamp[ns] column holds", RefusedText("2300-01-01T00:00:00", nanos).Message);
+        Assert.Contains("finer than its timestamp[s] column holds", RefusedText("2024-01-02T03:04:05.5", new TimestampType(TimeUnit.Second, (string?)null)).Message);
     }
 
     [Fact]

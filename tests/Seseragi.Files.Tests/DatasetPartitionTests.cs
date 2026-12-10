@@ -91,6 +91,8 @@ public sealed class DatasetPartitionTests : IDisposable
             (Timestamps(TimeUnit.Nanosecond, null, at * 1_000_000_000 + 6000), ["2024-01-02 03:04:05.000006000"]),
             (Timestamps(TimeUnit.Microsecond, "UTC", at * 1_000_000), ["2024-01-02 03:04:05.000000+00:00"]),
             (Timestamps(TimeUnit.Microsecond, "Asia/Tokyo", (at - 9 * 3600) * 1_000_000), ["2024-01-02 03:04:05.000000+09:00"]),
+            // Local mean time (+09:18:59) in whole minutes, the time and its suffix alike: the text names the instant.
+            (Timestamps(TimeUnit.Second, "Asia/Tokyo", -2_840_140_800), ["1880-01-01 09:18:00+09:18"]),
             (new Time64Array.Builder(new Time64Type(TimeUnit.Microsecond)).Append(0).Append(11045_000_000).Append(11045_123_456).Build(),
                 ["00:00:00", "03:04:05", "03:04:05.123456"]),
             (new Decimal128Array.Builder(new Decimal128Type(10, 2)).Append(1.50m).Append(-0.05m).Append(0.00m).Build(), ["1.50", "-0.05", "0.00"]),

@@ -202,7 +202,8 @@ internal static class HivePaths
         if (!string.IsNullOrEmpty(type.Timezone))
         {
             var zone = TimeZoneOffsets.For(type.Timezone) ?? throw new ArgumentException($"Unknown time zone '{type.Timezone}'.");
-            TimeSpan offset = TimeSpan.FromSeconds(zone.OffsetAt(seconds));
+            // Whole minutes, as the suffix shows it (a local mean time's seconds would move the instant the text names).
+            TimeSpan offset = TimeSpan.FromMinutes(zone.OffsetAt(seconds) / 60);
             local = utc + offset;
             suffix = (offset < TimeSpan.Zero ? "-" : "+") + offset.Duration().ToString(@"hh\:mm", CultureInfo.InvariantCulture);
         }
