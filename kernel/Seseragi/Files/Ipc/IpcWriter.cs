@@ -23,14 +23,15 @@ namespace Kaminari.Seseragi.Files.Ipc;
 /// </summary>
 public sealed class IpcWriter : IDisposable, IAsyncDisposable
 {
-    private static ReadOnlySpan<byte> EndOfStream => [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
+    private static readonly byte[] EndOfStream = [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
+    private static readonly byte[] FileStart = [.. "ARROW1\0\0"u8];
 
     private readonly Stream _stream;
     private readonly IpcWriteOptions _options;
     private readonly IpcMessageEncoder _encoder;
     private readonly List<IpcBlock> _dictionaryBlocks = [];
     private readonly List<IpcBlock> _batchBlocks = [];
-    private readonly byte[] _prefix = new byte[8]; // a compressed buffer's length, written before it
+    private readonly byte[] _prefix = new byte[10]; // a compressed buffer's length written before it; the file's tail
     private long _position;  // bytes written to the stream
     private long _planned;   // where the messages handed over so far end (ahead of _position while one is written behind)
     private Task? _pending;  // the messages of the last batch being written behind (with compression)
@@ -118,11 +119,21 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
         WriteAll(writer, batches);
     }
 
-    /// <summary>Writes all batches to a file and completes it.</summary>
+    /// <summary>Writes all batches to a file and completes it. If writing fails, the partial file is deleted.</summary>
     public static void Write(string path, Schema schema, IEnumerable<RecordBatch> batches, IpcWriteOptions? options = null)
     {
-        using IpcWriter writer = Create(path, schema, options);
-        WriteAll(writer, batches);
+        IpcWriter writer = Create(path, schema, options);
+        try
+        {
+            WriteAll(writer, batches);
+        }
+        catch
+        {
+            writer.Dispose();
+            File.Delete(path);
+            throw;
+        }
+        writer.Dispose();
     }
 
     /// <summary>
@@ -258,8 +269,18 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
     public static async Task WriteAsync(string path, Schema schema, IAsyncEnumerable<RecordBatch> batches, IpcWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        await using IpcWriter writer = Create(path, schema, options);
-        await WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
+        IpcWriter writer = Create(path, schema, options);
+        try
+        {
+            await WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await writer.DisposeAsync().ConfigureAwait(false);
+            File.Delete(path);
+            throw;
+        }
+        await writer.DisposeAsync().ConfigureAwait(false);
     }
 
     private static async Task WriteAllAsync(IpcWriter writer, IAsyncEnumerable<RecordBatch> batches, CancellationToken ct)
@@ -800,7 +821,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
             if (piece.Prefixed)
             {
                 BinaryPrimitives.WriteInt64LittleEndian(_prefix, piece.Prefix);
-                await WriteBytesAsync(_prefix, useAsync, CancellationToken.None).ConfigureAwait(false);
+                await WriteBytesAsync(_prefix.AsMemory(0, 8), useAsync, CancellationToken.None).ConfigureAwait(false);
             }
             if (buffer.Pieces is not { } pieces) await WriteNativeAsync(piece.Pointer, piece.Length, useAsync, CancellationToken.None).ConfigureAwait(false);
             else
@@ -909,7 +930,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
         _started = true;
         try
         {
-            if (_options.Format == IpcFormat.File) await WriteBytesAsync("ARROW1\0\0"u8.ToArray(), useAsync, ct).ConfigureAwait(false);
+            if (_options.Format == IpcFormat.File) await WriteBytesAsync(FileStart, useAsync, ct).ConfigureAwait(false);
             using IpcOutgoingMessage schema = _encoder.SchemaMessage(_position, null);
             await WriteMessageAsync(schema, useAsync, ct).ConfigureAwait(false);
             _planned = _position;
@@ -935,7 +956,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
             if (piece.Prefixed)
             {
                 BinaryPrimitives.WriteInt64LittleEndian(_prefix, piece.Prefix);
-                await WriteBytesAsync(_prefix, useAsync, ct).ConfigureAwait(false);
+                await WriteBytesAsync(_prefix.AsMemory(0, 8), useAsync, ct).ConfigureAwait(false);
             }
             await WriteNativeAsync(piece.Pointer, piece.Length, useAsync, ct).ConfigureAwait(false);
             at = place.Offset + place.Length;
@@ -984,15 +1005,14 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
             await StartAsync(useAsync, ct).ConfigureAwait(false);
             await WaitBehindAsync(useAsync).ConfigureAwait(false);
             await WaitChainAsync(useAsync).ConfigureAwait(false);
-            await WriteBytesAsync(EndOfStream.ToArray(), useAsync, ct).ConfigureAwait(false);
+            await WriteBytesAsync(EndOfStream, useAsync, ct).ConfigureAwait(false);
             if (_options.Format == IpcFormat.File)
             {
                 byte[] footer = IpcMetadataWriter.Footer(_encoder.Schema, _dictionaryBlocks, _batchBlocks, _options.FileMetadata?.ToList());
                 await WriteBytesAsync(footer, useAsync, ct).ConfigureAwait(false);
-                byte[] tail = new byte[10];
-                BinaryPrimitives.WriteInt32LittleEndian(tail, footer.Length);
-                "ARROW1"u8.CopyTo(tail.AsSpan(4));
-                await WriteBytesAsync(tail, useAsync, ct).ConfigureAwait(false);
+                BinaryPrimitives.WriteInt32LittleEndian(_prefix, footer.Length); // the tail: the footer's length and the magic
+                "ARROW1"u8.CopyTo(_prefix.AsSpan(4));
+                await WriteBytesAsync(_prefix.AsMemory(0, 10), useAsync, ct).ConfigureAwait(false);
             }
             if (useAsync) await _stream.FlushAsync(ct).ConfigureAwait(false);
             else _stream.Flush();

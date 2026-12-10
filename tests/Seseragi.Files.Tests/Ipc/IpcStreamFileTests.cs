@@ -259,7 +259,9 @@ public sealed class IpcStreamFileTests
             {
                 using IpcStreamScan scan = await IpcStreamScan.OpenAsync(source, map, null, useAsync, default);
                 await scan.CountAsync(useAsync, default);
-                return Convert.ToHexString(scan.Write());
+                string kept = "";
+                scan.Write(bytes => kept = Convert.ToHexString(bytes));
+                return kept;
             }
             catch (IpcFormatException e)
             {
@@ -269,6 +271,32 @@ public sealed class IpcStreamFileTests
     }
 
     // 400 batches of 500 rows (about 3 MB: many 64 KiB and 1 MiB stretches), the dictionary replaced every 50.
+    /// <summary>A whole scan kept as bytes reads back; kept bytes whose counts do not fit them are refused, not trusted.</summary>
+    [Fact]
+    public async Task AKeptScan_ReadsBack_AndDamagedCountsAreRefused()
+    {
+        byte[] stream = Generated();
+        byte[] kept = [];
+        using (IpcStreamScan scan = await IpcStreamScan.OpenAsync(new MemoryRandomAccess(stream), map: false, null, useAsync: false, default))
+        {
+            Assert.Equal(400, await scan.CountAsync(false, default));
+            scan.Write(bytes => kept = bytes.ToArray());
+        }
+        using (IpcStreamScan read = IpcStreamScan.Read(kept))
+        {
+            Assert.Equal((400, true), read.Progress);
+            Assert.Equal(399L * 500, read.BatchAt(399).RowsBefore);
+        }
+        int counts = 6 + 4 + BitConverter.ToInt32(kept, 6); // the marker, the schema's length and bytes, then the counts
+        foreach ((int at, int value) in new[] { (0, -1), (4, -1), (4, int.MaxValue), (4, 401), (0, 1) })
+        {
+            byte[] damaged = (byte[])kept.Clone();
+            BitConverter.TryWriteBytes(damaged.AsSpan(counts + at), value);
+            Assert.Throws<IpcFormatException>(() => IpcStreamScan.Read(damaged));
+        }
+        Assert.Throws<IpcFormatException>(() => IpcStreamScan.Read([.. kept, 0]));
+    }
+
     private static byte[] Generated()
     {
         var type = new DictionaryType(Int32Type.Default, StringType.Default, false);

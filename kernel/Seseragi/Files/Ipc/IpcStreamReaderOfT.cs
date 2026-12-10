@@ -17,13 +17,12 @@ namespace Kaminari.Seseragi.Files.Ipc;
 /// </summary>
 public sealed class IpcStreamReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
-    private readonly IpcStreamReader _reader;
     private readonly TypedRows<T> _rows;
     private bool _read;
 
     private IpcStreamReader(IpcStreamReader reader, TypedPlan<T> plan, int parallelism)
     {
-        _reader = reader;
+        Inner = reader;
         FiltersExactly = plan.Exact ?? reader.FiltersExactly;
         _rows = new TypedRows<T>(reader.ReadBatches, reader.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, parallelism);
     }
@@ -49,10 +48,8 @@ public sealed class IpcStreamReader<[DynamicallyAccessedMembers(DynamicallyAcces
         TypedPlan<T>? plan = null;
         IpcStreamReader reader = await IpcStreamReader.OpenCoreAsync(stream, schema =>
         {
-            plan = TypedRows.Plan(where, [.. schema.FieldsList.Select(f => f.Name)], _ => schema,
-                new TypedRequest(options.Columns, false, options.Filter, options.MaxRows, "Arrow IPC"), "stream");
-            IpcReadOptions chosen = options with { Columns = plan.Columns, MaxRows = plan.MaxRows };
-            return plan.FilterRows ? chosen with { Filter = plan.Filter, FilterRows = true } : chosen;
+            plan = TypedRows.Plan(where, [.. schema.FieldsList.Select(f => f.Name)], _ => schema, options.TypedRequest, "stream");
+            return options.Typed(plan, plan.Columns);
         }, leaveOpen, useAsync, ct).ConfigureAwait(false);
         return new IpcStreamReader<T>(reader, plan!, options.MaxDegreeOfParallelism);
     }
@@ -64,10 +61,10 @@ public sealed class IpcStreamReader<[DynamicallyAccessedMembers(DynamicallyAcces
     public bool FiltersExactly { get; }
 
     /// <summary>The batches' schema: the columns read for the members of <typeparamref name="T"/>.</summary>
-    public Schema Schema => _reader.Schema;
+    public Schema Schema => Inner.Schema;
 
     /// <summary>The reader of the batches (tests).</summary>
-    internal IpcStreamReader Inner => _reader;
+    internal IpcStreamReader Inner { get; }
 
     /// <summary>
     /// Reads the rows, batch by batch (each batch's memory freed once its rows are made, or, when they point into it — Variant and Wkb members — once the consumer is past them: such a value is read before the reader moves on, or kept with Copy(); ReadList keeps them all), in the stream's order.
@@ -93,8 +90,8 @@ public sealed class IpcStreamReader<[DynamicallyAccessedMembers(DynamicallyAcces
     }
 
     /// <summary>Disposes the reader (and, unless it was left open, the stream).</summary>
-    public void Dispose() => _reader.Dispose();
+    public void Dispose() => Inner.Dispose();
 
     /// <inheritdoc cref="Dispose"/>
-    public ValueTask DisposeAsync() => _reader.DisposeAsync();
+    public ValueTask DisposeAsync() => Inner.DisposeAsync();
 }

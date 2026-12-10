@@ -151,6 +151,31 @@ public class IpcWriterTests
         }
     }
 
+    /// <summary>A one-call write to a path that fails leaves no file behind, as the typed one-call writes do.</summary>
+    [Fact]
+    public async Task AOneCallWriteToAPathThatFails_LeavesNoFile()
+    {
+        var schema = new Schema([new Field("n", Int64Type.Default, false)], null);
+        string path = Path.Combine(Path.GetTempPath(), $"ipc-failed-{Guid.NewGuid():N}.arrow");
+        Assert.Throws<InvalidOperationException>(() => IpcWriter.Write(path, schema, Batches()));
+        Assert.False(File.Exists(path));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => IpcWriter.WriteAsync(path, schema, BatchesAsync()));
+        Assert.False(File.Exists(path));
+
+        IEnumerable<RecordBatch> Batches()
+        {
+            yield return new RecordBatch(schema, [new Int64Array.Builder().Append(1).Build()], 1);
+            throw new InvalidOperationException("the source failed");
+        }
+
+        async IAsyncEnumerable<RecordBatch> BatchesAsync()
+        {
+            await Task.Yield();
+            yield return new RecordBatch(schema, [new Int64Array.Builder().Append(1).Build()], 1);
+            throw new InvalidOperationException("the source failed");
+        }
+    }
+
     internal static (Schema Schema, List<List<string>[]> Batches) ReadBytes(byte[] bytes, IpcFormat format)
     {
         string path = Path.Combine(Path.GetTempPath(), $"ipc-{Guid.NewGuid():N}.{(format == IpcFormat.File ? "arrow" : "arrows")}");

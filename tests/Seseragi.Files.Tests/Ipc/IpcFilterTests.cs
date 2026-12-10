@@ -248,6 +248,25 @@ public class IpcFilterTests
         using IpcReader hint = file.OpenReader(new IpcReadOptions { Columns = [ree], Filter = always }); // without FilterRows: fine
     }
 
+    /// <summary>A filter that only columns read whole reach evaluates nothing: every row delivered, not exactly filtered.</summary>
+    [Fact]
+    public void AFilterOnlyColumnsReadWholeReach_KeepsEveryRow()
+    {
+        using IpcFile file = IpcFile.Open(Path("pyarrow/ree.arrow"));
+        string ree = file.Schema.FieldsList.First(f => f.DataType is RunEndEncodedType).Name;
+        long all = 0;
+        using (IpcReader plain = file.OpenReader())
+        {
+            foreach (RecordBatch batch in plain.ReadBatches()) using (batch) all += batch.Length;
+        }
+        using IpcReader reader = file.OpenReader(new IpcReadOptions { Filter = ScalarExpr.NewUnary(UnaryOp.IsNotNull, Col(ree)), FilterRows = true });
+        Assert.False(reader.FiltersExactly);
+        long rows = 0;
+        foreach (RecordBatch batch in reader.ReadBatches()) using (batch) rows += batch.Length;
+        Assert.True(all > 0);
+        Assert.Equal(all, rows);
+    }
+
     /// <summary>Filtered batches hold memory of their own: they outlive the reader and the file, mapped or not (strings, dictionaries).</summary>
     [Theory]
     [InlineData(IpcMemoryMap.On, "pyarrow/strings.arrow", "utf8")]

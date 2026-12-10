@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Seseragi.Files.IO;
 
@@ -87,7 +88,7 @@ public sealed class IpcWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMem
 
     /// <summary>Adds rows (an array or a <see cref="List{T}"/> is read as a span).</summary>
     /// <inheritdoc cref="WriteRow"/>
-    public void WriteRows(IEnumerable<T> rows) => _rows.WriteRowsAsync(rows, false, default).AsTask().GetAwaiter().GetResult();
+    public void WriteRows(IEnumerable<T> rows) => DualMode.Sync(_rows.WriteRowsAsync(rows, false, default));
 
     /// <inheritdoc cref="WriteRows"/>
     public ValueTask WriteRowsAsync(IEnumerable<T> rows, CancellationToken cancellationToken = default) => _rows.WriteRowsAsync(rows, true, cancellationToken);
@@ -96,7 +97,7 @@ public sealed class IpcWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMem
     public ValueTask WriteRowsAsync(IAsyncEnumerable<T> rows, CancellationToken cancellationToken = default) => _rows.WriteRowsAsync(rows, cancellationToken);
 
     /// <summary>Writes the open batch now, ending a record batch with the rows written so far.</summary>
-    public void Flush() => _rows.FlushAsync(false, default).AsTask().GetAwaiter().GetResult();
+    public void Flush() => DualMode.Sync(_rows.FlushAsync(false, default));
 
     /// <inheritdoc cref="Flush"/>
     public ValueTask FlushAsync(CancellationToken cancellationToken = default) => _rows.FlushAsync(true, cancellationToken);
@@ -104,7 +105,7 @@ public sealed class IpcWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMem
     /// <summary>Writes the rows not written yet and what the format still needs (end-of-stream marker, footer), and flushes the stream.</summary>
     public void Complete()
     {
-        _rows.FlushAsync(false, default).AsTask().GetAwaiter().GetResult();
+        DualMode.Sync(_rows.FlushAsync(false, default));
         _writer.Complete();
     }
 
@@ -128,7 +129,7 @@ public sealed class IpcWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMem
         _disposed = true;
         try
         {
-            if (_writer.IsWritable) _rows.FlushAsync(false, default).AsTask().GetAwaiter().GetResult();
+            if (_writer.IsWritable) DualMode.Sync(_rows.FlushAsync(false, default));
         }
         finally
         {

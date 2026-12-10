@@ -79,14 +79,14 @@ public class IpcApiTests
             using IpcFile file = IpcFile.Open(Path(name));
             var source = (Kaminari.Seseragi.Files.IO.RandomAccessSource)file.Source;
             int before = source.Reads;
-            using IpcReader reader = file.OpenReader(new IpcReadOptions { MemoryMap = map, MaxDegreeOfParallelism = threads, RowIndexColumn = "i", RowIndexOffset = 5 });
+            using IpcReader reader = file.OpenReader(new IpcReadOptions { MemoryMap = map, MaxDegreeOfParallelism = threads, RowIndexColumn = "i" });
             List<string> rows = [];
             foreach (RecordBatch batch in reader.ReadBatches())
             {
                 using (batch) rows.AddRange(Enumerable.Range(0, batch.Length).Select(r => string.Join("|", Enumerable.Range(0, batch.ColumnCount).Select(c => CanonicalRender.Value(batch.Column(c), r)))));
             }
             // A batch read at random: its row index counts the rows before it (a file's from their messages).
-            using IpcReader again = file.OpenReader(new IpcReadOptions { MemoryMap = map, RowIndexColumn = "i", RowIndexOffset = 5 });
+            using IpcReader again = file.OpenReader(new IpcReadOptions { MemoryMap = map, RowIndexColumn = "i" });
             List<string> tail;
             using (RecordBatch last = again.ReadBatch(file.BatchCount - 1))
                 tail = [.. Enumerable.Range(0, last.Length).Select(r => string.Join("|", Enumerable.Range(0, last.ColumnCount).Select(c => CanonicalRender.Value(last.Column(c), r))))];
@@ -101,7 +101,7 @@ public class IpcApiTests
         static List<string> Expected(string name, int threads)
         {
             using IpcFile file = IpcFile.Open(File.OpenRead(Path(name)));
-            using IpcReader reader = file.OpenReader(new IpcReadOptions { MaxDegreeOfParallelism = threads, RowIndexColumn = "i", RowIndexOffset = 5 });
+            using IpcReader reader = file.OpenReader(new IpcReadOptions { MaxDegreeOfParallelism = threads, RowIndexColumn = "i" });
             List<string> rows = [];
             foreach (RecordBatch batch in reader.ReadBatches())
             {
@@ -201,6 +201,11 @@ public class IpcApiTests
         Assert.Contains("Feather v1", Assert.Throws<IpcFormatException>(() => IpcFile.Open(Path("pyarrow/feather_v1.feather"))).Message);
         Assert.Contains("Feather v1", Assert.Throws<IpcFormatException>(() => IpcStreamReader.Open(File.OpenRead(Path("pyarrow/feather_v1.feather")))).Message);
         Assert.Contains("not an Arrow IPC file", Assert.Throws<IpcFormatException>(() => IpcFile.Open(new byte[100])).Message);
+        // Data whose first bytes read as a small length looks like a stream from before Arrow 0.15, and is refused as such.
+        byte[] junk = [16, 0, 0, 0, .. new byte[40]];
+        string refused = Assert.Throws<IpcFormatException>(() => IpcFile.Open(junk)).Message;
+        Assert.Contains("is not Arrow IPC data", refused);
+        Assert.Contains("before Arrow 0.15", refused);
         Assert.Contains("is empty", Assert.Throws<IpcFormatException>(() => IpcStreamReader.Open(new MemoryStream())).Message);
     }
 

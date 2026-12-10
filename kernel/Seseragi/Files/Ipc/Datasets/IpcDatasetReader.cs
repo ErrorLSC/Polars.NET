@@ -99,18 +99,7 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable
     /// after the rows of the files before it.
     /// </exception>
     /// <exception cref="FileNotFoundException">A file named does not exist.</exception>
-    public IEnumerable<RecordBatch> ReadBatches()
-    {
-        IAsyncEnumerator<RecordBatch> batches = ReadCoreAsync(useAsync: false, default).GetAsyncEnumerator();
-        try
-        {
-            while (DualMode.Sync(batches.MoveNextAsync())) yield return batches.Current;
-        }
-        finally
-        {
-            DualMode.Sync(batches.DisposeAsync());
-        }
-    }
+    public IEnumerable<RecordBatch> ReadBatches() => DualMode.Blocking(ReadCoreAsync(useAsync: false, default));
 
     /// <inheritdoc cref="ReadBatches"/>
     public IAsyncEnumerable<RecordBatch> ReadBatchesAsync(CancellationToken cancellationToken = default) => ReadCoreAsync(useAsync: true, cancellationToken);
@@ -274,7 +263,6 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable
                 Filter = filter,
                 MaxRows = null,
                 RowIndexColumn = _shape.NumbersColumn,
-                RowIndexOffset = 0,
             });
         }
         catch (IpcFormatException e)
@@ -336,17 +324,9 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable
         }
         FilePlan plan = output.Plan!;
         RecordBatch batch = plan.Reader.Deliver(raw, ref next);
-        if (batch.Length == 0 && plan.Reader.Filters)
-        {
-            batch.Dispose();
-            return null;
-        }
-        if (left is long wanted && wanted < batch.Length && !plan.FilterAfter)
-        {
-            // Cut over the same memory (the slices own it from now on, as DatasetShape.Cut's do).
-            int rows = (int)wanted;
-            batch = new RecordBatch(batch.Schema, [.. batch.Arrays.Select(a => ArrowArrayFactory.Slice(a, 0, rows))], rows);
-        }
+        if (plan.Reader.PassOver(batch)) return null;
+        // Cut over the same memory (the slices own it from now on, as DatasetShape.Cut's do).
+        if (left is long wanted && !plan.FilterAfter) batch = ArrowBatches.Head(batch, (int)Math.Min(wanted, batch.Length));
         return _shape.Convert(batch, plan.Converted, plan.FilterAfter, output.File) is { } converted
             ? _shape.Number(converted, -fileStart, 0, plan.FilterAfter)
             : null;
@@ -380,11 +360,7 @@ public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable
         if (_numbered) return new Output(plan, file, decoded, null, 0, unit);
         long unused = 0;
         RecordBatch batch = plan.Reader.Deliver(decoded, ref unused);
-        if (batch.Length == 0 && plan.Reader.Filters)
-        {
-            batch.Dispose();
-            return new Output(plan, file, null, null, 0, unit);
-        }
+        if (plan.Reader.PassOver(batch)) return new Output(plan, file, null, null, 0, unit);
         try
         {
             return new Output(plan, file, null, _shape.Convert(batch, plan.Converted, plan.FilterAfter, file), 0, unit);

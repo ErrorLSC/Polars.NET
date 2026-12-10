@@ -457,6 +457,35 @@ public class IpcDecoderTests
 }
 
 /// <summary>The decisions on edge cases of the format, on data made by hand: late dictionaries, V4 unions, replacements in files, sizes, alignment, projection.</summary>
+/// <summary>Footer blocks that point at the wrong kind of message.</summary>
+public class IpcFooterBlockTests
+{
+    /// <summary>A footer whose dictionary block points at a record batch is refused by name, not dereferenced.</summary>
+    [Fact]
+    public void ADictionaryBlockHoldingARecordBatch_IsRefused()
+    {
+        var type = new DictionaryType(Int32Type.Default, StringType.Default, false);
+        var schema = new Schema([new Field("d", type, true)], null);
+        using var memory = new MemoryStream();
+        using (IpcWriter writer = IpcWriter.Create(memory, schema, new IpcWriteOptions { LeaveOpen = true }))
+        {
+            var entries = new StringArray.Builder().Append("a").Append("b").Build();
+            using var batch = new RecordBatch(schema, [new DictionaryArray(type, new Int32Array.Builder().Append(0).Append(1).Build(), entries)], 2);
+            writer.Write(batch);
+        }
+        byte[] file = memory.ToArray();
+        int footerLength = BitConverter.ToInt32(file, file.Length - 10);
+        Kaminari.Sazanami.Arrow.Ipc.IpcBlock[] batches;
+        using (IpcFile open = IpcFile.Open(file.AsMemory())) batches = open.Footer.RecordBatches;
+        byte[] footer = Kaminari.Sazanami.Arrow.Ipc.IpcMetadataWriter.Footer(Kaminari.Sazanami.Arrow.Ipc.IpcMetadataWriter.Schema(schema), [batches[0]], batches, null);
+        byte[] damaged = [.. file[..(file.Length - 10 - footerLength)], .. footer, .. BitConverter.GetBytes(footer.Length), .. "ARROW1"u8];
+        using IpcFile wrong = IpcFile.Open(damaged.AsMemory());
+        using IpcReader reader = wrong.OpenReader();
+        var e = Assert.Throws<IpcFormatException>(() => reader.ReadBatch(0));
+        Assert.Contains("of the dictionaries holds a RecordBatch message", e.Message);
+    }
+}
+
 public class IpcEdgeCaseTests
 {
     /// <summary>The messages of a stream: each prefix, metadata and body as one piece.</summary>
@@ -519,11 +548,11 @@ public class IpcEdgeCaseTests
             var message = Kaminari.Sazanami.Arrow.Ipc.IpcMetadata.ParseMessage(piece.AsSpan(8, length));
             if (message.Kind != Kaminari.Sazanami.Arrow.Ipc.IpcMessageKind.DictionaryBatch) continue;
             var body = Body(piece[(8 + length)..]);
-            if (applied++ == 0) Kaminari.Seseragi.Files.Ipc.IpcIO.Dictionary(schema, message, body, dictionaries, message.Version, false, replacements: false);
+            if (applied++ == 0) Kaminari.Seseragi.Files.Ipc.IpcIO.Dictionary(schema, message, body, dictionaries, false, replacements: false);
             else
             {
                 Assert.Contains("the file format does not allow", Assert.Throws<IpcFormatException>(() =>
-                    Kaminari.Seseragi.Files.Ipc.IpcIO.Dictionary(schema, message, body, dictionaries, message.Version, false, replacements: false)).Message);
+                    Kaminari.Seseragi.Files.Ipc.IpcIO.Dictionary(schema, message, body, dictionaries, false, replacements: false)).Message);
                 break;
             }
         }

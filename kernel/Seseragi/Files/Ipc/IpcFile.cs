@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.Ipc;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Sazanami.Concurrency;
 
@@ -34,6 +35,7 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
         Source = source;
         _owned = owned;
         Footer = footer;
+        ReadSchema = footer.Schema;
     }
 
     private IpcFile(IRandomAccess source, IDisposable? owned, IpcStreamScan stream) : this(source, owned, stream.Footer) => Stream = stream;
@@ -63,16 +65,14 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
     /// <summary>The schema (with the schema's custom metadata in <see cref="Schema.Metadata"/>).</summary>
     public Schema Schema => Footer.Schema.Schema;
 
-    private IpcSchema? _projected;
-
     /// <summary>The schema batches are read with: the footer's, or the one a dataset named its fields in (<see cref="Project"/>).</summary>
-    internal IpcSchema ReadSchema => _projected ?? Footer.Schema;
+    internal IpcSchema ReadSchema { get; private set; }
 
     /// <summary>Reads the batches with <paramref name="schema"/>: the footer's, its fields renamed (a dataset's names).</summary>
-    internal void Project(IpcSchema schema) => _projected = schema;
+    internal void Project(IpcSchema schema) => ReadSchema = schema;
 
     /// <summary>The custom metadata of the footer (the writer's file-level metadata); empty when it has none.</summary>
-    public IReadOnlyDictionary<string, string> FileMetadata => ToDictionary(Footer.Metadata);
+    public IReadOnlyDictionary<string, string> FileMetadata => IpcIO.Metadata(Footer.Metadata);
 
     /// <summary>The number of record batches (of a stream, the whole stream scanned the first time).</summary>
     /// <exception cref="IpcFormatException">The stream is damaged.</exception>
@@ -131,7 +131,7 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
     {
         ArgumentOutOfRangeException.ThrowIfNegative(index);
         if (!DualMode.Sync(HasBatchAsync(index, false, default))) throw new ArgumentOutOfRangeException(nameof(index), index, "There is no such batch.");
-        return ToDictionary(DualMode.Sync(IpcIO.MessageAsync(Source, BatchBlock(index), false, default)).Metadata);
+        return IpcIO.Metadata(DualMode.Sync(IpcIO.MessageAsync(Source, BatchBlock(index), false, default)).Metadata);
     }
 
     /// <summary>The rows of the file's record batches (their messages read: a request each on a store; a stream's from its whole scan).</summary>
@@ -141,21 +141,9 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
         long rows = 0;
         for (int i = 0; i < BatchCount; i++)
         {
-            IpcMessage message = await IpcIO.MessageAsync(Source, Footer.RecordBatches[i], useAsync, ct).ConfigureAwait(false);
-            rows += message.RecordBatch?.Length
-                ?? throw new IpcFormatException($"Arrow IPC footer block {i} of the record batches holds a {message.Kind} message.");
+            rows += IpcIO.RecordBatchRows(await IpcIO.MessageAsync(Source, Footer.RecordBatches[i], useAsync, ct).ConfigureAwait(false), i);
         }
         return rows;
-    }
-
-    private static IReadOnlyDictionary<string, string> ToDictionary(IReadOnlyList<KeyValuePair<string, string>>? pairs)
-    {
-        Dictionary<string, string> map = [];
-        if (pairs is not null)
-        {
-            foreach (var (key, value) in pairs) map[key] = value; // the last of a repeated key wins
-        }
-        return map;
     }
 
     /// <summary>
@@ -303,17 +291,10 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
         if (source is ILocalSource { SmallReadsAreCheap: true })
         {
             // The start is checked where reading it is cheap (memory, a local file); on a store it would cost a request.
-            nint head = IpcIO.Alloc(6);
-            try
-            {
-                await IpcIO.ReadAsync(source, 0, head, 6, useAsync, ct).ConfigureAwait(false);
-                if (!IpcIO.Bytes(head, 6).SequenceEqual(IpcFraming.FileMagic))
-                    throw new IpcFormatException("The data does not start with ARROW1: it is not a single Arrow IPC file.");
-            }
-            finally
-            {
-                IpcIO.Free(head);
-            }
+            using NativeByteBuffer head = IpcIO.Scratch(6);
+            await IpcIO.ReadAsync(source, 0, head, 6, useAsync, ct).ConfigureAwait(false);
+            if (!head.Span[..6].SequenceEqual(IpcFraming.FileMagic))
+                throw new IpcFormatException("The data does not start with ARROW1: it is not a single Arrow IPC file.");
         }
         return new IpcFile(source, owned, parsed);
     }
@@ -337,38 +318,26 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
     private static async ValueTask<(IpcFooter, long)?> ReadFooterAsync(IRandomAccess source, long length, FooterRead? footerRead, bool useAsync, CancellationToken ct)
     {
         int guess = source is ILocalSource ? TailLength : (int)Math.Min(length, TailGuess);
-        nint tail = IpcIO.Alloc(guess);
-        try
+        using NativeByteBuffer tail = IpcIO.Scratch(guess);
+        await IpcIO.ReadAsync(source, length - guess, tail, guess, useAsync, ct).ConfigureAwait(false);
+        if (FooterLength(tail.Span[(guess - TailLength)..guess]) is not int footerLength) return null;
+        long footerStart = length - TailLength - footerLength;
+        if (footerLength <= 0 || footerStart < HeadLength)
+            throw new IpcFormatException($"The Arrow IPC footer length ({footerLength} bytes) does not fit the {length}-byte file.");
+        if (footerLength <= guess - TailLength)
         {
-            await IpcIO.ReadAsync(source, length - guess, tail, guess, useAsync, ct).ConfigureAwait(false);
-            ReadOnlySpan<byte> end = IpcIO.Bytes(tail + guess - TailLength, TailLength);
-            if (!end[4..].SequenceEqual(IpcFraming.FileMagic)) return null;
-            int footerLength = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(end);
-            long footerStart = length - TailLength - footerLength;
-            if (footerLength <= 0 || footerStart < HeadLength)
-                throw new IpcFormatException($"The Arrow IPC footer length ({footerLength} bytes) does not fit the {length}-byte file.");
-            if (footerLength <= guess - TailLength)
-            {
-                ReadOnlySpan<byte> bytes = IpcIO.Bytes(tail + guess - TailLength - footerLength, footerLength);
-                footerRead?.Invoke(bytes);
-                return (Parse(bytes), footerStart);
-            }
-            nint footer = IpcIO.Alloc(footerLength);
-            try
-            {
-                await IpcIO.ReadAsync(source, footerStart, footer, footerLength, useAsync, ct).ConfigureAwait(false);
-                footerRead?.Invoke(IpcIO.Bytes(footer, footerLength));
-                return (Parse(IpcIO.Bytes(footer, footerLength)), footerStart);
-            }
-            finally
-            {
-                IpcIO.Free(footer);
-            }
+            ReadOnlySpan<byte> bytes = tail.Span.Slice(guess - TailLength - footerLength, footerLength);
+            footerRead?.Invoke(bytes);
+            return (Parse(bytes), footerStart);
         }
-        finally
-        {
-            IpcIO.Free(tail);
-        }
+        using NativeByteBuffer footer = IpcIO.Scratch(footerLength);
+        await IpcIO.ReadAsync(source, footerStart, footer, footerLength, useAsync, ct).ConfigureAwait(false);
+        footerRead?.Invoke(footer.Span[..footerLength]);
+        return (Parse(footer.Span[..footerLength]), footerStart);
+
+        // The footer's length the file's last bytes declare; null when they do not end like a file.
+        static int? FooterLength(ReadOnlySpan<byte> end) =>
+            end[4..].SequenceEqual(IpcFraming.FileMagic) ? System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(end) : null;
     }
 
     /// <summary>
@@ -381,20 +350,28 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
         bool useAsync, CancellationToken ct)
     {
         if (length < 8) return null;
-        nint head = IpcIO.Alloc(8);
-        try
+        bool legacy;
+        using (NativeByteBuffer head = IpcIO.Scratch(8))
         {
             await IpcIO.ReadAsync(source, 0, head, 8, useAsync, ct).ConfigureAwait(false);
-            ReadOnlySpan<byte> start = IpcIO.Bytes(head, 8);
+            ReadOnlySpan<byte> start = head.Span[..8];
             if (start[..6].SequenceEqual(IpcFraming.FileMagic) || start[..4].SequenceEqual("FEA1"u8)) return null;
-            int legacy = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(start);
-            if (!IpcFraming.HasContinuation(start) && (legacy <= 0 || legacy > length - 4)) return null;
+            int declared = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(start);
+            legacy = !IpcFraming.HasContinuation(start);
+            if (legacy && (declared <= 0 || declared > length - 4)) return null;
         }
-        finally
+        IpcStreamScan stream;
+        try
         {
-            IpcIO.Free(head);
+            stream = await IpcStreamScan.OpenAsync(source, map, scanRead, useAsync, ct).ConfigureAwait(false);
         }
-        IpcStreamScan stream = await IpcStreamScan.OpenAsync(source, map, scanRead, useAsync, ct).ConfigureAwait(false);
+        catch (IpcFormatException e) when (legacy)
+        {
+            // Only its first bytes, read as a length, made it look like a stream (one from before Arrow 0.15): most
+            // likely it is not Arrow IPC data at all.
+            throw new IpcFormatException($"The data ({length} bytes) is not Arrow IPC data: it is not a file (no ARROW1 at its start), and read as a "
+                + $"stream from before Arrow 0.15 (no continuation marker) it fails: {e.Message}", e);
+        }
         return new IpcFile(source, owned, stream);
     }
 
@@ -403,20 +380,13 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
     {
         if (length >= 4)
         {
-            nint head = IpcIO.Alloc(4);
-            try
-            {
-                await IpcIO.ReadAsync(source, 0, head, 4, useAsync, ct).ConfigureAwait(false);
-                ReadOnlySpan<byte> start = IpcIO.Bytes(head, 4);
-                if (start.SequenceEqual("FEA1"u8))
-                    return new IpcFormatException("The data is a Feather v1 file, which is not supported: write it again as Feather v2 (an Arrow IPC file).");
-                if (IpcFraming.HasContinuation(start))
-                    return new IpcFormatException("The data is an Arrow IPC stream, not a file: read it with IpcStreamReader.");
-            }
-            finally
-            {
-                IpcIO.Free(head);
-            }
+            using NativeByteBuffer head = IpcIO.Scratch(4);
+            await IpcIO.ReadAsync(source, 0, head, 4, useAsync, ct).ConfigureAwait(false);
+            ReadOnlySpan<byte> start = head.Span[..4];
+            if (start.SequenceEqual("FEA1"u8))
+                return new IpcFormatException("The data is a Feather v1 file, which is not supported: write it again as Feather v2 (an Arrow IPC file).");
+            if (IpcFraming.HasContinuation(start))
+                return new IpcFormatException("The data is an Arrow IPC stream, not a file: read it with IpcStreamReader.");
         }
         return new IpcFormatException($"The data ({length} bytes) is not an Arrow IPC file (no ARROW1 at the end).");
     }

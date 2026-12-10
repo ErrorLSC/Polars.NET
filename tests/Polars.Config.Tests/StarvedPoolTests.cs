@@ -39,7 +39,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
     [
         "nothing queued (control)", "iceberg append", "iceberg append partitioned", "iceberg append orc", "delta append", "delta read from a checkpoint",
         "parquet writer, caller's batches", "parquet dataset writer partitioned", "ipc dataset writer", "avro dataset writer",
-        "ipc reader", "csv reader", "csv reader, UTF-16 stream", "json reader", "csv parse, long text", "json parse, long text", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
+        "ipc reader", "ipc stream reader", "csv reader", "csv reader, UTF-16 stream", "json reader", "csv parse, long text", "json parse, long text", "parquet reader", "orc reader", "orc reader, stream that cannot seek",
         "orc reader, source not local", "parquet reader, source not local", "parquet reader, nested pages counted",
         "parquet dataset reader", "parquet dataset reader, one thread", "csv dataset reader", "json dataset reader", "ipc dataset reader",
         "avro dataset reader", "orc dataset reader", "orc dataset reader, a stripe in slices", "orc dataset reader, one thread", "parquet dataset united", "csv dataset united", "json dataset united", "ipc dataset united", "avro dataset united",
@@ -102,6 +102,36 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         output.WriteLine($"{call} {place}: {took.TotalMilliseconds:F0} ms, {written} bytes");
         Assert.True(written > 2 << 20, $"{call} wrote {written} bytes: too few to fill the pipe");
         Assert.True(took < Limit, $"{call} {place} waited for a second thread-pool worker ({took.TotalSeconds:F1} s).");
+    }
+
+    public static IEnumerable<object[]> AllPlaces() => Places.Select(place => (object[])[place]);
+
+    /// <summary>
+    /// An asynchronous read of an IPC stream that reads ahead (a task reading the stream asynchronously, the decodes as
+    /// work items), waited for with one worker of the pool free, finishes.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(AllPlaces))]
+    public void An_async_ipc_stream_read_finishes_with_one_worker_to_spare(string place)
+    {
+        Directory.CreateDirectory(_dir);
+        Written("w.arrows", path => { using var writer = IpcWriter<Row>.Create(File.Create(path), new IpcWriteOptions { Format = IpcFormat.Stream }); writer.WriteRows(Make(Rows)); writer.Flush(); writer.WriteRows(Make(Rows)); writer.Complete(); });
+        long rows = 0;
+        TimeSpan took = Measure(() =>
+        {
+            rows = Read().GetAwaiter().GetResult();
+
+            async Task<long> Read()
+            {
+                await using IpcStreamReader reader = await IpcStreamReader.OpenAsync(File.OpenRead(At("w.arrows")), new IpcReadOptions { MaxDegreeOfParallelism = 4 });
+                long n = 0;
+                await foreach (RecordBatch batch in reader.ReadBatchesAsync()) using (batch) n += batch.Length;
+                return n;
+            }
+        }, place, spare: 1);
+        output.WriteLine($"ipc stream read async {place}: {took.TotalMilliseconds:F0} ms");
+        Assert.Equal(2 * Rows, rows);
+        Assert.True(took < Limit, $"ipc stream read async {place} waited for a second thread-pool worker ({took.TotalSeconds:F1} s).");
     }
 
     // Runs the call on a full pool (see OnAFullPool) from the place given: a worker of the pool or a thread of its own.
@@ -464,6 +494,10 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "ipc reader":
                 Written("w.arrow", path => { using var writer = IpcWriter<Row>.Create(File.Create(path)); writer.WriteRows(Make(Rows)); writer.Complete(); });
                 return () => { using IpcFile file = IpcFile.Open(At("w.arrow")); using IpcReader reader = file.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "ipc stream reader":
+                // Read ahead by a thread of the reader's own, the decodes run by the consumer when no helper is free.
+                Written("w.arrows", path => { using var writer = IpcWriter<Row>.Create(File.Create(path), new IpcWriteOptions { Format = IpcFormat.Stream }); writer.WriteRows(Make(Rows)); writer.Flush(); writer.WriteRows(Make(Rows)); writer.Complete(); });
+                return () => { using IpcStreamReader reader = IpcStreamReader.Open(File.OpenRead(At("w.arrows")), new IpcReadOptions { MaxDegreeOfParallelism = 4 }); Assert.Equal(2 * Rows, Count(reader.ReadBatches())); };
             case "orc reader":
                 return () => { using OrcFile file = OrcFile.Open(OrcFixture); using OrcReader reader = file.OpenReader(); Assert.Equal(2500, Count(reader.ReadBatches())); };
             case "orc reader, stream that cannot seek":

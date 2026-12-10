@@ -75,7 +75,7 @@ The public types live in `Kaminari.Seseragi.Files.Ipc`, those of the datasets to
   even when not selected), the other selected columns only when it keeps a row, then filtered (Sazanami's
   `ArrowFilter`); batches keeping no row are passed over, `MaxRows` counts the rows delivered. `FiltersExactly` tells
   whether every conjunct was evaluated. When a conjunct is evaluated, list-view, union and run-end encoded columns
-  cannot be selected (refused on open).
+  cannot be selected (refused on open); a filter only such columns reach evaluates nothing.
 * **Row index** (`RowIndexColumn`): an Int64 column put first, numbering every row in the order of the data before any
   filter (a batch read alone numbered after the batches before it).
 
@@ -84,11 +84,14 @@ The public types live in `Kaminari.Seseragi.Files.Ipc`, those of the datasets to
 `IpcStreamReader` reads the stream format forward from any `Stream`, sync or async: the schema first, then dictionary
 batches (replacements and deltas, applied from the next batch) and record batches, until the end-of-stream marker or
 the end of the data. The buffers of unselected columns are skipped (seeked past, or read through a small scratch); a
-forged length allocates no more than twice what the stream holds. Above one thread the stream is read ahead by a task
-of the reader's own (messages in order, dictionary batches applied there, each record batch decoded on the thread pool
-against a snapshot of the dictionaries): a batch is delivered as soon as it is decoded, so the stream's position runs
-ahead of the batches delivered. Disposing cancels the read ahead and waits for it a short while (a read that ignores
-cancellation finishes in the background).
+forged length allocates no more than twice what the stream holds. Above one thread the stream is read ahead (messages in
+order, dictionary batches applied there), each record batch decoded against a snapshot of the dictionaries. Begun by a
+blocking read, on a dedicated thread (Sazanami's `DedicatedThreads`) reading the stream blocking, the batches decoded
+as work items (by a helper of the pool when one is free, else by the consumer when it reaches the batch: a blocking
+read never waits for the pool); begun by an asynchronous read, by a task reading the stream asynchronously, the
+batches decoded by tasks of the pool. A batch is delivered
+as soon as it is decoded, so the stream's position runs ahead of the batches delivered. Disposing cancels the read
+ahead and waits for it a short while (a read that blocks finishes in the background, then frees what was read ahead).
 
 ## Typed rows
 
@@ -107,7 +110,8 @@ Sazanami's `ArrowRowMapper<T>` / `ArrowRowBuilder<T>`, as Parquet's typed API do
 
 * **Formats and outputs.** The file format (default) or the stream format (`IpcFormat`), to a path, a stream or an
   `IBufferWriter<byte>` (a pipe is flushed as it fills and left uncompleted), sync or async. Nothing is written before
-  the first batch or `Complete`; disposing completes unless the writer was aborted or failed; `LeaveOpen`.
+  the first batch or `Complete`; disposing completes unless the writer was aborted or failed; `LeaveOpen`. A one-call
+  write to a path that fails deletes the file.
 * **What is written.** Metadata V5, little-endian; schema, field, message (`Write(batch, metadata)`) and footer
   (`FileMetadata`) metadata; extension types as their storage with the `ARROW:extension:*` keys. Buffers 64-byte
   aligned. A batch that does not match the schema is refused before anything of it is written.
@@ -130,9 +134,10 @@ Sazanami's `ArrowRowMapper<T>` / `ArrowRowBuilder<T>`, as Parquet's typed API do
 
 * **Sazanami** — `Arrow/Ipc` (the codec: `IpcMetadata`, `IpcFraming`, `IpcBody`, `IpcBatchDecoder`, `IpcValidation`,
   `IpcDictionaries`, `IpcMessageEncoder`, `IpcBatchEncoder`, `IpcBodyStream`, `IpcMetadataWriter`), `Compression` (LZ4
-  frames, Zstandard), `Buffers` (`NativeMemoryPool`, `MappedFile`, `PointerMemory`), `Arrow/Compute` (`ArrowFilter`,
-  `RowNumbers`, `ArrowWidening`, `DictionaryUnifier`), `Filters` (`Masks`), `Concurrency` (`OrderedWindow`,
-  `OrderedUnits`, `WorkGroup`, `DualMode`), `Data/Building` (`ArrowRowBuilder<T>`).
+  frames, Zstandard), `Buffers` (`NativeMemoryPool`, `NativeByteBuffer`, `MappedFile`, `PointerMemory`),
+  `Arrow/Compute` (`ArrowFilter`, `ArrowBatches`, `ArrowProjection`, `RowNumbers`, `ArrowWidening`, `DictionaryUnifier`),
+  `Arrow/TypeSystem` (`ArrowTypes`), `Filters` (`Masks`), `Concurrency` (`OrderedWindow`, `OrderedUnits`, `WorkGroup`,
+  `DedicatedThreads`, `DualMode`), `Data/Building` (`ArrowRowBuilder<T>`).
 * **Files** — `IO`: sources (`IRandomAccess`, `RandomAccessSource`, `ILocalSource`, `NativeCopy`), outputs
   (`OverwrittenFile`, `BufferWriterStream`). The package root: `BatchOwnership`, typed rows (`TypedRows`, `TypedPlan`,
   `RowBatcher`, `IBatchSink`). `Datasets`: file listing, partitions, shapes, kept footers and dataset writing.
@@ -143,10 +148,10 @@ Sazanami's `ArrowRowMapper<T>` / `ArrowRowBuilder<T>`, as Parquet's typed API do
 |---|---|
 | `IpcFile.cs` | `IpcFile`: opening (format detection, the footer read and checked, or a stream's scan begun; kept footers and scans for datasets), schema and metadata, batch blocks, row counts |
 | `IpcStreamScan.cs` | The scan of stream-format data read at offsets: messages found as readers need them (record batches with their rows and the dictionary batches before each), published as found; a whole scan kept as bytes |
-| `IpcIO.cs` | Messages and bodies read at offsets (the needed ranges into native memory, or the mapping), dictionary batches applied, buffer plans; errors as `IpcFormatException` |
+| `IpcIO.cs` | Messages and bodies read at offsets (the needed ranges into native memory, or the mapping), dictionary batches applied, buffer plans, row counts and custom metadata; what both stream readers refuse; errors as `IpcFormatException` |
 | `IpcReader.cs` | `IpcReader`: batches read in order, at random, or side by side ahead of the consumer; a file's dictionaries, a stream's applied batch by batch with snapshots; the row index; the split into requests and decoding that datasets use |
 | `IpcDecoding.cs` | What a reader decodes from each batch: the selection, the row filter (its columns first, the others when it keeps a row), the dictionaries reached, the row index put first; shared by both readers, immutable |
-| `IpcStreamReader.cs` | `IpcStreamReader`: the stream format read forward from a `Stream`, the read ahead on more than one thread |
+| `IpcStreamReader.cs` | `IpcStreamReader`: the stream format read forward from a `Stream`; above one thread, the read ahead on a thread of its own and the decodes as work items |
 | `IpcReadOptions.cs` | `IpcReadOptions` and `IpcMemoryMap` |
 | `IpcReaderOfT.cs`, `IpcStreamReaderOfT.cs` | `IpcReader<T>` and `IpcStreamReader<T>`: typed rows over `TypedRows` |
 | `IpcWriter.cs` | `IpcWriter`: messages written with their bodies' padding, write-behind and batches the writer owns (work items for blocking calls, tasks for asynchronous ones), streamed bodies, the footer; the one-call `Write` and `WriteRows` families |

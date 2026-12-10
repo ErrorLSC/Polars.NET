@@ -252,6 +252,70 @@ public class IpcParallelTests
         }
     }
 
+    /// <summary>
+    /// A stream reader reads ahead up to its parallelism in batches, and within its byte budget: with a budget below one
+    /// body, one batch ahead at a time.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStreamReader_ReadsAheadWithinItsBudget(bool tight)
+    {
+        var options = Many with { InFlightBytes = tight ? 1 : 512L << 20 };
+        using IpcStreamReader reader = IpcStreamReader.Open(new MemoryStream(ManyBatchesStream()), options);
+        reader.ReadNext()!.Dispose();
+        int most = 0;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (watch.Elapsed < TimeSpan.FromMilliseconds(tight ? 300 : 5000) && (tight || most < 8))
+        {
+            most = Math.Max(most, reader.AheadQueued);
+            Thread.Sleep(2);
+        }
+        if (tight) Assert.Equal(1, most);
+        else Assert.Equal(8, most); // the parallelism: 15 batches are left
+    }
+
+    /// <summary>A stream read asynchronously is read ahead asynchronously: one that refuses blocking reads reads whole.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task AStreamReadAsynchronously_IsReadAheadAsynchronously(int threads)
+    {
+        var (_, expected) = IpcValueTests.Read("pyarrow/many_batches.arrow", OneThread);
+        await using IpcStreamReader reader = await IpcStreamReader.OpenAsync(new AsyncOnly(ManyBatchesStream()), new IpcReadOptions { MaxDegreeOfParallelism = threads });
+        long rows = 0;
+        await foreach (RecordBatch batch in reader.ReadBatchesAsync()) using (batch) rows += batch.Length;
+        Assert.Equal(expected.Sum(b => b[0].Count), rows);
+    }
+
+    /// <summary>A stream that reads asynchronously only (a socket wrapper that refuses blocking reads).</summary>
+    private sealed class AsyncOnly(byte[] bytes) : Stream
+    {
+        private int _at;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException("blocking reads are refused");
+        public override int Read(Span<byte> buffer) => throw new NotSupportedException("blocking reads are refused");
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Yield();
+            int n = Math.Min(buffer.Length, bytes.Length - _at);
+            bytes.AsMemory(_at, n).CopyTo(buffer);
+            _at += n;
+            return n;
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     /// <summary>Reads that take a moment and ignore cancellation once started (a pipe read synchronously).</summary>
     private sealed class Slow(Stream inner) : Stream
     {

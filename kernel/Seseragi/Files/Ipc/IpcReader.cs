@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
+using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.Ipc;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
@@ -100,9 +101,7 @@ public sealed class IpcReader : IDisposable
             {
                 before[i] = rows;
                 if (i == blocks.Length - 1) break;
-                IpcMessage message = await IpcIO.MessageAsync(_file.Source, _map, _mapStart, blocks[i], useAsync, ct).ConfigureAwait(false);
-                rows += message.RecordBatch?.Length
-                    ?? throw new IpcFormatException($"Arrow IPC footer block {i} of the record batches holds a {message.Kind} message.");
+                rows += IpcIO.RecordBatchRows(await IpcIO.MessageAsync(_file.Source, _map, _mapStart, blocks[i], useAsync, ct).ConfigureAwait(false), i);
             }
             _rowsBefore = before;
         }
@@ -136,7 +135,7 @@ public sealed class IpcReader : IDisposable
         {
             RecordBatch batch = _decoding.Deliver(DualMode.Sync(ReadBatchCoreAsync(i, left, false, default)), ref next);
             TrimDictionaries(i);
-            if (Skip(batch)) continue;
+            if (_decoding.PassOver(batch)) continue;
             left -= batch.Length;
             yield return batch;
         }
@@ -149,7 +148,7 @@ public sealed class IpcReader : IDisposable
         {
             RecordBatch batch = _decoding.Deliver(await ReadBatchCoreAsync(i, left, true, cancellationToken).ConfigureAwait(false), ref next);
             TrimDictionaries(i);
-            if (Skip(batch)) continue;
+            if (_decoding.PassOver(batch)) continue;
             left -= batch.Length;
             yield return batch;
         }
@@ -173,7 +172,7 @@ public sealed class IpcReader : IDisposable
             {
                 RecordBatch batch = _decoding.Deliver(window.Take(i), ref next); // decoded here when no helper has started it
                 TrimDictionaries(i);
-                if (Skip(batch)) continue;
+                if (_decoding.PassOver(batch)) continue;
                 yield return Limit(batch, ref left);
             }
         }
@@ -195,7 +194,7 @@ public sealed class IpcReader : IDisposable
             {
                 RecordBatch batch = _decoding.Deliver(await window.TakeAsync(i).ConfigureAwait(false), ref next);
                 TrimDictionaries(i);
-                if (Skip(batch)) continue;
+                if (_decoding.PassOver(batch)) continue;
                 yield return Limit(batch, ref left);
             }
         }
@@ -246,14 +245,6 @@ public sealed class IpcReader : IDisposable
         lock (_lock) _windows.Remove(window);
     }
 
-    /// <summary>Whether a batch is passed over: the filter kept none of its rows.</summary>
-    private bool Skip(RecordBatch batch)
-    {
-        if (batch.Length > 0 || !_decoding.Filters) return false;
-        batch.Dispose();
-        return true;
-    }
-
     /// <summary>A batch cut to the rows left to deliver (counted down).</summary>
     private static RecordBatch Limit(RecordBatch batch, ref long left)
     {
@@ -264,7 +255,7 @@ public sealed class IpcReader : IDisposable
         }
         int rows = (int)left;
         left = 0;
-        return new RecordBatch(batch.Schema, [.. batch.Arrays.Select(a => ArrowArrayFactory.Slice(a, 0, rows))], rows);
+        return ArrowBatches.Head(batch, rows);
     }
 
     /// <summary>
@@ -287,11 +278,8 @@ public sealed class IpcReader : IDisposable
 
     // ---- for datasets: a batch's reading split into its requests and its decoding ------------------------------------
 
-    /// <summary>The schema of the batches decoded, before the row index is put first (<see cref="Deliver"/>).</summary>
-    internal Schema DecodedSchema => _decoding.Schema;
-
-    /// <summary>Whether rows are filtered (batches may then come empty).</summary>
-    internal bool Filters => _decoding.Filters;
+    /// <summary>Whether a batch delivered is passed over (disposed): rows are filtered and it holds none.</summary>
+    internal bool PassOver(RecordBatch batch) => _decoding.PassOver(batch);
 
     /// <summary>The body bytes of batch <paramref name="index"/> (what reading it brings into memory, at most).</summary>
     internal long BodyBytes(int index) => _file.BatchBlock(index).BodyLength;
@@ -308,8 +296,7 @@ public sealed class IpcReader : IDisposable
         if (_file.Stream is { } stream) await ApplyDictionariesAsync(stream.BatchAt(index).Epoch, useAsync, ct).ConfigureAwait(false);
         IpcBlock block = _file.BatchBlock(index);
         IpcMessage message = await IpcIO.MessageAsync(_file.Source, _map, _mapStart, block, useAsync, ct).ConfigureAwait(false);
-        if (message.Kind != IpcMessageKind.RecordBatch)
-            throw new IpcFormatException($"Arrow IPC footer block {index} of the record batches holds a {message.Kind} message.");
+        _ = IpcIO.RecordBatchRows(message, index); // a record batch, or the error saying what the block holds
         bool[] needed = _decoding.Plan(message);
         IpcBody body = await IpcIO.BodyAsync(_file.Source, _map, _mapStart, block.Offset + block.MetadataLength, message, needed, useAsync, ct)
             .ConfigureAwait(false);
@@ -387,21 +374,17 @@ public sealed class IpcReader : IDisposable
                 _dictionaries = new IpcDictionaries();
                 Volatile.Write(ref _applied, 0);
             }
-            IpcFooter footer = _file.Footer;
+            IpcSchema schema = _file.Footer.Schema;
             HashSet<long> wanted = _decoding.DictionaryIds;
             while (_applied < epoch)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 IpcBlock block = _file.DictionaryBlock(_applied);
                 IpcMessage message = await IpcIO.MessageAsync(_file.Source, _map, _mapStart, block, useAsync, ct).ConfigureAwait(false);
-                if (wanted.Contains(message.DictionaryBatch!.Id))
+                if (wanted.Contains(IpcIO.DictionaryBatch(message).Id))
                 {
-                    IpcField field = footer.Schema.Dictionaries.TryGetValue(message.DictionaryBatch.Id, out IpcField? f) ? f
-                        : throw new IpcFormatException($"Arrow IPC dictionary {message.DictionaryBatch.Id} belongs to no field.");
-                    bool[] needed = IpcIO.Plan([field.ValueField()], null, message, message.Version);
-                    IpcBody body = await IpcIO.BodyAsync(_file.Source, _map, _mapStart, block.Offset + block.MetadataLength, message, needed, useAsync, ct)
-                        .ConfigureAwait(false);
-                    IpcIO.Dictionary(footer.Schema, message, body, _dictionaries, message.Version, _options.ValidateUtf8, replacements: true);
+                    await IpcIO.ApplyDictionaryAsync(_file.Source, _map, _mapStart, schema, block, message, _dictionaries, _options.ValidateUtf8,
+                        replacements: true, useAsync, ct).ConfigureAwait(false);
                     IpcDictionaries snapshot = _dictionaries.Snapshot();
                     lock (_lock) _states.Add((_applied + 1, snapshot));
                 }
@@ -417,7 +400,6 @@ public sealed class IpcReader : IDisposable
     /// <summary>A decoded batch as delivered: the row index put first when asked (see <see cref="IpcDecoding.Deliver"/>).</summary>
     internal RecordBatch Deliver(IpcDecoded decoded, ref long next) => _decoding.Deliver(decoded, ref next);
 
-
     private async ValueTask ReadDictionariesAsync(bool useAsync, CancellationToken ct)
     {
         if (_dictionariesRead || _file.Stream is not null) return; // a stream's are applied batch by batch (FetchAsync)
@@ -426,15 +408,9 @@ public sealed class IpcReader : IDisposable
         foreach (IpcBlock block in footer.Dictionaries)
         {
             IpcMessage message = await IpcIO.MessageAsync(_file.Source, _map, _mapStart, block, useAsync, ct).ConfigureAwait(false);
-            if (message.Kind != IpcMessageKind.DictionaryBatch)
-                throw new IpcFormatException($"An Arrow IPC footer block of the dictionaries holds a {message.Kind} message.");
-            if (!wanted.Contains(message.DictionaryBatch!.Id)) continue;
-            IpcField field = footer.Schema.Dictionaries.TryGetValue(message.DictionaryBatch.Id, out IpcField? f) ? f
-                : throw new IpcFormatException($"Arrow IPC dictionary {message.DictionaryBatch.Id} belongs to no field.");
-            bool[] needed = IpcIO.Plan([field.ValueField()], null, message, message.Version);
-            IpcBody body = await IpcIO.BodyAsync(_file.Source, _map, _mapStart, block.Offset + block.MetadataLength, message, needed, useAsync, ct)
-                .ConfigureAwait(false);
-            IpcIO.Dictionary(footer.Schema, message, body, _dictionaries, message.Version, _options.ValidateUtf8, replacements: false);
+            if (!wanted.Contains(IpcIO.DictionaryBatch(message).Id)) continue;
+            await IpcIO.ApplyDictionaryAsync(_file.Source, _map, _mapStart, footer.Schema, block, message, _dictionaries, _options.ValidateUtf8,
+                replacements: false, useAsync, ct).ConfigureAwait(false);
         }
         _dictionariesRead = true;
     }

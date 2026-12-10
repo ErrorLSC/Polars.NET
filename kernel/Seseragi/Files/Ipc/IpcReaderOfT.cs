@@ -17,19 +17,16 @@ namespace Kaminari.Seseragi.Files.Ipc;
 /// </summary>
 public sealed class IpcReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable
 {
-    private readonly IpcReader _reader;
     private readonly TypedRows<T> _rows;
 
     internal IpcReader(IpcFile file, Expression<Func<T, bool>>? where, IpcReadOptions? options)
     {
         options ??= new IpcReadOptions();
-        TypedPlan<T> plan = TypedRows.Plan(where, [.. file.Schema.FieldsList.Select(f => f.Name)], _ => file.Schema,
-            new TypedRequest(options.Columns, false, options.Filter, options.MaxRows, "Arrow IPC"), "file");
-        options = options with { Columns = plan.Columns, MaxRows = plan.MaxRows };
-        if (plan.FilterRows) options = options with { Filter = plan.Filter, FilterRows = true };
-        _reader = file.OpenReader(options);
-        FiltersExactly = plan.Exact ?? _reader.FiltersExactly;
-        _rows = new TypedRows<T>(_reader.ReadBatches, _reader.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.MaxDegreeOfParallelism);
+        TypedPlan<T> plan = TypedRows.Plan(where, [.. file.Schema.FieldsList.Select(f => f.Name)], _ => file.Schema, options.TypedRequest, "file");
+        options = options.Typed(plan, plan.Columns);
+        Inner = file.OpenReader(options);
+        FiltersExactly = plan.Exact ?? Inner.FiltersExactly;
+        _rows = new TypedRows<T>(Inner.ReadBatches, Inner.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.MaxDegreeOfParallelism);
     }
 
     /// <summary>
@@ -41,10 +38,10 @@ public sealed class IpcReader<[DynamicallyAccessedMembers(DynamicallyAccessedMem
     public bool FiltersExactly { get; }
 
     /// <summary>The reader of the batches (tests).</summary>
-    internal IpcReader Inner => _reader;
+    internal IpcReader Inner { get; }
 
     /// <summary>The batches' schema: the columns read for the members of <typeparamref name="T"/>.</summary>
-    public Apache.Arrow.Schema Schema => _reader.Schema;
+    public Apache.Arrow.Schema Schema => Inner.Schema;
 
     /// <summary>
     /// Reads the rows, batch by batch (each batch's memory freed once its rows are made, or, when they point into it — Variant and Wkb members — once the consumer is past them: such a value is read before the reader moves on, or kept with Copy(); ReadList keeps them all). With
@@ -64,5 +61,5 @@ public sealed class IpcReader<[DynamicallyAccessedMembers(DynamicallyAccessedMem
     internal Task<List<T>> ReadListAsync(CancellationToken cancellationToken) => _rows.ReadListAsync(cancellationToken);
 
     /// <summary>Disposes the reader (batches being decoded are dropped).</summary>
-    public void Dispose() => _reader.Dispose();
+    public void Dispose() => Inner.Dispose();
 }

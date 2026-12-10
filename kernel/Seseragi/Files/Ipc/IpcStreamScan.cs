@@ -33,7 +33,6 @@ internal sealed class IpcStreamScan : IDisposable
     /// <summary>The batches scanned beyond the one asked for when a scan is needed.</summary>
     private const int ReadAhead = 15;
 
-    private readonly IRandomAccess? _source;
     private readonly FooterRead? _completed;
     private readonly SemaphoreSlim _scanning = new(1, 1);
     private Window? _window;   // while the scan goes on
@@ -46,9 +45,8 @@ internal sealed class IpcStreamScan : IDisposable
     private ExceptionDispatchInfo? _failure;
     private bool _disposed;
 
-    private IpcStreamScan(IRandomAccess? source, FooterRead? completed, IpcFooter footer, byte[] schemaMetadata, Batch[] batches, IpcBlock[] dictionaries)
+    private IpcStreamScan(FooterRead? completed, IpcFooter footer, byte[]? schemaMetadata, Batch[] batches, IpcBlock[] dictionaries)
     {
-        _source = source;
         _completed = completed;
         Footer = footer;
         SchemaMetadata = schemaMetadata;
@@ -59,8 +57,11 @@ internal sealed class IpcStreamScan : IDisposable
     /// <summary>The schema (no blocks: they are found by the scan, see <see cref="BatchAt"/> and <see cref="DictionaryAt"/>).</summary>
     public IpcFooter Footer { get; }
 
-    /// <summary>The schema message's metadata (its FlatBuffer), for keeping the scan as bytes.</summary>
-    public byte[] SchemaMetadata { get; }
+    /// <summary>
+    /// The schema message's metadata (its FlatBuffer), for keeping the scan as bytes (<see cref="Write"/>): copied out of
+    /// the source once, as the scan outlives its window; null for a scan read from kept bytes, which is never kept again.
+    /// </summary>
+    private byte[]? SchemaMetadata { get; }
 
     /// <summary>The record batches found so far.</summary>
     public int Known => Progress.Known;
@@ -83,9 +84,6 @@ internal sealed class IpcStreamScan : IDisposable
 
     /// <summary>The damaged message that ended the scan (<see cref="Complete"/>), if one did: the error for batches past those found.</summary>
     public IpcFormatException? Failure => Complete ? _failure?.SourceException as IpcFormatException : null;
-
-    /// <summary>Where the stream's messages end (its end-of-stream marker, or the end of the data), once <see cref="Complete"/>.</summary>
-    public long End { get; private set; }
 
     /// <summary>Record batch <paramref name="index"/>, found (below <see cref="Known"/>).</summary>
     public Batch BatchAt(int index) => Volatile.Read(ref _batches)[index];
@@ -178,8 +176,6 @@ internal sealed class IpcStreamScan : IDisposable
             {
                 switch (found.Message.Kind)
                 {
-                    case IpcMessageKind.Schema:
-                        throw new IpcFormatException("The Arrow IPC stream has a second schema message.");
                     case IpcMessageKind.DictionaryBatch:
                         Publish(ref _dictionaries, ref _dictionaryCount, found.Block);
                         break;
@@ -191,7 +187,7 @@ internal sealed class IpcStreamScan : IDisposable
                         _rows += rows;
                         break;
                     default:
-                        throw new IpcFormatException($"The Arrow IPC stream has a {found.Message.Kind} message, which is not supported.");
+                        throw IpcIO.Unexpected(found.Message.Kind);
                 }
                 _at += found.Block.MetadataLength + found.Block.BodyLength;
                 return;
@@ -203,9 +199,8 @@ internal sealed class IpcStreamScan : IDisposable
             Finish();
             return;
         }
-        End = _at;
         Finish();
-        _completed?.Invoke(Write());
+        if (_completed is { } completed) Write(completed);
     }
 
     /// <summary>The scan is over: its window let go (the mapping's hold, or the buffer).</summary>
@@ -243,13 +238,12 @@ internal sealed class IpcStreamScan : IDisposable
         Window window = Window.Over(source, map);
         try
         {
-            if (source.Length == 0) throw new IpcFormatException("The Arrow IPC stream is empty: it has no schema.");
+            if (source.Length == 0) throw IpcIO.EmptyStream();
             var (message, block, prefix) = await NextAsync(window, 0, useAsync, ct).ConfigureAwait(false)
                 ?? throw new IpcFormatException("The Arrow IPC stream ends before its schema.");
-            if (message.Kind != IpcMessageKind.Schema)
-                throw new IpcFormatException($"The Arrow IPC stream starts with a {message.Kind} message, not its schema.");
+            if (message.Kind != IpcMessageKind.Schema) throw IpcIO.NotStartingWithSchema(message.Kind);
             byte[] schemaMetadata = window.Bytes(prefix, block.MetadataLength - prefix).ToArray();
-            var scan = new IpcStreamScan(source, completed, new IpcFooter(message.Version, message.Schema!, [], [], null), schemaMetadata, [], [])
+            var scan = new IpcStreamScan(completed, new IpcFooter(message.Version, message.Schema!, [], [], null), schemaMetadata, [], [])
             {
                 _window = window,
                 _at = block.MetadataLength + block.BodyLength,
@@ -328,25 +322,26 @@ internal sealed class IpcStreamScan : IDisposable
     public static bool IsKept(ReadOnlySpan<byte> kept) => kept.StartsWith(Marker);
 
     /// <summary>
-    /// The whole scan as bytes (a dataset keeps them as it keeps footers): the schema message's metadata, then the blocks
-    /// of the dictionary batches, those of the record batches with their rows and epochs, and the end.
+    /// The whole scan as bytes (a dataset keeps them as it keeps footers), handed to <paramref name="to"/>: the schema
+    /// message's metadata, then the blocks of the dictionary batches, and those of the record batches with their rows and
+    /// epochs.
     /// </summary>
-    public byte[] Write()
+    public void Write(FooterRead to)
     {
         var (batchCount, complete) = Progress;
-        if (!complete || _failure is not null) throw new InvalidOperationException("Only a whole scan is kept.");
+        if (!complete || _failure is not null || SchemaMetadata is not { } schemaMetadata) throw new InvalidOperationException("Only a whole scan is kept.");
         int dictionaryCount = _dictionaryCount;
-        var bytes = new byte[Marker.Length + 4 + SchemaMetadata.Length + 4 + 4 + 8 + dictionaryCount * 20 + batchCount * 32];
-        Span<byte> at = bytes;
+        int length = Marker.Length + 4 + schemaMetadata.Length + 4 + 4 + dictionaryCount * BlockBytes + batchCount * BatchBytes;
+        using NativeByteBuffer bytes = IpcIO.Scratch(length);
+        Span<byte> at = bytes.Span[..length];
         Marker.CopyTo(at);
         at = at[Marker.Length..];
-        BinaryPrimitives.WriteInt32LittleEndian(at, SchemaMetadata.Length);
-        SchemaMetadata.CopyTo(at[4..]);
-        at = at[(4 + SchemaMetadata.Length)..];
+        BinaryPrimitives.WriteInt32LittleEndian(at, schemaMetadata.Length);
+        schemaMetadata.CopyTo(at[4..]);
+        at = at[(4 + schemaMetadata.Length)..];
         BinaryPrimitives.WriteInt32LittleEndian(at, dictionaryCount);
         BinaryPrimitives.WriteInt32LittleEndian(at[4..], batchCount);
-        BinaryPrimitives.WriteInt64LittleEndian(at[8..], End);
-        at = at[16..];
+        at = at[8..];
         for (int i = 0; i < dictionaryCount; i++) at = Block(at, _dictionaries[i]);
         for (int i = 0; i < batchCount; i++)
         {
@@ -356,16 +351,19 @@ internal sealed class IpcStreamScan : IDisposable
             BinaryPrimitives.WriteInt32LittleEndian(at[8..], batch.Epoch);
             at = at[12..];
         }
-        return bytes;
+        to(bytes.Span[..length]);
 
         static Span<byte> Block(Span<byte> at, IpcBlock block)
         {
             BinaryPrimitives.WriteInt64LittleEndian(at, block.Offset);
             BinaryPrimitives.WriteInt32LittleEndian(at[8..], block.MetadataLength);
             BinaryPrimitives.WriteInt64LittleEndian(at[12..], block.BodyLength);
-            return at[20..];
+            return at[BlockBytes..];
         }
     }
+
+    /// <summary>The bytes of a block kept, and of a record batch's (its block, rows and epoch).</summary>
+    private const int BlockBytes = 20, BatchBytes = BlockBytes + 12;
 
     /// <summary>A whole scan kept as bytes (<see cref="Write"/>; the schema parsed again): nothing left to scan.</summary>
     /// <exception cref="IpcFormatException">The bytes are not a scan (they were damaged).</exception>
@@ -375,11 +373,13 @@ internal sealed class IpcStreamScan : IDisposable
         {
             ReadOnlySpan<byte> at = kept[Marker.Length..];
             int schemaLength = BinaryPrimitives.ReadInt32LittleEndian(at);
-            byte[] schemaMetadata = at.Slice(4, schemaLength).ToArray();
+            IpcMessage schema = IpcMetadata.ParseMessage(at.Slice(4, schemaLength));
+            if (schema.Kind != IpcMessageKind.Schema) throw new InvalidDataException("not a schema message");
             at = at[(4 + schemaLength)..];
             int dictionaryCount = BinaryPrimitives.ReadInt32LittleEndian(at), batchCount = BinaryPrimitives.ReadInt32LittleEndian(at[4..]);
-            long end = BinaryPrimitives.ReadInt64LittleEndian(at[8..]);
-            at = at[16..];
+            at = at[8..];
+            if (dictionaryCount < 0 || batchCount < 0 || (long)dictionaryCount * BlockBytes + (long)batchCount * BatchBytes != at.Length)
+                throw new InvalidDataException($"{dictionaryCount} dictionary and {batchCount} record batches in {at.Length} bytes");
             var dictionaries = new IpcBlock[dictionaryCount];
             for (int i = 0; i < dictionaries.Length; i++) dictionaries[i] = Block(ref at);
             var batches = new Batch[batchCount];
@@ -392,14 +392,11 @@ internal sealed class IpcStreamScan : IDisposable
                 rows += count;
                 at = at[12..];
             }
-            IpcMessage schema = IpcMetadata.ParseMessage(schemaMetadata);
-            if (schema.Kind != IpcMessageKind.Schema) throw new InvalidDataException("not a schema message");
-            return new IpcStreamScan(null, null, new IpcFooter(schema.Version, schema.Schema!, [], [], null), schemaMetadata, batches, dictionaries)
+            return new IpcStreamScan(null, new IpcFooter(schema.Version, schema.Schema!, [], [], null), null, batches, dictionaries)
             {
                 _progress = batchCount | int.MinValue,
                 _dictionaryCount = dictionaryCount,
                 _rows = rows,
-                End = end,
             };
         }
         catch (Exception e) when (e is InvalidDataException or ArgumentOutOfRangeException)
@@ -410,7 +407,7 @@ internal sealed class IpcStreamScan : IDisposable
         static IpcBlock Block(ref ReadOnlySpan<byte> at)
         {
             var block = new IpcBlock(BinaryPrimitives.ReadInt64LittleEndian(at), BinaryPrimitives.ReadInt32LittleEndian(at[8..]), BinaryPrimitives.ReadInt64LittleEndian(at[12..]));
-            at = at[20..];
+            at = at[BlockBytes..];
             return block;
         }
     }
@@ -426,10 +423,9 @@ internal sealed class IpcStreamScan : IDisposable
         private readonly IRandomAccess _source;
         private readonly int _chunk;
         private nint _buffer;
-        private int _capacity;
         private long _start = -1;
         private long _length;
-        private readonly bool _read;          // a stretch read into _buffer (else _buffer is where the whole source is)
+        private NativeByteBuffer? _read;      // a stretch read into it (else _buffer is where the whole source is)
         private readonly MappedFile? _map;    // held while scanning
         private MemoryHandle _pin;            // the source's memory, pinned while scanning
 
@@ -438,9 +434,8 @@ internal sealed class IpcStreamScan : IDisposable
             _source = source;
             Length = source.Length;
             _chunk = chunk;
-            _buffer = IpcIO.Alloc(chunk);
-            _capacity = chunk;
-            _read = true;
+            _read = IpcIO.Scratch(chunk);
+            _buffer = IpcIO.At(_read);
         }
 
         private Window(IRandomAccess source, nint whole, MappedFile? map, MemoryHandle pin)
@@ -485,11 +480,11 @@ internal sealed class IpcStreamScan : IDisposable
         {
             if (_start >= 0 && at >= _start && at + count <= _start + _length) return;
             int n = (int)Math.Min(Math.Max(_chunk, count), Length - at);
-            if (n > _capacity)
+            if (n > _read!.Capacity)
             {
-                IpcIO.Free(_buffer);
-                _buffer = IpcIO.Alloc(n);
-                _capacity = n;
+                ((IDisposable)_read).Dispose();
+                _read = IpcIO.Scratch(n);
+                _buffer = IpcIO.At(_read);
             }
             _start = -1; // invalid until the read completes
             await IpcIO.ReadAsync(_source, at, _buffer, n, useAsync, ct).ConfigureAwait(false);
@@ -500,7 +495,8 @@ internal sealed class IpcStreamScan : IDisposable
 
         public void Dispose()
         {
-            if (_read) IpcIO.Free(_buffer);
+            ((IDisposable?)_read)?.Dispose();
+            _read = null;
             _map?.Release();
             _pin.Dispose();
             _buffer = 0;

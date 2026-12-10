@@ -41,7 +41,9 @@ public sealed record IpcReadOptions
     /// arithmetic (operands of one type), casts between numbers and IN lists are evaluated here; conjuncts the reader
     /// cannot evaluate (functions, powers, …) are left out, so the rows delivered may still include some the filter drops:
     /// <see cref="IpcReader.FiltersExactly"/> tells. Columns the filter reads are read even when not selected, so damage
-    /// in them fails the read. List views, unions and run-end encoded columns cannot be selected with it.
+    /// in them fails the read. When a conjunct is evaluated here, list-view, union and run-end encoded columns cannot be
+    /// selected (they are read whole only: <see cref="NotSupportedException"/> on open); a filter that only such columns
+    /// reach evaluates nothing (every row delivered, <see cref="IpcReader.FiltersExactly"/> false).
     /// </summary>
     public bool FilterRows { get; init; }
 
@@ -51,14 +53,11 @@ public sealed record IpcReadOptions
     /// </summary>
     public string? RowIndexColumn { get; init; }
 
-    /// <summary>Added to the numbers in <see cref="RowIndexColumn"/> (a dataset numbers rows across its files).</summary>
-    internal long RowIndexOffset { get; init; }
-
     /// <summary>
     /// How many threads decode at once (all cores by default; 1 reads on the calling thread). Several batches are read
     /// and decoded side by side, ahead of the consumer, and the compressed buffers of a large batch are decompressed
     /// side by side; batches still come in order. An <see cref="IpcStreamReader"/> above 1 reads the stream ahead on a
-    /// thread of its own (messages in order) and decodes the batches it reads in parallel.
+    /// thread of its own (not one of the thread pool; messages in order) and decodes the batches it reads in parallel.
     /// </summary>
     public int MaxDegreeOfParallelism { get; init; } = Environment.ProcessorCount;
 
@@ -67,6 +66,16 @@ public sealed record IpcReadOptions
 
     /// <summary>The compressed bytes of a batch from which its buffers are decompressed side by side (tests lower it).</summary>
     internal long ParallelDecompressFrom { get; init; } = IpcBody.ParallelFrom;
+
+    /// <summary>What a typed reader asks of its plan: these options' columns, filter and rows.</summary>
+    internal TypedRequest TypedRequest => new(Columns, false, Filter, MaxRows, "Arrow IPC");
+
+    /// <summary>The options a typed reader reads its batches with: <paramref name="columns"/>, and the plan's rows and filter.</summary>
+    internal IpcReadOptions Typed<T>(TypedPlan<T> plan, IReadOnlyList<string>? columns)
+    {
+        IpcReadOptions chosen = this with { Columns = columns, MaxRows = plan.MaxRows };
+        return plan.FilterRows ? chosen with { Filter = plan.Filter, FilterRows = true } : chosen;
+    }
 
     internal void Validate()
     {

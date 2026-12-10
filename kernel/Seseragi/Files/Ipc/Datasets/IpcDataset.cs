@@ -38,24 +38,7 @@ public sealed class IpcDataset : IDisposable, IAsyncDisposable
         FileSchema = fileSchema;
         if (options.UnifyDictionaries && options.Schema is { } declared) fileSchema = DictionaryUnifier.Declared(fileSchema, declared);
         Partitions = partitions;
-        // The files' columns (a partition column of the same name in its place: the path's value wins), then the
-        // other partition columns, then the file path.
-        List<Field> fields = [.. fileSchema.FieldsList.Select(f => partitions?.IndexOf(f.Name) is int p and >= 0 ? PartitionField(p, views: true) : f)];
-        for (int p = 0; p < (partitions?.Fields.Length ?? 0); p++)
-        {
-            if (fileSchema.GetFieldIndex(partitions!.Fields[p].Name) < 0) fields.Add(PartitionField(p, views: true));
-        }
-        if (options.FilePathColumn is { } path)
-        {
-            if (fields.Any(f => f.Name == path)) throw new ArgumentException($"The file path column '{path}' has the name of a column of the files.", nameof(options));
-            fields.Add(new Field(path, StringViewType.Default, nullable: false));
-        }
-        if (options.FileRowIndexColumn is { } position)
-        {
-            if (fields.Any(f => f.Name == position)) throw new ArgumentException($"The file row index column '{position}' has the name of a column of the files.", nameof(options));
-            fields.Add(new Field(position, Int64Type.Default, nullable: false));
-        }
-        Schema = new Schema(fields, fileSchema.Metadata);
+        Schema = new Schema(Columns(fileSchema), fileSchema.Metadata);
         DatasetFiles.CheckNames(options, Schema, message => new ArgumentException(message, nameof(options)));
         PartitionSchema = partitions is null ? null : new Schema([.. Enumerable.Range(0, partitions.Fields.Length).Select(p => PartitionField(p, views: true))], null);
     }
@@ -167,16 +150,32 @@ public sealed class IpcDataset : IDisposable, IAsyncDisposable
     /// The columns a filter reads: the columns from files (a partition column of the same name in its place), then the
     /// other partition columns, then the file path column.
     /// </summary>
-    internal Schema FilterSchema()
+    internal Schema FilterSchema() => new(Columns(FileSchema), null);
+
+    /// <summary>
+    /// The dataset's columns over <paramref name="fileSchema"/>: the files' columns (a partition column of the same name
+    /// in its place: the path's value wins), then the other partition columns, then the file path and the file row
+    /// index columns.
+    /// </summary>
+    /// <exception cref="ArgumentException">The file path or file row index column has the name of a column before it.</exception>
+    private List<Field> Columns(Schema fileSchema)
     {
-        List<Field> fields = [.. FileSchema.FieldsList.Select(f => Partitions?.IndexOf(f.Name) is int p and >= 0 ? PartitionField(p, views: true) : f)];
+        List<Field> fields = [.. fileSchema.FieldsList.Select(f => Partitions?.IndexOf(f.Name) is int p and >= 0 ? PartitionField(p, views: true) : f)];
         for (int p = 0; p < (Partitions?.Fields.Length ?? 0); p++)
         {
-            if (FileSchema.GetFieldIndex(Partitions!.Fields[p].Name) < 0) fields.Add(PartitionField(p, views: true));
+            if (fileSchema.GetFieldIndex(Partitions!.Fields[p].Name) < 0) fields.Add(PartitionField(p, views: true));
         }
-        if (Options.FilePathColumn is { } file && !fields.Any(f => f.Name == file)) fields.Add(new Field(file, StringViewType.Default, nullable: false));
-        if (Options.FileRowIndexColumn is { } position && !fields.Any(f => f.Name == position)) fields.Add(new Field(position, Int64Type.Default, nullable: false));
-        return new Schema(fields, null);
+        if (Options.FilePathColumn is { } path)
+        {
+            if (fields.Any(f => f.Name == path)) throw new ArgumentException($"The file path column '{path}' has the name of a column of the files.", "options");
+            fields.Add(new Field(path, StringViewType.Default, nullable: false));
+        }
+        if (Options.FileRowIndexColumn is { } position)
+        {
+            if (fields.Any(f => f.Name == position)) throw new ArgumentException($"The file row index column '{position}' has the name of a column of the files.", "options");
+            fields.Add(new Field(position, Int64Type.Default, nullable: false));
+        }
+        return fields;
     }
 
     /// <summary>Nothing is held open between reads; kept for stores that will hold connections.</summary>

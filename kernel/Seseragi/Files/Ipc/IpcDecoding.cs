@@ -1,10 +1,9 @@
-using System.Numerics;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
-using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.Ipc;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Filters;
 
 namespace Kaminari.Seseragi.Files.Ipc;
@@ -32,6 +31,7 @@ internal sealed class IpcDecoding
     private readonly int _parallelism;
     private readonly long _parallelFrom;
     private readonly RowFilter? _filter;
+    private readonly bool[]? _rest; // with a filter: the selected fields it does not read (decoded when it keeps a row)
 
     public IpcDecoding(IpcSchema schema, IpcReadOptions options)
     {
@@ -49,17 +49,18 @@ internal sealed class IpcDecoding
             FiltersExactly = lowered.Exact;
             if (Microsoft.FSharp.Core.OptionModule.IsSome(lowered.Program))
             {
-                _filter = new RowFilter(lowered.Program.Value, schema, _selected);
+                _filter = new RowFilter(lowered.Program.Value, schema);
                 if (Schema.FieldsList.FirstOrDefault(f => !Filterable(f.DataType)) is { } field)
-                    throw new NotSupportedException($"Rows of column '{field.Name}' ({field.DataType.Name}) cannot be filtered: "
+                    throw new NotSupportedException($"Rows of column '{field.Name}' ({ArrowTypes.Describe(field.DataType)}) cannot be filtered: "
                         + "list views, unions and run-end encoded arrays are read whole only (leave FilterRows off, or the column out).");
                 read = Union(_selected, _filter.Reads, schema.Fields.Length);
+                bool[] reads = _filter.Reads;
+                _rest = [.. Enumerable.Range(0, schema.Fields.Length).Select(i => (_selected is null || _selected[i]) && !reads[i])];
             }
         }
         Read = read;
         DictionaryIds = IpcFraming.DictionaryIds(schema.Fields, read);
         _rowIndex = options.RowIndexColumn;
-        _rowIndexOffset = options.RowIndexOffset;
         if (_rowIndex is { } index)
         {
             if (Schema.GetFieldIndex(index) >= 0) throw new ArgumentException($"The row index column '{index}' has the name of a column read.", nameof(options));
@@ -69,7 +70,6 @@ internal sealed class IpcDecoding
     }
 
     private readonly string? _rowIndex;
-    private readonly long _rowIndexOffset;
 
     /// <summary>The schema of the columns decoded (the selected columns).</summary>
     public Schema Schema { get; }
@@ -79,12 +79,12 @@ internal sealed class IpcDecoding
 
     /// <summary>
     /// A decoded batch as delivered: the row index put first when asked, numbered from <paramref name="next"/> (the rows
-    /// of the data before this batch, the offset aside), which then moves past every row the batch's message held.
-    /// Called in the order of the data.
+    /// of the data before this batch), which then moves past every row the batch's message held. Called in the order of
+    /// the data.
     /// </summary>
     public RecordBatch Deliver(IpcDecoded decoded, ref long next)
     {
-        long start = next + _rowIndexOffset;
+        long start = next;
         next += decoded.Rows;
         RecordBatch batch = decoded.Batch;
         if (_rowIndex is null) return batch;
@@ -98,6 +98,14 @@ internal sealed class IpcDecoding
 
     /// <summary>Whether rows are filtered (batches may then come empty: readers pass over them).</summary>
     public bool Filters => _filter is not null;
+
+    /// <summary>Whether a batch delivered is passed over (disposed here): rows are filtered and it holds none.</summary>
+    public bool PassOver(RecordBatch batch)
+    {
+        if (batch.Length > 0 || !Filters) return false;
+        batch.Dispose();
+        return true;
+    }
 
     /// <summary>The top-level fields whose buffers are read: the selected ones and those the filter reads (null: all).</summary>
     public bool[]? Read { get; }
@@ -151,14 +159,14 @@ internal sealed class IpcDecoding
             body.Prepare(header, IpcIO.Plan(_schema.Fields, filter.Reads, message, version), _parallelism, _parallelFrom);
             Arrays(IpcBatchDecoder.Decode(_schema.Fields, filter.Reads, header, version, body, dictionaries, _validateUtf8));
             ulong[] mask = new ulong[Masks.Words(length)];
-            IArrowArray[] arguments = [.. filter.Arguments.Select(a => Argument(columns[a.Column]!, a.Fields))];
+            IArrowArray[] arguments = [.. filter.Arguments.Select(a => ArrowProjection.Below(columns[a.Column]!, a.Fields))];
             int kept = filter.Program.Evaluate(arguments, length, mask);
-            if (kept > most) kept = Truncate(mask, (int)most);
+            if (kept > most) kept = Masks.KeepFirst(mask, (int)most);
             ulong[]? keptRows = _rowIndex is null ? null : mask; // the rows' numbers, for the row index
             if (kept == 0) return new IpcDecoded(Empty(), length, keptRows);
 
             // Then the other selected columns.
-            bool[] rest = [.. Enumerable.Range(0, fields).Select(i => (_selected is null || _selected[i]) && !filter.Reads[i])];
+            bool[] rest = _rest!;
             body.Prepare(header, IpcIO.Plan(_schema.Fields, rest, message, version), _parallelism, _parallelFrom);
             Arrays(IpcBatchDecoder.Decode(_schema.Fields, rest, header, version, body, dictionaries, _validateUtf8));
 
@@ -203,45 +211,6 @@ internal sealed class IpcDecoding
     private RecordBatch Empty() =>
         new(Schema, [.. Schema.FieldsList.Select(f => ArrowArrayFactory.BuildArray(IpcBatchDecoder.Empty(f.DataType).ToArrayData()))], 0);
 
-    /// <summary>Keeps the first <paramref name="most"/> set bits of a mask; returns how many it keeps.</summary>
-    private static int Truncate(Span<ulong> mask, int most)
-    {
-        int left = most;
-        for (int w = 0; w < mask.Length; w++)
-        {
-            int set = BitOperations.PopCount(mask[w]);
-            if (set <= left)
-            {
-                left -= set;
-                continue;
-            }
-            ulong word = mask[w];
-            ulong keep = 0;
-            for (; left > 0; left--)
-            {
-                ulong lowest = word & (ulong)-(long)word;
-                keep |= lowest;
-                word ^= lowest;
-            }
-            mask[w] = keep;
-            mask[(w + 1)..].Clear();
-            break;
-        }
-        return most - left;
-    }
-
-    /// <summary>A struct field of a column, down <paramref name="fields"/>.</summary>
-    private static IArrowArray Argument(IArrowArray column, string[] fields)
-    {
-        IArrowArray current = column;
-        foreach (string name in fields)
-        {
-            var parent = (StructArray)current;
-            current = parent.Fields[((StructType)parent.Data.DataType).GetFieldIndex(name)];
-        }
-        return current;
-    }
-
     /// <summary>Whether <see cref="ArrowFilter"/> filters arrays of a type.</summary>
     private static bool Filterable(IArrowType type) => type switch
     {
@@ -257,7 +226,7 @@ internal sealed class IpcDecoding
     /// <summary>A lowered row filter: its program, the top-level fields it reads and, per argument, the field and the struct fields below it.</summary>
     private sealed class RowFilter
     {
-        public RowFilter(FilterProgram program, IpcSchema schema, bool[]? selected)
+        public RowFilter(FilterProgram program, IpcSchema schema)
         {
             Program = program;
             Reads = new bool[schema.Fields.Length];
