@@ -666,110 +666,11 @@ await using var reader = await AvroReader.OpenAsync(path, new()
 `PARQUET:field_id` field metadata (`ArrowFieldIds` in Sazanami), and Arrow field ids are written back as Avro ids.
 Sazanami's `ArrowRows` reads the batches row by row, by name or by field id.
 
-## Excel features
+## Excel
 
-**Workbooks** (`ExcelWorkbook`): opened from a path, a stream or memory (`ReadOnlyMemory<byte>`, read in place: the
-caller keeps it unchanged until the workbook is disposed; `ExcelReader.Open` takes the same); the format is detected from the content (a zip whose
-workbook part is XML: xlsx, transitional or strict OOXML; or BIFF12 records: xlsb; an OLE2 compound file with a BIFF8
-workbook stream: xls; a zip whose `mimetype` (or manifest) says OpenDocument spreadsheet: ods; XML whose root is
-`office:document` of that type: flat ods). `Sheets` (name, tab position, visibility, kind: worksheet, chart sheet or
-other), `Tables` (name, sheet, range, header and totals rows; none in xls and ods), `Date1904` (in ods, a 1904-01-01
-null date). A stream that cannot seek is copied into native memory first. Encrypted workbooks (password-protected xlsx
-and xlsb in an OLE2 file; xls with a FILEPASS record, which Excel also writes for workbooks that are only structure-
-or sheet-protected; ods with manifest encryption data), BIFF2–BIFF7 xls and other OpenDocument types are recognised
-and refused by name.
-
-**Reading** (`ExcelReader`, `ExcelReadOptions`, or `ExcelWorkbook.OpenSheet` for several sheets of one open
-workbook): one sheet or table, synchronously or asynchronously, as record batches of `BatchSize` rows in native
-memory. Opening reads the header and the inference window, so `Schema` is known at once; the rest of the sheet is
-decompressed and parsed as the batches are read.
-
-* Sheet by `SheetName` (case-insensitive) or `SheetIndex` (tab position, chart sheets counted; reading a chart sheet
-  raises `ArgumentException`); `TableName` reads a table's range with its own header row
-  and without its totals row.
-* Header: the first row with a value (a table's first row); blank names become `__UNNAMED__i`, repeated names
-  `name_1`, `name_2`… (as Python Polars); without a header, `column_1`, `column_2`…
-* Columns span from the leftmost value to the rightmost cell of the header, the window or the declared dimension.
-  `DropEmptyColumns` leaves out columns without a name and without values in the window; `Columns` /
-  `ColumnIndices` project (sheet order). A value outside the known columns later raises `ExcelValueException`, as
-  does a value in a dropped column.
-* Types are inferred over `InferSchemaLength` rows (null: the whole sheet, buffered; 0: all text): whole numbers
-  Int64, other numbers Float64, booleans Boolean, text Utf8; by number format, dates Date32, dates with times
-  Timestamp(µs), times of day Time64(µs) (a time format over a whole serial is a date-time), elapsed times
-  Duration(µs); any other mix, or no value, Utf8. String columns take any value as text (integral numbers without
-  a fraction, shortest round-trip numbers, `true`/`false`, ISO 8601 with a space). A later value that does not fit an
-  inferred type (including text in a numeric column) raises `ExcelValueException` with the sheet and cell address.
-* `SchemaOverrides` (by column name): numbers to integer types (integral and in range), floating point, Decimal128
-  (exact at the scale), Utf8, Date32/Date64, Timestamp (any unit; finer parts refused; a time zone reads the clock
-  times as that zone's local time), Time32/Time64, Duration; text parsed (invariant culture, ISO 8601); booleans to
-  Boolean or Utf8.
-* Error values (`#N/A`, `#DIV/0!`, `#SPILL!`, any code) and empty text (a formula's `""`) read as empty cells. `DropEmptyRows` skips rows without values;
-  kept empty rows lie between rows with values. `RaiseIfEmpty` raises `ExcelFormatException` for a sheet without
-  data rows.
-* Cells: numbers, shared strings, inline strings (rich runs concatenated, phonetic runs left out), formula results
-  (`t="str"` and cached values), booleans, errors, ISO 8601 dates (`t="d"`); rows and cells without `r` take the
-  next position; `_xHHHH_` escapes, entities and CDATA decoded.
-* xlsb cells ([MS-XLSB]): RK numbers (integers, doubles, either divided by 100), doubles, booleans, errors, inline,
-  rich and shared strings, and the cached values of formulas; number formats come from `styles.bin`, so dates stored
-  as RK integers read as dates. Records the reader does not use (formatting, alternate-content and future-record
-  blocks) are skipped; the one-byte types 12 to 18, unassigned among the cell records, raise `ExcelFormatException`.
-* xls cells ([MS-XLS], BIFF8): Number, RK and MulRk numbers, LabelSst and Label strings, BoolErr booleans and
-  errors, and the cached values of formulas (string results from the String record that follows, which may run on
-  into Continue records); Blank and MulBlank add nothing. Shared strings may break across Continue records
-  (characters, formatting runs, phonetic data); their declared counts are not trusted. Number formats come from the
-  Format and XF records (XF indexes count style XFs too). Cells must come in increasing row order and, within a row,
-  increasing column order, as Excel writes them: others raise `ExcelFormatException`, as does an RString cell
-  (BIFF5/7, not described by [MS-XLS]). Embedded charts' substreams inside a sheet are skipped, and other records
-  (formatting, layout, objects) too. Dialog and macro sheets are listed as `Other`.
-* Compound files ([MS-CFB]): versions 3 and 4, the DIFAT, the mini stream; the workbook stream named "Workbook", or
-  "Book" (some writers give BIFF8 the BIFF5 name). Counts and sector numbers are checked before anything is
-  allocated, chains are followed once (a cycle or a link past the allocation table raises `ExcelFormatException`),
-  and a file cut short fails only when a missing sector is read. Streams are read at offsets, so several sheets can
-  be open at once.
-* OpenDocument cells ([ODF 1.3] part 3): values by `office:value-type` — float, percentage and currency numbers;
-  dates and date-times (a column is a date column when no value has a time of day; a zone suffix is ignored);
-  times, read as times of day, or as durations when the cell's data style does not wrap at 24 hours
-  (`number:truncate-on-overflow="false"`, found through parent styles and column and row default cell styles) or
-  the value lies outside a day; booleans; strings (`office:string-value`, else the paragraphs joined by line feeds,
-  their text as written, as LibreOffice reads it, with `text:s`, `text:tab` and `text:line-break` expanded; notes,
-  annotations, ruby annotations and drawing objects left out). LibreOffice's error results
-  (`calcext:value-type="error"`) are errors; cells without a value type are empty. Rows and cells repeat
-  (`number-rows-repeated`, `number-columns-repeated`): empty repeats only move the position, others are emitted;
-  values past 1,048,576 rows or 16,384 columns raise `ExcelFormatException`. Covered cells read like cells; row and
-  column groups are entered; shapes, forms and tables nested in cells are skipped. Sheets hidden by their table
-  style (`table:display="false"`) are `Hidden`.
-* OpenDocument containers: the sheets follow one another in one document (content.xml, or the flat file), so they
-  are found on demand: opening reads the styles and stops at the first sheet's start tag; reading a sheet goes on
-  from there on the same stream, skipping the sheets before it, so the document is decompressed once; only
-  `Sheets` (or an error that lists them) scans to the end. A sheet already passed is read by starting the document
-  again at its offset (decompressing what comes before it, or seeking in a flat file). Structural errors past the
-  sheets read surface only when the rest is scanned.
-* Dates: the 1900 system with Lotus's fictitious 1900-02-29 (serial 60 reads as 1900-02-28), the 1904 system;
-  times rounded to the nearest microsecond.
-
-**Writing** (`ExcelWriter`, `ExcelWriteOptions`): Arrow batches as one sheet, streaming, to a path, a stream or an
-`IBufferWriter<byte>`. Rows are encoded as they
-arrive and compressed into the sheet's zip entry; shared strings, styles, the workbook and the package parts follow
-on `Complete`. `SheetName` (validated as Excel requires), `IncludeHeader`, number formats per temporal kind
-(`DateFormat`, `DatetimeFormat`, `TimeFormat`, `DurationFormat`), `SharedStrings` (default on; off writes inline
-strings and keeps nothing in memory), `Autofit` (widths from the header and the first `AutofitRows` rows, held back
-until then), `FreezeHeader`, `CompressionLevel`. Asynchronous writes go through the entry stream; the zip directory is
-written synchronously on completion.
-
-## Excel type mapping (writing)
-
-* Boolean → boolean cell; Int8..Int32, UInt8..UInt32 → number; Int64, UInt64 → number up to 2^53 in magnitude, text
-  beyond; Float16/Float32 → number in the shortest single-precision form; Float64 → shortest round-trip number;
-  NaN and infinities → `#NUM!` error cell.
-* Decimal32..256 → number when the shortest round-trip text of the nearest double is the same decimal value, text
-  otherwise.
-* Utf8, LargeUtf8, Utf8View, dictionaries of strings → string cells (leading or trailing whitespace preserved,
-  characters XML cannot carry and literal `_xHHHH_` escaped).
-* Date32/Date64 (midnight), Timestamp of any unit (a zoned value as the wall-clock time in its zone), Time32/Time64,
-  Duration → serial numbers with the format of their kind; the nearest double of the microsecond value.
-* Null type → empty cells. Refused (`NotSupportedException`): binary, nested and interval types, sub-microsecond
-  parts, dates before 1900-01-01 or after 9999-12-31, strings over 32,767 UTF-16 units, more than 1,048,576 rows,
-  more than 16,384 columns.
+Workbooks read as record batches (xlsx, xlsb, xls and OpenDocument spreadsheets, the format found from the content;
+one sheet or table streamed; header, inference, overrides, projection) and record batches written as one xlsx sheet,
+streaming. See [Excel/README.md](Excel/README.md), and its folders' READMEs.
 
 ## Code map
 
@@ -802,18 +703,8 @@ written synchronously on completion.
 | `IO/RowFilter.cs` | A file reader's row filter (lowered by the query compiler): the columns decoded (the selected ones and those it reads) and its program; evaluated on each decoded batch and compacted with `ArrowFilter` (JSON), or by a reader that decodes the columns it reads first (CSV). |
 | `Csv/` | CSV: reading, writing, typed rows, datasets. See [Csv/README.md](Csv/README.md). |
 | `IO/LineSkip.cs`, `IO/RandomAccessSlice.cs` | Raw lines passed over at the start of a text input (memory, ranged sources, streams; a CRLF split between chunks), and a source read from an offset (local sources stay local: memory sliced, mapping shifted). |
-| `Excel/ExcelWorkbook.cs`, `ExcelReader.cs`, `ExcelWriter.cs`, `ExcelTypes.cs` | Public Excel API: workbook (format detection, sheets, tables), reader and options, writer and options, sheet and table records, `ExcelFormatException`, `ExcelValueException`. |
-| `Excel/ExcelNumberFormat.cs` | Number format classification (Number, Date, DateTime, Time, Duration): built-in ids and format codes (first section; quotes, escapes, fills, brackets skipped except elapsed-time brackets; `m` as minutes or months by its neighbours). |
-| `Excel/ExcelDates.cs`, `ExcelCellReference.cs` | Serial numbers ↔ Unix days and microseconds (1900 leap bug, 1904 system); A1 references and ranges. |
-| `Excel/Xml/` | `XmlSpanScanner` (allocation-free tokenizer over complete UTF-8: one scalar pass per tag, local names, no entity expansion), `XmlAttributeEnumerator` (attributes in one walk), `XmlText` (entities, `_xHHHH_`, numbers). |
-| `Excel/Packaging/OpcPackage.cs` | The zip package of xlsx and xlsb: case-insensitive part names, relationships, small parts read whole. |
-| `Excel/Packaging/CompoundFile.cs`, `CompoundFileStream.cs`, `RandomAccessSource.cs` | OLE2 compound files: header, DIFAT, FAT, directory (the root's children), mini FAT and mini stream; a stream over a sector chain (consecutive sectors read at once); reads at offsets of a file handle, native memory or a gated stream. |
-| `Excel/Xlsx/` | `XlsxWorkbook` (workbook, styles, tables; shared strings on first sheet), `XlsxSharedStrings` (`<si>` by `<si>`), `XlsxSheetSource` (rows parsed once buffered whole). |
-| `Excel/Xlsb/` | `Biff12` (record headers, the record types used, bounds-checked field reads, UTF-16 to UTF-8), `XlsbWorkbook` (workbook.bin, styles.bin, table parts), `XlsbSharedStrings`, `XlsbSheetSource` (records parsed once buffered whole; a row handed out at the next row header). |
-| `Excel/Xls/` | `Biff8` (record types, `BiffRecords` pulling records from a buffer, `BiffText` for strings across Continue records), `XlsWorkbook` (globals: sheets, 1904, formats, XFs, where the SST sits; dialog sheets by WsBool), `XlsSharedStrings` (SST and Continue records, a push parser), `XlsSheetSource` (worksheet substream to rows; formula strings, nested substreams). |
-| `Excel/Ods/` | `OdsWorkbook` (detection, encryption check, the on-demand scan of the document, sheets by offset), `OdsStyles` (hidden table styles, elapsed-time cell styles through parents, the null date), `OdsValues` (xsd dates and durations to microseconds), `OdsSheetSource` (a table to rows: repeats, value types, paragraph text). |
-| `Excel/Reading/` | The format-neutral half: `SheetCells` (cell model, row buffer, `SheetSource`), `WorkbookSource`, `ChunkReader` (a part decompressed into a native buffer, refilled between complete chunks), `SharedStringStore` (native UTF-8 plus offsets), `SheetReader` (header, window, inference, projection, batches), `ColumnAppenders` (cells to native builders per Arrow type), `CellText` (cells as text). |
-| `Excel/Writing/` | `CellSink` (the format-neutral cell writer the encoders use) and `XlsxCellSink`, `XmlOut` (native UTF-8 output with escaping), `SharedStringTable` (open-addressing hash over native memory), `CellEncoders` (Arrow values to cells), `XlsxParts` (styles, workbook, relationships, content types). |
+| `Excel/` | Excel: workbooks (xlsx, xlsb, xls, ods) read, xlsx written. See [Excel/README.md](Excel/README.md). |
+| `IO/RandomAccessSource.cs`, `IO/NativeCopy.cs` | A seekable stream read at offsets by several readers (`RandomAccessSource`: a file handle, bytes in memory, or any stream under a gate) and a read-only stream over a range of a source (`RandomAccessStream`); a stream that cannot seek copied into native memory (`NativeCopy`). |
 | `Ipc/IpcFile.cs`, `IpcReader.cs`, `IpcStreamReader.cs`, `IpcReadOptions.cs`, `IpcFormatException.cs` | Public Arrow IPC API: the file (footer, blocks, format detection), its reader (dictionaries, a stream's by batch, projection, mapping), the stream reader (framing, skipping unselected buffers), options, the exception. |
 | `Ipc/IpcStreamIndex.cs` | The scan of data in the stream format read at offsets: blocks, rows and dictionary batches before each record batch, kept as bytes by datasets. |
 | `Ipc/IpcWriter.cs`, `IpcWriteOptions.cs` | Public IPC writer and its options (`IpcFormat`); messages written with their bodies' padding, the footer's blocks. The codec's writing half is Sazanami's `Arrow/Ipc`: `FlatBufferWriter` (front to back), `IpcMetadataWriter` (schema, messages, footer), `IpcBatchEncoder` (arrays to nodes and buffers, compression, layout), `IpcMessageEncoder` (batches to messages, dictionaries as written, framing), `IpcSchemaMessage` (Parquet's `ARROW:schema`). |
