@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 
 namespace Kaminari.Sazanami.Text;
 
@@ -41,6 +42,46 @@ internal static partial class IsoTemporal
         long dayOfYear = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
         return era * 146_097 + yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear - 719_468;
     }
+
+    /// <summary>
+    /// The whole seconds since the epoch (floored: before it too) of <paramref name="value"/> in a unit
+    /// <paramref name="perSecond"/> of which make a second (1, 1 000, 1 000 000 or 1 000 000 000), and in
+    /// <paramref name="rest"/> the units past them (0 to <paramref name="perSecond"/> − 1). The divisor is a constant per unit.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long FloorSeconds(long value, long perSecond, out long rest)
+    {
+        long seconds = perSecond switch
+        {
+            1_000_000 => Math.DivRem(value, 1_000_000L, out rest),
+            1_000 => Math.DivRem(value, 1_000L, out rest),
+            1_000_000_000 => Math.DivRem(value, 1_000_000_000L, out rest),
+            _ => Math.DivRem(value, 1L, out rest),
+        };
+        if (rest < 0)
+        {
+            seconds--;
+            rest += perSecond;
+        }
+        return seconds;
+    }
+
+    /// <summary>The days since 1970-01-01 of <paramref name="seconds"/> since the epoch (floored), and the second of that day.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long FloorDays(long seconds, out int secondOfDay)
+    {
+        long days = Math.DivRem(seconds, 86_400L, out long rest);
+        if (rest < 0)
+        {
+            days--;
+            rest += 86_400;
+        }
+        secondOfDay = (int)rest;
+        return days;
+    }
+
+    /// <summary>The days since 1970-01-01 of <paramref name="millis"/> since the epoch (floored: a Date64 value).</summary>
+    public static long DaysOfMillis(long millis) => Math.DivRem(millis, 86_400_000L, out long rest) - (rest < 0 ? 1 : 0);
 
     /// <summary>Writes <paramref name="days"/> since 1970-01-01 as <c>yyyy-MM-dd</c>; returns the bytes written.</summary>
     public static int FormatDate(long days, Span<byte> destination)

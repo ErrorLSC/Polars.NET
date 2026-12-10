@@ -8,10 +8,46 @@ namespace Kaminari.Sazanami.Json;
 
 /// <summary>
 /// The bytes of JSON strings: where a run of plain string bytes stops (16 bytes at a time, on .NET's portable vectors),
-/// and the unescaped UTF-8 of a string's content.
+/// the unescaped UTF-8 of a string's content, and a byte escaped for writing.
 /// </summary>
 internal static class JsonStrings
 {
+    /// <summary>The longest escape of one byte (<see cref="Escape"/>): <c>\u00xx</c>.</summary>
+    public const int MaxEscapeBytes = 6;
+
+    /// <summary>
+    /// Writes the escape of <paramref name="b"/> (a quote, a backslash or a control byte) to <paramref name="destination"/>
+    /// (at least <see cref="MaxEscapeBytes"/> long): <c>\" \\ \b \t \n \f \r</c> by name, the others as
+    /// <c>\u00xx</c> with lowercase hex digits (uppercase with <paramref name="upperHex"/>); returns the bytes written.
+    /// </summary>
+    public static int Escape(byte b, Span<byte> destination, bool upperHex = false)
+    {
+        destination[0] = (byte)'\\';
+        byte name = b switch
+        {
+            (byte)'"' => (byte)'"',
+            (byte)'\\' => (byte)'\\',
+            (byte)'\b' => (byte)'b',
+            (byte)'\t' => (byte)'t',
+            (byte)'\n' => (byte)'n',
+            (byte)'\f' => (byte)'f',
+            (byte)'\r' => (byte)'r',
+            _ => 0,
+        };
+        if (name != 0)
+        {
+            destination[1] = name;
+            return 2;
+        }
+        ReadOnlySpan<byte> digits = upperHex ? "0123456789ABCDEF"u8 : "0123456789abcdef"u8;
+        destination[1] = (byte)'u';
+        destination[2] = (byte)'0';
+        destination[3] = (byte)'0';
+        destination[4] = digits[b >> 4];
+        destination[5] = digits[b & 0xF];
+        return MaxEscapeBytes;
+    }
+
     /// <summary>
     /// The first quote, backslash, control byte or non-ASCII byte at or after <paramref name="from"/>, or the span's
     /// length when there is none. One signed compare finds both control and non-ASCII bytes (those are below 0x20 as

@@ -4,6 +4,7 @@ using System.Buffers.Text;
 using System.Globalization;
 using System.Text;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Variants;
@@ -242,47 +243,20 @@ public static class VariantJson
         }
     }
 
-    /// <summary>Text as a JSON string, escaped as Jackson's <c>JsonGenerator.writeString</c> escapes it.</summary>
+    /// <summary>Text as a JSON string, escaped as Jackson's <c>JsonGenerator.writeString</c> escapes it (uppercase hex).</summary>
     private static void JsonString(ReadOnlySpan<byte> utf8, IBufferWriter<byte> output)
     {
         Raw(output, "\""u8);
-        int start = 0;
-        for (int i = 0; i < utf8.Length; i++)
+        for (int stop = JsonStrings.StopNarrow(utf8, 0); stop < utf8.Length; stop = JsonStrings.StopNarrow(utf8, 0))
         {
-            byte b = utf8[i];
-            if (b >= 0x20 && b != (byte)'"' && b != (byte)'\\') continue;
-            Raw(output, utf8[start..i]);
-            ReadOnlySpan<byte> escape = b switch
-            {
-                (byte)'"' => "\\\""u8,
-                (byte)'\\' => "\\\\"u8,
-                (byte)'\n' => "\\n"u8,
-                (byte)'\r' => "\\r"u8,
-                (byte)'\t' => "\\t"u8,
-                (byte)'\b' => "\\b"u8,
-                (byte)'\f' => "\\f"u8,
-                _ => default,
-            };
-            if (escape.IsEmpty)
-            {
-                // Written straight into the output: \u00XX.
-                Span<byte> unicode = output.GetSpan(6);
-                "\\u00"u8.CopyTo(unicode);
-                unicode[4] = HexDigits[b >> 4];
-                unicode[5] = HexDigits[b & 0xF];
-                output.Advance(6);
-            }
-            else
-            {
-                Raw(output, escape);
-            }
-            start = i + 1;
+            Raw(output, utf8[..stop]);
+            output.Advance(JsonStrings.Escape(utf8[stop], output.GetSpan(JsonStrings.MaxEscapeBytes), upperHex: true));
+            utf8 = utf8[(stop + 1)..];
         }
-        Raw(output, utf8[start..]);
+        Raw(output, utf8);
         Raw(output, "\""u8);
     }
 
-    private static ReadOnlySpan<byte> HexDigits => "0123456789ABCDEF"u8;
 
     private static void Raw(IBufferWriter<byte> output, ReadOnlySpan<byte> bytes)
     {

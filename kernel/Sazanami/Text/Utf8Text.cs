@@ -4,9 +4,12 @@ using System.Text.Unicode;
 
 namespace Kaminari.Sazanami.Text;
 
-/// <summary>Where UTF-8 stops being valid, and text shortened for messages.</summary>
+/// <summary>Where UTF-8 stops being valid, its byte order mark, and text shortened for messages.</summary>
 internal static class Utf8Text
 {
+    /// <summary>The UTF-8 byte order mark (U+FEFF encoded): EF BB BF.</summary>
+    public static ReadOnlySpan<byte> ByteOrderMark => [0xEF, 0xBB, 0xBF];
+
     /// <summary>The longest value <see cref="Shown(ReadOnlySpan{byte})"/> shows whole, in UTF-8 bytes.</summary>
     public const int ShownBytes = 60;
 

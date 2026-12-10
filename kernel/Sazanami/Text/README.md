@@ -9,7 +9,7 @@ a decoder or a record splitter of your own.
 | You need | Use |
 |---|---|
 | The encoding of a code page, a name or a byte order mark; the decoder that reads it into UTF-8 | `TextEncodings` (`Resolve`, `DetectBom`, `TryChoose`, `Decoder`) |
-| Where UTF-8 stops being valid; a value shortened for an error message (60 bytes, whole characters, "…") | `Utf8Text` (`FirstInvalid`, `ValidPrefix`, `Shown`) |
+| Where UTF-8 stops being valid; its byte order mark; a value shortened for an error message (60 bytes, whole characters, "…") | `Utf8Text` (`FirstInvalid`, `ValidPrefix`, `ByteOrderMark`, `Shown`) |
 | Bytes of an encoding decoded into UTF-8 | `TextDecoder`: `Utf8TextDecoder`, `Utf16TextDecoder`, `LegacyText` (table code pages), `SequentialTextDecoder` (any other) |
 | UTF-16 code units (either byte order) into UTF-8, fast outside ASCII; a string into UTF-8 in native memory, long ones in pieces side by side | `Utf16Utf8` (`Transcode`: `Utf8.FromUtf16`'s results exactly; `TryToUtf8`) |
 | UTF-8 encoded into another encoding | `TextEncoder`: `Utf16TextEncoder`, `TableTextEncoder`, `NetTextEncoder` |
@@ -21,6 +21,7 @@ a decoder or a record splitter of your own.
 | Eight ASCII digits at once | `AsciiDigits` |
 | ISO 8601 dates, times, timestamps and durations (JSON) | `IsoTemporal` (read exactly to the nanosecond, and written as the engine writes them; .NET's TimeSpan text read too) |
 | Pieces of temporal text for other layouts (CSV): a clock, a fixed number of digits, an offset as `±HHMM` | `IsoTemporal` (`FormatClock`, `FormatDigits`, `FormatOffset(compact: true)`) |
+| A timestamp of a unit split into whole seconds and the rest, seconds into days and the second of the day, a Date64 into days (all floored) | `IsoTemporal` (`FloorSeconds`, `FloorDays`, `DaysOfMillis`) |
 | Temporal values in the engine's CSV patterns | `TemporalPatterns` (inferred per column group, then parsed) |
 | A date / time format compiled once (a .NET format, or chrono's with '%') | `TemporalFormat` |
 | UTC offsets of a time zone at any instant | `TimeZoneOffsets` |
@@ -86,7 +87,8 @@ sequential reader reads it:
 
 * **`IsoTemporal`** reads ISO 8601 text exactly, leaving a unit coarser than the text to the caller, and writes it as
   the engine writes JSON: durations as ISO 8601 seconds (`PT1.5S`, zero `P0D`). The CSV writer builds its own layouts
-  from the same pieces.
+  from the same pieces. Writers split a timestamp before formatting it with `FloorSeconds` (a constant divisor per
+  unit) and `FloorDays`, so that instants before 1970 land on the right second and day.
 * **`TemporalPatterns`** reads temporal text as the engine's CSV reader does: its pattern lists run through an
   interpreter of the chrono rules they rely on. A column infers one pattern group; its values are parsed by that group.
 * **`TemporalFormat`** compiles a format once for many values: a .NET format (written as `DateTime.ToString` writes it

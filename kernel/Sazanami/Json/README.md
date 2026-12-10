@@ -1,7 +1,8 @@
 # Kaminari.Sazanami.Json
 
 JSON as the readers and the lakehouse clients read it: a token reader over UTF-8 held whole in a span, objects read by
-field name without copying, where a top-level array can be cut for parallel reads, and the unescaping of strings. A
+field name without copying, where a top-level array can be cut for parallel reads, and the unescaping and escaping of
+strings. A
 few helpers serve the public API's JSON entry points (normalizing documents, writing dictionaries). Look here before
 writing a JSON tokenizer, a field-by-field document reader or a string unescaper of your own.
 
@@ -12,7 +13,7 @@ writing a JSON tokenizer, a field-by-field document reader or a string unescaper
 | The tokens of UTF-8 JSON in one span, as `Utf8JsonReader` gives them (newline-delimited records, or one value) | `JsonTokenReader` (`Lines`, `Value`, `NextRecord`, `Read`, `Skip`, `TryGetInt64` / `TryGetDouble`, `CopyString`, `GetString`) |
 | A document's fields read by name (table metadata, catalog responses), nothing copied | `JsonFields` (`Names`, `Root`, `Collect`, `Items`, `Members`, `String`, `Utf8`, `Int64`, `Int32`, `Double`, `Boolean`, `Text`) over `JsonSlot`s |
 | Where a document of one top-level array can be cut between elements, in order or in parallel | `JsonArrayScanner` (`Scan`, `Summarize`, `Resume`, `EscapedAfter`) |
-| Where a run of plain string bytes stops; a string's content unescaped into UTF-8 | `JsonStrings` (`Stop`, `StopNarrow`, `Unescape`) |
+| Where a run of plain string bytes stops; a string's content unescaped into UTF-8; a byte escaped for writing (`\u00xx` in either case) | `JsonStrings` (`Stop`, `StopNarrow`, `Unescape`, `Escape`) |
 | A read failure at a byte offset | `JsonSyntaxException` (`Position`) |
 | A .NET value (scalars, dates, `Guid`, `byte[]`, `JsonElement`, dictionaries, sequences) as JSON text | `JsonValueEncoder.Encode` |
 | A `JsonElement` as .NET objects (`Dictionary<string, object?>`, `List<object?>`, `long`, `double`, `string`, `bool`) | `JsonNormalizeHelper.ConvertJsonElement` / `ConvertJsonElementToDict` |

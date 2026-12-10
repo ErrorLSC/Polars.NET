@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Sazanami.Json;
 
@@ -135,8 +136,8 @@ internal struct JsonArrayScanner
     {
         if (fileStart && position == 0)
         {
-            if (data.StartsWith("\uFEFF"u8)) position = 3;
-            else if (!final && "\uFEFF"u8.StartsWith(data)) return false;
+            if (data.StartsWith(Utf8Text.ByteOrderMark)) position = Utf8Text.ByteOrderMark.Length;
+            else if (!final && Utf8Text.ByteOrderMark.StartsWith(data)) return false;
         }
         int at = data[position..].IndexOfAnyExcept(" \t\r\n"u8);
         if (at < 0)

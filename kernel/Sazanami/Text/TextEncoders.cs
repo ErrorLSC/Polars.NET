@@ -58,7 +58,7 @@ internal abstract class TextEncoder(bool replace)
     /// </summary>
     public static ReadOnlySpan<byte> ByteOrderMark(int codePage) => codePage switch
     {
-        65001 => [0xEF, 0xBB, 0xBF],
+        65001 => Utf8Text.ByteOrderMark,
         1200 => [0xFF, 0xFE],
         1201 => [0xFE, 0xFF],
         12000 => [0xFF, 0xFE, 0x00, 0x00],

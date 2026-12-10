@@ -185,4 +185,27 @@ public class IsoTemporalTests
         Assert.True(IsoTemporal.TryParseDuration(Encoding.ASCII.GetBytes(text), out Int128 nanos));
         Assert.Equal((Int128)value * unitNanos, nanos);
     }
+
+    [Theory]
+    [InlineData(1L)]
+    [InlineData(1_000L)]
+    [InlineData(1_000_000L)]
+    [InlineData(1_000_000_000L)]
+    public void Instants_SplitFloored_IntoSecondsAndDays(long perSecond)
+    {
+        // Against floor division in 128 bits: before the epoch the rest stays positive.
+        long[] values = [0, 1, -1, perSecond - 1, perSecond, -perSecond, -perSecond - 1, 86_400 * perSecond - 1, -86_400 * perSecond, 1_700_000_123_456_789, -62_135_596_800 * Math.Min(perSecond, 1_000_000) - 7, long.MaxValue, long.MinValue];
+        foreach (long value in values)
+        {
+            long seconds = IsoTemporal.FloorSeconds(value, perSecond, out long rest);
+            Assert.Equal(FloorDiv(value, perSecond), seconds);
+            Assert.Equal((Int128)value - (Int128)seconds * perSecond, rest);
+            long days = IsoTemporal.FloorDays(seconds, out int secondOfDay);
+            Assert.Equal(FloorDiv(seconds, 86_400), days);
+            Assert.Equal((Int128)seconds - (Int128)days * 86_400, secondOfDay);
+            Assert.Equal(FloorDiv(value, 86_400_000), IsoTemporal.DaysOfMillis(value));
+        }
+
+        static long FloorDiv(long a, long b) => (long)(a / (Int128)b - (a % b < 0 ? 1 : 0));
+    }
 }
