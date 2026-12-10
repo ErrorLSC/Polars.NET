@@ -1,3 +1,4 @@
+using Apache.Arrow;
 using Apache.Arrow.Types;
 
 namespace Kaminari.Sazanami.Arrow.TypeSystem;
@@ -83,5 +84,19 @@ internal static class ArrowTypes
         Decimal128Type d => (d.Precision, d.Scale),
         Decimal256Type d => (d.Precision, d.Scale),
         _ => throw new ArgumentException($"{type.Name} is not a decimal type.", nameof(type)),
+    };
+
+    /// <summary>
+    /// The item field of a list of any layout (list, large list, list view, large list view, fixed-size list); null for
+    /// any other type, maps included.
+    /// </summary>
+    public static Field? ListItem(IArrowType type) => type switch
+    {
+        ListType l => l.ValueField,
+        LargeListType l => l.ValueField,
+        ListViewType l => l.ValueField,
+        LargeListViewType l => l.ValueField,
+        FixedSizeListType l => l.ValueField,
+        _ => null,
     };
 }

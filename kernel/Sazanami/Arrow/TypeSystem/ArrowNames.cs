@@ -100,15 +100,7 @@ internal static class ArrowNames
     private static Field Item(Field field, IArrowType target, string path, Func<string, string, string, string, Exception> twice) =>
         new(field.Name, Respell(field.DataType, target, path, twice), field.IsNullable, field.Metadata);
 
-    private static IArrowType? Element(IArrowType type) => type switch
-    {
-        ListType l => l.ValueDataType,
-        LargeListType l => l.ValueDataType,
-        ListViewType l => l.ValueDataType,
-        LargeListViewType l => l.ValueDataType,
-        FixedSizeListType l => l.ValueDataType,
-        _ => null,
-    };
+    private static IArrowType? Element(IArrowType type) => ArrowTypes.ListItem(type)?.DataType;
 
     /// <summary>
     /// The first level of the fields (top-level, then struct fields at any depth) holding two names equal ignoring

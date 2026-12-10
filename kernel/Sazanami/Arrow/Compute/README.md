@@ -82,7 +82,7 @@ once per pair of types; `Convert(array)` then applies it to every array.
 * **`For(schema)`** returns the unifier of a schema, or null when it holds no dictionary.
 * **`Apply(batch)`** remaps every dictionary column, at any depth, into a global dictionary that only grows (values in
   the order first seen). Batches must come in order. The batch is consumed: disposed, or its unchanged columns moved
-  over.
+  over; a batch it fails on (more values than the index type reaches) is disposed too.
 * The arrays made share the global dictionary's memory, which a batch keeps after the unifier is disposed.
 * **`Unified`** gives the type with Int32 indices; **`Declared`** the type with the index types a given schema
   declares.

@@ -107,7 +107,10 @@ internal sealed class DictionaryUnifier : IDisposable
         }
     }
 
-    /// <summary>The batch with its dictionaries unified; <paramref name="batch"/> is consumed (disposed, or its unchanged columns moved over).</summary>
+    /// <summary>
+    /// The batch with its dictionaries unified; <paramref name="batch"/> is consumed (disposed, or its unchanged columns
+    /// moved over), also when this throws.
+    /// </summary>
     public RecordBatch Apply(RecordBatch batch)
     {
         var columns = new IArrowArray[_columns.Length];
@@ -126,6 +129,7 @@ internal sealed class DictionaryUnifier : IDisposable
             {
                 if (_columns[c] is not null) columns[c].Dispose();
             }
+            batch.Dispose(); // consumed on failure too
             throw;
         }
         for (int c = 0; c < columns.Length; c++)

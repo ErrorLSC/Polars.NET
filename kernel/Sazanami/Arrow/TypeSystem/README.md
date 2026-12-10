@@ -13,6 +13,7 @@ of your own.
 | A type as messages show it (`int32`, `decimal128(10, 2)`, `timestamp[us, UTC]`) | `ArrowTypes.Describe` |
 | The precision and scale of any decimal type | `ArrowTypes.DecimalParameters` |
 | Nanoseconds in a time unit; how many of a unit make a second | `ArrowTypes.NanosPerUnit` / `ArrowTypes.UnitsPerSecond` |
+| The item field of a list of any layout (list, large, view, large view, fixed size) | `ArrowTypes.ListItem` |
 | A field's id from its metadata, or a field with another id | `ArrowFieldIds` (`Of`, `With`, `MetadataKey`) |
 | A field with another type, or with a metadata entry set (a mark), the rest kept | `ArrowFields` (`Retyped`, `Marked`) |
 | A file's field names matched to a table's ignoring case | `ArrowNames` (`Match`, `Respell`, `CaseTwins`) |
@@ -27,6 +28,8 @@ of your own.
   compared; a time zone of null and an empty one are the same.
 * **`Describe(type)`** writes the type for error messages, nested types included (`struct<a: int64>`,
   `list<int64>`, `dictionary<int32, ...>`).
+* **`ListItem(type)`** gives the item field of a list in any of its five layouts, null for any other type (maps
+  included): code that goes through lists whatever their layout takes it from here.
 
 ## ArrowFieldIds
 
