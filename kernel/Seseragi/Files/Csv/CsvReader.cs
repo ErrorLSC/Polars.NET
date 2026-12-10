@@ -729,56 +729,35 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
     public IEnumerable<RecordBatch> ReadBatches()
     {
         Begin();
-        return Batches();
-
-        IEnumerable<RecordBatch> Batches()
-        {
-            var state = new Delivery(this, _options.MaxRows ?? long.MaxValue, _options.RowIndexOffset);
-            using OrderedWindow<CsvUnit> window = Window(false, default);
-            for (int i = 0; state.Rows < state.Max && Has(window, i); i++)
-            {
-                CsvUnit unit = window.Take(i); // decoded here when no helper has started it
-                try
-                {
-                    unit = state.Check(i, unit, useAsync: false, default).GetAwaiter().GetResult();
-                    if (unit.End) yield break;
-                    while (state.Next(unit, out RecordBatch? batch)) yield return batch!;
-                    state.Done(unit);
-                }
-                finally
-                {
-                    unit.Dispose();
-                    _input.Release(i);
-                }
-            }
-        }
+        return DualMode.Blocking(ReadCoreAsync(useAsync: false, default));
     }
 
     /// <inheritdoc cref="ReadBatches"/>
     public IAsyncEnumerable<RecordBatch> ReadBatchesAsync(CancellationToken cancellationToken = default)
     {
         Begin();
-        return Batches(cancellationToken);
+        return ReadCoreAsync(useAsync: true, cancellationToken);
+    }
 
-        async IAsyncEnumerable<RecordBatch> Batches([EnumeratorCancellation] CancellationToken ct)
+    // The units taken in order (blocking: decoded here when no helper has started one), their batches delivered.
+    private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
+    {
+        var state = new Delivery(this, _options.MaxRows ?? long.MaxValue, _options.RowIndexOffset);
+        using OrderedWindow<CsvUnit> window = Window(useAsync, ct);
+        for (int i = 0; state.Rows < state.Max && Has(window, i); i++)
         {
-            var state = new Delivery(this, _options.MaxRows ?? long.MaxValue, _options.RowIndexOffset);
-            using OrderedWindow<CsvUnit> window = Window(true, ct);
-            for (int i = 0; state.Rows < state.Max && Has(window, i); i++)
+            CsvUnit unit = useAsync ? await window.TakeAsync(i).ConfigureAwait(false) : window.Take(i);
+            try
             {
-                CsvUnit unit = await window.TakeAsync(i).ConfigureAwait(false);
-                try
-                {
-                    unit = await state.Check(i, unit, useAsync: true, ct).ConfigureAwait(false);
-                    if (unit.End) yield break;
-                    while (state.Next(unit, out RecordBatch? batch)) yield return batch!;
-                    state.Done(unit);
-                }
-                finally
-                {
-                    unit.Dispose();
-                    _input.Release(i);
-                }
+                unit = await state.Check(i, unit, useAsync, ct).ConfigureAwait(false);
+                if (unit.End) yield break;
+                while (state.Next(unit, out RecordBatch? batch)) yield return batch!;
+                state.Done(unit);
+            }
+            finally
+            {
+                unit.Dispose();
+                _input.Release(i);
             }
         }
     }

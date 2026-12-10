@@ -148,24 +148,18 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
             return await OpenSourceAsync(source, source, options, mappable: false, useAsync, ct).ConfigureAwait(false);
         }
         // A stream read in order: its first bytes tell whether it is compressed.
-        byte[] head = new byte[4];
-        int got = 0;
+        byte[] head;
         try
         {
-            while (got < head.Length)
-            {
-                int n = useAsync ? await stream.ReadAsync(head.AsMemory(got), ct).ConfigureAwait(false) : stream.Read(head.AsSpan(got));
-                if (n == 0) break;
-                got += n;
-            }
+            head = await StreamInput.HeadAsync(stream, useAsync, ct).ConfigureAwait(false);
         }
         catch when (!options.LeaveOpen)
         {
             await stream.DisposeAsync().ConfigureAwait(false);
             throw;
         }
-        var prefixed = new PrefixedStream(head[..got], stream, options.LeaveOpen);
-        Stream data = StreamInput.Decompressed(prefixed, head.AsSpan(0, got), out _);
+        var prefixed = new PrefixedStream(head, stream, options.LeaveOpen);
+        Stream data = StreamInput.Decompressed(prefixed, head, out _);
         TextUnits input = options.Format == JsonFormat.Document
             ? JsonDocumentInput.Of(data, leaveOpen: false, options.UnitBytes)
             : new StreamInput(data, leaveOpen: false, options.UnitBytes, JsonLinesCut.Instance);
@@ -198,15 +192,8 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
     internal static async ValueTask<TextUnits> InputAsync(IRandomAccess source, JsonFormat format, bool map, int unitBytes, int threads,
         bool useAsync, CancellationToken ct)
     {
-        byte[] head = new byte[(int)Math.Min(4, source.Length)];
-        int got = 0;
-        while (got < head.Length)
-        {
-            int n = useAsync ? await source.ReadAtAsync(got, head.AsMemory(got), ct).ConfigureAwait(false) : source.ReadAt(got, head.AsSpan(got));
-            if (n <= 0) break;
-            got += n;
-        }
-        Stream decompressed = StreamInput.Decompressed(new RandomAccessStream(source, 0), head.AsSpan(0, got), out bool compressed);
+        byte[] head = await StreamInput.HeadAsync(new RandomAccessStream(source, 0), useAsync, ct).ConfigureAwait(false);
+        Stream decompressed = StreamInput.Decompressed(new RandomAccessStream(source, 0), head, out bool compressed);
         return (compressed, format) switch
         {
             (true, JsonFormat.Document) => JsonDocumentInput.Of(decompressed, leaveOpen: false, unitBytes),
@@ -366,102 +353,58 @@ public sealed class JsonReader : IDisposable, IAsyncDisposable
     public IEnumerable<RecordBatch> ReadBatches()
     {
         Begin();
-        return Batches();
-
-        IEnumerable<RecordBatch> Batches()
-        {
-            long max = _options.MaxRows ?? long.MaxValue, rows = 0, records = 0, lines = 0;
-            using OrderedWindow<JsonUnit> window = Window(false, default);
-            for (int i = 0; rows < max && Has(window, i); i++)
-            {
-                JsonUnit unit = window.Take(i); // decoded here when no helper has started it
-                try
-                {
-                    // A failure past the rows asked is not the reader's (the unit decoded up to MaxRows of its own, not
-                    // of the whole input): the unit is decoded again up to them.
-                    if (unit.Error is not null && _filter is null && rows + unit.Rows >= max)
-                    {
-                        unit.Dispose();
-                        unit = DecodeAsync(i, max - rows, useAsync: false, default).GetAwaiter().GetResult();
-                    }
-                    if (unit.Error is { } error) throw error.At(lines, records);
-                    if (unit.End) yield break;
-                    if (_filter is null && rows + unit.Rows > max)
-                    {
-                        unit.Dispose();
-                        unit = DecodeAsync(i, max - rows, useAsync: false, default).GetAwaiter().GetResult();
-                        if (unit.Error is { } again) throw again.At(lines, records);
-                    }
-                    for (int k = 0; k < unit.Batches.Count && rows < max; k++)
-                    {
-                        RecordBatch batch = unit.Batches[k]!;
-                        unit.Batches[k] = null;
-                        if (_settings.Indexed is not null) RowNumbers.Shift(batch.Column(0), records);
-                        // Filtered rows are counted as they are delivered: the last batch is cut to the limit.
-                        if (rows + batch.Length > max) batch = RowFilter.First(batch, (int)(max - rows));
-                        rows += batch.Length;
-                        yield return batch;
-                    }
-                    lines += unit.Lines;
-                    records += unit.Rows;
-                }
-                finally
-                {
-                    unit.Dispose();
-                    _input.Release(i);
-                }
-            }
-        }
+        return DualMode.Blocking(ReadCoreAsync(useAsync: false, default));
     }
 
     /// <inheritdoc cref="ReadBatches"/>
     public IAsyncEnumerable<RecordBatch> ReadBatchesAsync(CancellationToken cancellationToken = default)
     {
         Begin();
-        return Batches(cancellationToken);
+        return ReadCoreAsync(useAsync: true, cancellationToken);
+    }
 
-        async IAsyncEnumerable<RecordBatch> Batches([EnumeratorCancellation] CancellationToken ct)
+    // The units taken in order (blocking: decoded here when no helper has started one), their batches delivered.
+    private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
+    {
+        long max = _options.MaxRows ?? long.MaxValue, rows = 0, records = 0, lines = 0;
+        using OrderedWindow<JsonUnit> window = Window(useAsync, ct);
+        for (int i = 0; rows < max && Has(window, i); i++)
         {
-            long max = _options.MaxRows ?? long.MaxValue, rows = 0, records = 0, lines = 0;
-            using OrderedWindow<JsonUnit> window = Window(true, ct);
-            for (int i = 0; rows < max && Has(window, i); i++)
+            JsonUnit unit = useAsync ? await window.TakeAsync(i).ConfigureAwait(false) : window.Take(i);
+            try
             {
-                JsonUnit unit = await window.TakeAsync(i).ConfigureAwait(false);
-                try
-                {
-                    // A failure past the rows asked is not the reader's (the unit decoded up to MaxRows of its own, not
-                    // of the whole input): the unit is decoded again up to them.
-                    if (unit.Error is not null && _filter is null && rows + unit.Rows >= max)
-                    {
-                        unit.Dispose();
-                        unit = await DecodeAsync(i, max - rows, useAsync: true, ct).ConfigureAwait(false);
-                    }
-                    if (unit.Error is { } error) throw error.At(lines, records);
-                    if (unit.End) yield break;
-                    if (_filter is null && rows + unit.Rows > max)
-                    {
-                        unit.Dispose();
-                        unit = await DecodeAsync(i, max - rows, useAsync: true, ct).ConfigureAwait(false);
-                        if (unit.Error is { } again) throw again.At(lines, records);
-                    }
-                    for (int k = 0; k < unit.Batches.Count && rows < max; k++)
-                    {
-                        RecordBatch batch = unit.Batches[k]!;
-                        unit.Batches[k] = null;
-                        if (_settings.Indexed is not null) RowNumbers.Shift(batch.Column(0), records);
-                        // Filtered rows are counted as they are delivered: the last batch is cut to the limit.
-                        if (rows + batch.Length > max) batch = RowFilter.First(batch, (int)(max - rows));
-                        rows += batch.Length;
-                        yield return batch;
-                    }
-                    lines += unit.Lines;
-                    records += unit.Rows;
-                }
-                finally
+                // A failure past the rows asked is not the reader's (the unit decoded up to MaxRows of its own, not of
+                // the whole input): the unit is decoded again up to them.
+                if (unit.Error is not null && _filter is null && rows + unit.Rows >= max)
                 {
                     unit.Dispose();
-                    _input.Release(i);
+                    unit = await DecodeAsync(i, max - rows, useAsync, ct).ConfigureAwait(false);
                 }
+                if (unit.Error is { } error) throw error.At(lines, records);
+                if (unit.End) yield break;
+                if (_filter is null && rows + unit.Rows > max)
+                {
+                    unit.Dispose();
+                    unit = await DecodeAsync(i, max - rows, useAsync, ct).ConfigureAwait(false);
+                    if (unit.Error is { } again) throw again.At(lines, records);
+                }
+                for (int k = 0; k < unit.Batches.Count && rows < max; k++)
+                {
+                    RecordBatch batch = unit.Batches[k]!;
+                    unit.Batches[k] = null;
+                    if (_settings.Indexed is not null) RowNumbers.Shift(batch.Column(0), records);
+                    // Filtered rows are counted as they are delivered: the last batch is cut to the limit.
+                    if (rows + batch.Length > max) batch = RowFilter.First(batch, (int)(max - rows));
+                    rows += batch.Length;
+                    yield return batch;
+                }
+                lines += unit.Lines;
+                records += unit.Rows;
+            }
+            finally
+            {
+                unit.Dispose();
+                _input.Release(i);
             }
         }
     }

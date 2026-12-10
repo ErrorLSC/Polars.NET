@@ -2,14 +2,14 @@
 
 How `JsonWriter` writes the values of Arrow arrays as JSON. The writer itself (outputs, the layout of objects and lines,
 a document's array, errors at their row) is in the parent folder; the pipeline that cuts rows into pieces, encodes them
-side by side and writes them in order is `Files/IO/Writing` (`RowWriter`, `BatchCells`, `TextOut`). Everything here is
-internal.
+side by side and writes them in order is `Files/IO/Writing` (`RowWriter`, `BatchCells`, `ArrayCell`, `TextOut`).
+Everything here is internal.
 
 ## The files
 
 | File | What it holds |
 |---|---|
-| `JsonCells.cs` | `JsonCell` (one array's values written row by row over its pinned buffers: `IsNull`, `Write`, `WriteOrNull`; `Check`: a type JSON cannot hold, refused before anything is written; `For`: the cell of a type) and a cell per type: `NullCell`, `BooleanCell`, `IntegerCell<T>`, `FloatCell<T>`, `DecimalCell`, `BytesCell`, `ViewCell`, `FixedBinaryCell`, `DateCell`, `TimestampCell`, `TimeCell`, `DurationCell`, `ListCell`, `FixedListCell`, `StructCell`, `MapCell`, `DictionaryCell` |
+| `JsonCells.cs` | `JsonCell` (one array's values written row by row over its pinned buffers, on `Files/IO/Writing`'s `ArrayCell`: `IsNull`, `Write`, `WriteOrNull`; `Check`: a type JSON cannot hold, refused before anything is written; `For`: the cell of a type) and a cell per type: `NullCell`, `BooleanCell`, `IntegerCell<T>`, `FloatCell<T>`, `DecimalCell`, `BytesCell`, `ViewCell`, `FixedBinaryCell`, `DateCell`, `TimestampCell`, `TimeCell`, `DurationCell`, `ListCell`, `FixedListCell`, `StructCell`, `MapCell`, `DictionaryCell` |
 | `JsonText.cs` | `JsonText`: floats as the engine writes them, strings escaped in quotes, a field's name as its quoted string and a colon |
 
 ## Rules

@@ -101,24 +101,7 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
     /// <exception cref="CsvFormatException">A file cannot be read as the dataset's files are written, or its columns are not the dataset's (the message names it and the line).</exception>
     /// <exception cref="CsvValueException">A value its column's type cannot hold (the message names the file, the row and the line).</exception>
     /// <exception cref="FileNotFoundException">A file named does not exist.</exception>
-    public IEnumerable<RecordBatch> ReadBatches()
-    {
-        IAsyncEnumerator<RecordBatch> batches = ReadCoreAsync(useAsync: false, default).GetAsyncEnumerator();
-        try
-        {
-            while (DualMode.Sync(batches.MoveNextAsync())) yield return batches.Current;
-        }
-        finally
-        {
-            DualMode.Sync(Done(batches.DisposeAsync()));
-        }
-
-        static async ValueTask<bool> Done(ValueTask disposing)
-        {
-            await disposing.ConfigureAwait(false);
-            return true;
-        }
-    }
+    public IEnumerable<RecordBatch> ReadBatches() => DualMode.Blocking(ReadCoreAsync(useAsync: false, default));
 
     /// <inheritdoc cref="ReadBatches"/>
     public IAsyncEnumerable<RecordBatch> ReadBatchesAsync(CancellationToken cancellationToken = default) => ReadCoreAsync(useAsync: true, cancellationToken);

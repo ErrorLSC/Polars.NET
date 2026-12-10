@@ -675,10 +675,20 @@ internal sealed class StreamInput(Stream stream, bool leaveOpen, int unitBytes, 
         }
     }
 
-    /// <summary>
-    /// The stream decompressed when it starts with a gzip, zlib or zstd header (dataframe engines read these too), else the
-    /// stream as it is; <paramref name="head"/> holds its first bytes, already read from it.
-    /// </summary>
+    /// <summary>The first bytes of <paramref name="stream"/> that tell its compression (up to four: fewer when it ends first).</summary>
+    public static async ValueTask<byte[]> HeadAsync(Stream stream, bool useAsync, CancellationToken ct)
+    {
+        byte[] head = new byte[4];
+        int got = 0;
+        while (got < head.Length)
+        {
+            int n = useAsync ? await stream.ReadAsync(head.AsMemory(got), ct).ConfigureAwait(false) : stream.Read(head.AsSpan(got));
+            if (n == 0) break;
+            got += n;
+        }
+        return got == head.Length ? head : head[..got];
+    }
+
     /// <summary>Whether text starting with <paramref name="head"/> is compressed (gzip, zstd or zlib, as <see cref="Decompressed"/> finds it).</summary>
     public static bool IsCompressed(ReadOnlySpan<byte> head)
     {
@@ -686,6 +696,10 @@ internal sealed class StreamInput(Stream stream, bool leaveOpen, int unitBytes, 
         return compressed;
     }
 
+    /// <summary>
+    /// The stream decompressed when it starts with a gzip, zlib or zstd header (dataframe engines read these too), else the
+    /// stream as it is; <paramref name="head"/> holds its first bytes, already read from it.
+    /// </summary>
     public static Stream Decompressed(Stream stream, ReadOnlySpan<byte> head, out bool compressed)
     {
         compressed = true;

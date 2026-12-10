@@ -15,35 +15,8 @@ namespace Kaminari.Seseragi.Files.Json.Writing;
 /// value JSON cannot hold as it is (a map key that is null) is a
 /// <see cref="JsonValueException"/>.
 /// </summary>
-internal abstract unsafe class JsonCell
+internal abstract class JsonCell(ArrayData data, Pins pins, string path) : ArrayCell(data, pins, path)
 {
-    private readonly byte* _validity;
-    private readonly bool _allNull;
-
-    protected JsonCell(ArrayData data, Pins pins, string path)
-    {
-        Path = path;
-        Offset = data.Offset;
-        _allNull = data.DataType.TypeId == ArrowTypeId.Null;
-        if (!_allNull && data.NullCount != 0 && data.Buffers.Length > 0) _validity = pins.Pin(data.Buffers[0]);
-    }
-
-    /// <summary>The column's name (dotted through struct fields) for errors.</summary>
-    public string Path { get; }
-
-    /// <summary>The array's offset (added to rows to reach its buffers).</summary>
-    protected int Offset { get; }
-
-    public bool IsNull(long row)
-    {
-        if (_validity == null) return _allNull;
-        long bit = row + Offset;
-        return (_validity[bit >> 3] & (1 << (int)(bit & 7))) == 0;
-    }
-
-    /// <summary>Writes a row's value (not null).</summary>
-    public abstract void Write(ref TextOut o, long row);
-
     public void WriteOrNull(ref TextOut o, long row)
     {
         if (IsNull(row)) o.Bytes("null"u8);
@@ -191,13 +164,7 @@ internal sealed unsafe class DecimalCell(ArrayData data, Pins pins, string path,
 
     public override void Write(ref TextOut o, long row)
     {
-        long index = row + Offset;
-        Int128 value = width switch
-        {
-            4 => ((int*)_values)[index],
-            8 => ((long*)_values)[index],
-            _ => ((Int128*)_values)[index],
-        };
+        Int128 value = Decimal(_values, row + Offset, width);
         if (integer is not null)
         {
             if (integer == WideIntegers.Unsigned) o.Format((UInt128)value);
@@ -219,7 +186,7 @@ internal abstract class TextCell(ArrayData data, Pins pins, string path, bool bi
     {
         if (guid)
         {
-            if (bytes.Length != 16) throw new JsonValueException($"Column '{Path}': {bytes.Length} bytes are not a GUID.");
+            if (bytes.Length != 16) throw new JsonValueException($"Column '{Name}': {bytes.Length} bytes are not a GUID.");
             Span<byte> text = o.Room(38);
             text[0] = (byte)'"';
             new Guid(bytes).TryFormat(text[1..], out int length, "D");
@@ -338,7 +305,7 @@ internal sealed unsafe class TimeCell(ArrayData data, Pins pins, string path, lo
     {
         long value = wide ? ((long*)_values)[row + Offset] : ((int*)_values)[row + Offset];
         long nanos = value * unitNanos;
-        if (nanos is < 0 or >= 86_400_000_000_000L) throw new JsonValueException($"Column '{Path}': {value} is not a time of day.");
+        if (nanos is < 0 or >= 86_400_000_000_000L) throw new JsonValueException($"Column '{Name}': {value} is not a time of day.");
         Span<byte> room = o.Room(24);
         room[0] = (byte)'"';
         int at = 1 + IsoTemporal.FormatTime((int)(nanos / 1_000_000_000), (int)(nanos % 1_000_000_000), room[1..]);
@@ -438,7 +405,7 @@ internal sealed unsafe class MapCell(ArrayData data, Pins pins, string path, Jso
         for (long entry = start + (long)_entriesOffset; entry < end + (long)_entriesOffset; entry++)
         {
             if (entry > start + (long)_entriesOffset) o.Byte((byte)',');
-            if (keys.IsNull(entry)) throw new JsonValueException($"Column '{Path}': a map key is null.");
+            if (keys.IsNull(entry)) throw new JsonValueException($"Column '{Name}': a map key is null.");
             keys.Write(ref o, entry);
             o.Byte((byte)':');
             values.WriteOrNull(ref o, entry);

@@ -2,7 +2,7 @@
 
 How `CsvWriter` writes the values of Arrow arrays as CSV fields. The writer itself (outputs, encodings, the header,
 errors) is in the parent folder; the pipeline that cuts rows into pieces, encodes them side by side and writes them in
-order is `Files/IO/Writing` (`RowWriter`, `BatchCells`, `TextOut`). Everything here is internal.
+order is `Files/IO/Writing` (`RowWriter`, `BatchCells`, `ArrayCell`, `TextOut`). Everything here is internal.
 
 ## The file
 
@@ -11,7 +11,7 @@ order is `Files/IO/Writing` (`RowWriter`, `BatchCells`, `TextOut`). Everything h
 | Type | What it is |
 |---|---|
 | `CsvSyntax` | The bytes fields are written with (separator, quote, null, line terminator, decimal mark, thousands group), the float layout, the date / time / timestamp formats compiled once, and which fields are quoted |
-| `CsvCell` | Writes one array's values as fields, row by row, over its pinned buffers (`Pins`): `IsNull`, `Write`; `Refusal` (a type CSV cannot hold) and `FormatRefusal` (a format that does not fit a column), checked before anything is written; `For` (the cell of a type) |
+| `CsvCell` | Writes one array's values as fields, row by row, over its pinned buffers (`Pins`; the base `ArrayCell` in `Files/IO/Writing`): `IsNull`, `Write`; `Refusal` (a type CSV cannot hold) and `FormatRefusal` (a format that does not fit a column), checked before anything is written; `For` (the cell of a type) |
 | `FormattedCell`, `NumberCell` | Values written by format into room of a known size, quoted as the column says; numbers grouped by three and given the writer's decimal mark |
 | A cell per type | `NullCell`, `BooleanCell`, `IntegerCell<T>`, `FloatCell<T>`, `DecimalCell`, `BytesCell`, `ViewCell`, `DictionaryCell`, `DateCell`, `TimestampCell`, `TimeCell`, `DurationCell`, `GuidCell` |
 | `CsvQuoting`, `CsvValueKind`, `FloatLayout` | Which fields of a formatted column are quoted, what such a column holds, how floats are laid out |

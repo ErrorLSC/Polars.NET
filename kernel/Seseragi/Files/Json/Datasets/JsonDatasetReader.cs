@@ -96,24 +96,7 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable
     /// <exception cref="JsonFormatException">A file is not JSON of the layout read (the message names it and the line).</exception>
     /// <exception cref="JsonValueException">A value its column's type cannot hold (the message names the file and the line).</exception>
     /// <exception cref="FileNotFoundException">A file named does not exist.</exception>
-    public IEnumerable<RecordBatch> ReadBatches()
-    {
-        IAsyncEnumerator<RecordBatch> batches = ReadCoreAsync(useAsync: false, default).GetAsyncEnumerator();
-        try
-        {
-            while (DualMode.Sync(batches.MoveNextAsync())) yield return batches.Current;
-        }
-        finally
-        {
-            DualMode.Sync(Done(batches.DisposeAsync()));
-        }
-
-        static async ValueTask<bool> Done(ValueTask disposing)
-        {
-            await disposing.ConfigureAwait(false);
-            return true;
-        }
-    }
+    public IEnumerable<RecordBatch> ReadBatches() => DualMode.Blocking(ReadCoreAsync(useAsync: false, default));
 
     /// <inheritdoc cref="ReadBatches"/>
     public IAsyncEnumerable<RecordBatch> ReadBatchesAsync(CancellationToken cancellationToken = default) => ReadCoreAsync(useAsync: true, cancellationToken);

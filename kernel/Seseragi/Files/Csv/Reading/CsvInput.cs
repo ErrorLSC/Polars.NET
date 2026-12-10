@@ -27,13 +27,13 @@ internal static class CsvInput
     public static async ValueTask<CsvOpened> OpenAsync(IRandomAccess source, CsvReadOptions options, RecordCut cut, bool map, bool useAsync,
         CancellationToken ct)
     {
-        byte[] head = await HeadAsync(new RandomAccessStream(source, 0), useAsync, ct).ConfigureAwait(false);
+        byte[] head = await StreamInput.HeadAsync(new RandomAccessStream(source, 0), useAsync, ct).ConfigureAwait(false);
         Stream decompressed = StreamInput.Decompressed(new RandomAccessStream(source, 0), head, out bool compressed);
         byte[] text = head;
         if (compressed)
         {
             // The mark is inside the compressed text: its first bytes are read, then come again.
-            text = await HeadAsync(decompressed, useAsync, ct).ConfigureAwait(false);
+            text = await StreamInput.HeadAsync(decompressed, useAsync, ct).ConfigureAwait(false);
             decompressed = new PrefixedStream(text, decompressed, leaveOpen: false);
         }
         var (charset, decoder, mark) = Choose(options, text);
@@ -190,12 +190,12 @@ internal static class CsvInput
     /// <summary>A stream read in order (owned from here: disposed with the input, unless options say to leave it open).</summary>
     public static async ValueTask<CsvOpened> OpenAsync(Stream stream, CsvReadOptions options, RecordCut cut, bool useAsync, CancellationToken ct)
     {
-        byte[] head = await HeadAsync(stream, useAsync, ct).ConfigureAwait(false);
+        byte[] head = await StreamInput.HeadAsync(stream, useAsync, ct).ConfigureAwait(false);
         Stream data = StreamInput.Decompressed(new PrefixedStream(head, stream, options.LeaveOpen), head, out bool compressed);
         byte[] text = head;
         if (compressed)
         {
-            text = await HeadAsync(data, useAsync, ct).ConfigureAwait(false);
+            text = await StreamInput.HeadAsync(data, useAsync, ct).ConfigureAwait(false);
             data = new PrefixedStream(text, data, leaveOpen: false);
         }
         var (charset, decoder, mark) = Choose(options, text);
@@ -251,19 +251,6 @@ internal static class CsvInput
         {
             buffer.Release();
         }
-    }
-
-    private static async ValueTask<byte[]> HeadAsync(Stream stream, bool useAsync, CancellationToken ct)
-    {
-        byte[] head = new byte[4];
-        int got = 0;
-        while (got < head.Length)
-        {
-            int n = useAsync ? await stream.ReadAsync(head.AsMemory(got), ct).ConfigureAwait(false) : stream.Read(head.AsSpan(got));
-            if (n == 0) break;
-            got += n;
-        }
-        return head[..got];
     }
 
     /// <summary>

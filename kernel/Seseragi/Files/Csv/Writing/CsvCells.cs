@@ -204,35 +204,8 @@ internal enum FloatLayout
 /// Writes the values of one Arrow array as CSV fields, row by row (a row is the array's own index, before its offset). A
 /// value that cannot be written is a <see cref="CsvWriteException"/> (its row added by the writer).
 /// </summary>
-internal abstract unsafe class CsvCell
+internal abstract class CsvCell(ArrayData data, Pins pins, string name) : ArrayCell(data, pins, name)
 {
-    private readonly byte* _validity;
-    private readonly bool _allNull;
-
-    protected CsvCell(ArrayData data, Pins pins, string name)
-    {
-        Name = name;
-        Offset = data.Offset;
-        _allNull = data.DataType.TypeId == ArrowTypeId.Null;
-        if (!_allNull && data.NullCount != 0 && data.Buffers.Length > 0) _validity = pins.Pin(data.Buffers[0]);
-    }
-
-    /// <summary>The column's name, for errors.</summary>
-    public string Name { get; }
-
-    /// <summary>The array's offset (added to rows to reach its buffers).</summary>
-    protected int Offset { get; }
-
-    public bool IsNull(long row)
-    {
-        if (_validity == null) return _allNull;
-        long bit = row + Offset;
-        return (_validity[bit >> 3] & (1 << (int)(bit & 7))) == 0;
-    }
-
-    /// <summary>The field of a row that is not null.</summary>
-    public abstract void Write(ref TextOut o, long row);
-
     /// <summary>Why a column of <paramref name="field"/>'s type cannot be written, or null when it can.</summary>
     public static string? Refusal(Field field) => field.DataType switch
     {
@@ -497,13 +470,7 @@ internal sealed unsafe class DecimalCell(ArrayData data, Pins pins, string name,
 
     protected override int FormatPlain(long row, Span<byte> destination)
     {
-        long index = row + Offset;
-        Int128 value = width switch
-        {
-            4 => ((int*)_values)[index],
-            8 => ((long*)_values)[index],
-            _ => ((Int128*)_values)[index],
-        };
+        Int128 value = Decimal(_values, row + Offset, width);
         int written;
         if (integer == WideIntegers.Unsigned)
         {

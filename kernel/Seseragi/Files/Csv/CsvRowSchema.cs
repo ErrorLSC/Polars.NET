@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
 using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Marshalling;
 using Kaminari.Seseragi.Files.Csv.Reading;
@@ -56,18 +57,15 @@ internal static class CsvRowSchema
 
     private static Field Field(Field field, RowNode node, bool write)
     {
-        if (node.IsGuid) return Marked(field, field.DataType, CsvRowColumns.GuidKey, "");
+        if (node.IsGuid) return ArrowFields.Marked(field, field.DataType, CsvRowColumns.GuidKey);
         return field.DataType switch
         {
-            Decimal128Type when write && field.Metadata?.ContainsKey(WideIntegers.MetadataKey) != true => Marked(field, field.DataType, CsvRowColumns.ShortestKey, ""),
+            Decimal128Type when write && field.Metadata?.ContainsKey(WideIntegers.MetadataKey) != true => ArrowFields.Marked(field, field.DataType, CsvRowColumns.ShortestKey),
             // An enum's names (in any case) or numbers, read as its member names.
             DictionaryType when !write && node.EnumType is { } enumType =>
-                Marked(field, StringViewType.Default, CsvRowColumns.EnumKey, EnumNameLookup.Members(enumType)),
-            DictionaryType when !write => new Field(field.Name, StringViewType.Default, field.IsNullable, field.Metadata),
+                ArrowFields.Marked(field, StringViewType.Default, CsvRowColumns.EnumKey, EnumNameLookup.Members(enumType)),
+            DictionaryType when !write => ArrowFields.Retyped(field, StringViewType.Default),
             _ => field,
         };
     }
-
-    private static Field Marked(Field field, IArrowType type, string key, string value) =>
-        new(field.Name, type, field.IsNullable, new Dictionary<string, string>(field.Metadata ?? new Dictionary<string, string>()) { [key] = value });
 }
