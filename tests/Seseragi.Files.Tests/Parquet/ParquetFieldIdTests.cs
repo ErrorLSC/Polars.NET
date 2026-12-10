@@ -106,6 +106,24 @@ public sealed class ParquetFieldIdTests
         Assert.Equal(["1 | null"], Read(lenient));
     }
 
+    [Theory]
+    [InlineData("list view")]
+    [InlineData("large list view")]
+    public void StructFieldsUnderAListView_AreMatchedById_NotByName(string layout)
+    {
+        // A file's list element struct: "A" of id 99 (the schema's "A" has id 9) and "x" of id 9.
+        StructType item = new([F("A", Int32Type.Default, 99), F("x", Int32Type.Default, 9)]);
+        var listType = new ListType(F("element", item, 13));
+        var items = new ListArray(listType, 1, new ArrowBuffer.Builder<int>().Append(0).Append(2).Build(),
+            new StructArray(item, 2, [Ints(1, 2), Ints(10, 20)], ArrowBuffer.Empty, 0), ArrowBuffer.Empty, 0);
+        Put("d/a.parquet", [F("items", listType, 8)], [items]);
+        Field element = F("element", new StructType([F("A", Int32Type.Default, 9)]), 13);
+        IArrowType type = layout == "list view" ? new ListViewType(element) : new LargeListViewType(element);
+        using ParquetDataset dataset = Open([F("items", type, 8)]);
+        // The values of id 9, under the schema's name (a list view's layout, as given).
+        Assert.Equal(["[{A: 10}, {A: 20}]"], Read(dataset));
+    }
+
     [Fact]
     public void StructFields_AreMatchedByIdAtEveryDepth()
     {

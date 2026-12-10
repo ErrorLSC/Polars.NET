@@ -151,7 +151,7 @@ public sealed class ParquetDatasetWindowTests
         using (var roomy = dataset.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = 8 }))
         {
             Assert.Equal(24_000, Rows(roomy.ReadBatches()).Count);
-            Assert.InRange(roomy.PeakInFlight.Units, 2, 8 * ParquetDatasetReader.UnitsAheadPerThread + 1);
+            Assert.InRange(roomy.PeakInFlight.Units, 2, 8 * DatasetLimits.UnitsAheadPerThread + 1);
         }
         using var bounded = dataset.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = 8, InFlightBytes = 40_000 });
         Assert.Equal(24_000, Rows(bounded.ReadBatches()).Count);
@@ -176,6 +176,33 @@ public sealed class ParquetDatasetWindowTests
             if (threads > 1) Assert.InRange(reader.PeakInFlight.Files, 1, files);
         }
         Assert.Throws<ArgumentOutOfRangeException>(() => ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = store, MaxFilesInFlight = 0 }));
+    }
+
+    /// <summary>
+    /// An asynchronous read whose token is cancelled between two batches of one row group stops there (one thread: the
+    /// file's own asynchronous read; several: the window's), whatever is decoded ahead.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task AnAsynchronousRead_CancelledBetweenTwoBatchesOfOneRowGroup_StopsThere(int threads)
+    {
+        var store = new MemoryFileStore();
+        store.Add("d/a.parquet", File(0, 10_000, 10_000, false, false));
+        using var dataset = ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = store });
+        using var reader = dataset.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = threads, BatchSize = 1000 });
+        using var cancel = new CancellationTokenSource();
+        int taken = 0;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+        {
+            await foreach (RecordBatch batch in reader.ReadBatchesAsync(cancel.Token))
+            {
+                batch.Dispose();
+                taken++;
+                cancel.Cancel();
+            }
+        });
+        Assert.Equal(1, taken);
     }
 
     // ---- typed rows -----------------------------------------------------------------------------------------------

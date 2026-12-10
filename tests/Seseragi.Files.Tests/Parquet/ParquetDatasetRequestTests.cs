@@ -221,8 +221,8 @@ public sealed class ParquetDatasetRequestTests
         using (var reader = dataset.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = 16 }))
         {
             Assert.Equal(2000, Ids(reader.ReadBatches()).Count);
-            Assert.InRange(reader.PeakRequests, 1, ParquetDatasetReader.RemoteRequests);
-            Assert.InRange(remote.PeakRequests, 1, ParquetDatasetReader.RemoteRequests);
+            Assert.InRange(reader.PeakRequests, 1, DatasetLimits.RemoteRequests);
+            Assert.InRange(remote.PeakRequests, 1, DatasetLimits.RemoteRequests);
         }
         using (var dataset = ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = memory }))
         using (var reader = dataset.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = 16 }))

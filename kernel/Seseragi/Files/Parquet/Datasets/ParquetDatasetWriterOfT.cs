@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Building;
 
 namespace Kaminari.Seseragi.Files.Parquet;
@@ -82,7 +83,7 @@ public sealed class ParquetDatasetWriter<[DynamicallyAccessedMembers(Dynamically
 
     /// <summary>Adds rows (an array or a <see cref="List{T}"/> is read as a span).</summary>
     /// <inheritdoc cref="WriteRow"/>
-    public void WriteRows(IEnumerable<T> rows) => _rows.WriteRowsAsync(rows, false, default).AsTask().GetAwaiter().GetResult();
+    public void WriteRows(IEnumerable<T> rows) => DualMode.Sync(_rows.WriteRowsAsync(rows, false, default));
 
     /// <inheritdoc cref="WriteRows"/>
     public ValueTask WriteRowsAsync(IEnumerable<T> rows, CancellationToken cancellationToken = default) => _rows.WriteRowsAsync(rows, true, cancellationToken);

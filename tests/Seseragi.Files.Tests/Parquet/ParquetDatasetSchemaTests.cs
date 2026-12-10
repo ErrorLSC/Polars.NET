@@ -192,9 +192,12 @@ public sealed class ParquetDatasetSchemaTests
         Assert.Equal(["null", "null", "3.5"], Read(dataset, new ParquetReadOptions { Columns = ["z"] }));
     }
 
-    /// <summary>Another layout unites the files again: footers not kept (memory: none is) are read again.</summary>
+    /// <summary>
+    /// Another layout unites the files again: footers not kept (memory: none is) are read again, once per layout (the
+    /// united schema kept for the next readers of it).
+    /// </summary>
     [Fact]
-    public void UnionByName_OtherLayouts_ReadTheFootersAgain()
+    public void UnionByName_OtherLayouts_ReadTheFootersAgain_OncePerLayout()
     {
         Put("d/a.parquet", ("x", Ints(1)), ("s", Strings("a")));
         Put("d/b.parquet", ("s", Strings("b")), ("x", Longs(2)));
@@ -203,8 +206,13 @@ public sealed class ParquetDatasetSchemaTests
         Assert.Equal(2, counting.Opened);
         using var plain = dataset.OpenReader(new ParquetReadOptions { ViewTypes = false });
         Assert.Equal(4, counting.Opened);
+        using var again = dataset.OpenReader(new ParquetReadOptions { ViewTypes = false, Columns = ["s"] });
+        Assert.Equal(4, counting.Opened); // that layout's union kept
+        using var binaries = dataset.OpenReader(new ParquetReadOptions { ViewTypes = false, BinaryAsString = true });
+        Assert.Equal(6, counting.Opened); // another layout: once more
         Assert.IsType<StringType>(plain.Schema.FieldsList[1].DataType);
         Assert.Equal(["1|a", "2|b"], Rows(plain.ReadBatches()));
+        Assert.Equal(["a", "b"], Rows(again.ReadBatches()));
     }
 
     [Fact]

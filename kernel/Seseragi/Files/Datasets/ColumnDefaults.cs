@@ -132,7 +132,7 @@ internal static class ColumnDefaults
     /// <summary>Lists' elements gone through: the type of the values below the lists.</summary>
     private static IArrowType Elements(IArrowType type)
     {
-        while (type is ListType or LargeListType or ListViewType or LargeListViewType or FixedSizeListType) type = ArrowWidening.ListElement(type);
+        while (ArrowTypes.ListItem(type) is { } item) type = item.DataType;
         return type;
     }
 

@@ -60,13 +60,5 @@ internal sealed class NameProjection(Apache.Arrow.Schema columns, Func<string, b
         }
     }
 
-    private static IArrowType? Element(IArrowType type) => type switch
-    {
-        ListType l => l.ValueDataType,
-        LargeListType l => l.ValueDataType,
-        ListViewType l => l.ValueDataType,
-        LargeListViewType l => l.ValueDataType,
-        FixedSizeListType l => l.ValueDataType,
-        _ => null,
-    };
+    private static IArrowType? Element(IArrowType type) => ArrowTypes.ListItem(type)?.DataType;
 }

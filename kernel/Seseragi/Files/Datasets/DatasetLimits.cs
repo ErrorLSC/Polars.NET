@@ -9,7 +9,12 @@ namespace Kaminari.Seseragi.Files;
 /// </summary>
 internal static class DatasetLimits
 {
-    /// <summary>How many units are decoded at once ahead of the consumer, per thread, from local files and memory.</summary>
+    /// <summary>
+    /// How many units are decoded at once ahead of the consumer, per thread, from local files and memory. Measured on
+    /// Parquet datasets at equal cores (16 threads), 2 against 1: 32 files of one 27 MiB row group 2% faster, but 2000
+    /// small files and 60 partitioned ones 5% slower, 64 mid-sized and 4 large as fast; the same memory (the bytes in
+    /// flight bound it).
+    /// </summary>
     internal const int UnitsAheadPerThread = 1;
 
     /// <summary>

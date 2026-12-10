@@ -53,6 +53,7 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         "iceberg compaction, groups side by side", "delta optimize, bins side by side",
         "excel writer", "excel reader", "excel reader, stream that cannot seek",
         "parquet writer, Bloom filters and order checked", "parquet writer, encrypted",
+        "parquet dataset rows counted", "parquet dataset rows counted, filtered", "parquet dataset typed rows, filtered",
     ];
 
     // Where the call runs: a worker of the pool can run work it queued itself (its own queue); a thread of its own
@@ -758,6 +759,27 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
             case "parquet dataset reader":
                 using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () => { using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet"); using var reader = dataset.OpenReader(); Assert.Equal(Rows, Count(reader.ReadBatches())); };
+            case "parquet dataset rows counted":
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"], MaxRowsPerFile = 1000 })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () => { using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet"); using var reader = dataset.OpenReader(new ParquetReadOptions { MaxRows = Rows - 5 }); Assert.Equal(Rows - 5, reader.CountRows()); };
+            case "parquet dataset rows counted, filtered":
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () =>
+                {
+                    using var dataset = ParquetDataset.Open(At("d") + "/**/*.parquet");
+                    var filter = Kaminari.Samidare.IR.ScalarExpr.NewBinary(Kaminari.Samidare.IR.BinaryOp.Lt, Kaminari.Samidare.IR.ScalarExpr.NewColumn("Id"),
+                        Kaminari.Samidare.IR.ScalarExpr.NewLiteral(Kaminari.Samidare.IR.LiteralValue.NewInt64(100)));
+                    using var reader = dataset.OpenReader(new ParquetReadOptions { Filter = filter, FilterRows = true });
+                    Assert.Equal(100, reader.CountRows());
+                };
+            case "parquet dataset typed rows, filtered":
+                using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
+                return () =>
+                {
+                    using var dataset = ParquetDataset.Open(At("d")); // a directory: Hive partitions
+                    using var reader = dataset.OpenReader<Row>(r => r.Id >= 100 && r.Part == "p1");
+                    Assert.Equal((Rows - 100) / 4, reader.ReadRows().Count());
+                };
             case "parquet dataset reader, one thread": // the files opened ahead, read one after another
                 using (var writer = ParquetDatasetWriter<Row>.Create(At("d"), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] })) { writer.WriteRows(Make(Rows)); writer.Complete(); }
                 return () =>

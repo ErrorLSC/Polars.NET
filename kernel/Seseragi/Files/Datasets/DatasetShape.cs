@@ -5,6 +5,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.Interop;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Rows;
@@ -514,7 +515,7 @@ internal sealed class DatasetShape
         // The field below a type (through lists), or null.
         static IArrowType? Below(IArrowType type, string name)
         {
-            while (type is ListType or LargeListType or ListViewType or LargeListViewType or FixedSizeListType) type = ArrowWidening.ListElement(type);
+            while (ArrowTypes.ListItem(type) is { } item) type = item.DataType;
             return type switch
             {
                 StructType s => s.GetFieldIndex(name, StringComparer.Ordinal) is int i and >= 0 ? s.Fields[i].DataType : null,
@@ -582,7 +583,7 @@ internal sealed class DatasetShape
         {
             (StructType f, StructType d) => d.Fields.Select(df => f.Fields.FirstOrDefault(ff => ff.Name == df.Name) is { } ff ? EnumMismatch(ff, df, $"{path}.{df.Name}", declared) : null)
                 .FirstOrDefault(m => m is not null),
-            (NestedType f, NestedType d) when ListItem(f) is { } fi && ListItem(d) is { } di => EnumMismatch(fi, di, path + "[]", declared),
+            (NestedType f, NestedType d) when ArrowTypes.ListItem(f) is { } fi && ArrowTypes.ListItem(d) is { } di => EnumMismatch(fi, di, path + "[]", declared),
             (MapType f, MapType d) => EnumMismatch(f.KeyField, d.KeyField, path + "{key}", declared) ?? EnumMismatch(f.ValueField, d.ValueField, path + "{value}", declared),
             _ => null,
         };
@@ -591,16 +592,6 @@ internal sealed class DatasetShape
             ? metadata.TryGetValue(EnumCategories.EnumMetadataKey, out string? values) || metadata.TryGetValue(EnumCategories.LegacyEnumMetadataKey, out values) ? values : null
             : null;
 
-
-        static Field? ListItem(NestedType type) => type switch
-        {
-            ListType l => l.ValueField,
-            LargeListType l => l.ValueField,
-            ListViewType l => l.ValueField,
-            LargeListViewType l => l.ValueField,
-            FixedSizeListType l => l.ValueField,
-            _ => null,
-        };
     }
 
     private Exception Missing(string path, string column, bool filter) =>

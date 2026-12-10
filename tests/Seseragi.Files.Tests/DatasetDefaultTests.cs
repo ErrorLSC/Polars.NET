@@ -357,6 +357,28 @@ public sealed class DatasetDefaultTests
     }
 
     [Fact]
+    public void FieldsOfFixedSizeListElements_TakeTheirDefaults()
+    {
+        // A default's path goes through lists of every layout, fixed-size ones too (they were refused as no list).
+        var old = new StructType([F("a", Int32Type.Default)]);
+        var schema = Schema(F("f", new FixedSizeListType(F("element", old), 2)));
+        using (var stream = new MemoryStream())
+        {
+            using (IpcWriter writer = IpcWriter.Create(stream, schema))
+            {
+                using var batch = new RecordBatch(schema, [new FixedSizeListArray(schema.FieldsList[0].DataType, 1, Struct(old, 2, Ints(1, 2)), ArrowBuffer.Empty, 0)], 1);
+                writer.Write(batch);
+                writer.Complete();
+            }
+            _store.Add("i/a.arrow", stream.ToArray());
+        }
+        var wide = Schema(F("f", new FixedSizeListType(F("element", new StructType([F("a", Int32Type.Default), F("b", Int64Type.Default)])), 2)));
+        using var dataset = IpcDataset.Open("i/*.arrow", new IpcDatasetOptions { Store = _store, Schema = wide, Defaults = [new(["f", "b"], 7L)] });
+        using IpcDatasetReader reader = dataset.OpenReader();
+        Assert.Equal(["[{a: 1, b: 7}, {a: 2, b: 7}]"], ArrowRender.Rows(reader.ReadBatches()));
+    }
+
+    [Fact]
     public void JsonDatasets_TakeNoDefaults()
     {
         _store.Add("j/a.json", "{\"x\": 1}\n"u8.ToArray());

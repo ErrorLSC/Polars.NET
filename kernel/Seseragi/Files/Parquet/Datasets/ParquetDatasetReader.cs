@@ -54,28 +54,6 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// </remarks>
 public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
 {
-    /// <summary>
-    /// How many units (row groups) beyond the one the consumer waits for are decoded at once, per thread. Measured at
-    /// equal cores (16 threads), 2 against 1: 32 files of one 27 MiB row group 2% faster, but 2000 small files and 60
-    /// partitioned ones 5% slower, 64 mid-sized and 4 large as fast; the same memory (the bytes in flight bound it).
-    /// </summary>
-    internal const int UnitsAheadPerThread = 1;
-
-    /// <inheritdoc cref="DatasetLimits.RemoteUnitsAheadPerThread"/>
-    internal const int RemoteUnitsAheadPerThread = DatasetLimits.RemoteUnitsAheadPerThread;
-
-    /// <inheritdoc cref="DatasetLimits.RemoteMinUnitsAhead"/>
-    internal const int RemoteMinUnitsAhead = DatasetLimits.RemoteMinUnitsAhead;
-
-    /// <inheritdoc cref="DatasetLimits.MinFilesAhead"/>
-    internal const int MinFilesAhead = DatasetLimits.MinFilesAhead;
-
-    /// <inheritdoc cref="DatasetLimits.RemoteRequests"/>
-    internal const int RemoteRequests = DatasetLimits.RemoteRequests;
-
-    /// <inheritdoc cref="DatasetLimits.RemoteFilesHeld"/>
-    internal const int RemoteFilesHeld = DatasetLimits.RemoteFilesHeld;
-
     private readonly ParquetDataset _dataset;
     private readonly ParquetReadOptions _options;
     private readonly DatasetShape _shape;                 // the columns, the filter's split and the batches' conversion
@@ -190,114 +168,79 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
     /// after the rows of the files before it.
     /// </exception>
     /// <exception cref="FileNotFoundException">A file named does not exist.</exception>
-    public IEnumerable<RecordBatch> ReadBatches()
+    public IEnumerable<RecordBatch> ReadBatches() => DualMode.Blocking(ReadCoreAsync(useAsync: false, default));
+
+    /// <inheritdoc cref="ReadBatches"/>
+    public IAsyncEnumerable<RecordBatch> ReadBatchesAsync(CancellationToken cancellationToken = default) => ReadCoreAsync(useAsync: true, cancellationToken);
+
+    private async IAsyncEnumerable<RecordBatch> ReadCoreAsync(bool useAsync, [EnumeratorCancellation] CancellationToken ct)
     {
-        if (_options.MaxDegreeOfParallelism > 1 || Remote)
-        {
-            foreach (RecordBatch batch in ReadWindowed()) yield return batch;
-            yield break;
-        }
-        RequestGate? gate = NewRequestGate();
-        using var ahead = new Ahead(this, FilesInFlight, gate, async: false, default); // the file taken counts among them
         long? remaining = _options.MaxRows;
         using DictionaryUnifier? unifier = _shape.NewUnifier(); // per reading: values numbered as they come
-        long before = 0;
-        for (int i = 0; i < _dataset.Files.Count && remaining != 0; i++)
+        if (_options.MaxDegreeOfParallelism > 1 || Remote)
         {
-            if (!_read[i] && _options.RowIndexColumn is null) continue;
-            ParquetFile file = ahead.Open(i);
+            // The files' units through the window, the batches of each in order. Blocking work items only over a store
+            // whose reads complete on the calling thread (local files, memory): over a remote one a blocked item would
+            // hold a worker of the pool while its request's continuation waits for one.
+            bool async = useAsync || Remote;
+            var units = new Units(this, async);
+            var window = new OrderedUnits<FileSlot, UnitBatches>(units, units.Limits, async, ct, units.Helpers);
             try
             {
-                if (_read[i])
+                while (remaining != 0 && await window.NextAsync().ConfigureAwait(false) is { } unit)
                 {
-                    using FilePlan plan = Plan(file, i, before, remaining);
-                    using IEnumerator<RecordBatch> batches = plan.Reader.ReadBatches().GetEnumerator();
-                    while (remaining != 0 && Next(batches, i) is { } batch)
+                    RecordBatch?[] batches = unit.Batches;
+                    try
                     {
-                        if (Delivered(batch, plan, i) is { } done) yield return _shape.Cut(done, ref remaining, unifier);
+                        for (int i = 0; i < batches.Length && remaining != 0; i++)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            RecordBatch batch = batches[i]!;
+                            batches[i] = null;
+                            yield return _shape.Cut(batch, ref remaining, unifier);
+                        }
+                    }
+                    finally
+                    {
+                        unit.Dispose(); // the batches not delivered
                     }
                 }
-                before += RowCount(file);
             }
             finally
             {
-                file.Dispose();
+                await window.DisposeAsync().ConfigureAwait(false);
+                Ended(units, window);
             }
-        }
-    }
-
-    /// <inheritdoc cref="ReadBatches"/>
-    public async IAsyncEnumerable<RecordBatch> ReadBatchesAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
-    {
-        if (_options.MaxDegreeOfParallelism > 1 || Remote)
-        {
-            await foreach (RecordBatch batch in ReadWindowedAsync(cancellationToken).ConfigureAwait(false)) yield return batch;
             yield break;
         }
-        RequestGate? gate = NewRequestGate();
-        using var ahead = new Ahead(this, FilesInFlight, gate, async: true, cancellationToken);
-        long? remaining = _options.MaxRows;
-        using DictionaryUnifier? unifier = _shape.NewUnifier(); // per reading: values numbered as they come
+
+        // One thread, local files or memory: file after file on the calling thread, the next files opened ahead.
+        using var ahead = new Ahead(this, FilesInFlight, NewRequestGate(), useAsync, ct); // the file taken counts among them
         long before = 0;
         for (int i = 0; i < _dataset.Files.Count && remaining != 0; i++)
         {
             if (!_read[i] && _options.RowIndexColumn is null) continue;
-            ParquetFile file = await ahead.Take(i).ConfigureAwait(false);
+            ParquetFile file = await ahead.TakeAsync(i).ConfigureAwait(false);
             try
             {
                 if (_read[i])
                 {
                     using FilePlan plan = Plan(file, i, before, remaining);
-                    await using IAsyncEnumerator<RecordBatch> batches = plan.Reader.ReadBatchesAsync(cancellationToken).GetAsyncEnumerator(cancellationToken);
+                    ParquetReader reader = plan.Reader;
+                    await using IAsyncEnumerator<RecordBatch> batches = DualMode.Enumerate(useAsync, reader.ReadBatches, () => reader.ReadBatchesAsync(ct))
+                        .GetAsyncEnumerator(ct);
                     while (remaining != 0 && await NextAsync(batches, i).ConfigureAwait(false) is { } batch)
                     {
                         if (Delivered(batch, plan, i) is { } done) yield return _shape.Cut(done, ref remaining, unifier);
                     }
                 }
-                before += RowCount(file);
+                before += RowCount(file.Metadata);
             }
             finally
             {
-                await file.DisposeAsync().ConfigureAwait(false);
+                if (useAsync) await file.DisposeAsync().ConfigureAwait(false);
+                else file.Dispose();
             }
-        }
-    }
-
-    /// <summary>The files' units through the window, the batches of each in order, cut to the rows asked.</summary>
-    private IEnumerable<RecordBatch> ReadWindowed()
-    {
-        // Blocking work items only over a store whose reads complete on the calling thread (local files, memory): over a
-        // remote one a blocked item would hold a worker of the pool while its request's continuation waits for one.
-        bool async = Remote;
-        var units = new Units(this, async);
-        var window = new OrderedUnits<FileSlot, UnitBatches>(units, units.Limits, async, default, units.Helpers);
-        try
-        {
-            long? remaining = _options.MaxRows;
-            using DictionaryUnifier? unifier = _shape.NewUnifier(); // per reading: values numbered as they come
-            while (remaining != 0 && (async ? window.NextAsync().GetAwaiter().GetResult() : window.Next()) is { } unit)
-            {
-                RecordBatch?[] batches = unit.Batches;
-                int i = 0;
-                try
-                {
-                    for (; i < batches.Length && remaining != 0; i++)
-                    {
-                        RecordBatch batch = batches[i]!;
-                        batches[i] = null;
-                        yield return _shape.Cut(batch, ref remaining, unifier);
-                    }
-                }
-                finally
-                {
-                    unit.Dispose(); // the batches not delivered
-                }
-            }
-        }
-        finally
-        {
-            window.Dispose();
-            Ended(units, window);
         }
     }
 
@@ -312,42 +255,6 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
         PeakThreads = units.Budget.Work.Peak;
     }
 
-    /// <inheritdoc cref="ReadWindowed"/>
-    private async IAsyncEnumerable<RecordBatch> ReadWindowedAsync([EnumeratorCancellation] CancellationToken cancellationToken)
-    {
-        var units = new Units(this, async: true);
-        var window = new OrderedUnits<FileSlot, UnitBatches>(units, units.Limits, async: true, cancellationToken);
-        try
-        {
-            long? remaining = _options.MaxRows;
-            using DictionaryUnifier? unifier = _shape.NewUnifier(); // per reading: values numbered as they come
-            while (remaining != 0 && await window.NextAsync().ConfigureAwait(false) is { } unit)
-            {
-                RecordBatch?[] batches = unit.Batches;
-                int i = 0;
-                try
-                {
-                    for (; i < batches.Length && remaining != 0; i++)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        RecordBatch batch = batches[i]!;
-                        batches[i] = null;
-                        yield return _shape.Cut(batch, ref remaining, unifier);
-                    }
-                }
-                finally
-                {
-                    unit.Dispose(); // the batches not delivered
-                }
-            }
-        }
-        finally
-        {
-            await window.DisposeAsync().ConfigureAwait(false);
-            Ended(units, window);
-        }
-    }
-
     /// <summary>Reads the batches as an Arrow stream (each batch disposed when the next is read).</summary>
     public Apache.Arrow.Ipc.IArrowArrayStream ReadArrowStream() => new OwningBatchStream(Schema, ReadBatches());
 
@@ -359,15 +266,16 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
     /// </summary>
     /// <exception cref="ParquetFormatException">A file is damaged or is not a Parquet file (the message names it).</exception>
     /// <exception cref="FileNotFoundException">A file named does not exist.</exception>
-    public long CountRows() => CountRowsAsync(useAsync: false, default).AsTask().GetAwaiter().GetResult();
+    public long CountRows() => DualMode.Sync(CountRowsAsync(useAsync: false, default));
 
     /// <inheritdoc cref="CountRows"/>
     public ValueTask<long> CountRowsAsync(CancellationToken cancellationToken = default) => CountRowsAsync(useAsync: true, cancellationToken);
 
     private async ValueTask<long> CountRowsAsync(bool useAsync, CancellationToken cancellationToken)
     {
-        if ((_shape.RowFilter ?? _shape.PositionFilter) is { } filter || _shape.HasExclusions)
-            return await CountReadAsync(_shape.RowFilter ?? _shape.PositionFilter, useAsync, cancellationToken).ConfigureAwait(false);
+        if ((_shape.RowFilter ?? _shape.PositionFilter) is { } filter)
+            return await CountReadAsync(filter, useAsync, cancellationToken).ConfigureAwait(false);
+        if (_shape.HasExclusions) return await CountReadAsync(null, useAsync, cancellationToken).ConfigureAwait(false);
         IReadOnlyList<ParquetDatasetFile> files = _dataset.Files;
         ParquetDatasetFile[] all = [.. files];
         var footers = new ParquetMetadata?[files.Count];
@@ -378,15 +286,15 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
         for (int start = 0; start < files.Count && !(rows >= _options.MaxRows); start += window)
         {
             int end = Math.Min(files.Count, start + window);
-            bool[] needed = new bool[files.Count];
+            List<int> needed = [];
             for (int i = start; i < end; i++)
             {
-                if (_read[i] && (footers[i] = _dataset.Footer(i)) is null) needed[i] = true;
+                if (_read[i] && (footers[i] = _dataset.Footer(i)) is null) needed.Add(i);
             }
-            if (needed.Contains(true))
+            if (needed.Count > 0)
             {
                 await ParquetDataset.ReadFootersAsync(_dataset.Store, all, footers, _dataset.Footers, _dataset.Interner, _dataset.Options.Decryption,
-                    useAsync, cancellationToken, needed, _dataset.Options.FooterCache).ConfigureAwait(false);
+                    useAsync, cancellationToken, [.. needed], _dataset.Options.FooterCache).ConfigureAwait(false);
             }
             for (int i = start; i < end; i++)
             {
@@ -402,10 +310,6 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
             }
         }
         return _options.MaxRows is long most ? Math.Min(rows, most) : rows;
-
-        // As a file's reader numbers rows (its row groups' counts).
-        static long RowCount(ParquetMetadata footer) =>
-            footer.Thrift is { } thrift ? thrift.RowGroups.Sum(g => Math.Max(0, g.NumRows)) : footer.RowGroups.Sum(g => Math.Max(0, g.RowCount));
     }
 
     /// <summary>
@@ -484,7 +388,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
         // The rows to read: those selected with the file, and those the conjuncts over the file row index keep.
         RowRanges? rows = _dataset.Files[index].Rows;
         bool positionsSelected = false;
-        if (_shape.PositionRows(RowCount(file), out bool exact) is { } positions)
+        if (_shape.PositionRows(RowCount(file.Metadata), out bool exact) is { } positions)
         {
             rows = rows is null ? positions : rows.Intersect(positions);
             positionsSelected = exact;
@@ -552,9 +456,10 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
     /// </summary>
     private ShapePlan ShapePlanOf(ParquetFile file, string path, int index)
     {
+        Dictionary<string, Field>? own = null;
         if (_dataset.Files[index].Defaults is not null)
         {
-            Dictionary<string, Field> own = Has(file, path);
+            own = Has(file, path);
             if (_shape.OwnDefaultsApply(index, own)) return MakeShapePlan(own, path, index);
         }
         SchemaShape key = file.Shape;
@@ -562,7 +467,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
         {
             if (_plans.TryGetValue(key, out ShapePlan? known)) return known;
         }
-        ShapePlan made = MakeShapePlan(Has(file, path), path, index);
+        ShapePlan made = MakeShapePlan(own ?? Has(file, path), path, index);
         lock (_plansLock)
         {
             if (_plans.TryGetValue(key, out ShapePlan? known)) return known;
@@ -590,9 +495,9 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
             }
             return has;
         }
-        catch (ParquetFormatException e)
+        catch (Exception e) when (ParquetDataset.Named(e, path) is { } named)
         {
-            throw ParquetDataset.InFile(path, e);
+            throw named;
         }
     }
 
@@ -625,9 +530,9 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
             Volatile.Write(ref shape.Selections[variant], reader.ColumnSelection); // the same for every file of the shape
             return reader;
         }
-        catch (ParquetFormatException e)
+        catch (Exception e) when (ParquetDataset.Named(e, PathOf(index)) is { } named)
         {
-            throw ParquetDataset.InFile(PathOf(index), e);
+            throw named;
         }
         catch (ArgumentException e) when (taken is { Count: > 0 })
         {
@@ -658,24 +563,9 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
         return file;
     }
 
-    /// <summary>A file's row count as its reader numbers rows (the row groups' counts).</summary>
-    private static long RowCount(ParquetFile file) => file.Thrift.RowGroups.Sum(g => Math.Max(0, g.NumRows));
-
-    private RecordBatch? Next(IEnumerator<RecordBatch> batches, int index)
-    {
-        try
-        {
-            return batches.MoveNext() ? batches.Current : null;
-        }
-        catch (ParquetFormatException e)
-        {
-            throw ParquetDataset.InFile(PathOf(index), e);
-        }
-        catch (IOException e) when (ParquetDataset.Unnamed(e, PathOf(index)))
-        {
-            throw ParquetDataset.InFile(PathOf(index), e);
-        }
-    }
+    /// <summary>A file's row count as its reader numbers rows (its row groups' counts).</summary>
+    private static long RowCount(ParquetMetadata footer) =>
+        footer.Thrift is { } thrift ? thrift.RowGroups.Sum(g => Math.Max(0, g.NumRows)) : footer.RowGroups.Sum(g => Math.Max(0, g.RowCount));
 
     private async ValueTask<RecordBatch?> NextAsync(IAsyncEnumerator<RecordBatch> batches, int index)
     {
@@ -683,13 +573,9 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
         {
             return await batches.MoveNextAsync().ConfigureAwait(false) ? batches.Current : null;
         }
-        catch (ParquetFormatException e)
+        catch (Exception e) when (ParquetDataset.Named(e, PathOf(index)) is { } named)
         {
-            throw ParquetDataset.InFile(PathOf(index), e);
-        }
-        catch (IOException e) when (ParquetDataset.Unnamed(e, PathOf(index)))
-        {
-            throw ParquetDataset.InFile(PathOf(index), e);
+            throw named;
         }
     }
 
@@ -799,7 +685,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
             CancellationToken token = _cancel.Token;
             Work<ParquetFile> open = _opens.Fork(() => owner.Open(index, gate, token));
             Work<long>? before = _after;
-            Work<long> after = _opens.Fork(() => (before is null ? 0 : _opens.Join(before, help: false)) + RowCount(_opens.Join(open, help: false)));
+            Work<long> after = _opens.Fork(() => (before is null ? 0 : _opens.Join(before, help: false)) + RowCount(_opens.Join(open, help: false).Metadata));
             lock (_lock) _planning[index] = (open, before, after);
             _after = after;
         }
@@ -817,13 +703,13 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
                 return PlanAsync(index, Opened(forked.Open), Rows(forked), complete: null, async: false, token);
             }
             _ahead ??= new Ahead(_owner, 0, Budget.Requests, async: true, token); // files open as they are planned (counted by the window)
-            Task<ParquetFile> opening = _ahead.Take(index);
+            ValueTask<ParquetFile> opening = _ahead.TakeAsync(index);
             Task<long> previous = _before;
             var after = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
             _before = after.Task;
             // Started without the token: every planning runs and settles the row count the next file awaits (a
             // planning cancelled before it ran would leave the next waiting).
-            return new ValueTask<FileSlot>(Task.Run(() => PlanAsync(index, new ValueTask<ParquetFile>(opening), new ValueTask<long>(previous), after, async: true, token).AsTask()));
+            return new ValueTask<FileSlot>(Task.Run(() => PlanAsync(index, opening, new ValueTask<long>(previous), after, async: true, token).AsTask()));
 
             ValueTask<ParquetFile> Opened(Work<ParquetFile> open)
             {
@@ -863,7 +749,7 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
             {
                 file = await opening.ConfigureAwait(false);
                 long before = await previous.ConfigureAwait(false);
-                complete?.TrySetResult(before + RowCount(file));
+                complete?.TrySetResult(before + RowCount(file.Metadata));
                 token.ThrowIfCancellationRequested();
                 if (!owner._read[index])
                 {
@@ -881,19 +767,16 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
                     using RequestGate.Lease lease = gate is null ? default : await gate.EnterAsync(index, async, token).ConfigureAwait(false);
                     units = await plan.Reader.PlanUnitsAsync(async, token).ConfigureAwait(false);
                 }
-                catch (ParquetFormatException e)
+                catch (Exception e) when (ParquetDataset.Named(e, owner.PathOf(index)) is { } named)
                 {
-                    throw ParquetDataset.InFile(owner.PathOf(index), e);
-                }
-                catch (IOException e) when (ParquetDataset.Unnamed(e, owner.PathOf(index)))
-                {
-                    throw ParquetDataset.InFile(owner.PathOf(index), e);
+                    throw named;
                 }
                 return new FileSlot(index, file, plan, units);
             }
             catch (Exception e)
             {
-                complete?.TrySetException(e); // the files after this one fail with it (when reached)
+                // The files after this one fail with it when their plans run; observed here, as no plan may run.
+                if (complete is not null && complete.TrySetException(e)) _ = complete.Task.Exception;
                 plan?.Dispose();
                 file?.Dispose();
                 throw;
@@ -948,13 +831,9 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
         {
             decoded = await slot.Plan.Reader.DecodeUnitAsync(unit, parallel: true, useAsync, cancellationToken).ConfigureAwait(false);
         }
-        catch (ParquetFormatException e)
+        catch (Exception e) when (ParquetDataset.Named(e, PathOf(slot.Index)) is { } named)
         {
-            throw ParquetDataset.InFile(PathOf(slot.Index), e);
-        }
-        catch (IOException e) when (ParquetDataset.Unnamed(e, PathOf(slot.Index)))
-        {
-            throw ParquetDataset.InFile(PathOf(slot.Index), e);
+            throw named;
         }
         List<RecordBatch> converted = [];
         int b = 0;
@@ -1002,22 +881,15 @@ public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
 
         private bool Needed(int index) => owner._read[index] || owner._options.RowIndexColumn is not null;
 
-        /// <summary>Asynchronously: the file at <paramref name="index"/> (files are taken in order), the next ones started meanwhile.</summary>
-        public Task<ParquetFile> Take(int index)
+        /// <summary>
+        /// The file at <paramref name="index"/> (files are taken in order), the next ones started meanwhile: asynchronously
+        /// the open's task; blocking (complete when it returns) the open forked for it, or made here.
+        /// </summary>
+        public ValueTask<ParquetFile> TakeAsync(int index)
         {
-            if (!async) throw new InvalidOperationException("Blocking opens are taken with Open.");
             StartAhead(index);
-            CancellationToken taken = Token;
-            return _started.Remove(index, out Task<ParquetFile>? task) ? task : Start(index, taken);
-        }
-
-        /// <summary>Blocking: the file at <paramref name="index"/> (files are taken in order), the next ones forked meanwhile.</summary>
-        public ParquetFile Open(int index)
-        {
-            if (async) throw new InvalidOperationException("Asynchronous opens are taken with Take.");
-            StartAhead(index);
-            if (!_forked.Remove(index, out Work<ParquetFile>? open)) return owner.Open(index, gate, Token);
-            return _opens.Join(open, help: false);
+            if (async) return new ValueTask<ParquetFile>(_started.Remove(index, out Task<ParquetFile>? task) ? task : Start(index, Token));
+            return ValueTask.FromResult(_forked.Remove(index, out Work<ParquetFile>? open) ? _opens.Join(open, help: false) : owner.Open(index, gate, Token));
         }
 
         private void StartAhead(int index)

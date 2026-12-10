@@ -14,7 +14,6 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// </summary>
 public sealed class ParquetDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
-    private readonly ParquetDatasetReader _reader;
     private readonly TypedRows<T> _rows;
 
     internal ParquetDatasetReader(ParquetDataset dataset, Expression<Func<T, bool>>? where, ParquetReadOptions? options)
@@ -28,19 +27,19 @@ public sealed class ParquetDatasetReader<[DynamicallyAccessedMembers(Dynamically
         ParquetReadOptions selected = path is not null && typed.Columns is { } columns && columns.Contains(path)
             ? typed with { Columns = [.. columns.Where(c => c != path)] }
             : typed;
-        _reader = dataset.OpenReader(selected);
-        FiltersExactly = plan.Exact ?? _reader.FiltersExactly;
-        _rows = new TypedRows<T>(_reader.ReadBatches, _reader.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.MaxDegreeOfParallelism);
+        Inner = dataset.OpenReader(selected);
+        FiltersExactly = plan.Exact ?? Inner.FiltersExactly;
+        _rows = new TypedRows<T>(Inner.ReadBatches, Inner.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.MaxDegreeOfParallelism);
     }
 
     /// <inheritdoc cref="ParquetReader{T}.FiltersExactly"/>
     public bool FiltersExactly { get; }
 
     /// <summary>The batches' schema: the columns read for the members of <typeparamref name="T"/>.</summary>
-    public Apache.Arrow.Schema Schema => _reader.Schema;
+    public Apache.Arrow.Schema Schema => Inner.Schema;
 
     /// <summary>The reader of the batches (tests).</summary>
-    internal ParquetDatasetReader Inner => _reader;
+    internal ParquetDatasetReader Inner { get; }
 
     /// <inheritdoc cref="ParquetReader{T}.ReadRows"/>
     public IEnumerable<T> ReadRows() => _rows.ReadRows();
@@ -55,8 +54,8 @@ public sealed class ParquetDatasetReader<[DynamicallyAccessedMembers(Dynamically
     internal Task<List<T>> ReadListAsync(CancellationToken cancellationToken) => _rows.ReadListAsync(cancellationToken);
 
     /// <summary>Disposes the reader.</summary>
-    public void Dispose() => _reader.Dispose();
+    public void Dispose() => Inner.Dispose();
 
     /// <inheritdoc cref="Dispose"/>
-    public ValueTask DisposeAsync() => _reader.DisposeAsync();
+    public ValueTask DisposeAsync() => Inner.DisposeAsync();
 }

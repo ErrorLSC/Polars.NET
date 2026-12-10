@@ -3,10 +3,10 @@ using System.Linq.Expressions;
 using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.Compute;
 using Apache.Arrow.Types;
-using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 using static Kaminari.Sazanami.Concurrency.DualMode;
+using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Parquet;
@@ -131,16 +131,25 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
         if (Options.SchemaMode == DatasetSchemaMode.UnionByName)
         {
             // United once with default options when the dataset opened; again only for other layouts.
-            if (options.ViewTypes == DefaultRead.ViewTypes && options.BinaryAsString == DefaultRead.BinaryAsString && options.Int96Unit == DefaultRead.Int96Unit
-                && options.Int96Timezone == DefaultRead.Int96Timezone)
-                return FileSchema;
+            var layout = (options.ViewTypes, options.BinaryAsString, options.Int96Unit, options.Int96Timezone);
+            if (layout == (DefaultRead.ViewTypes, DefaultRead.BinaryAsString, DefaultRead.Int96Unit, DefaultRead.Int96Timezone)) return FileSchema;
+            lock (_unitedLock)
+            {
+                if (_united.TryGetValue(layout, out Apache.Arrow.Schema? known)) return known;
+            }
             var footers = new ParquetMetadata?[Files.Count];
             for (int i = 0; i < footers.Length; i++) footers[i] = Footer(i);
             DualMode.Sync(ReadFootersAsync(Store, [.. Files], footers, Footers, Interner, Options.Decryption, useAsync: false, default, cache: Options.FooterCache)); // those not kept
-            return Union(Files, footers!, options, Options);
+            Apache.Arrow.Schema united = Union(Files, footers!, options, Options);
+            lock (_unitedLock) _united[layout] = united;
+            return united;
         }
         return SchemaOf(Files[0].Path, Footer(0)!, options);
     }
+
+    // United by name, in layouts other than the default (read with other options): made once each, the footers read once.
+    private readonly object _unitedLock = new();
+    private readonly Dictionary<(bool, bool, TimeUnit, string?), Apache.Arrow.Schema> _united = [];
 
     /// <summary>
     /// The columns a filter reads, as a reader with <paramref name="options"/> filters them: the columns from files (a
@@ -182,22 +191,20 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
     /// (dictionaries' values always plain).
     /// </summary>
     internal static Apache.Arrow.Schema Layout(Apache.Arrow.Schema schema, bool views) =>
-        new([.. schema.FieldsList.Select(f => Retyped(f, Layout(f.DataType, views)))], schema.Metadata);
+        new([.. schema.FieldsList.Select(f => ArrowFields.Retyped(f, Layout(f.DataType, views)))], schema.Metadata);
 
     private static IArrowType Layout(IArrowType type, bool views) => type switch
     {
         StringType or LargeStringType or StringViewType => views ? StringViewType.Default : StringType.Default,
         BinaryType or LargeBinaryType or BinaryViewType => views ? BinaryViewType.Default : BinaryType.Default,
         DictionaryType d => new DictionaryType(d.IndexType, Layout(d.ValueType, views: false), d.Ordered), // a reader's dictionaries hold plain values
-        StructType s => new StructType([.. s.Fields.Select(f => Retyped(f, Layout(f.DataType, views)))]),
-        ListType l => new ListType(Retyped(l.ValueField, Layout(l.ValueDataType, views))),
-        LargeListType l => new ListType(Retyped(l.ValueField, Layout(l.ValueDataType, views))),
-        FixedSizeListType l => new FixedSizeListType(Retyped(l.ValueField, Layout(l.ValueDataType, views)), l.ListSize),
-        MapType m => new MapType(Retyped(m.KeyField, Layout(m.KeyField.DataType, views)), Retyped(m.ValueField, Layout(m.ValueField.DataType, views)), m.KeySorted),
+        StructType s => new StructType([.. s.Fields.Select(f => ArrowFields.Retyped(f, Layout(f.DataType, views)))]),
+        ListType l => new ListType(ArrowFields.Retyped(l.ValueField, Layout(l.ValueDataType, views))),
+        LargeListType l => new ListType(ArrowFields.Retyped(l.ValueField, Layout(l.ValueDataType, views))),
+        FixedSizeListType l => new FixedSizeListType(ArrowFields.Retyped(l.ValueField, Layout(l.ValueDataType, views)), l.ListSize),
+        MapType m => new MapType(ArrowFields.Retyped(m.KeyField, Layout(m.KeyField.DataType, views)), ArrowFields.Retyped(m.ValueField, Layout(m.ValueField.DataType, views)), m.KeySorted),
         _ => type,
     };
-
-    private static Field Retyped(Field field, IArrowType type) => new(field.Name, type, field.IsNullable, field.Metadata);
 
     /// <summary>The files, in the order read.</summary>
     public IReadOnlyList<ParquetDatasetFile> Files { get; }
@@ -331,17 +338,18 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
     }
 
     /// <summary>
-    /// Reads the footers of the files (those not given or already there; of those <paramref name="needed"/> marks when
-    /// given), <see cref="FootersAtOnce"/> at a time.
+    /// Reads the footers of the files (those not given or already there; of the files <paramref name="needed"/> lists
+    /// when given), <see cref="FootersAtOnce"/> at a time.
     /// </summary>
     internal static async ValueTask ReadFootersAsync(IFileStore store, ParquetDatasetFile[] files, ParquetMetadata?[] footers, KeptFooters kept, FooterInterner interner,
-        ParquetDecryptionOptions? decryption, bool useAsync, CancellationToken ct, IReadOnlyList<bool>? needed = null, FooterCache? cache = null)
+        ParquetDecryptionOptions? decryption, bool useAsync, CancellationToken ct, int[]? needed = null, FooterCache? cache = null)
     {
         useAsync |= DatasetLimits.Remote(store); // blocking work items only over reads that complete where they are made
-        await WorkGroup.ForAsync(files.Length, FootersAtOnce,
-            async (i, token) =>
+        await WorkGroup.ForAsync(needed?.Length ?? files.Length, FootersAtOnce,
+            async (n, token) =>
             {
-                if (footers[i] is not null || needed?[i] == false) return;
+                int i = needed?[n] ?? n;
+                if (footers[i] is not null) return;
                 if (files[i].Metadata is { } known)
                 {
                     footers[i] = known;
@@ -376,9 +384,9 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
                     kept?.Keep(index, lease.Span, lease.Version);
                 }
             }
-            catch (ParquetFormatException e)
+            catch (Exception e) when (Named(e, file.Path) is { } named)
             {
-                throw InFile(file.Path, e);
+                throw named;
             }
             // A kept footer comes with the file's size and version: opened without a request, read at that version.
             StoredFile? known = shared ? lease.Version with { Path = file.Path }
@@ -391,9 +399,9 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
                     ? await store.OpenAsync(stored, ct).ConfigureAwait(false)
                     : await store.OpenAsync(file.Path, ct).ConfigureAwait(false) ?? throw new FileNotFoundException($"'{file.Path}' does not exist.", file.Path);
             }
-            catch (IOException e) when (Unnamed(e, file.Path))
+            catch (Exception e) when (Named(e, file.Path) is { } named)
             {
-                throw InFile(file.Path, e);
+                throw named;
             }
             // A file named alone (its size learned now): its footer taken only at a version the store tells.
             if (footer is null && cache is not null && file.Size is null && DatasetFiles.TellsVersion(source) is { } told
@@ -404,10 +412,10 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
                 {
                     footer = ParquetMetadata.ParseFooter(lease.Span, interner);
                 }
-                catch (ParquetFormatException e)
+                catch (Exception e) when (Named(e, file.Path) is { } named)
                 {
                     (source as IDisposable)?.Dispose();
-                    throw InFile(file.Path, e);
+                    throw named;
                 }
             }
             FooterRead? keep = footer is null && (kept is not null || cache is not null) && KeptFooters.Worth(source, ParquetMetadata.TailGuess)
@@ -421,13 +429,9 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
             {
                 return await ParquetFile.OpenOwnedAsync(source, footer, decryption, useAsync, ct, keep, interner).ConfigureAwait(false);
             }
-            catch (ParquetFormatException e)
+            catch (Exception e) when (Named(e, file.Path) is { } named)
             {
-                throw InFile(file.Path, e);
-            }
-            catch (IOException e) when (Unnamed(e, file.Path))
-            {
-                throw InFile(file.Path, e);
+                throw named;
             }
         }
         finally
@@ -443,5 +447,16 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
     internal static IOException InFile(string path, IOException e) => DatasetFiles.InFile(path, e);
 
     /// <summary>Whether a store's failure does not name the file yet (a missing file's does).</summary>
-    internal static bool Unnamed(IOException e, string path) => DatasetFiles.Unnamed(e, path);
+    private static bool Unnamed(IOException e, string path) => DatasetFiles.Unnamed(e, path);
+
+    /// <summary>
+    /// A failure with the file it is about: a format error, or a store's failure that does not name the file yet; null
+    /// for any other (thrown as it is). For <c>catch (Exception e) when (Named(e, path) is { } named)</c>.
+    /// </summary>
+    internal static Exception? Named(Exception e, string path) => e switch
+    {
+        ParquetFormatException format => InFile(path, format),
+        IOException io when Unnamed(io, path) => InFile(path, io),
+        _ => null,
+    };
 }

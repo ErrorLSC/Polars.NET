@@ -51,6 +51,7 @@ internal sealed class FieldIdProjection : FileProjection
             return level;
         }
 
+        // A struct's fields matched below it; a list's item (of any layout), a map's key and value gone through.
         void Nested(IArrowType type, string path)
         {
             switch (type)
@@ -58,18 +59,12 @@ internal sealed class FieldIdProjection : FileProjection
                 case StructType s:
                     _structs[s] = Level(s.Fields, path);
                     break;
-                case ListType l when !Variant(l.ValueField):
-                    Nested(l.ValueDataType, path + "[]");
-                    break;
-                case LargeListType l when !Variant(l.ValueField):
-                    Nested(l.ValueDataType, path + "[]");
-                    break;
-                case FixedSizeListType l when !Variant(l.ValueField):
-                    Nested(l.ValueDataType, path + "[]");
-                    break;
                 case MapType m:
                     Nested(m.KeyField.DataType, path + "{key}");
                     if (!Variant(m.ValueField)) Nested(m.ValueField.DataType, path + "{value}");
+                    break;
+                default:
+                    if (ArrowTypes.ListItem(type) is { } item && !Variant(item)) Nested(item.DataType, path + "[]");
                     break;
             }
         }
@@ -149,11 +144,5 @@ internal sealed class FieldIdProjection : FileProjection
         return null;
     }
 
-    private static IArrowType? ElementType(IArrowType type) => type switch
-    {
-        ListType l => l.ValueDataType,
-        LargeListType l => l.ValueDataType,
-        FixedSizeListType l => l.ValueDataType,
-        _ => null,
-    };
+    private static IArrowType? ElementType(IArrowType type) => ArrowTypes.ListItem(type)?.DataType;
 }

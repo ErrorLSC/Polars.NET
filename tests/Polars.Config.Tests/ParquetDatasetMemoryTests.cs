@@ -177,4 +177,51 @@ public class ParquetDatasetMemoryTests
         Assert.Equal(before, NativeBatchMemory.Live);
         Assert.Equal(owners, NativeMemoryOwner.Live);
     }
+
+    /// <summary>
+    /// A batch whose dictionaries cannot be unified (more distinct values than the declared index type reaches) is
+    /// freed with the failure, not left to the finalizer.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void AUnifiedDictionaryOverflowing_FreesItsBatch(int threads)
+    {
+        var store = new MemoryFileStore();
+        for (int f = 0; f < 2; f++)
+        {
+            var values = new StringArray.Builder();
+            for (int i = 0; i < 100; i++) values.Append($"value {f * 100 + i}");
+            var type = new DictionaryType(Int32Type.Default, StringType.Default, false);
+            var column = new DictionaryArray(type, new Int32Array.Builder().AppendRange(Enumerable.Range(0, 100)).Build(), values.Build());
+            var schema = new Apache.Arrow.Schema([new Field("c", type, true)], null);
+            using var stream = new MemoryStream();
+            using (var writer = ParquetWriter.Create(stream, schema, new ParquetWriteOptions { RowGroupRows = 100 }))
+            {
+                writer.Write(new RecordBatch(schema, [column], 100));
+                writer.Complete();
+            }
+            store.Add($"d/{f}.parquet", stream.ToArray());
+        }
+        var given = new Apache.Arrow.Schema([new Field("c", new DictionaryType(Int8Type.Default, StringType.Default, false), true)], null);
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        long before = NativeBatchMemory.Live, owners = NativeMemoryOwner.Live;
+        long rows = 0;
+        using (var dataset = ParquetDataset.Open("d/", new ParquetDatasetOptions { Store = store, Schema = given, UnifyDictionaries = true }))
+        using (var reader = dataset.OpenReader(new ParquetReadOptions { MaxDegreeOfParallelism = threads }))
+        {
+            var e = Assert.Throws<OverflowException>(() =>
+            {
+                foreach (RecordBatch batch in reader.ReadBatches())
+                {
+                    using (batch) rows += batch.Length;
+                }
+            });
+            Assert.Contains("int8", e.Message);
+        }
+        Assert.Equal(100, rows);
+        Assert.Equal(before, NativeBatchMemory.Live); // no collection in between: freed, not finalized
+        Assert.Equal(owners, NativeMemoryOwner.Live);
+    }
 }
