@@ -1,3 +1,5 @@
+using Kaminari.Sazanami.Concurrency;
+
 namespace Polars.NET.Core.Helpers;
 
 /// <summary>
@@ -18,7 +20,6 @@ internal static class EngineWork
         cancellationToken.ThrowIfCancellationRequested();
         // Not given the token: once past the check above the work runs (it sees the token itself), so what it would
         // consume is consumed, or not, as on the calling thread.
-        return await Task.Factory.StartNew(() => work(cancellationToken), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default)
-            .ConfigureAwait(false);
+        return await DedicatedThreads.Run(() => work(cancellationToken)).ConfigureAwait(false);
     }
 }

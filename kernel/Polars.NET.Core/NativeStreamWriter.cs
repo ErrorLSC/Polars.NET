@@ -2,6 +2,7 @@ using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core;
 
@@ -135,8 +136,7 @@ public static class NativeStreamWriter
     // The native writer on a thread of its own, not a worker of the pool: it blocks while the pipe pushes back, waiting
     // for the pump (a continuation on the pool), so on a pool worker it would hold one worker while it waits for another
     // (work on the pool is help, never a dependency).
-    private static Task OnItsOwnThread(Action write) =>
-        Task.Factory.StartNew(write, CancellationToken.None, TaskCreationOptions.LongRunning | TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+    private static Task OnItsOwnThread(Action write) => DedicatedThreads.Run(write);
 
     private static void ValidateStream(Stream destination)
     {
