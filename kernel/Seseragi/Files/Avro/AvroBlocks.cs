@@ -142,7 +142,7 @@ internal sealed class AvroFileHead
     }
 
     /// <summary>The data does not start with the magic.</summary>
-    private static AvroFormatException NotAvro() => new("Not an Avro object container file (bad magic bytes).");
+    internal static AvroFormatException NotAvro() => new("Not an Avro object container file (bad magic bytes).");
 
     /// <summary>The data ends within the header.</summary>
     internal static AvroFormatException EndsInHeader() => new("The Avro file ends within its header.");

@@ -57,14 +57,12 @@ public sealed record AvroWriteOptions
 /// </summary>
 public sealed class AvroWriter : IAsyncDisposable, IDisposable
 {
-    private static ReadOnlySpan<byte> Magic => "Obj\u0001"u8;
-
     private readonly Stream _stream;
     private readonly AvroWriteOptions _options;
     private readonly AvroCodec _codec;
     private readonly RowEncoder _encoder;
     private readonly int _columnCount;
-    private readonly byte[] _sync = new byte[16];
+    private readonly byte[] _sync = new byte[AvroContainer.SyncSize];
     private readonly byte[] _schemaJson;
     private readonly AvroBufferWriter _block; // made last in the constructor: a refusal leaves nothing to release
     private readonly NativeByteBuffer _compressed = new();
@@ -395,7 +393,7 @@ public sealed class AvroWriter : IAsyncDisposable, IDisposable
     {
         if (_headerWritten) return;
         using var header = new AvroBufferWriter(4096);
-        header.WriteFixed(Magic);
+        header.WriteFixed(AvroContainer.Magic);
         List<(string Key, byte[] Value)> metadata =
         [
             ("avro.schema", _schemaJson),

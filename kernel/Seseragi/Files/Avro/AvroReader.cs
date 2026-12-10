@@ -378,7 +378,7 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
             }
             if (!await EnsureAsync(_ioEnd - _ioStart + 1, useAsync, ct).ConfigureAwait(false))
                 throw _ioEnd - _ioStart < AvroContainer.Magic.Length
-                    ? new AvroFormatException("Not an Avro object container file (bad magic bytes).")
+                    ? AvroFileHead.NotAvro()
                     : AvroFileHead.EndsInHeader();
         }
         _ioStart += (int)head.DataStart;
