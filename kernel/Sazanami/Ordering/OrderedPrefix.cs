@@ -242,20 +242,7 @@ public static class OrderedPrefix
         IArrowArray indices = column.Indices;
         for (int i = 0; i < images.Length; i++)
         {
-            images[i] = indices.IsNull(i) ? options.NullImage : byValue[Index(indices, i)];
+            images[i] = indices.IsNull(i) ? options.NullImage : byValue[ArrowDictionaries.Index(indices, i)];
         }
-
-        static int Index(IArrowArray indices, int i) => indices switch
-        {
-            Int8Array a => a.Values[i],
-            Int16Array a => a.Values[i],
-            Int32Array a => a.Values[i],
-            Int64Array a => checked((int)a.Values[i]),
-            UInt8Array a => a.Values[i],
-            UInt16Array a => a.Values[i],
-            UInt32Array a => checked((int)a.Values[i]),
-            UInt64Array a => checked((int)a.Values[i]),
-            _ => throw new NotSupportedException($"Dictionary indices of type {indices.Data.DataType.Name}."),
-        };
     }
 }

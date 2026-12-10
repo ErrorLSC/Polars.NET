@@ -20,6 +20,7 @@ between Arrow types or a size estimate of your own.
 | A field below structs, null wherever a parent struct is null | `ArrowNulls.NullWhereAncestorsNull` |
 | The bytes of one value of a string or binary array, any layout | `ArrowBytes.Of` (one value) / `ArrowByteValues` (a loop: the layout resolved once) |
 | The bytes of a string or binary view over pinned buffers (writers' cells, accessors) | `ArrowBytes.OfView` |
+| A row's index into its dictionary, any integer index type | `ArrowDictionaries.Index` |
 | The bytes rows hold / the memory batches keep alive | `ArrowSizes.LogicalBytes` / `ArrowSizes.RetainedBytes` |
 | A row index column (Int64) | `RowNumbers` (`Range`, `Selected`, `Runs`, `Shifted`, `Shift`) |
 | The fields of a schema picked by name, in that order | `ArrowProjection.Select` |
