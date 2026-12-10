@@ -35,6 +35,7 @@ blocking entry point gets a case there.
 | One implementation for the async API and the blocking API | `DualMode` (`Sync`, `Blocking` for sequences) |
 | The decode threads of one read shared by all its files | `DecodeThreads` |
 | A record-batch producer kept ahead on a thread of its own | `PrefetchExtensions.Prefetch` |
+| Work that blocks on something other than the pool (a stream read ahead, a native writer pushed back, a call into the engine an asynchronous caller awaits), on a thread of its own | `DedicatedThreads.Run` |
 
 ## WorkGroup
 
@@ -171,10 +172,25 @@ The threads all decodes of one read share:
 
 It is owned by the read; the readers it drives only use it.
 
+## DedicatedThreads
+
+`DedicatedThreads.Run(body)` runs work that may block a long while on something other than the pool on a thread that
+is not a pool worker; a blocking caller may wait for it, as it always has a thread at it.
+
+* **Threads are reused.** One whose work ends waits a while (10 s) for the next before it ends: starting work is a
+  hand-over, not the creation of a thread. Made per operation, creating and ending a thread slowed the pool's work
+  around it (about 1 ms each beside an Arrow IPC read's parallel decompression).
+* **As `Task.Factory.StartNew` would run it:** in the caller's execution context (`AsyncLocal` values flow), its
+  result or failure in the task returned. The task completes on the pool, so an awaiting caller's continuation never
+  holds the dedicated thread.
+* Use it for producers and pumps that block in I/O or wait for a consumer, never for CPU work that the pool's helpers
+  could share (that is `WorkGroup`). Its users: `Prefetch`, the Arrow IPC stream reader's read-ahead, the native
+  stream writer and the engine work of asynchronous table operations (`Polars.NET.Core`).
+
 ## Prefetch
 
 `Prefetch(bufferSize)` on an `IEnumerable<RecordBatch>` keeps up to `bufferSize` batches produced ahead, on a
-background thread of its own (not a pool worker). The default comes from `PrefetchOptions.DefaultBufferSize`, set by
+dedicated thread (`DedicatedThreads`, not a pool worker). The default comes from `PrefetchOptions.DefaultBufferSize`, set by
 the environment variable `SAZANAMI_PREFETCH_SIZE`.
 
 ## Testing threaded code

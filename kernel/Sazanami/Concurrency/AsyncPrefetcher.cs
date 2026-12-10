@@ -49,14 +49,15 @@ public static class PrefetchExtensions
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
-    // The source read ahead on a thread of its own (not a worker of the pool: it blocks in the source's reads and while
-    // the buffer is full), up to bufferSize batches; the consumer waits only for that thread, which is running.
+    // The source read ahead on a thread of its own (DedicatedThreads, not a worker of the pool: it blocks in the source's
+    // reads and while the buffer is full), up to bufferSize batches; the consumer waits only for that thread, which is
+    // running.
     private sealed class PrefetchingEnumerator : IEnumerator<RecordBatch>
     {
         private readonly IEnumerator<RecordBatch> _source;
         private readonly BlockingCollection<RecordBatch> _buffer;
         private readonly CancellationTokenSource _cts = new();
-        private readonly Thread _producer;
+        private readonly Task _producer;
 
         private RecordBatch? _current;
         private Exception? _backgroundException;
@@ -66,8 +67,7 @@ public static class PrefetchExtensions
         {
             _source = source;
             _buffer = new BlockingCollection<RecordBatch>(new ConcurrentQueue<RecordBatch>(), bufferSize);
-            _producer = new Thread(Produce) { IsBackground = true, Name = "Sazanami prefetch" };
-            _producer.Start();
+            _producer = DedicatedThreads.Run(Produce);
         }
 
         private void Produce()
@@ -123,7 +123,7 @@ public static class PrefetchExtensions
             // Stop the producer and wait for it (a running thread: at most its read under way), so that the source is
             // never disposed while it reads, and no batch comes after those freed here.
             _cts.Cancel();
-            _producer.Join();
+            ((Task)_producer).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult(); // Produce keeps its failures
 
             _current?.Dispose();
             while (_buffer.TryTake(out RecordBatch? batch)) batch.Dispose();
