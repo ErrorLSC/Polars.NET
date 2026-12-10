@@ -43,8 +43,12 @@ internal static class GzipBlock
         }
     }
 
-    /// <summary>An upper bound of the compressed size of <paramref name="length"/> bytes.</summary>
-    public static int MaxCompressedLength(int length) => length + length / 1000 + 64;
+    /// <summary>
+    /// An upper bound of the compressed size of <paramref name="length"/> bytes, at every level: the fastest one may
+    /// write every byte as a 9-bit fixed-Huffman literal rather than fall back to stored blocks (zlib-ng's own bound
+    /// grants it an eighth more), plus block headers and the gzip frame.
+    /// </summary>
+    public static int MaxCompressedLength(int length) => checked(length + length / 8 + 64);
 
     /// <summary>
     /// Compresses <paramref name="source"/> as one gzip member into <paramref name="destination"/> (at least

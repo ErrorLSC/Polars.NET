@@ -91,4 +91,27 @@ public class GzipBlockTests
     [InlineData(7, CompressionLevel.SmallestSize)]
     [InlineData(9, CompressionLevel.SmallestSize)]
     public void Level_MapsZlibLevels_OntoTheRuntimes(int level, CompressionLevel expected) => Assert.Equal(expected, GzipBlock.Level(level));
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(-1)]
+    [InlineData(9)]
+    public void NineBitLiterals_FitTheBound(int level)
+    {
+        // Bytes 144–255 take 9 bits as fixed-Huffman literals: a deflater that writes them so rather than stored blocks
+        // grows the data by an eighth, which the bound grants.
+        foreach (int length in (int[])[1, 100, 4096, 65_536, 1 << 20])
+        {
+            var random = new Random(length);
+            byte[] data = new byte[length];
+            random.NextBytes(data);
+            for (int i = 0; i < length; i++) data[i] |= 0x90;
+            Assert.True(GzipBlock.MaxCompressedLength(length) >= length + length / 8 + 18, "an eighth more, block headers and a gzip frame");
+            byte[] compressed = new byte[GzipBlock.MaxCompressedLength(length)];
+            int n = GzipBlock.Compress(data, compressed, level);
+            byte[] back = new byte[length];
+            Assert.Equal(length, GzipBlock.Decompress(compressed.AsSpan(0, n), back));
+            Assert.Equal(data, back);
+        }
+    }
 }

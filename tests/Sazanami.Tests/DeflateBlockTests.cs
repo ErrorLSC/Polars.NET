@@ -65,4 +65,27 @@ public class DeflateBlockTests
         Assert.True(Size(1) > Size(-1), $"fastest {Size(1)} bytes, default {Size(-1)}");
         Assert.Equal(Size(-1), Size(6));
     }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(-1)]
+    [InlineData(9)]
+    public void NineBitLiterals_FitTheBound(int level)
+    {
+        // Bytes 144–255 take 9 bits as fixed-Huffman literals: a deflater that writes them so rather than stored blocks
+        // grows the data by an eighth, which the bound grants.
+        foreach (int length in (int[])[1, 100, 4096, 65_536, 1 << 20])
+        {
+            var random = new Random(length);
+            byte[] data = new byte[length];
+            random.NextBytes(data);
+            for (int i = 0; i < length; i++) data[i] |= 0x90;
+            Assert.True(DeflateBlock.MaxCompressedLength(length) >= length + length / 8 + 18, "an eighth more, block headers and a gzip frame");
+            byte[] compressed = new byte[DeflateBlock.MaxCompressedLength(length)];
+            int n = DeflateBlock.Compress(data, compressed, level);
+            byte[] back = new byte[length];
+            Assert.Equal(length, DeflateBlock.Decompress(compressed.AsSpan(0, n), back));
+            Assert.Equal(data, back);
+        }
+    }
 }

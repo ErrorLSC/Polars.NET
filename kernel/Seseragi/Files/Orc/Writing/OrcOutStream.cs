@@ -363,8 +363,8 @@ internal sealed class OrcCompressor : IDisposable
             _ => Deflate(block, target, fastest),
         };
 
-        // A deflater that would pass the target's end gives up: the block is stored as it is. (The zlib of .NET 8 and
-        // later on Linux stays within the bound on incompressible data; another's fastest level may not.)
+        // A deflater that would pass the target's end gives up: the block is stored as it is. (The bound covers the
+        // fastest level's 9-bit literals; this catch stays for a zlib that does worse.)
         static int Deflate(ReadOnlySpan<byte> block, Span<byte> target, bool fastest)
         {
             try
