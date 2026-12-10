@@ -13,7 +13,7 @@ codec, a decompression loop or a checksum of a compressed format of your own.
 | Zstandard frames, both ways | `ZstdBlock` (`Decompress`, `DecompressPrefix`, `Compress`, `MaxCompressedLength`, `DeclaredLength`) |
 | Raw Snappy (Parquet pages, Avro blocks), decompression | `SnappyBlock` (`Decompress`, `DecompressPrefix`, `UncompressedLength`) |
 | LZO1X (ORC's and Hadoop's LZO), decompression | `LzoBlock` (`Decompress`) |
-| Raw DEFLATE, no zlib or gzip framing (ORC's ZLIB chunks), decompression | `DeflateBlock` (`Decompress`) |
+| Raw DEFLATE, no zlib or gzip framing (ORC's ZLIB chunks), both ways | `DeflateBlock` (`Decompress`, `Compress`, `MaxCompressedLength`) |
 | Gzip members (Parquet's `GZIP` pages), both ways | `GzipBlock` (`Decompress`, `DecompressPrefix`, `Compress`, `MaxCompressedLength`, `Level`) |
 | XXH32 over data appended piece by piece (the LZ4 frame's content checksum) | `XxHash32Stream` (`Append`, `Hash`) |
 
@@ -41,7 +41,8 @@ codec, a decompression loop or a checksum of a compressed format of your own.
   frame declares, -1 when none. `DecompressPrefix` refuses a frame whose window is larger than the destination and
   than a streaming compressor's at its default level. `DefaultLevel` is Zstandard's own.
 * **`SnappyBlock.Decompress`** requires a destination exactly the length the data declares (`UncompressedLength`).
-* **`DeflateBlock`** decompresses one complete DEFLATE stream through the BCL's inflater.
+* **`DeflateBlock`** decompresses one complete DEFLATE stream through the BCL's inflater and compresses one through its
+  deflater, at a zlib-style level as `GzipBlock.Level` maps it.
 * **`GzipBlock`** runs over the BCL's `GZipStream`: `Decompress` reads every member of concatenated data (empty data
   writes nothing); `Compress` writes one member at a zlib-style level, which `Level` maps onto the runtime's coarser
   steps (0 stores, 1–3 fastest, 4–6 optimal, 7–9 smallest, negative the default).

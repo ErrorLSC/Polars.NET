@@ -25,7 +25,9 @@ public class ProtobufWriterTests
         writer.String(7, "hé");
         writer.Bytes(8, [1, 2, 3]);
         writer.Packed(9, [1, 300, ulong.MaxValue]);
-        writer.Packed(10, []);
+        writer.Packed(10, ReadOnlySpan<ulong>.Empty);
+        writer.Packed(11, [0, 7, 300, int.MaxValue, -1]);
+        writer.Packed(12, ReadOnlySpan<int>.Empty);
         writer.Varint(536870911, 1);
 
         var reader = new ProtobufReader(output.WrittenSpan);
@@ -43,10 +45,11 @@ public class ProtobufWriterTests
                 7 => $"7={System.Text.Encoding.UTF8.GetString(reader.ReadBytes())}",
                 8 => $"8={Convert.ToHexString(reader.ReadBytes())}",
                 9 => $"9={Packed(reader.ReadBytes())}",
+                11 => $"11={Packed(reader.ReadBytes())}",
                 _ => $"{field}:{type}={reader.ReadVarint()}",
             });
         }
-        Assert.Equal(["1=300", "2=-5", "3=2.5", "4=7", "5=-3", "6=1", "7=hé", "8=010203", $"9=1,300,{ulong.MaxValue}", "536870911:Varint=1"], seen);
+        Assert.Equal(["1=300", "2=-5", "3=2.5", "4=7", "5=-3", "6=1", "7=hé", "8=010203", $"9=1,300,{ulong.MaxValue}", $"11=0,7,300,{int.MaxValue},{ulong.MaxValue}", "536870911:Varint=1"], seen);
 
         static string Packed(ReadOnlySpan<byte> bytes)
         {

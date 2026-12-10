@@ -86,6 +86,18 @@ internal readonly struct ProtobufWriter(NativeBufferWriter output)
     }
 
     /// <summary>
+    /// A packed repeated varint field of 32-bit values (uint32 and enum values; a negative int32 as its 64-bit two's
+    /// complement, as <see cref="Varint"/> writes it); nothing when <paramref name="values"/> is empty.
+    /// </summary>
+    public void Packed(int field, ReadOnlySpan<int> values)
+    {
+        if (values.IsEmpty) return;
+        int token = Begin(field);
+        foreach (int value in values) output.Advance(Encodings.Varint.Write(output.GetSpan(Encodings.Varint.MaxLength), (ulong)(long)value));
+        End(token);
+    }
+
+    /// <summary>
     /// Starts a nested message (or any length-delimited field written piece by piece) as field <paramref name="field"/>;
     /// returns the token to end it with. Messages nest: the inner one ends first.
     /// </summary>
