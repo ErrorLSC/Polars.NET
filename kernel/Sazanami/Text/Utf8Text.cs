@@ -1,10 +1,14 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Unicode;
 
 namespace Kaminari.Sazanami.Text;
 
-/// <summary>Where UTF-8 stops being valid, its byte order mark, and text shortened for messages.</summary>
+/// <summary>
+/// Where UTF-8 stops being valid, its byte order mark, text shortened for messages, and cut for statistics: a prefix that
+/// ends on a character, and an upper bound shorter than the text.
+/// </summary>
 internal static class Utf8Text
 {
     /// <summary>The UTF-8 byte order mark (U+FEFF encoded): EF BB BF.</summary>
@@ -41,10 +45,45 @@ internal static class Utf8Text
     public static string Shown(ReadOnlySpan<byte> text)
     {
         if (text.Length <= ShownBytes) return Encoding.UTF8.GetString(text);
-        int cut = ShownBytes;
-        // Back to the start of the sequence the cut falls in: a continuation byte (10xxxxxx) is never one.
-        while (cut > 0 && (text[cut] & 0xC0) == 0x80) cut--;
-        return Encoding.UTF8.GetString(text[..cut]) + "…";
+        return Encoding.UTF8.GetString(text[..CharacterEnd(text, ShownBytes)]) + "…";
+    }
+
+    /// <summary>
+    /// The largest end at or before <paramref name="limit"/> that does not cut a UTF-8 sequence (the text's length when
+    /// it is not longer): back from the limit over continuation bytes (10xxxxxx), which never start one. Bytes that are
+    /// not UTF-8 are taken as they come.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int CharacterEnd(ReadOnlySpan<byte> text, int limit)
+    {
+        if (limit >= text.Length) return text.Length;
+        int end = limit;
+        while (end > 0 && (text[end] & 0xC0) == 0x80) end--;
+        return end;
+    }
+
+    /// <summary>
+    /// An upper bound of <paramref name="text"/> in at most <paramref name="limit"/> + 1 bytes, written into
+    /// <paramref name="into"/> (<see cref="CharacterEnd"/> + 4 bytes or more): its prefix up to <see cref="CharacterEnd"/>
+    /// with the last character replaced by the next code point (past the surrogates), a last character that has none
+    /// (U+10FFFF) or is not UTF-8 dropped and the one before it tried, as Parquet's and ORC's writers bound strings.
+    /// Returns the bound's length, or -1 when no character of the prefix has a successor (the caller's fallback).
+    /// </summary>
+    public static int UpperBound(ReadOnlySpan<byte> text, int limit, Span<byte> into)
+    {
+        ReadOnlySpan<byte> prefix = text[..CharacterEnd(text, limit)];
+        while (!prefix.IsEmpty)
+        {
+            int last = CharacterEnd(prefix, prefix.Length - 1);
+            if (Rune.DecodeFromUtf8(prefix[last..], out Rune rune, out _) == OperationStatus.Done && rune.Value < 0x10FFFF)
+            {
+                int next = rune.Value == 0xD7FF ? 0xE000 : rune.Value + 1;
+                prefix[..last].CopyTo(into);
+                return last + new Rune(next).EncodeToUtf8(into[last..]);
+            }
+            prefix = prefix[..last];
+        }
+        return -1;
     }
 
     /// <summary>

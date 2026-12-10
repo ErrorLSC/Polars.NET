@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Text.Unicode;
 using System.Text;
 using Kaminari.Sazanami.Text;
 
@@ -74,5 +75,112 @@ public class Utf8TextTests
         string fits = new string('b', 56) + "😀x";
         Assert.Equal(new string('b', 56) + "😀…", Utf8Text.Shown(fits));
         Assert.Equal(new string('b', 56) + "😀…", Utf8Text.Shown(Encoding.UTF8.GetBytes(fits)));
+    }
+
+    // Text of every UTF-8 length, U+10FFFF and U+D7FF runs, and (when asked) bytes that are not UTF-8.
+    private static byte[] Text(Random random, int length, bool invalid)
+    {
+        var bytes = new List<byte>();
+        while (bytes.Count < length)
+        {
+            switch (random.Next(invalid ? 7 : 6))
+            {
+                case 0: bytes.Add((byte)random.Next(0x20, 0x7F)); break;
+                case 1: bytes.AddRange(Encoding.UTF8.GetBytes("é")); break;
+                case 2: bytes.AddRange(Encoding.UTF8.GetBytes("\uD7FF")); break;
+                case 3: bytes.AddRange(Encoding.UTF8.GetBytes("😀")); break;
+                case 4: bytes.AddRange(Encoding.UTF8.GetBytes(char.ConvertFromUtf32(0x10FFFF))); break;
+                case 5: bytes.Add(0x7F); break;
+                default: bytes.Add((byte)random.Next(0x80, 0x100)); break;
+            }
+        }
+        return [.. bytes];
+    }
+
+    // ORC's UpperBound before it moved here (06-2026 writer): the oracle for every input, valid or not.
+    private static int OrcBound(ReadOnlySpan<byte> value, int limit, Span<byte> bound)
+    {
+        ReadOnlySpan<byte> prefix = value[..End(value, limit)];
+        while (!prefix.IsEmpty)
+        {
+            int last = End(prefix, prefix.Length - 1);
+            if (Rune.DecodeFromUtf8(prefix[last..], out Rune rune, out _) == OperationStatus.Done && rune.Value < 0x10FFFF)
+            {
+                int next = rune.Value + 1;
+                if (next == 0xD800) next = 0xE000;
+                prefix[..last].CopyTo(bound);
+                return last + new Rune(next).EncodeToUtf8(bound[last..]);
+            }
+            prefix = prefix[..last];
+        }
+        return -1;
+
+        static int End(ReadOnlySpan<byte> value, int limit)
+        {
+            if (limit >= value.Length) return value.Length;
+            int end = limit;
+            while (end > 0 && (value[end] & 0xC0) == 0x80) end--;
+            return end;
+        }
+    }
+
+    // Parquet's UTF-8 upper bound before it moved here (valid text only).
+    private static int ParquetBound(ReadOnlySpan<byte> value, int limit, Span<byte> into)
+    {
+        int length = Math.Min(limit, value.Length);
+        while (length > 0 && length < value.Length && (value[length] & 0xC0) == 0x80) length--;
+        value[..length].CopyTo(into);
+        while (length > 0)
+        {
+            Rune.DecodeLastFromUtf8(into[..length], out Rune last, out int size);
+            length -= size;
+            int next = last.Value == 0xD7FF ? 0xE000 : last.Value + 1;
+            if (next > 0x10FFFF) continue;
+            return length + new Rune(next).EncodeToUtf8(into[length..]);
+        }
+        return -1;
+    }
+
+    [Fact]
+    public void UpperBound_IsParquetsAndOrcsBound_AndBoundsTheText()
+    {
+        var random = new Random(1024);
+        Span<byte> bound = stackalloc byte[64], orc = stackalloc byte[64], parquet = stackalloc byte[64];
+        for (int round = 0; round < 20_000; round++)
+        {
+            bool invalid = round % 3 == 0;
+            byte[] text = Text(random, random.Next(1, 40), invalid);
+            int limit = random.Next(0, text.Length + 2);
+            int end = Utf8Text.CharacterEnd(text, limit);
+            Assert.InRange(end, 0, Math.Min(limit, text.Length));
+            Assert.True(end == 0 || end == text.Length || (text[end] & 0xC0) != 0x80, "the end is not inside a sequence");
+            int length = Utf8Text.UpperBound(text, limit, bound);
+            int expected = OrcBound(text, limit, orc);
+            Assert.Equal(expected, length);
+            if (length < 0) continue;
+            Assert.Equal(orc[..expected].ToArray(), bound[..length].ToArray());
+            Assert.InRange(length, 1, limit + 1);
+            if (!invalid)
+            {
+                Assert.True(Utf8.IsValid(bound[..length]));
+                Assert.Equal(ParquetBound(text, limit, parquet), length);
+                Assert.Equal(parquet[..length].ToArray(), bound[..length].ToArray());
+            }
+            if (end < text.Length) Assert.True(bound[..length].SequenceCompareTo(text) > 0, "a bound above the text it cuts");
+        }
+    }
+
+    [Fact]
+    public void UpperBound_Edges()
+    {
+        Span<byte> bound = stackalloc byte[16];
+        string max = char.ConvertFromUtf32(0x10FFFF);
+        Assert.Equal(-1, Utf8Text.UpperBound(Encoding.UTF8.GetBytes(max + max), 5, bound)); // no character has a successor
+        int n = Utf8Text.UpperBound(Encoding.UTF8.GetBytes("a" + max + max), 6, bound);
+        Assert.Equal("b", Encoding.UTF8.GetString(bound[..n])); // U+10FFFF dropped, the one before taken
+        n = Utf8Text.UpperBound(Encoding.UTF8.GetBytes("x\uD7FFz"), 4, bound);
+        Assert.Equal("x\uE000", Encoding.UTF8.GetString(bound[..n])); // past the surrogates
+        Assert.Equal(1, Utf8Text.CharacterEnd(Encoding.UTF8.GetBytes("aé"), 2)); // é not cut
+        Assert.Equal(3, Utf8Text.CharacterEnd(Encoding.UTF8.GetBytes("aé"), 9));
     }
 }

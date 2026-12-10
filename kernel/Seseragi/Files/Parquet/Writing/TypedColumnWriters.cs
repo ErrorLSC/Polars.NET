@@ -3,7 +3,6 @@ using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Text;
 using Apache.Arrow;
 using Kaminari.Sazanami.Encodings;
 using Kaminari.Sazanami.Arrow.Builders;
@@ -12,6 +11,7 @@ using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Marshalling;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.Parquet.Encodings;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 
@@ -1396,7 +1396,7 @@ internal static class BoundTruncation
             value.CopyTo(into);
             return value.Length;
         }
-        if (!utf8 || !Utf8Text(value))
+        if (!utf8 || !IsUtf8(value))
         {
             Span<byte> prefix = into[..limit];
             value[..limit].CopyTo(prefix);
@@ -1410,29 +1410,14 @@ internal static class BoundTruncation
         }
         // The last character of the prefix (cut on a boundary) incremented, past the surrogates; one that has no
         // successor (U+10FFFF) dropped, and the one before it tried.
-        int length = Cut(value, limit, true);
-        value[..length].CopyTo(into);
-        while (length > 0)
-        {
-            Rune.DecodeLastFromUtf8(into[..length], out Rune last, out int size);
-            length -= size;
-            int next = last.Value == 0xD7FF ? 0xE000 : last.Value + 1;
-            if (next > 0x10FFFF) continue;
-            return length + new Rune(next).EncodeToUtf8(into[length..]);
-        }
-        return -1;
+        return Utf8Text.UpperBound(value, limit, into);
     }
 
     /// <summary>The prefix length at most <paramref name="limit"/>, not splitting a UTF-8 sequence.</summary>
     private static int Cut(ReadOnlySpan<byte> value, int limit, bool utf8)
     {
-        int cut = Math.Min(limit, value.Length);
-        if (utf8 && Utf8Text(value))
-        {
-            while (cut > 0 && cut < value.Length && (value[cut] & 0xC0) == 0x80) cut--;
-        }
-        return cut;
+        return utf8 && IsUtf8(value) ? Utf8Text.CharacterEnd(value, limit) : Math.Min(limit, value.Length);
     }
 
-    private static bool Utf8Text(ReadOnlySpan<byte> value) => System.Text.Unicode.Utf8.IsValid(value);
+    private static bool IsUtf8(ReadOnlySpan<byte> value) => System.Text.Unicode.Utf8.IsValid(value);
 }

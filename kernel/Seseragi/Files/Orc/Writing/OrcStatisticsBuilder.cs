@@ -205,7 +205,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
         bool SetLower(ReadOnlySpan<byte> value)
         {
             bool cut = value.Length > MaxStringBytes;
-            Put(ref _smin, cut ? value[..CharacterEnd(value, MaxStringBytes)] : value);
+            Put(ref _smin, cut ? value[..Utf8Text.CharacterEnd(value, MaxStringBytes)] : value);
             return cut;
         }
 
@@ -627,33 +627,12 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
     /// <summary>The bound of <see cref="UpperBound(ReadOnlySpan{byte})"/> written into <paramref name="bound"/> (1028 bytes or more); returns its length.</summary>
     private static int UpperBound(ReadOnlySpan<byte> value, Span<byte> bound)
     {
-        ReadOnlySpan<byte> prefix = value[..CharacterEnd(value, MaxStringBytes)];
-        while (!prefix.IsEmpty)
-        {
-            int last = CharacterEnd(prefix, prefix.Length - 1);
-            if (System.Text.Rune.DecodeFromUtf8(prefix[last..], out System.Text.Rune rune, out _) == System.Buffers.OperationStatus.Done && rune.Value < 0x10FFFF)
-            {
-                int next = rune.Value + 1;
-                if (next == 0xD800) next = 0xE000; // past the surrogates
-                prefix[..last].CopyTo(bound);
-                return last + new System.Text.Rune(next).EncodeToUtf8(bound[last..]);
-            }
-            prefix = prefix[..last];
-        }
+        int length = Utf8Text.UpperBound(value, MaxStringBytes, bound);
+        if (length >= 0) return length;
         // (a prefix of invalid bytes or of U+10FFFF only: every value of that prefix lies below its successor byte string)
-        prefix = value[..CharacterEnd(value, MaxStringBytes)];
+        ReadOnlySpan<byte> prefix = value[..Utf8Text.CharacterEnd(value, MaxStringBytes)];
         prefix.CopyTo(bound);
         bound[prefix.Length] = 0xFF;
         return prefix.Length + 1;
-    }
-
-    /// <summary>The largest end at or before <paramref name="limit"/> that does not cut a UTF-8 character.</summary>
-    private static int CharacterEnd(ReadOnlySpan<byte> value, int limit)
-    {
-        if (limit >= value.Length) return value.Length;
-        int end = limit;
-        // Back over continuation bytes to the start of the character the limit falls in.
-        while (end > 0 && (value[end] & 0xC0) == 0x80) end--;
-        return end;
     }
 }

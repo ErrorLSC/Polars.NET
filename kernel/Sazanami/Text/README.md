@@ -10,6 +10,7 @@ a decoder or a record splitter of your own.
 |---|---|
 | The encoding of a code page, a name or a byte order mark; the decoder that reads it into UTF-8 | `TextEncodings` (`Resolve`, `DetectBom`, `TryChoose`, `Decoder`) |
 | Where UTF-8 stops being valid; its byte order mark; a value shortened for an error message (60 bytes, whole characters, "…") | `Utf8Text` (`FirstInvalid`, `ValidPrefix`, `ByteOrderMark`, `Shown`) |
+| UTF-8 cut for statistics: the longest prefix within a length that ends on a character; a short upper bound of a longer string (Parquet's and ORC's max) | `Utf8Text` (`CharacterEnd`, `UpperBound`) |
 | Bytes of an encoding decoded into UTF-8 | `TextDecoder`: `Utf8TextDecoder`, `Utf16TextDecoder`, `LegacyText` (table code pages), `SequentialTextDecoder` (any other) |
 | UTF-16 code units (either byte order) into UTF-8, fast outside ASCII; a string into UTF-8 in native memory, long ones in pieces side by side | `Utf16Utf8` (`Transcode`: `Utf8.FromUtf16`'s results exactly; `TryToUtf8`) |
 | UTF-8 encoded into another encoding | `TextEncoder`: `Utf16TextEncoder`, `TableTextEncoder`, `NetTextEncoder` |

@@ -223,10 +223,7 @@ public static class OrderedPrefix
             ReadOnlySpan<byte> value = column.IsNull(i) ? [] : ArrowBytes.Of(column, i);
             int length = Math.Min(8, value.Length);
             // A character that straddles the eighth byte is left out whole: the bytes after the prefix's end continue it.
-            if (wholeCharacters && value.Length > 8)
-            {
-                while (length > 0 && (value[length] & 0xC0) == 0x80) length--;
-            }
+            if (wholeCharacters) length = Text.Utf8Text.CharacterEnd(value, 8);
             prefix.Clear();
             value[..length].CopyTo(prefix);
             images[i] = BinaryPrimitives.ReadUInt64BigEndian(prefix);
