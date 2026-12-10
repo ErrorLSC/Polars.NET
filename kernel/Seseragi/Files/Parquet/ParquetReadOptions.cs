@@ -35,8 +35,8 @@ public sealed record ParquetReadOptions
     /// <summary>
     /// A row filter in the query compiler's IR, used as a hint: row groups whose statistics show that no row can
     /// pass it are not read, nor pages whose column index shows it (the pages of every column read for those rows are
-    /// then skipped by the offset index, never read). Rows are not filtered, so the batches may still hold rows the filter drops; the caller
-    /// applies it (as a plan keeps its filter above the scan). Columns are the file's top-level names, struct fields
+    /// then skipped by the offset index, never read). Unless <see cref="FilterRows"/> is on, rows are not filtered, so
+    /// the batches may still hold rows the filter drops; the caller applies it (as a plan keeps its filter above the scan). Columns are the file's top-level names, struct fields
     /// are reached with <c>StructFieldByName</c>; the semantics are the IR's (Kleene logic, NaN greater than every
     /// number). What cannot be decided from statistics keeps the row group. Null reads every row group.
     /// </summary>

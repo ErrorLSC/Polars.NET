@@ -51,10 +51,10 @@ internal sealed class GeoColumns
         {
             if (e.LogicalType is { Kind: LogicalTypeKind.Geometry or LogicalTypeKind.Geography, Crs: { } crs }
                 && crs.StartsWith(ProjJsonPrefix, StringComparison.Ordinal)
-                && Last(keyValues, crs[ProjJsonPrefix.Length..]) is { } value)
+                && KeyValue.Last(keyValues, crs[ProjJsonPrefix.Length..]) is { } value)
                 projJson[crs[ProjJsonPrefix.Length..]] = value;
         }
-        string? geo = Last(keyValues, GeoParquetKey);
+        string? geo = KeyValue.Last(keyValues, GeoParquetKey);
         string?[] columns = geo is null ? [] : GeoParquetColumns(elements, geo);
         if (projJson.Count == 0 && Array.TrueForAll(columns, static c => c is null)) return null;
         string identity = string.Join('\u0001', [.. projJson.OrderBy(static p => p.Key, StringComparer.Ordinal).Select(static p => $"{p.Key}\u0002{p.Value}"),
@@ -93,16 +93,6 @@ internal sealed class GeoColumns
         EdgeInterpolationAlgorithm.Karney => "karney",
         _ => "spherical",
     };
-
-    private static string? Last(KeyValue[]? keyValues, string key)
-    {
-        if (keyValues is null) return null;
-        for (int i = keyValues.Length - 1; i >= 0; i--)
-        {
-            if (keyValues[i].Key == key) return keyValues[i].Value;
-        }
-        return null;
-    }
 
     /// <summary>
     /// The metadata of each top-level column GeoParquet (1.0 / 1.1) lists in WKB: its <c>crs</c> (absent: OGC:CRS84;

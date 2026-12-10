@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Text;
+using Kaminari.Sazanami.Encodings;
 
 namespace Kaminari.Seseragi.Files.Parquet.Thrift;
 
@@ -74,6 +75,14 @@ internal sealed class ThriftCompactWriter
         EndStruct();
     }
 
+    /// <summary>A field holding a union of empty structs, set to <paramref name="member"/>.</summary>
+    public void EmptyUnionField(short id, short member)
+    {
+        BeginStructField(id);
+        EmptyStructField(member);
+        EndStruct();
+    }
+
     // ---- fields encoded apart ----
 
     /// <summary>The id of the field written last in the current struct (0 before its first).</summary>
@@ -108,7 +117,7 @@ internal sealed class ThriftCompactWriter
     public void I16Field(short id, short value)
     {
         FieldHeader(id, ThriftType.I16);
-        WriteVarint(ZigZag(value));
+        WriteVarint(Varint.ToZigZag(value));
     }
 
     public void I32Field(short id, int value)
@@ -153,14 +162,21 @@ internal sealed class ThriftCompactWriter
         }
     }
 
+    /// <summary>A list field of 64-bit integers.</summary>
+    public void I64ListField(short id, ReadOnlySpan<long> values)
+    {
+        BeginListField(id, ThriftType.I64, values.Length);
+        foreach (long v in values) WriteI64(v);
+    }
+
     // ---- values (list elements) ----
 
     /// <summary>A bool list element: 1 for true, 2 for false, as the Java and C++ Thrift libraries write it.</summary>
     public void WriteBool(bool value) => WriteByte(value ? ThriftType.BoolTrue : ThriftType.BoolFalse);
 
-    public void WriteI32(int value) => WriteVarint(ZigZag(value));
+    public void WriteI32(int value) => WriteVarint(Varint.ToZigZag(value));
 
-    public void WriteI64(long value) => WriteVarint(ZigZag(value));
+    public void WriteI64(long value) => WriteVarint(Varint.ToZigZag(value));
 
     public void WriteDouble(double value)
     {
@@ -193,7 +209,7 @@ internal sealed class ThriftCompactWriter
         else
         {
             WriteByte(type);
-            WriteVarint(ZigZag(id));
+            WriteVarint(Varint.ToZigZag(id));
         }
         _last = id;
     }
@@ -204,18 +220,5 @@ internal sealed class ThriftCompactWriter
         _out.Advance(1);
     }
 
-    private void WriteVarint(ulong value)
-    {
-        Span<byte> span = _out.GetSpan(10);
-        int n = 0;
-        while (value >= 0x80)
-        {
-            span[n++] = (byte)(value | 0x80);
-            value >>= 7;
-        }
-        span[n++] = (byte)value;
-        _out.Advance(n);
-    }
-
-    private static ulong ZigZag(long n) => (ulong)((n << 1) ^ (n >> 63));
+    private void WriteVarint(ulong value) => _out.Advance(Varint.Write(_out.GetSpan(Varint.MaxLength), value));
 }

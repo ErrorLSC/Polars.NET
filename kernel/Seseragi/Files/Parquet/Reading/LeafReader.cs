@@ -790,7 +790,7 @@ internal abstract class LeafReader : IDisposable
             long length = BitUnpacking.Bytes(count, bits);
             if (length > rest.Length) throw new ParquetFormatException($"BIT_PACKED {what} levels run past the page.");
             Ensure(ref levels, count);
-            BitPacking.UnpackMsbFirst(rest, 0, bits, levels.AsSpan(0, count));
+            BitUnpackingMsb.Unpack(rest, 0, bits, levels.AsSpan(0, count));
             CheckLevels(levels.AsSpan(0, count), max, what);
             return position + (int)length;
         }

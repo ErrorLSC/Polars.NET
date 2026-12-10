@@ -50,7 +50,7 @@ internal sealed class FileEncryptor
     {
         if (!AesGcm.IsSupported)
             throw new PlatformNotSupportedException("AES-GCM is not available on this platform, so encrypted Parquet files cannot be written here.");
-        byte[] footerKey = Key(options.FooterKey, "the footer key");
+        byte[] footerKey = ModuleCipher.Key(options.FooterKey, "the footer key", "encryption");
         Dictionary<string, byte[]>? columnKeys = null;
         if (options.ColumnKeys is { Count: > 0 } keys)
         {
@@ -69,7 +69,7 @@ internal sealed class FileEncryptor
                 }
                 if (n > 1)
                     throw new ArgumentException($"Parquet encryption: '{column}' names {n} columns of the schema, which cannot be encrypted apart.");
-                columnKeys[column] = Key(key, $"the key of column '{column}'");
+                columnKeys[column] = ModuleCipher.Key(key, $"the key of column '{column}'", "encryption");
             }
         }
         byte[] prefix = options.AadPrefix is { Length: > 0 } given ? given.ToArray() : [];
@@ -82,10 +82,6 @@ internal sealed class FileEncryptor
             SupplyAadPrefix = prefix.Length > 0 && !options.StoreAadPrefix ? true : null,
         };
         return new FileEncryptor(algorithm, [.. prefix, .. fileId], footerKey, columnKeys, options.PlaintextFooter);
-
-        static byte[] Key(ReadOnlyMemory<byte> key, string which) => key.Length is 16 or 24 or 32
-            ? key.ToArray()
-            : throw new ArgumentException($"Parquet encryption: {which} is {key.Length} bytes; AES keys are 16, 24 or 32 bytes.");
     }
 
     /// <summary>Whether a column is encrypted: every one under uniform encryption, else those with a key.</summary>
@@ -125,41 +121,24 @@ internal sealed class FileEncryptor
     public void WriteStoredFooter(ReadOnlySpan<byte> footer, Span<byte> stored)
     {
         using var gcm = new AesGcm(_footerKey, FileDecryptor.TagLength);
-        Span<byte> aad = stackalloc byte[_fileAad.Length + 1];
-        int aadLength = ModuleCipher.Aad(aad, _fileAad, ParquetModule.Footer, -1, -1, -1);
+        ReadOnlySpan<byte> aad = ModuleCipher.FooterAad(_fileAad);
         if (!PlaintextFooter)
         {
             _cryptoMetadata.CopyTo(stored);
-            ModuleSeal.Gcm(gcm, footer, aad[..aadLength], stored[_cryptoMetadata.Length..]);
+            ModuleSeal.Gcm(gcm, footer, aad, stored[_cryptoMetadata.Length..]);
             return;
         }
         footer.CopyTo(stored);
         Span<byte> signature = stored.Slice(footer.Length, FileDecryptor.NonceLength + FileDecryptor.TagLength);
         RandomNumberGenerator.Fill(signature[..FileDecryptor.NonceLength]);
         using var scratch = new NativeByteBuffer(Math.Max(footer.Length, 1), pooled: true);
-        gcm.Encrypt(signature[..FileDecryptor.NonceLength], footer, scratch.Span[..footer.Length], signature[FileDecryptor.NonceLength..], aad[..aadLength]);
+        gcm.Encrypt(signature[..FileDecryptor.NonceLength], footer, scratch.Span[..footer.Length], signature[FileDecryptor.NonceLength..], aad);
     }
 }
 
-/// <summary>The modules of one column chunk, encrypted for one writer thread (pages by the file's algorithm, the rest with AES-GCM).</summary>
-internal sealed class ColumnEncryptor : IDisposable
+/// <summary>The modules of one column chunk, encrypted for one writer thread.</summary>
+internal sealed class ColumnEncryptor(byte[] key, bool ctr, byte[] fileAad, int rowGroup, int column) : ColumnCipher(key, ctr, fileAad, rowGroup, column)
 {
-    private readonly AesGcm _gcm;
-    private readonly AesCtr? _ctr;
-    private readonly byte[] _fileAad;
-    private readonly int _rowGroup, _column;
-
-    public ColumnEncryptor(byte[] key, bool ctr, byte[] fileAad, int rowGroup, int column)
-    {
-        _gcm = new AesGcm(key, FileDecryptor.TagLength);
-        _ctr = ctr ? new AesCtr(key) : null;
-        _fileAad = fileAad;
-        _rowGroup = rowGroup;
-        _column = column;
-    }
-
-    private bool IsCtr(ParquetModule type) => _ctr is not null && type is ParquetModule.DataPage or ParquetModule.DictionaryPage;
-
     /// <summary>The bytes the module of <paramref name="plainLength"/> plaintext bytes takes (its length prefix included).</summary>
     public int ModuleLength(ParquetModule type, int plainLength) => IsCtr(type) ? ModuleSeal.CtrLength(plainLength) : ModuleSeal.GcmLength(plainLength);
 
@@ -172,13 +151,11 @@ internal sealed class ColumnEncryptor : IDisposable
     {
         if (IsCtr(type))
         {
-            ModuleSeal.Ctr(_ctr!, plain, module);
+            ModuleSeal.Ctr(CtrCipher!, plain, module);
             return;
         }
         if (page > short.MaxValue) throw new InvalidOperationException($"Parquet encryption names pages by 16-bit ordinals: a chunk cannot have {page + 1} pages.");
-        Span<byte> aad = stackalloc byte[_fileAad.Length + 7];
-        int length = ModuleCipher.Aad(aad, _fileAad, type, _rowGroup, _column, type is ParquetModule.DataPage or ParquetModule.DataPageHeader ? page : -1);
-        ModuleSeal.Gcm(_gcm, plain, aad[..length], module);
+        ModuleSeal.Gcm(Gcm, plain, Aad(type, page), module);
     }
 
     /// <summary>Encrypts a module into a new array.</summary>
@@ -187,12 +164,6 @@ internal sealed class ColumnEncryptor : IDisposable
         byte[] module = new byte[ModuleLength(type, plain.Length)];
         Encrypt(type, page, plain, module);
         return module;
-    }
-
-    public void Dispose()
-    {
-        _gcm.Dispose();
-        _ctr?.Dispose();
     }
 }
 
@@ -223,9 +194,6 @@ internal static class ModuleSeal
         BinaryPrimitives.WriteInt32LittleEndian(module, FileDecryptor.NonceLength + plain.Length);
         Span<byte> nonce = module.Slice(4, FileDecryptor.NonceLength);
         RandomNumberGenerator.Fill(nonce);
-        Span<byte> counter = stackalloc byte[16];
-        nonce.CopyTo(counter);
-        BinaryPrimitives.WriteInt32BigEndian(counter[FileDecryptor.NonceLength..], 1);
-        ctr.Transform(counter, plain, module[(4 + FileDecryptor.NonceLength)..]);
+        ctr.Transform(ModuleCipher.Counter(nonce, stackalloc byte[16]), plain, module[(4 + FileDecryptor.NonceLength)..]);
     }
 }

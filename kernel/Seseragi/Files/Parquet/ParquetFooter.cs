@@ -38,7 +38,7 @@ internal sealed class ParquetFooter : IDisposable
         Span<byte> tail = bytes.GetSpan(thrift.Length + 8);
         thrift.CopyTo(tail);
         BinaryPrimitives.WriteInt32LittleEndian(tail[thrift.Length..], thrift.Length);
-        "PAR1"u8.CopyTo(tail[(thrift.Length + 4)..]);
+        ParquetMagic.Plain.CopyTo(tail[(thrift.Length + 4)..]);
         bytes.Advance(thrift.Length + 8);
         return new ParquetFooter(bytes, thrift.Length);
     }

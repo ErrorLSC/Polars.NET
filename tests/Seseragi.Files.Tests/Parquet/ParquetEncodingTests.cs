@@ -83,6 +83,7 @@ public class ParquetEncodingTests
         Refused(Dbp.Header(128, 8, 1, 0), "miniblocks");                // 16 values each: not a multiple of 32
         Refused([0x80], "cut short");                                   // a header cut short
         Refused([.. Enumerable.Repeat((byte)0xFF, 11)], "too long");    // a varint too long
+        Refused([.. Enumerable.Repeat((byte)0x80, 9), 0x02], "too long"); // past 64 bits (it read as a block size of 0)
         Refused(good, "fewer than the 301", wanted: 301);               // fewer values than present
         // The last miniblock may stop at its last value's byte (padding left out); one byte less is cut short.
         byte[] trimmed = Dbp.Encode(values, 128, 4, int32: false, null, trimLast: true);

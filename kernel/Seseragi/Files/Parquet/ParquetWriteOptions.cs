@@ -1,6 +1,5 @@
 using System.Collections.ObjectModel;
 using Apache.Arrow.Types;
-
 using Kaminari.Seseragi.Files.Parquet.Writing;
 using Kaminari.Sazanami.Concurrency;
 
@@ -236,7 +235,7 @@ public sealed record ParquetWriteOptions
             if (!Enum.IsDefined(column.Encoding)) throw new ArgumentOutOfRangeException(nameof(Columns), column.Encoding, $"Unknown encoding for column '{path}'.");
             if (column.BloomFilter is { } bloom)
             {
-                if (!(bloom.FalsePositiveRate is > 0 and < 1))
+                if (bloom.FalsePositiveRate is not (> 0 and < 1))
                     throw new ArgumentOutOfRangeException(nameof(Columns), bloom.FalsePositiveRate, $"The Bloom filter false positive rate of column '{path}' must lie between 0 and 1.");
                 if (bloom.DistinctValues is <= 0)
                     throw new ArgumentOutOfRangeException(nameof(Columns), bloom.DistinctValues, $"The Bloom filter of column '{path}' must be sized for a positive number of distinct values.");

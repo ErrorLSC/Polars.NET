@@ -76,6 +76,17 @@ public class ThriftCompactTests
             var r = new ThriftCompactReader([.. Enumerable.Repeat((byte)0xFF, 11), 0x01]);
             r.ReadI64();
         }).Message);
+        // A tenth byte holding more than the 64th bit overflows (it used to be dropped: the value read as 0).
+        Assert.Contains("too long", Assert.Throws<ParquetFormatException>(() =>
+        {
+            var r = new ThriftCompactReader([.. Enumerable.Repeat((byte)0x80, 9), 0x02]);
+            r.ReadI64();
+        }).Message);
+        Assert.Contains("truncated", Assert.Throws<ParquetFormatException>(() =>
+        {
+            var r = new ThriftCompactReader([0x80, 0x80]);
+            r.ReadI64();
+        }).Message);
         Assert.Contains("Unknown Thrift compact type 13", Assert.Throws<ParquetFormatException>(() => FileMetaData.Parse([0x1D, 0x00])).Message);
     }
 

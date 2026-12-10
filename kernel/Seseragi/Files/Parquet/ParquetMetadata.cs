@@ -4,6 +4,22 @@ using Kaminari.Seseragi.Files.Parquet.Metadata;
 
 namespace Kaminari.Seseragi.Files.Parquet;
 
+/// <summary>How a Parquet file starts and ends: a magic, and before the closing one the footer's length.</summary>
+internal static class ParquetMagic
+{
+    /// <summary>The bytes of a magic.</summary>
+    public const int Length = 4;
+
+    /// <summary>The bytes after the footer: its 4-byte little-endian length and the magic.</summary>
+    public const int TailLength = 8;
+
+    /// <summary>The magic of a file whose footer is in plain text (signed, if the file is encrypted).</summary>
+    public static ReadOnlySpan<byte> Plain => "PAR1"u8;
+
+    /// <summary>The magic of a file whose footer is encrypted (Parquet modular encryption).</summary>
+    public static ReadOnlySpan<byte> Encrypted => "PARE"u8;
+}
+
 /// <summary>The time unit of a Parquet timestamp.</summary>
 public enum ParquetTimeUnit
 {
@@ -131,23 +147,17 @@ public sealed record ParquetSortingColumn(IReadOnlyList<string> Path, bool Desce
 /// </summary>
 public sealed class ParquetMetadata
 {
-    private const int TailLength = 8; // footer length (4 bytes, little-endian) + "PAR1"
-
     /// <summary>The flattened schema, the root first.</summary>
     public required IReadOnlyList<ParquetSchemaElement> Schema { get; init; }
 
     /// <summary>The number of rows in the file.</summary>
     public required long RowCount { get; init; }
 
-    private IReadOnlyList<ParquetRowGroup>? _rowGroups;
-    private IReadOnlyList<KeyValuePair<string, string?>>? _keyValues;
-    private IReadOnlyList<ParquetSortingColumn>? _fileOrder;
-
     /// <summary>The row groups (made from the footer on first use).</summary>
     public IReadOnlyList<ParquetRowGroup> RowGroups
     {
-        get => _rowGroups ??= Thrift is { } meta ? RowGroupsOf(meta) : [];
-        init => _rowGroups = value;
+        get => field ??= Thrift is { } meta ? RowGroupsOf(meta) : [];
+        init;
     }
 
     /// <summary>
@@ -158,7 +168,7 @@ public sealed class ParquetMetadata
     /// declarations themselves are believed, as every reader that uses them does (made from the footer on first use;
     /// empty for a view built by hand).
     /// </summary>
-    public IReadOnlyList<ParquetSortingColumn> FileOrder => _fileOrder ??= Thrift is { } meta ? Pruning.SortOrders.Proven(meta) : [];
+    public IReadOnlyList<ParquetSortingColumn> FileOrder => field ??= Thrift is { } meta ? Pruning.SortOrders.Proven(meta) : [];
 
     /// <summary>The application that wrote the file, when it says.</summary>
     public string? CreatedBy { get; init; }
@@ -212,8 +222,8 @@ public sealed class ParquetMetadata
     /// <summary>The file's key-value metadata, in footer order (keys may repeat; made from the footer on first use).</summary>
     public IReadOnlyList<KeyValuePair<string, string?>> KeyValueMetadata
     {
-        get => _keyValues ??= Thrift?.KeyValueMetadata is { } kv ? [.. kv.Select(p => KeyValuePair.Create(p.Key, p.Value))] : [];
-        init => _keyValues = value;
+        get => field ??= Thrift?.KeyValueMetadata is { } kv ? [.. kv.Select(p => KeyValuePair.Create(p.Key, p.Value))] : [];
+        init;
     }
 
     /// <summary>The full footer this view was made from; null for a view built by hand.</summary>
@@ -242,17 +252,18 @@ public sealed class ParquetMetadata
     /// <exception cref="ParquetFormatException">The file is not a Parquet file, is encrypted, or its footer length is damaged.</exception>
     public static (long Offset, int Length) FooterRange(ReadOnlySpan<byte> tail, long size, string name)
     {
-        if (size < 12 || tail.Length < TailLength) throw new ParquetFormatException($"{name} is too short to be a Parquet file.");
-        int footer = FooterLength(tail[^TailLength..], name);
-        if (footer + TailLength > size - 4) throw new ParquetFormatException($"{name} has a footer longer than the file.");
-        return (size - TailLength - footer, footer);
+        if (size < ParquetMagic.Length + ParquetMagic.TailLength || tail.Length < ParquetMagic.TailLength) throw new ParquetFormatException($"{name} is too short to be a Parquet file.");
+        int footer = FooterLength(tail[^ParquetMagic.TailLength..], name);
+        if (footer + ParquetMagic.TailLength > size - ParquetMagic.Length) throw new ParquetFormatException($"{name} has a footer longer than the file.");
+        return (size - ParquetMagic.TailLength - footer, footer);
     }
 
     /// <summary>Reads the footer of a whole file in memory.</summary>
     /// <exception cref="ParquetFormatException">The bytes are not a Parquet file, the file is encrypted, or its footer is damaged.</exception>
     public static ParquetMetadata FromFile(ReadOnlySpan<byte> file)
     {
-        if (file.Length < 12 || !file[..4].SequenceEqual("PAR1"u8) && !file[..4].SequenceEqual("PARE"u8))
+        if (file.Length < ParquetMagic.Length + ParquetMagic.TailLength
+            || !file[..ParquetMagic.Length].SequenceEqual(ParquetMagic.Plain) && !file[..ParquetMagic.Length].SequenceEqual(ParquetMagic.Encrypted))
             throw new ParquetFormatException("Not a Parquet file.");
         var (offset, length) = FooterRange(file, file.Length, "the file");
         return Parse(file.Slice((int)offset, length));
@@ -261,11 +272,11 @@ public sealed class ParquetMetadata
     /// <summary>The footer length from a file's last 8 bytes (with <paramref name="allowEncrypted"/>, also of an encrypted footer: <c>PARE</c>).</summary>
     internal static int FooterLength(ReadOnlySpan<byte> tail, string name, bool allowEncrypted = false)
     {
-        if (tail[4..].SequenceEqual("PARE"u8))
+        if (tail[ParquetMagic.Length..].SequenceEqual(ParquetMagic.Encrypted))
         {
             if (!allowEncrypted) throw Encrypted(name);
         }
-        else if (!tail[4..].SequenceEqual("PAR1"u8)) throw new ParquetFormatException($"{name} is not a Parquet file (no PAR1 at the end).");
+        else if (!tail[ParquetMagic.Length..].SequenceEqual(ParquetMagic.Plain)) throw new ParquetFormatException($"{name} is not a Parquet file (no PAR1 at the end).");
         int length = BinaryPrimitives.ReadInt32LittleEndian(tail);
         if (length <= 0) throw new ParquetFormatException($"{name} has an invalid footer length {length}.");
         return length;
@@ -404,8 +415,14 @@ public sealed class ParquetMetadata
             if (logical.Kind == LogicalTypeKind.Integer) unsigned = !logical.IsSigned;
             annotation = logical.Kind switch
             {
-                LogicalTypeKind.Uuid or LogicalTypeKind.Float16 or LogicalTypeKind.Bson or LogicalTypeKind.Unknown or LogicalTypeKind.Geometry
-                    or LogicalTypeKind.Geography or LogicalTypeKind.File or LogicalTypeKind.FiniteVector => logical.Kind.ToString().ToUpperInvariant(),
+                LogicalTypeKind.Uuid => "UUID",
+                LogicalTypeKind.Float16 => "FLOAT16",
+                LogicalTypeKind.Bson => "BSON",
+                LogicalTypeKind.Unknown => "UNKNOWN",
+                LogicalTypeKind.Geometry => "GEOMETRY",
+                LogicalTypeKind.Geography => "GEOGRAPHY",
+                LogicalTypeKind.File => "FILE",
+                LogicalTypeKind.FiniteVector => "FINITE_VECTOR",
                 _ => null,
             };
             if (logical.Kind == LogicalTypeKind.Decimal)

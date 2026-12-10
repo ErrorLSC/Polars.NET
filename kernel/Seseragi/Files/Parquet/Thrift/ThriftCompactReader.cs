@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
+using Kaminari.Sazanami.Encodings;
 
 namespace Kaminari.Seseragi.Files.Parquet.Thrift;
 
@@ -85,23 +86,19 @@ internal ref struct ThriftCompactReader(ReadOnlySpan<byte> data)
 
     public short ReadI16()
     {
-        long value = ZigZag(ReadVarint());
+        long value = Varint.ZigZag(ReadVarint());
         return value is >= short.MinValue and <= short.MaxValue ? (short)value : throw new ParquetFormatException("A 16-bit value in the Parquet metadata is out of range.");
     }
 
     public int ReadI32()
     {
-        long value = ZigZag(ReadVarint());
+        long value = Varint.ZigZag(ReadVarint());
         return value is >= int.MinValue and <= int.MaxValue ? (int)value : throw new ParquetFormatException("A 32-bit value in the Parquet metadata is out of range.");
     }
 
-    public long ReadI64() => ZigZag(ReadVarint());
+    public long ReadI64() => Varint.ZigZag(ReadVarint());
 
-    public double ReadDouble()
-    {
-        double value = BinaryPrimitives.ReadDoubleLittleEndian(Take(8));
-        return value;
-    }
+    public double ReadDouble() => BinaryPrimitives.ReadDoubleLittleEndian(Take(8));
 
     /// <summary>A binary value, as a view of the input.</summary>
     public ReadOnlySpan<byte> ReadBinary()
@@ -273,19 +270,8 @@ internal ref struct ThriftCompactReader(ReadOnlySpan<byte> data)
         return slice;
     }
 
-    private ulong ReadVarint()
-    {
-        ulong result = 0;
-        for (int shift = 0; shift < 64; shift += 7)
-        {
-            byte b = ReadRawByte();
-            result |= (ulong)(b & 0x7F) << shift;
-            if ((b & 0x80) == 0) return result;
-        }
-        throw new ParquetFormatException("A varint in the Parquet metadata is too long.");
-    }
-
-    private static long ZigZag(ulong n) => (long)(n >> 1) ^ -(long)(n & 1);
+    private ulong ReadVarint() => Varint.TryRead(_data, ref _position, out ulong value) ? value
+        : throw (Varint.EndsInside(_data, _position) ? Truncated() : new ParquetFormatException("A varint in the Parquet metadata is too long."));
 
     private static ParquetFormatException Truncated() => new("The Parquet metadata is truncated or damaged.");
 }

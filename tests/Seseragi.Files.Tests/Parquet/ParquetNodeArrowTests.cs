@@ -4,7 +4,7 @@ using Kaminari.Seseragi.Files.Parquet.Metadata;
 namespace Seseragi.Files.Tests.Parquet;
 
 /// <summary>
-/// <see cref="ParquetNodeArrow"/>: rows described by <see cref="ParquetNode"/>s, written through Arrow by
+/// <see cref="ParquetNodeArrow"/> (rows built by <see cref="ParquetNodeRows"/>): rows described by <see cref="ParquetNode"/>s, written through Arrow by
 /// <see cref="ParquetWriter"/>, give the Parquet schema <see cref="MinimalParquetWriter"/> writes and the same values
 /// read back (what Delta checkpoints rely on since they moved to the writer).
 /// </summary>
@@ -110,7 +110,7 @@ public sealed class ParquetNodeArrowTests : IDisposable
         var rows = Rows();
         string minimal = Path.Combine(_dir, "minimal.parquet"), written = Path.Combine(_dir, "written.parquet");
         File.WriteAllBytes(minimal, MinimalParquetWriter.Write(Schema, rows));
-        using (var batch = ParquetNodeArrow.ToArrow(Schema, rows))
+        using (var batch = ParquetNodeRows.ToArrow(Schema, rows))
             ParquetWriter.Write(written, batch.Schema, [batch], new ParquetWriteOptions { StoreArrowSchema = false });
 
         using (var a = ParquetFile.Open(minimal))
@@ -128,7 +128,7 @@ public sealed class ParquetNodeArrowTests : IDisposable
     public void NoRows_GiveAnEmptyFile_OfTheSchema()
     {
         string path = Path.Combine(_dir, "empty.parquet");
-        using (var batch = ParquetNodeArrow.ToArrow(Schema, []))
+        using (var batch = ParquetNodeRows.ToArrow(Schema, []))
             ParquetWriter.Write(path, batch.Schema, [batch], new ParquetWriteOptions { StoreArrowSchema = false });
         using var file = ParquetFile.Open(path);
         Assert.Equal(0, file.Metadata.RowCount);

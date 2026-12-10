@@ -206,6 +206,27 @@ public sealed class ParquetEncryptionWriterTests : IDisposable
         Assert.NotNull(keyed.Metadata.RowGroups[0].Columns.Single(c => string.Join('.', c.Path) == "i64").Statistics);
     }
 
+    [Theory]
+    [InlineData(false, false, 1)]
+    [InlineData(true, true, 4)]
+    public void An_Aad_Prefix_Of_Many_Megabytes_Is_Written_And_Read(bool plaintextFooter, bool ctr, int threads)
+    {
+        // Every module's AAD holds the prefix: one far above a thread's stack, stored in the file, so that its
+        // footer, column metadata, page headers and pages are sealed and opened with it (no buffer on the stack).
+        byte[] prefix = new byte[16 << 20];
+        prefix.AsSpan().Fill(7);
+        var schema = new Apache.Arrow.Schema([new Field("x", Apache.Arrow.Types.Int64Type.Default, true)], null);
+        using var batch = new RecordBatch(schema, [new Int64Array.Builder().AppendRange([1, 2, 3]).AppendNull().Build()], 4);
+        var encryption = new ParquetEncryptionOptions(K16)
+        {
+            AadPrefix = prefix, StoreAadPrefix = true, PlaintextFooter = plaintextFooter,
+            Algorithm = ctr ? ParquetEncryptionAlgorithm.AesGcmCtr : ParquetEncryptionAlgorithm.AesGcm,
+        };
+        using var stream = new MemoryStream();
+        ParquetWriter.Write(stream, schema, [batch], new ParquetWriteOptions { Encryption = encryption, MaxDegreeOfParallelism = threads });
+        Assert.Equal(["1", "2", "3", "null"], Read(stream.ToArray(), new ParquetDecryptionOptions(K16), new ParquetReadOptions { MaxDegreeOfParallelism = threads }));
+    }
+
     [Fact]
     public void Bad_Options_Are_Refused_Before_Anything_Is_Written()
     {

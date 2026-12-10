@@ -73,6 +73,21 @@ public class ParquetArrowSchemaTests
     }
 
     [Fact]
+    public void Zones_NameTwelveByteTimestampInstants_AsTheyNameInt64Ones()
+    {
+        // FIXED_LEN_BYTE_ARRAY(12) timestamps take the stored schema's zone as INT64 ones do (the type alone: their
+        // values may not fit 64 bits).
+        byte[] file = File.ReadAllBytes(ParquetFixtures.FullPath("apache/data/flba12_timestamp.parquet"));
+        using var plain = ParquetFile.Open(file.AsMemory());
+        Field field = plain.Schema.FieldsList[0];
+        var ours = (TimestampType)field.DataType;
+        Assert.NotNull(ours.Timezone); // an instant
+        using var zoned = ParquetFile.Open(WithArrowSchema(file, One(field.Name, new TimestampType(TimeUnit.Nanosecond, "Asia/Tokyo"))).AsMemory());
+        var read = (TimestampType)zoned.Schema.FieldsList[0].DataType;
+        Assert.Equal(("Asia/Tokyo", ours.Unit), (read.Timezone, read.Unit));
+    }
+
+    [Fact]
     public void Zones_NameInstants_ButNeverChangeWhetherAValueIsOne()
     {
         var instant = new ParquetLeaf("ts", Repetition.Optional, PhysicalType.Int64, Annotation: Annotation.TimestampMicros);

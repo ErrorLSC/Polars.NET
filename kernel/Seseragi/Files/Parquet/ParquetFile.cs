@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using Kaminari.Sazanami.Buffers;
@@ -17,9 +16,6 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// </summary>
 public sealed class ParquetFile : IDisposable, IAsyncDisposable
 {
-    private const int MagicLength = 4;
-    private const int TailLength = 8; // footer length + magic
-
     private readonly IDisposable? _owned;
 
     private ParquetFile(IRandomAccess source, IDisposable? owned, FileMetaData thrift, ParquetMetadata metadata, FileDecryptor? decryptor)
@@ -27,7 +23,7 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
         Decryptor = decryptor;
         Source = source;
         // Where the data ends: at the footer (when its length is known; else at the closing length and magic).
-        DataEnd = source.Length - TailLength - (metadata.FooterSize ?? 0);
+        DataEnd = source.Length - ParquetMagic.TailLength - (metadata.FooterSize ?? 0);
         _owned = owned;
         Thrift = thrift;
         Metadata = metadata;
@@ -42,15 +38,11 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
     /// <summary>The file's decryption (Parquet modular encryption); null when it is not encrypted.</summary>
     internal FileDecryptor? Decryptor { get; }
 
-    private PageIndexes? _pageIndexes;
-
     /// <summary>The page indexes of the column chunks, read as readers ask for them and kept for every reader.</summary>
-    internal PageIndexes PageIndexes => LazyInitializer.EnsureInitialized(ref _pageIndexes, () => new PageIndexes(this));
-
-    private BloomFilters? _bloomFilters;
+    internal PageIndexes PageIndexes => LazyInitializer.EnsureInitialized(ref field, () => new PageIndexes(this));
 
     /// <summary>The Bloom filters of the column chunks, read as readers ask for them and kept for every reader.</summary>
-    internal BloomFilters BloomFilters => LazyInitializer.EnsureInitialized(ref _bloomFilters, () => new BloomFilters(this));
+    internal BloomFilters BloomFilters => LazyInitializer.EnsureInitialized(ref field, () => new BloomFilters(this));
 
     private SchemaShape? _shape;
     private Apache.Arrow.Schema? _schema;
@@ -93,7 +85,6 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
     internal (Apache.Arrow.Schema Schema, ColumnMapping[] Columns) Mapping(ParquetReadOptions options) => Shape.Mapping(options);
 
     /// <summary>Opens a reader of the file's batches.</summary>
-    /// <exception cref="NotSupportedException">A selected column is nested (lists, maps, structs), which this version does not read yet.</exception>
     /// <exception cref="ArgumentException">The options name a column or row group the file does not have, or are out of range.</exception>
     public ParquetReader OpenReader(ParquetReadOptions? options = null) => new(this, options ?? new ParquetReadOptions());
 
@@ -193,8 +184,10 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
     /// earlier <see cref="ParquetFile"/> of the same bytes (an engine or catalog keeps it across queries). Nothing is
     /// read on open. The caller vouches that the file has not changed; reads still check every range against it.
     /// </summary>
-    /// For an encrypted file, <paramref name="decryption"/> gives the keys its pages are read with (the footer's
-    /// were applied when it was read).
+    /// <param name="path">The file.</param>
+    /// <param name="metadata">The metadata read from the file before.</param>
+    /// <param name="decryption">For an encrypted file, the keys its pages are read with (the footer's were applied when
+    /// it was read).</param>
     /// <exception cref="ArgumentException"><paramref name="metadata"/> was not read from a file.</exception>
     public static ParquetFile Open(string path, ParquetMetadata metadata, ParquetDecryptionOptions? decryption = null)
     {
@@ -318,29 +311,29 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(source);
         long length = source.Length;
-        if (length < MagicLength + TailLength) throw new ParquetFormatException($"The data ({length} bytes) is too short to be a Parquet file.");
+        if (length < ParquetMagic.Length + ParquetMagic.TailLength) throw new ParquetFormatException($"The data ({length} bytes) is too short to be a Parquet file.");
 
         int tailLength = (int)Math.Min(length, ParquetMetadata.TailGuess);
-        byte[] tail = ArrayPool<byte>.Shared.Rent(tailLength);
-        byte[]? footer = null;
+        var tail = new NativeByteBuffer(tailLength, pooled: true);
+        NativeByteBuffer? footer = null;
         try
         {
-            await ReadExactlyAsync(source, length - tailLength, tail.AsMemory(0, tailLength), useAsync, ct).ConfigureAwait(false);
-            if (tailLength == length && !tail.AsSpan(0, MagicLength).SequenceEqual("PAR1"u8) && !tail.AsSpan(0, MagicLength).SequenceEqual("PARE"u8))
+            await ReadExactlyAsync(source, length - tailLength, tail.Memory[..tailLength], useAsync, ct).ConfigureAwait(false);
+            if (tailLength == length && !tail.Span[..ParquetMagic.Length].SequenceEqual(ParquetMagic.Plain) && !tail.Span[..ParquetMagic.Length].SequenceEqual(ParquetMagic.Encrypted))
                 throw new ParquetFormatException("The data is not a Parquet file (no PAR1 at the start).");
-            ReadOnlySpan<byte> last = tail.AsSpan(tailLength - TailLength, TailLength);
-            bool encryptedFooter = last[MagicLength..].SequenceEqual("PARE"u8);
+            ReadOnlySpan<byte> last = tail.Span.Slice(tailLength - ParquetMagic.TailLength, ParquetMagic.TailLength);
+            bool encryptedFooter = last[ParquetMagic.Length..].SequenceEqual(ParquetMagic.Encrypted);
             int footerLength = ParquetMetadata.FooterLength(last, "The data", allowEncrypted: true);
-            if (footerLength > length - MagicLength - TailLength)
+            if (footerLength > length - ParquetMagic.Length - ParquetMagic.TailLength)
                 throw new ParquetFormatException($"The Parquet footer ({footerLength} bytes) is longer than the file.");
 
             ReadOnlyMemory<byte> bytes;
-            if (footerLength <= tailLength - TailLength) bytes = tail.AsMemory(tailLength - TailLength - footerLength, footerLength);
+            if (footerLength <= tailLength - ParquetMagic.TailLength) bytes = tail.Memory.Slice(tailLength - ParquetMagic.TailLength - footerLength, footerLength);
             else
             {
-                footer = ArrayPool<byte>.Shared.Rent(footerLength);
-                await ReadExactlyAsync(source, length - TailLength - footerLength, footer.AsMemory(0, footerLength), useAsync, ct).ConfigureAwait(false);
-                bytes = footer.AsMemory(0, footerLength);
+                footer = new NativeByteBuffer(footerLength, pooled: true);
+                await ReadExactlyAsync(source, length - ParquetMagic.TailLength - footerLength, footer.Memory[..footerLength], useAsync, ct).ConfigureAwait(false);
+                bytes = footer.Memory[..footerLength];
             }
 
             FileMetaData thrift;
@@ -368,7 +361,7 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
             }
             decryptor?.DecryptColumnMetadata(thrift);
             // An encrypted file's chunks whose keys were not given cannot be placed: the layout is not checked there.
-            if (footer is null && decryptor is null) CheckLayout(thrift, tail.AsSpan(0, tailLength - TailLength - footerLength), length - TailLength - footerLength, footerLength);
+            if (footer is null && decryptor is null) CheckLayout(thrift, tail.Span[..(tailLength - ParquetMagic.TailLength - footerLength)], length - ParquetMagic.TailLength - footerLength, footerLength);
             ParquetMetadata metadata = ParquetMetadata.FromThrift(thrift, footerLength, decryptor?.Algorithm);
             // An encrypted footer is not handed over (its bytes would not parse without the keys).
             if (decryptor is null) footerRead?.Invoke(bytes.Span); // before the tail buffer is reused below
@@ -376,8 +369,8 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
             {
                 // The start is checked where reading it is cheap (memory, a local file); on a store it would cost a request.
                 // The footer is parsed: the tail buffer is free (it is kept only for a file it holds whole).
-                await ReadExactlyAsync(source, 0, tail.AsMemory(0, MagicLength), useAsync, ct).ConfigureAwait(false);
-                if (!tail.AsSpan(0, MagicLength).SequenceEqual(encryptedFooter ? "PARE"u8 : "PAR1"u8))
+                await ReadExactlyAsync(source, 0, tail.Memory[..ParquetMagic.Length], useAsync, ct).ConfigureAwait(false);
+                if (!tail.Span[..ParquetMagic.Length].SequenceEqual(encryptedFooter ? ParquetMagic.Encrypted : ParquetMagic.Plain))
                     throw new ParquetFormatException("The data does not start with PAR1: it is not a single Parquet file (cut at the start, or preceded by other bytes).");
             }
             // A file the tail read held whole (up to 64 KiB) is read from those bytes from now on: on an object store
@@ -386,15 +379,15 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
             if (smallInMemory && tailLength == length && !InMemory(source))
             {
                 var copy = new NativeByteBuffer(tailLength);
-                tail.AsSpan(0, tailLength).CopyTo(copy.Span);
+                tail.Span[..tailLength].CopyTo(copy.Span);
                 return new ParquetFile(new MemoryRandomAccess(copy.Memory[..tailLength]), new Owned(owned, copy), thrift, metadata, decryptor);
             }
             return new ParquetFile(source, owned, thrift, metadata, decryptor);
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(tail);
-            if (footer is not null) ArrayPool<byte>.Shared.Return(footer);
+            tail.Release();
+            footer?.Release();
         }
     }
 
@@ -412,7 +405,7 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
     /// </summary>
     private static void CheckLayout(FileMetaData thrift, ReadOnlySpan<byte> before, long footerStart, int footerLength)
     {
-        long end = MagicLength;
+        long end = ParquetMagic.Length;
         foreach (RowGroup group in thrift.RowGroups)
         {
             foreach (ColumnChunk chunk in group.Columns)
@@ -421,12 +414,12 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
                 if (meta.TotalCompressedSize > 0)
                 {
                     long start = meta.DataPageOffset;
-                    if (meta.DictionaryPageOffset is long d && d >= MagicLength && (d < start || start < MagicLength)) start = d;
+                    if (meta.DictionaryPageOffset is long d && d >= ParquetMagic.Length && (d < start || start < ParquetMagic.Length)) start = d;
                     end = Math.Max(end, Within(start, meta.TotalCompressedSize));
                 }
                 end = Math.Max(end, Within(chunk.ColumnIndexOffset, chunk.ColumnIndexLength));
                 end = Math.Max(end, Within(chunk.OffsetIndexOffset, chunk.OffsetIndexLength));
-                if (meta.BloomFilterOffset is long bloom && bloom >= MagicLength && bloom < footerStart)
+                if (meta.BloomFilterOffset is long bloom && bloom >= ParquetMagic.Length && bloom < footerStart)
                 {
                     if (meta.BloomFilterLength is not int bloomLength) return;
                     end = Math.Max(end, Within(bloom, bloomLength));
@@ -444,7 +437,7 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
                 + "the data is not a single Parquet file (several files joined together?).");
 
         long Within(long? offset, long? length) =>
-            offset is long o && length is long n && o >= MagicLength && n >= 0 && o <= footerStart - n ? o + n : MagicLength;
+            offset is long o && length is long n && o >= ParquetMagic.Length && n >= 0 && o <= footerStart - n ? o + n : ParquetMagic.Length;
     }
 
     private static bool InMemory(IRandomAccess source) => source is ILocalSource local && local.TryGetMemory(out _);

@@ -404,6 +404,9 @@ public class ParquetKernelTests
         Assert.Throws<ParquetFormatException>(() => RleBitPackedDecoder.ReadAllBits([4 << 1], new byte[1], 4, out _));           // an RLE run without its value
         Assert.Throws<ParquetFormatException>(() => RleBitPackedDecoder.ReadAllBits([0x81, 0x80], new byte[1], 4, out _));       // a header cut short
         Assert.Throws<ParquetFormatException>(() => RleBitPackedDecoder.ReadAllBits([.. Enumerable.Repeat((byte)0xFF, 11)], new byte[1], 4, out _)); // a header too long
+        byte[] overflow = [.. Enumerable.Repeat((byte)0x80, 9), 0x02, 0x00]; // past 64 bits (it read as an empty run)
+        Assert.Throws<ParquetFormatException>(() => RleBitPackedDecoder.ReadAllBits(overflow, new byte[1], 4, out _));
+        Assert.Throws<ParquetFormatException>(() => new RleBitPackedDecoder(overflow, 1).Read(new int[4].AsSpan()));
         Assert.Throws<ArgumentOutOfRangeException>(() => RleBitPackedDecoder.ReadAllBits([2, 1], new byte[1], 9, out _));        // no room for the bits
         // A long varint header (a run of 200 ones) is read like a short one.
         byte[] ones200 = new byte[25];

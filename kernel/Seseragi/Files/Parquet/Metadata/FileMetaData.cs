@@ -89,7 +89,7 @@ internal sealed class FileMetaData
             ColumnOrders = orders,
             EncryptionAlgorithm = encryption,
             FooterSigningKeyMetadata = signing,
-            Shape = interner?.Shape(schema, ArrowMapping.ArrowSchemaValue(keyValues), keyValues),
+            Shape = interner?.Shape(schema, KeyValue.Last(keyValues, ArrowMapping.ArrowSchemaKey), keyValues),
         };
     }
 
@@ -151,6 +151,17 @@ internal static class UnionOfEmptyStructs
 /// <summary>Thrift <c>KeyValue</c>.</summary>
 internal sealed record KeyValue(string Key, string? Value)
 {
+    /// <summary>The value of the last pair of <paramref name="keyValues"/> with <paramref name="key"/> (writers may repeat a key), or null.</summary>
+    public static string? Last(KeyValue[]? keyValues, string key)
+    {
+        if (keyValues is null) return null;
+        for (int i = keyValues.Length - 1; i >= 0; i--)
+        {
+            if (keyValues[i].Key == key) return keyValues[i].Value;
+        }
+        return null;
+    }
+
     public static KeyValue Read(ref ThriftCompactReader r)
     {
         r.EnterStruct();
@@ -464,9 +475,7 @@ internal sealed record LogicalType(LogicalTypeKind Kind)
                 break;
             case LogicalTypeKind.Time or LogicalTypeKind.Timestamp:
                 w.BoolField(1, IsAdjustedToUtc);
-                w.BeginStructField(2);
-                w.EmptyStructField(UnitMember);
-                w.EndStruct();
+                w.EmptyUnionField(2, UnitMember);
                 break;
             case LogicalTypeKind.Integer:
                 w.I8Field(1, BitWidth);
@@ -964,14 +973,8 @@ internal sealed class SizeStatistics
     public void WriteBody(ThriftCompactWriter w)
     {
         if (UnencodedByteArrayDataBytes is { } unencoded) w.I64Field(1, unencoded);
-        if (RepetitionLevelHistogram is { } repetition) WriteI64List(w, 2, repetition);
-        if (DefinitionLevelHistogram is { } definition) WriteI64List(w, 3, definition);
-    }
-
-    internal static void WriteI64List(ThriftCompactWriter w, short id, long[] values)
-    {
-        w.BeginListField(id, ThriftType.I64, values.Length);
-        foreach (long v in values) w.WriteI64(v);
+        if (RepetitionLevelHistogram is { } repetition) w.I64ListField(2, repetition);
+        if (DefinitionLevelHistogram is { } definition) w.I64ListField(3, definition);
     }
 }
 

@@ -13,6 +13,19 @@ public class ParquetFooterTests
     public static TheoryData<string> Files => ParquetFixtures.AllData;
 
     [Theory]
+    [InlineData(14, "UUID")]
+    [InlineData(15, "FLOAT16")]
+    [InlineData(13, "BSON")]
+    [InlineData(11, "UNKNOWN")]
+    [InlineData(17, "GEOMETRY")]
+    [InlineData(18, "GEOGRAPHY")]
+    [InlineData(19, "FILE")]
+    [InlineData(20, "FINITE_VECTOR")]
+    [InlineData(1, null)]
+    public void Annotations_AreNamedAsParquetThriftNamesThem(int kind, string? name) =>
+        Assert.Equal(name, ParquetMetadata.SchemaElement(new SchemaElement { Name = "c", LogicalType = new LogicalType((LogicalTypeKind)kind) }).Annotation);
+
+    [Theory]
     [MemberData(nameof(Files))]
     public void Footer_MatchesPyarrow(string name)
     {

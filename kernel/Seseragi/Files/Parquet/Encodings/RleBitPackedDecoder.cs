@@ -6,23 +6,6 @@ using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Seseragi.Files.Parquet.Encodings;
 
-/// <summary>The deprecated BIT_PACKED encoding of levels (Encodings.md): values packed most significant bit first.</summary>
-internal static class BitPacking
-{
-    /// <summary>Unpacks the deprecated BIT_PACKED encoding (levels only): values packed most significant bit first.</summary>
-    public static void UnpackMsbFirst(ReadOnlySpan<byte> packed, long first, int bitWidth, Span<byte> destination)
-    {
-        long bit = first * bitWidth;
-        for (int i = 0; i < destination.Length; i++)
-        {
-            int value = 0;
-            for (int k = 0; k < bitWidth; k++, bit++)
-                value = (value << 1) | ((packed[(int)(bit >> 3)] >> (7 - (int)(bit & 7))) & 1);
-            destination[i] = (byte)value;
-        }
-    }
-}
-
 /// <summary>
 /// The RLE / bit-packing hybrid (Encodings.md): runs of one repeated value, or bit-packed groups of 8 values. Used
 /// for levels, dictionary indices and booleans. Reads stop at the end of the data; a last bit-packed run may be cut
@@ -209,6 +192,7 @@ internal ref struct RleBitPackedDecoder
             {
                 if (position >= data.Length) throw new ParquetFormatException("An RLE / bit-packed run header is cut short.");
                 byte b = data[position++];
+                if (shift == 63 && b > 1) break; // past 64 bits
                 result |= (ulong)(b & 0x7F) << shift;
                 if ((b & 0x80) == 0) return (result, position);
             }
@@ -280,6 +264,7 @@ internal ref struct RleBitPackedDecoder
         {
             if (_position >= _data.Length) throw new ParquetFormatException("An RLE / bit-packed run header is cut short.");
             byte b = _data[_position++];
+            if (shift == 63 && b > 1) break; // past 64 bits
             result |= (ulong)(b & 0x7F) << shift;
             if ((b & 0x80) == 0) return result;
         }

@@ -12,7 +12,6 @@ namespace Kaminari.Seseragi.Files.Parquet.Codecs;
 /// </summary>
 internal static class PageCodecs
 {
-
     /// <summary>Whether this library reads pages compressed with <paramref name="codec"/>.</summary>
     public static bool CanDecompress(CompressionCodec codec) => codec is CompressionCodec.Uncompressed or CompressionCodec.Snappy
         or CompressionCodec.Gzip or CompressionCodec.Brotli or CompressionCodec.Zstd or CompressionCodec.Lz4Raw or CompressionCodec.Lz4;
@@ -41,7 +40,7 @@ internal static class PageCodecs
             {
                 CompressionCodec.Uncompressed => Copy(source, destination),
                 CompressionCodec.Snappy => SnappyBlock.Decompress(source, destination),
-                CompressionCodec.Gzip => Gzip(source, destination),
+                CompressionCodec.Gzip => GzipBlock.Decompress(source, destination),
                 CompressionCodec.Brotli => BrotliDecoder.TryDecompress(source, destination, out int n) ? n : throw Damaged(codec),
                 CompressionCodec.Zstd => ZstdBlock.Decompress(source, destination),
                 CompressionCodec.Lz4Raw => Lz4Block.Decompress(source, destination),
@@ -84,7 +83,7 @@ internal static class PageCodecs
             {
                 CompressionCodec.Uncompressed => Copy(source[..Math.Min(source.Length, minimum)], destination[..Math.Min(source.Length, minimum)]),
                 CompressionCodec.Snappy => SnappyBlock.DecompressPrefix(source, destination, minimum),
-                CompressionCodec.Gzip => GzipPrefix(source, destination, minimum),
+                CompressionCodec.Gzip => GzipBlock.DecompressPrefix(source, destination, minimum),
                 CompressionCodec.Zstd => ZstdBlock.DecompressPrefix(source, destination, minimum),
                 CompressionCodec.Lz4Raw => Lz4Block.DecompressPrefix(source, destination, minimum),
                 _ => throw new ArgumentException($"The start of {Name(codec)} pages is not decompressed alone.", nameof(codec)),
@@ -96,17 +95,6 @@ internal static class PageCodecs
         }
         if (written < minimum) throw new ParquetFormatException($"A {Name(codec)} page decompressed to {written} bytes; its header says {destination.Length}.");
         return written;
-
-        static unsafe int GzipPrefix(ReadOnlySpan<byte> source, Span<byte> destination, int minimum)
-        {
-            if (source.IsEmpty) return 0;
-            fixed (byte* p = source)
-            {
-                using var input = new UnmanagedMemoryStream(p, source.Length);
-                using var gzip = new GZipStream(input, CompressionMode.Decompress);
-                return gzip.ReadAtLeast(destination, minimum, throwOnEndOfStream: false);
-            }
-        }
     }
 
     private static int Copy(ReadOnlySpan<byte> source, Span<byte> destination)
@@ -114,20 +102,6 @@ internal static class PageCodecs
         if (source.Length != destination.Length) return source.Length;
         source.CopyTo(destination);
         return source.Length;
-    }
-
-    /// <summary>GZIP, reading every member (some writers concatenate several in one page).</summary>
-    private static unsafe int Gzip(ReadOnlySpan<byte> source, Span<byte> destination)
-    {
-        if (source.IsEmpty) return 0; // .NET writes nothing for empty input; the size check decides
-        fixed (byte* p = source)
-        {
-            using var input = new UnmanagedMemoryStream(p, source.Length);
-            using var gzip = new GZipStream(input, CompressionMode.Decompress);
-            int total = gzip.ReadAtLeast(destination, destination.Length, throwOnEndOfStream: false);
-            if (total == destination.Length && gzip.Read(stackalloc byte[1]) != 0) return total + 1; // more than declared
-            return total;
-        }
     }
 
     /// <summary>
@@ -179,7 +153,7 @@ internal static class PageCodecs
         CompressionCodec.Zstd => ZstdBlock.MaxCompressedLength(length),
         CompressionCodec.Brotli => BrotliEncoder.GetMaxCompressedLength(length),
         CompressionCodec.Lz4Raw => Lz4Block.MaxCompressedLength(length),
-        CompressionCodec.Gzip => length + length / 1000 + 64,
+        CompressionCodec.Gzip => GzipBlock.MaxCompressedLength(length),
         _ => throw new NotSupportedException($"This library does not write {Name(codec)} pages."),
     };
 
@@ -188,7 +162,7 @@ internal static class PageCodecs
     /// long) at <paramref name="level"/> (Zstandard 1–22, Brotli 0–11, Gzip 1–9; negative: the codec's default).
     /// </summary>
     /// <returns>The compressed length.</returns>
-    public static unsafe int Compress(CompressionCodec codec, ReadOnlySpan<byte> source, Span<byte> destination, int level = -1)
+    public static int Compress(CompressionCodec codec, ReadOnlySpan<byte> source, Span<byte> destination, int level = -1)
     {
         switch (codec)
         {
@@ -204,18 +178,7 @@ internal static class PageCodecs
             case CompressionCodec.Lz4Raw:
                 return Lz4Block.Compress(source, destination);
             case CompressionCodec.Gzip:
-                fixed (byte* p = destination)
-                {
-                    using var output = new UnmanagedMemoryStream(p, 0, destination.Length, FileAccess.Write);
-                    using (var gzip = new GZipStream(output, level switch
-                    {
-                        >= 1 and <= 3 => CompressionLevel.Fastest,
-                        >= 7 => CompressionLevel.SmallestSize,
-                        _ => CompressionLevel.Optimal,
-                    }, leaveOpen: true))
-                        gzip.Write(source);
-                    return (int)output.Position;
-                }
+                return GzipBlock.Compress(source, destination, level);
             default:
                 throw new NotSupportedException($"This library does not write {Name(codec)} pages.");
         }

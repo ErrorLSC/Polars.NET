@@ -348,17 +348,10 @@ internal sealed record BloomFilterHeader(int NumBytes, int Algorithm, int Hash, 
     {
         w.BeginStruct();
         w.I32Field(1, NumBytes);
-        WriteUnion(w, 2, Algorithm);
-        WriteUnion(w, 3, Hash);
-        WriteUnion(w, 4, Compression);
+        w.EmptyUnionField(2, (short)Algorithm);
+        w.EmptyUnionField(3, (short)Hash);
+        w.EmptyUnionField(4, (short)Compression);
         w.EndStruct();
-
-        static void WriteUnion(ThriftCompactWriter w, short id, int member)
-        {
-            w.BeginStructField(id);
-            w.EmptyStructField((short)member);
-            w.EndStruct();
-        }
     }
 }
 
@@ -441,7 +434,7 @@ internal sealed class OffsetIndex
         w.BeginStruct();
         w.BeginListField(1, ThriftType.Struct, PageLocations.Length);
         foreach (PageLocation location in PageLocations) location.Write(w, shift);
-        if (UnencodedByteArrayDataBytes is { } unencoded) SizeStatistics.WriteI64List(w, 2, unencoded);
+        if (UnencodedByteArrayDataBytes is { } unencoded) w.I64ListField(2, unencoded);
         w.EndStruct();
     }
 }
@@ -509,10 +502,10 @@ internal sealed class ColumnIndex
         WriteBinaryList(w, 2, MinValues);
         WriteBinaryList(w, 3, MaxValues);
         w.I32Field(4, (int)BoundaryOrder);
-        if (NullCounts is { } nullCounts) SizeStatistics.WriteI64List(w, 5, nullCounts);
-        if (RepetitionLevelHistograms is { } repetition) SizeStatistics.WriteI64List(w, 6, repetition);
-        if (DefinitionLevelHistograms is { } definition) SizeStatistics.WriteI64List(w, 7, definition);
-        if (NanCounts is { } nanCounts) SizeStatistics.WriteI64List(w, 8, nanCounts);
+        if (NullCounts is { } nullCounts) w.I64ListField(5, nullCounts);
+        if (RepetitionLevelHistograms is { } repetition) w.I64ListField(6, repetition);
+        if (DefinitionLevelHistograms is { } definition) w.I64ListField(7, definition);
+        if (NanCounts is { } nanCounts) w.I64ListField(8, nanCounts);
         w.EndStruct();
 
         static void WriteBinaryList(ThriftCompactWriter w, short id, byte[][] values)

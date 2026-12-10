@@ -30,7 +30,7 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// </summary>
 public sealed class ParquetWriter : IAsyncDisposable, IDisposable
 {
-    private static ReadOnlySpan<byte> Magic => "PAR1"u8;
+    private static ReadOnlySpan<byte> Magic => ParquetMagic.Plain;
     private readonly Stream _stream;
     private readonly ParquetWriteOptions _options;
     private readonly SchemaElement[] _elements;
@@ -1891,7 +1891,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
         if (_started) return;
         _started = true;
         // An encrypted footer: PARE at both ends.
-        await WriteBytesAsync(_encryptor is { PlaintextFooter: false } ? "PARE"u8.ToArray() : Magic.ToArray(), useAsync, ct).ConfigureAwait(false);
+        await WriteBytesAsync(_encryptor is { PlaintextFooter: false } ? ParquetMagic.Encrypted.ToArray() : Magic.ToArray(), useAsync, ct).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1968,7 +1968,7 @@ public sealed class ParquetWriter : IAsyncDisposable, IDisposable
             ParquetFooter footer = encryptor is null
                 ? ParquetFooter.Of(thrift.WrittenSpan)
                 : ParquetFooter.Encrypted(thrift.WrittenSpan, encryptor.StoredFooterLength(thrift.WrittenSpan.Length), encryptor.WriteStoredFooter,
-                    encryptor.PlaintextFooter ? "PAR1"u8 : "PARE"u8);
+                    encryptor.PlaintextFooter ? ParquetMagic.Plain : ParquetMagic.Encrypted);
             footer.Exact = _exact;
             try
             {

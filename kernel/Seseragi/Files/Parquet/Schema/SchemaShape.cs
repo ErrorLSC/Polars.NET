@@ -17,7 +17,6 @@ internal sealed class SchemaShape(SchemaElement[] elements, string? arrowSchema,
     private ParquetSchemaTree? _tree;
     private Apache.Arrow.Schema? _stored;
     private bool _storedRead;
-    private IReadOnlyList<ParquetSchemaElement>? _public;
     private readonly List<(bool Views, bool BinaryAsString, TimeUnit Int96, string? Int96Zone, (Apache.Arrow.Schema, ColumnMapping[]) Mapping)> _mappings = [];
 
     /// <summary>The schema elements, depth first.</summary>
@@ -34,33 +33,31 @@ internal sealed class SchemaShape(SchemaElement[] elements, string? arrowSchema,
     {
         get
         {
-            lock (_lock)
-            {
-                if (!_storedRead)
-                {
-                    _stored = ArrowMapping.StoredArrowSchema(arrowSchema);
-                    _storedRead = true;
-                }
-                return _stored;
-            }
+            lock (_lock) return Stored();
         }
+    }
+
+    /// <summary>The stored Arrow schema, read on first use (under the lock).</summary>
+    private Apache.Arrow.Schema? Stored()
+    {
+        if (!_storedRead)
+        {
+            _stored = ArrowMapping.StoredArrowSchema(arrowSchema);
+            _storedRead = true;
+        }
+        return _stored;
     }
 
     /// <summary>
     /// A shape of other elements (a file's, renamed) with the stored Arrow schema already read (renamed alike) and the
     /// file's geospatial metadata (by position: renaming keeps it).
     /// </summary>
-    public static SchemaShape WithStored(SchemaElement[] elements, Apache.Arrow.Schema? stored, GeoColumns? geo)
-    {
-        var shape = new SchemaShape(elements, null, geo);
-        shape._stored = stored;
-        shape._storedRead = true;
-        return shape;
-    }
+    public static SchemaShape WithStored(SchemaElement[] elements, Apache.Arrow.Schema? stored, GeoColumns? geo) =>
+        new(elements, null, geo) { _stored = stored, _storedRead = true };
 
     /// <summary>The shape of a footer: its dataset's shared one, or one of its own.</summary>
     public static SchemaShape Of(FileMetaData meta) =>
-        meta.Shape ?? new SchemaShape(meta.Schema, ArrowMapping.ArrowSchemaValue(meta.KeyValueMetadata), GeoColumns.Of(meta.Schema, meta.KeyValueMetadata));
+        meta.Shape ?? new SchemaShape(meta.Schema, KeyValue.Last(meta.KeyValueMetadata, ArrowMapping.ArrowSchemaKey), GeoColumns.Of(meta.Schema, meta.KeyValueMetadata));
 
     /// <summary>The schema tree.</summary>
     /// <exception cref="ParquetFormatException">A leaf has an unknown physical type, or the tree nests too deeply.</exception>
@@ -72,8 +69,6 @@ internal sealed class SchemaShape(SchemaElement[] elements, string? arrowSchema,
         }
     }
 
-    private int _leaves = -1;
-
     /// <summary>The number of leaves (checking the element list: see <see cref="SchemaTree.CountLeaves"/>).</summary>
     /// <exception cref="ParquetFormatException">The element list does not make a tree.</exception>
     public int LeafCount
@@ -82,18 +77,18 @@ internal sealed class SchemaShape(SchemaElement[] elements, string? arrowSchema,
         {
             lock (_lock)
             {
-                if (_leaves < 0) _leaves = SchemaTree.CountLeaves(elements);
-                return _leaves;
+                if (field < 0) field = SchemaTree.CountLeaves(elements);
+                return field;
             }
         }
-    }
+    } = -1;
 
     /// <summary>The public view of the schema elements.</summary>
     public IReadOnlyList<ParquetSchemaElement> PublicSchema
     {
         get
         {
-            lock (_lock) return _public ??= [.. elements.Select(ParquetMetadata.SchemaElement)];
+            lock (_lock) return field ??= [.. elements.Select(ParquetMetadata.SchemaElement)];
         }
     }
 
@@ -111,13 +106,8 @@ internal sealed class SchemaShape(SchemaElement[] elements, string? arrowSchema,
                 if (views == options.ViewTypes && binary == options.BinaryAsString && int96 == options.Int96Unit && zone == options.Int96Timezone)
                     return mapping;
             }
-            if (!_storedRead)
-            {
-                _stored = ArrowMapping.StoredArrowSchema(arrowSchema);
-                _storedRead = true;
-            }
             _tree ??= ParquetSchemaTree.Build(elements);
-            var mapped = ArrowMapping.Map(_tree, _stored, options, geo);
+            var mapped = ArrowMapping.Map(_tree, Stored(), options, geo);
             _mappings.Add((options.ViewTypes, options.BinaryAsString, options.Int96Unit, options.Int96Timezone, mapped));
             return mapped;
         }
@@ -145,13 +135,13 @@ internal sealed class FooterInterner
     private readonly List<(SchemaElement[] Elements, KeyValue[] KeyValues, GeoColumns? Geo)> _geo = [];
 
     /// <summary>The schema elements of these Thrift list bytes (the value of <c>FileMetaData.schema</c>).</summary>
-    public SchemaElement[] Schema(ReadOnlySpan<byte> list) => Intern(_schemas, list, static list => List(list, static (ref ThriftCompactReader r) => r.ReadStructList(SchemaElement.Read)));
+    public SchemaElement[] Schema(ReadOnlySpan<byte> list) => Intern(_schemas, list, static list => List(list, static (ref r) => r.ReadStructList(SchemaElement.Read)));
 
     /// <summary>The key-value pairs of these Thrift list bytes (the value of <c>FileMetaData.key_value_metadata</c>).</summary>
-    public KeyValue[] KeyValues(ReadOnlySpan<byte> list) => Intern(_keyValues, list, static list => List(list, static (ref ThriftCompactReader r) => r.ReadStructList(KeyValue.Read)));
+    public KeyValue[] KeyValues(ReadOnlySpan<byte> list) => Intern(_keyValues, list, static list => List(list, static (ref r) => r.ReadStructList(KeyValue.Read)));
 
     /// <summary>The path names of these Thrift list bytes (the value of <c>ColumnMetaData.path_in_schema</c>).</summary>
-    public string[] Path(ReadOnlySpan<byte> list) => Intern(_paths, list, static list => List(list, static (ref ThriftCompactReader r) => r.ReadStringList()));
+    public string[] Path(ReadOnlySpan<byte> list) => Intern(_paths, list, static list => List(list, static (ref r) => r.ReadStringList()));
 
     /// <summary>The text of these string bytes.</summary>
     public string Text(ReadOnlySpan<byte> bytes) => Intern(_texts, bytes, ThriftCompactReader.Decode);

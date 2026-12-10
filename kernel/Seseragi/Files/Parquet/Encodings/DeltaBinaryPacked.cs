@@ -101,20 +101,13 @@ internal static class DeltaBinaryPacked
     /// <summary>An unsigned LEB128 value (at most <paramref name="bits"/> bits).</summary>
     private static long Uleb(ReadOnlySpan<byte> data, ref int position, string what, int bits = 63)
     {
-        ulong value = 0;
-        for (int shift = 0; ; shift += 7)
-        {
-            if (position >= data.Length) throw new ParquetFormatException($"a DELTA_BINARY_PACKED {what} is cut short.");
-            if (shift > 63) throw new ParquetFormatException($"a DELTA_BINARY_PACKED {what} is too long.");
-            byte b = data[position++];
-            value |= (ulong)(b & 0x7F) << shift;
-            if (b < 0x80) break;
-        }
+        if (!Varint.TryRead(data, ref position, out ulong value))
+            throw new ParquetFormatException($"a DELTA_BINARY_PACKED {what} is {(Varint.EndsInside(data, position) ? "cut short" : "too long")}.");
         if (bits < 64 && value > long.MaxValue) throw new ParquetFormatException($"a DELTA_BINARY_PACKED {what} is too large.");
         return (long)value;
     }
 
-    private static ulong Zigzag(long encoded) => ((ulong)encoded >> 1) ^ (0UL - ((ulong)encoded & 1));
+    private static ulong Zigzag(long encoded) => (ulong)Varint.ZigZag((ulong)encoded);
 
     private static ParquetFormatException CutShort() => new("a DELTA_BINARY_PACKED stream is cut short.");
 }

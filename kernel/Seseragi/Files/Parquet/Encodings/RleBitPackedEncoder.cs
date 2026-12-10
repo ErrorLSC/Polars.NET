@@ -88,7 +88,7 @@ internal static class RleBitPackedEncoder
         int groups = (values.Length + 7) / 8;
         int bytes = groups * bitWidth;
         Span<byte> span = output.GetSpan(5 + bytes);
-        int o = Varint(((uint)groups << 1) | 1, span);
+        int o = Varint.Write(span, ((uint)groups << 1) | 1);
         Span<byte> packed = span.Slice(o, bytes);
         packed.Clear();
         if (typeof(T) == typeof(byte)) BitPacker.Pack(MemoryMarshal.Cast<T, byte>(values), bitWidth, packed);
@@ -100,20 +100,8 @@ internal static class RleBitPackedEncoder
     {
         int valueBytes = (bitWidth + 7) / 8;
         Span<byte> span = output.GetSpan(5 + valueBytes);
-        int o = Varint((uint)run << 1, span);
+        int o = Varint.Write(span, (uint)run << 1);
         for (int b = 0; b < valueBytes; b++) span[o++] = (byte)(value >> (8 * b));
         output.Advance(o);
-    }
-
-    private static int Varint(uint value, Span<byte> span)
-    {
-        int o = 0;
-        while (value >= 0x80)
-        {
-            span[o++] = (byte)(value | 0x80);
-            value >>= 7;
-        }
-        span[o++] = (byte)value;
-        return o;
     }
 }

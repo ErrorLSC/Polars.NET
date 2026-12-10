@@ -65,7 +65,7 @@ internal static class LeafTypes
     {
         ParquetType physical = e.Type!.Value;
         int length = e.TypeLength ?? 0;
-        LeafType? annotated = e.LogicalType is { } logical ? FromLogical(logical, physical, length, e) : FromConverted(e, physical, length);
+        LeafType? annotated = e.LogicalType is { } logical ? FromLogical(logical, physical, length) : FromConverted(e, physical, length);
         // A logical type that does not apply leaves the converted type to try (writers set both).
         annotated ??= e.LogicalType is not null ? FromConverted(e, physical, length) : null;
         return annotated ?? Physical(physical, length, options);
@@ -91,7 +91,7 @@ internal static class LeafTypes
     public static LeafType Int96(TimeUnit unit, string? timezone = null) =>
         new(new TimestampType(unit, timezone), ValueKind.Int96Timestamp) { Unit = unit, TypeLength = 12 };
 
-    private static LeafType? FromLogical(LogicalType logical, ParquetType physical, int length, SchemaElement e)
+    private static LeafType? FromLogical(LogicalType logical, ParquetType physical, int length)
     {
         switch (logical.Kind)
         {

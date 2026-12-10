@@ -56,9 +56,6 @@ internal sealed class FileDecryptor
     /// <summary>Whether pages are encrypted with AES-CTR (<c>AES_GCM_CTR_V1</c>); other modules always with AES-GCM.</summary>
     public bool Ctr => Algorithm.Member == 2;
 
-    /// <summary>Whether the footer key was given (without it only the columns that are not encrypted read).</summary>
-    public bool HasFooterKey => _footerKey is not null;
-
     /// <summary>The decryption of a file encrypted with <paramref name="algorithm"/>, with the keys of <paramref name="options"/> (none: no keys).</summary>
     /// <exception cref="ParquetFormatException">The algorithm is unknown, or the AAD prefix given differs from the one the file stores.</exception>
     /// <exception cref="ArgumentException">A key is not 16, 24 or 32 bytes long.</exception>
@@ -88,18 +85,14 @@ internal sealed class FileDecryptor
         Dictionary<string, byte[]>? columnKeys = null;
         if (options is not null)
         {
-            footerKey = Key(options.FooterKey, "the footer key");
+            footerKey = ModuleCipher.Key(options.FooterKey, "the footer key", "decryption");
             if (options.ColumnKeys is { Count: > 0 } keys)
             {
                 columnKeys = new(StringComparer.Ordinal);
-                foreach (var (column, key) in keys) columnKeys[column] = Key(key, $"the key of column '{column}'");
+                foreach (var (column, key) in keys) columnKeys[column] = ModuleCipher.Key(key, $"the key of column '{column}'", "decryption");
             }
         }
         return new FileDecryptor(algorithm, [.. prefix, .. algorithm.AadFileUnique], missing, footerKey, columnKeys, options?.VerifyFooterSignature ?? true);
-
-        static byte[] Key(ReadOnlyMemory<byte> key, string which) => key.Length is 16 or 24 or 32
-            ? key.ToArray()
-            : throw new ArgumentException($"Parquet decryption: {which} is {key.Length} bytes; AES keys are 16, 24 or 32 bytes.");
     }
 
     /// <summary>The footer of an encrypted footer module (<paramref name="module"/>: its length, nonce, ciphertext and tag), decrypted in native scratch and parsed.</summary>
@@ -109,8 +102,7 @@ internal sealed class FileDecryptor
             "The Parquet file is encrypted (Parquet modular encryption, encrypted footer): open it with its keys (ParquetDecryptionOptions).");
         CheckPrefix();
         using var gcm = new AesGcm(key, TagLength);
-        Span<byte> aad = stackalloc byte[_fileAad.Length + 1];
-        Aad(aad, ParquetModule.Footer, -1, -1, -1);
+        ReadOnlySpan<byte> aad = ModuleCipher.FooterAad(_fileAad);
         int length = ModuleCipher.GcmPlainLength(module, "the footer");
         using var plain = new NativeByteBuffer(Math.Max(length, 1), pooled: true);
         if (!ModuleCipher.TryGcm(gcm, module, aad, plain.Span))
@@ -125,8 +117,7 @@ internal sealed class FileDecryptor
         CheckPrefix();
         if (signature.Length != NonceLength + TagLength) throw new ParquetFormatException("The plaintext footer's signature is cut short.");
         using var gcm = new AesGcm(_footerKey, TagLength);
-        Span<byte> aad = stackalloc byte[_fileAad.Length + 1];
-        Aad(aad, ParquetModule.Footer, -1, -1, -1);
+        ReadOnlySpan<byte> aad = ModuleCipher.FooterAad(_fileAad);
         Span<byte> tag = stackalloc byte[TagLength];
         using var scratch = new NativeByteBuffer(Math.Max(footer.Length, 1), pooled: true);
         gcm.Encrypt(signature[..NonceLength], footer, scratch.Span[..footer.Length], tag, aad);
@@ -142,7 +133,7 @@ internal sealed class FileDecryptor
     /// </summary>
     public void DecryptColumnMetadata(FileMetaData meta)
     {
-        Span<byte> aad = stackalloc byte[_fileAad.Length + 5];
+        byte[]? aad = null; // made for the first chunk to decrypt
         using var plain = new NativeByteBuffer(0, pooled: true);
         for (int g = 0; g < meta.RowGroups.Length; g++)
         {
@@ -154,11 +145,12 @@ internal sealed class FileDecryptor
                 if (chunk.EncryptedColumnMetadata is not { } encrypted || chunk.CryptoMetaData is not { } crypto || KeyFor(crypto) is not { } key) continue;
                 CheckPrefix();
                 using var gcm = new AesGcm(key, TagLength);
-                Aad(aad, ParquetModule.ColumnMetaData, ordinal, c, -1);
+                aad ??= ModuleCipher.AadBuffer(_fileAad);
+                int aadLength = ModuleCipher.Aad(aad, _fileAad.Length, ParquetModule.ColumnMetaData, ordinal, c, -1);
                 string name = NameOf(crypto, chunk);
                 int length = ModuleCipher.GcmPlainLength(encrypted, $"the metadata of column '{name}'");
                 plain.EnsureCapacity(Math.Max(length, 1));
-                if (!ModuleCipher.TryGcm(gcm, encrypted, aad, plain.Span))
+                if (!ModuleCipher.TryGcm(gcm, encrypted, aad.AsSpan(0, aadLength), plain.Span))
                     throw new ParquetFormatException($"The key given for column '{name}' does not open its metadata: a wrong key, or a damaged file.");
                 var reader = new ThriftCompactReader(plain.Span[..length]);
                 group.Columns[c] = new ColumnChunk
@@ -218,32 +210,48 @@ internal sealed class FileDecryptor
         if (_prefixMissing)
             throw new ParquetFormatException("The Parquet file was encrypted with an AAD prefix it does not store: give it in ParquetDecryptionOptions.AadPrefix.");
     }
-
-    /// <summary>Writes the AAD of a module (the file's AAD, the module type, then the ordinals that are not negative) into <paramref name="aad"/>.</summary>
-    internal void Aad(Span<byte> aad, ParquetModule type, int rowGroup, int column, int page) => ModuleCipher.Aad(aad, _fileAad, type, rowGroup, column, page);
 }
 
 /// <summary>
-/// The modules of one column chunk, decrypted for one reader: pages with AES-GCM or AES-CTR (by the file's
-/// algorithm), the other modules with AES-GCM; each module's AAD names its type and ordinals.
+/// The ciphers of one column chunk's modules, for one thread at a time (an AES instance is not shared): pages with
+/// AES-GCM or AES-CTR (by the file's algorithm), the other modules with AES-GCM; each module's AAD names its type and
+/// ordinals, built in a buffer of the chunk's own (an AAD prefix may be of any length).
 /// </summary>
-internal sealed class ColumnDecryptor : IDisposable
+internal abstract class ColumnCipher(byte[] key, bool ctr, byte[] fileAad, int rowGroup, int column) : IDisposable
 {
-    private readonly AesGcm _gcm;
-    private readonly AesCtr? _ctr;
-    private readonly byte[] _key, _fileAad;
-    private readonly int _rowGroup, _column;
+    private readonly byte[] _aad = ModuleCipher.AadBuffer(fileAad); // the file's AAD, then a module's type and ordinals
 
-    public ColumnDecryptor(byte[] key, bool ctr, byte[] fileAad, int rowGroup, int column, string name)
+    protected byte[] Key { get; } = key;
+    protected byte[] FileAad { get; } = fileAad;
+    protected int RowGroup { get; } = rowGroup;
+    protected int Column { get; } = column;
+    protected AesGcm Gcm { get; } = new AesGcm(key, FileDecryptor.TagLength);
+    protected AesCtr? CtrCipher { get; } = ctr ? new AesCtr(key) : null;
+
+    /// <summary>Whether the module is a page body encrypted with AES-CTR.</summary>
+    protected bool IsCtr(ParquetModule type) => CtrCipher is not null && type is ParquetModule.DataPage or ParquetModule.DictionaryPage;
+
+    /// <summary>The AAD of a module of this chunk; <paramref name="page"/> names data pages and their headers.</summary>
+    protected ReadOnlySpan<byte> Aad(ParquetModule type, int page) => _aad.AsSpan(0,
+        ModuleCipher.Aad(_aad, FileAad.Length, type, RowGroup, Column, type is ParquetModule.DataPage or ParquetModule.DataPageHeader ? page : -1));
+
+    public void Dispose()
     {
-        _key = key;
+        Gcm.Dispose();
+        CtrCipher?.Dispose();
+    }
+}
+
+/// <summary>The modules of one column chunk, decrypted for one reader.</summary>
+internal sealed class ColumnDecryptor : ColumnCipher
+{
+    public ColumnDecryptor(byte[] key, bool ctr, byte[] fileAad, int rowGroup, int column, string name) : base(key, ctr, fileAad, rowGroup, column)
+    {
         if (rowGroup > short.MaxValue || column > short.MaxValue)
+        {
+            Dispose();
             throw new ParquetFormatException($"Column '{name}': encrypted modules beyond row group or column {short.MaxValue} cannot be named in an AAD.");
-        _gcm = new AesGcm(key, FileDecryptor.TagLength);
-        _ctr = ctr ? new AesCtr(key) : null;
-        _fileAad = fileAad;
-        _rowGroup = rowGroup;
-        _column = column;
+        }
         Name = name;
     }
 
@@ -251,10 +259,7 @@ internal sealed class ColumnDecryptor : IDisposable
     public string Name { get; }
 
     /// <summary>A decryptor of the same chunk for another thread (an AES instance is used by one thread at a time).</summary>
-    public ColumnDecryptor Fork() => new(_key, _ctr is not null, _fileAad, _rowGroup, _column, Name);
-
-    /// <summary>Whether the module is a page body encrypted with AES-CTR.</summary>
-    private bool IsCtr(ParquetModule type) => _ctr is not null && type is ParquetModule.DataPage or ParquetModule.DictionaryPage;
+    public ColumnDecryptor Fork() => new(Key, CtrCipher is not null, FileAad, RowGroup, Column, Name);
 
     /// <summary>The length of the plaintext of <paramref name="module"/> (its length, nonce, ciphertext and tag), checked against its bytes.</summary>
     public int PlainLength(ParquetModule type, ReadOnlySpan<byte> module) => IsCtr(type)
@@ -267,13 +272,11 @@ internal sealed class ColumnDecryptor : IDisposable
     {
         if (IsCtr(type))
         {
-            ModuleCipher.Ctr(_ctr!, module, plain);
+            ModuleCipher.Ctr(CtrCipher!, module, plain);
             return true;
         }
         if (page > short.MaxValue) throw new ParquetFormatException($"Column '{Name}' has more than {short.MaxValue + 1} pages in a chunk, which encrypted files cannot.");
-        Span<byte> aad = stackalloc byte[_fileAad.Length + 7];
-        int length = ModuleCipher.Aad(aad, _fileAad, type, _rowGroup, _column, type is ParquetModule.DataPage or ParquetModule.DataPageHeader ? page : -1);
-        return ModuleCipher.TryGcm(_gcm, module, aad[..length], plain);
+        return ModuleCipher.TryGcm(Gcm, module, Aad(type, page), plain);
     }
 
     /// <summary>Decrypts a module into a new array.</summary>
@@ -288,12 +291,6 @@ internal sealed class ColumnDecryptor : IDisposable
     /// <summary>The error for a module that does not authenticate.</summary>
     public ParquetFormatException WrongKey() =>
         new($"The key given for column '{Name}' does not open its data: a wrong key, or a damaged file.");
-
-    public void Dispose()
-    {
-        _gcm.Dispose();
-        _ctr?.Dispose();
-    }
 }
 
 /// <summary>The serialization of encrypted modules: a 4-byte little-endian length, then the nonce, the ciphertext and (GCM) the tag.</summary>
@@ -345,17 +342,35 @@ internal static class ModuleCipher
     {
         int length = BinaryPrimitives.ReadInt32LittleEndian(module);
         ReadOnlySpan<byte> body = module.Slice(4, length);
-        Span<byte> counter = stackalloc byte[16];
-        body[..FileDecryptor.NonceLength].CopyTo(counter);
-        BinaryPrimitives.WriteInt32BigEndian(counter[FileDecryptor.NonceLength..], 1);
-        ctr.Transform(counter, body[FileDecryptor.NonceLength..], plain);
+        ctr.Transform(Counter(body[..FileDecryptor.NonceLength], stackalloc byte[16]), body[FileDecryptor.NonceLength..], plain);
     }
 
-    /// <summary>Writes a module's AAD into <paramref name="aad"/>; returns its length.</summary>
-    public static int Aad(Span<byte> aad, ReadOnlySpan<byte> fileAad, ParquetModule type, int rowGroup, int column, int page)
+    /// <summary>The first counter block of an AES-CTR module: its nonce followed by a 32-bit big-endian 1.</summary>
+    public static ReadOnlySpan<byte> Counter(ReadOnlySpan<byte> nonce, Span<byte> counter)
     {
+        nonce.CopyTo(counter);
+        BinaryPrimitives.WriteInt32BigEndian(counter[FileDecryptor.NonceLength..], 1);
+        return counter;
+    }
+
+    /// <summary>A buffer for the AADs of a file's modules: the file's AAD, then room for a module type and three ordinals.</summary>
+    public static byte[] AadBuffer(ReadOnlySpan<byte> fileAad)
+    {
+        byte[] aad = new byte[fileAad.Length + 7];
         fileAad.CopyTo(aad);
-        int at = fileAad.Length;
+        return aad;
+    }
+
+    /// <summary>The AAD of the footer: the file's AAD and the module type.</summary>
+    public static byte[] FooterAad(ReadOnlySpan<byte> fileAad) => [.. fileAad, (byte)ParquetModule.Footer];
+
+    /// <summary>
+    /// Writes a module's type and the ordinals that are not negative into <paramref name="aad"/> (an <see cref="AadBuffer"/>,
+    /// the file's AAD its first <paramref name="fileAadLength"/> bytes); returns the AAD's length.
+    /// </summary>
+    public static int Aad(Span<byte> aad, int fileAadLength, ParquetModule type, int rowGroup, int column, int page)
+    {
+        int at = fileAadLength;
         aad[at++] = (byte)type;
         foreach (int ordinal in (ReadOnlySpan<int>)[rowGroup, column, page])
         {
@@ -365,4 +380,10 @@ internal static class ModuleCipher
         }
         return at;
     }
+
+    /// <summary>A copy of an AES key given in options, checked to be 16, 24 or 32 bytes long.</summary>
+    /// <exception cref="ArgumentException">The key is of another length.</exception>
+    public static byte[] Key(ReadOnlyMemory<byte> key, string which, string operation) => key.Length is 16 or 24 or 32
+        ? key.ToArray()
+        : throw new ArgumentException($"Parquet {operation}: {which} is {key.Length} bytes; AES keys are 16, 24 or 32 bytes.");
 }

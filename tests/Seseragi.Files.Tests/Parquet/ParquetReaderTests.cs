@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Compression;
+using Kaminari.Sazanami.Encodings;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Parquet;
@@ -241,7 +242,7 @@ public class ParquetReaderTests
     {
         // Encodings.md: 0..7 at width 3 is 00000101 00111001 01110111.
         Span<byte> values = stackalloc byte[8];
-        BitPacking.UnpackMsbFirst([0b00000101, 0b00111001, 0b01110111], 0, 3, values);
+        BitUnpackingMsb.Unpack([0b00000101, 0b00111001, 0b01110111], 0, 3, values);
         Assert.Equal([0, 1, 2, 3, 4, 5, 6, 7], values.ToArray());
     }
 

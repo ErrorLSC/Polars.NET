@@ -62,20 +62,9 @@ internal static class DeltaBinaryPackedEncoder
         }
     }
 
-    private static ulong Zigzag(long v) => (ulong)((v << 1) ^ (v >> 63));
+    private static ulong Zigzag(long v) => Varint.ToZigZag(v);
 
-    private static void Uleb(IBufferWriter<byte> output, ulong value)
-    {
-        Span<byte> span = output.GetSpan(10);
-        int n = 0;
-        while (value >= 0x80)
-        {
-            span[n++] = (byte)(value | 0x80);
-            value >>= 7;
-        }
-        span[n++] = (byte)value;
-        output.Advance(n);
-    }
+    private static void Uleb(IBufferWriter<byte> output, ulong value) => output.Advance(Varint.Write(output.GetSpan(Varint.MaxLength), value));
 }
 
 /// <summary>
