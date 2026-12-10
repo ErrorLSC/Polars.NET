@@ -40,5 +40,5 @@ compressed it after `ModuleSeal.Prefix` bytes.
 
 | File | What it holds |
 |---|---|
-| `FileDecryptor.cs` | `FileDecryptor`, `ColumnDecryptor`, `ModuleCipher` (a module's stored length checked, AES-GCM and AES-CTR decryption, a module's AAD), `ParquetModule` (the module types) |
+| `FileDecryptor.cs` | `FileDecryptor`, `ColumnCipher` (what a chunk's decryptor and encryptor share: keys, AES instances, the chunk's AAD buffer), `ColumnDecryptor`, `ModuleCipher` (a module's stored length checked, AES-GCM and AES-CTR decryption, AADs, key checks, the AES-CTR counter block), `ParquetModule` (the module types) |
 | `FileEncryptor.cs` | `FileEncryptor`, `ColumnEncryptor`, `ModuleSeal` (modules written with a random nonce) |

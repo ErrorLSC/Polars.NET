@@ -9,7 +9,7 @@ The page compression codecs of Parquet, both ways, over spans. The block codecs 
 |---|---|---|---|
 | UNCOMPRESSED | yes | yes | a copy |
 | SNAPPY | yes | yes | Sazanami `SnappyBlock` reads; Snappier writes |
-| GZIP | yes (every member of a page) | yes | the BCL's `GZipStream` |
+| GZIP | yes (every member of a page) | yes | Sazanami `GzipBlock` |
 | BROTLI | yes | yes | the BCL's `BrotliDecoder` / `BrotliEncoder` |
 | ZSTD | yes | yes | Sazanami `ZstdBlock` |
 | LZ4_RAW | yes | yes | Sazanami `Lz4Block` |
