@@ -191,6 +191,29 @@ public sealed class AvroDatasetTests : IDisposable
         static Field Id(Field field, int id) => new(field.Name, field.DataType, field.IsNullable, [new(ArrowFieldIds.MetadataKey, id.ToString(System.Globalization.CultureInfo.InvariantCulture))]);
     }
 
+    [Theory]
+    [InlineData("list view")]
+    [InlineData("large list view")]
+    public void ByFieldId_StructFieldsUnderAListView_AreMatchedById_NotByName(string layout)
+    {
+        // A file's list element struct: "A" of id 99 (the schema's "A" has id 9) and "x" of id 9.
+        StructType item = new([Id(new Field("A", Int32Type.Default, true), 99), Id(new Field("x", Int32Type.Default, true), 9)]);
+        var listType = new ListType(Id(new Field("element", item, true), 13));
+        var values = new StructArray(item, 2, [new Int32Array.Builder().Append(1).Append(2).Build(), new Int32Array.Builder().Append(10).Append(20).Build()],
+            ArrowBuffer.Empty, 0);
+        var items = new ListArray(listType, 1, new ArrowBuffer.Builder<int>().Append(0).Append(2).Build(), values, ArrowBuffer.Empty, 0);
+        Field file = Id(new Field("items", listType, true), 8);
+        string a = Write("a.avro", new RecordBatch(new Schema([file], null), [items], 1));
+        Field element = Id(new Field("element", new StructType([Id(new Field("A", Int32Type.Default, true), 9)]), true), 13);
+        IArrowType type = layout == "list view" ? new ListViewType(element) : new LargeListViewType(element);
+        using var dataset = AvroDataset.Open(a, new AvroDatasetOptions { Schema = new Schema([Id(new Field("items", type, true), 8)], null), FieldMatching = AvroFieldMatching.ByFieldId });
+        using var reader = dataset.OpenReader();
+        // The values of id 9, under the schema's name.
+        Assert.Equal(["[{A: 10}, {A: 20}]"], Rows(reader));
+
+        static Field Id(Field field, int id) => new(field.Name, field.DataType, field.IsNullable, [new(ArrowFieldIds.MetadataKey, id.ToString(System.Globalization.CultureInfo.InvariantCulture))]);
+    }
+
     [Fact]
     public void ADatasetWritten_HivePartitionedAndCutByRows_ReadsBackItsRows()
     {

@@ -269,6 +269,64 @@ public sealed class OrcDatasetTests : IDisposable
         Assert.Equal(plain, Rows(reader));
     }
 
+    [Theory]
+    [InlineData("list view")]
+    [InlineData("large list view")]
+    public void Struct_fields_under_a_list_view_are_matched_by_id_not_by_name(string layout)
+    {
+        // A file's list element struct: "A" of id 99 (the schema's "A" has id 9) and "x" of id 9; one row [{1, 10}, {2, 20}].
+        static (string, string)[] IcebergId(int id) => [("iceberg.id", id.ToString(System.Globalization.CultureInfo.InvariantCulture))];
+        string path = Path.Combine(_root, "a.orc");
+        System.IO.File.WriteAllBytes(path, HandBuiltOrc.File(
+        [
+            new(Struct, [1], ["items"]),
+            new(List, [2], Attributes: IcebergId(8)),
+            new(Struct, [3, 4], ["A", "x"], Attributes: IcebergId(13)),
+            new(Int, Attributes: IcebergId(99)),
+            new(Int, Attributes: IcebergId(9)),
+        ], rows: 1,
+        [
+            new Part(1, Length, Integers(false, 2)),
+            new Part(3, HandBuiltOrc.Data, Integers(true, 1, 2)),
+            new Part(4, HandBuiltOrc.Data, Integers(true, 10, 20)),
+        ]));
+        Field element = Id("element", new StructType([Id("A", Int32Type.Default, 9)]), 13);
+        IArrowType type = layout == "list view" ? new ListViewType(element) : new LargeListViewType(element);
+        using OrcDataset dataset = OrcDataset.Open(path, new OrcDatasetOptions { Schema = new Schema([Id("items", type, 8)], null), FieldMatching = OrcFieldMatching.ByFieldId });
+        using OrcDatasetReader reader = dataset.OpenReader();
+        // The values of id 9, under the schema's name.
+        Assert.Equal(["[{A: 10}, {A: 20}]"], Rows(reader));
+    }
+
+    [Fact]
+    public void A_file_whose_ids_lie_only_below_a_list_matches_by_them_not_as_a_file_without_ids()
+    {
+        // Ids only on the list's element struct and its field: the file has ids, so no name mapping is asked for (the
+        // top-level column, without one, matches nothing: read as nulls).
+        static (string, string)[] IcebergId(int id) => [("iceberg.id", id.ToString(System.Globalization.CultureInfo.InvariantCulture))];
+        string path = Path.Combine(_root, "below.orc");
+        System.IO.File.WriteAllBytes(path, HandBuiltOrc.File(
+        [
+            new(Struct, [1], ["items"]),
+            new(List, [2]),
+            new(Struct, [3], ["x"], Attributes: IcebergId(13)),
+            new(Int, Attributes: IcebergId(9)),
+        ], rows: 1,
+        [
+            new Part(1, Length, Integers(false, 1)),
+            new Part(3, HandBuiltOrc.Data, Integers(true, 10)),
+        ]));
+        Field element = Id("element", new StructType([Id("A", Int32Type.Default, 9)]), 13);
+        using OrcDataset dataset = OrcDataset.Open(path, new OrcDatasetOptions
+        {
+            Schema = new Schema([Id("items", new ListType(element), 8)], null),
+            FieldMatching = OrcFieldMatching.ByFieldId,
+            AllowMissingColumns = true,
+        });
+        using OrcDatasetReader reader = dataset.OpenReader();
+        Assert.Equal(["null"], Rows(reader));
+    }
+
     /// <summary>Leaves out the rows whose id is one of a few.</summary>
     private sealed class Ids(params long[] excluded) : RowExclusion([["id"]])
     {

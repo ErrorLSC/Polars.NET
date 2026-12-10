@@ -58,18 +58,12 @@ internal sealed class FieldIdNames
                 case StructType s:
                     _structs[s] = Level(s.Fields, path);
                     break;
-                case ListType l:
-                    Nested(l.ValueDataType, path + "[]");
-                    break;
-                case LargeListType l:
-                    Nested(l.ValueDataType, path + "[]");
-                    break;
-                case FixedSizeListType l:
-                    Nested(l.ValueDataType, path + "[]");
-                    break;
                 case MapType m:
                     Nested(m.KeyField.DataType, path + "{key}");
                     Nested(m.ValueField.DataType, path + "{value}");
+                    break;
+                case var list when ArrowTypes.ListItem(list) is { } item:
+                    Nested(item.DataType, path + "[]");
                     break;
             }
         }
@@ -98,22 +92,23 @@ internal sealed class FieldIdNames
             return new Field(target.Name, Descend(field.DataType, target.Type, mapped is null ? null : entry?.Fields ?? []), field.IsNullable, field.Metadata);
         }
 
-        // Below a matched field: a struct's fields by id; a list's element, a map's key and value gone through.
+        // Below a matched field: a struct's fields by id; a list's element (the schema's list of any layout: the
+        // formats' files hold plain, large and fixed-size lists), a map's key and value gone through.
         IArrowType Descend(IArrowType type, IArrowType target, IReadOnlyList<MappedField>? mapped)
         {
             switch (type)
             {
                 case StructType s when target is StructType t && _structs.TryGetValue(t, out Dictionary<int, Target>? level):
                     return new StructType([.. s.Fields.Select(f => Match(f, level, mapped))]);
-                case ListType l when ElementType(target) is { } element:
-                    return new ListType(Item(l.ValueField, element, Below(mapped, l.ValueField.Name, 0)));
-                case LargeListType l when ElementType(target) is { } element:
-                    return new LargeListType(Item(l.ValueField, element, Below(mapped, l.ValueField.Name, 0)));
-                case FixedSizeListType l when ElementType(target) is { } element:
-                    return new FixedSizeListType(Item(l.ValueField, element, Below(mapped, l.ValueField.Name, 0)), l.ListSize);
                 case MapType m when target is MapType t:
                     return new MapType(Item(m.KeyField, t.KeyField.DataType, Below(mapped, m.KeyField.Name, 0)),
                         Item(m.ValueField, t.ValueField.DataType, Below(mapped, m.ValueField.Name, 1)), m.KeySorted);
+                case ListType l when Element(target) is { } element:
+                    return new ListType(Item(l.ValueField, element, Below(mapped, l.ValueField.Name, 0)));
+                case LargeListType l when Element(target) is { } element:
+                    return new LargeListType(Item(l.ValueField, element, Below(mapped, l.ValueField.Name, 0)));
+                case FixedSizeListType l when Element(target) is { } element:
+                    return new FixedSizeListType(Item(l.ValueField, element, Below(mapped, l.ValueField.Name, 0)), l.ListSize);
                 default:
                     return type;
             }
@@ -128,11 +123,8 @@ internal sealed class FieldIdNames
     private static bool HasIds(Field field) => ArrowFieldIds.Of(field) is not null || field.DataType switch
     {
         StructType s => s.Fields.Any(HasIds),
-        ListType l => HasIds(l.ValueField),
-        LargeListType l => HasIds(l.ValueField),
-        FixedSizeListType l => HasIds(l.ValueField),
         MapType m => HasIds(m.KeyField) || HasIds(m.ValueField),
-        _ => false,
+        var list => ArrowTypes.ListItem(list) is { } item && HasIds(item),
     };
 
     /// <summary>The entries of a list's element or a map's key or value: by the field's name, else by position.</summary>
@@ -156,11 +148,6 @@ internal sealed class FieldIdNames
         return null;
     }
 
-    private static IArrowType? ElementType(IArrowType type) => type switch
-    {
-        ListType l => l.ValueDataType,
-        LargeListType l => l.ValueDataType,
-        FixedSizeListType l => l.ValueDataType,
-        _ => null,
-    };
+    /// <summary>The element type of a list of any layout; else null.</summary>
+    private static IArrowType? Element(IArrowType type) => ArrowTypes.ListItem(type)?.DataType;
 }
