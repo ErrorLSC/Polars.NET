@@ -229,6 +229,9 @@ public class IcebergMergeOnReadTests
         Assert.Equal(1_000_000L, IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["orc.stripe.size"] = "3000000", ["write.orc.stripe-size-bytes"] = "1000000" }).StripeBytes);
         Assert.Equal(2_000_000L, IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["orc.stripe.size"] = "3000000", ["write.delete.orc.stripe-size-bytes"] = "2000000" }, deletes: true).StripeBytes);
         Assert.Contains("orc.stripe.size is 'big'", Assert.Throws<IcebergException>(() => IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["orc.stripe.size"] = "big" })).Message);
+        // At most 1 GiB (a stripe's stream is held in one buffer of at most 2 GiB, passed by up to a segment of rows).
+        Assert.Equal(1L << 30, IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["write.orc.stripe-size-bytes"] = "1073741824" }).StripeBytes);
+        Assert.Contains("is 1073741825 bytes", Assert.Throws<IcebergException>(() => IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["write.delete.orc.stripe-size-bytes"] = "1073741825" }, deletes: true)).Message);
         // The compression strategy (speed by default, names in any case).
         Assert.Equal(Kaminari.Seseragi.Files.Orc.OrcCompressionStrategy.Compression, IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["write.orc.compression-strategy"] = "compression" }).CompressionStrategy);
         Assert.Equal(Kaminari.Seseragi.Files.Orc.OrcCompressionStrategy.Speed, IcebergWriteSettings.OrcOptions(new Dictionary<string, string> { ["write.orc.compression-strategy"] = "SPEED" }).CompressionStrategy);
