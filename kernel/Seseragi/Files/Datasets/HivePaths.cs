@@ -4,7 +4,7 @@ using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.TypeSystem;
-using Kaminari.Seseragi.Files.Excel.Reading;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Files;
 
@@ -195,18 +195,14 @@ internal static class HivePaths
             TimeUnit.Microsecond => (1_000_000L, 6),
             _ => (1_000_000_000L, 9),
         };
-        long seconds = Math.DivRem(value, perSecond, out long fraction);
-        if (fraction < 0)
-        {
-            seconds--;
-            fraction += perSecond;
-        }
+        long seconds = IsoTemporal.FloorSeconds(value, perSecond, out long fraction);
         DateTime utc = DateTime.UnixEpoch.AddSeconds(seconds);
         string suffix = "";
         DateTime local = utc;
         if (!string.IsNullOrEmpty(type.Timezone))
         {
-            TimeSpan offset = TimeZones.Find(type.Timezone).GetUtcOffset(utc);
+            var zone = TimeZoneOffsets.For(type.Timezone) ?? throw new ArgumentException($"Unknown time zone '{type.Timezone}'.");
+            TimeSpan offset = TimeSpan.FromSeconds(zone.OffsetAt(seconds));
             local = utc + offset;
             suffix = (offset < TimeSpan.Zero ? "-" : "+") + offset.Duration().ToString(@"hh\:mm", CultureInfo.InvariantCulture);
         }
