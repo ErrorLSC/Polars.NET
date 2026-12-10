@@ -68,13 +68,17 @@ public class VarintTests
             [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01], // 11 bytes
             [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02],       // 65 bits
             [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x00],
+            [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],             // ten bytes, none the last: too long
+            [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],                   // nine: cut short
         ];
-        foreach (byte[] data in bad)
+        bool[] endsInside = [true, true, true, false, false, false, false, true];
+        for (int i = 0; i < bad.Length; i++)
         {
             int position = 0;
-            Assert.False(Varint.TryRead(data, ref position, out ulong value));
+            Assert.False(Varint.TryRead(bad[i], ref position, out ulong value));
             Assert.Equal(0, position);
             Assert.Equal(0UL, value);
+            Assert.Equal(endsInside[i], Varint.EndsInside(bad[i], position));
         }
         // A position past the end reads nothing.
         int past = 5;

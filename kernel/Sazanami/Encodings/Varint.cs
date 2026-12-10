@@ -61,6 +61,16 @@ internal static class Varint
         return false;
     }
 
+    /// <summary>
+    /// After <see cref="TryRead"/> failed at <paramref name="position"/>: whether the data ended inside the varint (else
+    /// the varint is longer than 10 bytes or overflows 64 bits), for errors that tell the two apart.
+    /// </summary>
+    public static bool EndsInside(ReadOnlySpan<byte> data, int position)
+    {
+        ReadOnlySpan<byte> rest = data[position..];
+        return rest.Length < MaxLength && !rest.ContainsAnyInRange((byte)0, (byte)0x7F);
+    }
+
     /// <summary>The longest varint of a 128-bit value.</summary>
     public const int MaxLength128 = 19;
 

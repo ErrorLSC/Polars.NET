@@ -10,7 +10,7 @@ dictionaries. Look here before writing a packer, a varint or a hash table of you
 | Values of 0–32 bits packed least significant bit first (Parquet's hybrid encoding, Arrow bitmaps) | `BitPacker` / `BitUnpacking` (`BitUnpack` is its fast path, whole groups of 8) |
 | Values of 1–64 bits packed most significant bit first (ORC's run-length encodings) | `BitPackingMsb` / `BitUnpackingMsb` |
 | A kernel generated per bit width (constant shifts and offsets) | `BitWidths` (widths 1–64 as types) |
-| Base-128 varints, zigzag (Protocol Buffers, ORC, Avro) | `Varint` |
+| Base-128 varints, zigzag (Protocol Buffers, ORC, Avro, Parquet's Thrift and encodings) | `Varint` (`TryRead`, `EndsInside` to tell a cut-short varint from an overlong one, `Write`, `ZigZag`, `ToZigZag`) |
 | Parquet's `BYTE_STREAM_SPLIT` | `ByteStreamSplit` |
 | The Protocol Buffers wire format | `ProtobufReader` (a `ref struct` over a span) / `ProtobufWriter` (into a `NativeBufferWriter`) |
 | Distinct values in order of first appearance, with the index of each (dictionary encoding) | `FixedValueDictionary<T>` (fixed-width values) / `ByteArrayDictionary` (byte strings) |

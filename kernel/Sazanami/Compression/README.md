@@ -1,6 +1,6 @@
 # Kaminari.Sazanami.Compression
 
-The block codecs the file formats share: LZ4 (blocks and frames), Zstandard, Snappy, LZO and raw DEFLATE, each over
+The block codecs the file formats share: LZ4 (blocks and frames), Zstandard, Snappy, LZO, raw DEFLATE and gzip, each over
 spans, written straight into the destination. All are managed code: no native library. Look here before writing a
 codec, a decompression loop or a checksum of a compressed format of your own.
 
@@ -14,6 +14,7 @@ codec, a decompression loop or a checksum of a compressed format of your own.
 | Raw Snappy (Parquet pages, Avro blocks), decompression | `SnappyBlock` (`Decompress`, `DecompressPrefix`, `UncompressedLength`) |
 | LZO1X (ORC's and Hadoop's LZO), decompression | `LzoBlock` (`Decompress`) |
 | Raw DEFLATE, no zlib or gzip framing (ORC's ZLIB chunks), decompression | `DeflateBlock` (`Decompress`) |
+| Gzip members (Parquet's `GZIP` pages), both ways | `GzipBlock` (`Decompress`, `DecompressPrefix`, `Compress`, `MaxCompressedLength`, `Level`) |
 | XXH32 over data appended piece by piece (the LZ4 frame's content checksum) | `XxHash32Stream` (`Append`, `Hash`) |
 
 ## Rules they share
@@ -22,7 +23,7 @@ codec, a decompression loop or a checksum of a compressed format of your own.
   destination)` returns the compressed length and needs a destination of `MaxCompressedLength` bytes.
 * **Damaged data is an `InvalidDataException`**, as is data that does not fit the destination. The decoders never
   read or write outside their spans, whatever the input.
-* **`DecompressPrefix(source, destination, minimum)`** (LZ4 blocks, Snappy, Zstandard) decodes at least the first
+* **`DecompressPrefix(source, destination, minimum)`** (LZ4 blocks, Snappy, Zstandard, gzip) decodes at least the first
   `minimum` bytes, perhaps a little more, and returns the bytes written: the leading bytes of what `Decompress` writes.
   Only the part decoded is checked.
 * **Per-thread state.** `ZstdBlock` keeps its decompression and compression contexts per thread (a compression context
@@ -41,5 +42,8 @@ codec, a decompression loop or a checksum of a compressed format of your own.
   than a streaming compressor's at its default level. `DefaultLevel` is Zstandard's own.
 * **`SnappyBlock.Decompress`** requires a destination exactly the length the data declares (`UncompressedLength`).
 * **`DeflateBlock`** decompresses one complete DEFLATE stream through the BCL's inflater.
+* **`GzipBlock`** runs over the BCL's `GZipStream`: `Decompress` reads every member of concatenated data (empty data
+  writes nothing); `Compress` writes one member at a zlib-style level, which `Level` maps onto the runtime's coarser
+  steps (0 stores, 1–3 fastest, 4–6 optimal, 7–9 smallest, negative the default).
 * **`XxHash32Stream`** is a struct (seed 0), equal to `System.IO.Hashing.XxHash32`: a decoder hashes each block right
   after writing it, with no allocation.

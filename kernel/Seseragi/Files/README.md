@@ -591,7 +591,7 @@ In Sazanami (generic, reusable by other formats):
 | `Encodings/Varint.cs` | Base-128 varints of 64 and 128 bits (one byte inline, an 8-byte load where the data leaves room; overlong and overflowing ones refused) and zigzag both ways. |
 | `Encodings/ProtobufReader.cs` | A protobuf wire-format reader over a span (fields, varints, fixed widths, length-delimited bytes, skipping; damage as `InvalidDataException`). |
 | `Encodings/BitUnpackingMsb.cs` | MSB-first bit unpacking of 1–64-bit values (ORC's run-length version 2), fast paths for 8, 16, 32 and 64 bits. |
-| `Compression/LzoBlock.cs`, `DeflateBlock.cs` | LZO1X decompression (ported from aircompressor's, Apache-2.0: one block or several end to end, every read, write and match checked) and raw DEFLATE (no zlib header, as ORC's ZLIB codec stores it). |
+| `Compression/LzoBlock.cs`, `DeflateBlock.cs`, `GzipBlock.cs` | LZO1X decompression (ported from aircompressor's, Apache-2.0: one block or several end to end, every read, write and match checked), raw DEFLATE (no zlib header, as ORC's ZLIB codec stores it) and gzip both ways (every member of concatenated data; Parquet's GZIP pages). |
 | `Arrow/RowViews/ArrowRows.cs`, `ArrowRow.cs`, `ArrowList.cs`, `ArrowRowNode.cs` | Row view over a `RecordBatch` or `StructArray`: typed getters by ordinal, name or field id, nested structs, lists and maps, no allocation per row. |
 
 In Polars.NET (the engine integration):
