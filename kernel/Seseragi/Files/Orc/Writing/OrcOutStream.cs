@@ -353,11 +353,28 @@ internal sealed class OrcCompressor : IDisposable
 
     // The compressed length of the block in the target (at least its own length: no smaller, stored as it is). zlib
     // writes raw DEFLATE (no zlib header), at its fastest level (1) or its default.
-    private int Compress(ReadOnlySpan<byte> block, Span<byte> target, bool fastest) => Codec switch
+    private int Compress(ReadOnlySpan<byte> block, Span<byte> target, bool fastest)
     {
-        OrcCompression.Snappy => Snappy.Compress(block, target),
-        OrcCompression.Zstd => ZstdBlock.Compress(block, target, ZstdLevel),
-        OrcCompression.Lz4 => Lz4Block.Compress(block, target),
-        _ => DeflateBlock.Compress(block, target, fastest ? 1 : -1),
-    };
+        return Codec switch
+        {
+            OrcCompression.Snappy => Snappy.Compress(block, target),
+            OrcCompression.Zstd => ZstdBlock.Compress(block, target, ZstdLevel),
+            OrcCompression.Lz4 => Lz4Block.Compress(block, target),
+            _ => Deflate(block, target, fastest),
+        };
+
+        // A deflater that would pass the target's end gives up: the block is stored as it is. (The zlib of .NET 8 and
+        // later on Linux stays within the bound on incompressible data; another's fastest level may not.)
+        static int Deflate(ReadOnlySpan<byte> block, Span<byte> target, bool fastest)
+        {
+            try
+            {
+                return DeflateBlock.Compress(block, target, fastest ? 1 : -1);
+            }
+            catch (NotSupportedException)
+            {
+                return int.MaxValue;
+            }
+        }
+    }
 }

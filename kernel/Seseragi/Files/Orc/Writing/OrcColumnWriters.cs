@@ -236,7 +236,8 @@ internal abstract class OrcColumnWriter : IDisposable
     /// <summary>
     /// Writes slots <paramref name="slots"/> of <paramref name="array"/> (indices of its own, its offset aside; those
     /// whose parents have a value), nulls and values. A slot is null by the array's validity alone: a dictionary array's
-    /// dictionary holds no nulls (as Polars exports them).
+    /// dictionary holds no nulls (none of Polars' exports, nor of this package's readers, which build theirs from
+    /// dictionary pages and enum symbols).
     /// </summary>
     public void Write(IArrowArray array, ReadOnlySpan<int> slots)
     {
