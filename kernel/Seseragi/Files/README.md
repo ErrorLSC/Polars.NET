@@ -4,7 +4,7 @@ Managed file-format readers and writers. It holds **Avro** (object container fil
 Apache Arrow record batches), **Excel** (xlsx, xlsb, xls and OpenDocument workbooks read, xlsx written, streaming Arrow record batches) and
 **Parquet** (files and their full footer metadata read and written), **Arrow IPC** (the file format, Feather v2, and
 the stream format, read and written), **JSON** (newline-delimited and documents, read and written), **CSV**
-(delimited text, read and written) and **ORC** (files read). Pieces shared by formats, such as the compression codecs, live at the package root, each format in its own
+(delimited text, read and written) and **ORC** (files read, and written for Iceberg tables). Pieces shared by formats, such as the compression codecs, live at the package root, each format in its own
 folder.
 
 Polars.NET's `ReadAvro`, `ScanAvro` (Avro datasets), `WriteAvro*`, `SinkAvro`, and `ReadExcel`, `ScanExcel`, `WriteExcel` and
@@ -126,46 +126,10 @@ its folder's README.
 
 ## ORC
 
-**Files** (`OrcFile`): opened from a path, memory, a stream (one that cannot seek is copied into native memory first)
-or any `IRandomAccess` source, synchronously or asynchronously. The tail (postscript, footer) is read with one ranged
-read for most files and checked: the type tree must be a tree, every stripe must lie within the file and their rows
-must add up to the footer's. File format versions 0.11 and 0.12 (Hive 0.11 files without a version or a postscript
-magic too); others (the experimental 1.9999, later ones) are refused by version. `FileVersion`, `Compression`,
-`CompressionBlockSize`, `Writer` (ORC Java, ORC C++, Presto, Trino, …), `SoftwareVersion`, `RowCount`, `StripeCount`,
-`StripeRows`, `RowIndexStride`, `UserMetadata`. Damaged files fail with `OrcFormatException`, naming the column, the
-stripe and the stream.
-
-**Reading** (`OrcFile.OpenReader`, `OrcReader`, `OrcReadOptions`): a batch per stripe, sync or async, in native
-memory; every codec (ZLIB, Snappy, LZO, LZ4, Zstandard, through Sazanami's codecs: LZO1X and raw DEFLATE among them),
-run-length encodings versions 1 and 2 (short repeats, direct, patched bases, deltas), direct and dictionary strings.
-`Columns` (by name; a stripe's bytes are read from the first stream of the columns read to the last, the others' streams in between are not decompressed or decoded), `MaxRows` (the last stripe decoded only as far as
-needed), `RowIndexColumn`, and `Filter` with `FilterRows` (an IR predicate evaluated on each stripe's rows, as the
-other readers evaluate it; `FiltersExactly` tells whether every conjunct was).
-
-**Schema** (`OrcFile.Schema`): columns map as pyarrow reads them. Integers of their width, floats, strings (CHAR and
-VARCHAR as stored), binaries, Date32; TIMESTAMP as zone-less nanoseconds holding the writer's wall clock (the stripe's
-writer zone, its rules from the system's time zone database, local mean time included; UTC where a stripe names none),
-TIMESTAMP_INSTANT as nanoseconds in UTC; values beyond the nanosecond range are refused, and read in a coarser unit
-when one is asked for (values finer than it are refused, not cut); negative nanoseconds (ORC C++'s values before
-1970) read as its reader reads them. DECIMAL as Decimal128 of its precision and scale, each value brought to the scale
-exactly or refused (Hive 0.11's decimals without a precision as decimal(38, 6)). LIST, MAP (null keys refused) and
-STRUCT as their Arrow types; UNION as a struct of its tag (Int8) and a field per member (`field0`, `field1`, …), only
-the chosen member set; a struct without fields as nulls (Arrow has no struct without fields). A root type that is not
-a struct reads as one column, `value`; no column selected gives batches of rows without columns. Type attributes become field
-metadata, an `iceberg.id` also the field id (`PARQUET:field_id`). Encrypted columns (ORC column encryption) are refused,
-naming the key and the mask: there are no keys here, and the masked copy is not the data; the other columns read.
-
-**Datasets** (`OrcDataset`, `OrcDatasetOptions`, `OrcDatasetFile`, `OrcDatasetReader`): the reading Iceberg tables
-need, shaped like the other formats' datasets. Files named, directories, globs or a list of files known beforehand
-(each with its partition values, the rows it reads by number, the defaults of the columns it lacks, the rows it leaves
-out by key); the columns the first file's, every file's united by name, or given. Files' columns match the dataset's
-by name or by Iceberg field id (`iceberg.id`; files without ids through a name mapping) and are read straight in the
-dataset's types where their values decode into them (a timestamp's unit, a decimal of no fewer digits, a BINARY as a
-fixed-size binary, a LONG as a time of day in microseconds: a value that does not fit is refused, naming the file and
-the column), else converted by the datasets' lossless widenings. A stripe is the unit: stripes holding none of a
-file's selected rows are not read; with `MaxDegreeOfParallelism`, stripes of several files are read and decoded side
-by side, delivered in file order. Row index across files, file row index, file path and partition columns, filters
-(their conjuncts over partition columns decide the files read) as the other datasets give them.
+ORC files read as record batches (from a path, a stream, memory or a store; selected columns, stripes and row groups
+ruled out by statistics, row indexes and Bloom filters, row filters, a row index), read as datasets of files, and
+written (internal: Iceberg data and position delete files, as ORC Java lays them out, columns side by side). See
+[Orc/README.md](Orc/README.md), and its folders' READMEs.
 
 ## JSON
 
@@ -216,16 +180,7 @@ streaming. See [Excel/README.md](Excel/README.md), and its folders' READMEs.
 | `TypedRows.cs` | Typed rows read (every format's `XReader<T>` and dataset reader of `T`): the `where` predicate translated by Samidare and pushed into the read, the rest evaluated on the rows by the client policy; batches turned into rows in parallel (`OrderedParallel`), `ReadList` copying the batches' rows once into an exact-size list. |
 | `BatchOwnership.cs` | Who owns the batches given to a writer (Parquet's and Arrow IPC's): the caller, or the writer, which then encodes several side by side and disposes them. |
 | `RowBatcher.cs` | Typed rows written (every format's `XWriter<T>` and dataset writers of `T`): rows gathered into native batches by Sazanami's `ArrowRowBuilder<T>` (an array's or a list's whole batches made in parallel by a pool of builders, up to its first null row), handed in order to the writer; a refused value aborts the output. |
-| `Orc/OrcProto.cs` | The protobuf messages of the file tail, stripe footers and row indexes (postscript, footer, metadata, types, stripes, streams, encodings, statistics, encryption), read with Sazanami's `ProtobufReader`; unknown fields skipped. |
-| `Orc/OrcCodec.cs` | Compressed streams: 3-byte chunk headers (length, original flag), each chunk decompressed with Sazanami's codecs (raw DEFLATE, Snappy, LZO1X, LZ4, Zstandard) into native scratch. |
-| `Orc/OrcStreamWindow.cs` | A stream read front to back, its chunks decompressed into a small window as the reading reaches them (an uncompressed stream read in place): the bytes ahead, taken, and the most the stream holds. |
-| `Orc/OrcRle.cs` | Integer run-length versions 1 and 2 (short repeat, direct, patched base, delta; MSB-first bit unpacking), read a block of values at a time (`IntegerRuns`: a version 2 run cut by a block kept for the next, a run's bytes at hand through a window); byte runs and boolean runs (PRESENT, booleans). |
-| `Orc/OrcSchema.cs` | The type tree (column ids in preorder) to an Arrow schema: unions as structs of a tag and members, a non-struct root as `value`, a struct without fields as nulls, attributes as field metadata; versions read and refused. |
-| `Orc/OrcFile.cs` | Opening: the postscript and footer (any source: path, memory, seekable or not), the stripes' byte ranges for the columns read (one range per stripe, decompressed only for those columns); the columns' statistics (the footer's, each stripe's from the metadata section when first asked for: messages that do not parse as none, as ORC Java takes them). |
-| `Orc/OrcStripe.cs` | A stripe's streams by (column, kind), checked against the stripe and the file's columns; encodings checked (unknown ones and dictionaries of non-strings refused). |
-| `Orc/OrcColumns.cs` | Column decoders appending to native builders a block of rows at a time (scratch that stays in the caches; nulls spread per block): integers, floats, booleans, strings (direct and dictionary; each length checked against the bytes left), binary, decimals (64- and 128-bit, refused when they do not fit), dates, timestamps (writer zone, nanoseconds, any unit asked), lists, maps, structs, unions. |
-| `Orc/OrcReader.cs`, `OrcReadOptions.cs` | Batches per stripe: column selection, row limit, row index column, row filter (Sazanami's `RowFilter`); synchronous and asynchronous (`DualMode`). For datasets: columns under the dataset's names, types decoded straight (nested ones too), rows selected by number, a stripe read and decoded apart on any thread. |
-| `Orc/Datasets/` | `OrcDataset` (files, columns, partitions), `OrcDatasetReader` (the window over files' stripes; a plan per file), `OrcDatasetOptions` (field matching, name mapping), `OrcDatasetFile`. |
+| `Orc/` | ORC: files read, reading (stripes, row groups, pruning), datasets, writing. See [Orc/README.md](Orc/README.md). |
 
 In Sazanami (generic, reusable by other formats):
 
@@ -272,7 +227,7 @@ In Sazanami (generic, reusable by other formats):
 | `Encodings/Varint.cs` | Base-128 varints of 64 and 128 bits (one byte inline, an 8-byte load where the data leaves room; overlong and overflowing ones refused) and zigzag both ways. |
 | `Encodings/ProtobufReader.cs` | A protobuf wire-format reader over a span (fields, varints, fixed widths, length-delimited bytes, skipping; damage as `InvalidDataException`). |
 | `Encodings/BitUnpackingMsb.cs` | MSB-first bit unpacking of 1–64-bit values (ORC's run-length version 2), fast paths for 8, 16, 32 and 64 bits. |
-| `Compression/LzoBlock.cs`, `DeflateBlock.cs`, `GzipBlock.cs` | LZO1X decompression (ported from aircompressor's, Apache-2.0: one block or several end to end, every read, write and match checked), raw DEFLATE (no zlib header, as ORC's ZLIB codec stores it) and gzip both ways (every member of concatenated data; Parquet's GZIP pages). |
+| `Compression/LzoBlock.cs`, `DeflateBlock.cs`, `GzipBlock.cs` | LZO1X decompression (ported from aircompressor's, Apache-2.0: one block or several end to end, every read, write and match checked), raw DEFLATE (no zlib header, as ORC's ZLIB codec stores it) and gzip, both ways (every member of concatenated data; Parquet's GZIP pages). |
 | `Arrow/RowViews/ArrowRows.cs`, `ArrowRow.cs`, `ArrowList.cs`, `ArrowRowNode.cs` | Row view over a `RecordBatch` or `StructArray`: typed getters by ordinal, name or field id, nested structs, lists and maps, no allocation per row. |
 
 In Polars.NET (the engine integration):
@@ -380,7 +335,12 @@ what its predicate cannot match, and gives the rows of one thread on several). S
   pyarrow wrote, and Apache ORC's Iceberg-written example), `OrcCrossFormatTests` (the same tables as Parquet, IPC and
   Avro datasets: one schema, the same rows, filtered alike), `OrcReadHookTests`; statistics against ORC Java's
   (`OrcStatisticsTests`, `TestData/orc/statistics.jsonl.gz` from `StatsDump.java`, orc-core 2.3.0) and against the
-  values the stripes hold. The whole examples corpus is opt-in (`SESERAGI_ORC_CORPUS`). Shared pieces:
+  values the stripes hold; row groups, seeks, slices and pruning (`OrcRowGroupTests`, `OrcSeekTests`, `OrcSliceTests`,
+  `OrcStripePruningTests`). The writer: `OrcWriterTests` (every type read back, refusals), `OrcWriterStatisticsTests`,
+  `OrcWriterRowIndexTests`, `OrcWriterBloomTests`, `OrcWriterCompressionTests`, `OrcWriterParallelTests` (the bytes of
+  one thread at every thread count), `OrcRleWriterTests` (ORC Java's runs); Iceberg ORC tables in
+  `tests/Polars.CSharp.Tests` (`IcebergOrcWriteTests`) and against Spark in `tests/Polars.Integration.Tests`. The whole
+  examples corpus is opt-in (`SESERAGI_ORC_CORPUS`). Shared pieces:
   `tests/Sazanami.Tests` (`VarintTests`, `ProtobufReaderTests`, `BitUnpackingMsbTests`, `LzoBlockTests` against
   liblzo2's blocks).
 * Fuzzing (by hand): `tests/Seseragi.Files.Fuzz` (`README.md` there: contract, guard pages, how to run it capped).
