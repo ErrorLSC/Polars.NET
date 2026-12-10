@@ -32,7 +32,7 @@ blocking entry point gets a case there.
 | Items run ahead of a consumer that takes the results in order | `OrderedWindow<T>` |
 | Units of many groups (files of a dataset) run ahead, taken in order | `OrderedUnits<TGroup, TResult>` |
 | Map a sequence in parallel, results in source order | `OrderedParallel.Map` / `MapAsync` |
-| One implementation for the async API and the blocking API | `DualMode` |
+| One implementation for the async API and the blocking API | `DualMode` (`Sync`, `Blocking` for sequences) |
 | The decode threads of one read shared by all its files | `DecodeThreads` |
 | A record-batch producer kept ahead on a thread of its own | `PrefetchExtensions.Prefetch` |
 
@@ -157,6 +157,8 @@ One implementation written as an `async` method taking `bool async` serves both 
 * `Sync` takes the result of such a call.
 * `Delay` either awaits a timer or blocks.
 * `Enumerate` turns either a blocking or an asynchronous source into one `IAsyncEnumerable`.
+* `Blocking` turns a dual-mode sequence made with `async: false` into an `IEnumerable`: a reader writes its batch loop
+  once as an async iterator, and its blocking `ReadBatches` steps through it on the caller's thread.
 
 ## DecodeThreads
 

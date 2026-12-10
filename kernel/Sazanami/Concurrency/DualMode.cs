@@ -42,9 +42,26 @@ public static class DualMode
     /// one <c>await foreach</c> serves both modes.
     /// </summary>
     public static IAsyncEnumerable<T> Enumerate<T>(bool async, Func<IEnumerable<T>> blocking, Func<IAsyncEnumerable<T>> asynchronous) =>
-        async ? asynchronous() : new Blocking<T>(blocking());
+        async ? asynchronous() : new BlockingSource<T>(blocking());
 
-    private sealed class Blocking<T>(IEnumerable<T> items) : IAsyncEnumerable<T>
+    /// <summary>
+    /// A dual-mode sequence made with <c>async: false</c> as a blocking one: each step taken on the calling thread (its
+    /// task complete when it returns), the enumerator disposed when the enumeration ends or is left.
+    /// </summary>
+    public static IEnumerable<T> Blocking<T>(IAsyncEnumerable<T> steps)
+    {
+        IAsyncEnumerator<T> items = steps.GetAsyncEnumerator();
+        try
+        {
+            while (Sync(items.MoveNextAsync())) yield return items.Current;
+        }
+        finally
+        {
+            Sync(items.DisposeAsync());
+        }
+    }
+
+    private sealed class BlockingSource<T>(IEnumerable<T> items) : IAsyncEnumerable<T>
     {
         public IAsyncEnumerator<T> GetAsyncEnumerator(CancellationToken cancellationToken = default) => new Enumerator(items.GetEnumerator());
 
