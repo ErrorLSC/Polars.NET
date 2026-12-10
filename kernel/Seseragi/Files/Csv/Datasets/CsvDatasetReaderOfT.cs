@@ -20,7 +20,6 @@ namespace Kaminari.Seseragi.Files.Csv;
 /// </remarks>
 public sealed class CsvDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
-    private readonly CsvDatasetReader _reader;
     private readonly TypedRows<T> _rows;
 
     /// <param name="dataset">The dataset (its columns become the members').</param>
@@ -40,19 +39,19 @@ public sealed class CsvDatasetReader<[DynamicallyAccessedMembers(DynamicallyAcce
         IReadOnlyList<string>? columns = path is not null && plan.Columns is { } named && named.Contains(path) ? [.. named.Where(c => c != path)] : plan.Columns;
         options = options with { Columns = columns, MaxRows = plan.MaxRows };
         if (plan.FilterRows) options = options with { Filter = plan.Filter, FilterRows = true };
-        _reader = dataset.OpenReader(options);
-        FiltersExactly = plan.Exact ?? _reader.FiltersExactly;
-        _rows = new TypedRows<T>(_reader.ReadBatches, _reader.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.MaxDegreeOfParallelism);
+        Inner = dataset.OpenReader(options);
+        FiltersExactly = plan.Exact ?? Inner.FiltersExactly;
+        _rows = new TypedRows<T>(Inner.ReadBatches, Inner.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.MaxDegreeOfParallelism);
     }
 
     /// <inheritdoc cref="CsvReader{T}.FiltersExactly"/>
     public bool FiltersExactly { get; }
 
     /// <summary>The batches' schema: the columns read for the members of <typeparamref name="T"/>.</summary>
-    public Apache.Arrow.Schema Schema => _reader.Schema;
+    public Apache.Arrow.Schema Schema => Inner.Schema;
 
     /// <summary>The reader of the batches (tests).</summary>
-    internal CsvDatasetReader Inner => _reader;
+    internal CsvDatasetReader Inner { get; }
 
     /// <inheritdoc cref="CsvReader{T}.ReadRows"/>
     public IEnumerable<T> ReadRows() => _rows.ReadRows();
@@ -67,8 +66,8 @@ public sealed class CsvDatasetReader<[DynamicallyAccessedMembers(DynamicallyAcce
     internal Task<List<T>> ReadListAsync(CancellationToken cancellationToken) => _rows.ReadListAsync(cancellationToken);
 
     /// <summary>Disposes the reader.</summary>
-    public void Dispose() => _reader.Dispose();
+    public void Dispose() => Inner.Dispose();
 
     /// <inheritdoc cref="Dispose"/>
-    public ValueTask DisposeAsync() => _reader.DisposeAsync();
+    public ValueTask DisposeAsync() => Inner.DisposeAsync();
 }

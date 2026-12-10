@@ -178,6 +178,7 @@ internal sealed class RowWriter<TCell>
         BatchCells<TCell> cells;
         try
         {
+            ct.ThrowIfCancellationRequested(); // the call's own token: the rows of a batch taken are written whatever comes after
             CheckWritable();
             CheckBatch(batch);
             if (batch.Length == 0)

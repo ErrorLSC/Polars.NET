@@ -7,7 +7,6 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.TypeSystem;
-using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Encodings;
 using Kaminari.Sazanami.Marshalling;

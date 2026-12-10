@@ -458,6 +458,39 @@ public class CsvWriterTests
     }
 
     /// <summary>
+    /// A token cancelled before an asynchronous write refuses that call (a batch the writer owns is let go): its rows are
+    /// not written, and the writer goes on (CSV and JSON share the row writer).
+    /// </summary>
+    [Theory]
+    [InlineData(BatchOwnership.Caller, false)]
+    [InlineData(BatchOwnership.Writer, false)]
+    [InlineData(BatchOwnership.Caller, true)]
+    public async Task ACancelledToken_RefusesItsWrite_TheWriterGoesOn(BatchOwnership ownership, bool json)
+    {
+        using RecordBatch first = Numbers(out Schema schema, [1.5, 2.5]);
+        using var output = new MemoryStream();
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        if (json)
+        {
+            using var writer = Kaminari.Seseragi.Files.Json.JsonWriter.Create(output, schema, new Kaminari.Seseragi.Files.Json.JsonWriteOptions { LeaveOpen = true });
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await writer.WriteAsync(first, cancelled.Token));
+            await writer.WriteAsync(first);
+            await writer.CompleteAsync();
+        }
+        else
+        {
+            using var writer = CsvWriter.Create(output, schema, new CsvWriteOptions { LeaveOpen = true, BatchOwnership = ownership });
+            RecordBatch refused = ownership == BatchOwnership.Writer ? Numbers(out _, [9.5]) : first;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await writer.WriteAsync(refused, cancelled.Token));
+            await writer.WriteAsync(ownership == BatchOwnership.Writer ? Numbers(out _, [1.5, 2.5]) : first);
+            await writer.CompleteAsync();
+        }
+        string text = Encoding.UTF8.GetString(output.ToArray());
+        Assert.Equal(json ? "{\"d\":1.5}\n{\"d\":2.5}\n" : "d\n1.5\n2.5\n", text);
+    }
+
+    /// <summary>
     /// Writers sharing a budget of threads (a dataset's files side by side): alone or written at once from two threads,
     /// their callers and helpers never encode on more than the budget's threads; the bytes are a one-thread writer's.
     /// </summary>

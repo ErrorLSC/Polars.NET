@@ -402,9 +402,9 @@ internal sealed unsafe class MapCell(ArrayData data, Pins pins, string path, Jso
         long start = ((int*)_offsets)[row + Offset];
         long end = ((int*)_offsets)[row + Offset + 1];
         o.Byte((byte)'{');
-        for (long entry = start + (long)_entriesOffset; entry < end + (long)_entriesOffset; entry++)
+        for (long entry = start + _entriesOffset; entry < end + _entriesOffset; entry++)
         {
-            if (entry > start + (long)_entriesOffset) o.Byte((byte)',');
+            if (entry > start + _entriesOffset) o.Byte((byte)',');
             if (keys.IsNull(entry)) throw new JsonValueException($"Column '{Name}': a map key is null.");
             keys.Write(ref o, entry);
             o.Byte((byte)':');

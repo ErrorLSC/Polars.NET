@@ -14,20 +14,19 @@ namespace Kaminari.Seseragi.Files.Orc;
 internal sealed class OrcFileFormat(OrcWriteOptions options, Func<Schema, Schema>? schemaOf = null) : DatasetFileFormat
 {
     private Schema? _schema;
-    private OrcWriteOptions? _options;
 
     public override string Extension => ".orc";
 
     /// <summary>The files' writer options, as prepared (for tests).</summary>
-    internal OrcWriteOptions? Prepared => _options;
+    internal OrcWriteOptions? Prepared { get; private set; }
 
     public override void Prepare(Schema schema, bool sideBySide, int threads, bool measured)
     {
         _schema = schemaOf is null ? schema : schemaOf(schema);
-        _options = options with { LeaveOpen = true, MaxDegreeOfParallelism = sideBySide ? 1 : Math.Max(1, threads) };
+        Prepared = options with { LeaveOpen = true, MaxDegreeOfParallelism = sideBySide ? 1 : Math.Max(1, threads) };
     }
 
-    public override DatasetFileWriter Open(Stream stream) => new Writer(OrcWriter.Create(stream, _schema!, _options));
+    public override DatasetFileWriter Open(Stream stream) => new Writer(OrcWriter.Create(stream, _schema!, Prepared));
 
     /// <summary>A file's writer.</summary>
     private sealed class Writer(OrcWriter writer) : DatasetFileWriter

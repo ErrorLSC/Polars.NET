@@ -5,9 +5,7 @@ using System.Text;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Compute;
-using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
-using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.Csv.Reading;
 using Kaminari.Seseragi.Files.IO;
@@ -29,7 +27,6 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
     /// <summary>Units decoded again in the file's temporal formats (tests check the path is taken).</summary>
     internal static long Redecoded;
 
-    private readonly TextUnits _input;
     private readonly IDisposable? _owned;
     private readonly CsvReadOptions _options;
     private readonly CsvDecodeSettings _settings;
@@ -43,7 +40,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
         TemporalPattern?[] groups, bool exact)
     {
         FiltersExactly = exact;
-        _input = input;
+        Input = input;
         _owned = owned;
         _options = options;
         _settings = settings;
@@ -286,7 +283,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
     }
 
     /// <summary>The file's units (a dataset's window reads them).</summary>
-    internal TextUnits Input => _input;
+    internal TextUnits Input { get; }
 
     /// <summary>Decodes unit <paramref name="index"/> from its bytes (null: past the end), in the formats the file knows so far.</summary>
     internal CsvUnit Decode(TextUnitBytes? bytes, int index, long maxRows) => Decode(bytes, index, maxRows, _known);
@@ -757,7 +754,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
             finally
             {
                 unit.Dispose();
-                _input.Release(i);
+                Input.Release(i);
             }
         }
     }
@@ -770,7 +767,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
     internal sealed class Delivery(CsvReader reader, long max, long firstRow)
     {
         private readonly TemporalPattern?[] _groups = [.. reader._groups];
-        private long _records, _lines;
+        private long _lines;
         private int _batch;
 
         public long Max { get; } = max;
@@ -778,7 +775,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
         public long Rows { get; private set; }
 
         /// <summary>The records of the units done (the file's rows before the next unit).</summary>
-        public long Records => _records;
+        public long Records { get; private set; }
 
         /// <summary>Whether the last unit checked was decoded again (its batches are new).</summary>
         public bool Redone { get; private set; }
@@ -808,8 +805,8 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
             Learn(unit);
             if (unit.Error is { } error)
             {
-                long lines = reader._input.ReadOnce ? _lines : await reader.LinesBeforeAsync(index, useAsync, ct).ConfigureAwait(false);
-                throw error.At(_records, reader._linesBase + lines);
+                long lines = reader.Input.ReadOnce ? _lines : await reader.LinesBeforeAsync(index, useAsync, ct).ConfigureAwait(false);
+                throw error.At(Records, reader._linesBase + lines);
             }
             return unit;
         }
@@ -855,7 +852,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
             if (_batch >= unit.Batches.Count || Rows >= Max) return false;
             batch = unit.Batches[_batch]!;
             unit.Batches[_batch++] = null;
-            if (reader._settings.Indexed is not null) RowNumbers.Shift(batch.Column(0), _records + firstRow);
+            if (reader._settings.Indexed is not null) RowNumbers.Shift(batch.Column(0), Records + firstRow);
             if (Rows + batch.Length > Max) batch = RowFilter.First(batch, (int)(Max - Rows));
             Rows += batch.Length;
             return true;
@@ -863,7 +860,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
 
         public void Done(CsvUnit unit)
         {
-            _records += unit.Rows;
+            Records += unit.Rows;
             if (unit.Lines >= 0) _lines += unit.Lines;
         }
     }
@@ -871,7 +868,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
     private void Begin()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_input.ReadOnce && _read) throw new InvalidOperationException("A stream is read once.");
+        if (Input.ReadOnce && _read) throw new InvalidOperationException("A stream is read once.");
         _read = true;
     }
 
@@ -881,28 +878,28 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
         int threads = _options.MaxDegreeOfParallelism;
         long max = _options.MaxRows ?? long.MaxValue;
         int unit = _options.UnitBytes;
-        return new OrderedWindow<CsvUnit>(Math.Max(0, _input.Count), (i, token) => new ValueTask<CsvUnit>(DecodeAsync(i, max, _known, useAsync: false, token)), threads,
+        return new OrderedWindow<CsvUnit>(Math.Max(0, Input.Count), (i, token) => new ValueTask<CsvUnit>(DecodeAsync(i, max, _known, useAsync: false, token)), threads,
             _ => unit, 2L * threads * unit, async, ct, opened: _options.MaxRows is null);
     }
 
     // Whether unit i may exist: below the count, or (a stream) found as it is read, the window grown to it.
     private bool Has(OrderedWindow<CsvUnit> window, int i)
     {
-        if (_input.Count >= 0) return i < _input.Count;
+        if (Input.Count >= 0) return i < Input.Count;
         window.Grow(i + 2 * _options.MaxDegreeOfParallelism);
         return true;
     }
 
     private async Task<CsvUnit> DecodeAsync(int index, long maxRows, TemporalPattern?[] groups, bool useAsync, CancellationToken ct)
     {
-        using TextUnitBytes? bytes = await _input.GetAsync(index, useAsync, ct).ConfigureAwait(false);
+        using TextUnitBytes? bytes = await Input.GetAsync(index, useAsync, ct).ConfigureAwait(false);
         return Decode(bytes, index, maxRows, groups);
     }
 
     private CsvUnit Decode(TextUnitBytes? bytes, int index, long maxRows, TemporalPattern?[] groups)
     {
         if (bytes is null) return CsvUnit.EndOfInput;
-        bool countLines = _input.ReadOnce;
+        bool countLines = Input.ReadOnce;
         if (index < _startUnit)
             return new CsvUnit { Lines = countLines ? _settings.Rules.Tokenizer.CountLines(bytes.Memory.Span) : -1 };
         int from = index == _startUnit ? _startOffset : 0;
@@ -918,7 +915,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
         long lines = 0;
         for (int i = 0; i < index; i++)
         {
-            using TextUnitBytes? bytes = await _input.GetAsync(i, useAsync, ct).ConfigureAwait(false);
+            using TextUnitBytes? bytes = await Input.GetAsync(i, useAsync, ct).ConfigureAwait(false);
             if (bytes is not null) lines += _settings.Rules.Tokenizer.CountLines(bytes.Memory.Span);
         }
         return lines;
@@ -961,7 +958,7 @@ public sealed class CsvReader : IDisposable, IAsyncDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _input.Dispose();
+        Input.Dispose();
         _owned?.Dispose();
     }
 

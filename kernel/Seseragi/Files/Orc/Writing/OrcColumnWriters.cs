@@ -255,7 +255,7 @@ internal abstract class OrcColumnWriter : IDisposable
         {
             if (_presentWritten)
             {
-                foreach (int slot in slots) _present.Write(true);
+                for (int i = 0; i < slots.Length; i++) _present.Write(true);
             }
             else _ones += slots.Length;
             slots.CopyTo(values);
@@ -800,7 +800,7 @@ internal sealed class StringColumnWriter : OrcColumnWriter
         }
         if (_groups.Capacity < 3 * (_groupCount + 1)) _groups.Grow(3 * Math.Max(16, _groupCount + 1), 3 * _groupCount);
         Span<long> group = _groups.AsSpan(3 * _groupCount++, 3);
-        (group[0], group[1], group[2]) = ((long)Group.Values, Group.StringBytes, Group.HasNull ? 1 : 0);
+        (group[0], group[1], group[2]) = ((long)Group.Values, Group.Sum, Group.HasNull ? 1 : 0);
         Group.Reset();
     }
 

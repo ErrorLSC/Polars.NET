@@ -23,10 +23,10 @@ internal sealed class OrcRowIndex : IDisposable
     private readonly NativeArray<long> _positions = new(0);
     private readonly NativeArray<int> _statisticsEnds = new(0);
     private readonly NativeBufferWriter _statistics = new(256), _message = new(256);
-    private int _groups, _statisticsCount;
+    private int _statisticsCount;
 
     /// <summary>The groups begun in the stripe.</summary>
-    public int Groups => _groups;
+    public int Groups { get; private set; }
 
     /// <summary>The native memory it holds.</summary>
     public long HeldBytes => 8L * _positions.Capacity + 4L * _statisticsEnds.Capacity + _statistics.Capacity + _message.Capacity;
@@ -34,8 +34,8 @@ internal sealed class OrcRowIndex : IDisposable
     /// <summary>Begins a row group; returns its number in the stripe.</summary>
     public int Begin()
     {
-        int group = _groups++;
-        if (_positions.Capacity < _groups * Slots) _positions.Grow(Math.Max(16, _groups) * Slots, group * Slots);
+        int group = Groups++;
+        if (_positions.Capacity < Groups * Slots) _positions.Grow(Math.Max(16, Groups) * Slots, group * Slots);
         _positions.AsSpan(group * Slots, Slots).Clear();
         return group;
     }
@@ -60,12 +60,12 @@ internal sealed class OrcRowIndex : IDisposable
     /// </summary>
     public void WriteTo(OrcOutStream stream, int present, int own)
     {
-        if (_statisticsCount != _groups) throw new InvalidOperationException($"The row index has {_groups} groups but statistics of {_statisticsCount}.");
+        if (_statisticsCount != Groups) throw new InvalidOperationException($"The row index has {Groups} groups but statistics of {_statisticsCount}.");
         _message.ResetWrittenCount();
         var proto = new ProtobufWriter(_message);
         Span<ulong> positions = stackalloc ulong[Slots];
         int start = 0;
-        for (int g = 0; g < _groups; g++)
+        for (int g = 0; g < Groups; g++)
         {
             int entry = proto.Begin(1);
             ReadOnlySpan<ulong> stored = MemoryMarshal.Cast<long, ulong>(_positions.AsSpan(g * Slots, Slots));
@@ -86,7 +86,7 @@ internal sealed class OrcRowIndex : IDisposable
     /// </summary>
     public void Resolve(IReadOnlyList<OrcOutStream> streams)
     {
-        Span<long> positions = _positions.AsSpan(0, _groups * Slots);
+        Span<long> positions = _positions.AsSpan(0, Groups * Slots);
         for (int i = 0; i < positions.Length; i++)
         {
             if (positions[i] < 0) positions[i] = OrcOutStream.Resolve(positions[i], streams);
@@ -96,7 +96,7 @@ internal sealed class OrcRowIndex : IDisposable
     /// <summary>Empties it for the next stripe, keeping its memory.</summary>
     public void Reset()
     {
-        _groups = _statisticsCount = 0;
+        Groups = _statisticsCount = 0;
         _statistics.ResetWrittenCount();
     }
 

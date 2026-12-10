@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using Kaminari.Sazanami.Buffers;
 
 namespace Kaminari.Seseragi.Files.Orc;
@@ -20,7 +21,6 @@ internal sealed class OrcStreamWindow : IDisposable
     private OrcStripe _stripe = null!;
     private int _column;
     private OrcStreamKind _kind;
-    private string? _what;
     private bool _inPlace; // not compressed: the stored stream is read where it lies
     private long _rawFrom; // the byte of the stream the stored bytes at hand start at
     private bool _toEnd;   // whether they reach the stream's end
@@ -39,7 +39,7 @@ internal sealed class OrcStreamWindow : IDisposable
     public void Begin(OrcStripe stripe, int column, OrcStreamKind kind, OrcSeekPosition at)
     {
         bool same = ReferenceEquals(stripe, _stripe) && column == _column && kind == _kind;
-        (_stripe, _column, _kind, _what) = (stripe, column, kind, null);
+        (_stripe, _column, _kind, What) = (stripe, column, kind, null);
         _inPlace = stripe.Codec == OrcCompression.None;
         _rawFrom = at.Chunk;
         ReadOnlySpan<byte> raw = stripe.Raw(column, kind, _rawFrom, out _toEnd);
@@ -72,7 +72,7 @@ internal sealed class OrcStreamWindow : IDisposable
         return false;
     }
 
-    private string What => _what ??= _stripe.What(_column, _kind);
+    [AllowNull] private string What { get => field ??= _stripe.What(_column, _kind); set; } // named when first needed (null: not yet)
 
     /// <summary>The stored bytes at hand (whole chunks when compressed).</summary>
     private ReadOnlySpan<byte> Raw => _stripe.Raw(_column, _kind, _rawFrom, out _)[.._rawLength];

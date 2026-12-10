@@ -873,7 +873,7 @@ public sealed class AvroReader : IAsyncDisposable, IDisposable
                 _io.EnsureCapacity(n);
             }
             // Read in chunks of at most 1 MiB beyond what is needed, so a small request does not fill a huge buffer.
-            int room = (int)Math.Min(_io.Capacity - _ioEnd, Math.Max(n - (_ioEnd - _ioStart), 1 << 20));
+            int room = Math.Min(_io.Capacity - _ioEnd, Math.Max(n - (_ioEnd - _ioStart), 1 << 20));
             int read = useAsync
                 ? await _stream.ReadAsync(_io.Memory.Slice(_ioEnd, room), ct).ConfigureAwait(false)
                 : _stream.Read(_io.Span.Slice(_ioEnd, room));

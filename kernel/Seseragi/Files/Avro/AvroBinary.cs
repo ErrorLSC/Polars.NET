@@ -12,22 +12,21 @@ public sealed class AvroFormatException(string message, Exception? inner = null)
 internal ref struct AvroSpanReader(ReadOnlySpan<byte> data)
 {
     private readonly ReadOnlySpan<byte> _data = data;
-    private int _position;
 
-    public readonly int Position => _position;
-    public readonly int Remaining => _data.Length - _position;
-    public readonly bool IsAtEnd => _position >= _data.Length;
+    public int Position { readonly get; private set; }
+    public readonly int Remaining => _data.Length - Position;
+    public readonly bool IsAtEnd => Position >= _data.Length;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long ReadLong()
     {
         // Fast path: one-byte varints are the common case for lengths, counts and branch indexes.
-        if ((uint)_position < (uint)_data.Length)
+        if ((uint)Position < (uint)_data.Length)
         {
-            byte b = _data[_position];
+            byte b = _data[Position];
             if (b < 0x80)
             {
-                _position++;
+                Position++;
                 return (long)((ulong)b >> 1) ^ -(long)(b & 1);
             }
         }
@@ -41,14 +40,14 @@ internal ref struct AvroSpanReader(ReadOnlySpan<byte> data)
     {
         // Multi-byte varints up to 8 bytes (values below 2^55 after zigzag, e.g. microsecond timestamps) decode
         // branch-free from one 8-byte load: find the terminating byte, mask it off, compact the 7-bit groups.
-        if (_data.Length - _position >= 8)
+        if (_data.Length - Position >= 8)
         {
-            ulong word = BinaryPrimitives.ReadUInt64LittleEndian(_data[_position..]);
+            ulong word = BinaryPrimitives.ReadUInt64LittleEndian(_data[Position..]);
             ulong stops = ~word & 0x8080808080808080UL;
             if (stops != 0)
             {
                 int length = (System.Numerics.BitOperations.TrailingZeroCount(stops) >> 3) + 1;
-                _position += length;
+                Position += length;
                 ulong raw = length == 8 ? word : word & ((1UL << (length * 8)) - 1);
                 ulong value = CompactSevenBitGroups(raw);
                 return (long)(value >> 1) ^ -(long)(value & 1);
@@ -72,8 +71,8 @@ internal ref struct AvroSpanReader(ReadOnlySpan<byte> data)
         ulong value = 0;
         for (int shift = 0; ; shift += 7)
         {
-            if ((uint)_position >= (uint)_data.Length) throw Truncated();
-            byte b = _data[_position++];
+            if ((uint)Position >= (uint)_data.Length) throw Truncated();
+            byte b = _data[Position++];
             // The tenth byte may only hold the 64th bit.
             if (shift == 63 && b > 1) throw new AvroFormatException("An Avro varint is longer than 10 bytes, or holds more than 64 bits.");
             value |= (ulong)(b & 0x7F) << shift;
@@ -92,8 +91,8 @@ internal ref struct AvroSpanReader(ReadOnlySpan<byte> data)
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool ReadBoolean()
     {
-        if ((uint)_position >= (uint)_data.Length) throw Truncated();
-        return _data[_position++] switch
+        if ((uint)Position >= (uint)_data.Length) throw Truncated();
+        return _data[Position++] switch
         {
             0 => false,
             1 => true,
@@ -116,8 +115,8 @@ internal ref struct AvroSpanReader(ReadOnlySpan<byte> data)
             throw length < 0
                 ? new AvroFormatException($"Negative Avro bytes length {length}.")
                 : Truncated();
-        var span = _data.Slice(_position, (int)length);
-        _position += (int)length;
+        var span = _data.Slice(Position, (int)length);
+        Position += (int)length;
         return span;
     }
 
@@ -136,8 +135,8 @@ internal ref struct AvroSpanReader(ReadOnlySpan<byte> data)
     public ReadOnlySpan<byte> ReadFixed(int size)
     {
         if ((uint)size > (uint)Remaining) throw Truncated();
-        var span = _data.Slice(_position, size);
-        _position += size;
+        var span = _data.Slice(Position, size);
+        Position += size;
         return span;
     }
 
@@ -146,7 +145,7 @@ internal ref struct AvroSpanReader(ReadOnlySpan<byte> data)
     {
         if ((ulong)bytes > (ulong)Remaining)
             throw bytes < 0 ? new AvroFormatException($"Negative Avro skip length {bytes}.") : Truncated();
-        _position += (int)bytes;
+        Position += (int)bytes;
     }
 
     public void SkipBytes() => Skip(ReadLong());

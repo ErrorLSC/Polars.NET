@@ -1,7 +1,6 @@
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
 using Kaminari.Samidare.IR;
-using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Files.Csv.Reading;
@@ -83,6 +82,9 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
     /// <summary>The files whose rows the dataset filtered after decoding them (for tests).</summary>
     internal int FilesFilteredAfter => Volatile.Read(ref _filteredAfter);
 
+    /// <summary>A file's rows were filtered after converting them (counted for <see cref="FilesFilteredAfter"/>).</summary>
+    private void FilteredAfter() => Interlocked.Increment(ref _filteredAfter);
+
     private int _guessing;
 
     /// <summary>
@@ -90,6 +92,9 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
     /// its own: the consumer decodes such a unit again when the file's format, learned in order, is another).
     /// </summary>
     internal int UnitsGuessing => Volatile.Read(ref _guessing);
+
+    /// <summary>A unit guessed its types (counted for <see cref="UnitsGuessing"/>).</summary>
+    private void Guessing() => Interlocked.Increment(ref _guessing);
 
     /// <summary>The most requests to the store at once in the last read (0 when not bounded; for tests).</summary>
     internal int PeakRequests { get; private set; }
@@ -258,7 +263,6 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
     /// </summary>
     private sealed class Output(FileSlot? slot, int file, CsvUnit? unit, TextUnitBytes? bytes, int index) : IDisposable
     {
-        private CsvUnit? _unit = unit;
         private bool _raw;
 
         public int File => file;
@@ -267,7 +271,7 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
 
         public int Index => index;
 
-        public CsvUnit? Unit => _unit;
+        public CsvUnit? Unit { get; private set; } = unit;
 
         /// <summary>The unit's bytes (null for a file with no unit).</summary>
         public TextUnitBytes? Bytes => bytes;
@@ -278,10 +282,10 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
         /// </summary>
         public bool Redo(CsvUnit checkedUnit, bool redone)
         {
-            if (redone && !ReferenceEquals(checkedUnit, _unit))
+            if (redone && !ReferenceEquals(checkedUnit, Unit))
             {
-                _unit?.Dispose();
-                _unit = checkedUnit;
+                Unit?.Dispose();
+                Unit = checkedUnit;
                 _raw = true;
             }
             return _raw;
@@ -289,7 +293,7 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
 
         public void Dispose()
         {
-            _unit?.Dispose();
+            Unit?.Dispose();
             if (bytes is not null)
             {
                 bytes.Dispose();
@@ -463,7 +467,7 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
                 }
                 if (!state.CountOnly)
                 {
-                    if (state.After) Interlocked.Increment(ref owner._filteredAfter);
+                    if (state.After) owner.FilteredAfter();
                     state.Converted = owner._shape.Conversions(reader.Schema, state.After, file.Path, index);
                 }
                 return new FileSlot(owner, index, source, reader, state, gate);
@@ -506,7 +510,7 @@ public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
             try
             {
                 decoded = slot.Reader.Decode(bytes, unit, long.MaxValue);
-                if (decoded.Guesses?.Any(static g => g.Group is not null || g.Unsure) == true) Interlocked.Increment(ref owner._guessing);
+                if (decoded.Guesses?.Any(static g => g.Group is not null || g.Unsure) == true) owner.Guessing();
                 FileState state = slot.State;
                 if (decoded.Error is null && !state.CountOnly)
                 {

@@ -224,7 +224,7 @@ internal sealed class OrcStripePruning
                 {
                     IsAdjustedToUtc = !string.IsNullOrEmpty(ts.Timezone),
                     Unit = unit,
-                    UnitMember = (short)(unit switch { ParquetTimeUnit.Millis => 1, ParquetTimeUnit.Micros => 2, _ => 3 }),
+                    UnitMember = unit switch { ParquetTimeUnit.Millis => 1, ParquetTimeUnit.Micros => 2, _ => 3 },
                 }),
             _ => null, // decimals, booleans, CHAR, binaries, and decodings into other types: no bounds taken
         };

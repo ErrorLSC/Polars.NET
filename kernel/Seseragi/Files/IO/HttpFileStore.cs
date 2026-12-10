@@ -146,7 +146,7 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
         return await _sender.SendAsync(() => Request(path, $"bytes={size - TailRequest}-{size - 1}", null), async (response, _, ct) =>
         {
             if (response.StatusCode == HttpStatusCode.NotFound) throw new FileNotFoundException($"'{path}' no longer exists.", path);
-            if (response.StatusCode == HttpStatusCode.OK) return (IRandomAccess)new MemoryRandomAccess(await Whole(response, path, async: true, ct).ConfigureAwait(false));
+            if (response.StatusCode == HttpStatusCode.OK) return new MemoryRandomAccess(await Whole(response, path, async: true, ct).ConfigureAwait(false));
             Check(response, path);
             return await Tail(response, path, ct).ConfigureAwait(false);
         }, cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -172,7 +172,7 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
         if (range.From is not { } from || range.To is not { } to || to < from || to >= size)
             throw new HttpAnswerException($"{path}: the server answered an impossible range ({range}).");
         byte[] held = new byte[(int)(to - from + 1)];
-        await ReadExactlyAsync(response, held, path, async: true, ct).ConfigureAwait(false);
+        await ReadExactlyAsync(response, held, async: true, ct).ConfigureAwait(false);
         return new HttpSource(this, path, size, etag, lastModified, new HeldBytes(from, held));
     }
 
@@ -224,12 +224,12 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
         if (length > _options.WholeFileLimit)
             throw new HttpAnswerException($"{path}: the server ignores ranged requests, and the file ({length} bytes) is larger than HttpFileStoreOptions.WholeFileLimit ({_options.WholeFileLimit}).");
         byte[] whole = new byte[length];
-        await ReadExactlyAsync(response, whole, path, async, ct).ConfigureAwait(false);
+        await ReadExactlyAsync(response, whole, async, ct).ConfigureAwait(false);
         return whole;
     }
 
     /// <summary>Reads the answer's body into <paramref name="destination"/> (blocking, without <paramref name="async"/>: on this thread).</summary>
-    private static async ValueTask ReadExactlyAsync(HttpResponseMessage response, Memory<byte> destination, string path, bool async, CancellationToken ct)
+    private static async ValueTask ReadExactlyAsync(HttpResponseMessage response, Memory<byte> destination, bool async, CancellationToken ct)
     {
         if (!async)
         {
@@ -313,7 +313,7 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
             if (response.Content.Headers.ContentRange is not { From: { } from } || from != offset)
                 throw new HttpAnswerException($"{url}: the server answered another range than bytes {offset}-.");
             if (ETag is null && LastModified is null) (ETag, LastModified) = Validators(response);
-            await ReadExactlyAsync(response, destination, url, async, ct).ConfigureAwait(false);
+            await ReadExactlyAsync(response, destination, async, ct).ConfigureAwait(false);
             return destination.Length;
         }
     }

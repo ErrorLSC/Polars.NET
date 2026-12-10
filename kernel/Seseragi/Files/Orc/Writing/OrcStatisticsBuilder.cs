@@ -52,14 +52,13 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
     /// <summary>The bytes the column's streams take in the file.</summary>
     public ulong BytesOnDisk { get; private set; }
 
-    // Integers, dates (days), collections (children: minimum, maximum, total in _sum).
-    private long _min, _max, _sum;
+    // Integers, dates (days), collections (children: minimum, maximum, total in Sum).
+    private long _min, _max;
     private bool _sumOverflowed;
     // Doubles: _hasRange once a value came. And as Iceberg's writers gather them (not stored in the file): NaN values
     // counted, the others' range in Java's total order (-0.0 below 0.0).
     private double _dmin, _dmax, _dsum, _fmin, _fmax;
     private bool _hasRange, _hasNumbers;
-    private ulong _nanCount;
     // Strings: whether a value came, the bounds' bytes (native, rewritten where they change), whether each is a cut bound.
     private NativeBufferWriter? _smin, _smax;
     private bool _hasStrings, _lowerCut, _upperCut;
@@ -91,7 +90,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
         int i = 0;
         if (Values == 0)
         {
-            (_min, _max, _sum) = (min, max, values[0]);
+            (_min, _max, Sum) = (min, max, values[0]);
             i = 1;
         }
         else
@@ -101,7 +100,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
         }
         Values += (ulong)values.Length;
         if (_sumOverflowed) return;
-        long total = _sum;
+        long total = Sum;
         for (; i < values.Length; i++)
         {
             long value = values[i], sum = unchecked(total + value);
@@ -113,29 +112,29 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
             }
             total = sum;
         }
-        _sum = total;
+        Sum = total;
     }
 
     public void Add(long value)
     {
         if (Values++ == 0)
         {
-            _min = _max = _sum = value;
+            _min = _max = Sum = value;
             return;
         }
         if (value < _min) _min = value;
         else if (value > _max) _max = value;
         if (!_sumOverflowed)
         {
-            long sum = unchecked(_sum + value);
+            long sum = unchecked(Sum + value);
             // Overflow: both addends of one sign, the sum of the other.
-            if (((_sum ^ sum) & (value ^ sum)) < 0) _sumOverflowed = true;
-            else _sum = sum;
+            if (((Sum ^ sum) & (value ^ sum)) < 0) _sumOverflowed = true;
+            else Sum = sum;
         }
     }
 
     /// <summary>The NaN values of a float or double column (not stored in the file).</summary>
-    public ulong NanCount => _nanCount;
+    public ulong NanCount { get; private set; }
 
     /// <summary>The range of a float or double column's values other than NaN, -0.0 below 0.0 (not stored in the file); null without one.</summary>
     public (double Min, double Max)? NumberRange => _hasNumbers ? (_fmin, _fmax) : null;
@@ -144,7 +143,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
     {
         Values++;
         _dsum += value;
-        if (double.IsNaN(value)) _nanCount++;
+        if (double.IsNaN(value)) NanCount++;
         else if (!_hasNumbers) (_fmin, _fmax, _hasNumbers) = (value, value, true);
         else
         {
@@ -167,7 +166,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
     public void Add(bool value)
     {
         Values++;
-        if (value) _sum++;
+        if (value) Sum++;
     }
 
     /// <summary>A string value (its UTF-8 bytes): the bounds as ORC Java's StringStatisticsImpl keeps them.</summary>
@@ -181,11 +180,11 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
     public void AddStrings(int count, long bytes)
     {
         Values += (ulong)count;
-        _sum += bytes;
+        Sum += bytes;
     }
 
-    /// <summary>The bytes of the string values (their summed lengths).</summary>
-    public long StringBytes => _sum;
+    /// <summary>The total: of integers and dates their sum, of strings their bytes (summed lengths), of collections their children.</summary>
+    public long Sum { get; private set; }
 
     /// <summary>
     /// A string value's bytes against the bounds, as ORC Java's StringStatisticsImpl takes them: a bound cut past 1024
@@ -240,7 +239,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
     public void AddBinary(int length)
     {
         Values++;
-        _sum += length;
+        Sum += length;
     }
 
     /// <summary>A decimal's unscaled value at the column's scale <paramref name="scale"/>.</summary>
@@ -327,10 +326,10 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
     /// <summary>A list or map of <paramref name="children"/> entries.</summary>
     public void AddCollection(long children)
     {
-        if (Values++ == 0) (_min, _max, _sum) = (children, children, 0);
+        if (Values++ == 0) (_min, _max, Sum) = (children, children, 0);
         _min = Math.Min(_min, children);
         _max = Math.Max(_max, children);
-        _sum += children;
+        Sum += children;
     }
 
     public void Dispose()
@@ -351,7 +350,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
         {
             case OrcStatisticsKind.Integer:
             case OrcStatisticsKind.Date:
-                if (first) (_min, _max, _sum, _sumOverflowed) = (other._min, other._max, other._sum, other._sumOverflowed);
+                if (first) (_min, _max, Sum, _sumOverflowed) = (other._min, other._max, other.Sum, other._sumOverflowed);
                 else
                 {
                     _min = Math.Min(_min, other._min);
@@ -359,15 +358,15 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
                     if (_sumOverflowed || other._sumOverflowed) _sumOverflowed = true;
                     else
                     {
-                        long sum = unchecked(_sum + other._sum);
-                        if (((_sum ^ sum) & (other._sum ^ sum)) < 0) _sumOverflowed = true;
-                        else _sum = sum;
+                        long sum = unchecked(Sum + other.Sum);
+                        if (((Sum ^ sum) & (other.Sum ^ sum)) < 0) _sumOverflowed = true;
+                        else Sum = sum;
                     }
                 }
                 break;
             case OrcStatisticsKind.Double:
                 _dsum += other._dsum;
-                _nanCount += other._nanCount;
+                NanCount += other.NanCount;
                 if (other._hasNumbers)
                 {
                     if (!_hasNumbers) (_fmin, _fmax, _hasNumbers) = (other._fmin, other._fmax, true);
@@ -402,11 +401,11 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
                     }
                     _hasStrings = true;
                 }
-                _sum += other._sum;
+                Sum += other.Sum;
                 break;
             case OrcStatisticsKind.Binary:
             case OrcStatisticsKind.Boolean:
-                _sum += other._sum;
+                Sum += other.Sum;
                 break;
             case OrcStatisticsKind.Decimal:
                 _scale = other._scale;
@@ -447,7 +446,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
                     _min = Math.Min(_min, other._min);
                     _max = Math.Max(_max, other._max);
                 }
-                _sum += other._sum;
+                Sum += other.Sum;
                 break;
         }
         Values = values;
@@ -459,10 +458,10 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
         Values = 0;
         HasNull = false;
         BytesOnDisk = 0;
-        _min = _max = _sum = 0;
+        _min = _max = Sum = 0;
         _sumOverflowed = _hasRange = _hasNumbers = _hasStrings = _lowerCut = _upperCut = false;
         _dmin = _dmax = _dsum = _fmin = _fmax = 0;
-        _nanCount = 0;
+        NanCount = 0;
         _decMin = _decMax = _decSum = 0;
         _bigSum = null;
         _bigScale = 0;
@@ -485,7 +484,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
                         writer.SInt64(1, _min);
                         writer.SInt64(2, _max);
                     }
-                    if (!_sumOverflowed) writer.SInt64(3, _sum);
+                    if (!_sumOverflowed) writer.SInt64(3, Sum);
                     writer.End(s);
                     break;
                 }
@@ -508,7 +507,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
                     {
                         if (!_lowerCut) writer.Bytes(1, StringMin);
                         if (!_upperCut) writer.Bytes(2, StringMax);
-                        writer.SInt64(3, _sum);
+                        writer.SInt64(3, Sum);
                         if (_lowerCut) writer.Bytes(4, StringMin);
                         if (_upperCut) writer.Bytes(5, StringMax);
                     }
@@ -518,7 +517,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
             case OrcStatisticsKind.Boolean:
                 {
                     int s = writer.Begin(5);
-                    writer.Packed(1, [(ulong)_sum]);
+                    writer.Packed(1, [(ulong)Sum]);
                     writer.End(s);
                     break;
                 }
@@ -548,7 +547,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
             case OrcStatisticsKind.Binary:
                 {
                     int s = writer.Begin(8);
-                    writer.SInt64(1, _sum);
+                    writer.SInt64(1, Sum);
                     writer.End(s);
                     break;
                 }
@@ -573,7 +572,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
             int s = writer.Begin(12);
             writer.Varint(1, (ulong)_min);
             writer.Varint(2, (ulong)_max);
-            writer.Varint(3, (ulong)_sum);
+            writer.Varint(3, (ulong)Sum);
             writer.End(s);
         }
         writer.End(message);
@@ -585,7 +584,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
         bool any = Values > 0;
         var statistics = new OrcColumnStatistics { Values = Values, HasNull = HasNull };
         // (sums as written: an integer's unless it overflowed, a double's always)
-        if (Kind == OrcStatisticsKind.Integer && !_sumOverflowed) statistics = statistics with { IntSum = _sum };
+        if (Kind == OrcStatisticsKind.Integer && !_sumOverflowed) statistics = statistics with { IntSum = Sum };
         if (Kind == OrcStatisticsKind.Double) statistics = statistics with { DoubleSum = _dsum };
         return Kind switch
         {
@@ -598,7 +597,7 @@ internal sealed class OrcStatisticsBuilder(OrcStatisticsKind kind) : IDisposable
                 StringLower = _lowerCut ? StringMin.ToArray() : null,
                 StringUpper = _upperCut ? StringMax.ToArray() : null,
             },
-            OrcStatisticsKind.Boolean => statistics with { Buckets = [(ulong)_sum] },
+            OrcStatisticsKind.Boolean => statistics with { Buckets = [(ulong)Sum] },
             OrcStatisticsKind.Decimal when any => statistics with { DecimalMin = DecimalText.Format(_decMin, _scale, strip: true), DecimalMax = DecimalText.Format(_decMax, _scale, strip: true) },
             OrcStatisticsKind.Date when any => statistics with { DateMin = (int)_min, DateMax = (int)_max },
             OrcStatisticsKind.Timestamp when any => statistics with

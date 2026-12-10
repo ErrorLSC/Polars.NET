@@ -12,13 +12,12 @@ namespace Kaminari.Seseragi.Files.IO;
 /// </summary>
 internal sealed class RowFilter
 {
-    private readonly FilterProgram? _program;
     private readonly (int Column, string[] Fields)[] _arguments;
     private readonly int[] _output;
 
     private RowFilter(FilterProgram? program, (int, string[])[] arguments, int[] output, Schema decoded, Schema selected)
     {
-        _program = program;
+        Program = program;
         _arguments = arguments;
         _output = output;
         Decoded = decoded;
@@ -32,7 +31,7 @@ internal sealed class RowFilter
     public Schema Selected { get; }
 
     /// <summary>The program (null when no conjunct of the filter is evaluated here: every row is kept).</summary>
-    public FilterProgram? Program => _program;
+    public FilterProgram? Program { get; }
 
     /// <summary>Per column the program reads (in its order), that column's index in <see cref="Decoded"/>.</summary>
     public int[] Arguments => [.. _arguments.Select(a => a.Column)];
@@ -77,13 +76,13 @@ internal sealed class RowFilter
         int length = batch.Length;
         ulong[]? mask = null;
         int count = length;
-        if (_program is not null && length > 0)
+        if (Program is not null && length > 0)
         {
             mask = new ulong[Masks.Words(length)];
             try
             {
                 IArrowArray[] arguments = [.. _arguments.Select(a => Argument(batch.Column(a.Column), a.Fields))];
-                count = _program.Evaluate(arguments, length, mask);
+                count = Program.Evaluate(arguments, length, mask);
             }
             catch
             {
@@ -109,13 +108,13 @@ internal sealed class RowFilter
     public RecordBatch? Apply(RecordBatch batch, ulong[] rows, int count)
     {
         int length = batch.Length;
-        if (count > 0 && _program is not null)
+        if (count > 0 && Program is not null)
         {
             var mask = new ulong[Masks.Words(length)];
             try
             {
                 IArrowArray[] arguments = [.. _arguments.Select(a => Argument(batch.Column(a.Column), a.Fields))];
-                _program.Evaluate(arguments, length, mask);
+                Program.Evaluate(arguments, length, mask);
             }
             catch
             {

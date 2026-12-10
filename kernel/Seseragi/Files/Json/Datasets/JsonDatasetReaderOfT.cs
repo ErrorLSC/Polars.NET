@@ -19,7 +19,6 @@ namespace Kaminari.Seseragi.Files.Json;
 /// </remarks>
 public sealed class JsonDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
-    private readonly JsonDatasetReader _reader;
     private readonly TypedRows<T> _rows;
 
     internal JsonDatasetReader(JsonDataset dataset, Expression<Func<T, bool>>? where, JsonReadOptions? options)
@@ -35,19 +34,19 @@ public sealed class JsonDatasetReader<[DynamicallyAccessedMembers(DynamicallyAcc
         IReadOnlyList<string>? columns = path is not null && plan.Columns is { } named && named.Contains(path) ? [.. named.Where(c => c != path)] : plan.Columns;
         options = options with { Columns = columns, MaxRows = plan.MaxRows, KeysIgnoreCase = true };
         if (plan.FilterRows) options = options with { Filter = plan.Filter, FilterRows = true };
-        _reader = dataset.OpenReader(options);
-        FiltersExactly = plan.Exact ?? _reader.FiltersExactly;
-        _rows = new TypedRows<T>(_reader.ReadBatches, _reader.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.MaxDegreeOfParallelism);
+        Inner = dataset.OpenReader(options);
+        FiltersExactly = plan.Exact ?? Inner.FiltersExactly;
+        _rows = new TypedRows<T>(Inner.ReadBatches, Inner.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.MaxDegreeOfParallelism);
     }
 
     /// <inheritdoc cref="JsonReader{T}.FiltersExactly"/>
     public bool FiltersExactly { get; }
 
     /// <summary>The batches' schema: the columns read for the members of <typeparamref name="T"/>.</summary>
-    public Apache.Arrow.Schema Schema => _reader.Schema;
+    public Apache.Arrow.Schema Schema => Inner.Schema;
 
     /// <summary>The reader of the batches (tests).</summary>
-    internal JsonDatasetReader Inner => _reader;
+    internal JsonDatasetReader Inner { get; }
 
     /// <inheritdoc cref="JsonReader{T}.ReadRows"/>
     public IEnumerable<T> ReadRows() => _rows.ReadRows();
@@ -62,8 +61,8 @@ public sealed class JsonDatasetReader<[DynamicallyAccessedMembers(DynamicallyAcc
     internal Task<List<T>> ReadListAsync(CancellationToken cancellationToken) => _rows.ReadListAsync(cancellationToken);
 
     /// <summary>Disposes the reader.</summary>
-    public void Dispose() => _reader.Dispose();
+    public void Dispose() => Inner.Dispose();
 
     /// <inheritdoc cref="Dispose"/>
-    public ValueTask DisposeAsync() => _reader.DisposeAsync();
+    public ValueTask DisposeAsync() => Inner.DisposeAsync();
 }

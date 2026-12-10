@@ -704,7 +704,6 @@ internal sealed class StructColumn : JsonColumn
 {
     private const int LinearFields = 12;
 
-    private readonly NativeStructBuilder _b;
     private readonly byte[][] _names;
     private readonly JsonColumn[] _children;
     private readonly bool[] _seen;
@@ -725,7 +724,7 @@ internal sealed class StructColumn : JsonColumn
     public StructColumn(StructType type, NativeStructBuilder builder, string path, JsonColumnContext context, JsonNames? passedOver = null)
         : base(builder, path, context)
     {
-        _b = builder;
+        Builder = builder;
         _passedOver = passedOver;
         _names = [.. type.Fields.Select(f => Encoding.UTF8.GetBytes(f.Name))];
         _children = [.. type.Fields.Select((f, i) => For(f, builder.Children[i], path.Length == 0 ? f.Name : path + "." + f.Name, context))];
@@ -744,12 +743,12 @@ internal sealed class StructColumn : JsonColumn
         }
     }
 
-    public new NativeStructBuilder Builder => _b;
+    public new NativeStructBuilder Builder { get; }
 
     public override void Read(ref JsonTokenReader reader)
     {
         if (reader.TokenType == JsonTokenType.StartObject) ReadObject(ref reader);
-        else if (reader.TokenType == JsonTokenType.Null) _b.AppendNull();
+        else if (reader.TokenType == JsonTokenType.Null) Builder.AppendNull();
         else Mismatch(ref reader, "a struct (an object)");
     }
 
@@ -777,7 +776,7 @@ internal sealed class StructColumn : JsonColumn
         if (found < _children.Length)
             for (int i = 0; i < _children.Length; i++)
                 if (!seen[i]) _children[i].Missing();
-        _b.EndStruct();
+        Builder.EndStruct();
     }
 
     // A field the inferred type lacks: an error, unless it is a column left out of the read.
@@ -834,7 +833,7 @@ internal sealed class StructColumn : JsonColumn
 
     public override void Reserve(long rows, long dataBytes)
     {
-        _b.Reserve(rows);
+        Builder.Reserve(rows);
         long each = dataBytes / Math.Max(1, _children.Length);
         foreach (JsonColumn child in _children) child.Reserve(rows, each);
     }

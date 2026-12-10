@@ -610,7 +610,7 @@ public sealed class OrcReader : IDisposable
     {
         get
         {
-            if (_decodedShare >= 0) return _decodedShare;
+            if (field >= 0) return field;
             OrcColumnStatistics[] statistics = _file.FileStatistics;
             ulong all = 0, decoded = 0;
             for (int c = 0; c < statistics.Length; c++)
@@ -619,11 +619,9 @@ public sealed class OrcReader : IDisposable
                 all += bytes;
                 if (c < _needed.Length && _needed[c]) decoded += bytes;
             }
-            return _decodedShare = all == 0 ? 1 : (double)decoded / all;
+            return field = all == 0 ? 1 : (double)decoded / all;
         }
-    }
-
-    private double _decodedShare = -1; // DecodedShare once known
+    } = -1; // known once at least 0
 
     /// <summary>
     /// Whether stripe <paramref name="index"/> (the groups of the rows it selects, <see cref="OrcReadOptions.Rows"/>) is of

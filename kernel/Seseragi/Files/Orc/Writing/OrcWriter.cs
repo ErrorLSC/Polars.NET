@@ -58,7 +58,7 @@ internal sealed class OrcWriter : IDisposable
     private readonly int _threads; // the threads the top-level columns are written on (1: one after another)
     private readonly OrcChunkPipeline? _pipeline; // where their chunks are compressed (null: where they are cut)
     private readonly List<OrcStreamOut>[]? _fieldStreams, _fieldIndexes; // each top-level column's streams of a stripe, side by side
-    private long _written, _rows, _stripeRows;
+    private long _stripeRows;
     private int _groupRows;
     private bool _done, _groupOpen;
 
@@ -92,7 +92,7 @@ internal sealed class OrcWriter : IDisposable
     public static OrcWriter Create(Stream stream, Schema schema, OrcWriteOptions? options = null) => new(stream, schema, options ?? new OrcWriteOptions());
 
     /// <summary>The bytes written to the stream.</summary>
-    public long BytesWritten => _written;
+    public long BytesWritten { get; private set; }
 
     /// <summary>The bytes the stripe being gathered will take, about (a bound: chunks being gathered counted as they are; those being compressed waited for).</summary>
     public long PendingBytes
@@ -108,7 +108,7 @@ internal sealed class OrcWriter : IDisposable
     public long HeldBytes => _root.HeldBytes + _compressed.HeldBytes + _compressor.HeldBytes + _stripeStatistics.Capacity + _message.Capacity;
 
     /// <summary>The rows written.</summary>
-    public long Rows => _rows;
+    public long Rows { get; private set; }
 
     /// <summary>The segments of rows whose columns were written side by side (for tests).</summary>
     internal int SegmentsSideBySide { get; private set; }
@@ -139,7 +139,7 @@ internal sealed class OrcWriter : IDisposable
                 _root.WriteRoot(batch, start, count);
                 if (groupEnds) _root.EndGroup();
             }
-            _rows += count;
+            Rows += count;
             _stripeRows += count;
             _groupRows += count;
             if (groupEnds) GroupEnded();
@@ -160,7 +160,7 @@ internal sealed class OrcWriter : IDisposable
         indexes.Clear();
         if (_threads > 1) FinishStripeSideBySide(streams, indexes);
         else _root.FinishStripe(streams, indexes);
-        long offset = _written, index = 0, data = 0;
+        long offset = BytesWritten, index = 0, data = 0;
         foreach (OrcStreamOut s in indexes)
         {
             Put(s.Stream.Bytes);
@@ -210,7 +210,7 @@ internal sealed class OrcWriter : IDisposable
         ObjectDisposedException.ThrowIf(_done, this);
         FlushStripe();
         Header();
-        long content = _written;
+        long content = BytesWritten;
         long metadata = PutCompressed(_stripeStatistics.WrittenSpan);
         _message.ResetWrittenCount();
         var proto = new ProtobufWriter(_message);
@@ -234,7 +234,7 @@ internal sealed class OrcWriter : IDisposable
             proto.Bytes(2, item.Value);
             proto.End(entry);
         }
-        proto.Varint(6, (ulong)_rows);
+        proto.Varint(6, (ulong)Rows);
         foreach (OrcColumnWriter column in _columns) column.File.Write(proto, 7);
         proto.Varint(8, (ulong)_options.RowIndexStride);
         proto.Varint(9, WriterId);
@@ -254,8 +254,8 @@ internal sealed class OrcWriter : IDisposable
         Put(_message.WrittenSpan);
         Put([(byte)postscript]);
         _stream.Flush();
-        var result = new OrcWriteResult(_rows, [.. _stripes], [.. _columns.Select(static c => c.File.ToStatistics())],
-            [.. _columns.Select(static c => c.File.BytesOnDisk)], _written,
+        var result = new OrcWriteResult(Rows, [.. _stripes], [.. _columns.Select(static c => c.File.ToStatistics())],
+            [.. _columns.Select(static c => c.File.BytesOnDisk)], BytesWritten,
             [.. _columns.Select(static c => c.File.NanCount)], [.. _columns.Select(static c => c.File.NumberRange)], _schema.Nodes);
         Release();
         if (!_options.LeaveOpen) _stream.Dispose();
@@ -366,13 +366,13 @@ internal sealed class OrcWriter : IDisposable
 
     private void Header()
     {
-        if (_written == 0) Put("ORC"u8);
+        if (BytesWritten == 0) Put("ORC"u8);
     }
 
     private void Put(ReadOnlySpan<byte> bytes)
     {
         _stream.Write(bytes);
-        _written += bytes.Length;
+        BytesWritten += bytes.Length;
     }
 
     // A metadata message through the codec; returns the bytes it took.

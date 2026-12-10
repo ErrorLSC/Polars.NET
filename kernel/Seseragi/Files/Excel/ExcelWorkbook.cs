@@ -18,19 +18,18 @@ namespace Kaminari.Seseragi.Files.Excel;
 /// </summary>
 public sealed class ExcelWorkbook : IDisposable, IAsyncDisposable
 {
-    private readonly WorkbookSource _source;
     private bool _disposed;
 
-    private ExcelWorkbook(WorkbookSource source) => _source = source;
+    private ExcelWorkbook(WorkbookSource source) => Source = source;
 
     /// <summary>The format-specific workbook (for tests that look at raw cells).</summary>
-    internal WorkbookSource Source => _source;
+    internal WorkbookSource Source { get; }
 
     /// <summary>The container format.</summary>
-    public ExcelFormat Format => _source.Format;
+    public ExcelFormat Format => Source.Format;
 
     /// <summary>Whether dates count from 1904-01-01 (the Mac date system) instead of 1900-01-01.</summary>
-    public bool Date1904 => _source.Date1904;
+    public bool Date1904 => Source.Date1904;
 
     /// <summary>
     /// The sheets in tab order, hidden ones and chart sheets included (see <see cref="ExcelSheetInfo.Kind"/>). In an
@@ -38,10 +37,10 @@ public sealed class ExcelWorkbook : IDisposable, IAsyncDisposable
     /// document (reading a sheet does not need it) and can raise <see cref="ExcelFormatException"/> for a malformed
     /// document.
     /// </summary>
-    public IReadOnlyList<ExcelSheetInfo> Sheets => _source.Sheets;
+    public IReadOnlyList<ExcelSheetInfo> Sheets => Source.Sheets;
 
     /// <summary>The tables defined on the worksheets (read on first access).</summary>
-    public IReadOnlyList<ExcelTableInfo> Tables => _source.Tables;
+    public IReadOnlyList<ExcelTableInfo> Tables => Source.Tables;
 
     /// <summary>Opens a workbook file.</summary>
     public static ExcelWorkbook Open(string path) =>
@@ -184,7 +183,7 @@ public sealed class ExcelWorkbook : IDisposable, IAsyncDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         options.Validate();
         if (options.TableName is null
-            && await _source.TryOpenSheetDirectAsync(options.SheetName, options.SheetIndex, useAsync, ct).ConfigureAwait(false) is { } direct)
+            && await Source.TryOpenSheetDirectAsync(options.SheetName, options.SheetIndex, useAsync, ct).ConfigureAwait(false) is { } direct)
             return (await SheetReader.OpenAsync(direct.Source, options, direct.Sheet.Name, Date1904, null, useAsync, ct).ConfigureAwait(false), direct.Sheet);
         int index;
         ReadRange? range = null;
@@ -212,7 +211,7 @@ public sealed class ExcelWorkbook : IDisposable, IAsyncDisposable
             throw new ArgumentException(Sheets[index].Kind == ExcelSheetKind.Chartsheet
                 ? $"Sheet '{Sheets[index].Name}' (index {index}) is a chart sheet: it holds a chart, no cells to read."
                 : $"Sheet '{Sheets[index].Name}' (index {index}) is not a worksheet (a dialog or macro sheet): it holds no cells to read.", nameof(options));
-        var source = await _source.OpenSheetAsync(index, useAsync, ct).ConfigureAwait(false);
+        var source = await Source.OpenSheetAsync(index, useAsync, ct).ConfigureAwait(false);
         return (await SheetReader.OpenAsync(source, options, Sheets[index].Name, Date1904, range, useAsync, ct).ConfigureAwait(false), Sheets[index]);
     }
 
@@ -221,7 +220,7 @@ public sealed class ExcelWorkbook : IDisposable, IAsyncDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _source.Dispose();
+        Source.Dispose();
     }
 
     /// <inheritdoc />

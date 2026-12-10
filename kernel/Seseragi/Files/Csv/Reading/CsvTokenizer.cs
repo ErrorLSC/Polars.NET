@@ -68,7 +68,7 @@ internal sealed class CsvTokenizer
 
     private readonly SearchValues<byte> _stops, _recordStops;
     private readonly byte _separator, _quote;
-    private readonly bool _quoting, _truncate;
+    private readonly bool _quoting;
     private readonly int _lineEnd; // -1: LF, CR or CRLF
     private readonly byte[]? _comment;
 
@@ -79,7 +79,7 @@ internal sealed class CsvTokenizer
         _quote = quote ?? 0;
         _lineEnd = lineEnd ?? -1;
         _comment = comment is { Length: > 0 } ? comment : null;
-        _truncate = truncate;
+        Truncates = truncate;
         _recordStops = (quote, lineEnd) switch
         {
             ({ } q, null) => SearchValues.Create([q, (byte)'\n', (byte)'\r']),
@@ -273,7 +273,7 @@ internal sealed class CsvTokenizer
         failedColumn = -1;
         // Well-formed records by masks; the rest (the input's last bytes, a record that fails, comments, truncation) one
         // field at a time, from the record the masks stopped at.
-        int r = _comment is null && !_truncate && Vector128.IsHardwareAccelerated ? Masked(b, ref pos, columns, slots, table, starts, capacity) : 0;
+        int r = _comment is null && !Truncates && Vector128.IsHardwareAccelerated ? Masked(b, ref pos, columns, slots, table, starts, capacity) : 0;
         for (; r < capacity && pos < b.Length; r++)
         {
             if (_comment is not null)
@@ -303,7 +303,7 @@ internal sealed class CsvTokenizer
                 }
                 if (column >= columns)
                 {
-                    if (_truncate)
+                    if (Truncates)
                     {
                         // The extra fields are tokenized (a malformed one fails the record) and dropped.
                         while (end == FieldEnd.Separator && pos < b.Length)
@@ -334,7 +334,7 @@ internal sealed class CsvTokenizer
                     // A separator last: an empty field ends the record.
                     if (column >= columns)
                     {
-                        if (_truncate) break;
+                        if (Truncates) break;
                         error = FieldEnd.TooManyFields;
                         failedColumn = column;
                         pos = recordStart;
@@ -500,7 +500,7 @@ internal sealed class CsvTokenizer
     }
 
     /// <summary>Whether records with more fields than columns drop the extra ones.</summary>
-    public bool Truncates => _truncate;
+    public bool Truncates { get; }
 
     /// <summary>The line ends in <paramref name="b"/> (inside quotes too): LF, CR not before LF, or the chosen byte.</summary>
     public long CountLines(ReadOnlySpan<byte> b)

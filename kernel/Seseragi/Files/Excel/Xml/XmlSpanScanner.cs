@@ -20,7 +20,6 @@ internal enum XmlToken : byte
 internal ref struct XmlSpanScanner(ReadOnlySpan<byte> input)
 {
     private readonly ReadOnlySpan<byte> _input = input;
-    private int _pos;
     private int _nameStart, _nameLength, _attrStart, _attrLength, _textStart, _textLength;
 
     /// <summary>The current token.</summary>
@@ -33,7 +32,7 @@ internal ref struct XmlSpanScanner(ReadOnlySpan<byte> input)
     public bool IsCData { get; private set; }
 
     /// <summary>The position after the current token.</summary>
-    public readonly int Position => _pos;
+    public int Position { readonly get; private set; }
 
     /// <summary>The position where the current token starts (its <c>&lt;</c>, or its first text byte).</summary>
     public int TokenStart { readonly get; private set; }
@@ -56,62 +55,62 @@ internal ref struct XmlSpanScanner(ReadOnlySpan<byte> input)
         var s = _input;
         while (true)
         {
-            if (_pos >= s.Length)
+            if (Position >= s.Length)
             {
                 Token = XmlToken.EndOfInput;
                 return false;
             }
-            TokenStart = _pos;
-            if (s[_pos] != (byte)'<')
+            TokenStart = Position;
+            if (s[Position] != (byte)'<')
             {
-                int end = IndexOfOrEnd(s, _pos, (byte)'<');
-                _textStart = _pos;
-                _textLength = end - _pos;
+                int end = IndexOfOrEnd(s, Position, (byte)'<');
+                _textStart = Position;
+                _textLength = end - Position;
                 IsCData = false;
-                _pos = end;
+                Position = end;
                 Token = XmlToken.Text;
                 return true;
             }
-            if (_pos + 1 >= s.Length) throw Malformed("an unterminated tag");
-            byte next = s[_pos + 1];
+            if (Position + 1 >= s.Length) throw Malformed("an unterminated tag");
+            byte next = s[Position + 1];
             switch (next)
             {
                 case (byte)'/':
                 {
-                    int gt = IndexOfOrEnd(s, _pos + 2, (byte)'>');
+                    int gt = IndexOfOrEnd(s, Position + 2, (byte)'>');
                     if (gt >= s.Length) throw Malformed("an unterminated end tag");
                     int nameEnd = gt;
-                    while (nameEnd > _pos + 2 && IsSpace(s[nameEnd - 1])) nameEnd--;
-                    SetName(_pos + 2, nameEnd - _pos - 2);
-                    _pos = gt + 1;
+                    while (nameEnd > Position + 2 && IsSpace(s[nameEnd - 1])) nameEnd--;
+                    SetName(Position + 2, nameEnd - Position - 2);
+                    Position = gt + 1;
                     Token = XmlToken.EndElement;
                     return true;
                 }
                 case (byte)'?':
                 {
-                    int end = s[_pos..].IndexOf("?>"u8);
+                    int end = s[Position..].IndexOf("?>"u8);
                     if (end < 0) throw Malformed("an unterminated processing instruction");
-                    _pos += end + 2;
+                    Position += end + 2;
                     continue;
                 }
                 case (byte)'!':
                 {
-                    var rest = s[_pos..];
+                    var rest = s[Position..];
                     if (rest.StartsWith("<!--"u8))
                     {
                         int end = rest.IndexOf("-->"u8);
                         if (end < 0) throw Malformed("an unterminated comment");
-                        _pos += end + 3;
+                        Position += end + 3;
                         continue;
                     }
                     if (rest.StartsWith("<![CDATA["u8))
                     {
                         int end = rest.IndexOf("]]>"u8);
                         if (end < 0) throw Malformed("an unterminated CDATA section");
-                        _textStart = _pos + 9;
+                        _textStart = Position + 9;
                         _textLength = end - 9;
                         IsCData = true;
-                        _pos += end + 3;
+                        Position += end + 3;
                         Token = XmlToken.Text;
                         return true;
                     }
@@ -125,13 +124,13 @@ internal ref struct XmlSpanScanner(ReadOnlySpan<byte> input)
                         if (close < 0) throw Malformed("an unterminated declaration");
                         gt = close + 1;
                     }
-                    _pos += gt + 1;
+                    Position += gt + 1;
                     continue;
                 }
                 default:
                 {
                     // One scalar pass over the tag (tags are short: vector searches cost more than they save here).
-                    int start = _pos + 1;
+                    int start = Position + 1;
                     int i = start, colon = -1;
                     for (; i < s.Length; i++)
                     {
@@ -159,7 +158,7 @@ internal ref struct XmlSpanScanner(ReadOnlySpan<byte> input)
                     _attrStart = nameEnd;
                     _attrLength = Math.Max(0, contentEnd - nameEnd);
                     IsEmptyElement = empty;
-                    _pos = gt + 1;
+                    Position = gt + 1;
                     Token = XmlToken.StartElement;
                     return true;
                 }

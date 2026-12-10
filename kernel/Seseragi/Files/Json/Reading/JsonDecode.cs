@@ -445,11 +445,10 @@ internal ref struct JsonElements(ReadOnlySpan<byte> bytes, bool fileStart, bool 
     private const string Missing = "An array element is missing (a comma after '[', before ']' or after another comma).";
 
     private readonly ReadOnlySpan<byte> _bytes = bytes;
-    private int _position;
     private State _state = fileStart ? State.Head : State.Element;
 
     /// <summary>Where the walk stands (where a failure is).</summary>
-    public readonly int Position => _position;
+    public int Position { readonly get; private set; }
 
     /// <summary>Whether the elements are an array's (not a single object's).</summary>
     public bool InArray { get; private set; } = !fileStart;
@@ -463,55 +462,55 @@ internal ref struct JsonElements(ReadOnlySpan<byte> bytes, bool fileStart, bool 
             switch (_state)
             {
                 case State.Head:
-                    _position = _bytes.StartsWith(Utf8Text.ByteOrderMark) ? Utf8Text.ByteOrderMark.Length : 0;
+                    Position = _bytes.StartsWith(Utf8Text.ByteOrderMark) ? Utf8Text.ByteOrderMark.Length : 0;
                     SkipWhitespace();
-                    if (_position == _bytes.Length) throw new JsonFormatException("The input holds no JSON document.");
-                    if (_bytes[_position] == '[')
+                    if (Position == _bytes.Length) throw new JsonFormatException("The input holds no JSON document.");
+                    if (_bytes[Position] == '[')
                     {
                         InArray = true;
-                        _position++;
+                        Position++;
                         SkipWhitespace();
-                        if (_position < _bytes.Length && _bytes[_position] == ']')
+                        if (Position < _bytes.Length && _bytes[Position] == ']')
                         {
-                            _position++;
+                            Position++;
                             _state = State.Tail;
                         }
                         else _state = State.Element;
                         continue;
                     }
-                    if (_bytes[_position] != '{') throw new JsonFormatException("A JSON document to read as rows is an array of objects or one object.");
-                    start = _position;
+                    if (_bytes[Position] != '{') throw new JsonFormatException("A JSON document to read as rows is an array of objects or one object.");
+                    start = Position;
                     _state = State.Tail;
                     return true;
                 case State.Element:
                     SkipWhitespace();
-                    if (_position == _bytes.Length)
+                    if (Position == _bytes.Length)
                         throw new JsonFormatException(fileEnd ? "The document ends before its array closes." : Missing);
-                    if (_bytes[_position] is (byte)',' or (byte)']')
+                    if (_bytes[Position] is (byte)',' or (byte)']')
                         throw new JsonFormatException(Missing);
-                    start = _position;
+                    start = Position;
                     _state = State.After;
                     return true;
                 case State.After:
                     SkipWhitespace();
-                    if (_position == _bytes.Length)
+                    if (Position == _bytes.Length)
                     {
                         if (fileEnd) throw new JsonFormatException("The document ends before its array closes.");
                         _state = State.Done;
                         return false;
                     }
-                    byte c = _bytes[_position++];
+                    byte c = _bytes[Position++];
                     if (c == ',') _state = State.Element;
                     else if (c == ']') _state = State.Tail;
                     else
                     {
-                        _position--;
+                        Position--;
                         throw new JsonFormatException("An array element is followed by something other than ',' or ']'.");
                     }
                     continue;
                 case State.Tail:
                     SkipWhitespace();
-                    if (_position < _bytes.Length) throw new JsonFormatException("Data follows the end of the JSON document.");
+                    if (Position < _bytes.Length) throw new JsonFormatException("Data follows the end of the JSON document.");
                     _state = State.Done;
                     return false;
                 default:
@@ -521,11 +520,11 @@ internal ref struct JsonElements(ReadOnlySpan<byte> bytes, bool fileStart, bool 
     }
 
     /// <summary>The element that started at the last <see cref="Next"/> ends at <paramref name="end"/>.</summary>
-    public void Advance(int end) => _position = end;
+    public void Advance(int end) => Position = end;
 
     private void SkipWhitespace()
     {
-        int at = _bytes[_position..].IndexOfAnyExcept(" \t\r\n"u8);
-        _position = at < 0 ? _bytes.Length : _position + at;
+        int at = _bytes[Position..].IndexOfAnyExcept(" \t\r\n"u8);
+        Position = at < 0 ? _bytes.Length : Position + at;
     }
 }

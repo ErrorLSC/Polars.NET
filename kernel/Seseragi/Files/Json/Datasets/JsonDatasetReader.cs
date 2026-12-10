@@ -292,13 +292,12 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable
     /// </summary>
     private sealed class Output(FileSlot? slot, int file, FilePlan? plan, JsonUnit? unit, TextUnitBytes? bytes, int index, bool raw) : IDisposable
     {
-        private JsonUnit? _unit = unit;
 
         public int File => file;
 
         public FilePlan? Plan => plan;
 
-        public JsonUnit? Unit => _unit;
+        public JsonUnit? Unit { get; private set; } = unit;
 
         /// <summary>The unit's bytes, kept when it failed (null otherwise).</summary>
         public TextUnitBytes? Bytes => bytes;
@@ -309,15 +308,15 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable
         /// <summary>The unit decoded again (by the consumer): its batches converted as they are delivered.</summary>
         public JsonUnit Redo(JsonUnit again)
         {
-            _unit?.Dispose();
-            _unit = again;
+            Unit?.Dispose();
+            Unit = again;
             Raw = true;
             return again;
         }
 
         public void Dispose()
         {
-            _unit?.Dispose();
+            Unit?.Dispose();
             if (bytes is not null)
             {
                 bytes.Dispose();

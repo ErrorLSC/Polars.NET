@@ -10,16 +10,15 @@ internal sealed class SharedStringStore : ISharedStrings, IXmlTextTarget, IDispo
 {
     private readonly NativeArray<byte> _bytes = new();
     private readonly NativeArray<int> _offsets = new(64); // string i spans [i] .. [i + 1]
-    private int _count;
 
     public SharedStringStore() => _offsets[0] = 0;
 
-    public int Count => _count;
+    public int Count { get; private set; }
 
     public ReadOnlySpan<byte> Get(int index)
     {
-        if ((uint)index >= (uint)_count)
-            throw new ExcelFormatException($"A cell refers to shared string {index}, but the table holds {_count}.");
+        if ((uint)index >= (uint)Count)
+            throw new ExcelFormatException($"A cell refers to shared string {index}, but the table holds {Count}.");
         int start = _offsets.At(index);
         return _bytes.AsSpan(start, _offsets.At(index + 1) - start);
     }
@@ -56,8 +55,8 @@ internal sealed class SharedStringStore : ISharedStrings, IXmlTextTarget, IDispo
     /// <summary>Ends the string being built.</summary>
     public void EndString()
     {
-        if (_count + 2 > _offsets.Capacity) _offsets.Grow(_count + 2, _count + 1);
-        _offsets[++_count] = Length;
+        if (Count + 2 > _offsets.Capacity) _offsets.Grow(Count + 2, Count + 1);
+        _offsets[++Count] = Length;
     }
 
     public void Dispose()

@@ -421,7 +421,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
         {
             compressed.SetResult();
             _faulted = true;
-            await ((Task)written).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await written.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             if (written.IsFaulted && token.IsCancellationRequested) await written.ConfigureAwait(false); // the write failed first: its failure
             throw;
         }
@@ -759,7 +759,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
         {
             if (previous is not null)
             {
-                await ((Task)previous).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                await previous.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
                 if (previous.IsFaulted) await previous.ConfigureAwait(false); // rethrows the earlier failure
             }
             if (_stopping) return;
@@ -885,7 +885,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
         _aheadOwned.Clear();
         if (_lastOwned is { } last) WaitWritten(last, quietly: true);
         _lastOwned = null;
-        ((Task)_chain).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+        _chain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
     }
 
     /// <summary>Waits for the batch being written behind; its failure faults the writer and is thrown here.</summary>
@@ -920,7 +920,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
         }
         if (_pending is not { } pending) return;
         _pending = null;
-        ((Task)pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+        pending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
     }
 
     /// <summary>The file's magic and the schema message, once.</summary>
@@ -1057,12 +1057,12 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
             if (_pending is { } pending)
             {
                 _pending = null;
-                await ((Task)pending).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                await pending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             }
             _stopping = true;
             _ahead.Clear();
-            await ((Task)_chain).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            if (_pendingWork is { } behind) await ((Task)_writes.JoinAsync(behind).AsTask()).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            await _chain.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (_pendingWork is { } behind) await _writes.JoinAsync(behind).AsTask().ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             _aheadOwned.Clear();
             if (_lastOwned is { } last) await Task.Run(() => WaitWritten(last, quietly: true)).ConfigureAwait(false);
             _lastOwned = null;

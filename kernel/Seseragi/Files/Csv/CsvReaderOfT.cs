@@ -24,12 +24,11 @@ namespace Kaminari.Seseragi.Files.Csv;
 /// </summary>
 public sealed class CsvReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
 {
-    private readonly CsvReader _reader;
     private readonly TypedRows<T> _rows;
 
     private CsvReader(CsvReader reader, TypedPlan<T> plan, int parallelism)
     {
-        _reader = reader;
+        Inner = reader;
         FiltersExactly = plan.Exact ?? reader.FiltersExactly;
         _rows = new TypedRows<T>(reader.ReadBatches, reader.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, parallelism);
     }
@@ -43,10 +42,10 @@ public sealed class CsvReader<[DynamicallyAccessedMembers(DynamicallyAccessedMem
     public bool FiltersExactly { get; }
 
     /// <summary>The columns read for the members of <typeparamref name="T"/>.</summary>
-    public Schema Schema => _reader.Schema;
+    public Schema Schema => Inner.Schema;
 
     /// <summary>The reader of the batches (tests).</summary>
-    internal CsvReader Inner => _reader;
+    internal CsvReader Inner { get; }
 
     /// <summary>Opens a file (see <see cref="CsvReader.Open(string, CsvReadOptions?)"/>).</summary>
     /// <exception cref="ArgumentException">The options give a schema, overrides or a row index (the rows' members are the columns), or are out of range.</exception>
@@ -137,8 +136,8 @@ public sealed class CsvReader<[DynamicallyAccessedMembers(DynamicallyAccessedMem
     internal Task<List<T>> ReadListAsync(CancellationToken cancellationToken) => _rows.ReadListAsync(cancellationToken);
 
     /// <summary>Disposes the reader (units being decoded are dropped; a stream is closed unless left open).</summary>
-    public void Dispose() => _reader.Dispose();
+    public void Dispose() => Inner.Dispose();
 
     /// <inheritdoc cref="Dispose"/>
-    public ValueTask DisposeAsync() => _reader.DisposeAsync();
+    public ValueTask DisposeAsync() => Inner.DisposeAsync();
 }
