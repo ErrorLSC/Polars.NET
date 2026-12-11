@@ -40,7 +40,7 @@ public sealed class IpcDataset : IDisposable, IAsyncDisposable
         Partitions = partitions;
         Schema = new Schema(Columns(fileSchema), fileSchema.Metadata);
         DatasetFiles.CheckNames(options, Schema, message => new ArgumentException(message, nameof(options)));
-        PartitionSchema = partitions is null ? null : new Schema([.. Enumerable.Range(0, partitions.Fields.Length).Select(p => PartitionField(p, views: true))], null);
+        PartitionSchema = partitions?.Schema(options.PartitionSchema);
     }
 
     /// <summary>The partition values of the files (one row per file), when the dataset is partitioned.</summary>
@@ -53,13 +53,7 @@ public sealed class IpcDataset : IDisposable, IAsyncDisposable
     public Schema? PartitionSchema { get; }
 
     /// <summary>Partition column <paramref name="index"/> as batches hold it: inferred strings as views when <paramref name="views"/>.</summary>
-    internal Field PartitionField(int index, bool views)
-    {
-        Field field = Partitions!.Fields[index];
-        // As given, unless the given type was a temporal one read as strings.
-        bool given = Options.PartitionSchema?.GetFieldByName(field.Name) is { } declared && declared.DataType.TypeId == field.DataType.TypeId;
-        return field.DataType is StringType && !given && views ? new Field(field.Name, StringViewType.Default, nullable: true) : field;
-    }
+    internal Field PartitionField(int index, bool views) => Partitions!.Field(index, Options.PartitionSchema, views);
 
     /// <summary>The store the files are read from.</summary>
     internal IFileStore Store { get; }
@@ -158,25 +152,7 @@ public sealed class IpcDataset : IDisposable, IAsyncDisposable
     /// index columns.
     /// </summary>
     /// <exception cref="ArgumentException">The file path or file row index column has the name of a column before it.</exception>
-    private List<Field> Columns(Schema fileSchema)
-    {
-        List<Field> fields = [.. fileSchema.FieldsList.Select(f => Partitions?.IndexOf(f.Name) is int p and >= 0 ? PartitionField(p, views: true) : f)];
-        for (int p = 0; p < (Partitions?.Fields.Length ?? 0); p++)
-        {
-            if (fileSchema.GetFieldIndex(Partitions!.Fields[p].Name) < 0) fields.Add(PartitionField(p, views: true));
-        }
-        if (Options.FilePathColumn is { } path)
-        {
-            if (fields.Any(f => f.Name == path)) throw new ArgumentException($"The file path column '{path}' has the name of a column of the files.", "options");
-            fields.Add(new Field(path, StringViewType.Default, nullable: false));
-        }
-        if (Options.FileRowIndexColumn is { } position)
-        {
-            if (fields.Any(f => f.Name == position)) throw new ArgumentException($"The file row index column '{position}' has the name of a column of the files.", "options");
-            fields.Add(new Field(position, Int64Type.Default, nullable: false));
-        }
-        return fields;
-    }
+    private List<Field> Columns(Schema fileSchema) => DatasetFiles.Columns(fileSchema, Partitions, p => PartitionField(p, views: true), Options);
 
     /// <summary>Nothing is held open between reads; kept for stores that will hold connections.</summary>
     public void Dispose() { }

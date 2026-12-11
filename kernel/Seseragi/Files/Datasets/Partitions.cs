@@ -34,6 +34,21 @@ internal sealed class Partitions
     public int IndexOf(string name) => System.Array.FindIndex(Fields, f => f.Name == name);
 
     /// <summary>
+    /// Partition column <paramref name="index"/> as batches hold it: its type as <paramref name="given"/> declares it,
+    /// strings inferred as views when <paramref name="views"/> (a given type read as strings, a temporal one, stays a
+    /// string).
+    /// </summary>
+    public Field Field(int index, Schema? given, bool views)
+    {
+        Field field = Fields[index];
+        bool declared = given?.GetFieldByName(field.Name) is { } named && named.DataType.TypeId == field.DataType.TypeId;
+        return field.DataType is StringType && !declared && views ? new Field(field.Name, StringViewType.Default, nullable: true) : field;
+    }
+
+    /// <summary>The partition columns, in the order of the keys, as batches hold them (<see cref="Field"/>, views).</summary>
+    public Schema Schema(Schema? given) => new([.. Enumerable.Range(0, Fields.Length).Select(p => Field(p, given, views: true))], null);
+
+    /// <summary>
     /// The partitions of Hive paths: the <c>key=value</c> directories of each path after
     /// <paramref name="start"/> (the file name aside; a part with more than one '=' or a '*' in its value is no key),
     /// values percent-decoded, <c>__HIVE_DEFAULT_PARTITION__</c> null, an empty value null (an empty string for a

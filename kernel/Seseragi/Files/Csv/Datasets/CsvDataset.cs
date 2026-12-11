@@ -37,26 +37,9 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
         FileSchema = fileSchema;
         InferredFrom = inferredFrom;
         Partitions = partitions;
-        // The files' columns (a partition column of the same name in its place: the path's value wins), then the
-        // other partition columns, then the file path.
-        List<Field> fields = [.. fileSchema.FieldsList.Select(f => partitions?.IndexOf(f.Name) is int p and >= 0 ? PartitionField(p, views: true) : f)];
-        for (int p = 0; p < (partitions?.Fields.Length ?? 0); p++)
-        {
-            if (fileSchema.GetFieldIndex(partitions!.Fields[p].Name) < 0) fields.Add(PartitionField(p, views: true));
-        }
-        if (options.FilePathColumn is { } path)
-        {
-            if (fields.Any(f => f.Name == path)) throw new ArgumentException($"The file path column '{path}' has the name of a column of the files.", nameof(options));
-            fields.Add(new Field(path, StringViewType.Default, nullable: false));
-        }
-        if (options.FileRowIndexColumn is { } position)
-        {
-            if (fields.Any(f => f.Name == position)) throw new ArgumentException($"The file row index column '{position}' has the name of a column of the files.", nameof(options));
-            fields.Add(new Field(position, Int64Type.Default, nullable: false));
-        }
-        Schema = new Schema(fields, fileSchema.Metadata);
+        Schema = new Schema(DatasetFiles.Columns(fileSchema, partitions, p => PartitionField(p, views: true), options), fileSchema.Metadata);
         DatasetFiles.CheckNames(options, Schema, message => new ArgumentException(message, nameof(options)));
-        PartitionSchema = partitions is null ? null : new Schema([.. Enumerable.Range(0, partitions.Fields.Length).Select(p => PartitionField(p, views: true))], null);
+        PartitionSchema = partitions?.Schema(options.PartitionSchema);
     }
 
     /// <summary>The versions the files were first opened at (reads ask for them: see <see cref="FileVersions"/>).</summary>
@@ -72,12 +55,7 @@ public sealed class CsvDataset : IDisposable, IAsyncDisposable
     public Schema? PartitionSchema { get; }
 
     /// <summary>Partition column <paramref name="index"/> as batches hold it: inferred strings as views when <paramref name="views"/>.</summary>
-    internal Field PartitionField(int index, bool views)
-    {
-        Field field = Partitions!.Fields[index];
-        bool given = Options.PartitionSchema?.GetFieldByName(field.Name) is { } declared && declared.DataType.TypeId == field.DataType.TypeId;
-        return field.DataType is StringType && !given && views ? new Field(field.Name, StringViewType.Default, nullable: true) : field;
-    }
+    internal Field PartitionField(int index, bool views) => Partitions!.Field(index, Options.PartitionSchema, views);
 
     /// <summary>The store the files are read from.</summary>
     internal IFileStore Store { get; }

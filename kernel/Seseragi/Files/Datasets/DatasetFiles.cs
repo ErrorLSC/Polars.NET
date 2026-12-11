@@ -250,6 +250,47 @@ internal static class DatasetFiles
             throw error($"{path}: column '{twice.Key}' appears {twice.Count()} times: a dataset's columns have names of their own{(hint is null ? "" : $" ({hint})")}.");
     }
 
+    /// <summary><paramref name="columns"/> without <paramref name="column"/> (as they are when it is not among them).</summary>
+    internal static IReadOnlyList<string>? Without(IReadOnlyList<string>? columns, string? column) =>
+        column is not null && columns is { } named && named.Contains(column) ? [.. named.Where(c => c != column)] : columns;
+
+    /// <summary>
+    /// A dataset's columns: the files' columns (a partition column of the same name in its place: the path's value wins),
+    /// then the other partition columns, then the file path column, then the file row index column.
+    /// </summary>
+    /// <param name="files">The files' columns.</param>
+    /// <param name="partitions">The partitions, if any.</param>
+    /// <param name="partitionColumn">Partition column of an index, as the batches hold it.</param>
+    /// <param name="options">The dataset's options (the file path and file row index columns they name).</param>
+    /// <param name="fileColumn">A file's column as the dataset's (null: as it is).</param>
+    /// <param name="pathView">Whether the file path column is a string view (else a string).</param>
+    /// <param name="refuseClashes">Whether a file path or file row index column of the name of a column before it is refused
+    /// (when a dataset opens); else it is left out (a filter's columns over a dataset that opened).</param>
+    /// <exception cref="ArgumentException">The file path or file row index column has the name of a column before it.</exception>
+    internal static List<Field> Columns(Schema files, Partitions? partitions, Func<int, Field> partitionColumn, DatasetOptions options,
+        Func<Field, Field>? fileColumn = null, bool pathView = true, bool refuseClashes = true)
+    {
+        List<Field> fields = [.. files.FieldsList.Select(f => partitions?.IndexOf(f.Name) is int p and >= 0 ? partitionColumn(p) : fileColumn?.Invoke(f) ?? f)];
+        for (int p = 0; p < (partitions?.Fields.Length ?? 0); p++)
+        {
+            if (files.GetFieldIndex(partitions!.Fields[p].Name) < 0) fields.Add(partitionColumn(p));
+        }
+        Add(options.FilePathColumn, pathView ? StringViewType.Default : StringType.Default, "file path");
+        Add(options.FileRowIndexColumn, Int64Type.Default, "file row index");
+        return fields;
+
+        void Add(string? name, IArrowType type, string what)
+        {
+            if (name is null) return;
+            if (fields.Any(f => f.Name == name))
+            {
+                if (refuseClashes) throw new ArgumentException($"The {what} column '{name}' has the name of a column of the files.", nameof(options));
+                return;
+            }
+            fields.Add(new Field(name, type, nullable: false));
+        }
+    }
+
     /// <summary>
     /// Checks, ignoring case, the columns of a dataset that opens (<see cref="DatasetOptions.CaseInsensitiveNames"/>):
     /// none at one level may differ from another in case alone (the files could not be matched to them).

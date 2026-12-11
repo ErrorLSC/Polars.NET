@@ -56,28 +56,9 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
             Projection = new FieldIdProjection(options.Schema!, options.NameMapping, name => partitions?.IndexOf(name) >= 0 || name == options.FilePathColumn);
         else if (options.CaseInsensitiveNames)
             Projection = new NameProjection(FileSchema, name => partitions?.IndexOf(name) >= 0 || name == options.FilePathColumn);
-        // The files' columns (a partition column of the same name in its place: the path's value wins), then the
-        // other partition columns, then the file path.
-        List<Field> fields = [.. fileSchema.FieldsList.Select(f => partitions?.IndexOf(f.Name) is int p and >= 0
-            ? PartitionField(p, views: true)
-            : DatasetFiles.Nullable(f))];
-        for (int p = 0; p < (partitions?.Fields.Length ?? 0); p++)
-        {
-            if (fileSchema.GetFieldIndex(partitions!.Fields[p].Name) < 0) fields.Add(PartitionField(p, views: true));
-        }
-        if (options.FilePathColumn is { } path)
-        {
-            if (fields.Any(f => f.Name == path)) throw new ArgumentException($"The file path column '{path}' has the name of a column of the files.", nameof(options));
-            fields.Add(new Field(path, StringViewType.Default, nullable: false));
-        }
-        if (options.FileRowIndexColumn is { } position)
-        {
-            if (fields.Any(f => f.Name == position)) throw new ArgumentException($"The file row index column '{position}' has the name of a column of the files.", nameof(options));
-            fields.Add(new Field(position, Int64Type.Default, nullable: false));
-        }
-        Schema = new Apache.Arrow.Schema(fields, fileSchema.Metadata);
+        Schema = new Apache.Arrow.Schema(DatasetFiles.Columns(fileSchema, partitions, p => PartitionField(p, views: true), options, DatasetFiles.Nullable), fileSchema.Metadata);
         DatasetFiles.CheckNames(options, Schema, message => new ArgumentException(message, nameof(options)));
-        PartitionSchema = partitions is null ? null : new Apache.Arrow.Schema([.. Enumerable.Range(0, partitions.Fields.Length).Select(p => PartitionField(p, views: true))], null);
+        PartitionSchema = partitions?.Schema(options.PartitionSchema);
     }
 
     /// <summary>The partition values of the files (one row per file), when the dataset is partitioned.</summary>
@@ -91,13 +72,7 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
     public Apache.Arrow.Schema? PartitionSchema { get; }
 
     /// <summary>Partition column <paramref name="index"/> as batches hold it: inferred strings follow the reader's layout.</summary>
-    internal Field PartitionField(int index, bool views)
-    {
-        Field field = Partitions!.Fields[index];
-        // As given, unless the given type was a temporal one read as strings.
-        bool given = Options.PartitionSchema?.GetFieldByName(field.Name) is { } declared && declared.DataType.TypeId == field.DataType.TypeId;
-        return field.DataType is StringType && !given && views ? new Field(field.Name, StringViewType.Default, nullable: true) : field;
-    }
+    internal Field PartitionField(int index, bool views) => Partitions!.Field(index, Options.PartitionSchema, views);
 
     /// <summary>The store the files are read from.</summary>
     internal IFileStore Store { get; }
@@ -155,19 +130,8 @@ public sealed class ParquetDataset : IDisposable, IAsyncDisposable
     /// The columns a filter reads, as a reader with <paramref name="options"/> filters them: the columns from files (a
     /// partition column of the same name in its place), then the other partition columns, then the file path column.
     /// </summary>
-    internal Apache.Arrow.Schema FilterSchema(ParquetReadOptions options)
-    {
-        Apache.Arrow.Schema columns = ColumnsFor(options);
-        List<Field> fields = [.. columns.FieldsList.Select(f => Partitions?.IndexOf(f.Name) is int p and >= 0 ? PartitionField(p, options.ViewTypes) : f)];
-        for (int p = 0; p < (Partitions?.Fields.Length ?? 0); p++)
-        {
-            if (columns.GetFieldIndex(Partitions!.Fields[p].Name) < 0) fields.Add(PartitionField(p, options.ViewTypes));
-        }
-        if (Options.FilePathColumn is { } file && !fields.Any(f => f.Name == file))
-            fields.Add(new Field(file, options.ViewTypes ? StringViewType.Default : StringType.Default, nullable: false));
-        if (Options.FileRowIndexColumn is { } position && !fields.Any(f => f.Name == position)) fields.Add(new Field(position, Int64Type.Default, nullable: false));
-        return new Apache.Arrow.Schema(fields, null);
-    }
+    internal Apache.Arrow.Schema FilterSchema(ParquetReadOptions options) =>
+        new(DatasetFiles.Columns(ColumnsFor(options), Partitions, p => PartitionField(p, options.ViewTypes), Options, pathView: options.ViewTypes, refuseClashes: false), null);
 
     /// <summary>A file's schema as a reader with <paramref name="options"/> reads it.</summary>
     internal static Apache.Arrow.Schema SchemaOf(string path, ParquetMetadata footer, ParquetReadOptions options)
