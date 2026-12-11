@@ -13,6 +13,11 @@ public abstract record DatasetWriteOptions
     /// The store the files are written to; null for the local file system (a <see cref="LocalFileStore"/>: relative
     /// paths from the current directory). The dataset's path is a path of this store.
     /// </summary>
+    /// <remarks>
+    /// A blocking write over a store that is not local (an object store) waits for workers of the thread pool to complete
+    /// the store's work (listing, uploads, deletions): where the pool is busy (a server, parallel work), write such a
+    /// store with the asynchronous methods.
+    /// </remarks>
     public IWritableFileStore? Store { get; init; }
 
     /// <summary>

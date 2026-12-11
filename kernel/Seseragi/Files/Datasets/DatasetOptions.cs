@@ -11,6 +11,11 @@ public abstract record DatasetOptions
     /// <summary>
     /// Where the files are; null for the local file system (a path naming a URL, <c>scheme://…</c>, then needs a store).
     /// </summary>
+    /// <remarks>
+    /// A blocking read over a store that is not local (an object store, HTTP) waits for workers of the thread pool to
+    /// complete its requests, as a blocking HTTP request does: where the pool is busy (a server, parallel work), read
+    /// such a store with the asynchronous methods.
+    /// </remarks>
     public IFileStore? Store { get; init; }
 
     /// <summary>

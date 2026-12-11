@@ -57,7 +57,10 @@ otherwise, a directory given alone holding one extension); `Glob = false` reads 
 `FooterCache` (`DatasetOptions.FooterCache`, off by default) shares Parquet and Arrow IPC footers between scans: files
 of a store another scan opened (same size, and the same ETag or time written where the listing or the store tells
 them; files of a table's log by path and size) are opened at that version without their footer read; only footers
-that cost a request of their own are kept, as raw bytes in native memory, least recently used out first.
+that cost a request of their own are kept, as raw bytes in native memory, least recently used out first. A blocking
+read or write over a store that is not local waits for workers of the thread pool to complete the store's requests
+(as a blocking HTTP request does); where the pool is busy, use the asynchronous methods over such a store. Local
+stores complete on the calling thread, and a blocking read or write over them never waits for the pool.
 
 **Partitions** (`HivePartitioning`, `PartitionSchema`, `ParseHiveDates`, a dataset file's `PartitionValues`): Hive
 `key=value` directories give partition columns as Polars reads them — by default for a directory given alone, on
