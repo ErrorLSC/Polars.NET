@@ -107,9 +107,10 @@ internal static class DecimalText
             if (!int.TryParse(text[(end + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out exponent)) return false;
             if (Math.Abs(exponent) > 400) return false;
         }
-        // Digits d1..dn with the decimal point after position p: value = digits * 10^(p - n + exponent).
+        // Digits d1..dn with the decimal point after position p: value = digits * 10^(p - n + exponent). Zeros count
+        // towards the 38 digits only once a digit that is not zero follows them: trailing zeros go into the shift.
         Int128 digits = 0;
-        int count = 0, fractionDigits = 0;
+        int count = 0, fractionDigits = 0, zeros = 0;
         bool afterPoint = false;
         for (int k = start; k < end; k++)
         {
@@ -120,15 +121,18 @@ internal static class DecimalText
             }
             int d = text[k] - '0';
             if (afterPoint) fractionDigits++;
-            if (count == 0 && d == 0)
+            if (d == 0)
             {
-                continue; // leading zeros
+                if (count > 0) zeros++; // leading zeros never count
+                continue;
             }
-            if (++count > 38) return false;
+            count += zeros + 1;
+            if (count > 38) return false;
+            for (; zeros > 0; zeros--) digits *= 10;
             digits = digits * 10 + d;
         }
         // Strip trailing zeros of the fraction (they do not need scale).
-        int shift = scale - fractionDigits + exponent; // multiply digits by 10^shift
+        int shift = scale - fractionDigits + exponent + zeros; // multiply digits by 10^shift
         while (shift < 0 && digits != 0 && digits % 10 == 0)
         {
             digits /= 10;
@@ -141,12 +145,14 @@ internal static class DecimalText
         }
         if (shift < 0) return false;
         Int128 limit = Kernels.PowersOfTen.Int128s[precision];
+        if (digits >= limit) return false;
+        // Up a power of ten at a time, refused before the product reaches the limit (10^38 times 10 would wrap).
+        Int128 mostBeforeShift = (limit - 1) / 10;
         for (int k = 0; k < shift; k++)
         {
+            if (digits > mostBeforeShift) return false;
             digits *= 10;
-            if (digits >= limit) return false;
         }
-        if (digits >= limit) return false;
         unscaled = negative ? -digits : digits;
         return true;
     }
