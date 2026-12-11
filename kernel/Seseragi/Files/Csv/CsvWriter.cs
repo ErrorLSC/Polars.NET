@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Text;
@@ -324,6 +325,153 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     {
         await using CsvWriter writer = Create(output, schema, options);
         await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Writes rows of <typeparamref name="T"/> to a file and completes it (<see cref="CsvWriter{T}"/>). If writing
+    /// fails, the partial file is deleted.
+    /// </summary>
+    /// <exception cref="NotSupportedException">A member CSV cannot hold.</exception>
+    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IEnumerable<T> rows, CsvWriteOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        var writer = CsvWriter<T>.Create(path, options);
+        try
+        {
+            writer.WriteRows(rows);
+            writer.Complete();
+        }
+        catch
+        {
+            writer.Abort();
+            writer.Dispose();
+            File.Delete(path);
+            throw;
+        }
+        writer.Dispose();
+    }
+
+    /// <summary>Writes rows of <typeparamref name="T"/> to a stream and completes the output (<see cref="CsvWriter{T}"/>).</summary>
+    /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, CsvWriteOptions?)" path="/exception"/>
+    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IEnumerable<T> rows, CsvWriteOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        using var writer = CsvWriter<T>.Create(stream, options);
+        WriteAllRows(writer, rows);
+    }
+
+    /// <summary>Writes rows of <typeparamref name="T"/> to a buffer writer (<see cref="CsvWriter{T}"/>).</summary>
+    /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, CsvWriteOptions?)" path="/exception"/>
+    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IEnumerable<T> rows, CsvWriteOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        using var writer = CsvWriter<T>.Create(output, options);
+        WriteAllRows(writer, rows);
+    }
+
+    /// <summary>Writes rows of <typeparamref name="T"/> to a text writer (<see cref="CsvWriter{T}"/>).</summary>
+    /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, CsvWriteOptions?)" path="/exception"/>
+    public static void WriteRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(TextWriter output, IEnumerable<T> rows, CsvWriteOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        using var writer = CsvWriter<T>.Create(output, options);
+        WriteAllRows(writer, rows);
+    }
+
+    /// <summary>Rows of <typeparamref name="T"/> as a string of CSV (<see cref="CsvWriter{T}"/>).</summary>
+    /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, CsvWriteOptions?)" path="/exception"/>
+    public static string WriteString<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IEnumerable<T> rows, CsvWriteOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        var sink = new StringSink();
+        try
+        {
+            using (var writer = CsvWriter<T>.Over(new CsvWriter(sink, CsvRowSchema<T>.Write, CsvWriter<T>.Owned(options)), options))
+                WriteAllRows(writer, rows);
+            return sink.TakeText();
+        }
+        catch
+        {
+            sink.TakeText();
+            throw;
+        }
+    }
+
+    /// <inheritdoc cref="WriteRows{T}(string, IEnumerable{T}, CsvWriteOptions?)"/>
+    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(string path, IAsyncEnumerable<T> rows,
+        CsvWriteOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        var writer = CsvWriter<T>.Create(path, options);
+        try
+        {
+            await writer.WriteRowsAsync(rows, cancellationToken).ConfigureAwait(false);
+            await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            writer.Abort();
+            await writer.DisposeAsync().ConfigureAwait(false);
+            File.Delete(path);
+            throw;
+        }
+        await writer.DisposeAsync().ConfigureAwait(false);
+    }
+
+    /// <inheritdoc cref="WriteRows{T}(Stream, IEnumerable{T}, CsvWriteOptions?)"/>
+    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(Stream stream, IAsyncEnumerable<T> rows,
+        CsvWriteOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        await using var writer = CsvWriter<T>.Create(stream, options);
+        await WriteAllRowsAsync(writer, rows, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc cref="WriteRows{T}(IBufferWriter{byte}, IEnumerable{T}, CsvWriteOptions?)"/>
+    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(IBufferWriter<byte> output, IAsyncEnumerable<T> rows,
+        CsvWriteOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        await using var writer = CsvWriter<T>.Create(output, options);
+        await WriteAllRowsAsync(writer, rows, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc cref="WriteRows{T}(TextWriter, IEnumerable{T}, CsvWriteOptions?)"/>
+    public static async Task WriteRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(TextWriter output, IAsyncEnumerable<T> rows,
+        CsvWriteOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        await using var writer = CsvWriter<T>.Create(output, options);
+        await WriteAllRowsAsync(writer, rows, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static void WriteAllRows<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(CsvWriter<T> writer, IEnumerable<T> rows)
+    {
+        try
+        {
+            writer.WriteRows(rows);
+            writer.Complete();
+        }
+        catch
+        {
+            writer.Abort();
+            throw;
+        }
+    }
+
+    private static async Task WriteAllRowsAsync<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T>(CsvWriter<T> writer, IAsyncEnumerable<T> rows,
+        CancellationToken ct)
+    {
+        try
+        {
+            await writer.WriteRowsAsync(rows, ct).ConfigureAwait(false);
+            await writer.CompleteAsync(ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            writer.Abort();
+            throw;
+        }
     }
 
     /// <summary>Writes a batch's rows (taken over with <see cref="BatchOwnership.Writer"/>).</summary>

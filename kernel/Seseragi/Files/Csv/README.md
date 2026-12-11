@@ -13,7 +13,7 @@ The public types live in `Kaminari.Seseragi.Files.Csv`; the machinery behind the
 | The records of a file, a stream, an object read at offsets, bytes in memory or a string, as record batches | `CsvReader` (`Open` / `OpenAsync` / `Parse`; `ReadBatches` / `ReadBatchesAsync`), with `CsvReadOptions` |
 | The records as rows of a type | `CsvReader<T>` (`Open`, `where` pushed into the read), or `CsvReader.ReadList<T>` / `ReadListAsync<T>` |
 | Record batches written as CSV to a file, a stream, an `IBufferWriter<byte>` (a pipe), a `TextWriter` or a string | `CsvWriter` (`Create`, `Write`, `Complete`; one call: `Write` / `WriteAsync` / `WriteString`), with `CsvWriteOptions` |
-| Rows of a type written as CSV | `CsvWriter<T>` |
+| Rows of a type written as CSV | `CsvWriter<T>`, or in one call `CsvWriter.WriteRows<T>` / `WriteRowsAsync<T>` / `WriteString<T>` |
 | Many files (paths, directories, globs, a list known beforehand; a store) read as one table, Hive partitions | `CsvDataset` (`Open`, `OpenReader`, `OpenReader<T>`, `ReadList<T>`) with `CsvDatasetOptions` → `CsvDatasetReader` / `CsvDatasetReader<T>` |
 | Batches or rows written as a dataset of files, partitioned | `CsvDatasetWriter` / `CsvDatasetWriter<T>` with `CsvDatasetWriteOptions`; in one call `CsvDatasetWriter.Write` / `WriteRows<T>` |
 | What went wrong | `CsvFormatException` (the input), `CsvValueException` (a value), `CsvWriteException` (a value the writer cannot write) |

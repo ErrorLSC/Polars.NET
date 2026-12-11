@@ -57,6 +57,9 @@ public sealed class CsvWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMem
     public static CsvWriter<T> Create(TextWriter output, CsvWriteOptions? options = null) =>
         new(CsvWriter.Create(output, CsvRowSchema<T>.Write, Owned(options)), options);
 
+    /// <summary>A writer over a CSV writer made for <typeparamref name="T"/>'s schema (whose options it took).</summary>
+    internal static CsvWriter<T> Over(CsvWriter writer, CsvWriteOptions? options) => new(writer, options);
+
     /// <summary>The batches are made here and handed over: the writer owns them (whatever the options say).</summary>
     internal static CsvWriteOptions Owned(CsvWriteOptions? options) => (options ?? new()) with { BatchOwnership = BatchOwnership.Writer };
 
