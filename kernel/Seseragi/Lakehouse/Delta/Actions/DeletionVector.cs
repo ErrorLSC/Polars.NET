@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.IO.Hashing;
 using Kaminari.Sazanami.Bitmaps;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Encodings;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Sazanami.Concurrency;
 

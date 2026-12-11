@@ -215,4 +215,35 @@ public class Utf8TextTests
         Assert.Equal(2, Utf8Text.CodePointEnd([0xFF, 0x41, 0x42], 2));
         Assert.Throws<ArgumentOutOfRangeException>(() => Utf8Text.CodePointEnd("a"u8, -1));
     }
+
+    [Fact]
+    public void Utf16UnitEnd_cuts_as_Java_counts_string_length()
+    {
+        var random = new Random(1601);
+        for (int round = 0; round < 20_000; round++)
+        {
+            var text = new StringBuilder();
+            for (int i = random.Next(0, 40); i > 0; i--)
+                text.Append(char.ConvertFromUtf32(random.Next(4) switch { 0 => random.Next(0x20, 0x80), 1 => random.Next(0x80, 0x800), 2 => random.Next(0xE000, 0x10000), _ => random.Next(0x10000, 0x110000) }));
+            string s = text.ToString();
+            byte[] utf8 = Encoding.UTF8.GetBytes(s);
+            int count = random.Next(0, s.Length + 3);
+            // The longest prefix of at most count UTF-16 units that does not split a surrogate pair.
+            int units = Math.Min(count, s.Length);
+            if (units > 0 && units < s.Length && char.IsHighSurrogate(s[units - 1])) units--;
+            Assert.Equal(Encoding.UTF8.GetByteCount(s.AsSpan(0, units)), Utf8Text.Utf16UnitEnd(utf8, count));
+        }
+    }
+
+    [Fact]
+    public void Utf16UnitEnd_edges()
+    {
+        Assert.Equal(0, Utf8Text.Utf16UnitEnd("abc"u8, 0));
+        Assert.Equal(0, Utf8Text.Utf16UnitEnd([], 5));
+        Assert.Equal(3, Utf8Text.Utf16UnitEnd("aé"u8, 2));
+        Assert.Equal(1, Utf8Text.Utf16UnitEnd("a😀"u8, 2)); // the pair is two units: not cut in half
+        Assert.Equal(5, Utf8Text.Utf16UnitEnd("a😀"u8, 3));
+        Assert.Equal(4, Utf8Text.Utf16UnitEnd("€x"u8, 2));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Utf8Text.Utf16UnitEnd("a"u8, -1));
+    }
 }

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Kaminari.Sazanami.Encodings;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;

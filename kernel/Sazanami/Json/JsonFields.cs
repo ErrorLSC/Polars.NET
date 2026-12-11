@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 
@@ -31,7 +32,7 @@ internal static class JsonFields
     /// <summary>The longest field name looked up (longer names match none, escaped or not).</summary>
     private const int NameBytes = 256;
 
-    /// <summary>Field names as UTF-8, to look up with <see cref="Collect(ref JsonTokenReader, byte[][], Span{JsonSlot})"/>.</summary>
+    /// <summary>Field names as UTF-8, to look up with <see cref="Collect(ref JsonTokenReader, byte[][], Span{JsonSlot}, int)"/>.</summary>
     public static byte[][] Names(params string[] names) => [.. names.Select(Encoding.UTF8.GetBytes)];
 
     /// <summary>The value at the start of <paramref name="text"/> (nothing may follow it), as a slot of the text.</summary>
@@ -49,9 +50,13 @@ internal static class JsonFields
 
     /// <summary>
     /// The fields of the object the reader stands on (left on its end): the last value of each name of
-    /// <paramref name="names"/> into the slot of the same index; the others are passed over.
+    /// <paramref name="names"/> into the slot of the same index; the others are passed over. Values nested
+    /// <paramref name="maxDepth"/> levels deep or more are refused (the reader's own limit by default; 64 is a JSON
+    /// document reader's).
     /// </summary>
-    public static void Collect(ref JsonTokenReader reader, byte[][] names, scoped Span<JsonSlot> slots)
+    /// <exception cref="JsonSyntaxException">A value is nested deeper than <paramref name="maxDepth"/> levels.</exception>
+    [SkipLocalsInit] // the name scratch is written before it is read
+    public static void Collect(ref JsonTokenReader reader, byte[][] names, scoped Span<JsonSlot> slots, int maxDepth = JsonTokenReader.MaxDepth)
     {
         Span<byte> scratch = stackalloc byte[NameBytes];
         int expected = 0;
@@ -60,11 +65,24 @@ internal static class JsonFields
             ReadOnlySpan<byte> name = Name(in reader, scratch);
             int index = expected < names.Length && name.SequenceEqual(names[expected]) ? expected : Find(name, names);
             reader.Read();
-            JsonSlot value = Here(ref reader);
+            JsonSlot value = Here(ref reader, maxDepth);
             if (index < 0) continue;
             slots[index] = value;
             expected = index + 1;
         }
+    }
+
+    /// <summary>
+    /// The index in <paramref name="names"/> of the property name the reader stands on (unescaped when escaped); -1 when
+    /// it is none of them.
+    /// </summary>
+    [SkipLocalsInit] // the name scratch is written before it is read
+    public static int IndexOfName(in JsonTokenReader reader, byte[][] names)
+    {
+        if (!reader.ValueIsEscaped) return Find(reader.ValueSpan, names);
+        if (reader.ValueSpan.Length > NameBytes) return -1;
+        Span<byte> scratch = stackalloc byte[NameBytes];
+        return Find(scratch[..reader.CopyString(scratch)], names);
     }
 
     /// <summary>The fields of the object in <paramref name="obj"/> (a slot of <paramref name="source"/>), as slots of the source.</summary>
@@ -185,25 +203,37 @@ internal static class JsonFields
     public static ReadOnlySpan<byte> Text(ReadOnlySpan<byte> source, JsonSlot slot) =>
         slot.Type == JsonTokenType.String ? source.Slice(slot.Start - 1, slot.Length + 2) : source.Slice(slot.Start, slot.Length);
 
-    /// <summary>Past the value the reader stands on (to its last token).</summary>
-    public static void Skip(ref JsonTokenReader reader)
+    /// <summary>
+    /// Past the value the reader stands on (to its last token), refusing values nested <paramref name="maxDepth"/>
+    /// levels deep or more (the reader's own limit by default).
+    /// </summary>
+    /// <exception cref="JsonSyntaxException">The value is nested deeper than <paramref name="maxDepth"/> levels.</exception>
+    public static void Skip(ref JsonTokenReader reader, int maxDepth = JsonTokenReader.MaxDepth)
     {
         if (reader.TokenType is not (JsonTokenType.StartObject or JsonTokenType.StartArray)) return;
         int depth = reader.CurrentDepth;
         while (reader.Read())
         {
-            if (reader.TokenType is JsonTokenType.EndObject or JsonTokenType.EndArray && reader.CurrentDepth == depth) return;
+            switch (reader.TokenType)
+            {
+                case JsonTokenType.StartObject or JsonTokenType.StartArray:
+                    if (reader.CurrentDepth >= maxDepth)
+                        throw new JsonSyntaxException($"Nesting deeper than {maxDepth} levels.", reader.TokenStartIndex);
+                    break;
+                case JsonTokenType.EndObject or JsonTokenType.EndArray when reader.CurrentDepth == depth:
+                    return;
+            }
         }
     }
 
     /// <summary>The slot of the value the reader stands on (left on its last token).</summary>
-    private static JsonSlot Here(ref JsonTokenReader reader)
+    private static JsonSlot Here(ref JsonTokenReader reader, int maxDepth = JsonTokenReader.MaxDepth)
     {
         int start = reader.TokenStartIndex;
         JsonTokenType type = reader.TokenType;
         if (type is JsonTokenType.StartObject or JsonTokenType.StartArray)
         {
-            Skip(ref reader);
+            Skip(ref reader, maxDepth);
             return new JsonSlot(type, start, reader.BytesConsumed - start, false);
         }
         return new JsonSlot(type, type == JsonTokenType.String ? start + 1 : start, reader.ValueSpan.Length, reader.ValueIsEscaped);

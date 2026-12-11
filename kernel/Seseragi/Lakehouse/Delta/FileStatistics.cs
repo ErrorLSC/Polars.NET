@@ -604,7 +604,7 @@ public static class FileStatistics
         static bool Written(in Bound bound, DeltaType type, bool isMax, ReadOnlySpan<byte> footer) => type switch
         {
             PrimitiveType { Name: PrimitiveType.Float or PrimitiveType.Double } => double.IsFinite(bound.Float),
-            PrimitiveType { Name: PrimitiveType.String } => !isMax || Utf16Cut(bound.Bytes.In(footer)) == bound.Bytes.Length,
+            PrimitiveType { Name: PrimitiveType.String } => !isMax || Utf8Text.Utf16UnitEnd(bound.Bytes.In(footer), StringPrefixLength) == bound.Bytes.Length,
             PrimitiveType { Name: PrimitiveType.Date } => DayOf(bound) >= DateOnly.MinValue,
             PrimitiveType { Name: PrimitiveType.Timestamp or PrimitiveType.TimestampNtz } => InstantOf(bound) >= DateTime.MinValue,
             _ => true,
@@ -806,7 +806,7 @@ public static class FileStatistics
                 }
                 case PrimitiveType { Name: PrimitiveType.String }:
                     ReadOnlySpan<byte> utf8 = bound.Bytes.In(footer);
-                    json.WriteStringValue(utf8[..Utf16Cut(utf8)]);
+                    json.WriteStringValue(utf8[..Utf8Text.Utf16UnitEnd(utf8, StringPrefixLength)]);
                     return;
                 default:
                     json.WriteNumberValue(checked((long)bound.Integer));
@@ -973,30 +973,6 @@ public static class FileStatistics
         long micros = checked((long)bound.Integer);
         long millis = micros / 1000 - (micros % 1000 < 0 ? 1 : 0); // floor
         return DateTime.UnixEpoch.AddMilliseconds(millis);
-    }
-
-    /// <summary>
-    /// The UTF-8 bytes of the first <see cref="StringPrefixLength"/> UTF-16 code units of valid UTF-8 text (all of
-    /// it when shorter), without splitting a surrogate pair: a cut minimum is still a lower bound.
-    /// </summary>
-    private static int Utf16Cut(ReadOnlySpan<byte> utf8)
-    {
-        int units = 0, at = 0;
-        while (at < utf8.Length)
-        {
-            byte lead = utf8[at];
-            (int length, int width) = lead switch
-            {
-                < 0x80 => (1, 1),
-                < 0xE0 => (2, 1),
-                < 0xF0 => (3, 1),
-                _ => (4, 2),
-            };
-            if (units + width > StringPrefixLength) break;
-            units += width;
-            at += length;
-        }
-        return at;
     }
 
 }

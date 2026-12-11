@@ -35,4 +35,43 @@ public class JsonFieldsTests
     [InlineData("  ")]
     public void No_value_is_refused(string text) =>
         Assert.Throws<JsonSyntaxException>(() => JsonFields.Root(Encoding.UTF8.GetBytes(text)));
+
+    [Fact]
+    public void A_depth_limit_refuses_deeper_values_and_the_default_is_the_readers_own()
+    {
+        byte[] text = Encoding.UTF8.GetBytes("{\"a\":" + new string('[', 70) + new string(']', 70) + ",\"b\":2}");
+        byte[][] names = JsonFields.Names("a", "b");
+        JsonSlot[] slots = new JsonSlot[2];
+        var reader = JsonTokenReader.Value(text);
+        reader.Read();
+        JsonFields.Collect(ref reader, names, slots);
+        Assert.Equal(JsonTokenType.StartArray, slots[0].Type);
+        Assert.Equal(JsonTokenType.Number, slots[1].Type);
+
+        bool refused = false;
+        try
+        {
+            var limited = JsonTokenReader.Value(text);
+            limited.Read();
+            JsonFields.Collect(ref limited, names, new JsonSlot[2], maxDepth: 64);
+        }
+        catch (JsonSyntaxException e)
+        {
+            refused = e.Message == "Nesting deeper than 64 levels.";
+        }
+        Assert.True(refused);
+    }
+
+    [Fact]
+    public void IndexOfName_finds_escaped_names_and_ignores_others()
+    {
+        byte[][] names = JsonFields.Names("add", "remove");
+        var reader = JsonTokenReader.Value("{\"x\":1,\"rem\\u006fve\":2}"u8);
+        reader.Read();
+        reader.Read();
+        Assert.Equal(-1, JsonFields.IndexOfName(in reader, names));
+        reader.Read();
+        reader.Read();
+        Assert.Equal(1, JsonFields.IndexOfName(in reader, names));
+    }
 }

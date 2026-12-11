@@ -95,6 +95,44 @@ internal static class Utf8Text
     }
 
     /// <summary>
+    /// The end of the first <paramref name="count"/> UTF-16 code units of UTF-8 <paramref name="text"/> (the text's
+    /// length when it holds no more), never inside a surrogate pair: a character beyond the Basic Multilingual Plane (a
+    /// 4-byte sequence) is two units, taken whole or not at all. For strings cut as Java and Spark cut them (a cut
+    /// minimum is still a lower bound). The text is taken as valid UTF-8: a sequence's length comes from its lead byte.
+    /// </summary>
+    public static int Utf16UnitEnd(ReadOnlySpan<byte> text, int count)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+        if (count >= text.Length) return text.Length; // never more units than bytes
+        int at = 0;
+        while (count > 0 && at < text.Length)
+        {
+            // ASCII runs a vector at a time: a byte below 0x80 is one unit.
+            int run = Math.Min(count, text.Length - at);
+            int ascii = text.Slice(at, run).IndexOfAnyExceptInRange((byte)0, (byte)0x7F);
+            if (ascii < 0)
+            {
+                at += run;
+                count -= run;
+                continue;
+            }
+            at += ascii;
+            count -= ascii;
+            if (count == 0) break;
+            (int length, int units) = text[at] switch
+            {
+                < 0xE0 => (2, 1),
+                < 0xF0 => (3, 1),
+                _ => (4, 2),
+            };
+            if (units > count) break;
+            at += length;
+            count -= units;
+        }
+        return Math.Min(at, text.Length);
+    }
+
+    /// <summary>
     /// An upper bound of <paramref name="text"/> in at most <paramref name="limit"/> + 1 bytes, written into
     /// <paramref name="into"/> (<see cref="CharacterEnd"/> + 4 bytes or more): its prefix up to <see cref="CharacterEnd"/>
     /// with the last character replaced by the next code point (past the surrogates), a last character that has none

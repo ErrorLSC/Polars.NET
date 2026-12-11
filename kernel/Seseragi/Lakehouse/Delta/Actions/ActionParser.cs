@@ -129,18 +129,17 @@ public static class ActionParser
     {
         if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
         {
-            if (reader.TokenType is JsonTokenType.StartArray) Skip(ref reader);
+            if (reader.TokenType is JsonTokenType.StartArray) JsonFields.Skip(ref reader, MaxDepth);
             reader.Read();
             throw new DeltaException("A log line is not a JSON object.");
         }
         DeltaAction? action = null;
-        Span<byte> scratch = stackalloc byte[NameBytes];
         while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
         {
-            int kind = action is null ? Find(Name(in reader, scratch), Kinds) : -1;
+            int kind = action is null ? JsonFields.IndexOfName(in reader, Kinds) : -1;
             reader.Read();
             if (kind >= 0 && reader.TokenType == JsonTokenType.StartObject) action = ReadAction(kind, ref reader, shared);
-            else Skip(ref reader);
+            else JsonFields.Skip(ref reader, MaxDepth);
         }
         reader.Read(); // nothing else on the line
         return action;
@@ -148,7 +147,7 @@ public static class ActionParser
 
     // The action kinds, as the fields of a line name them.
     private static readonly byte[][] Kinds =
-        Names("sidecar", "checkpointMetadata", "add", "remove", "metaData", "protocol", "txn", "cdc", "domainMetadata", "commitInfo");
+        JsonFields.Names("sidecar", "checkpointMetadata", "add", "remove", "metaData", "protocol", "txn", "cdc", "domainMetadata", "commitInfo");
 
     // The action of kind (an index of Kinds), the reader on its object's start (left on its end).
     private static DeltaAction ReadAction(int kind, ref JsonTokenReader reader, SharedValues shared)
@@ -159,8 +158,8 @@ public static class ActionParser
         {
             case 0:
             {
-                Span<Slot> f = stackalloc Slot[SidecarFields.Length];
-                Collect(ref reader, SidecarFields, f);
+                Span<JsonSlot> f = stackalloc JsonSlot[SidecarFields.Length];
+                JsonFields.Collect(ref reader, SidecarFields, f, MaxDepth);
                 return new SidecarAction
                 {
                     Path = Required(source, f[0], "path", "sidecar"),
@@ -170,14 +169,14 @@ public static class ActionParser
             }
             case 1:
             {
-                Span<Slot> f = stackalloc Slot[CheckpointMetadataFields.Length];
-                Collect(ref reader, CheckpointMetadataFields, f);
+                Span<JsonSlot> f = stackalloc JsonSlot[CheckpointMetadataFields.Length];
+                JsonFields.Collect(ref reader, CheckpointMetadataFields, f, MaxDepth);
                 return new CheckpointMetadataAction { Version = Long(source, f[0]) ?? throw Missing("version", "checkpointMetadata") };
             }
             case 2:
             {
-                Span<Slot> f = stackalloc Slot[AddFields.Length];
-                Collect(ref reader, AddFields, f);
+                Span<JsonSlot> f = stackalloc JsonSlot[AddFields.Length];
+                JsonFields.Collect(ref reader, AddFields, f, MaxDepth);
                 return new AddAction
                 {
                     Path = Required(source, f[0], "path", "add"),
@@ -195,8 +194,8 @@ public static class ActionParser
             }
             case 3:
             {
-                Span<Slot> f = stackalloc Slot[RemoveFields.Length];
-                Collect(ref reader, RemoveFields, f);
+                Span<JsonSlot> f = stackalloc JsonSlot[RemoveFields.Length];
+                JsonFields.Collect(ref reader, RemoveFields, f, MaxDepth);
                 return new RemoveAction
                 {
                     Path = Required(source, f[0], "path", "remove"),
@@ -212,14 +211,14 @@ public static class ActionParser
             }
             case 4:
             {
-                Span<Slot> f = stackalloc Slot[MetadataFields.Length];
-                Collect(ref reader, MetadataFields, f);
+                Span<JsonSlot> f = stackalloc JsonSlot[MetadataFields.Length];
+                JsonFields.Collect(ref reader, MetadataFields, f, MaxDepth);
                 string provider = "parquet";
                 IReadOnlyDictionary<string, string> formatOptions = EmptyMap.Instance;
                 if (f[3].Type == JsonTokenType.StartObject)
                 {
-                    Span<Slot> format = stackalloc Slot[FormatFields.Length];
-                    CollectIn(source, f[3], FormatFields, format);
+                    Span<JsonSlot> format = stackalloc JsonSlot[FormatFields.Length];
+                    JsonFields.Collect(source, f[3], FormatFields, format, "metaData.format");
                     provider = Str(source, format[0]) ?? provider;
                     formatOptions = Map(source, format[1]);
                 }
@@ -238,8 +237,8 @@ public static class ActionParser
             }
             case 5:
             {
-                Span<Slot> f = stackalloc Slot[ProtocolFields.Length];
-                Collect(ref reader, ProtocolFields, f);
+                Span<JsonSlot> f = stackalloc JsonSlot[ProtocolFields.Length];
+                JsonFields.Collect(ref reader, ProtocolFields, f, MaxDepth);
                 return new ProtocolAction
                 {
                     MinReaderVersion = (int)(Long(source, f[0]) ?? throw Missing("minReaderVersion", "protocol")),
@@ -250,8 +249,8 @@ public static class ActionParser
             }
             case 6:
             {
-                Span<Slot> f = stackalloc Slot[TxnFields.Length];
-                Collect(ref reader, TxnFields, f);
+                Span<JsonSlot> f = stackalloc JsonSlot[TxnFields.Length];
+                JsonFields.Collect(ref reader, TxnFields, f, MaxDepth);
                 return new TxnAction
                 {
                     AppId = Required(source, f[0], "appId", "txn"),
@@ -261,8 +260,8 @@ public static class ActionParser
             }
             case 7:
             {
-                Span<Slot> f = stackalloc Slot[CdcFields.Length];
-                Collect(ref reader, CdcFields, f);
+                Span<JsonSlot> f = stackalloc JsonSlot[CdcFields.Length];
+                JsonFields.Collect(ref reader, CdcFields, f, MaxDepth);
                 return new CdcAction
                 {
                     Path = Required(source, f[0], "path", "cdc"),
@@ -273,8 +272,8 @@ public static class ActionParser
             }
             case 8:
             {
-                Span<Slot> f = stackalloc Slot[DomainMetadataFields.Length];
-                Collect(ref reader, DomainMetadataFields, f);
+                Span<JsonSlot> f = stackalloc JsonSlot[DomainMetadataFields.Length];
+                JsonFields.Collect(ref reader, DomainMetadataFields, f, MaxDepth);
                 return new DomainMetadataAction
                 {
                     Domain = Required(source, f[0], "domain", "domainMetadata"),
@@ -284,8 +283,8 @@ public static class ActionParser
             }
             default:
             {
-                Span<Slot> f = stackalloc Slot[CommitInfoFields.Length];
-                Collect(ref reader, CommitInfoFields, f);
+                Span<JsonSlot> f = stackalloc JsonSlot[CommitInfoFields.Length];
+                JsonFields.Collect(ref reader, CommitInfoFields, f, MaxDepth);
                 return new CommitInfoAction
                 {
                     Json = Encoding.UTF8.GetString(source[start..reader.BytesConsumed]),
@@ -297,29 +296,27 @@ public static class ActionParser
         }
     }
 
-    private static readonly byte[][] SidecarFields = Names("path", "sizeInBytes", "modificationTime");
-    private static readonly byte[][] CheckpointMetadataFields = Names("version");
-    private static readonly byte[][] AddFields = Names("path", "partitionValues", "size", "modificationTime", "dataChange", "stats", "tags",
+    private static readonly byte[][] SidecarFields = JsonFields.Names("path", "sizeInBytes", "modificationTime");
+    private static readonly byte[][] CheckpointMetadataFields = JsonFields.Names("version");
+    private static readonly byte[][] AddFields = JsonFields.Names("path", "partitionValues", "size", "modificationTime", "dataChange", "stats", "tags",
         "deletionVector", "baseRowId", "defaultRowCommitVersion", "clusteringProvider");
-    private static readonly byte[][] RemoveFields = Names("path", "deletionTimestamp", "dataChange", "extendedFileMetadata", "partitionValues",
+    private static readonly byte[][] RemoveFields = JsonFields.Names("path", "deletionTimestamp", "dataChange", "extendedFileMetadata", "partitionValues",
         "size", "deletionVector", "baseRowId", "defaultRowCommitVersion");
-    private static readonly byte[][] CdcFields = Names("path", "partitionValues", "size", "tags");
-    private static readonly byte[][] MetadataFields = Names("id", "name", "description", "format", "schemaString", "partitionColumns",
+    private static readonly byte[][] CdcFields = JsonFields.Names("path", "partitionValues", "size", "tags");
+    private static readonly byte[][] MetadataFields = JsonFields.Names("id", "name", "description", "format", "schemaString", "partitionColumns",
         "configuration", "createdTime");
-    private static readonly byte[][] FormatFields = Names("provider", "options");
-    private static readonly byte[][] ProtocolFields = Names("minReaderVersion", "minWriterVersion", "readerFeatures", "writerFeatures");
-    private static readonly byte[][] TxnFields = Names("appId", "version", "lastUpdated");
-    private static readonly byte[][] DomainMetadataFields = Names("domain", "configuration", "removed");
-    private static readonly byte[][] CommitInfoFields = Names("timestamp", "inCommitTimestamp", "operation");
-    private static readonly byte[][] DeletionVectorFields = Names("storageType", "pathOrInlineDv", "offset", "sizeInBytes", "cardinality");
+    private static readonly byte[][] FormatFields = JsonFields.Names("provider", "options");
+    private static readonly byte[][] ProtocolFields = JsonFields.Names("minReaderVersion", "minWriterVersion", "readerFeatures", "writerFeatures");
+    private static readonly byte[][] TxnFields = JsonFields.Names("appId", "version", "lastUpdated");
+    private static readonly byte[][] DomainMetadataFields = JsonFields.Names("domain", "configuration", "removed");
+    private static readonly byte[][] CommitInfoFields = JsonFields.Names("timestamp", "inCommitTimestamp", "operation");
+    private static readonly byte[][] DeletionVectorFields = JsonFields.Names("storageType", "pathOrInlineDv", "offset", "sizeInBytes", "cardinality");
 
-    private static byte[][] Names(params string[] names) => [.. names.Select(Encoding.UTF8.GetBytes)];
-
-    private static DeletionVectorDescriptor? ReadDeletionVector(ReadOnlySpan<byte> source, Slot slot)
+    private static DeletionVectorDescriptor? ReadDeletionVector(ReadOnlySpan<byte> source, JsonSlot slot)
     {
         if (slot.Type != JsonTokenType.StartObject) return null;
-        Span<Slot> f = stackalloc Slot[DeletionVectorFields.Length];
-        CollectIn(source, slot, DeletionVectorFields, f);
+        Span<JsonSlot> f = stackalloc JsonSlot[DeletionVectorFields.Length];
+        JsonFields.Collect(source, slot, DeletionVectorFields, f, "deletionVector");
         return new DeletionVectorDescriptor
         {
             StorageType = Required(source, f[0], "storageType", "deletionVector"),
@@ -342,7 +339,7 @@ public static class ActionParser
 
         public ByteArena Texts { get; } = new(firstChunkBytes);
 
-        public IReadOnlyDictionary<string, string?>? PartitionValues(ReadOnlySpan<byte> source, Slot slot)
+        public IReadOnlyDictionary<string, string?>? PartitionValues(ReadOnlySpan<byte> source, JsonSlot slot)
         {
             if (slot.Type != JsonTokenType.StartObject) return null;
             ReadOnlySpan<byte> text = source.Slice(slot.Start, slot.Length);
@@ -361,96 +358,18 @@ public static class ActionParser
         public void Dispose() => _mapTexts?.Dispose();
     }
 
-    // ------------------------------------------------------------------ a field's last value
-
-    /// <summary>
-    /// Where a field's value is in the line: a string's content (escaped as written) or a number's or literal's text, an
-    /// object's or array's whole text; None when the field is absent.
-    /// </summary>
-    private readonly record struct Slot(JsonTokenType Type, int Start, int Length, bool Escaped);
-
-    /// <summary>The longest field name looked up (longer names match none of them, escaped or not).</summary>
-    private const int NameBytes = 256;
-
-    // The fields of an object (the reader on its start, left on its end): the last value of each name of names.
-    private static void Collect(ref JsonTokenReader reader, byte[][] names, scoped Span<Slot> slots)
-    {
-        Span<byte> scratch = stackalloc byte[NameBytes];
-        int expected = 0;
-        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
-        {
-            ReadOnlySpan<byte> name = Name(in reader, scratch);
-            int index = expected < names.Length && name.SequenceEqual(names[expected]) ? expected : Find(name, names);
-            reader.Read();
-            int start = reader.TokenStartIndex;
-            JsonTokenType type = reader.TokenType;
-            if (type is JsonTokenType.StartObject or JsonTokenType.StartArray)
-            {
-                Skip(ref reader);
-                if (index >= 0) slots[index] = new Slot(type, start, reader.BytesConsumed - start, false);
-            }
-            else if (index >= 0)
-                slots[index] = new Slot(type, type == JsonTokenType.String ? start + 1 : start, reader.ValueSpan.Length, reader.ValueIsEscaped);
-            if (index >= 0) expected = index + 1;
-        }
-    }
-
-    // The fields of the object in slot, as Collect reads them (slots of the whole line).
-    private static void CollectIn(ReadOnlySpan<byte> source, Slot slot, byte[][] names, scoped Span<Slot> slots)
-    {
-        var reader = JsonTokenReader.Value(source.Slice(slot.Start, slot.Length));
-        reader.Read();
-        Collect(ref reader, names, slots);
-        foreach (ref Slot s in slots)
-            if (s.Type != JsonTokenType.None) s = s with { Start = s.Start + slot.Start };
-    }
-
-    // The name the reader stands on, unescaped (in scratch when escaped; empty when too long to be one looked up).
-    private static ReadOnlySpan<byte> Name(in JsonTokenReader reader, Span<byte> scratch)
-    {
-        if (!reader.ValueIsEscaped) return reader.ValueSpan;
-        return reader.ValueSpan.Length > scratch.Length ? [] : scratch[..reader.CopyString(scratch)];
-    }
-
-    private static int Find(ReadOnlySpan<byte> name, byte[][] names)
-    {
-        for (int i = 0; i < names.Length; i++)
-            if (name.SequenceEqual(names[i])) return i;
-        return -1;
-    }
-
-    // Past the value the reader stands on (to its last token), refusing nesting deeper than a JSON document allows.
-    private static void Skip(ref JsonTokenReader reader)
-    {
-        if (reader.TokenType is not (JsonTokenType.StartObject or JsonTokenType.StartArray)) return;
-        int depth = reader.CurrentDepth; // a field's value: never deep itself
-        while (reader.Read())
-        {
-            switch (reader.TokenType)
-            {
-                case JsonTokenType.StartObject or JsonTokenType.StartArray:
-                    if (reader.CurrentDepth >= MaxDepth) throw TooDeep(reader.TokenStartIndex);
-                    break;
-                case JsonTokenType.EndObject or JsonTokenType.EndArray when reader.CurrentDepth == depth:
-                    return;
-            }
-        }
-    }
-
-    private static JsonSyntaxException TooDeep(int position) => new($"Nesting deeper than {MaxDepth} levels.", position);
-
     // ------------------------------------------------------------------ values, as a JSON document reader reads them
 
     private static DeltaException Missing(string field, string action) =>
         new($"A '{action}' action lacks the required field '{field}'.");
 
-    private static string? Str(ReadOnlySpan<byte> source, Slot slot) =>
+    private static string? Str(ReadOnlySpan<byte> source, JsonSlot slot) =>
         slot.Type == JsonTokenType.String ? Text(source, slot) : null;
 
-    private static string Required(ReadOnlySpan<byte> source, Slot slot, string name, string action) => Str(source, slot) ?? throw Missing(name, action);
+    private static string Required(ReadOnlySpan<byte> source, JsonSlot slot, string name, string action) => Str(source, slot) ?? throw Missing(name, action);
 
     // A number that must be a whole 64-bit integer (anything else is an error, as reading it as Int64 is).
-    private static long? Long(ReadOnlySpan<byte> source, Slot slot)
+    private static long? Long(ReadOnlySpan<byte> source, JsonSlot slot)
     {
         if (slot.Type != JsonTokenType.Number) return null;
         ReadOnlySpan<byte> text = source.Slice(slot.Start, slot.Length);
@@ -459,7 +378,7 @@ public static class ActionParser
         throw new FormatException($"The number {Encoding.UTF8.GetString(text)} is not a 64-bit integer.");
     }
 
-    private static bool Bool(Slot slot, bool fallback) => slot.Type switch
+    private static bool Bool(JsonSlot slot, bool fallback) => slot.Type switch
     {
         JsonTokenType.True => true,
         JsonTokenType.False => false,
@@ -467,7 +386,7 @@ public static class ActionParser
     };
 
     // An array of strings (null items kept); an item of another kind is an error.
-    private static List<string>? Strings(ReadOnlySpan<byte> source, Slot slot)
+    private static List<string>? Strings(ReadOnlySpan<byte> source, JsonSlot slot)
     {
         if (slot.Type != JsonTokenType.StartArray) return null;
         var reader = JsonTokenReader.Value(source.Slice(slot.Start, slot.Length));
@@ -485,7 +404,7 @@ public static class ActionParser
         return list;
     }
 
-    private static IReadOnlyDictionary<string, string> Map(ReadOnlySpan<byte> source, Slot slot)
+    private static IReadOnlyDictionary<string, string> Map(ReadOnlySpan<byte> source, JsonSlot slot)
     {
         Dictionary<string, string?>? map = NullableMap(source, slot);
         if (map is null || map.Count == 0) return EmptyMap.Instance;
@@ -498,7 +417,7 @@ public static class ActionParser
     }
 
     // An object's fields as text: strings unescaped, null as null, anything else as written.
-    private static Dictionary<string, string?>? NullableMap(ReadOnlySpan<byte> source, Slot slot)
+    private static Dictionary<string, string?>? NullableMap(ReadOnlySpan<byte> source, JsonSlot slot)
     {
         if (slot.Type != JsonTokenType.StartObject) return null;
         var reader = JsonTokenReader.Value(source.Slice(slot.Start, slot.Length));
@@ -527,7 +446,7 @@ public static class ActionParser
     }
 
     // A string's value as UTF-8 in texts: its content unescaped.
-    private static ReadOnlyMemory<byte> Utf8(ReadOnlySpan<byte> source, Slot slot, ByteArena texts)
+    private static ReadOnlyMemory<byte> Utf8(ReadOnlySpan<byte> source, JsonSlot slot, ByteArena texts)
     {
         ReadOnlySpan<byte> content = source.Slice(slot.Start, slot.Length);
         if (!slot.Escaped) return texts.Add(content);
@@ -536,7 +455,7 @@ public static class ActionParser
 
     // A string's value: its content unescaped (into scratch written before it is read: not zeroed).
     [System.Runtime.CompilerServices.SkipLocalsInit]
-    private static string Text(ReadOnlySpan<byte> source, Slot slot)
+    private static string Text(ReadOnlySpan<byte> source, JsonSlot slot)
     {
         ReadOnlySpan<byte> content = source.Slice(slot.Start, slot.Length);
         if (!slot.Escaped) return Encoding.UTF8.GetString(content);

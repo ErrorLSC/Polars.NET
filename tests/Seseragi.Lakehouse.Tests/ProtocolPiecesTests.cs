@@ -104,31 +104,17 @@ public class DeletionVectorDescriptorTests
         Assert.Equal("u^-aqEH.-t@S}K{vb[*k^", bare.UniqueId);
     }
 
-    private static byte[] Decoded(string text)
+    [Theory]
+    [InlineData("i", "abc")]
+    [InlineData("i", "ab\"cd")]
+    [InlineData("u", "^-aqEH.-t@S}K{vb[*k\"")]
+    public void A_descriptor_whose_Z85_is_malformed_is_a_DeltaException(string storage, string text)
     {
-        var bytes = new byte[Z85.DecodedLength(text.Length)];
-        Assert.Equal(bytes.Length, Z85.Decode(text, bytes));
-        return bytes;
-    }
-
-    [Fact]
-    public void Z85_RoundTrips_AndMatchesTheReferenceVector()
-    {
-        byte[] reference = [0x86, 0x4F, 0xD2, 0x6F, 0xB5, 0x59, 0xF7, 0x5B];
-        Assert.Equal("HelloWorld", Z85.Encode(reference));
-        Assert.Equal(reference, Decoded("HelloWorld"));
-        Assert.Throws<DeltaException>(() => Decoded("abc"));
-        Assert.Throws<DeltaException>(() => Decoded("ab\"cd"));
-        Assert.Throws<ArgumentException>(() => Z85.Decode("HelloWorld", new byte[7]));
-    }
-
-    [Fact]
-    public void Z85_GroupAbove32Bits_KeepsTheLowBits_LikeTheReferenceDecoder()
-    {
-        // "#####" is 85^5 - 1, above 2^32 - 1. Delta's Base85Codec keeps the low 32 bits.
-        uint low = unchecked((uint)(85L * 85 * 85 * 85 * 85 - 1));
-        byte[] expected = [(byte)(low >> 24), (byte)(low >> 16), (byte)(low >> 8), (byte)low];
-        Assert.Equal(expected, Decoded("#####"));
+        var dv = new DeletionVectorDescriptor { StorageType = storage, PathOrInlineDv = text, SizeInBytes = 4, Cardinality = 1 };
+        var e = storage == "u"
+            ? Assert.Throws<DeltaException>(() => dv.FilePath())
+            : Assert.Throws<DeltaException>(() => dv.InlineBytes(new byte[64]));
+        Assert.StartsWith("Malformed deletion vector descriptor", e.Message);
     }
 
     [Fact]

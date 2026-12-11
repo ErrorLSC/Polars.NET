@@ -1,7 +1,7 @@
 # Kaminari.Sazanami.Encodings
 
-Value encodings that more than one file format uses: bit packing, varints, byte stream split, Protocol Buffers and
-dictionaries. Look here before writing a packer, a varint or a hash table of your own.
+Value encodings that more than one file format uses: bit packing, varints, byte stream split, Protocol Buffers,
+dictionaries and Z85 text. Look here before writing a packer, a varint or a hash table of your own.
 
 ## Which one to use
 
@@ -15,6 +15,7 @@ dictionaries. Look here before writing a packer, a varint or a hash table of you
 | The Protocol Buffers wire format | `ProtobufReader` (a `ref struct` over a span) / `ProtobufWriter` (into a `NativeBufferWriter`) |
 | Distinct values in order of first appearance, with the index of each (dictionary encoding) | `FixedValueDictionary<T>` (fixed-width values) / `ByteArrayDictionary` (byte strings) |
 | A fast non-cryptographic hash of bytes | `ByteHash` (`Of`, `Mix`) |
+| Z85 text (ZeroMQ's base-85: 4 bytes as 5 characters; Delta's inline deletion vectors and their file ids) | `Z85` (`Encode`, `Decode`, `DecodedLength`) |
 
 ## Varints
 
