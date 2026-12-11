@@ -11,6 +11,7 @@ using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Arrow.Interop;
 using CArrowArrayStream = Kaminari.Sazanami.Arrow.Interop.CArrowArrayStream;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Arrow;
 /// <summary>
@@ -264,7 +265,7 @@ public static unsafe class ArrowStreamInterop
         {
             try
             {
-                while (stream.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult() is { } batch) yield return batch;
+                while (DualMode.Sync(stream.ReadNextRecordBatchAsync()) is { } batch) yield return batch;
             }
             finally
             {
@@ -508,7 +509,7 @@ public sealed class ArrowStreamEnumerable(IArrowArrayStream stream) : IEnumerabl
         {
             _current?.Dispose();
 
-            _current = stream.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult();
+            _current = DualMode.Sync(stream.ReadNextRecordBatchAsync());
 
             return _current != null;
         }

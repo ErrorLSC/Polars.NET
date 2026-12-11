@@ -8,6 +8,7 @@ using Kaminari.Seseragi.Lakehouse.Catalog.Http;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Catalog.Unity;
 
@@ -86,7 +87,7 @@ public sealed partial class UnityCatalogClient
     /// <summary>Whether the Delta API knows the table.</summary>
     /// <exception cref="CatalogException">The catalog could not answer.</exception>
     public bool DeltaTableExists(string catalogName, string schemaName, string tableName) =>
-        DeltaTableExistsCore(catalogName, schemaName, tableName, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(DeltaTableExistsCore(catalogName, schemaName, tableName, false, default));
 
     /// <inheritdoc cref="DeltaTableExists"/>
     internal async ValueTask<bool> DeltaTableExistsCore(string catalogName, string schemaName, string tableName, bool async, CancellationToken ct)
@@ -105,7 +106,7 @@ public sealed partial class UnityCatalogClient
     /// <summary>Stages a managed table (Delta API <c>staging-tables</c>): its id, location and what version 0 needs.</summary>
     /// <exception cref="CatalogException">The catalog refused it or could not be reached.</exception>
     public UnityStagingTable CreateStagingTable(string catalogName, string schemaName, string tableName) =>
-        CreateStagingTableCore(catalogName, schemaName, tableName, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(CreateStagingTableCore(catalogName, schemaName, tableName, false, default));
 
     /// <inheritdoc cref="CreateStagingTable"/>
     internal async ValueTask<UnityStagingTable> CreateStagingTableCore(string catalogName, string schemaName, string tableName, bool async, CancellationToken ct)
@@ -122,7 +123,7 @@ public sealed partial class UnityCatalogClient
     /// <param name="request">The request (JSON), as <c>UnityManagedTables.CreateRequest</c> writes it.</param>
     /// <exception cref="CatalogException">The catalog refused it (with its status code) or could not be reached.</exception>
     public void CreateDeltaTable(string catalogName, string schemaName, ReadOnlyMemory<byte> request) =>
-        CreateDeltaTableCore(catalogName, schemaName, request, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(CreateDeltaTableCore(catalogName, schemaName, request, false, default));
 
     /// <inheritdoc cref="CreateDeltaTable"/>
     internal ValueTask CreateDeltaTableCore(string catalogName, string schemaName, ReadOnlyMemory<byte> request, bool async, CancellationToken ct) =>
@@ -134,7 +135,7 @@ public sealed partial class UnityCatalogClient
     /// </summary>
     /// <exception cref="CatalogException">The catalog refused it or could not be reached.</exception>
     public TemporaryCredentials GetStagingTableCredentials(string tableId, string location) =>
-        GetStagingTableCredentialsCore(tableId, location, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(GetStagingTableCredentialsCore(tableId, location, false, default));
 
     /// <inheritdoc cref="GetStagingTableCredentials"/>
     internal async ValueTask<TemporaryCredentials> GetStagingTableCredentialsCore(string tableId, string location, bool async, CancellationToken ct)

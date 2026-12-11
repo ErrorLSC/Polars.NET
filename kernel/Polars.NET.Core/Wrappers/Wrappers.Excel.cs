@@ -4,6 +4,7 @@ using Apache.Arrow.Types;
 using Kaminari.Seseragi.Files.Excel;
 using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Enums;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Wrappers;
 
@@ -153,7 +154,7 @@ public readonly partial struct PolarsWrapper
         var options = ExcelWriteOptionsFor(sheetName, dateFormat, datetimeFormat, timeFormat, durationFormat, includeHeader, autofit, freezeHeader, compressionLevel);
         using var exported = ArrowStreamInterop.ExportToStream(df);
         using var writer = ExcelWriter.Create(stream, exported.Schema, options);
-        while (exported.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult() is { } batch)
+        while (DualMode.Sync(exported.ReadNextRecordBatchAsync()) is { } batch)
         {
             using (batch) writer.Write(batch);
         }

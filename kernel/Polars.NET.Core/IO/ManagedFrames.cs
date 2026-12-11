@@ -10,6 +10,8 @@ using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Wrappers;
+using Kaminari.Sazanami.Concurrency;
+using Polars.NET.Core.Helpers;
 
 namespace Polars.NET.Core.IO;
 
@@ -35,7 +37,11 @@ public static class ManagedFrames
 
         public ValueTask DisposeAsync() => owner.DisposeAsync();
 
-        public void Dispose() => owner.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        public void Dispose()
+        {
+            if (owner is IDisposable disposable) disposable.Dispose(); // the format writers: disposed on this thread
+            else DualMode.Sync(owner.DisposeAsync());
+        }
     }
 
     /// <summary>The Arrow schema the engine exports for a schema (borrowed): what its frames hold.</summary>
@@ -255,7 +261,7 @@ public static class ManagedFrames
 
 
     /// <summary>Exports the frame batch by batch (chunk by chunk, nothing copied) into a writer made with its schema.</summary>
-    internal static async Task WriteFrameAsync(DataFrameHandle df, Func<Schema, FrameWriter> create, bool useAsync, CancellationToken ct)
+    internal static async ValueTask WriteFrameAsync(DataFrameHandle df, Func<Schema, FrameWriter> create, bool useAsync, CancellationToken ct)
     {
         using IArrowArrayStream exported = ArrowStreamInterop.ExportToStream(df, wideIntegers: true);
         FrameWriter writer = create(exported.Schema);
@@ -281,20 +287,20 @@ public static class ManagedFrames
     /// Runs the query on the streaming engine (consumed) and writes its batches as they come into a writer made with
     /// the first's schema (without rows, with <paramref name="empty"/>'s: the query's columns when the format writes them).
     /// </summary>
-    internal static async Task SinkAsync(LazyFrameHandle lf, Func<Schema, FrameWriter> create, bool maintainOrder, bool useAsync, CancellationToken ct,
+    internal static async ValueTask SinkAsync(LazyFrameHandle lf, Func<Schema, FrameWriter> create, bool maintainOrder, bool useAsync, CancellationToken ct,
         Func<Schema>? empty = null)
     {
         ArgumentNullException.ThrowIfNull(lf);
         FrameWriter? writer = null;
         try
         {
-            using CollectBatchesHandle batches = useAsync
-                ? await Task.Run(() => PolarsWrapper.LazyCollectBatches(lf, PlEngine.Streaming, maintainOrder), ct).ConfigureAwait(false)
-                : PolarsWrapper.LazyCollectBatches(lf, PlEngine.Streaming, maintainOrder);
+            // The engine's calls block: an asynchronous sink makes them on a thread of their own, never the pool's.
+            using CollectBatchesHandle batches = await EngineWork.RunAsync(_ => PolarsWrapper.LazyCollectBatches(lf, PlEngine.Streaming, maintainOrder), useAsync, ct)
+                .ConfigureAwait(false);
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
-                var (frame, done) = useAsync ? await Task.Run(() => Next(batches), ct).ConfigureAwait(false) : Next(batches);
+                var (frame, done) = await EngineWork.RunAsync(_ => Next(batches), useAsync, ct).ConfigureAwait(false);
                 using (frame)
                 {
                     if (done) break;

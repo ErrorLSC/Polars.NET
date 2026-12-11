@@ -5,6 +5,7 @@ using System.Data.Common;
 using System.Text.RegularExpressions;
 using Apache.Arrow;
 using Kaminari.Sazanami.Data.Database;
+using Polars.NET.Core.Helpers;
 
 namespace Polars.NET.Core.Data;
 
@@ -129,11 +130,8 @@ internal partial class PolarsDbCommand(IPolarsSqlContext sqlContext) : DbCommand
     }
     protected override Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken)
     {
-        return Task.Run(() =>
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            return ExecuteDbDataReader(behavior);
-        }, cancellationToken);
+        // The query runs in the engine, blocking: on a thread of its own, never the pool's.
+        return EngineWork.RunAsync(_ => ExecuteDbDataReader(behavior), async: true, cancellationToken).AsTask();
     }
 }
 

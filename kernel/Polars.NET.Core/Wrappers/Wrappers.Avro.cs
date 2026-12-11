@@ -5,6 +5,7 @@ using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
 using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Enums;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Wrappers;
 
@@ -77,7 +78,7 @@ public readonly partial struct PolarsWrapper
     // ---------------------------------------------------------------- write
 
     /// <summary>Exports the frame batch by batch and writes each to the Avro writer.</summary>
-    private static async Task WriteAvroCoreAsync(DataFrameHandle df, Stream stream, PlAvroCompression compression, string? name,
+    private static async ValueTask WriteAvroCoreAsync(DataFrameHandle df, Stream stream, PlAvroCompression compression, string? name,
         bool useAsync, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(stream);
@@ -105,11 +106,11 @@ public readonly partial struct PolarsWrapper
     }
 
     public static void WriteAvro(DataFrameHandle df, Stream stream, PlAvroCompression compression, string? name) =>
-        WriteAvroCoreAsync(df, stream, compression, name, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(WriteAvroCoreAsync(df, stream, compression, name, false, default));
 
     public static Task WriteAvroAsync(DataFrameHandle df, Stream stream, PlAvroCompression compression, string? name,
         CancellationToken cancellationToken = default) =>
-        WriteAvroCoreAsync(df, stream, compression, name, true, cancellationToken);
+        WriteAvroCoreAsync(df, stream, compression, name, true, cancellationToken).AsTask();
 
     /// <summary>Writes a file; a failure deletes the partial file (Avro has no footer to tell it is incomplete).</summary>
     public static void WriteAvro(DataFrameHandle df, string path, PlAvroCompression compression, string? name)

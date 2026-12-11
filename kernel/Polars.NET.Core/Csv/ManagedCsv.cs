@@ -12,6 +12,7 @@ using Polars.NET.Core.Enums;
 using Polars.NET.Core.IO.Plugins;
 using Polars.NET.Core.Wrappers;
 using static Polars.NET.Core.IO.ManagedFrames;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Csv;
 
@@ -642,28 +643,28 @@ public static class ManagedCsv
     public static void WriteCsv(DataFrameHandle df, Stream stream, CsvWriteArgs args)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        WriteFrameAsync(df, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args))), false, default).GetAwaiter().GetResult();
+        DualMode.Sync(WriteFrameAsync(df, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args))), false, default));
     }
 
     /// <summary>Writes a frame to a stream with asynchronous writes only (flushed, left open).</summary>
     public static Task WriteCsvAsync(DataFrameHandle df, Stream stream, CsvWriteArgs args, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return WriteFrameAsync(df, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args))), true, cancellationToken);
+        return WriteFrameAsync(df, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args))), true, cancellationToken).AsTask();
     }
 
     /// <summary>Writes a frame to a buffer writer (a <see cref="PipeWriter"/> is flushed as it fills, never completed).</summary>
     public static void WriteCsv(DataFrameHandle df, IBufferWriter<byte> output, CsvWriteArgs args)
     {
         ArgumentNullException.ThrowIfNull(output);
-        WriteFrameAsync(df, schema => Frame(CsvWriter.Create(output, schema, WriteOptions(args))), false, default).GetAwaiter().GetResult();
+        DualMode.Sync(WriteFrameAsync(df, schema => Frame(CsvWriter.Create(output, schema, WriteOptions(args))), false, default));
     }
 
     /// <summary>Writes a frame to a pipe with asynchronous flushes (flushed, not completed).</summary>
     public static Task WriteCsvAsync(DataFrameHandle df, PipeWriter writer, CsvWriteArgs args, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(writer);
-        return WriteFrameAsync(df, schema => Frame(CsvWriter.Create(writer, schema, WriteOptions(args))), true, cancellationToken);
+        return WriteFrameAsync(df, schema => Frame(CsvWriter.Create(writer, schema, WriteOptions(args))), true, cancellationToken).AsTask();
     }
 
     /// <summary>A frame as CSV bytes.</summary>
@@ -686,7 +687,7 @@ public static class ManagedCsv
         return ArrowSchemaOf(schema);
     }
 
-    private static Task Sink(LazyFrameHandle lf, Func<Schema, FrameWriter> create, bool maintainOrder, bool useAsync, CancellationToken ct)
+    private static ValueTask Sink(LazyFrameHandle lf, Func<Schema, FrameWriter> create, bool maintainOrder, bool useAsync, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(lf);
         Schema declared;
@@ -732,7 +733,7 @@ public static class ManagedCsv
         {
             using (file)
             {
-                Sink(lf, schema => Frame(CsvWriter.Create(file, schema, WriteOptions(args))), maintainOrder, false, default).GetAwaiter().GetResult();
+                DualMode.Sync(Sink(lf, schema => Frame(CsvWriter.Create(file, schema, WriteOptions(args))), maintainOrder, false, default));
                 file.Commit();
             }
         }
@@ -746,28 +747,28 @@ public static class ManagedCsv
     public static void SinkCsv(LazyFrameHandle lf, Stream stream, CsvWriteArgs args, bool maintainOrder)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        Sink(lf, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args))), maintainOrder, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(Sink(lf, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args))), maintainOrder, false, default));
     }
 
     /// <summary>Sinks a query (consumed) into a stream with asynchronous writes only, the engine read off the caller's thread.</summary>
     public static Task SinkCsvAsync(LazyFrameHandle lf, Stream stream, CsvWriteArgs args, bool maintainOrder, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return Sink(lf, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args))), maintainOrder, true, cancellationToken);
+        return Sink(lf, schema => Frame(CsvWriter.Create(stream, schema, WriteOptions(args))), maintainOrder, true, cancellationToken).AsTask();
     }
 
     /// <summary>Sinks a query (consumed) into a pipe with asynchronous flushes (flushed, not completed).</summary>
     public static Task SinkCsvAsync(LazyFrameHandle lf, PipeWriter writer, CsvWriteArgs args, bool maintainOrder, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(writer);
-        return Sink(lf, schema => Frame(CsvWriter.Create(writer, schema, WriteOptions(args))), maintainOrder, true, cancellationToken);
+        return Sink(lf, schema => Frame(CsvWriter.Create(writer, schema, WriteOptions(args))), maintainOrder, true, cancellationToken).AsTask();
     }
 
     /// <summary>A query's rows (consumed) as CSV bytes.</summary>
     public static byte[] SinkCsvToMemory(LazyFrameHandle lf, CsvWriteArgs args, bool maintainOrder)
     {
         using var output = new NativeBufferWriter();
-        Sink(lf, schema => Frame(CsvWriter.Create(output, schema, WriteOptions(args))), maintainOrder, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(Sink(lf, schema => Frame(CsvWriter.Create(output, schema, WriteOptions(args))), maintainOrder, false, default));
         return output.WrittenSpan.ToArray();
     }
 
@@ -812,7 +813,7 @@ public static class ManagedCsv
                 using DataFrameHandle frame = PolarsWrapper.CollectBatchesNext(batches, out bool done);
                 if (done || frame.IsInvalid) break;
                 using Apache.Arrow.Ipc.IArrowArrayStream chunks = ArrowStreamInterop.ExportToStream(frame, wideIntegers: true);
-                while (chunks.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult() is { } chunk)
+                while (DualMode.Sync(chunks.ReadNextRecordBatchAsync()) is { } chunk)
                 {
                     using (chunk)
                     {

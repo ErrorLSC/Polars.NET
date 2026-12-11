@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using Polars.NET.Core.Native;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
+using Polars.NET.Core.Helpers;
 
 namespace Polars.NET.Core.Wrappers;
 
@@ -129,7 +130,7 @@ public readonly partial struct PolarsWrapper
     public static Task<DataFrameHandle[]> LazyCollectAllAsync(LazyFrameHandle[] lfs, PlEngine engine)
     {
         EnsureEngineSupported(engine);
-        return Task.Run(() => LazyCollectAll(lfs, engine));
+        return EngineWork.RunAsync(_ => LazyCollectAll(lfs, engine), async: true, default).AsTask();
     }
     public static string LazyExplainAll(LazyFrameHandle[] lfs)
     {
@@ -692,7 +693,7 @@ public readonly partial struct PolarsWrapper
         CancellationToken cancellationToken)
     {
         EnsureEngineSupported(engine);
-        return Task.Run(() => LazyCollect(handle, engine), cancellationToken);
+        return EngineWork.RunAsync(_ => LazyCollect(handle, engine), async: true, cancellationToken).AsTask();
     }
     public static CollectBatchesHandle LazyCollectBatches(
         LazyFrameHandle lf,
@@ -737,8 +738,8 @@ public readonly partial struct PolarsWrapper
         // 2. Consume and start streaming batch execution on native engine. Off the caller's thread: starting can
         // read a .NET source to a temporary file first.
         EnsureEngineSupported(engine);
-        using var batches = await Task.Run(
-            () => LazyCollectBatches(lf, engine, maintainOrder, (nuint)Math.Max(0, chunkSize)), cancellationToken)
+        using var batches = await EngineWork.RunAsync(
+            _ => LazyCollectBatches(lf, engine, maintainOrder, (nuint)Math.Max(0, chunkSize)), async: true, cancellationToken)
             .ConfigureAwait(false);
 
         while (true)
@@ -746,12 +747,11 @@ public readonly partial struct PolarsWrapper
             // 3. Cooperative cancellation check before offloading batch read
             cancellationToken.ThrowIfCancellationRequested();
 
-            var (dfHandle, isCompleted) = await Task.Run(() =>
+            var (dfHandle, isCompleted) = await EngineWork.RunAsync(_ =>
             {
-                cancellationToken.ThrowIfCancellationRequested();
                 var df = CollectBatchesNext(batches, out var completed);
                 return (df, completed);
-            }, cancellationToken).ConfigureAwait(false);
+            }, async: true, cancellationToken).ConfigureAwait(false);
 
             if (isCompleted || dfHandle.IsInvalid)
             {

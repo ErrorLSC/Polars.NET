@@ -18,6 +18,7 @@ using Polars.NET.Core.Wrappers;
 using JsonFormat = Kaminari.Seseragi.Files.Json.JsonFormat;
 
 using static Polars.NET.Core.IO.ManagedFrames;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Json;
 
@@ -416,28 +417,28 @@ public static class ManagedJson
     public static void WriteJson(DataFrameHandle df, Stream stream, PlJsonFormat format)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        WriteFrameAsync(df, schema => Frame(JsonWriter.Create(stream, schema, WriteOptions(FormatOf(format)))), false, default).GetAwaiter().GetResult();
+        DualMode.Sync(WriteFrameAsync(df, schema => Frame(JsonWriter.Create(stream, schema, WriteOptions(FormatOf(format)))), false, default));
     }
 
     /// <summary>Writes a frame to a stream with asynchronous writes only (flushed, left open).</summary>
     public static Task WriteJsonAsync(DataFrameHandle df, Stream stream, PlJsonFormat format, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return WriteFrameAsync(df, schema => Frame(JsonWriter.Create(stream, schema, WriteOptions(FormatOf(format)))), true, cancellationToken);
+        return WriteFrameAsync(df, schema => Frame(JsonWriter.Create(stream, schema, WriteOptions(FormatOf(format)))), true, cancellationToken).AsTask();
     }
 
     /// <summary>Writes a frame to a buffer writer (a <see cref="PipeWriter"/> is flushed as it fills, never completed).</summary>
     public static void WriteJson(DataFrameHandle df, IBufferWriter<byte> output, PlJsonFormat format)
     {
         ArgumentNullException.ThrowIfNull(output);
-        WriteFrameAsync(df, schema => Frame(JsonWriter.Create(output, schema, WriteOptions(FormatOf(format)))), false, default).GetAwaiter().GetResult();
+        DualMode.Sync(WriteFrameAsync(df, schema => Frame(JsonWriter.Create(output, schema, WriteOptions(FormatOf(format)))), false, default));
     }
 
     /// <summary>Writes a frame to a pipe with asynchronous flushes (flushed, not completed).</summary>
     public static Task WriteJsonAsync(DataFrameHandle df, PipeWriter writer, PlJsonFormat format, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(writer);
-        return WriteFrameAsync(df, schema => Frame(JsonWriter.Create(writer, schema, WriteOptions(FormatOf(format)))), true, cancellationToken);
+        return WriteFrameAsync(df, schema => Frame(JsonWriter.Create(writer, schema, WriteOptions(FormatOf(format)))), true, cancellationToken).AsTask();
     }
 
     /// <summary>A frame as JSON bytes.</summary>
@@ -496,7 +497,7 @@ public static class ManagedJson
         {
             using (file)
             {
-                SinkAsync(lf, Lines(file, compression, compressionLevel), maintainOrder, false, default).GetAwaiter().GetResult();
+                DualMode.Sync(SinkAsync(lf, Lines(file, compression, compressionLevel), maintainOrder, false, default));
                 file.Commit();
             }
         }
@@ -510,7 +511,7 @@ public static class ManagedJson
     public static void SinkJson(LazyFrameHandle lf, Stream stream, PlExternalCompression compression, int compressionLevel, bool maintainOrder)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        SinkAsync(lf, Lines(stream, compression, compressionLevel), maintainOrder, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(SinkAsync(lf, Lines(stream, compression, compressionLevel), maintainOrder, false, default));
     }
 
     /// <summary>Sinks a query (consumed) into a stream with asynchronous writes only, the engine read off the caller's thread.</summary>
@@ -518,7 +519,7 @@ public static class ManagedJson
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return SinkAsync(lf, Lines(stream, compression, compressionLevel), maintainOrder, true, cancellationToken);
+        return SinkAsync(lf, Lines(stream, compression, compressionLevel), maintainOrder, true, cancellationToken).AsTask();
     }
 
     /// <summary>Sinks a query (consumed) into a pipe with asynchronous flushes (flushed, not completed).</summary>
@@ -527,15 +528,14 @@ public static class ManagedJson
     {
         ArgumentNullException.ThrowIfNull(writer);
         return SinkAsync(lf, schema => Frame(JsonWriter.Create(writer, schema, WriteOptions(JsonFormat.Lines, compression, compressionLevel))), maintainOrder, true,
-            cancellationToken);
+            cancellationToken).AsTask();
     }
 
     /// <summary>A query's rows (consumed) as newline-delimited JSON bytes.</summary>
     public static byte[] SinkJsonToMemory(LazyFrameHandle lf, PlExternalCompression compression, int compressionLevel, bool maintainOrder)
     {
         using var output = new NativeBufferWriter();
-        SinkAsync(lf, schema => Frame(JsonWriter.Create(output, schema, WriteOptions(JsonFormat.Lines, compression, compressionLevel))), maintainOrder, false, default)
-            .GetAwaiter().GetResult();
+        DualMode.Sync(SinkAsync(lf, schema => Frame(JsonWriter.Create(output, schema, WriteOptions(JsonFormat.Lines, compression, compressionLevel))), maintainOrder, false, default));
         return output.WrittenSpan.ToArray();
     }
 
@@ -593,7 +593,7 @@ public static class ManagedJson
                 using DataFrameHandle frame = PolarsWrapper.CollectBatchesNext(batches, out bool done);
                 if (done || frame.IsInvalid) break;
                 using IArrowArrayStream chunks = ArrowStreamInterop.ExportToStream(frame, wideIntegers: true);
-                while (chunks.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult() is { } chunk)
+                while (DualMode.Sync(chunks.ReadNextRecordBatchAsync()) is { } chunk)
                 {
                     using (chunk)
                     {

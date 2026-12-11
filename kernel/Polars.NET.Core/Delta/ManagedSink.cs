@@ -16,6 +16,7 @@ using DeltaMap = Kaminari.Seseragi.Lakehouse.Delta.Schema.MapType;
 using DeltaStruct = Kaminari.Seseragi.Lakehouse.Delta.Schema.StructType;
 using DeltaType = Kaminari.Seseragi.Lakehouse.Delta.Schema.DeltaType;
 using StructField = Kaminari.Seseragi.Lakehouse.Delta.Schema.StructField;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Delta;
 
@@ -346,7 +347,7 @@ internal static class ManagedSink
     private static IEnumerable<RecordBatch> Chunks(DataFrameHandle frame)
     {
         using IArrowArrayStream stream = ArrowStreamInterop.ExportToStream(frame);
-        while (stream.ReadNextRecordBatchAsync().AsTask().GetAwaiter().GetResult() is { } chunk) yield return chunk;
+        while (DualMode.Sync(stream.ReadNextRecordBatchAsync()) is { } chunk) yield return chunk;
     }
 
     private static ParquetWriteOptions WriterOptions(KernelWriteOptions options, int rowGroupRows, IReadOnlySet<string>? maps) => new()

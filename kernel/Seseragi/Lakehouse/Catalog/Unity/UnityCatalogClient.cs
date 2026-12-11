@@ -3,6 +3,7 @@ using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Catalog.Http;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Lakehouse.Catalog.Unity;
 
@@ -37,7 +38,7 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     /// <summary>Lists all catalogs.</summary>
     public List<CatalogInfo> ListCatalogs() =>
-        ListCore("/catalogs", "catalogs", ReadCatalog, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(ListCore("/catalogs", "catalogs", ReadCatalog, false, default));
 
     /// <inheritdoc cref="ListCatalogs()"/>
     public Task<List<CatalogInfo>> ListCatalogsAsync(CancellationToken cancellationToken = default) =>
@@ -45,7 +46,7 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     /// <summary>Creates a catalog.</summary>
     public CatalogInfo CreateCatalog(string catalogName, string? comment = null, string? storageRoot = null) =>
-        CreateCatalogCore(catalogName, comment, storageRoot, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(CreateCatalogCore(catalogName, comment, storageRoot, false, default));
 
     /// <inheritdoc cref="CreateCatalog(string, string?, string?)"/>
     public Task<CatalogInfo> CreateCatalogAsync(string catalogName, string? comment = null, string? storageRoot = null, CancellationToken cancellationToken = default) =>
@@ -53,7 +54,7 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     /// <summary>Deletes a catalog. With <paramref name="force"/> it is deleted even when not empty.</summary>
     public void DeleteCatalog(string catalogName, bool force = false) =>
-        SendOnly(HttpMethod.Delete, $"/catalogs/{Escape(catalogName)}?force={Bool(force)}", null, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(SendOnly(HttpMethod.Delete, $"/catalogs/{Escape(catalogName)}?force={Bool(force)}", null, false, default));
 
     /// <inheritdoc cref="DeleteCatalog(string, bool)"/>
     public Task DeleteCatalogAsync(string catalogName, bool force = false, CancellationToken cancellationToken = default) =>
@@ -65,7 +66,7 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     /// <summary>Lists the schemas of a catalog.</summary>
     public List<SchemaInfo> ListSchemas(string catalogName) =>
-        ListCore($"/schemas?catalog_name={Escape(catalogName)}", "schemas", ReadSchema, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(ListCore($"/schemas?catalog_name={Escape(catalogName)}", "schemas", ReadSchema, false, default));
 
     /// <inheritdoc cref="ListSchemas(string)"/>
     public Task<List<SchemaInfo>> ListSchemasAsync(string catalogName, CancellationToken cancellationToken = default) =>
@@ -73,7 +74,7 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     /// <summary>Creates a schema in a catalog.</summary>
     public SchemaInfo CreateSchema(string catalogName, string schemaName, string? comment = null, string? storageRoot = null) =>
-        CreateSchemaCore(catalogName, schemaName, comment, storageRoot, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(CreateSchemaCore(catalogName, schemaName, comment, storageRoot, false, default));
 
     /// <inheritdoc cref="CreateSchema(string, string, string?, string?)"/>
     public Task<SchemaInfo> CreateSchemaAsync(string catalogName, string schemaName, string? comment = null, string? storageRoot = null, CancellationToken cancellationToken = default) =>
@@ -81,7 +82,7 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     /// <summary>Deletes a schema. With <paramref name="force"/> it is deleted even when not empty.</summary>
     public void DeleteSchema(string catalogName, string schemaName, bool force = false) =>
-        SendOnly(HttpMethod.Delete, $"/schemas/{FullName(catalogName, schemaName)}?force={Bool(force)}", null, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(SendOnly(HttpMethod.Delete, $"/schemas/{FullName(catalogName, schemaName)}?force={Bool(force)}", null, false, default));
 
     /// <inheritdoc cref="DeleteSchema(string, string, bool)"/>
     public Task DeleteSchemaAsync(string catalogName, string schemaName, bool force = false, CancellationToken cancellationToken = default) =>
@@ -93,7 +94,7 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     /// <summary>Lists the tables of a schema.</summary>
     public List<TableInfo> ListTables(string catalogName, string schemaName) =>
-        ListCore(TablesQuery(catalogName, schemaName), "tables", ReadTable, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(ListCore(TablesQuery(catalogName, schemaName), "tables", ReadTable, false, default));
 
     /// <inheritdoc cref="ListTables(string, string)"/>
     public Task<List<TableInfo>> ListTablesAsync(string catalogName, string schemaName, CancellationToken cancellationToken = default) =>
@@ -101,7 +102,7 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     /// <summary>Gets one table.</summary>
     public TableInfo GetTable(string catalogName, string schemaName, string tableName) =>
-        GetTableCore(catalogName, schemaName, tableName, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(GetTableCore(catalogName, schemaName, tableName, false, default));
 
     /// <inheritdoc cref="GetTable(string, string, string)"/>
     public Task<TableInfo> GetTableAsync(string catalogName, string schemaName, string tableName, CancellationToken cancellationToken = default) =>
@@ -125,8 +126,8 @@ public sealed partial class UnityCatalogClient : IDisposable
         string? storageLocation = null,
         string? comment = null,
         IEnumerable<KeyValuePair<string, string>>? properties = null) =>
-        CreateTableCore(catalogName, schemaName, tableName, tableType, dataSourceFormat, columns, storageLocation, comment, properties, false, default)
-            .GetAwaiter().GetResult();
+        DualMode.Sync(CreateTableCore(catalogName, schemaName, tableName, tableType, dataSourceFormat, columns, storageLocation, comment, properties,
+            false, default));
 
     /// <inheritdoc cref="CreateTable"/>
     public Task<TableInfo> CreateTableAsync(
@@ -143,7 +144,7 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     /// <summary>Removes a table from the catalog.</summary>
     public void DeleteTable(string catalogName, string schemaName, string tableName) =>
-        DeleteTableCore(catalogName, schemaName, tableName, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(DeleteTableCore(catalogName, schemaName, tableName, false, default));
 
     /// <inheritdoc cref="DeleteTable(string, string, string)"/>
     internal ValueTask DeleteTableCore(string catalogName, string schemaName, string tableName, bool async, CancellationToken ct) =>
@@ -161,7 +162,7 @@ public sealed partial class UnityCatalogClient : IDisposable
     /// <param name="tableId">The <see cref="TableInfo.TableId"/> of the table.</param>
     /// <param name="write">True for read and write access, false for read only.</param>
     public TemporaryCredentials GetTableCredentials(string tableId, bool write) =>
-        GetTableCredentialsCore(tableId, write, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(GetTableCredentialsCore(tableId, write, false, default));
 
     /// <inheritdoc cref="GetTableCredentials(string, bool)"/>
     public Task<TemporaryCredentials> GetTableCredentialsAsync(string tableId, bool write, CancellationToken cancellationToken = default) =>
@@ -170,14 +171,14 @@ public sealed partial class UnityCatalogClient : IDisposable
     /// <summary>Looks a table up and asks for temporary credentials for it, in one step.</summary>
     /// <exception cref="CatalogException">The table has no storage location, or the service vended no usable credentials.</exception>
     public TableAccess ResolveTableAccess(string catalogName, string schemaName, string tableName, bool write) =>
-        ResolveTableAccessCore(catalogName, schemaName, tableName, write, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(ResolveTableAccessCore(catalogName, schemaName, tableName, write, false, default));
 
     /// <summary>
     /// <see cref="ResolveTableAccess"/>, or null when the catalog has no such table (its lookup answers 404; a failure
     /// of the credentials call still throws).
     /// </summary>
     public TableAccess? TryResolveTableAccess(string catalogName, string schemaName, string tableName, bool write) =>
-        TryResolveTableAccessCore(catalogName, schemaName, tableName, write, false, default).GetAwaiter().GetResult();
+        DualMode.Sync(TryResolveTableAccessCore(catalogName, schemaName, tableName, write, false, default));
 
     /// <inheritdoc cref="TryResolveTableAccess"/>
     internal async ValueTask<TableAccess?> TryResolveTableAccessCore(string catalogName, string schemaName, string tableName, bool write, bool async,
