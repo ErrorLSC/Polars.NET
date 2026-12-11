@@ -11,7 +11,7 @@ writing a JSON tokenizer, a field-by-field document reader or a string unescaper
 | You need | Use |
 |---|---|
 | The tokens of UTF-8 JSON in one span, as `Utf8JsonReader` gives them (newline-delimited records, or one value) | `JsonTokenReader` (`Lines`, `Value`, `NextRecord`, `Read`, `Skip`, `TryGetInt64` / `TryGetDouble`, `CopyString`, `GetString`) |
-| A document's fields read by name (table metadata, catalog responses), nothing copied | `JsonFields` (`Names`, `Root`, `Collect`, `Items`, `Members`, `String`, `Utf8`, `Int64`, `Int32`, `Double`, `Boolean`, `Text`) over `JsonSlot`s |
+| A document's fields read by name (table metadata, catalog responses), nothing copied | `JsonFields` (`Names`, `Root`, `Collect`, `IndexOfName`, `Items`, `Members`, `String`, `Utf8`, `Int64`, `Int32`, `Double`, `Boolean`, `Text`) over `JsonSlot`s |
 | Where a document of one top-level array can be cut between elements, in order or in parallel | `JsonArrayScanner` (`Scan`, `Summarize`, `Resume`, `EscapedAfter`) |
 | Where a run of plain string bytes stops; a string's content unescaped into UTF-8; a byte escaped for writing (`\u00xx` in either case) | `JsonStrings` (`Stop`, `StopNarrow`, `Unescape`, `Escape`) |
 | A read failure at a byte offset | `JsonSyntaxException` (`Position`) |
@@ -51,6 +51,10 @@ the typed readers then read a slot.
 * A value of the wrong type throws `FormatException` naming `what` (the caller's description of the field).
 * Nested objects and arrays are slots too: `Collect(source, slot, ...)`, `Items` and `Members` take them apart the
   same way.
+* `Collect` and `Skip` refuse nesting deeper than `maxDepth` (by default the tokenizer's limit), so a reader that
+  holds a format to a shallower depth says so.
+* `IndexOfName` matches the property name a `JsonTokenReader` stands on against a set of names (escaped names
+  unescaped first), for readers that walk the tokens themselves.
 
 ## JsonArrayScanner
 
