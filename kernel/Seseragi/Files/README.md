@@ -289,6 +289,9 @@ In Polars.NET (the engine integration):
   failures in place, batch metadata with its batch (`IpcParallelTests`); row filters against the IR evaluator over the
   corpus (`IpcFilterTests`); typed rows in both formats and every codec, the output independent of how rows are passed
   (`IpcTypedTests`).
+* Pruning (`tests/Seseragi.Files.Tests/Pruning`): the columns formats give the shared filter compiler
+  (`PruneColumnsTests`: struct fields found under their struct, Parquet's repeated leaves not compared, which footer
+  statistics a Parquet leaf's bounds may be read from); each format's pruning is tested with the format.
 * Parquet (`tests/Seseragi.Files.Tests/Parquet`): every corpus file against pyarrow and DuckDB oracles
   (`ParquetValueTests`, `TestData/parquet/values.json`, `footers.json`; the corpus and how it is written:
   `TestData/parquet/README.md`), readers and options (`ParquetReaderTests`), nested data, kernels against their
