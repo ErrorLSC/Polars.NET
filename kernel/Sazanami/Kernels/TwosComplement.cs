@@ -8,7 +8,8 @@ namespace Kaminari.Sazanami.Kernels;
 /// Two's complement integers as formats store decimals: big-endian bytes of any length (Parquet, Avro, Iceberg) read
 /// into the little-endian values Arrow holds (a <see cref="long"/>, an <see cref="Int128"/>, <see cref="Int256Bits"/>),
 /// and little-endian values of any width written back as big-endian bytes of any width; a value that does not fit the
-/// width it is given is reported, never cut. Nothing is allocated.
+/// width it is given is reported, never cut. Nothing is allocated but by <see cref="MinimalBigEndian"/>, which returns
+/// an array.
 /// </summary>
 internal static class TwosComplement
 {
@@ -97,6 +98,41 @@ internal static class TwosComplement
         littleEndian[..bytes].CopyTo(low);
         low.Reverse();
         return true;
+    }
+
+    /// <summary>
+    /// Writes big-endian <paramref name="bigEndian"/> again into <paramref name="into"/>, sign-extended when it is wider
+    /// (an empty span is 0); false, with nothing written, when the value does not hold in it.
+    /// </summary>
+    public static bool TryResizeBigEndian(ReadOnlySpan<byte> bigEndian, Span<byte> into)
+    {
+        if (bigEndian.IsEmpty)
+        {
+            into.Clear();
+            return true;
+        }
+        if (bigEndian.Length > into.Length)
+        {
+            if (into.IsEmpty || !Narrows(bigEndian, into.Length)) return false;
+            bigEndian = bigEndian[^into.Length..];
+        }
+        into[..^bigEndian.Length].Fill((sbyte)bigEndian[0] < 0 ? (byte)0xFF : (byte)0);
+        bigEndian.CopyTo(into[^bigEndian.Length..]);
+        return true;
+    }
+
+    /// <summary>
+    /// <paramref name="value"/> in the fewest big-endian two's complement bytes that hold it (at least one), as a new
+    /// array: the form Iceberg keeps a decimal's bound in. The one member here that allocates.
+    /// </summary>
+    public static byte[] MinimalBigEndian(Int128 value)
+    {
+        Span<byte> full = stackalloc byte[16];
+        BinaryPrimitives.WriteInt128BigEndian(full, value);
+        int start = 0;
+        // A leading byte goes when it only extends the sign of the next one.
+        while (start < 15 && full[start] == ((sbyte)full[start + 1] < 0 ? 0xFF : 0x00)) start++;
+        return full[start..].ToArray();
     }
 
     // Whether big-endian bytes narrow to their last `bytes`: those ahead are sign extension of the first one kept.

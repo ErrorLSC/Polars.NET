@@ -183,4 +183,36 @@ public class Utf8TextTests
         Assert.Equal(1, Utf8Text.CharacterEnd(Encoding.UTF8.GetBytes("aé"), 2)); // é not cut
         Assert.Equal(3, Utf8Text.CharacterEnd(Encoding.UTF8.GetBytes("aé"), 9));
     }
+    [Fact]
+    public void CodePointEnd_CountsCharacters()
+    {
+        var random = new Random(4096);
+        for (int round = 0; round < 20_000; round++)
+        {
+            var text = new StringBuilder();
+            for (int i = random.Next(0, 30); i > 0; i--)
+                text.Append(char.ConvertFromUtf32(random.Next(4) switch { 0 => random.Next(0x20, 0x80), 1 => random.Next(0x80, 0x800), 2 => random.Next(0xE000, 0x10000), _ => random.Next(0x10000, 0x110000) }));
+            string s = text.ToString();
+            byte[] utf8 = Encoding.UTF8.GetBytes(s);
+            int characters = s.EnumerateRunes().Count();
+            int count = random.Next(0, characters + 3);
+            int end = Utf8Text.CodePointEnd(utf8, count);
+            int expected = Encoding.UTF8.GetByteCount(string.Concat(s.EnumerateRunes().Take(count).Select(static r => r.ToString())));
+            Assert.Equal(expected, end);
+        }
+    }
+
+    [Fact]
+    public void CodePointEnd_Edges()
+    {
+        Assert.Equal(0, Utf8Text.CodePointEnd("abc"u8, 0));
+        Assert.Equal(0, Utf8Text.CodePointEnd([], 5));
+        Assert.Equal(3, Utf8Text.CodePointEnd("aé"u8, 2));
+        Assert.Equal(1, Utf8Text.CodePointEnd("aé"u8, 1));
+        Assert.Equal(5, Utf8Text.CodePointEnd("😀x"u8, 2));
+        // A byte that is not UTF-8 is a character, with the continuation bytes after it.
+        Assert.Equal(3, Utf8Text.CodePointEnd([0x80, 0x80, 0x80, 0x41], 1));
+        Assert.Equal(2, Utf8Text.CodePointEnd([0xFF, 0x41, 0x42], 2));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Utf8Text.CodePointEnd("a"u8, -1));
+    }
 }

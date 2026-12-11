@@ -84,4 +84,54 @@ public class TwosComplementTests
         Assert.True(TwosComplement.TryReadInt128([], out Int128 zero));
         Assert.Equal(Int128.Zero, zero);
     }
+    [Fact]
+    public void ResizeAndMinimal_AgainstBigInteger()
+    {
+        var random = new Random(77);
+        for (int round = 0; round < 20_000; round++)
+        {
+            byte[] source = new byte[random.Next(0, 24)];
+            random.NextBytes(source);
+            if (source.Length > 1 && random.Next(2) == 0) source.AsSpan(0, random.Next(1, source.Length)).Fill((sbyte)source[^1] < 0 ? (byte)0xFF : (byte)0);
+            BigInteger value = source.Length == 0 ? BigInteger.Zero : new BigInteger(source, isUnsigned: false, isBigEndian: true);
+            int target = random.Next(0, 24);
+            bool holds = value.IsZero || value.GetByteCount(isUnsigned: false) <= target;
+            byte[] into = Enumerable.Repeat((byte)0x5A, target).ToArray();
+            Assert.Equal(holds, TwosComplement.TryResizeBigEndian(source, into));
+            if (holds && target > 0) Assert.Equal(value, new BigInteger(into, isUnsigned: false, isBigEndian: true));
+            else if (!holds) Assert.All(into, b => Assert.Equal(0x5A, b)); // nothing written
+
+            if (value.GetByteCount(isUnsigned: false) > 16) continue;
+            byte[] minimal = TwosComplement.MinimalBigEndian((Int128)value);
+            Assert.Equal(value.ToByteArray(isUnsigned: false, isBigEndian: true), minimal); // BigInteger's are the fewest too
+        }
+    }
+
+    [Fact]
+    public void ResizeAndMinimal_Edges()
+    {
+        Assert.Equal([0x00], TwosComplement.MinimalBigEndian(0));
+        Assert.Equal([0xFF], TwosComplement.MinimalBigEndian(-1));
+        Assert.Equal([0x00, 0x80], TwosComplement.MinimalBigEndian(128));
+        Assert.Equal([0xFF, 0x7F], TwosComplement.MinimalBigEndian(-129));
+        Assert.Equal(16, TwosComplement.MinimalBigEndian(Int128.MinValue).Length);
+        byte[] wide = new byte[4];
+        Assert.True(TwosComplement.TryResizeBigEndian([0x80], wide));
+        Assert.Equal([0xFF, 0xFF, 0xFF, 0x80], wide);
+        Assert.True(TwosComplement.TryResizeBigEndian([0xFF, 0xFF, 0x80], wide.AsSpan(0, 1))); // narrowed over sign extension
+        Assert.Equal(0x80, wide[0]);
+        Assert.False(TwosComplement.TryResizeBigEndian([0x00, 0x80], wide.AsSpan(0, 1)));
+        Assert.False(TwosComplement.TryResizeBigEndian([0x01], []));
+        Assert.True(TwosComplement.TryResizeBigEndian([], wide));
+        Assert.Equal([0, 0, 0, 0], wide);
+    }
+
+    [Fact]
+    public void LittleEndianBytes_AreBitConverters()
+    {
+        Assert.Equal(BitConverter.GetBytes(-2), LittleEndianBytes.Int32(-2));
+        Assert.Equal(BitConverter.GetBytes(long.MinValue + 3), LittleEndianBytes.Int64(long.MinValue + 3));
+        Assert.Equal(BitConverter.GetBytes(-0.0f), LittleEndianBytes.Single(-0.0f));
+        Assert.Equal(BitConverter.GetBytes(double.Epsilon), LittleEndianBytes.Double(double.Epsilon));
+    }
 }

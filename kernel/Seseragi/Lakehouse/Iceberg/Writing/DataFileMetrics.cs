@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Globalization;
-using System.Text;
+using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
@@ -257,13 +258,7 @@ internal static class DataFileMetrics
         }
 
         // Iceberg's single-value serialization of a float or double: little-endian IEEE 754.
-        static byte[] Bound(double value, bool single)
-        {
-            byte[] bytes = new byte[single ? 4 : 8];
-            if (single) BinaryPrimitives.WriteSingleLittleEndian(bytes, (float)value);
-            else BinaryPrimitives.WriteDoubleLittleEndian(bytes, value);
-            return bytes;
-        }
+        static byte[] Bound(double value, bool single) => single ? LittleEndianBytes.Single((float)value) : LittleEndianBytes.Double(value);
 
         void Merge(int id, byte[]? value, Dictionary<int, byte[]> bounds, HashSet<int> unknown, bool below)
         {
@@ -356,10 +351,10 @@ internal static class DataFileMetrics
                 {
                     ParquetType.Int32 when plain.Length == 4 => BinaryPrimitives.ReadInt32LittleEndian(plain),
                     ParquetType.Int64 when plain.Length == 8 => BinaryPrimitives.ReadInt64LittleEndian(plain),
-                    ParquetType.FixedLenByteArray or ParquetType.ByteArray when plain.Length is > 0 and <= 16 => BigEndian(plain),
+                    ParquetType.FixedLenByteArray or ParquetType.ByteArray when plain.Length is > 0 and <= 16 => Unscaled(plain),
                     _ => null,
                 };
-                return unscaled is Int128 u ? MinimalBigEndian(u) : null;
+                return unscaled is Int128 u ? TwosComplement.MinimalBigEndian(u) : null;
             default:
                 return null;
         }
@@ -373,21 +368,12 @@ internal static class DataFileMetrics
         _ => true,
     };
 
-    private static Int128 BigEndian(ReadOnlySpan<byte> bytes)
+    // A decimal bound's unscaled value: big-endian two's complement of 1 to 16 bytes (a PLAIN value checked so, or a
+    // bound made by TwosComplement.MinimalBigEndian), which always fits.
+    private static Int128 Unscaled(ReadOnlySpan<byte> bytes)
     {
-        Int128 value = (sbyte)bytes[0] < 0 ? Int128.NegativeOne : Int128.Zero;
-        foreach (byte b in bytes) value = (value << 8) | b;
+        TwosComplement.TryReadInt128(bytes, out Int128 value);
         return value;
-    }
-
-    /// <summary>A decimal's unscaled value in the fewest big-endian two's-complement bytes.</summary>
-    internal static byte[] MinimalBigEndian(Int128 value)
-    {
-        Span<byte> full = stackalloc byte[16];
-        BinaryPrimitives.WriteInt128BigEndian(full, value);
-        int start = 0;
-        while (start < 15 && ((full[start] == 0x00 && (full[start + 1] & 0x80) == 0) || (full[start] == 0xFF && (full[start + 1] & 0x80) != 0))) start++;
-        return full[start..].ToArray();
     }
 
     /// <summary>Orders two single values of a type: numbers by value (-0.0 below 0.0), strings and binaries by their bytes.</summary>
@@ -401,7 +387,7 @@ internal static class DataFileMetrics
             : BitSign(BinaryPrimitives.ReadInt32LittleEndian(a)).CompareTo(BitSign(BinaryPrimitives.ReadInt32LittleEndian(b))),
         PrimitiveKind.Double => BinaryPrimitives.ReadDoubleLittleEndian(a).CompareTo(BinaryPrimitives.ReadDoubleLittleEndian(b)) is int c and not 0 ? c
             : BitSign(BinaryPrimitives.ReadInt64LittleEndian(a)).CompareTo(BitSign(BinaryPrimitives.ReadInt64LittleEndian(b))),
-        PrimitiveKind.Decimal => BigEndian(a).CompareTo(BigEndian(b)),
+        PrimitiveKind.Decimal => Unscaled(a).CompareTo(Unscaled(b)),
         _ => a.AsSpan().SequenceCompareTo(b),
     };
 
@@ -418,20 +404,13 @@ internal static class DataFileMetrics
         if (length is not int max) return value;
         if (kind == PrimitiveKind.String)
         {
-            string text = Encoding.UTF8.GetString(value);
-            int[] points = [.. CodePoints(text)];
-            if (points.Length <= max) return value;
-            if (!upper) return Utf8(points.AsSpan(0, max));
-            for (int last = max - 1; last >= 0; last--)
-            {
-                int next = points[last] + 1;
-                if (next is >= 0xD800 and <= 0xDFFF) next = 0xE000; // past the surrogates
-                if (next > 0x10FFFF) continue;
-                int[] raised = points[..(last + 1)];
-                raised[last] = next;
-                return Utf8(raised);
-            }
-            return null;
+            int end = Utf8Text.CodePointEnd(value, max);
+            if (end == value.Length) return value;
+            if (!upper) return value[..end];
+            // The prefix with its last character raised to the next code point (past the surrogates), those at U+10FFFF dropped.
+            Span<byte> raised = end + 4 <= 256 ? stackalloc byte[256] : new byte[end + 4];
+            int bound = Utf8Text.UpperBound(value, end, raised);
+            return bound < 0 ? null : raised[..bound].ToArray();
         }
         if (kind == PrimitiveKind.Binary)
         {
@@ -447,18 +426,6 @@ internal static class DataFileMetrics
             return null;
         }
         return value;
-
-        static IEnumerable<int> CodePoints(string s)
-        {
-            for (int i = 0; i < s.Length; i += char.IsSurrogatePair(s, i) ? 2 : 1) yield return char.ConvertToUtf32(s, i);
-        }
-
-        static byte[] Utf8(ReadOnlySpan<int> points)
-        {
-            var text = new StringBuilder();
-            foreach (int p in points) text.Append(char.ConvertFromUtf32(p));
-            return Encoding.UTF8.GetBytes(text.ToString());
-        }
     }
 }
 

@@ -18,6 +18,7 @@ using DecimalType = Kaminari.Seseragi.Lakehouse.Delta.Schema.DecimalType;
 using StructType = Kaminari.Seseragi.Lakehouse.Delta.Schema.StructType;
 using ParquetLogicalType = Kaminari.Seseragi.Files.Parquet.Metadata.LogicalType;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta.Skipping;
 
@@ -355,12 +356,12 @@ internal sealed class FileSkipping
             {
                 case Kind.Timestamp when max is not null:
                     // Cut to milliseconds: the true maximum may be up to 999 microseconds later.
-                    max = Int64Bytes(BinaryPrimitives.ReadInt64LittleEndian(max) + MicrosPerMilli - 1);
+                    max = LittleEndianBytes.Int64(BinaryPrimitives.ReadInt64LittleEndian(max) + MicrosPerMilli - 1);
                     break;
                 case Kind.Double when column.Float32Stats:
                     // Statistics of a file from before the widening are float values, as their decimal text.
-                    if (min is not null) min = DoubleBytes(MathF.BitDecrement((float)BitConverter.ToDouble(min)));
-                    if (max is not null) max = DoubleBytes(MathF.BitIncrement((float)BitConverter.ToDouble(max)));
+                    if (min is not null) min = LittleEndianBytes.Double(MathF.BitDecrement((float)BitConverter.ToDouble(min)));
+                    if (max is not null) max = LittleEndianBytes.Double(MathF.BitIncrement((float)BitConverter.ToDouble(max)));
                     break;
             }
             statistics = new LeafStatistics(min, max, nulls, count, null); // NaN counts are not written
@@ -509,8 +510,8 @@ internal sealed class FileSkipping
                     return column.Kind switch
                     {
                         Kind.Integer when TryInt64(raw, out long l) => IntegerBytes(l, column.Storage),
-                        Kind.Float when TryDouble(raw, out double d) && Fits((float)d, d) => FloatBytes((float)d),
-                        Kind.Double when TryDouble(raw, out double d) && double.IsFinite(d) => DoubleBytes(d),
+                        Kind.Float when TryDouble(raw, out double d) && Fits((float)d, d) => LittleEndianBytes.Single((float)d),
+                        Kind.Double when TryDouble(raw, out double d) && double.IsFinite(d) => LittleEndianBytes.Double(d),
                         Kind.Decimal => DecimalBytes(Encoding.UTF8.GetString(raw), column),
                         _ => null,
                     };
@@ -534,9 +535,9 @@ internal sealed class FileSkipping
             case Kind.Integer when long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long l):
                 return IntegerBytes(l, column.Storage);
             case Kind.Float when float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out float f) && float.IsFinite(f):
-                return FloatBytes(f);
+                return LittleEndianBytes.Single(f);
             case Kind.Double when double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) && double.IsFinite(d):
-                return DoubleBytes(d);
+                return LittleEndianBytes.Double(d);
             case Kind.Decimal:
                 return DecimalBytes(text, column);
             case Kind.String:
@@ -547,7 +548,7 @@ internal sealed class FileSkipping
                 return IntegerBytes(date.DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber, 4);
             case Kind.Timestamp when DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture,
                 DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTimeOffset ts):
-                return Int64Bytes((ts.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10);
+                return LittleEndianBytes.Int64((ts.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10);
             default:
                 return null;
         }
@@ -560,23 +561,10 @@ internal sealed class FileSkipping
         if (width == 4)
         {
             if (value is < int.MinValue or > int.MaxValue) return null;
-            byte[] four = new byte[4];
-            BinaryPrimitives.WriteInt32LittleEndian(four, (int)value);
-            return four;
+            return LittleEndianBytes.Int32((int)value);
         }
-        return Int64Bytes(value);
+        return LittleEndianBytes.Int64(value);
     }
-
-    private static byte[] Int64Bytes(long value)
-    {
-        byte[] bytes = new byte[8];
-        BinaryPrimitives.WriteInt64LittleEndian(bytes, value);
-        return bytes;
-    }
-
-    private static byte[] FloatBytes(float value) => BitConverter.GetBytes(value);
-
-    private static byte[] DoubleBytes(double value) => BitConverter.GetBytes(value);
 
     /// <summary>A decimal's text (plain, as the log writes it) as its unscaled value in the column's storage; null when it does not fit exactly.</summary>
     private static byte[]? DecimalBytes(string text, Leaf column)
@@ -589,12 +577,8 @@ internal sealed class FileSkipping
             default:
             {
                 // Big-endian two's complement, sign-extended to the fixed length.
-                byte[] bytes = unscaled.ToByteArray(isUnsigned: false, isBigEndian: true);
-                if (bytes.Length > column.Storage) return null;
-                byte[] fixedLength = new byte[column.Storage];
-                if (unscaled.Sign < 0) fixedLength.AsSpan(0, column.Storage - bytes.Length).Fill(0xFF);
-                bytes.CopyTo(fixedLength, column.Storage - bytes.Length);
-                return fixedLength;
+                byte[] fixedLength = GC.AllocateUninitializedArray<byte>(column.Storage);
+                return TwosComplement.TryResizeBigEndian(unscaled.ToByteArray(isUnsigned: false, isBigEndian: true), fixedLength) ? fixedLength : null;
             }
         }
     }

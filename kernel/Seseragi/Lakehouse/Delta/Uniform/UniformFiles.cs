@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -6,8 +5,8 @@ using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using DeltaPrimitive = Kaminari.Seseragi.Lakehouse.Delta.Schema.PrimitiveType;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta.Uniform;
 
@@ -172,17 +171,17 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
             return type switch
             {
                 DecimalType d when v.ValueKind is JsonValueKind.Number or JsonValueKind.String =>
-                    DataFileMetrics.MinimalBigEndian(((IcebergDecimal)Decimal(v.ValueKind == JsonValueKind.String ? v.GetString()! : v.GetRawText(), d.Scale)).Unscaled),
+                    TwosComplement.MinimalBigEndian(((IcebergDecimal)Decimal(v.ValueKind == JsonValueKind.String ? v.GetString()! : v.GetRawText(), d.Scale)).Unscaled),
                 DeltaPrimitive p => p.Name switch
                 {
                     DeltaPrimitive.String when v.ValueKind == JsonValueKind.String => Encoding.UTF8.GetBytes(v.GetString()!),
-                    DeltaPrimitive.Integer or DeltaPrimitive.Short or DeltaPrimitive.Byte when v.TryGetInt32(out int i) => Le(i),
-                    DeltaPrimitive.Long when v.TryGetInt64(out long l) => Le(l),
-                    DeltaPrimitive.Float when v.ValueKind == JsonValueKind.Number && v.GetSingle() is var f && !float.IsNaN(f) => Le(BitConverter.SingleToInt32Bits(f)),
-                    DeltaPrimitive.Double when v.ValueKind == JsonValueKind.Number && v.GetDouble() is var x && !double.IsNaN(x) => Le(BitConverter.DoubleToInt64Bits(x)),
-                    DeltaPrimitive.Date when v.ValueKind == JsonValueKind.String => Le(Days(DateOnly.ParseExact(v.GetString()!, "yyyy-MM-dd", CultureInfo.InvariantCulture))),
+                    DeltaPrimitive.Integer or DeltaPrimitive.Short or DeltaPrimitive.Byte when v.TryGetInt32(out int i) => LittleEndianBytes.Int32(i),
+                    DeltaPrimitive.Long when v.TryGetInt64(out long l) => LittleEndianBytes.Int64(l),
+                    DeltaPrimitive.Float when v.ValueKind == JsonValueKind.Number && v.GetSingle() is var f && !float.IsNaN(f) => LittleEndianBytes.Single(f),
+                    DeltaPrimitive.Double when v.ValueKind == JsonValueKind.Number && v.GetDouble() is var x && !double.IsNaN(x) => LittleEndianBytes.Double(x),
+                    DeltaPrimitive.Date when v.ValueKind == JsonValueKind.String => LittleEndianBytes.Int32(Days(DateOnly.ParseExact(v.GetString()!, "yyyy-MM-dd", CultureInfo.InvariantCulture))),
                     DeltaPrimitive.Timestamp or DeltaPrimitive.TimestampNtz when v.ValueKind == JsonValueKind.String =>
-                        Le(Micros(DateTime.Parse(v.GetString()!, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal))
+                        LittleEndianBytes.Int64(Micros(DateTime.Parse(v.GetString()!, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal))
                            + (upper ? 999 : 0)),
                     _ => null,
                 },
@@ -221,18 +220,4 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
     private static int Days(DateOnly date) => date.DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
 
     private static long Micros(DateTime utc) => (utc.Ticks - DateTime.UnixEpoch.Ticks) / 10;
-
-    private static byte[] Le(int v)
-    {
-        byte[] b = new byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(b, v);
-        return b;
-    }
-
-    private static byte[] Le(long v)
-    {
-        byte[] b = new byte[8];
-        BinaryPrimitives.WriteInt64LittleEndian(b, v);
-        return b;
-    }
 }

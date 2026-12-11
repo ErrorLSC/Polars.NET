@@ -17,6 +17,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
@@ -270,16 +271,9 @@ internal static class PositionDeleteFiles
         byte[] path = Encoding.UTF8.GetBytes(only.DataFile);
         return file with
         {
-            LowerBounds = [(FilePathId, path), (PosId, Long(only.Positions[0]))],
-            UpperBounds = [(FilePathId, path), (PosId, Long(only.Positions[^1]))],
+            LowerBounds = [(FilePathId, path), (PosId, LittleEndianBytes.Int64(only.Positions[0]))],
+            UpperBounds = [(FilePathId, path), (PosId, LittleEndianBytes.Int64(only.Positions[^1]))],
         };
-
-        static byte[] Long(long value)
-        {
-            var b = new byte[8];
-            BinaryPrimitives.WriteInt64LittleEndian(b, value);
-            return b;
-        }
     }
 
     /// <summary>An ORC delete file's metrics: as a Parquet one's, from the file's statistics.</summary>

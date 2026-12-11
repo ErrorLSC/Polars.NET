@@ -1,8 +1,8 @@
-using System.Buffers.Binary;
 using System.Globalization;
 using Kaminari.Seseragi.Files.Orc;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
@@ -91,17 +91,17 @@ internal static class OrcDataFiles
     {
         PrimitiveKind.Boolean when s.Buckets is [ulong trues, ..] =>
             ([(byte)(trues >= s.Values ? 1 : 0)], [(byte)(trues > 0 ? 1 : 0)]),
-        PrimitiveKind.Int when s is { IntMin: long min, IntMax: long max } => (Int((int)min), Int((int)max)),
-        PrimitiveKind.Long or PrimitiveKind.Time when s is { IntMin: long min, IntMax: long max } => (Long(min), Long(max)),
-        PrimitiveKind.Date when s is { DateMin: int min, DateMax: int max } => (Int(min), Int(max)),
+        PrimitiveKind.Int when s is { IntMin: long min, IntMax: long max } => (LittleEndianBytes.Int32((int)min), LittleEndianBytes.Int32((int)max)),
+        PrimitiveKind.Long or PrimitiveKind.Time when s is { IntMin: long min, IntMax: long max } => (LittleEndianBytes.Int64(min), LittleEndianBytes.Int64(max)),
+        PrimitiveKind.Date when s is { DateMin: int min, DateMax: int max } => (LittleEndianBytes.Int32(min), LittleEndianBytes.Int32(max)),
         PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz when s is { TimestampMinUtc: long min, TimestampMaxUtc: long max } =>
-            (Long(min * 1000 + MinNanos(s) / 1000), Long(max * 1000 + MaxNanos(s) / 1000)),
+            (LittleEndianBytes.Int64(min * 1000 + MinNanos(s) / 1000), LittleEndianBytes.Int64(max * 1000 + MaxNanos(s) / 1000)),
         PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs when s is { TimestampMinUtc: long min, TimestampMaxUtc: long max } =>
-            (Long(min * 1_000_000 + MinNanos(s)), Long(max * 1_000_000 + MaxNanos(s))),
-        PrimitiveKind.Float when range is var (min, max) => (Single((float)min), Single((float)max)),
-        PrimitiveKind.Double when range is var (min, max) => (Double(min), Double(max)),
+            (LittleEndianBytes.Int64(min * 1_000_000 + MinNanos(s)), LittleEndianBytes.Int64(max * 1_000_000 + MaxNanos(s))),
+        PrimitiveKind.Float when range is var (min, max) => (LittleEndianBytes.Single((float)min), LittleEndianBytes.Single((float)max)),
+        PrimitiveKind.Double when range is var (min, max) => (LittleEndianBytes.Double(min), LittleEndianBytes.Double(max)),
         PrimitiveKind.Decimal when s is { DecimalMin: string min, DecimalMax: string max } =>
-            (DataFileMetrics.MinimalBigEndian(Unscaled(min, type.Scale)), DataFileMetrics.MinimalBigEndian(Unscaled(max, type.Scale))),
+            (TwosComplement.MinimalBigEndian(Unscaled(min, type.Scale)), TwosComplement.MinimalBigEndian(Unscaled(max, type.Scale))),
         // A string ORC cut by its statistics' length keeps no bound on that side (lowerBound / upperBound instead).
         PrimitiveKind.String => (s.StringMin, s.StringMax),
         _ => (null, null),
@@ -112,33 +112,6 @@ internal static class OrcDataFiles
 
     private static long MaxNanos(OrcColumnStatistics s) => s.TimestampMaxNanos is int n and not 0 ? n - 1 : 999_999;
 
-    private static byte[] Int(int value)
-    {
-        byte[] bytes = new byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(bytes, value);
-        return bytes;
-    }
-
-    private static byte[] Long(long value)
-    {
-        byte[] bytes = new byte[8];
-        BinaryPrimitives.WriteInt64LittleEndian(bytes, value);
-        return bytes;
-    }
-
-    private static byte[] Single(float value)
-    {
-        byte[] bytes = new byte[4];
-        BinaryPrimitives.WriteSingleLittleEndian(bytes, value);
-        return bytes;
-    }
-
-    private static byte[] Double(double value)
-    {
-        byte[] bytes = new byte[8];
-        BinaryPrimitives.WriteDoubleLittleEndian(bytes, value);
-        return bytes;
-    }
 
     /// <summary>A decimal as ORC's statistics write it (plain text, trailing zeros of the fraction left out) as an unscaled value of <paramref name="scale"/>.</summary>
     internal static Int128 Unscaled(string text, int scale)

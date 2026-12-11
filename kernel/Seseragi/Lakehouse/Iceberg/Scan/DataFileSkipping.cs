@@ -8,6 +8,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 using ParquetLogicalType = Kaminari.Seseragi.Files.Parquet.Metadata.LogicalType;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 
@@ -158,12 +159,11 @@ internal sealed class DataFileSkipping
             _ => null,
         };
 
+        // 1 to 16 bytes (checked above): always holds.
         static Int128 Unscaled(byte[] bigEndian)
         {
-            Span<byte> wide = stackalloc byte[16];
-            wide.Fill((bigEndian[0] & 0x80) != 0 ? (byte)0xFF : (byte)0);
-            bigEndian.CopyTo(wide[(16 - bigEndian.Length)..]);
-            return BinaryPrimitives.ReadInt128BigEndian(wide);
+            TwosComplement.TryReadInt128(bigEndian, out Int128 value);
+            return value;
         }
     }
 
@@ -395,11 +395,11 @@ internal sealed class DataFileSkipping
         switch (source.Kind, value)
         {
             case (PrimitiveKind.Int, int v):
-                return (Plain4(v), Plain4((int)Math.Min(int.MaxValue, (long)v + width - 1)));
+                return (LittleEndianBytes.Int32(v), LittleEndianBytes.Int32((int)Math.Min(int.MaxValue, (long)v + width - 1)));
             case (PrimitiveKind.Long, int or long):
             {
                 long v = Convert.ToInt64(value, System.Globalization.CultureInfo.InvariantCulture);
-                return (Plain8(v), Plain8(v > long.MaxValue - (width - 1) ? long.MaxValue : v + width - 1));
+                return (LittleEndianBytes.Int64(v), LittleEndianBytes.Int64(v > long.MaxValue - (width - 1) ? long.MaxValue : v + width - 1));
             }
             case (PrimitiveKind.Decimal, IcebergDecimal d) when d.Scale == source.Scale:
                 return (Big16(d.Unscaled), Big16(d.Unscaled > Int128.MaxValue - (width - 1) ? Int128.MaxValue : d.Unscaled + width - 1));
@@ -451,14 +451,14 @@ internal sealed class DataFileSkipping
             TransformKind.Day => (n, (long)n + 1),
             _ => null,
         };
-        if (date) return days is var (d0, d1) ? (Plain4((int)d0), Plain4((int)(d1 - 1))) : null;
+        if (date) return days is var (d0, d1) ? (LittleEndianBytes.Int32((int)d0), LittleEndianBytes.Int32((int)(d1 - 1))) : null;
         long unitsPerDay = perDay!.Value;
         if (kind == TransformKind.Hour)
         {
             long perHour = unitsPerDay / 24;
-            return (Plain8(checked(n * perHour)), Plain8(checked((n + 1L) * perHour - 1)));
+            return (LittleEndianBytes.Int64(checked(n * perHour)), LittleEndianBytes.Int64(checked((n + 1L) * perHour - 1)));
         }
-        return days is var (t0, t1) ? (Plain8(checked(t0 * unitsPerDay)), Plain8(checked(t1 * unitsPerDay - 1))) : null;
+        return days is var (t0, t1) ? (LittleEndianBytes.Int64(checked(t0 * unitsPerDay)), LittleEndianBytes.Int64(checked(t1 * unitsPerDay - 1))) : null;
 
         static long Day(DateOnly d) => d.DayNumber - EpochDay;
     }
@@ -467,15 +467,15 @@ internal sealed class DataFileSkipping
     private static byte[]? Encode(object value, IcebergPrimitive source) => (source.Kind, value) switch
     {
         (PrimitiveKind.Boolean, bool b) => [(byte)(b ? 1 : 0)],
-        (PrimitiveKind.Int or PrimitiveKind.Date, int v) => Plain4(v),
-        (PrimitiveKind.Long, int v) => Plain8(v),
+        (PrimitiveKind.Int or PrimitiveKind.Date, int v) => LittleEndianBytes.Int32(v),
+        (PrimitiveKind.Long, int v) => LittleEndianBytes.Int64(v),
         (PrimitiveKind.Long or PrimitiveKind.Time or PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz
-            or PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs, long v) => Plain8(v),
-        (PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz, int days) => Plain8(checked(days * MicrosPerDay)), // a date promoted
-        (PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs, int days) => Plain8(checked(days * NanosPerDay)),
-        (PrimitiveKind.Float, float v) => PlainFloat(v),
-        (PrimitiveKind.Double, float v) => PlainDouble(v),
-        (PrimitiveKind.Double, double v) => PlainDouble(v),
+            or PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs, long v) => LittleEndianBytes.Int64(v),
+        (PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz, int days) => LittleEndianBytes.Int64(checked(days * MicrosPerDay)), // a date promoted
+        (PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs, int days) => LittleEndianBytes.Int64(checked(days * NanosPerDay)),
+        (PrimitiveKind.Float, float v) => LittleEndianBytes.Single(v),
+        (PrimitiveKind.Double, float v) => LittleEndianBytes.Double(v),
+        (PrimitiveKind.Double, double v) => LittleEndianBytes.Double(v),
         (PrimitiveKind.Decimal, IcebergDecimal d) when d.Scale == source.Scale => Big16(d.Unscaled),
         (PrimitiveKind.String, string v) => System.Text.Encoding.UTF8.GetBytes(v),
         (PrimitiveKind.Binary, byte[] v) => v,
@@ -484,33 +484,6 @@ internal sealed class DataFileSkipping
         _ => null,
     };
 
-    private static byte[] Plain4(int v)
-    {
-        var b = new byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(b, v);
-        return b;
-    }
-
-    private static byte[] Plain8(long v)
-    {
-        var b = new byte[8];
-        BinaryPrimitives.WriteInt64LittleEndian(b, v);
-        return b;
-    }
-
-    private static byte[] PlainFloat(float v)
-    {
-        var b = new byte[4];
-        BinaryPrimitives.WriteSingleLittleEndian(b, v);
-        return b;
-    }
-
-    private static byte[] PlainDouble(double v)
-    {
-        var b = new byte[8];
-        BinaryPrimitives.WriteDoubleLittleEndian(b, v);
-        return b;
-    }
 
     private static byte[] Big16(Int128 v)
     {
@@ -536,14 +509,14 @@ internal sealed class DataFileSkipping
                 return bound.Length switch
                 {
                     8 => bound,
-                    4 => Int64(BinaryPrimitives.ReadInt32LittleEndian(bound)), // written as an int
+                    4 => LittleEndianBytes.Int64(BinaryPrimitives.ReadInt32LittleEndian(bound)), // written as an int
                     _ => null,
                 };
             case PrimitiveKind.Double:
                 return bound.Length switch
                 {
                     8 => bound,
-                    4 => Double(BinaryPrimitives.ReadSingleLittleEndian(bound)), // written as a float
+                    4 => LittleEndianBytes.Double(BinaryPrimitives.ReadSingleLittleEndian(bound)), // written as a float
                     _ => null,
                 };
             case PrimitiveKind.Time:
@@ -553,16 +526,15 @@ internal sealed class DataFileSkipping
                 return bound.Length switch
                 {
                     8 => bound,
-                    4 => Int64(checked(BinaryPrimitives.ReadInt32LittleEndian(bound) * perDay)), // written as a date
+                    4 => LittleEndianBytes.Int64(checked(BinaryPrimitives.ReadInt32LittleEndian(bound) * perDay)), // written as a date
                     _ => null,
                 };
             case PrimitiveKind.Decimal:
             {
                 // The unscaled value in the fewest bytes (big-endian two's complement), sign-extended to 16.
                 if (bound.Length is 0 or > 16) return null;
-                var wide = new byte[16];
-                if ((bound[0] & 0x80) != 0) wide.AsSpan(0, 16 - bound.Length).Fill(0xFF);
-                bound.CopyTo(wide.AsSpan(16 - bound.Length));
+                byte[] wide = GC.AllocateUninitializedArray<byte>(16);
+                TwosComplement.TryResizeBigEndian(bound, wide); // at most 16 bytes: always holds
                 return wide;
             }
             case PrimitiveKind.Uuid:
@@ -573,20 +545,6 @@ internal sealed class DataFileSkipping
                 return bound;
             default:
                 return null;
-        }
-
-        static byte[] Int64(long value)
-        {
-            var bytes = new byte[8];
-            BinaryPrimitives.WriteInt64LittleEndian(bytes, value);
-            return bytes;
-        }
-
-        static byte[] Double(float value)
-        {
-            var bytes = new byte[8];
-            BinaryPrimitives.WriteDoubleLittleEndian(bytes, value);
-            return bytes;
         }
     }
 }

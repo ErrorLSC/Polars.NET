@@ -63,6 +63,38 @@ internal static class Utf8Text
     }
 
     /// <summary>
+    /// The end of the first <paramref name="count"/> characters (code points) of <paramref name="text"/>: the text's
+    /// length when it holds no more. A byte that is not UTF-8 counts as a character, continuation bytes after it with
+    /// it. For bounds cut by characters, as Iceberg cuts them (pass the end to <see cref="UpperBound"/> as its limit).
+    /// </summary>
+    public static int CodePointEnd(ReadOnlySpan<byte> text, int count)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+        if (count >= text.Length) return text.Length; // never more characters than bytes
+        int at = 0;
+        // ASCII runs a vector at a time: a byte below 0x80 is one character.
+        while (count > 0 && at < text.Length)
+        {
+            int ascii = text.Slice(at, Math.Min(count, text.Length - at)).IndexOfAnyExceptInRange((byte)0, (byte)0x7F);
+            if (ascii < 0)
+            {
+                ascii = Math.Min(count, text.Length - at);
+                at += ascii;
+                count -= ascii;
+                continue;
+            }
+            at += ascii;
+            count -= ascii;
+            if (count == 0) break;
+            // One character that is not ASCII: its lead byte and the continuation bytes after it.
+            at++;
+            while (at < text.Length && (text[at] & 0xC0) == 0x80) at++;
+            count--;
+        }
+        return at;
+    }
+
+    /// <summary>
     /// An upper bound of <paramref name="text"/> in at most <paramref name="limit"/> + 1 bytes, written into
     /// <paramref name="into"/> (<see cref="CharacterEnd"/> + 4 bytes or more): its prefix up to <see cref="CharacterEnd"/>
     /// with the last character replaced by the next code point (past the surrogates), a last character that has none

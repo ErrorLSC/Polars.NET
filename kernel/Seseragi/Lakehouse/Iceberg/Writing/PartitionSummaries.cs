@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Text;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
@@ -57,29 +58,13 @@ internal static class PartitionSummaries
         switch (value)
         {
             case int i:
-            {
-                var b = new byte[4];
-                BinaryPrimitives.WriteInt32LittleEndian(b, i);
-                return b;
-            }
+                return LittleEndianBytes.Int32(i);
             case long l:
-            {
-                var b = new byte[8];
-                BinaryPrimitives.WriteInt64LittleEndian(b, l);
-                return b;
-            }
+                return LittleEndianBytes.Int64(l);
             case float f:
-            {
-                var b = new byte[4];
-                BinaryPrimitives.WriteSingleLittleEndian(b, f);
-                return b;
-            }
+                return LittleEndianBytes.Single(f);
             case double d:
-            {
-                var b = new byte[8];
-                BinaryPrimitives.WriteDoubleLittleEndian(b, d);
-                return b;
-            }
+                return LittleEndianBytes.Double(d);
             case bool bo:
                 return [(byte)(bo ? 1 : 0)];
             case string s:
@@ -87,7 +72,7 @@ internal static class PartitionSummaries
             case byte[] bytes:
                 return bytes;
             case IcebergDecimal dec:
-                return DataFileMetrics.MinimalBigEndian(dec.Unscaled);
+                return TwosComplement.MinimalBigEndian(dec.Unscaled);
             default:
                 throw new IcebergException($"A partition value {value} ({value.GetType().Name}) has no single-value serialization.");
         }

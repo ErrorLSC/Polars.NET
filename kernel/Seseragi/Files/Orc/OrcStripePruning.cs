@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Collections.Frozen;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -14,6 +13,7 @@ using Kaminari.Seseragi.Files.Parquet.Pruning;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 using ParquetLogicalType = Kaminari.Seseragi.Files.Parquet.Metadata.LogicalType;
 using ArrowTimeUnit = Apache.Arrow.Types.TimeUnit;
+using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Seseragi.Files.Orc;
 
@@ -268,19 +268,19 @@ internal sealed class OrcStripePruning
             switch (column.Type)
             {
                 case Int8Type or Int16Type or Int32Type:
-                    return s is { IntMin: long lo, IntMax: long hi } && lo >= int.MinValue && hi <= int.MaxValue ? (Plain4((int)lo), Plain4((int)hi)) : (null, null);
+                    return s is { IntMin: long lo, IntMax: long hi } && lo >= int.MinValue && hi <= int.MaxValue ? (LittleEndianBytes.Int32((int)lo), LittleEndianBytes.Int32((int)hi)) : (null, null);
                 case Int64Type:
-                    return s is { IntMin: long lo64, IntMax: long hi64 } ? (Plain8(lo64), Plain8(hi64)) : (null, null);
+                    return s is { IntMin: long lo64, IntMax: long hi64 } ? (LittleEndianBytes.Int64(lo64), LittleEndianBytes.Int64(hi64)) : (null, null);
                 case FloatType:
                     return s is { DoubleMin: double flo, DoubleMax: double fhi } && !double.IsNaN(flo) && !double.IsNaN(fhi)
-                        ? (PlainF((float)flo), PlainF((float)fhi)) : (null, null);
+                        ? (LittleEndianBytes.Single((float)flo), LittleEndianBytes.Single((float)fhi)) : (null, null);
                 case DoubleType:
                     return s is { DoubleMin: double dlo, DoubleMax: double dhi } && !double.IsNaN(dlo) && !double.IsNaN(dhi)
-                        ? (PlainD(dlo), PlainD(dhi)) : (null, null);
+                        ? (LittleEndianBytes.Double(dlo), LittleEndianBytes.Double(dhi)) : (null, null);
                 case StringType or StringViewType:
                     return (s.StringMin ?? s.StringLower, s.StringMax ?? s.StringUpper);
                 case Date32Type:
-                    return s is { DateMin: int dmin, DateMax: int dmax } ? (Plain4(dmin), Plain4(dmax)) : (null, null);
+                    return s is { DateMin: int dmin, DateMax: int dmax } ? (LittleEndianBytes.Int32(dmin), LittleEndianBytes.Int32(dmax)) : (null, null);
                 case TimestampType ts:
                 {
                     if (s is not { TimestampMinUtc: long minMs, TimestampMaxUtc: long maxMs }) return (null, null);
@@ -305,8 +305,8 @@ internal sealed class OrcStripePruning
                     }
                     long per = ArrowTypes.NanosPerUnit(ts.Unit);
                     // To the column's unit: the least value at or below the low bound, the greatest at or above the high one.
-                    return (Plain8(Math.DivRem(low, per) is var (ql, rl) && rl < 0 ? ql - 1 : ql),
-                            Plain8(Math.DivRem(high, per) is var (qh, rh) && rh > 0 ? qh + 1 : qh));
+                    return (LittleEndianBytes.Int64(Math.DivRem(low, per) is var (ql, rl) && rl < 0 ? ql - 1 : ql),
+                            LittleEndianBytes.Int64(Math.DivRem(high, per) is var (qh, rh) && rh > 0 ? qh + 1 : qh));
                 }
                 default:
                     return (null, null);
@@ -430,33 +430,5 @@ internal sealed class OrcStripePruning
         {
             foreach (NativeByteBuffer? bytes in _bloomBytes) bytes?.Release();
         }
-    }
-
-    private static byte[] Plain4(int value)
-    {
-        var bytes = new byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(bytes, value);
-        return bytes;
-    }
-
-    private static byte[] Plain8(long value)
-    {
-        var bytes = new byte[8];
-        BinaryPrimitives.WriteInt64LittleEndian(bytes, value);
-        return bytes;
-    }
-
-    private static byte[] PlainF(float value)
-    {
-        var bytes = new byte[4];
-        BinaryPrimitives.WriteSingleLittleEndian(bytes, value);
-        return bytes;
-    }
-
-    private static byte[] PlainD(double value)
-    {
-        var bytes = new byte[8];
-        BinaryPrimitives.WriteDoubleLittleEndian(bytes, value);
-        return bytes;
     }
 }
