@@ -136,7 +136,7 @@ internal static class DeltaKernelCreate
         IWritableFileSystem store = TableStorage.Open(tablePath, cloud).Store;
         try
         {
-            Snapshot? existing = await DeltaKernelWrite.TryLoadAsync(store, tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
+            Snapshot? existing = await DeltaKernelWrite.TryLoadAsync(store, async, cancellationToken).ConfigureAwait(false);
             if (existing is not null && replacing == Replacing.No)
                 throw new DeltaException($"Table already exists at {tablePath} (a Delta table).");
             if (existing is null && replacing == Replacing.Replace)

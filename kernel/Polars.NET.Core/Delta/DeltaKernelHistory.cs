@@ -33,7 +33,7 @@ internal static class DeltaKernelHistory
             RestoreResult result = await Kaminari.Seseragi.Lakehouse.Delta.Restore.RunAsync(
                 table.FileSystem, table.Snapshot, target, ignoreMissingFiles, protocolDowngradeAllowed, null, async, cancellationToken).ConfigureAwait(false);
             if (result.Version is long committed)
-                await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, committed, cloud, async).ConfigureAwait(false);
+                await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, committed, async).ConfigureAwait(false);
             return result;
         }
         finally
@@ -49,7 +49,7 @@ internal static class DeltaKernelHistory
     /// <inheritdoc cref="Read"/>
     public static async ValueTask<List<HistoryEntry>> ReadAsync(string tablePath, int limit, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
-        var (fileSystem, root) = TableStorage.Open(tablePath, cloud);
+        var (fileSystem, _) = TableStorage.Open(tablePath, cloud);
         try
         {
             return await History.ReadAsync(fileSystem, limit, async, cancellationToken).ConfigureAwait(false);

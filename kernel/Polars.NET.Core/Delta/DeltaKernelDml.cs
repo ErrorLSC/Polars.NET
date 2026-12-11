@@ -54,16 +54,14 @@ internal sealed class DmlTable : IDisposable
 {
     private const string FileColumn = "__seseragi_file";
 
-    private DmlTable(string tablePath, TrackingFileSystem fileSystem, string root, CloudArgs? cloud, Snapshot snapshot)
+    private DmlTable(TrackingFileSystem fileSystem, string root, CloudArgs? cloud, Snapshot snapshot)
     {
-        TablePath = tablePath;
         FileSystem = fileSystem;
         Root = root;
         Cloud = cloud;
         Snapshot = snapshot;
     }
 
-    public string TablePath { get; }
     /// <summary>The table's storage; files the operation writes are tracked for rollback.</summary>
     public TrackingFileSystem FileSystem { get; }
     /// <summary>The location data file paths are relative to.</summary>
@@ -87,12 +85,12 @@ internal sealed class DmlTable : IDisposable
         var fileSystem = new TrackingFileSystem(store);
         try
         {
-            Snapshot snapshot = await DeltaKernelWrite.TryLoadAsync(fileSystem, tablePath, cloud, async, cancellationToken).ConfigureAwait(false)
+            Snapshot snapshot = await DeltaKernelWrite.TryLoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false)
                 ?? throw new DeltaTableNotFoundException($"No Delta table at {tablePath}.");
             // Every operation through here writes: refused before it reads or writes any data file, as Spark checks a
             // write when it starts (one with nothing to do would otherwise never reach the commit's check).
             TableFeatures.EnsureWritable(snapshot.Protocol, snapshot.Metadata);
-            return new DmlTable(tablePath, fileSystem, root, cloud, snapshot);
+            return new DmlTable(fileSystem, root, cloud, snapshot);
         }
         catch
         {
@@ -271,14 +269,10 @@ internal sealed class RowsByFile : Dictionary<int, RoaringBitmap64>, IDisposable
     /// <summary>The rows touched in all files.</summary>
     public long TotalRows => Values.Sum(r => r.Cardinality);
 
-    /// <summary>
-    /// Adds the rows of (file, row) pairs, grouped by file; returns false when a row of a file came more than once
-    /// (it is counted once).
-    /// </summary>
-    public bool Collect(ReadOnlySpan<int> files, ReadOnlySpan<long> rows)
+    /// <summary>Adds the rows of (file, row) pairs, grouped by file (a row that came more than once counted once).</summary>
+    public void Collect(ReadOnlySpan<int> files, ReadOnlySpan<long> rows)
     {
         var builders = new Dictionary<int, RoaringBitmap64.Builder>();
-        bool distinct = true;
         try
         {
             for (int k = 0; k < files.Length; k++)
@@ -286,14 +280,7 @@ internal sealed class RowsByFile : Dictionary<int, RoaringBitmap64>, IDisposable
                 if (!builders.TryGetValue(files[k], out RoaringBitmap64.Builder? builder)) builders[files[k]] = builder = new();
                 builder.Add(rows[k]);
             }
-            foreach (var (file, builder) in builders)
-            {
-                int added = builder.Count;
-                RoaringBitmap64 bitmap = builder.Build();
-                Add(file, bitmap);
-                distinct &= bitmap.Cardinality == added;
-            }
-            return distinct;
+            foreach (var (file, builder) in builders) Add(file, builder.Build());
         }
         finally
         {

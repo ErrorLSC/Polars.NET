@@ -109,7 +109,7 @@ internal static class DeltaKernelWrite
         var fileSystem = new TrackingFileSystem(store);
         try
         {
-            Snapshot? existing = await TryLoadAsync(fileSystem, tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
+            Snapshot? existing = await TryLoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
             if (existing is not null && catalogFeatures is not null)
                 throw new DeltaException($"A table already exists at {tablePath}, the location the catalog staged for a new table.");
             if (existing is not null && mode == KernelWriteMode.ErrorIfExists)
@@ -201,7 +201,7 @@ internal static class DeltaKernelWrite
             // The table's properties as of this commit (where files go, which statistics they get).
             IReadOnlyDictionary<string, string> tableProperties = (changed ?? created ?? existing!.Metadata).Configuration;
             List<AddAction> adds = await EngineWork.RunAsync(
-                token => StreamFiles(fileSystem, tablePath, rows, schema, partitions, now, options, tableProperties, cloud, token),
+                token => StreamFiles(fileSystem, rows, schema, partitions, now, options, tableProperties, token),
                 async, cancellationToken).ConfigureAwait(false);
             foreach (AddAction add in adds) transaction.Add(add);
             if (existing is not null)
@@ -232,7 +232,7 @@ internal static class DeltaKernelWrite
                 }
             }
             long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
-            await TryCheckpointAsync(fileSystem, tablePath, version, cloud, async).ConfigureAwait(false);
+            await TryCheckpointAsync(fileSystem, tablePath, version, async).ConfigureAwait(false);
             return version;
         }
         finally
@@ -252,12 +252,8 @@ internal static class DeltaKernelWrite
     /// Writes a checkpoint when one is due at <paramref name="version"/>. A checkpoint only speeds up reading: when it
     /// cannot be written the commit stands, and a later commit writes the next one.
     /// </summary>
-    internal static void TryCheckpoint(IWritableFileSystem fileSystem, string tablePath, long version, CloudArgs? cloud) =>
-        DualMode.Sync(TryCheckpointAsync(fileSystem, tablePath, version, cloud, async: false));
-
-    /// <inheritdoc cref="TryCheckpoint"/>
     /// <remarks>After the commit: not cancelled (the commit stands either way, and a checkpoint begun is finished).</remarks>
-    internal static async ValueTask TryCheckpointAsync(IWritableFileSystem fileSystem, string tablePath, long version, CloudArgs? cloud, bool async)
+    internal static async ValueTask TryCheckpointAsync(IWritableFileSystem fileSystem, string tablePath, long version, bool async)
     {
         CancellationToken none = CancellationToken.None;
         try
@@ -274,11 +270,7 @@ internal static class DeltaKernelWrite
         }
     }
 
-    internal static Snapshot? TryLoad(IFileSystem fileSystem, string tablePath, CloudArgs? cloud) =>
-        DualMode.Sync(TryLoadAsync(fileSystem, tablePath, cloud, async: false, default));
-
-    /// <inheritdoc cref="TryLoad"/>
-    internal static async ValueTask<Snapshot?> TryLoadAsync(IFileSystem fileSystem, string tablePath, CloudArgs? cloud, bool async,
+    internal static async ValueTask<Snapshot?> TryLoadAsync(IFileSystem fileSystem, bool async,
         CancellationToken cancellationToken)
     {
         try
@@ -302,9 +294,6 @@ internal static class DeltaKernelWrite
         partitionBy.SequenceEqual(existing.PartitionColumns)
         && incoming.Fields.Count == existing.Schema.Fields.Count
         && incoming.Fields.Zip(existing.Schema.Fields).All(p => p.First.Name == p.Second.Name && p.First.Type.ToString() == p.Second.Type.ToString());
-
-    /// <summary>The location data file paths are relative to: the local directory, or the URL.</summary>
-    internal static string RootOf(IFileSystem fileSystem, string tablePath) => TableStorage.RootOf(fileSystem, tablePath);
 
     /// <summary>
     /// The lowest protocol for the schema and table properties: reader 1 / writer 2, writer 4 for the change data
@@ -567,16 +556,16 @@ internal static class DeltaKernelWrite
     /// take their defaults, then generated columns it lacks are computed (one it has is checked, as every constraint).
     /// </summary>
     private static List<AddAction> StreamFiles(
-        TrackingFileSystem fileSystem, string tablePath, LazyFrameHandle data, StructType schema, string[] partitions, long now,
-        KernelWriteOptions options, IReadOnlyDictionary<string, string>? tableProperties, CloudArgs? cloud, CancellationToken cancellationToken = default)
+        TrackingFileSystem fileSystem, LazyFrameHandle data, StructType schema, string[] partitions, long now,
+        KernelWriteOptions options, IReadOnlyDictionary<string, string>? tableProperties, CancellationToken cancellationToken = default)
     {
         var defaults = DeltaColumnDefaults.Of(schema, DateTimeOffset.UtcNow);
         var generated = DeltaGeneratedColumns.Of(schema);
         string[] present = [.. SchemaOf(data).Fields.Select(f => f.Name)];
         LazyFrameHandle rows = generated.Compute(defaults.Fill(NormalizeLazy(data, schema), defaults.Missing(present)), generated.Missing(present));
         return DataFiles(
-            fileSystem, RootOf(fileSystem, tablePath), rows, schema, partitions, now, tableProperties,
-            checkNotNull: true, options, options.ApproxBytesPerFile ?? TargetFileSize(tableProperties), materialized: null, cloud,
+            fileSystem, rows, schema, partitions, now, tableProperties,
+            checkNotNull: true, options, options.ApproxBytesPerFile ?? TargetFileSize(tableProperties), materialized: null,
             cancellationToken: cancellationToken);
     }
 
@@ -606,9 +595,9 @@ internal static class DeltaKernelWrite
         properties ??= table.Snapshot.Metadata.Configuration;
         string[] extra = bucketColumn is null ? table.RowIdColumns : [.. table.RowIdColumns, bucketColumn];
         return DataFiles(
-            table.FileSystem, table.Root, NormalizeLazy(rows, schema, extra), schema, table.PartitionColumns, now, properties, checkNotNull,
+            table.FileSystem, NormalizeLazy(rows, schema, extra), schema, table.PartitionColumns, now, properties, checkNotNull,
             KernelWriteOptions.Default with { MaxRowsPerFile = maxRowsPerFile }, approxBytesPerFile ?? TargetFileSize(properties),
-            table.MaterializedRowColumns, table.Cloud, bucketColumn, checkConstraints, cancellationToken);
+            table.MaterializedRowColumns, bucketColumn, checkConstraints, cancellationToken);
     }
 
     /// <summary>
@@ -621,9 +610,9 @@ internal static class DeltaKernelWrite
         string[] partitions = table.PartitionColumns;
         IReadOnlyDictionary<string, string> properties = table.Snapshot.Metadata.Configuration;
         List<SunkFile> files = SinkFiles(
-            table.FileSystem, table.Root, NormalizeLazy(rows, schema, [.. table.RowIdColumns, DeltaKernelScan.ChangeTypeColumn]), schema, partitions,
+            table.FileSystem, NormalizeLazy(rows, schema, [.. table.RowIdColumns, DeltaKernelScan.ChangeTypeColumn]), schema, partitions,
             changeData: true, KernelWriteOptions.Default, TargetFileSize(properties), FilePrefixes.ForDataFiles(properties),
-            table.MaterializedRowColumns, table.Cloud, tableProperties: properties, cancellationToken: cancellationToken);
+            table.MaterializedRowColumns, tableProperties: properties, cancellationToken: cancellationToken);
         try
         {
             return [.. files.Select(f => new CdcAction { Path = EncodeLogPath(f.Relative), PartitionValues = Logged(f.Values, schema, partitions), Size = f.Size })];
@@ -640,9 +629,9 @@ internal static class DeltaKernelWrite
     /// as it streams (Spark checks every row it writes, a rewrite's too, except the rows a DELETE keeps).
     /// </summary>
     private static List<AddAction> DataFiles(
-        TrackingFileSystem fileSystem, string root, LazyFrameHandle rows, StructType schema, string[] partitions, long now,
+        TrackingFileSystem fileSystem, LazyFrameHandle rows, StructType schema, string[] partitions, long now,
         IReadOnlyDictionary<string, string>? tableProperties, bool checkNotNull, KernelWriteOptions options, ulong approxBytesPerFile,
-        (string RowId, string CommitVersion)? materialized, CloudArgs? cloud, string? bucketColumn = null, bool checkConstraints = true,
+        (string RowId, string CommitVersion)? materialized, string? bucketColumn = null, bool checkConstraints = true,
         CancellationToken cancellationToken = default)
     {
         if (checkConstraints) rows = DeltaConstraintCheck.Apply(rows, schema, tableProperties);
@@ -657,7 +646,7 @@ internal static class DeltaKernelWrite
 
         int prefixLength = tableProperties is null ? 0 : FilePrefixes.ForDataFiles(tableProperties);
         List<SunkFile> files = SinkFiles(
-            fileSystem, root, rows, schema, partitions, changeData: false, options, approxBytesPerFile, prefixLength, materialized, cloud,
+            fileSystem, rows, schema, partitions, changeData: false, options, approxBytesPerFile, prefixLength, materialized,
             bucketColumn, tableProperties, cancellationToken);
 
         var adds = new List<AddAction>(files.Count);
@@ -709,9 +698,9 @@ internal static class DeltaKernelWrite
     /// <param name="prefixLength">The length of the random directory of each file, which then replaces the partition
     /// directories and <c>_change_data</c>; 0 for those (see <see cref="FilePrefixes.ForDataFiles"/>).</param>
     private static List<SunkFile> SinkFiles(
-        TrackingFileSystem fileSystem, string root, LazyFrameHandle rows, StructType schema, string[] partitions, bool changeData,
+        TrackingFileSystem fileSystem, LazyFrameHandle rows, StructType schema, string[] partitions, bool changeData,
         KernelWriteOptions options, ulong approxBytesPerFile, int prefixLength, (string RowId, string CommitVersion)? materialized,
-        CloudArgs? cloud, string? bucketColumn = null, IReadOnlyDictionary<string, string>? tableProperties = null,
+        string? bucketColumn = null, IReadOnlyDictionary<string, string>? tableProperties = null,
         CancellationToken cancellationToken = default)
     {
         StructField[] dataFields = [.. schema.Fields.Where(f => !partitions.Contains(f.Name))];
@@ -908,7 +897,7 @@ internal static class DeltaKernelWrite
     internal static ulong TargetFileSize(IReadOnlyDictionary<string, string>? properties)
     {
         if (properties is null || !properties.TryGetValue("delta.targetFileSize", out string? text))
-            return (ulong)KernelWriteOptions.DefaultTargetFileSize;
+            return KernelWriteOptions.DefaultTargetFileSize;
         string value = text.Trim().ToLowerInvariant();
         int digits = 0;
         while (digits < value.Length && char.IsAsciiDigit(value[digits])) digits++;

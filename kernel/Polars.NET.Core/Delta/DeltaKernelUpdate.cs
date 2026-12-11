@@ -112,7 +112,7 @@ internal static class DeltaKernelUpdate
             if (planned is not var (plan, updated)) return new DeltaUpdateResult(null, 0, 0, 0, 0, 0, 0, 0);
 
             long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
-            await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, version, cloud, async).ConfigureAwait(false);
+            await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, version, async).ConfigureAwait(false);
             return new DeltaUpdateResult(
                 version, updated, plan.CopiedRows, plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, plan.Rewritten, plan.ChangeFiles.Count);
 

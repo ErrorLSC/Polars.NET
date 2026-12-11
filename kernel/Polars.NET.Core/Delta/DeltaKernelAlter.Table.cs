@@ -59,7 +59,7 @@ internal static partial class DeltaKernelAlter
         var (fileSystem, _) = TableStorage.Open(tablePath, cloud);
         try
         {
-            Snapshot table = await DeltaKernelWrite.TryLoadAsync(fileSystem, tablePath, cloud, async, cancellationToken).ConfigureAwait(false)
+            Snapshot table = await DeltaKernelWrite.TryLoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false)
                 ?? throw new DeltaTableNotFoundException($"No Delta table at {tablePath}.");
             string location = ManagedStores.IsUrl(tablePath) ? tablePath.TrimEnd('/') : Path.GetFullPath(tablePath).TrimEnd(Path.DirectorySeparatorChar);
             return await TableDetail.OfAsync(fileSystem, table, location, async, cancellationToken).ConfigureAwait(false);

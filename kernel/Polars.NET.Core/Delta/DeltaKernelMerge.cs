@@ -100,7 +100,7 @@ internal static class DeltaKernelMerge
             (Transaction? transaction, DeltaMergeResult result) = await EngineWork.RunAsync(Prepare, async, cancellationToken).ConfigureAwait(false);
             if (transaction is null) return result;
             long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
-            await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, version, cloud, async).ConfigureAwait(false);
+            await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, version, async).ConfigureAwait(false);
             return result with { Version = version };
 
             // The engine's part: the source read, the join planned and run, the new files written; the transaction
@@ -513,7 +513,7 @@ internal static class DeltaKernelMerge
         long bySourceUpdated = Count(actions, ClausesOf(clauses, MergeClauseKind.NotMatchedBySourceUpdate));
         long bySourceDeleted = Count(actions, ClausesOf(clauses, MergeClauseKind.NotMatchedBySourceDelete));
         // A target row an unconditional delete takes with several source rows is deleted once (Spark counts it once).
-        long touchedRows = hits.Sum(static h => (long)h.Value.Cardinality);
+        long touchedRows = hits.Sum(static h => h.Value.Cardinality);
         long matchedDeleted = touchedRows - matchedUpdated - bySourceUpdated - bySourceDeleted;
         long updated = matchedUpdated + bySourceUpdated;
 
@@ -586,7 +586,7 @@ internal static class DeltaKernelMerge
             }
 
             plan.MarkDeleted(table, marked);
-            if (written.Count > 0 && (inserted > 0 || updated > 0 || plan.Rewritten > 0))
+            if (inserted > 0 || updated > 0 || plan.Rewritten > 0)
             {
                 plan.Adds.AddRange(DeltaKernelWrite.WriteFiles(table, DmlTable.Concat(written)!, schema, plan.Now, checkNotNull: true,
                     cancellationToken: cancellationToken));
@@ -724,7 +724,7 @@ internal static class DeltaKernelMerge
                 // field keeps an updated row's value of it and gives an inserted row null; an assigned struct, or one inside a
                 // list or map, null in either (Delta's MERGE WITH SCHEMA EVOLUTION).
                 ExprHandle Fit(ExprHandle given, MergeStructs.Shape type, string what, bool wholeRows, bool inserted) =>
-                    MergeStructs.Fit(given, type, shape!, field.Name, what, wholeRows, canEvolve,
+                    MergeStructs.Fit(given, type, shape, field.Name, what, wholeRows, canEvolve,
                         (path, inCollection) => inserted || inCollection || !wholeRows ? PolarsWrapper.LitNull() : MergeStructs.FieldOf(field.Name, path),
                         static message => new DeltaException(message));
             }
@@ -756,7 +756,7 @@ internal static class DeltaKernelMerge
         for (ulong i = 0; i < PolarsWrapper.GetSchemaLen(schema); i++)
         {
             PolarsWrapper.GetSchemaFieldAt(schema, i, out string? name, out DataTypeHandle type);
-            using (type) shapes[name!] = MergeStructs.Of(type);
+            using (type) shapes[name] = MergeStructs.Of(type);
         }
         return shapes;
     }

@@ -20,9 +20,6 @@ internal sealed class DeltaGeneratedColumns
 
     private DeltaGeneratedColumns((string, ScalarExpr, DeltaType)[] columns) => _columns = columns;
 
-    /// <summary>Whether the table has generated columns.</summary>
-    public bool Any => _columns.Length > 0;
-
     /// <summary>The generated columns' names.</summary>
     public IEnumerable<string> Names => _columns.Select(c => c.Column);
 

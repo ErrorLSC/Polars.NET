@@ -71,7 +71,7 @@ internal static class DeltaKernelDelete
             if (planned is not var (transaction, plan, deleted)) return new DeltaDeleteResult(null, 0, 0, 0, 0, 0, 0);
 
             long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
-            await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, version, cloud, async).ConfigureAwait(false);
+            await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, version, async).ConfigureAwait(false);
             return new DeltaDeleteResult(
                 version, deleted, plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, plan.Rewritten, plan.ChangeFiles.Count);
 

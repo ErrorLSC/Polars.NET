@@ -88,7 +88,7 @@ internal static class DeltaKernelOptimize
             Pending? pending = await EngineWork.RunAsync(_ => prepare(table), async, cancellationToken).ConfigureAwait(false);
             return pending is null
                 ? new DeltaOptimizeResult(null, 0, 0, 0, 0, 0)
-                : await CommitAsync(table, tablePath, pending, cloud, async, cancellationToken).ConfigureAwait(false);
+                : await CommitAsync(table, tablePath, pending, async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -136,7 +136,7 @@ internal static class DeltaKernelOptimize
 
     /// <summary>Commits an optimize's plan with Spark's metrics, then a checkpoint when due.</summary>
     private static async ValueTask<DeltaOptimizeResult> CommitAsync(
-        DmlTable table, string tablePath, Pending pending, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+        DmlTable table, string tablePath, Pending pending, bool async, CancellationToken cancellationToken)
     {
         (Transaction transaction, DmlPlan plan, int consideredFiles) = pending;
         foreach (RemoveAction remove in plan.Removes) transaction.Add(remove);
@@ -160,7 +160,7 @@ internal static class DeltaKernelOptimize
         }
 
         long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
-        await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, version, cloud, async).ConfigureAwait(false);
+        await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, version, async).ConfigureAwait(false);
         return new DeltaOptimizeResult(version, plan.Removes.Count, plan.Adds.Count, removedBytes, addedBytes, vectorsRemoved);
     }
 

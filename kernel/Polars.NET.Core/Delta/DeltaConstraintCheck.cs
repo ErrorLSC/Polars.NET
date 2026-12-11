@@ -176,7 +176,7 @@ internal static class DeltaConstraintCheck
         PrimitiveType { Name: PrimitiveType.TimestampNtz } => new TimestampType(TimeUnit.Microsecond, (string?)null),
         DeltaDecimalType d => new Decimal128Type(d.Precision, d.Scale),
         DeltaStructType s when s.Fields.Select(f => ArrowTypeOf(f.Type)).ToArray() is var fields && fields.All(f => f is not null) =>
-            new StructType([.. s.Fields.Select((f, i) => new Field(f.Name, fields[i]!, f.Nullable))]),
+            new StructType([.. s.Fields.Select((f, i) => new Field(f.Name, fields[i], f.Nullable))]),
         DeltaArrayType a when ArrowTypeOf(a.ElementType) is { } element => new ListType(new Field("element", element, a.ContainsNull)),
         DeltaMapType m when ArrowTypeOf(m.KeyType) is { } key && ArrowTypeOf(m.ValueType) is { } value =>
             new MapType(new Field("key", key, false), new Field("value", value, m.ValueContainsNull)),
