@@ -3,7 +3,6 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Kaminari.Sazanami.Arrow.Builders;
-using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;

@@ -5,7 +5,6 @@ using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
-using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using DeltaPrimitive = Kaminari.Seseragi.Lakehouse.Delta.Schema.PrimitiveType;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta.Uniform;

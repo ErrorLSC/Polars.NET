@@ -23,11 +23,6 @@ namespace Kaminari.Seseragi.Lakehouse.Delta.Uniform;
 internal sealed class UniformFiles(string location, MetadataAction metadata, PartitionSpec spec)
 {
     private readonly StructType _delta = StructType.Parse(metadata.SchemaString);
-    private readonly string _table = HadoopPaths.Of(location);
-
-    /// <summary>The table's location as Hadoop writes it (the Iceberg metadata's <c>location</c>).</summary>
-    public string Table => _table;
-
     /// <summary>A data file's location in Iceberg metadata.</summary>
     public string PathOf(string logPath) => HadoopPaths.Resolve(location, logPath);
 

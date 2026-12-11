@@ -36,9 +36,6 @@ public sealed class FileFilter
         _skipping = FileSkipping.Create(schema, partitionColumns, filter);
     }
 
-    /// <summary>Whether the condition can rule out any file at all (false: every file is kept).</summary>
-    public bool CanSkip => _skipping is not null;
-
     /// <summary>False only when no row of the file can match.</summary>
     public bool MightMatch(AddAction file)
     {

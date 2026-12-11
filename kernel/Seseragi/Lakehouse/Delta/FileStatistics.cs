@@ -89,7 +89,7 @@ public static class FileStatistics
         if (footer.HasBytes)
         {
             ReadOnlySpan<byte> thrift = footer.Thrift;
-            if (GatherBytes(thrift, leaves, topLevel: false, out LeafPlacement? placement, out LeafStatistics[]? results, out long rows))
+            if (GatherBytes(thrift, leaves, topLevel: false, out _, out LeafStatistics[]? results, out long rows))
                 return Render(rows, leaves, results, thrift);
         }
         return FromParquet(footer.Metadata, leaves);
@@ -129,7 +129,7 @@ public static class FileStatistics
     }
 
     /// <summary>The statistics of one column chunk, as the footer has them.</summary>
-    private readonly record struct Statistic(bool Exists, Slice Min, Slice Max, long? NullCount);
+    private readonly record struct Statistic(Slice Min, Slice Max, long? NullCount);
 
     /// <summary>
     /// Where leaves are in one file's schema: each one's schema element (-1 where the file has none) and column chunk
@@ -430,7 +430,7 @@ public static class FileStatistics
             }
             r.ExitStruct();
             if (!pathRead) return false;
-            foreach (int i in wanted) chunks[i] = new Statistic(true, min, max, nulls);
+            foreach (int i in wanted) chunks[i] = new Statistic(min, max, nulls);
             return true;
         }
 
@@ -640,7 +640,7 @@ public static class FileStatistics
                 {
                     if (!Same(chunk.Path, path)) continue;
                     ParquetColumnStatistics? s = chunk.Statistics;
-                    statistic = new Statistic(true, Slice.Of(s?.Min), Slice.Of(s?.Max), s?.NullCount);
+                    statistic = new Statistic(Slice.Of(s?.Min), Slice.Of(s?.Max), s?.NullCount);
                     return true;
                 }
             }
@@ -650,7 +650,7 @@ public static class FileStatistics
             static bool Found(ColumnMetaData meta, out Statistic statistic)
             {
                 Statistics? s = meta.Statistics;
-                statistic = new Statistic(true, Slice.Of(s?.MinValue), Slice.Of(s?.MaxValue), s?.NullCount);
+                statistic = new Statistic(Slice.Of(s?.MinValue), Slice.Of(s?.MaxValue), s?.NullCount);
                 return true;
             }
 

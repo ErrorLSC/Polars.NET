@@ -461,7 +461,7 @@ internal sealed class FileSkipping
                     return column.Kind switch
                     {
                         Kind.Integer when TryInt64(raw, out long l) => IntegerBytes(l, column.Storage),
-                        Kind.Float when TryDouble(raw, out double d) && Fits((float)d, d) => LittleEndianBytes.Single((float)d),
+                        Kind.Float when TryDouble(raw, out double d) && float.IsFinite((float)d) && double.IsFinite(d) => LittleEndianBytes.Single((float)d),
                         Kind.Double when TryDouble(raw, out double d) && double.IsFinite(d) => LittleEndianBytes.Double(d),
                         Kind.Decimal => DecimalBytes(raw, column),
                         _ => null,
@@ -506,8 +506,6 @@ internal sealed class FileSkipping
             LittleEndianBytes.Int64((ts.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10),
         _ => null,
     };
-
-    private static bool Fits(float f, double d) => float.IsFinite(f) && double.IsFinite(d);
 
     private static byte[]? IntegerBytes(long value, int width)
     {

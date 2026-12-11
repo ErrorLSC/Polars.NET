@@ -118,7 +118,7 @@ public static class SchemaEvolution
         int maxId = MaxColumnId(metadata, table);
 
         var context = new MergeContext(evolve, widening, mapping, allowMissingColumns, maxId);
-        var merged = (StructType)MergeStruct(table, incoming, context, path: null, topLevel: true);
+        var merged = (StructType)MergeStruct(table, incoming, context, path: null);
         bool schemaChanged = context.Changed;
         maxId = context.MaxId;
         if (schemaChanged) EnsureSupported(protocol, merged);
@@ -143,7 +143,7 @@ public static class SchemaEvolution
     /// and map values), as Spark's mergeSchema: fields the data lacks stay (null), new ones are added at the end,
     /// types cast up or widen.
     /// </summary>
-    private static DeltaType MergeStruct(StructType table, StructType incoming, MergeContext context, string? path, bool topLevel)
+    private static DeltaType MergeStruct(StructType table, StructType incoming, MergeContext context, string? path)
     {
         List<StructField> fields = [];
         foreach (StructField field in table.Fields)
@@ -157,7 +157,7 @@ public static class SchemaEvolution
                 fields.Add(field); // filled with null
                 continue;
             }
-            fields.Add(MergeField(field, given.Type, context, name, topLevel));
+            fields.Add(MergeField(field, given.Type, context, name));
         }
 
         StructField[] added = [.. incoming.Fields.Where(f => table.Field(f.Name) is null)];
@@ -176,9 +176,8 @@ public static class SchemaEvolution
         return new StructType(fields);
     }
 
-    private static StructField MergeField(StructField field, DeltaType given, MergeContext context, string name, bool topLevel)
+    private static StructField MergeField(StructField field, DeltaType given, MergeContext context, string name)
     {
-        _ = topLevel;
         // Widenings inside the field's arrays and maps (not inside its structs, whose fields keep their own
         // history) are recorded on the field, with the path to the element, key or value (as Spark records them).
         List<(string Path, DeltaType From, DeltaType To)> contained = [];
@@ -194,7 +193,7 @@ public static class SchemaEvolution
         if (context.Evolve && context.Widening && CanWiden(field.Type, given))
         {
             context.Changed = true;
-            return Widened(field, given, fieldPath: null);
+            return WithTypeChange(field, field.Type, given, fieldPath: null).With(type: given);
         }
         throw new DeltaException(
             $"The column '{name}' is {field.Type} in the table but {given} in the data" +
@@ -217,7 +216,7 @@ public static class SchemaEvolution
             {
                 bool before = context.Changed;
                 context.Changed = false;
-                var merged = (StructType)MergeStruct(t, g, context, name, topLevel: false);
+                var merged = (StructType)MergeStruct(t, g, context, name);
                 bool changed = context.Changed;
                 context.Changed = before || changed;
                 return changed ? merged : table;
@@ -441,9 +440,6 @@ public static class SchemaEvolution
             }
         }
     }
-
-    private static StructField Widened(StructField field, DeltaType to, string? fieldPath) =>
-        WithTypeChange(field, field.Type, to, fieldPath).With(type: to);
 
     /// <summary>
     /// The field with <c>{"toType", "fromType"[, "fieldPath"]}</c> appended to its type change history (earlier

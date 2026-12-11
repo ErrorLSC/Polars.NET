@@ -294,7 +294,7 @@ internal static class UniformConversion
     /// Null when the commit changes no file (or adds files without data changing).
     /// </summary>
     /// <exception cref="DeltaException">The commit's files change data and not (Delta's converter refuses it too).</exception>
-    internal static SnapshotChange? Change(UniformFiles files, Commit commit, long? minNextRowId)
+    private static SnapshotChange? Change(UniformFiles files, Commit commit, long? minNextRowId)
     {
         List<AddAction> adds = [.. commit.Actions.OfType<AddAction>()];
         List<RemoveAction> removes = [.. commit.Actions.OfType<RemoveAction>()];

@@ -134,7 +134,7 @@ public static class IdentityColumns
                 JsonMetadataKeys = new HashSet<string>(field.JsonMetadataKeys) { HighWaterMarkKey },
             };
         })];
-        return WithSchema(metadata, new StructType(fields).ToJson());
+        return metadata.With(new StructType(fields).ToJson());
     }
 
     /// <summary>
@@ -151,6 +151,4 @@ public static class IdentityColumns
             .ToDictionary(c => c.Name, c => now[c.Name]);
         return WithHighWaterMarks(target, marks);
     }
-
-    private static MetadataAction WithSchema(MetadataAction m, string schemaString) => m.With(schemaString);
 }

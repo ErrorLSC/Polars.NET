@@ -1,7 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Globalization;
-using System.Text;
 using System.Text.Json;
 using Kaminari.Sazanami.Text;
 using Kaminari.Sazanami.Buffers;
@@ -119,7 +118,6 @@ internal sealed class ParsedStatsText(IReadOnlySet<string> instantLeaves) : IDis
             switch (column.Kind)
             {
                 case Kind.Struct:
-                    var nested = (StructArray)column.Values;
                     WriteStruct(column.Children, child);
                     break;
                 case Kind.Boolean:

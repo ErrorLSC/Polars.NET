@@ -55,9 +55,6 @@ internal sealed class LogSegment
     }
 
     /// <summary>The commit files still present in the log, oldest first (for a catalog-managed table, as its catalog has them).</summary>
-    public static List<LogFile> ListCommits(IFileSystem fileSystem) => DualMode.Sync(ListCommitsAsync(fileSystem, async: false, default));
-
-    /// <inheritdoc cref="ListCommits"/>
     public static async ValueTask<List<LogFile>> ListCommitsAsync(IFileSystem fileSystem, bool async, CancellationToken cancellationToken)
     {
         CatalogLog? log = await CatalogLogAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
@@ -78,9 +75,7 @@ internal sealed class LogSegment
         return log is null ? listed : CatalogManaged.Apply(listed, log);
     }
 
-    internal static List<LogFile> ListLog(IFileSystem fileSystem, string? startFrom) => DualMode.Sync(ListLogAsync(fileSystem, startFrom, async: false, default));
-
-    /// <inheritdoc cref="ListLog"/>
+    /// <summary>The files of the log directory, from <paramref name="startFrom"/> on when given, classified.</summary>
     internal static async ValueTask<List<LogFile>> ListLogAsync(IFileSystem fileSystem, string? startFrom, bool async, CancellationToken cancellationToken)
     {
         List<LogFile> files = [];

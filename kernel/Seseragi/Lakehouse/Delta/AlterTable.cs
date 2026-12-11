@@ -339,17 +339,9 @@ public static partial class AlterTable
                 : throw new DeltaException($"The property {key} takes a version from {lowest} to {highest}, not '{value}'.");
 
         /// <summary>The protocol after the change: never lower than the table's.</summary>
-        public ProtocolAction Protocol()
-        {
-            try
-            {
-                return TableFeatures.WithFeatures(TableFeatures.WithVersions(table.Protocol, _readerVersion, _writerVersion), Features);
-            }
-            catch (DeltaProtocolException e)
-            {
-                throw new DeltaException(e.Message);
-            }
-        }
+        public ProtocolAction Protocol() =>
+            // The versions given are within the kernel's (Version refuses others): WithVersions does not refuse them.
+            TableFeatures.WithFeatures(TableFeatures.WithVersions(table.Protocol, _readerVersion, _writerVersion), Features);
 
         /// <summary>Sets a property the change does not set and the table does not have.</summary>
         public void SetIfAbsent(string key, string value) => _configuration.TryAdd(key, value);

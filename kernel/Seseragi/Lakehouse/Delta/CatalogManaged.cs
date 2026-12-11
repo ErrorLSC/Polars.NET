@@ -1,5 +1,4 @@
 using System.Buffers;
-using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
@@ -191,10 +190,6 @@ public static class CatalogManaged
     /// The content of the commit of <paramref name="version"/>: the catalog's staged file when it holds the version,
     /// else the published file; null when neither exists.
     /// </summary>
-    internal static List<DeltaAction>? ReadCommit(IFileSystem fileSystem, CatalogLog? log, long version) =>
-        DualMode.Sync(ReadCommitAsync(fileSystem, log, version, async: false, default));
-
-    /// <inheritdoc cref="ReadCommit"/>
     internal static ValueTask<List<DeltaAction>?> ReadCommitAsync(IFileSystem fileSystem, CatalogLog? log, long version, bool async,
         CancellationToken cancellationToken)
     {

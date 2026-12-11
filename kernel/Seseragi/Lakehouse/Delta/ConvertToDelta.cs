@@ -125,7 +125,7 @@ public static class ConvertToDelta
     /// <param name="footer">The file's footer.</param>
     /// <param name="file">The file, named in refusals.</param>
     /// <exception cref="DeltaException">The file holds a type Delta has not (times, nanosecond timestamps, …).</exception>
-    public static StructType SchemaOf(ParquetMetadata footer, string file)
+    private static StructType SchemaOf(ParquetMetadata footer, string file)
     {
         ArgumentNullException.ThrowIfNull(footer);
         int at = 1;

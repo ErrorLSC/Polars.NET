@@ -35,7 +35,7 @@ public static class Intervals
     /// <param name="text">The text.</param>
     /// <param name="value">The interval without its months.</param>
     /// <param name="months">The months and years in it (12 a year).</param>
-    public static bool TryParse(string? text, out TimeSpan value, out long months)
+    private static bool TryParse(string? text, out TimeSpan value, out long months)
     {
         value = TimeSpan.Zero;
         months = 0;
