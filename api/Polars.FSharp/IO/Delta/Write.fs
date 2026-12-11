@@ -51,10 +51,10 @@ module DeltaWrite =
             ?rowGroupSize: uint32, ?dataPageSize: uint32, ?compatLevel: int, ?maintainOrder: bool, ?syncOnClose: SyncOnClose, ?mkdir: bool,
             ?cloudOptions: CloudOptions, ?clusterBy: seq<string>) =
             this.SinkDeltaCore(false, CancellationToken.None, path, ?partitionBy = partitionBy, ?mode = mode, ?canEvolve = canEvolve,
-                ?includeKeys = includeKeys, ?keysPreGrouped = keysPreGrouped, ?maxRowsPerFile = maxRowsPerFile,
-                ?approxBytesPerFile = approxBytesPerFile, ?compression = compression, ?compressionLevel = compressionLevel, ?statistics = statistics,
-                ?rowGroupSize = rowGroupSize, ?dataPageSize = dataPageSize, ?compatLevel = compatLevel, ?maintainOrder = maintainOrder,
-                ?syncOnClose = syncOnClose, ?mkdir = mkdir, ?cloudOptions = cloudOptions, ?clusterBy = clusterBy).GetAwaiter().GetResult()
+                ?keysPreGrouped = keysPreGrouped, ?maxRowsPerFile = maxRowsPerFile,
+                ?approxBytesPerFile = approxBytesPerFile, ?compression = compression, ?compressionLevel = compressionLevel,
+                ?rowGroupSize = rowGroupSize, ?dataPageSize = dataPageSize, ?maintainOrder = maintainOrder,
+                ?syncOnClose = syncOnClose, ?cloudOptions = cloudOptions, ?clusterBy = clusterBy).GetAwaiter().GetResult()
 
        /// <summary>
         /// Sink the LazyFrame to a Delta Lake table with partition discovery.
@@ -97,35 +97,32 @@ module DeltaWrite =
             ?statistics: bool, ?rowGroupSize: uint32, ?dataPageSize: uint32, ?compatLevel: int, ?maintainOrder: bool, ?syncOnClose: SyncOnClose,
             ?mkdir: bool, ?cloudOptions: CloudOptions, ?clusterBy: seq<string>, ?cancellationToken: CancellationToken) =
             this.SinkDeltaCore(true, defaultArg cancellationToken CancellationToken.None, path, ?partitionBy = partitionBy, ?mode = mode,
-                ?canEvolve = canEvolve, ?includeKeys = includeKeys, ?keysPreGrouped = keysPreGrouped, ?maxRowsPerFile = maxRowsPerFile,
-                ?approxBytesPerFile = approxBytesPerFile, ?compression = compression, ?compressionLevel = compressionLevel, ?statistics = statistics,
-                ?rowGroupSize = rowGroupSize, ?dataPageSize = dataPageSize, ?compatLevel = compatLevel, ?maintainOrder = maintainOrder,
-                ?syncOnClose = syncOnClose, ?mkdir = mkdir, ?cloudOptions = cloudOptions, ?clusterBy = clusterBy)
+                ?canEvolve = canEvolve, ?keysPreGrouped = keysPreGrouped, ?maxRowsPerFile = maxRowsPerFile,
+                ?approxBytesPerFile = approxBytesPerFile, ?compression = compression, ?compressionLevel = compressionLevel,
+                ?rowGroupSize = rowGroupSize, ?dataPageSize = dataPageSize, ?maintainOrder = maintainOrder,
+                ?syncOnClose = syncOnClose, ?cloudOptions = cloudOptions, ?clusterBy = clusterBy)
 
+        // The public members' includeKeys, statistics, compatLevel and mkdir are ignored since 1.2.0: they stop there.
         member internal this.SinkDeltaCore(async: bool, cancellationToken: CancellationToken, path: string, ?partitionBy: Selector,
-            ?mode: DeltaSaveMode, ?canEvolve: bool, ?includeKeys: bool, ?keysPreGrouped: bool, ?maxRowsPerFile: int, ?approxBytesPerFile: int64,
-            ?compression: ParquetCompression, ?compressionLevel: int, ?statistics: bool, ?rowGroupSize: uint32, ?dataPageSize: uint32,
-            ?compatLevel: int, ?maintainOrder: bool, ?syncOnClose: SyncOnClose, ?mkdir: bool, ?cloudOptions: CloudOptions,
+            ?mode: DeltaSaveMode, ?canEvolve: bool, ?keysPreGrouped: bool, ?maxRowsPerFile: int, ?approxBytesPerFile: int64,
+            ?compression: ParquetCompression, ?compressionLevel: int, ?rowGroupSize: uint32, ?dataPageSize: uint32,
+            ?maintainOrder: bool, ?syncOnClose: SyncOnClose, ?cloudOptions: CloudOptions,
             ?clusterBy: seq<string>) : Task<unit> =
             task {
                 // 1. Resolve Defaults
                 let pMode = defaultArg mode DeltaSaveMode.Append
                 let pEvolve = defaultArg canEvolve false
-                let pIncKeys = defaultArg includeKeys true
                 let pPreGrouped = defaultArg keysPreGrouped false
                 let pMaxRows = defaultArg maxRowsPerFile 0
                 let pApproxBytes = defaultArg approxBytesPerFile 0L
             
                 let pComp = defaultArg compression ParquetCompression.Snappy
                 let pCompLevel = defaultArg compressionLevel -1
-                let pStats = defaultArg statistics true
                 let pRowGrpSz = defaultArg rowGroupSize 0u
                 let pDataPgSz = defaultArg dataPageSize 0u
-                let pCompat = defaultArg compatLevel -1
             
                 let pMaintain = defaultArg maintainOrder true
                 let pSync = defaultArg syncOnClose SyncOnClose.NoSync
-                let pMkdir = defaultArg mkdir false
 
                 // 2. Type Conversions for Limits (handling zero-checks safely)
                 let maxRowsNuint = if pMaxRows > 0 then unativeint pMaxRows else 0un
@@ -223,10 +220,10 @@ module DeltaWrite =
             ?statistics: bool, ?rowGroupSize: uint32, ?dataPageSize: uint32, ?compatLevel: int, ?maintainOrder: bool, ?syncOnClose: SyncOnClose,
             ?mkdir: bool, ?cloudOptions: CloudOptions, ?clusterBy: seq<string>) =
             this.WriteDeltaCore(false, CancellationToken.None, path, ?partitionBy = partitionBy, ?mode = mode, ?canEvolve = canEvolve,
-                ?includeKeys = includeKeys, ?keysPreGrouped = keysPreGrouped, ?maxRowsPerFile = maxRowsPerFile,
-                ?approxBytesPerFile = approxBytesPerFile, ?compression = compression, ?compressionLevel = compressionLevel, ?statistics = statistics,
-                ?rowGroupSize = rowGroupSize, ?dataPageSize = dataPageSize, ?compatLevel = compatLevel, ?maintainOrder = maintainOrder,
-                ?syncOnClose = syncOnClose, ?mkdir = mkdir, ?cloudOptions = cloudOptions, ?clusterBy = clusterBy).GetAwaiter().GetResult()
+                ?keysPreGrouped = keysPreGrouped, ?maxRowsPerFile = maxRowsPerFile,
+                ?approxBytesPerFile = approxBytesPerFile, ?compression = compression, ?compressionLevel = compressionLevel,
+                ?rowGroupSize = rowGroupSize, ?dataPageSize = dataPageSize, ?maintainOrder = maintainOrder,
+                ?syncOnClose = syncOnClose, ?cloudOptions = cloudOptions, ?clusterBy = clusterBy).GetAwaiter().GetResult()
 
         /// <summary>
         /// Write the DataFrame to a Delta Lake table with partition discovery.
@@ -269,15 +266,16 @@ module DeltaWrite =
             ?statistics: bool, ?rowGroupSize: uint32, ?dataPageSize: uint32, ?compatLevel: int, ?maintainOrder: bool, ?syncOnClose: SyncOnClose,
             ?mkdir: bool, ?cloudOptions: CloudOptions, ?clusterBy: seq<string>, ?cancellationToken: CancellationToken) =
             this.WriteDeltaCore(true, defaultArg cancellationToken CancellationToken.None, path, ?partitionBy = partitionBy, ?mode = mode,
-                ?canEvolve = canEvolve, ?includeKeys = includeKeys, ?keysPreGrouped = keysPreGrouped, ?maxRowsPerFile = maxRowsPerFile,
-                ?approxBytesPerFile = approxBytesPerFile, ?compression = compression, ?compressionLevel = compressionLevel, ?statistics = statistics,
-                ?rowGroupSize = rowGroupSize, ?dataPageSize = dataPageSize, ?compatLevel = compatLevel, ?maintainOrder = maintainOrder,
-                ?syncOnClose = syncOnClose, ?mkdir = mkdir, ?cloudOptions = cloudOptions, ?clusterBy = clusterBy)
+                ?canEvolve = canEvolve, ?keysPreGrouped = keysPreGrouped, ?maxRowsPerFile = maxRowsPerFile,
+                ?approxBytesPerFile = approxBytesPerFile, ?compression = compression, ?compressionLevel = compressionLevel,
+                ?rowGroupSize = rowGroupSize, ?dataPageSize = dataPageSize, ?maintainOrder = maintainOrder,
+                ?syncOnClose = syncOnClose, ?cloudOptions = cloudOptions, ?clusterBy = clusterBy)
 
+        // The public members' includeKeys, statistics, compatLevel and mkdir are ignored since 1.2.0: they stop there.
         member internal this.WriteDeltaCore(async: bool, cancellationToken: CancellationToken, path: string, ?partitionBy: Selector,
-            ?mode: DeltaSaveMode, ?canEvolve: bool, ?includeKeys: bool, ?keysPreGrouped: bool, ?maxRowsPerFile: int, ?approxBytesPerFile: int64,
-            ?compression: ParquetCompression, ?compressionLevel: int, ?statistics: bool, ?rowGroupSize: uint32, ?dataPageSize: uint32,
-            ?compatLevel: int, ?maintainOrder: bool, ?syncOnClose: SyncOnClose, ?mkdir: bool, ?cloudOptions: CloudOptions,
+            ?mode: DeltaSaveMode, ?canEvolve: bool, ?keysPreGrouped: bool, ?maxRowsPerFile: int, ?approxBytesPerFile: int64,
+            ?compression: ParquetCompression, ?compressionLevel: int, ?rowGroupSize: uint32, ?dataPageSize: uint32,
+            ?maintainOrder: bool, ?syncOnClose: SyncOnClose, ?cloudOptions: CloudOptions,
             ?clusterBy: seq<string>) : Task<unit> =
             task {
                 let! __r1 = this.Lazy().SinkDeltaCore(
@@ -288,7 +286,6 @@ module DeltaWrite =
                                 ?mode=mode,
                                 ?canEvolve=canEvolve,
                                 // --- Partition Params ---
-                                ?includeKeys=includeKeys,
                                 ?keysPreGrouped=keysPreGrouped,
                                 ?maxRowsPerFile=maxRowsPerFile,
                                 ?approxBytesPerFile=approxBytesPerFile,
@@ -296,15 +293,12 @@ module DeltaWrite =
                                 // --- Parquet Options ---
                                 ?compression=compression,
                                 ?compressionLevel=compressionLevel,
-                                ?statistics=statistics,
                                 ?rowGroupSize=rowGroupSize,  
                                 ?dataPageSize=dataPageSize,
-                                ?compatLevel=compatLevel,
                             
                                 // --- Unified Options ---
                                 ?maintainOrder=maintainOrder,
                                 ?syncOnClose=syncOnClose,
-                                ?mkdir=mkdir,
                             
                                 // --- Cloud Params ---
                                 ?cloudOptions=cloudOptions,

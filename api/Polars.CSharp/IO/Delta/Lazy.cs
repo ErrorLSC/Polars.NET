@@ -149,9 +149,8 @@ public partial class LazyFrame : IDisposable
         ParquetCompression compression = ParquetCompression.Snappy, int compressionLevel = -1, bool statistics = true, uint rowGroupSize = 0,
         uint dataPageSize = 0, int compatLevel = -1, bool maintainOrder = true, SyncOnClose syncOnClose = SyncOnClose.None, bool mkdir = false,
         CloudOptions? cloudOptions = null, IEnumerable<string>? clusterBy = null) =>
-        DualMode.Sync(SinkDeltaCore(path, partitionBy, mode, canEvolve, includeKeys, keysPreGrouped, maxRowsPerFile, approxBytesPerFile, compression,
-            compressionLevel, statistics, rowGroupSize, dataPageSize, compatLevel, maintainOrder, syncOnClose, mkdir, cloudOptions, clusterBy,
-            async: false, default));
+        DualMode.Sync(SinkDeltaCore(path, partitionBy, mode, canEvolve, keysPreGrouped, maxRowsPerFile, approxBytesPerFile, compression,
+            compressionLevel, rowGroupSize, dataPageSize, maintainOrder, syncOnClose, cloudOptions, clusterBy, async: false, default));
 
     /// <inheritdoc cref="SinkDelta(string, IntoSelector?, DeltaSaveMode, bool, bool, bool, int, long, ParquetCompression, int, bool, uint, uint, int, bool, SyncOnClose, bool, CloudOptions?, IEnumerable{string})"/>
     /// <param name="path">
@@ -192,13 +191,13 @@ public partial class LazyFrame : IDisposable
         ParquetCompression compression = ParquetCompression.Snappy, int compressionLevel = -1, bool statistics = true, uint rowGroupSize = 0,
         uint dataPageSize = 0, int compatLevel = -1, bool maintainOrder = true, SyncOnClose syncOnClose = SyncOnClose.None, bool mkdir = false,
         CloudOptions? cloudOptions = null, IEnumerable<string>? clusterBy = null, CancellationToken cancellationToken = default) =>
-        SinkDeltaCore(path, partitionBy, mode, canEvolve, includeKeys, keysPreGrouped, maxRowsPerFile, approxBytesPerFile, compression,
-            compressionLevel, statistics, rowGroupSize, dataPageSize, compatLevel, maintainOrder, syncOnClose, mkdir, cloudOptions, clusterBy,
-            async: true, cancellationToken).AsTask();
+        SinkDeltaCore(path, partitionBy, mode, canEvolve, keysPreGrouped, maxRowsPerFile, approxBytesPerFile, compression,
+            compressionLevel, rowGroupSize, dataPageSize, maintainOrder, syncOnClose, cloudOptions, clusterBy, async: true, cancellationToken).AsTask();
 
-    internal async ValueTask SinkDeltaCore(string path, IntoSelector? partitionBy, DeltaSaveMode mode, bool canEvolve, bool includeKeys,
-        bool keysPreGrouped, int maxRowsPerFile, long approxBytesPerFile, ParquetCompression compression, int compressionLevel, bool statistics,
-        uint rowGroupSize, uint dataPageSize, int compatLevel, bool maintainOrder, SyncOnClose syncOnClose, bool mkdir, CloudOptions? cloudOptions,
+    // The public methods' includeKeys, statistics, compatLevel and mkdir are ignored since 1.2.0: they stop there.
+    internal async ValueTask SinkDeltaCore(string path, IntoSelector? partitionBy, DeltaSaveMode mode, bool canEvolve,
+        bool keysPreGrouped, int maxRowsPerFile, long approxBytesPerFile, ParquetCompression compression, int compressionLevel,
+        uint rowGroupSize, uint dataPageSize, bool maintainOrder, SyncOnClose syncOnClose, CloudOptions? cloudOptions,
         IEnumerable<string>? clusterBy, bool async, CancellationToken cancellationToken)
     {
         var (provider, retries, retryTimeoutMs, retryInitBackoffMs, retryMaxBackoffMs, cacheTtl, keys, values) =
