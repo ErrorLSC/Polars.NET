@@ -42,6 +42,14 @@ public sealed class MetadataAction : DeltaAction
     public IReadOnlyDictionary<string, string> Configuration { get; init; } = EmptyMap.Instance;
     /// <summary>Creation time in milliseconds since the epoch, if recorded.</summary>
     public long? CreatedTime { get; init; }
+
+    /// <summary>The same metadata with the parts given replaced (null: kept).</summary>
+    internal MetadataAction With(string? schemaString = null, IReadOnlyList<string>? partitionColumns = null, IReadOnlyDictionary<string, string>? configuration = null) => new()
+    {
+        Id = Id, Name = Name, Description = Description, FormatProvider = FormatProvider, FormatOptions = FormatOptions,
+        SchemaString = schemaString ?? SchemaString, PartitionColumns = partitionColumns ?? PartitionColumns,
+        Configuration = configuration ?? Configuration, CreatedTime = CreatedTime,
+    };
 }
 
 /// <summary>Adds a data file to the table.</summary>
@@ -85,6 +93,23 @@ public sealed class AddAction : DeltaAction
 
     private string? _stats;
     private ReadOnlyMemory<byte>? _statsText;
+
+    /// <summary>
+    /// The same file with its data change and row ids given (every other field kept; the statistics in the form they
+    /// are held, UTF-8 or a string).
+    /// </summary>
+    internal AddAction With(bool dataChange, long? baseRowId, long? defaultRowCommitVersion) => new()
+    {
+        Path = Path, PartitionValues = PartitionValues, Size = Size, ModificationTime = ModificationTime, DataChange = dataChange,
+        HeldStats = (_stats, _statsText), Tags = Tags, DeletionVector = DeletionVector, BaseRowId = baseRowId,
+        DefaultRowCommitVersion = defaultRowCommitVersion, ClusteringProvider = ClusteringProvider,
+    };
+
+    /// <summary>The statistics as another add holds them (a copy keeps their form).</summary>
+    private (string? Text, ReadOnlyMemory<byte>? Utf8) HeldStats
+    {
+        init => (_stats, _statsText) = value;
+    }
 
     /// <summary>File tags, if present.</summary>
     public IReadOnlyDictionary<string, string?>? Tags { get; init; }

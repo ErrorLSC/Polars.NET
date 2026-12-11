@@ -95,4 +95,16 @@ public class CheckpointStatisticsTests
         var (_, partitions) = Typed((null, new() { ["pd"] = "2020-02-02" }), (null, new() { ["pd"] = null }), (null, []));
         Assert.Equal(["{pd:18294d}", "{}", "{}"], partitions);
     }
+
+    [Fact]
+    public void Fixed_decimals_take_Sparks_byte_count()
+    {
+        // Spark's minBytesForPrecision: the fewest bytes whose two's complement holds 10^precision.
+        for (int precision = 1; precision <= 38; precision++)
+        {
+            int bytes = 1;
+            while (System.Numerics.BigInteger.Pow(2, 8 * bytes - 1) < System.Numerics.BigInteger.Pow(10, precision)) bytes++;
+            Assert.Equal(bytes, Kaminari.Seseragi.Files.Parquet.Writing.WriteSchema.DecimalBytes(precision));
+        }
+    }
 }

@@ -46,23 +46,21 @@ public static class RowTracking
 
     /// <summary>Whether row ids are stable: the feature is supported and turned on.</summary>
     public static bool IsEnabled(ProtocolAction protocol, MetadataAction metadata) =>
-        IsSupported(protocol) && IsTrue(metadata, EnableKey);
+        IsSupported(protocol) && TableFeatures.IsTrue(metadata.Configuration, EnableKey);
 
     /// <summary>Whether new files get no row ids although the feature is supported.</summary>
     /// <exception cref="DeltaProtocolException">Row tracking is both turned on and suspended.</exception>
     public static bool IsSuspended(MetadataAction metadata)
     {
         ArgumentNullException.ThrowIfNull(metadata);
-        bool suspended = IsTrue(metadata, SuspendedKey);
-        if (suspended && IsTrue(metadata, EnableKey))
+        bool suspended = TableFeatures.IsTrue(metadata.Configuration, SuspendedKey);
+        if (suspended && TableFeatures.IsTrue(metadata.Configuration, EnableKey))
             throw new DeltaProtocolException(
                 $"Illegal table state: the table properties {EnableKey} and {SuspendedKey} are both set to true. " +
                 "Set either of them to false.");
         return suspended;
     }
 
-    private static bool IsTrue(MetadataAction metadata, string key) =>
-        metadata.Configuration.TryGetValue(key, out string? value) && string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The names of the hidden columns of materialized row ids and commit versions, when the table names them.</summary>
     public static (string RowId, string CommitVersion)? MaterializedColumns(MetadataAction metadata)
@@ -112,18 +110,17 @@ public static class RowTracking
     }
 
     /// <summary>The domain action recording a high water mark, as Spark writes it.</summary>
-    public static DomainMetadataAction DomainFor(long highWaterMark)
+    public static DomainMetadataAction DomainFor(long highWaterMark) => new()
     {
-        using var stream = new MemoryStream();
-        using (var json = new Utf8JsonWriter(stream, ActionWriter.JsonOptions))
+        Domain = Domain,
+        Configuration = JsonText.Write(json =>
         {
             json.WriteStartObject();
             json.WriteNumber("rowIdHighWaterMark", highWaterMark);
             json.WriteString("domainName", Domain);
             json.WriteEndObject();
-        }
-        return new DomainMetadataAction { Domain = Domain, Configuration = Encoding.UTF8.GetString(stream.ToArray()) };
-    }
+        }),
+    };
 
     /// <summary>
     /// The actions with fresh row ids for every added file that has none: consecutive ranges after
@@ -157,20 +154,7 @@ public static class RowTracking
                 if (rows > 0) highWaterMark = baseRowId + rows - 1;
                 assigned = true;
             }
-            result.Add(new AddAction
-            {
-                Path = add.Path,
-                PartitionValues = add.PartitionValues,
-                Size = add.Size,
-                ModificationTime = add.ModificationTime,
-                DataChange = add.DataChange,
-                Stats = add.Stats,
-                Tags = add.Tags,
-                DeletionVector = add.DeletionVector,
-                BaseRowId = baseRowId,
-                DefaultRowCommitVersion = add.DefaultRowCommitVersion ?? version,
-                ClusteringProvider = add.ClusteringProvider,
-            });
+            result.Add(add.With(add.DataChange, baseRowId, add.DefaultRowCommitVersion ?? version));
         }
         return (result, assigned);
     }

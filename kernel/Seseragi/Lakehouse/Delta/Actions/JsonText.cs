@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Buffers;
 using System.Text.Json;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta.Actions;
@@ -94,9 +95,10 @@ public static class JsonText
         });
     }
 
-    private static string Write(Action<Utf8JsonWriter> body)
+    /// <summary>The JSON a body writes, with the log's writer options (written in native memory: the string is the only managed copy).</summary>
+    internal static string Write(Action<Utf8JsonWriter> body)
     {
-        var buffer = new System.Buffers.ArrayBufferWriter<byte>();
+        using var buffer = new NativeBufferWriter(256);
         using (var json = new Utf8JsonWriter(buffer, ActionWriter.JsonOptions)) body(json);
         return System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan);
     }

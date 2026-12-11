@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Globalization;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 
@@ -13,6 +14,38 @@ public static class SchemaEvolution
 {
     /// <summary>The field metadata recording a column's type changes (type widening).</summary>
     public const string TypeChangesKey = "delta.typeChanges";
+
+    /// <summary>One type change a field records (<see cref="TypeChangesKey"/>): of its own type (no field path) or of a type inside its arrays and maps.</summary>
+    internal readonly record struct TypeChange(string? FromType, string? ToType, string? FieldPath);
+
+    /// <summary>
+    /// The type changes a field records, in order; empty when it records none; null when the record is not a JSON array
+    /// of objects (what that means is the caller's to decide).
+    /// </summary>
+    internal static List<TypeChange>? TypeChanges(StructField field)
+    {
+        if (!field.Metadata.TryGetValue(TypeChangesKey, out string? json)) return [];
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) return null;
+            List<TypeChange> changes = [];
+            foreach (JsonElement change in doc.RootElement.EnumerateArray())
+            {
+                if (change.ValueKind != JsonValueKind.Object) return null;
+                changes.Add(new(Text(change, "fromType"), Text(change, "toType"),
+                    change.TryGetProperty("fieldPath", out JsonElement path) ? Text(change, "fieldPath") ?? "" : null));
+            }
+            return changes;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        static string? Text(JsonElement change, string name) =>
+            change.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+    }
     /// <summary>The table property allowing writers to widen column types.</summary>
     public const string EnableTypeWideningKey = "delta.enableTypeWidening";
     /// <summary>The table property holding the largest column id handed out under column mapping.</summary>
@@ -153,7 +186,7 @@ public static class SchemaEvolution
         if (nested is not null)
         {
             if (ReferenceEquals(nested, field.Type)) return field;
-            StructField result = With(field, nested);
+            StructField result = field.With(type: nested);
             foreach (var (path, from, to) in contained) result = WithTypeChange(result, from, to, path);
             return result;
         }
@@ -235,23 +268,15 @@ public static class SchemaEvolution
     /// <summary>A type with every nested field made nullable (a field added to a table holds null in older rows).</summary>
     private static DeltaType Nullable(DeltaType type) => type switch
     {
-        StructType s => new StructType([.. s.Fields.Select(f => new StructField
-        {
-            Name = f.Name, Type = Nullable(f.Type), Nullable = true, Metadata = f.Metadata, JsonMetadataKeys = f.JsonMetadataKeys,
-        })]),
+        StructType s => new StructType([.. s.Fields.Select(f => f.With(type: Nullable(f.Type), nullable: true))]),
         ArrayType a => new ArrayType(Nullable(a.ElementType), true),
         MapType m => new MapType(m.KeyType, Nullable(m.ValueType), true),
         _ => type,
     };
 
-    private static StructField With(StructField field, DeltaType type) => new()
-    {
-        Name = field.Name, Type = type, Nullable = field.Nullable, Metadata = field.Metadata, JsonMetadataKeys = field.JsonMetadataKeys,
-    };
-
     /// <summary>Whether the table lets writers widen column types: the property is on and the protocol has the feature.</summary>
     public static bool WideningEnabled(MetadataAction metadata, ProtocolAction protocol) =>
-        IsOn(metadata, EnableTypeWideningKey)
+        TableFeatures.IsTrue(metadata.Configuration, EnableTypeWideningKey)
         && TableFeatures.WriterFeaturesOf(protocol).Any(f => f is TableFeatures.TypeWidening or TableFeatures.TypeWideningPreview);
 
     /// <summary>Refuses a schema the table's protocol cannot hold (timestamps without time zone need their feature).</summary>
@@ -284,13 +309,7 @@ public static class SchemaEvolution
         StructType fresh = mapping == ColumnMappingMode.None
             ? schema
             : new StructType([.. schema.Fields.Select(f => Mapped(Unmapped(f), ref maxId))]);
-        MetadataAction replaced = WithSchema(metadata, fresh, mapping == ColumnMappingMode.None ? null : maxId);
-        return new MetadataAction
-        {
-            Id = replaced.Id, Name = replaced.Name, Description = replaced.Description, FormatProvider = replaced.FormatProvider,
-            FormatOptions = replaced.FormatOptions, SchemaString = replaced.SchemaString, PartitionColumns = partitionColumns,
-            Configuration = replaced.Configuration, CreatedTime = replaced.CreatedTime,
-        };
+        return WithSchema(metadata, fresh, mapping == ColumnMappingMode.None ? null : maxId).With(partitionColumns: partitionColumns);
     }
 
     /// <summary>
@@ -310,13 +329,7 @@ public static class SchemaEvolution
         var kept = new Dictionary<string, StructField>(StringComparer.OrdinalIgnoreCase);
         if (TableFeatures.ColumnMappingModeOf(previous) == mapping) Index(old, "", kept);
         var fresh = (StructType)Remapped(WithoutColumnMapping(schema), "", kept, ref maxId);
-        MetadataAction redefined = WithSchema(metadata, fresh, maxId);
-        return new MetadataAction
-        {
-            Id = redefined.Id, Name = redefined.Name, Description = redefined.Description, FormatProvider = redefined.FormatProvider,
-            FormatOptions = redefined.FormatOptions, SchemaString = redefined.SchemaString, PartitionColumns = partitionColumns,
-            Configuration = redefined.Configuration, CreatedTime = redefined.CreatedTime,
-        };
+        return WithSchema(metadata, fresh, maxId).With(partitionColumns: partitionColumns);
 
         // Every mapped field of the previous schema, by path.
         static void Index(DeltaType type, string path, Dictionary<string, StructField> fields)
@@ -430,7 +443,7 @@ public static class SchemaEvolution
     }
 
     private static StructField Widened(StructField field, DeltaType to, string? fieldPath) =>
-        With(WithTypeChange(field, field.Type, to, fieldPath), to);
+        WithTypeChange(field, field.Type, to, fieldPath).With(type: to);
 
     /// <summary>
     /// The field with <c>{"toType", "fromType"[, "fieldPath"]}</c> appended to its type change history (earlier
@@ -636,14 +649,6 @@ public static class SchemaEvolution
         }
         var configuration = new Dictionary<string, string>(metadata.Configuration);
         if (maxColumnId is int id) configuration[MaxColumnIdKey] = id.ToString(CultureInfo.InvariantCulture);
-        return new MetadataAction
-        {
-            Id = metadata.Id, Name = metadata.Name, Description = metadata.Description, FormatProvider = metadata.FormatProvider,
-            FormatOptions = metadata.FormatOptions, SchemaString = schema.ToJson(), PartitionColumns = metadata.PartitionColumns,
-            Configuration = configuration, CreatedTime = metadata.CreatedTime,
-        };
+        return metadata.With(schema.ToJson(), configuration: configuration);
     }
-
-    private static bool IsOn(MetadataAction metadata, string key) =>
-        metadata.Configuration.TryGetValue(key, out string? value) && string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
 }

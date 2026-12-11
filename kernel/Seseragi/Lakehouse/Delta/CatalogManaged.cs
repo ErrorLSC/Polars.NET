@@ -155,6 +155,11 @@ public static class CatalogManaged
     /// <summary>The path of a staged commit file.</summary>
     public static string StagedPath(string fileName) => $"{StagedDirectory}/{fileName}";
 
+    /// <summary>Whether the commit of a version is published: its file is in the log directory.</summary>
+    internal static async ValueTask<bool> IsPublishedAsync(IFileSystem fileSystem, long version, bool async, CancellationToken cancellationToken) =>
+        (await fileSystem.ListAsync(LogFile.LogDirectory, $"{version:D20}", async, cancellationToken).ConfigureAwait(false))
+            .Any(f => f.Path == LogFile.CommitPath(version));
+
     /// <summary>A new staged commit file name for <paramref name="version"/>.</summary>
     public static string NewStagedName(long version) => $"{version:D20}.{Guid.NewGuid()}.json";
 

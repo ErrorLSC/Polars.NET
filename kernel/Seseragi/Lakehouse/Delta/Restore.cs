@@ -100,20 +100,7 @@ public static class Restore
         }
         foreach (AddAction file in restored)
         {
-            transaction.Add(new AddAction
-            {
-                Path = file.Path,
-                PartitionValues = file.PartitionValues,
-                Size = file.Size,
-                ModificationTime = file.ModificationTime,
-                DataChange = true,
-                Stats = file.Stats,
-                Tags = file.Tags,
-                DeletionVector = file.DeletionVector,
-                BaseRowId = file.BaseRowId,
-                DefaultRowCommitVersion = file.DefaultRowCommitVersion,
-                ClusteringProvider = file.ClusteringProvider,
-            });
+            transaction.Add(file.With(dataChange: true, file.BaseRowId, file.DefaultRowCommitVersion));
         }
 
         long restoredBytes = restored.Sum(f => f.Size), removedBytes = removed.Sum(f => f.Size);
@@ -137,12 +124,7 @@ public static class Restore
         string key = TableFeatures.RequireCheckpointProtectionBeforeVersionKey;
         if (!current.Configuration.TryGetValue(key, out string? boundary)) return restored;
         if (restored.Configuration.TryGetValue(key, out string? had) && had == boundary) return restored;
-        return new MetadataAction
-        {
-            Id = restored.Id, Name = restored.Name, Description = restored.Description, FormatProvider = restored.FormatProvider,
-            FormatOptions = restored.FormatOptions, SchemaString = restored.SchemaString, PartitionColumns = restored.PartitionColumns,
-            Configuration = new Dictionary<string, string>(restored.Configuration) { [key] = boundary }, CreatedTime = restored.CreatedTime,
-        };
+        return restored.With(configuration: new Dictionary<string, string>(restored.Configuration) { [key] = boundary });
     }
 
     /// <summary>The protocol the restore commits, or null to keep the current one.</summary>

@@ -49,10 +49,11 @@ public static class ConvertToDelta
         FileEntry[] files = [.. (await fileSystem.ListAllAsync("", async, cancellationToken).ConfigureAwait(false)).Where(f => !Hidden(f.Path)).OrderBy(f => f.Path, StringComparer.Ordinal)];
         if (files.Length == 0) throw new DeltaException("No file found in the directory: there is nothing to convert.");
 
-        (long Size, ParquetMetadata Footer)[] footers;
+        ParquetMetadata[] footers;
         try
         {
-            footers = await ParquetFooters.ReadAsync(fileSystem, [.. files.Select(f => f.Path)], async, cancellationToken).ConfigureAwait(false);
+            // The listing gave the sizes: the footers are read without listing again.
+            footers = await ParquetFooters.ReadAsync(fileSystem, [.. files.Select(f => (f.Path, f.Size))], async, cancellationToken).ConfigureAwait(false);
         }
         catch (FileNotFoundException e)
         {
@@ -66,7 +67,7 @@ public static class ConvertToDelta
         StructType? data = null;
         for (int i = 0; i < files.Length; i++)
         {
-            StructType held = SchemaOf(footers[i].Footer, files[i].Path);
+            StructType held = SchemaOf(footers[i], files[i].Path);
             held = new StructType([.. held.Fields.Where(f => !partitions.Any(p => string.Equals(p.Name, f.Name, StringComparison.OrdinalIgnoreCase)))]);
             data = data is null ? held : Merge(data, held, files[i].Path);
         }
@@ -96,7 +97,7 @@ public static class ConvertToDelta
             {
                 Path = EncodedPath(files[i].Path), PartitionValues = PartitionValues(files[i].Path, partitions), Size = files[i].Size,
                 ModificationTime = files[i].LastModified.ToUnixTimeMilliseconds(), DataChange = true,
-                Stats = indexed is null ? null : FileStatistics.FromParquet(footers[i].Footer, indexed),
+                Stats = indexed is null ? null : FileStatistics.FromParquet(footers[i], indexed),
             });
         }
         return await transaction.CommitAsync(now, async, cancellationToken).ConfigureAwait(false);

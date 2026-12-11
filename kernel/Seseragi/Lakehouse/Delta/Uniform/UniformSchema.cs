@@ -190,12 +190,7 @@ internal static class UniformSchema
             throw new DeltaException($"The default of the column '{column}' ({text}) is not one UniForm Iceberg can hold: {e.Message}", e);
         }
 
-        static string Json(Action<Utf8JsonWriter> write)
-        {
-            using var stream = new MemoryStream();
-            using (var w = new Utf8JsonWriter(stream, new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping })) write(w);
-            return Encoding.UTF8.GetString(stream.GetBuffer(), 0, (int)stream.Length);
-        }
+        static string Json(Action<Utf8JsonWriter> write) => JsonText.Write(write);
 
         static string Unquote(string s) =>
             s.Length > 1 && ((s[0] == '\'' && s[^1] == '\'') || (s[0] == '"' && s[^1] == '"'))

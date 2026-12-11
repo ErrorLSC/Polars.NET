@@ -172,27 +172,9 @@ internal sealed class FileSkipping
     /// Whether the field itself (not an element or entry inside it) once had the type <paramref name="fromType"/>,
     /// as its type widening history (<c>delta.typeChanges</c>) records.
     /// </summary>
-    private static bool WidenedFrom(StructField field, string fromType)
-    {
-        if (!field.Metadata.TryGetValue(SchemaEvolution.TypeChangesKey, out string? json)) return false;
-        try
-        {
-            using JsonDocument doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Array) return true; // unreadable history: assume the worst
-            foreach (JsonElement change in doc.RootElement.EnumerateArray())
-            {
-                if (change.ValueKind != JsonValueKind.Object) return true;
-                if (change.TryGetProperty("fieldPath", out _)) continue; // a change inside an array or map
-                if (change.TryGetProperty("fromType", out JsonElement from) && from.ValueKind == JsonValueKind.String && from.GetString() == fromType)
-                    return true;
-            }
-            return false;
-        }
-        catch (JsonException)
-        {
-            return true;
-        }
-    }
+    private static bool WidenedFrom(StructField field, string fromType) =>
+        // An unreadable history: assume the worst. A change inside an array or map is not the field's own.
+        SchemaEvolution.TypeChanges(field) is not { } changes || changes.Any(c => c.FieldPath is null && c.FromType == fromType);
 
     // ------------------------------------------------------------------ a file's statistics
 

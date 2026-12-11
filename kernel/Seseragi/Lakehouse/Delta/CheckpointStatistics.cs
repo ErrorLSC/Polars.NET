@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
+using Kaminari.Seseragi.Files.Parquet.Writing;
 using Kaminari.Seseragi.Files.Parquet;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
@@ -33,7 +34,7 @@ internal sealed partial class CheckpointStatistics
     private readonly Leaf[] _partitions;
 
     /// <summary>A typed column: its path of physical names, its Delta type and its Parquet leaf.</summary>
-    private sealed record Leaf(string[] Path, DeltaType Type, ParquetLeaf Node);
+    private sealed record Leaf(string[] Path, DeltaType Type, ParquetLeaf Node, ValueKind Kind);
 
     private CheckpointStatistics(Leaf[] bounds, string[][] nullCounts, bool tightBounds, Leaf[] partitions)
     {
@@ -89,33 +90,34 @@ internal sealed partial class CheckpointStatistics
 
     private static string[] Physical(StructField[] path) => [.. path.Select(f => f.PhysicalName)];
 
+    /// <summary>A typed column: its Parquet leaf (as the checkpoint schema writes it) and how its values are appended.</summary>
     private static Leaf LeafOf(StructField[] path, DeltaType type)
     {
         string name = path[^1].PhysicalName;
-        ParquetLeaf node = type switch
+        (ParquetLeaf node, ValueKind kind) = type switch
         {
-            DecimalType d when d.Precision <= 9 => Decimal(name, PhysicalType.Int32, d),
-            DecimalType d when d.Precision <= 18 => Decimal(name, PhysicalType.Int64, d),
-            DecimalType d => Decimal(name, PhysicalType.FixedLenByteArray, d) with { TypeLength = DecimalBytes(d.Precision) },
+            DecimalType d when d.Precision <= 9 => (Decimal(name, PhysicalType.Int32, d), ValueKind.Decimal),
+            DecimalType d when d.Precision <= 18 => (Decimal(name, PhysicalType.Int64, d), ValueKind.Decimal),
+            DecimalType d => (Decimal(name, PhysicalType.FixedLenByteArray, d) with { TypeLength = WriteSchema.DecimalBytes(d.Precision) }, ValueKind.Decimal),
             PrimitiveType p => p.Name switch
             {
-                PrimitiveType.Byte => new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int32, Annotation: Annotation.Int8),
-                PrimitiveType.Short => new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int32, Annotation: Annotation.Int16),
-                PrimitiveType.Integer => new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int32),
-                PrimitiveType.Long => Int64Leaf(name),
-                PrimitiveType.Float => new ParquetLeaf(name, Repetition.Optional, PhysicalType.Float),
-                PrimitiveType.Double => new ParquetLeaf(name, Repetition.Optional, PhysicalType.Double),
-                PrimitiveType.Date => new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int32, Annotation: Annotation.Date),
+                PrimitiveType.Byte => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int32, Annotation: Annotation.Int8), ValueKind.Int8),
+                PrimitiveType.Short => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int32, Annotation: Annotation.Int16), ValueKind.Int16),
+                PrimitiveType.Integer => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int32), ValueKind.Int32),
+                PrimitiveType.Long => (Int64Leaf(name), ValueKind.Int64),
+                PrimitiveType.Float => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.Float), ValueKind.Float),
+                PrimitiveType.Double => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.Double), ValueKind.Double),
+                PrimitiveType.Date => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int32, Annotation: Annotation.Date), ValueKind.Date),
                 // Spark writes INT96 here; INT64 microseconds is the modern encoding every reader takes for a timestamp.
-                PrimitiveType.Timestamp => new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int64, Annotation: Annotation.TimestampMicros),
-                PrimitiveType.TimestampNtz => new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int64, Annotation: Annotation.LocalTimestampMicros),
-                PrimitiveType.Boolean => new ParquetLeaf(name, Repetition.Optional, PhysicalType.Boolean),
-                PrimitiveType.Binary => new ParquetLeaf(name, Repetition.Optional, PhysicalType.ByteArray),
-                _ => new ParquetLeaf(name, Repetition.Optional, PhysicalType.ByteArray, Utf8: true),
+                PrimitiveType.Timestamp => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int64, Annotation: Annotation.TimestampMicros), ValueKind.Timestamp),
+                PrimitiveType.TimestampNtz => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int64, Annotation: Annotation.LocalTimestampMicros), ValueKind.Timestamp),
+                PrimitiveType.Boolean => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.Boolean), ValueKind.Boolean),
+                PrimitiveType.Binary => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.ByteArray), ValueKind.Binary),
+                _ => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.ByteArray, Utf8: true), ValueKind.String),
             },
             _ => throw new DeltaProtocolException($"The column {name} of type {type} has no typed statistics."),
         };
-        return new Leaf(Physical(path), type, node);
+        return new Leaf(Physical(path), type, node, kind);
     }
 
     private static ParquetLeaf Int64Leaf(string name) => new(name, Repetition.Optional, PhysicalType.Int64);
@@ -123,14 +125,6 @@ internal sealed partial class CheckpointStatistics
     private static ParquetLeaf Decimal(string name, PhysicalType physical, DecimalType d) =>
         new(name, Repetition.Optional, physical, Annotation: Annotation.Decimal, Precision: d.Precision, Scale: d.Scale);
 
-    /// <summary>The fewest bytes whose two's complement holds every unscaled value of the precision (Spark's minBytesForPrecision).</summary>
-    private static int DecimalBytes(int precision)
-    {
-        BigInteger largest = BigInteger.Pow(10, precision);
-        int bytes = 1;
-        while (BigInteger.Pow(2, 8 * bytes - 1) < largest) bytes++;
-        return bytes;
-    }
 
     /// <summary>A struct named <paramref name="name"/> holding the leaves at their paths, nested structs in first-seen order.</summary>
     private static ParquetStruct Nest(string name, (string[] Path, ParquetNode Leaf)[] leaves)

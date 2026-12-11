@@ -58,7 +58,7 @@ public static partial class AlterTable
 
         string old = steps[^1].Name;
         var renamed = (StructType)Replace(schema, steps[..^1], 0, type => new StructType(
-            [.. ((StructType)type).Fields.Select(f => f.Name == old ? Copy(f, name: newName) : f)]));
+            [.. ((StructType)type).Fields.Select(f => f.Name == old ? f.With(name: newName) : f)]));
         List<Step> newSteps = [.. steps[..^1], new Step(StepKind.Field, newName)];
 
         IReadOnlyList<string> partitionColumns = steps.Count == 1
@@ -184,7 +184,7 @@ public static partial class AlterTable
 
         // Spark records the field as asked for: its path as the name, the new type, its metadata before this change.
         StructField recorded = steps[^1].Kind == StepKind.Field
-            ? Copy(FieldAt(schema, steps), type: type)
+            ? FieldAt(schema, steps).With(type: type)
             : new StructField { Name = shown, Type = type, Nullable = steps[^1].Kind != StepKind.Key && ContainsNull(TypeAt(schema, steps[..^1])) };
         return await Transaction.Start(fileSystem, table, ChangeColumnOperation)
             .WithParameter("column", StructType.FieldJson(recorded, shown))
@@ -227,7 +227,7 @@ public static partial class AlterTable
                 StructField field = FieldAt(schema, steps);
                 if (field.Metadata.ContainsKey(IdentityColumns.StartKey))
                     throw new DeltaException($"ALTER COLUMN is not supported for IDENTITY columns ('{shown}').");
-                recorded = Copy(field, nullable: true);
+                recorded = field.With(nullable: true);
                 changed = WithField(schema, steps, recorded);
                 break;
             default:
@@ -267,7 +267,7 @@ public static partial class AlterTable
         if (steps[^1].Kind != StepKind.Field)
             throw new DeltaException($"Can't add a comment to {shown}. Adding a comment to a map key/value or array element is not supported.");
         StructField field = FieldAt(schema, steps);
-        StructField commented = Copy(field, metadata: new Dictionary<string, string>(field.Metadata) { [CommentKey] = comment });
+        StructField commented = field.With(metadata: new Dictionary<string, string>(field.Metadata) { [CommentKey] = comment });
         return await CommitChangeAsync(fileSystem, table, WithField(schema, steps, commented), commented, shown, position: null, now, async, cancellationToken).ConfigureAwait(false);
     }
 
@@ -302,8 +302,7 @@ public static partial class AlterTable
         var parent = (StructType)TypeAt(schema, steps[..^1]);
         StructField field = FieldAt(schema, steps);
         StructField? anchor = after is null ? null
-            : parent.Fields.FirstOrDefault(f => f.Name == after)
-              ?? parent.Fields.FirstOrDefault(f => string.Equals(f.Name, after, StringComparison.OrdinalIgnoreCase))
+            : FieldNamed(parent, after)
               ?? throw new DeltaException(steps.Count == 1
                   ? $"The column '{after}' is not in the table's schema."
                   : $"{Display(steps[..^1])} has no field '{after}'.");
@@ -336,6 +335,10 @@ public static partial class AlterTable
         (StructType)Replace(schema, steps[..^1], 0, type => new StructType(
             [.. ((StructType)type).Fields.Select(f => f.Name == steps[^1].Name ? field : f)]));
 
+    /// <summary>A struct's field by name: the one of that exact name, else one of that name in another case.</summary>
+    private static StructField? FieldNamed(StructType type, string name) =>
+        type.Fields.FirstOrDefault(f => f.Name == name) ?? type.Fields.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase));
+
     private enum StepKind { Field, Element, Key, Value }
 
     /// <summary>One part of a resolved column path: a struct field (by its name in the schema) or a container step.</summary>
@@ -361,8 +364,7 @@ public static partial class AlterTable
             switch (type)
             {
                 case StructType s:
-                    StructField field = s.Fields.FirstOrDefault(f => f.Name == part)
-                        ?? s.Fields.FirstOrDefault(f => string.Equals(f.Name, part, StringComparison.OrdinalIgnoreCase))
+                    StructField field = FieldNamed(s, part)
                         ?? throw new DeltaException(steps.Count == 0
                             ? $"The column '{column}' is not in the table's schema."
                             : $"The column '{column}' is not in the table's schema: {Display(steps)} has no field '{part}'.");
@@ -436,7 +438,7 @@ public static partial class AlterTable
         return (type, step.Kind) switch
         {
             (StructType s, StepKind.Field) => new StructType(
-                [.. s.Fields.Select(f => f.Name == step.Name ? Copy(f, type: Replace(f.Type, steps, index + 1, change)) : f)]),
+                [.. s.Fields.Select(f => f.Name == step.Name ? f.With(type: Replace(f.Type, steps, index + 1, change)) : f)]),
             (ArrayType a, StepKind.Element) => new ArrayType(Replace(a.ElementType, steps, index + 1, change), a.ContainsNull),
             (MapType m, StepKind.Key) => new MapType(Replace(m.KeyType, steps, index + 1, change), m.ValueType, m.ValueContainsNull),
             (MapType m, StepKind.Value) => new MapType(m.KeyType, Replace(m.ValueType, steps, index + 1, change), m.ValueContainsNull),
@@ -444,12 +446,6 @@ public static partial class AlterTable
         };
     }
 
-    private static StructField Copy(
-        StructField field, string? name = null, DeltaType? type = null, bool? nullable = null, IReadOnlyDictionary<string, string>? metadata = null) => new()
-    {
-        Name = name ?? field.Name, Type = type ?? field.Type, Nullable = nullable ?? field.Nullable, Metadata = metadata ?? field.Metadata,
-        JsonMetadataKeys = field.JsonMetadataKeys,
-    };
 
     /// <summary>
     /// Rewrites the entries of <c>delta.dataSkippingStatsColumns</c> at or below the column <paramref name="steps"/>
@@ -477,10 +473,6 @@ public static partial class AlterTable
     }
 
     private static MetadataAction WithSchema(
-        MetadataAction metadata, StructType schema, IReadOnlyList<string> partitionColumns, IReadOnlyDictionary<string, string> configuration) => new()
-    {
-        Id = metadata.Id, Name = metadata.Name, Description = metadata.Description, FormatProvider = metadata.FormatProvider,
-        FormatOptions = metadata.FormatOptions, SchemaString = schema.ToJson(), PartitionColumns = partitionColumns,
-        Configuration = configuration, CreatedTime = metadata.CreatedTime,
-    };
+        MetadataAction metadata, StructType schema, IReadOnlyList<string> partitionColumns, IReadOnlyDictionary<string, string> configuration) =>
+        metadata.With(schema.ToJson(), partitionColumns, configuration);
 }

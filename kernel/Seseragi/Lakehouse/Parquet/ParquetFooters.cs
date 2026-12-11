@@ -60,6 +60,23 @@ public static class ParquetFooters
         return result;
     }
 
+    /// <summary>
+    /// The footers of files whose sizes are known (from a listing, or the log's add actions): no listing needed, each
+    /// footer in at most two ranged reads, several files at once.
+    /// </summary>
+    /// <exception cref="FileNotFoundException">A file does not exist.</exception>
+    /// <exception cref="ParquetFormatException">A file is not a Parquet file.</exception>
+    public static async ValueTask<ParquetMetadata[]> ReadAsync(IFileSystem fileSystem, IReadOnlyList<(string Path, long Size)> files, bool async,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(fileSystem);
+        ArgumentNullException.ThrowIfNull(files);
+        var result = new ParquetMetadata[files.Count];
+        await WorkGroup.ForAsync(files.Count, Parallelism, async (i, ct) =>
+            result[i] = await ReadFooterAsync(fileSystem, files[i].Path, files[i].Size, async, ct).ConfigureAwait(false), async, cancellationToken).ConfigureAwait(false);
+        return result;
+    }
+
     /// <summary>Reads the footer of a file of known size with at most two ranged reads.</summary>
     /// <exception cref="ParquetFormatException">The file is not a Parquet file, or its footer is damaged.</exception>
     /// <exception cref="FileNotFoundException">The file does not exist.</exception>

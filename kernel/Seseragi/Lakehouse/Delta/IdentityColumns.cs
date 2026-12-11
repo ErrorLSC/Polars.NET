@@ -152,9 +152,5 @@ public static class IdentityColumns
         return WithHighWaterMarks(target, marks);
     }
 
-    private static MetadataAction WithSchema(MetadataAction m, string schemaString) => new()
-    {
-        Id = m.Id, Name = m.Name, Description = m.Description, FormatProvider = m.FormatProvider, FormatOptions = m.FormatOptions,
-        SchemaString = schemaString, PartitionColumns = m.PartitionColumns, Configuration = m.Configuration, CreatedTime = m.CreatedTime,
-    };
+    private static MetadataAction WithSchema(MetadataAction m, string schemaString) => m.With(schemaString);
 }

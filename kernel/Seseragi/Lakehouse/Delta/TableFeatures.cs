@@ -196,6 +196,10 @@ public static class TableFeatures
         VariantType, VariantTypePreview, CatalogManaged,
     ]).ToFrozenSet(StringComparer.Ordinal);
 
+    /// <summary>Whether a table property is <c>true</c> (in any case, as Spark reads boolean properties); absent is false.</summary>
+    internal static bool IsTrue(IReadOnlyDictionary<string, string> configuration, string key) =>
+        configuration.TryGetValue(key, out string? value) && string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Whether a feature is a reader (and writer) feature, not a writer feature only.</summary>
     public static bool IsReaderWriterFeature(string feature) => ReaderWriterFeatures.Contains(feature);
 

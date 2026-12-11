@@ -16,26 +16,6 @@ internal sealed partial class CheckpointStatistics
     /// <summary>How a typed column's values are appended (the Arrow builder its node gives).</summary>
     private enum ValueKind { Int8, Int16, Int32, Int64, Float, Double, Date, Timestamp, Boolean, String, Binary, Decimal }
 
-    private static ValueKind KindOf(DeltaType type) => type switch
-    {
-        DecimalType => ValueKind.Decimal,
-        PrimitiveType p => p.Name switch
-        {
-            PrimitiveType.Byte => ValueKind.Int8,
-            PrimitiveType.Short => ValueKind.Int16,
-            PrimitiveType.Integer => ValueKind.Int32,
-            PrimitiveType.Long => ValueKind.Int64,
-            PrimitiveType.Float => ValueKind.Float,
-            PrimitiveType.Double => ValueKind.Double,
-            PrimitiveType.Date => ValueKind.Date,
-            PrimitiveType.Timestamp or PrimitiveType.TimestampNtz => ValueKind.Timestamp,
-            PrimitiveType.Boolean => ValueKind.Boolean,
-            PrimitiveType.Binary => ValueKind.Binary,
-            _ => ValueKind.String,
-        },
-        _ => throw new DeltaProtocolException($"The type {type} has no typed statistics."),
-    };
-
     /// <summary>
     /// Appends the typed columns of add actions straight into native Arrow builders (the <c>partitionValues_parsed</c>
     /// and <c>stats_parsed</c> builders of a checkpoint batch): partition values typed, and each file's JSON statistics
@@ -75,7 +55,7 @@ internal sealed partial class CheckpointStatistics
 
         // minValues and maxValues share one tree: they are read one after the other.
         private readonly Node? _bounds = statistics._bounds.Length > 0
-            ? Tree([.. statistics._bounds.Select(l => (l.Path, KindOf(l.Type), false, l.Type as DecimalType))]) : null;
+            ? Tree([.. statistics._bounds.Select(l => (l.Path, l.Kind, false, l.Type as DecimalType))]) : null;
         private readonly Node? _nullCounts = statistics._nullCounts.Length > 0
             ? Tree([.. statistics._nullCounts.Select(p => (p, ValueKind.Int64, true, (DecimalType?)null))]) : null;
         private readonly bool[] _rootSeen = new bool[stats.Children.Length];
@@ -96,7 +76,7 @@ internal sealed partial class CheckpointStatistics
             List<Node> children = [];
             foreach (var group in leaves.GroupBy(l => l.Path[0]))
             {
-                var items = group.ToArray();
+                (string[] Path, ValueKind Kind, bool NullCount, DecimalType? Decimal)[] items = [.. group];
                 byte[] name = Encoding.UTF8.GetBytes(group.Key);
                 children.Add(items is [{ Path.Length: 1 } single]
                     ? new Node(name, [], single.Kind, single.NullCount, single.Decimal)
@@ -123,7 +103,7 @@ internal sealed partial class CheckpointStatistics
         /// <summary>A partition value typed (as the log's partition text writes it); false when it does not read as the column's type.</summary>
         private static bool AppendPartitionText(NativeColumnBuilder builder, string text, Leaf leaf)
         {
-            ValueKind kind = KindOf(leaf.Type);
+            ValueKind kind = leaf.Kind;
             switch (kind)
             {
                 case ValueKind.Boolean:

@@ -60,22 +60,24 @@ public static class Clustering
     public static DomainMetadataAction DomainFor(IEnumerable<string[]> physicalColumns)
     {
         ArgumentNullException.ThrowIfNull(physicalColumns);
-        using var stream = new MemoryStream();
-        using (var json = new Utf8JsonWriter(stream, ActionWriter.JsonOptions))
+        return new DomainMetadataAction
         {
-            json.WriteStartObject();
-            json.WriteStartArray("clusteringColumns");
-            foreach (string[] path in physicalColumns)
+            Domain = Domain,
+            Configuration = JsonText.Write(json =>
             {
-                json.WriteStartArray();
-                foreach (string part in path) json.WriteStringValue(part);
+                json.WriteStartObject();
+                json.WriteStartArray("clusteringColumns");
+                foreach (string[] path in physicalColumns)
+                {
+                    json.WriteStartArray();
+                    foreach (string part in path) json.WriteStringValue(part);
+                    json.WriteEndArray();
+                }
                 json.WriteEndArray();
-            }
-            json.WriteEndArray();
-            json.WriteString("domainName", Domain);
-            json.WriteEndObject();
-        }
-        return new DomainMetadataAction { Domain = Domain, Configuration = Encoding.UTF8.GetString(stream.ToArray()) };
+                json.WriteString("domainName", Domain);
+                json.WriteEndObject();
+            }),
+        };
     }
 
     /// <summary>The fields along each clustering column's path (physical names resolved in the schema).</summary>

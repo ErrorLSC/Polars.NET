@@ -425,9 +425,7 @@ public sealed class Transaction
         CancellationToken none = CancellationToken.None;
         foreach (RatifiedCommit commit in (_catalogLog?.Commits ?? []).Where(c => c.Version < version).OrderBy(c => c.Version))
         {
-            if ((await _fileSystem.ListAsync(LogFile.LogDirectory, $"{commit.Version:D20}", async, none).ConfigureAwait(false))
-                .Any(f => f.Path == LogFile.CommitPath(commit.Version)))
-                continue;
+            if (await CatalogManaged.IsPublishedAsync(_fileSystem, commit.Version, async, none).ConfigureAwait(false)) continue;
             using FileBytes? content = await _fileSystem.ReadFileAsync(CatalogManaged.StagedPath(commit.FileName), async, none).ConfigureAwait(false);
             if (content is null || !await TryPublishAsync(commit.Version, content.Memory, async).ConfigureAwait(false)) return commit.Version - 1;
         }
@@ -503,8 +501,7 @@ public sealed class Transaction
 
     private void Validate(MetadataAction metadata)
     {
-        bool appendOnly = metadata.Configuration.TryGetValue(TableFeatures.AppendOnlyKey, out string? flag)
-            && string.Equals(flag, "true", StringComparison.OrdinalIgnoreCase);
+        bool appendOnly = TableFeatures.IsTrue(metadata.Configuration, TableFeatures.AppendOnlyKey);
         var added = new HashSet<(string, string?)>();
         foreach (DeltaAction action in _actions)
         {
@@ -547,16 +544,13 @@ public sealed class Transaction
         return Math.Max(now, last.Value + 1);
     }
 
-    private static bool InCommitTimestampsOn(MetadataAction metadata) =>
-        metadata.Configuration.TryGetValue(CommitTimeline.InCommitTimestampsKey, out string? on)
-        && string.Equals(on, "true", StringComparison.OrdinalIgnoreCase);
+    private static bool InCommitTimestampsOn(MetadataAction metadata) => TableFeatures.IsTrue(metadata.Configuration, CommitTimeline.InCommitTimestampsKey);
 
     private CommitInfoAction CommitInfo(long timestamp, long? inCommitTimestamp)
     {
         bool blindAppend = _read is not null && !ReadAnything && _protocol is null && _metadata is null
             && _actions.All(a => a is AddAction { DataChange: true } or CdcAction or TxnAction);
-        using var stream = new MemoryStream();
-        using (var json = new Utf8JsonWriter(stream, Kaminari.Seseragi.Lakehouse.Delta.Actions.ActionWriter.JsonOptions))
+        string text = JsonText.Write(json =>
         {
             json.WriteStartObject();
             if (inCommitTimestamp is long ict) json.WriteNumber("inCommitTimestamp", ict);
@@ -582,10 +576,10 @@ public sealed class Transaction
             // A unique id per transaction, as Spark writes it (the catalogManaged feature requires it).
             json.WriteString("txnId", _txnId);
             json.WriteEndObject();
-        }
+        });
         return new CommitInfoAction
         {
-            Json = System.Text.Encoding.UTF8.GetString(stream.ToArray()),
+            Json = text,
             Timestamp = timestamp,
             InCommitTimestamp = inCommitTimestamp,
             Operation = Operation,

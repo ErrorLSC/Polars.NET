@@ -367,13 +367,13 @@ public static class DropFeature
     /// <summary>Whether an action of the log uses the feature (Spark's <c>actionUsesFeature</c>).</summary>
     private static bool Uses(string feature, DeltaAction action) => (feature, action) switch
     {
-        (TableFeatures.DeletionVectors, MetadataAction m) => IsTrue(m.Configuration, TableFeatures.EnableDeletionVectorsKey),
+        (TableFeatures.DeletionVectors, MetadataAction m) => TableFeatures.IsTrue(m.Configuration, TableFeatures.EnableDeletionVectorsKey),
         (TableFeatures.DeletionVectors, AddAction a) => a.DeletionVector is not null,
         (TableFeatures.DeletionVectors, RemoveAction r) => r.DeletionVector is not null,
         (TableFeatures.ColumnMapping, MetadataAction m) =>
             m.Configuration.TryGetValue(TableFeatures.ColumnMappingModeKey, out string? mode) && !string.Equals(mode, "none", StringComparison.OrdinalIgnoreCase),
         (TableFeatures.TypeWidening or TableFeatures.TypeWideningPreview, MetadataAction m) =>
-            m.SchemaString.Contains($"\"{Schema.SchemaEvolution.TypeChangesKey}\"", StringComparison.Ordinal),
+            HasTypeChanges(m),
         (TableFeatures.V2Checkpoint, MetadataAction m) => Is(m.Configuration, Checkpoints.PolicyKey, "v2"),
         (TableFeatures.V2Checkpoint, CheckpointMetadataAction or SidecarAction) => true,
         _ => false,
@@ -473,17 +473,17 @@ public static class DropFeature
         return feature switch
         {
             TableFeatures.V2Checkpoint when Is(configuration, Checkpoints.PolicyKey, "v2") => "the v2 checkpoint policy",
-            TableFeatures.InCommitTimestamp when IsTrue(configuration, CommitTimeline.InCommitTimestampsKey)
+            TableFeatures.InCommitTimestamp when TableFeatures.IsTrue(configuration, CommitTimeline.InCommitTimestampsKey)
                 || configuration.ContainsKey(CommitTimeline.EnablementVersionKey) || configuration.ContainsKey(CommitTimeline.EnablementTimestampKey) =>
                 "in-commit timestamps turned on",
-            RowTracking.Feature when !Is(configuration, RowTracking.EnableKey, "false") || !IsTrue(configuration, RowTracking.SuspendedKey) =>
+            RowTracking.Feature when !Is(configuration, RowTracking.EnableKey, "false") || !TableFeatures.IsTrue(configuration, RowTracking.SuspendedKey) =>
                 "row tracking turned on",
             RowTracking.Feature when table.Files.Any(f => f.BaseRowId is not null || f.DefaultRowCommitVersion is not null) => "files with row ids",
-            TableFeatures.DeletionVectors when IsTrue(configuration, TableFeatures.EnableDeletionVectorsKey) => "deletion vectors turned on",
+            TableFeatures.DeletionVectors when TableFeatures.IsTrue(configuration, TableFeatures.EnableDeletionVectorsKey) => "deletion vectors turned on",
             TableFeatures.DeletionVectors when table.Files.Any(f => f.DeletionVector is not null) => "files with deletion vectors",
             TableFeatures.TypeWidening or TableFeatures.TypeWideningPreview when configuration.ContainsKey(Schema.SchemaEvolution.EnableTypeWideningKey) =>
                 "type widening turned on",
-            TableFeatures.TypeWidening or TableFeatures.TypeWideningPreview when table.Metadata.SchemaString.Contains($"\"{Schema.SchemaEvolution.TypeChangesKey}\"", StringComparison.Ordinal) =>
+            TableFeatures.TypeWidening or TableFeatures.TypeWideningPreview when HasTypeChanges(table.Metadata) =>
                 "type changes in the schema",
             TableFeatures.ColumnMapping when table.ColumnMappingMode != ColumnMappingMode.None => "column mapping",
             _ => null,
@@ -520,7 +520,7 @@ public static class DropFeature
 
             case RowTracking.Feature:
             {
-                if (!Is(table.Metadata.Configuration, RowTracking.EnableKey, "false") || !IsTrue(table.Metadata.Configuration, RowTracking.SuspendedKey))
+                if (!Is(table.Metadata.Configuration, RowTracking.EnableKey, "false") || !TableFeatures.IsTrue(table.Metadata.Configuration, RowTracking.SuspendedKey))
                 {
                     await AlterTable.SetPropertiesAsync(fileSystem, table,
                         new Dictionary<string, string> { [RowTracking.EnableKey] = "false", [RowTracking.SuspendedKey] = "true" }, true, now, async, cancellationToken).ConfigureAwait(false);
@@ -539,7 +539,7 @@ public static class DropFeature
 
             case TableFeatures.DeletionVectors:
             {
-                if (IsTrue(table.Metadata.Configuration, TableFeatures.EnableDeletionVectorsKey)) await UnsetAsync(fileSystem, table, TableFeatures.EnableDeletionVectorsKey, now, async, cancellationToken).ConfigureAwait(false);
+                if (TableFeatures.IsTrue(table.Metadata.Configuration, TableFeatures.EnableDeletionVectorsKey)) await UnsetAsync(fileSystem, table, TableFeatures.EnableDeletionVectorsKey, now, async, cancellationToken).ConfigureAwait(false);
                 await rewriter!.PurgeDeletionVectorsAsync(async, cancellationToken).ConfigureAwait(false);
                 await TombstonesAsync(fileSystem, await latest(async, cancellationToken).ConfigureAwait(false), now, async, cancellationToken).ConfigureAwait(false);
                 break;
@@ -601,7 +601,7 @@ public static class DropFeature
     private static async ValueTask RemoveTypeChangesAsync(IWritableFileSystem fileSystem, Snapshot table, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         string key = Schema.SchemaEvolution.TypeChangesKey;
-        if (!table.Metadata.SchemaString.Contains($"\"{key}\"", StringComparison.Ordinal)) return;
+        if (!HasTypeChanges(table.Metadata)) return;
         List<(string[] Path, Schema.StructField Field)> changed = [];
         var schema = (Schema.StructType)Strip(table.Schema, key, [], changed);
         await Transaction.Start(fileSystem, table, Operation)
@@ -633,11 +633,7 @@ public static class DropFeature
         _ => type,
     };
 
-    private static AddAction WithoutRowIds(AddAction f) => new()
-    {
-        Path = f.Path, PartitionValues = f.PartitionValues, Size = f.Size, ModificationTime = f.ModificationTime, DataChange = false,
-        Stats = f.Stats, Tags = f.Tags, DeletionVector = f.DeletionVector, ClusteringProvider = f.ClusteringProvider,
-    };
+    private static AddAction WithoutRowIds(AddAction f) => f.With(dataChange: false, baseRowId: null, defaultRowCommitVersion: null);
 
     // ------------------------------------------------------------------ the drop commit's metadata
 
@@ -658,20 +654,15 @@ public static class DropFeature
         return WithConfiguration(metadata, configuration);
     }
 
-    private static MetadataAction WithConfiguration(MetadataAction m, IReadOnlyDictionary<string, string> configuration) => new()
-    {
-        Id = m.Id, Name = m.Name, Description = m.Description, FormatProvider = m.FormatProvider, FormatOptions = m.FormatOptions,
-        SchemaString = m.SchemaString, PartitionColumns = m.PartitionColumns, Configuration = configuration, CreatedTime = m.CreatedTime,
-    };
+    private static MetadataAction WithConfiguration(MetadataAction m, IReadOnlyDictionary<string, string> configuration) => m.With(configuration: configuration);
 
-    private static MetadataAction WithSchema(MetadataAction m, Schema.StructType schema) => new()
-    {
-        Id = m.Id, Name = m.Name, Description = m.Description, FormatProvider = m.FormatProvider, FormatOptions = m.FormatOptions,
-        SchemaString = schema.ToJson(), PartitionColumns = m.PartitionColumns, Configuration = m.Configuration, CreatedTime = m.CreatedTime,
-    };
+    private static MetadataAction WithSchema(MetadataAction m, Schema.StructType schema) => m.With(schema.ToJson());
+
+    /// <summary>Whether a schema records a type change anywhere (its JSON names the key).</summary>
+    private static bool HasTypeChanges(MetadataAction metadata) =>
+        metadata.SchemaString.Contains($"\"{Schema.SchemaEvolution.TypeChangesKey}\"", StringComparison.Ordinal);
 
     private static bool Is(IReadOnlyDictionary<string, string> configuration, string key, string value) =>
         configuration.TryGetValue(key, out string? v) && string.Equals(v, value, StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsTrue(IReadOnlyDictionary<string, string> configuration, string key) => Is(configuration, key, "true");
 }

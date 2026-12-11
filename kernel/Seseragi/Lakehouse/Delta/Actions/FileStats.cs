@@ -56,19 +56,18 @@ public sealed class FileStats
         using (doc)
         {
             if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
-            var buffer = new System.Buffers.ArrayBufferWriter<byte>();
-            using (var writer = new Utf8JsonWriter(buffer, ActionWriter.JsonOptions))
+            JsonElement root = doc.RootElement;
+            return JsonText.Write(writer =>
             {
                 writer.WriteStartObject();
-                foreach (JsonProperty property in doc.RootElement.EnumerateObject())
+                foreach (JsonProperty property in root.EnumerateObject())
                 {
                     if (property.NameEquals("tightBounds")) continue;
                     property.WriteTo(writer);
                 }
                 writer.WriteBoolean("tightBounds", false);
                 writer.WriteEndObject();
-            }
-            return System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan);
+            });
         }
     }
 

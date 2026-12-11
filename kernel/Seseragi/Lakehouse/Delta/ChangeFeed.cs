@@ -178,7 +178,7 @@ public static class ChangeFeed
             if (protocol is null || metadata is null)
                 throw new DeltaException($"The commit of version {version} comes before any protocol or metaData action.");
             TableFeatures.EnsureReadable(protocol, metadata);
-            if (requireEnabled && !(metadata.Configuration.TryGetValue(EnableKey, out string? on) && string.Equals(on, "true", StringComparison.OrdinalIgnoreCase)))
+            if (requireEnabled && !TableFeatures.IsTrue(metadata.Configuration, EnableKey))
                 throw new DeltaException(
                     $"The change data feed is not enabled at version {version}: start the range after the version that set {EnableKey} to true, " +
                     "or read the changes from added and removed files (requireEnabled: false).");

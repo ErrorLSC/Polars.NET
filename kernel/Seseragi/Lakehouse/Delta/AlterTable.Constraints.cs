@@ -121,7 +121,7 @@ public static partial class AlterTable
         StructField field = DefaultableColumn(table.Schema, column);
         string text = expression.Trim();
         if (text.Length == 0) throw new DeltaException($"The default of the column {field.Name} has no expression.");
-        StructField changed = Copy(field, metadata: new Dictionary<string, string>(field.Metadata) { [Constraints.CurrentDefaultKey] = text });
+        StructField changed = field.With(metadata: new Dictionary<string, string>(field.Metadata) { [Constraints.CurrentDefaultKey] = text });
         ProtocolAction protocol = TableFeatures.WithFeatures(table.Protocol, [TableFeatures.AllowColumnDefaults]);
         Transaction transaction = Transaction.Start(fileSystem, table, ChangeColumnOperation)
             .WithParameter("column", StructType.FieldJson(changed, field.Name, typeName: true))
@@ -149,7 +149,7 @@ public static partial class AlterTable
         ArgumentNullException.ThrowIfNull(table);
         StructField field = TopLevelColumn(table.Schema, column);
         if (!field.Metadata.ContainsKey(Constraints.CurrentDefaultKey)) return null;
-        StructField changed = Copy(field, metadata: field.Metadata.Where(p => p.Key != Constraints.CurrentDefaultKey).ToDictionary(StringComparer.Ordinal));
+        StructField changed = field.With(metadata: field.Metadata.Where(p => p.Key != Constraints.CurrentDefaultKey).ToDictionary(StringComparer.Ordinal));
         return await Transaction.Start(fileSystem, table, ChangeColumnOperation)
             .WithParameter("column", StructType.FieldJson(changed, field.Name, typeName: true))
             .SetMetadata(WithSchema(table.Metadata, WithTopLevel(table.Schema, changed), table.PartitionColumns, table.Metadata.Configuration))
@@ -197,8 +197,7 @@ public static partial class AlterTable
     {
         ArgumentNullException.ThrowIfNull(schema);
         ArgumentException.ThrowIfNullOrEmpty(column);
-        return schema.Fields.FirstOrDefault(f => f.Name == column)
-            ?? schema.Fields.FirstOrDefault(f => string.Equals(f.Name, column, StringComparison.OrdinalIgnoreCase))
+        return FieldNamed(schema, column)
             ?? throw new DeltaException(column.Contains('.', StringComparison.Ordinal)
                 ? $"The table has no top-level column '{column}': only top-level columns have defaults."
                 : $"The table has no column '{column}'.");

@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Globalization;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
@@ -19,28 +20,27 @@ public static partial class AlterTable
     public const string Operation = "SET TBLPROPERTIES";
 
     private const string FeaturePrefix = "delta.feature.";
-    private const string ConstraintPrefix = "delta.constraints.";
+    private const string ConstraintPrefix = Constraints.ConfigurationPrefix;
     private const string MinReaderVersionKey = "delta.minReaderVersion";
     private const string MinWriterVersionKey = "delta.minWriterVersion";
-    private const string CheckpointPolicyKey = Checkpoints.PolicyKey;
 
-    /// <summary>The table properties Delta defines, in their canonical spelling; keys match without regard to case.</summary>
-    private static readonly string[] KnownKeys =
+    /// <summary>The table properties Delta defines, by any case, to their canonical spelling.</summary>
+    private static readonly FrozenDictionary<string, string> KnownKeys = ((string[])
     [
         TableFeatures.AppendOnlyKey, TableFeatures.EnableDeletionVectorsKey, TableFeatures.ColumnMappingModeKey,
         SchemaEvolution.MaxColumnIdKey, ChangeFeed.EnableKey, SchemaEvolution.EnableTypeWideningKey,
         CommitTimeline.InCommitTimestampsKey, CommitTimeline.EnablementVersionKey, CommitTimeline.EnablementTimestampKey,
-        Checkpoints.IntervalKey, Checkpoints.TombstoneRetentionKey, CheckpointPolicyKey, LogCleanup.RetentionKey, LogCleanup.EnabledKey, LogCleanup.TruncateHistoryRetentionKey,
+        Checkpoints.IntervalKey, Checkpoints.TombstoneRetentionKey, Checkpoints.PolicyKey, LogCleanup.RetentionKey, LogCleanup.EnabledKey, LogCleanup.TruncateHistoryRetentionKey,
         "delta.checkpointRetentionDuration", "delta.sampleRetentionDuration",
-        "delta.checkpoint.writeStatsAsJson", "delta.checkpoint.writeStatsAsStruct", "delta.targetFileSize",
-        "delta.tuneFileSizesForRewrites", "delta.dataSkippingNumIndexedCols", "delta.dataSkippingStatsColumns",
+        CheckpointStatistics.WriteJsonKey, CheckpointStatistics.WriteStructKey, "delta.targetFileSize",
+        "delta.tuneFileSizesForRewrites", FileStatistics.NumIndexedColsKey, FileStatistics.StatsColumnsKey,
         "delta.isolationLevel", FilePrefixes.RandomizeKey, FilePrefixes.LengthKey, "delta.setTransactionRetentionDuration",
         "delta.compatibility.symlinkFormatManifest.enabled", "delta.autoOptimize.optimizeWrite", "delta.autoOptimize.autoCompact",
-        "delta.enableRowTracking", RowTracking.SuspendedKey, TableFeatures.RequireCheckpointProtectionBeforeVersionKey, IcebergCompat.EnableV1Key, IcebergCompat.EnableV2Key, IcebergCompat.EnableV3Key, IcebergCompat.EnabledFormatsKey, IcebergCompat.AtomicConversionKey,
-    ];
+        RowTracking.EnableKey, RowTracking.SuspendedKey, TableFeatures.RequireCheckpointProtectionBeforeVersionKey, IcebergCompat.EnableV1Key, IcebergCompat.EnableV2Key, IcebergCompat.EnableV3Key, IcebergCompat.EnabledFormatsKey, IcebergCompat.AtomicConversionKey,
+    ]).ToFrozenDictionary(static k => k, StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Properties that turn a feature on: true brings the feature into the protocol.</summary>
-    private static readonly Dictionary<string, string> EnablingKeys = new(StringComparer.Ordinal)
+    private static readonly FrozenDictionary<string, string> EnablingKeys = new Dictionary<string, string>(StringComparer.Ordinal)
     {
         [TableFeatures.AppendOnlyKey] = TableFeatures.AppendOnly,
         [TableFeatures.EnableDeletionVectorsKey] = TableFeatures.DeletionVectors,
@@ -51,18 +51,18 @@ public static partial class AlterTable
         [IcebergCompat.EnableV1Key] = IcebergCompat.V1Feature,
         [IcebergCompat.EnableV2Key] = IcebergCompat.V2Feature,
         [IcebergCompat.EnableV3Key] = IcebergCompat.V3Feature,
-    };
+    }.ToFrozenDictionary(StringComparer.Ordinal);
 
     /// <summary>
     /// The features that <see cref="AddFeatures"/> also turns on, since adding them is asking to use them: the
     /// property that makes writers use the feature is set to true unless the table already sets it.
     /// </summary>
-    private static readonly Dictionary<string, string> TurnedOnWhenAdded = new(StringComparer.Ordinal)
+    private static readonly FrozenDictionary<string, string> TurnedOnWhenAdded = new Dictionary<string, string>(StringComparer.Ordinal)
     {
         [TableFeatures.DeletionVectors] = TableFeatures.EnableDeletionVectorsKey,
         [TableFeatures.ChangeDataFeed] = ChangeFeed.EnableKey,
         [TableFeatures.AppendOnly] = TableFeatures.AppendOnlyKey,
-    };
+    }.ToFrozenDictionary(StringComparer.Ordinal);
 
     /// <summary>
     /// Sets table properties, bringing the features they turn on into the protocol. Returns the version committed,
@@ -268,7 +268,7 @@ public static partial class AlterTable
                 return MinWriterVersionKey;
             }
 
-            string? known = KnownKeys.FirstOrDefault(k => k.Equals(key, StringComparison.OrdinalIgnoreCase));
+            string? known = KnownKeys.GetValueOrDefault(key);
             if (known is null)
             {
                 if (refuseUnknown && key.StartsWith("delta.", StringComparison.OrdinalIgnoreCase))
@@ -304,7 +304,7 @@ public static partial class AlterTable
             {
                 Intervals.Validate(known, value);
             }
-            else if (known == CheckpointPolicyKey)
+            else if (known == Checkpoints.PolicyKey)
             {
                 if (value == "v2") Features.Add(TableFeatures.V2Checkpoint);
                 else if (value != "classic") throw new DeltaException($"The property {known} takes 'classic' or 'v2', not '{value}'.");
@@ -364,7 +364,7 @@ public static partial class AlterTable
             MetadataAction current = table.Metadata;
             DateTimeOffset clock = now ?? DateTimeOffset.UtcNow;
 
-            if (IsOn(_configuration, CommitTimeline.InCommitTimestampsKey) && !IsOn(current.Configuration, CommitTimeline.InCommitTimestampsKey))
+            if (TableFeatures.IsTrue(_configuration, CommitTimeline.InCommitTimestampsKey) && !TableFeatures.IsTrue(current.Configuration, CommitTimeline.InCommitTimestampsKey))
             {
                 // Turned on now: in-commit timestamps start with this commit, after the time of the one before.
                 CommitTimeline timeline = await CommitTimeline.LoadAsync(fileSystem, current, async, cancellationToken).ConfigureAwait(false);
@@ -378,21 +378,16 @@ public static partial class AlterTable
             // Row tracking coming in names its materialized columns (as Spark); turned on, every file must have its
             // row ids: files without are added again (dataChange false) and the commit gives them ids. Spark takes
             // three commits (protocol, backfill, property); here it is one, so no reader sees a half-done state.
-            bool trackingOn = IsOn(_configuration, RowTracking.EnableKey);
+            bool trackingOn = TableFeatures.IsTrue(_configuration, RowTracking.EnableKey);
             if (trackingOn || (Features.Contains(RowTracking.Feature) && !RowTracking.IsSupported(table.Protocol)))
             {
                 foreach (var (key, value) in RowTracking.WithMaterializedColumnNames(_configuration)) _configuration.TryAdd(key, value);
             }
             List<AddAction> backfill = trackingOn && !RowTracking.IsEnabled(table.Protocol, table.Metadata)
-                ? [.. table.Files.Where(f => f.BaseRowId is null).Select(Backfilled)]
+                ? [.. table.Files.Where(f => f.BaseRowId is null).Select(static f => f.With(dataChange: false, baseRowId: null, defaultRowCommitVersion: null))]
                 : [];
 
-            MetadataAction metadata = new()
-            {
-                Id = current.Id, Name = current.Name, Description = current.Description, FormatProvider = current.FormatProvider,
-                FormatOptions = current.FormatOptions, SchemaString = current.SchemaString, PartitionColumns = current.PartitionColumns,
-                Configuration = _configuration, CreatedTime = current.CreatedTime,
-            };
+            MetadataAction metadata = current.With(configuration: _configuration);
             if (_nameMapping) metadata = SchemaEvolution.WithNameMapping(metadata);
             metadata = SchemaEvolution.WithIcebergNestedIds(metadata); // IcebergCompat 2 and 3 turned on: list and map ids
 
@@ -427,15 +422,7 @@ public static partial class AlterTable
             }
         }
 
-        /// <summary>A file added again as it is, to get row ids; no data changes.</summary>
-        private static AddAction Backfilled(AddAction f) => new()
-        {
-            Path = f.Path, PartitionValues = f.PartitionValues, Size = f.Size, ModificationTime = f.ModificationTime, DataChange = false,
-            Stats = f.Stats, Tags = f.Tags, DeletionVector = f.DeletionVector, ClusteringProvider = f.ClusteringProvider,
-        };
 
-        private static bool IsOn(IReadOnlyDictionary<string, string> configuration, string key) =>
-            configuration.TryGetValue(key, out string? value) && string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
 
         private static bool SameConfiguration(IReadOnlyDictionary<string, string> a, IReadOnlyDictionary<string, string> b) =>
             a.Count == b.Count && a.All(kv => b.TryGetValue(kv.Key, out string? v) && v == kv.Value);

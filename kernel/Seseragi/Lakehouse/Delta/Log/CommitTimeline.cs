@@ -51,16 +51,7 @@ public sealed class CommitTimeline
     public static async ValueTask<CommitTimeline> LoadAsync(IFileSystem fileSystem, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
-
-        List<LogFile> commits = await LogSegment.ListCommitsAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
-        if (commits.Count == 0)
-            throw new DeltaTableNotFoundException("No Delta table found: the log directory holds no commit.");
-
-        // Keep the contiguous run that ends at the latest version: a gap means older commits were cleaned up.
-        int first = commits.Count - 1;
-        while (first > 0 && commits[first - 1].Version == commits[first].Version - 1) first--;
-        if (first > 0) commits.RemoveRange(0, first);
-
+        List<LogFile> commits = await ContiguousCommitsAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
         return Build(fileSystem, commits, (await Snapshot.LoadHeadAsync(fileSystem, null, async, cancellationToken).ConfigureAwait(false)).Metadata);
     }
 
@@ -69,7 +60,11 @@ public sealed class CommitTimeline
         DualMode.Sync(LoadAsync(fileSystem, latestMetadata, async: false, default));
 
     /// <inheritdoc cref="Load(IFileSystem, MetadataAction)"/>
-    internal static async ValueTask<CommitTimeline> LoadAsync(IFileSystem fileSystem, MetadataAction latestMetadata, bool async, CancellationToken cancellationToken)
+    internal static async ValueTask<CommitTimeline> LoadAsync(IFileSystem fileSystem, MetadataAction latestMetadata, bool async, CancellationToken cancellationToken) =>
+        Build(fileSystem, await ContiguousCommitsAsync(fileSystem, async, cancellationToken).ConfigureAwait(false), latestMetadata);
+
+    /// <summary>The commits of the contiguous run that ends at the latest version: a gap means older commits were cleaned up.</summary>
+    private static async ValueTask<List<LogFile>> ContiguousCommitsAsync(IFileSystem fileSystem, bool async, CancellationToken cancellationToken)
     {
         List<LogFile> commits = await LogSegment.ListCommitsAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
         if (commits.Count == 0)
@@ -77,14 +72,13 @@ public sealed class CommitTimeline
         int first = commits.Count - 1;
         while (first > 0 && commits[first - 1].Version == commits[first].Version - 1) first--;
         if (first > 0) commits.RemoveRange(0, first);
-        return Build(fileSystem, commits, latestMetadata);
+        return commits;
     }
 
     private static CommitTimeline Build(IFileSystem fileSystem, List<LogFile> commits, MetadataAction latestMetadata)
     {
         long inCommitFrom = long.MaxValue;
-        if (latestMetadata.Configuration.TryGetValue(InCommitTimestampsKey, out string? enabled)
-            && string.Equals(enabled, "true", StringComparison.OrdinalIgnoreCase))
+        if (TableFeatures.IsTrue(latestMetadata.Configuration, InCommitTimestampsKey))
         {
             // Without an enablement version the feature was on from the table's first commit.
             inCommitFrom = latestMetadata.Configuration.TryGetValue(EnablementVersionKey, out string? v) && long.TryParse(v, out long from)

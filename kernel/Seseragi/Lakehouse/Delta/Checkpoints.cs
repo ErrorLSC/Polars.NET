@@ -27,7 +27,6 @@ public static class Checkpoints
     public const string PolicyKey = "delta.checkpointPolicy";
 
     private const int DefaultInterval = 10;
-    private static readonly TimeSpan DefaultRetention = TimeSpan.FromDays(7);
 
     /// <summary>
     /// Whether a checkpoint is due at this snapshot's version: every <c>delta.checkpointInterval</c> commits (10 by
@@ -61,7 +60,7 @@ public static class Checkpoints
         ArgumentNullException.ThrowIfNull(snapshot);
         // A catalog-managed table gets checkpoints only for published versions (the protocol's rule).
         if (CatalogManaged.IsCatalogManaged(snapshot.Protocol)
-            && !(await fileSystem.ListAsync(LogFile.LogDirectory, $"{snapshot.Version:D20}", async, cancellationToken).ConfigureAwait(false)).Any(f => f.Path == LogFile.CommitPath(snapshot.Version)))
+            && !await CatalogManaged.IsPublishedAsync(fileSystem, snapshot.Version, async, cancellationToken).ConfigureAwait(false))
             throw new DeltaException($"Version {snapshot.Version} is not published yet: a checkpoint waits until it is.");
 
         RemoveAction[] tombstones = LiveTombstones(snapshot, now);
@@ -204,12 +203,7 @@ public static class Checkpoints
     }
 
     /// <summary>Files in a checkpoint do not change data; they are the table as it is.</summary>
-    private static AddAction WithoutDataChange(AddAction a) => new()
-    {
-        Path = a.Path, PartitionValues = a.PartitionValues, Size = a.Size, ModificationTime = a.ModificationTime, DataChange = false,
-        Stats = a.Stats, Tags = a.Tags, DeletionVector = a.DeletionVector, BaseRowId = a.BaseRowId,
-        DefaultRowCommitVersion = a.DefaultRowCommitVersion, ClusteringProvider = a.ClusteringProvider,
-    };
+    private static AddAction WithoutDataChange(AddAction a) => a.With(dataChange: false, a.BaseRowId, a.DefaultRowCommitVersion);
 
     private static RemoveAction WithoutDataChange(RemoveAction r) => new()
     {
@@ -219,13 +213,8 @@ public static class Checkpoints
     };
 
     /// <summary>The tombstone retention: <c>interval N unit</c> as Delta writes it, 7 days when unset or unreadable.</summary>
-    internal static TimeSpan Retention(MetadataAction metadata) =>
-        metadata.Configuration.TryGetValue(TombstoneRetentionKey, out string? text) && TryParseInterval(text, out TimeSpan value)
-            ? value
-            : DefaultRetention;
+    internal static TimeSpan Retention(MetadataAction metadata) => Intervals.Of(metadata, TombstoneRetentionKey, Intervals.DefaultTombstoneRetention);
 
-    /// <summary>Reads an interval property as Spark reads it (see <see cref="Intervals"/>); false when it cannot be used.</summary>
-    internal static bool TryParseInterval(string text, out TimeSpan value) => Intervals.TryRead(text, out value);
 
     // ------------------------------------------------------------------
     // The checkpoint schema (the classic one; every action column is a nullable struct)

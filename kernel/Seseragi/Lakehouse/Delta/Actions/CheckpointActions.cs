@@ -55,16 +55,7 @@ internal static class CheckpointActions
 
     private static DeltaException Missing(string field, string action) => ActionValues.Missing(field, action);
 
-    private static IReadOnlyDictionary<string, string> NonNull(Dictionary<string, string?>? map)
-    {
-        if (map is null || map.Count == 0) return EmptyMap.Instance;
-        var result = new Dictionary<string, string>(map.Count, StringComparer.Ordinal);
-        foreach (var (key, value) in map)
-        {
-            if (value is not null) result[key] = value;
-        }
-        return result;
-    }
+    private static IReadOnlyDictionary<string, string> NonNull(Dictionary<string, string?>? map) => ActionValues.NonNull(map);
 
     // ------------------------------------------------------------------ actions
 

@@ -420,17 +420,7 @@ public static class ActionParser
         return list;
     }
 
-    private static IReadOnlyDictionary<string, string> Map(ReadOnlySpan<byte> source, JsonSlot slot)
-    {
-        Dictionary<string, string?>? map = NullableMap(source, slot);
-        if (map is null || map.Count == 0) return EmptyMap.Instance;
-        var result = new Dictionary<string, string>(map.Count, StringComparer.Ordinal);
-        foreach (var (key, value) in map)
-        {
-            if (value is not null) result[key] = value;
-        }
-        return result;
-    }
+    private static IReadOnlyDictionary<string, string> Map(ReadOnlySpan<byte> source, JsonSlot slot) => ActionValues.NonNull(NullableMap(source, slot));
 
     // An object's fields as text: strings unescaped, null as null, anything else as written.
     private static Dictionary<string, string?>? NullableMap(ReadOnlySpan<byte> source, JsonSlot slot)

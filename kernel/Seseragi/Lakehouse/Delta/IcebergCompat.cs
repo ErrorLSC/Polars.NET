@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 
@@ -62,7 +63,7 @@ public static class IcebergCompat
         ArgumentNullException.ThrowIfNull(configuration);
         foreach (var (version, key, _) in Versions)
         {
-            if (IsTrue(configuration, key)) return version;
+            if (TableFeatures.IsTrue(configuration, key)) return version;
         }
         return null;
     }
@@ -162,7 +163,7 @@ public static class IcebergCompat
             }
         }
 
-        int[] enabled = [.. Versions.Where(v => IsTrue(configuration, v.Key)).Select(v => v.Version)];
+        int[] enabled = [.. Versions.Where(v => TableFeatures.IsTrue(configuration, v.Key)).Select(v => v.Version)];
         int? before = read is null ? null : EnabledVersion(read.Metadata.Configuration);
         if (before >= 3 && !(enabled.Length > 0 && enabled.Max() >= 3))
             throw new DeltaException(
@@ -302,24 +303,14 @@ public static class IcebergCompat
 
         void Visit(StructField field, string path)
         {
-            if (field.Metadata.TryGetValue(SchemaEvolution.TypeChangesKey, out string? json))
+            List<SchemaEvolution.TypeChange> changes = SchemaEvolution.TypeChanges(field)
+                ?? throw new DeltaException($"IcebergCompatV{version} cannot check the type changes of '{path}': its {SchemaEvolution.TypeChangesKey} is not a JSON array of objects.");
+            foreach (SchemaEvolution.TypeChange change in changes)
             {
-                using JsonDocument doc = JsonDocument.Parse(json);
-                if (doc.RootElement.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (JsonElement change in doc.RootElement.EnumerateArray())
-                    {
-                        string? from = change.TryGetProperty("fromType", out JsonElement f) ? f.GetString() : null;
-                        string? to = change.TryGetProperty("toType", out JsonElement t) ? t.GetString() : null;
-                        if (from is not null && to is not null && !IcebergWidens(from, to))
-                        {
-                            string at = change.TryGetProperty("fieldPath", out JsonElement p) ? $"{path}.{p.GetString()}" : path;
-                            throw new DeltaException(
-                                $"IcebergCompatV{version} does not allow the type change of '{at}' from {from} to {to}: Iceberg only widens " +
-                                "integers, float to double, and a decimal's precision at the same scale.");
-                        }
-                    }
-                }
+                if (change is { FromType: { } from, ToType: { } to } && !IcebergWidens(from, to))
+                    throw new DeltaException(
+                        $"IcebergCompatV{version} does not allow the type change of '{(change.FieldPath is { } p ? $"{path}.{p}" : path)}' from {from} to {to}: Iceberg only widens " +
+                        "integers, float to double, and a decimal's precision at the same scale.");
             }
             if (field.Type is StructType s)
             {
@@ -384,7 +375,10 @@ public static class IcebergCompat
     private static bool HasRecordCount(AddAction add)
     {
         if (add.StatsText is { } text) return HasRecordCount(text.Span);
-        return add.Stats is { } stats && HasRecordCount(System.Text.Encoding.UTF8.GetBytes(stats));
+        if (add.Stats is not { } stats) return false;
+        // Statistics given as a string: transcoded into native scratch, not a byte array per file.
+        using var utf8 = new NativeByteBuffer(System.Text.Encoding.UTF8.GetMaxByteCount(stats.Length), pooled: true);
+        return HasRecordCount(utf8.Span[..System.Text.Encoding.UTF8.GetBytes(stats, utf8.Span)]);
     }
 
     /// <summary>Whether the statistics JSON has <c>numRecords</c> at its top level.</summary>
@@ -412,10 +406,7 @@ public static class IcebergCompat
     private static string[] Formats(string formats) =>
         [.. formats.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(f => f.ToLowerInvariant())];
 
-    private static bool DeletionVectorsOn(IReadOnlyDictionary<string, string> configuration) => IsTrue(configuration, TableFeatures.EnableDeletionVectorsKey);
-
-    private static bool IsTrue(IReadOnlyDictionary<string, string> configuration, string key) =>
-        configuration.TryGetValue(key, out string? value) && string.Equals(value, "true", StringComparison.OrdinalIgnoreCase);
+    private static bool DeletionVectorsOn(IReadOnlyDictionary<string, string> configuration) => TableFeatures.IsTrue(configuration, TableFeatures.EnableDeletionVectorsKey);
 
     private static DeltaException WrongProperty(int version, string key, string actual, string required) =>
         new($"IcebergCompatV{version} needs the table property {key} = {required}, not '{actual}'.");

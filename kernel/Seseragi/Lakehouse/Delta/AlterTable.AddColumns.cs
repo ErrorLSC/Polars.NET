@@ -63,8 +63,7 @@ public static partial class AlterTable
                 throw new DeltaException($"Cannot add column '{shown}': '{Display([.. parentSteps, new Step(StepKind.Field, taken.Name)])}' already exists.");
 
             StructField? anchor = column.After is null ? null
-                : parent.Fields.FirstOrDefault(f => f.Name == column.After)
-                  ?? parent.Fields.FirstOrDefault(f => string.Equals(f.Name, column.After, StringComparison.OrdinalIgnoreCase))
+                : FieldNamed(parent, column.After)
                   ?? throw new DeltaException(parentSteps.Count == 0
                       ? $"Cannot add '{shown}' after '{column.After}': the table has no column '{column.After}'."
                       : $"Cannot add '{shown}' after '{column.After}': {Display(parentSteps)} has no field '{column.After}'.");

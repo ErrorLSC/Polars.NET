@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Globalization;
+using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -10,9 +11,6 @@ namespace Kaminari.Seseragi.Lakehouse.Delta;
 /// </summary>
 public static class Intervals
 {
-    /// <summary>The table property giving the log retention (<see cref="LogCleanup.RetentionKey"/>).</summary>
-    private const string LogRetentionKey = LogCleanup.RetentionKey;
-
     /// <summary>The interval properties Delta defines.</summary>
     public static readonly FrozenSet<string> Keys = ((string[])
     [
@@ -20,8 +18,15 @@ public static class Intervals
         "delta.checkpointRetentionDuration", "delta.setTransactionRetentionDuration", "delta.sampleRetentionDuration",
     ]).ToFrozenSet(StringComparer.Ordinal);
 
-    private static readonly TimeSpan DefaultLogRetention = TimeSpan.FromDays(30);
-    private static readonly TimeSpan DefaultTombstoneRetention = TimeSpan.FromDays(7);
+    /// <summary>The log retention when the table does not set one (<see cref="LogCleanup.RetentionKey"/>): 30 days, as Delta's.</summary>
+    internal static readonly TimeSpan DefaultLogRetention = TimeSpan.FromDays(30);
+
+    /// <summary>The deleted-file retention when the table does not set one (<see cref="Checkpoints.TombstoneRetentionKey"/>): 1 week, as Delta's.</summary>
+    internal static readonly TimeSpan DefaultTombstoneRetention = TimeSpan.FromDays(7);
+
+    /// <summary>An interval property of a table, as Spark reads it; <paramref name="fallback"/> when unset or unreadable.</summary>
+    internal static TimeSpan Of(MetadataAction metadata, string key, TimeSpan fallback) =>
+        metadata.Configuration.TryGetValue(key, out string? text) && TryRead(text, out TimeSpan value) ? value : fallback;
 
     /// <summary>
     /// Reads an interval as Spark's <c>IntervalUtils</c> reads one: an optional <c>interval</c>, then number–unit
@@ -91,13 +96,13 @@ public static class Intervals
         ArgumentNullException.ThrowIfNull(properties);
         foreach (var (key, value) in properties)
             if (Keys.Contains(key)) Validate(key, value);
-        bool logGiven = properties.TryGetValue(LogRetentionKey, out string? log);
+        bool logGiven = properties.TryGetValue(LogCleanup.RetentionKey, out string? log);
         TimeSpan logRetention = logGiven && TryRead(log, out TimeSpan l) ? l : DefaultLogRetention;
         TimeSpan tombstoneRetention = properties.TryGetValue(Checkpoints.TombstoneRetentionKey, out string? tombstone) && TryRead(tombstone, out TimeSpan t)
             ? t : DefaultTombstoneRetention;
         if (logRetention >= tombstoneRetention) return;
         throw new DeltaException(logGiven
-            ? $"The table property {LogRetentionKey}({log}) needs to be greater than or equal to {Checkpoints.TombstoneRetentionKey}({tombstone ?? "1 week"})."
-            : $"The table property {Checkpoints.TombstoneRetentionKey}({tombstone}) needs to be less than or equal to {LogRetentionKey}(30 days).");
+            ? $"The table property {LogCleanup.RetentionKey}({log}) needs to be greater than or equal to {Checkpoints.TombstoneRetentionKey}({tombstone ?? "1 week"})."
+            : $"The table property {Checkpoints.TombstoneRetentionKey}({tombstone}) needs to be less than or equal to {LogCleanup.RetentionKey}(30 days).");
     }
 }

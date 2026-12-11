@@ -25,7 +25,6 @@ public static class LogCleanup
     /// <summary>The table property giving the log retention of <c>DROP FEATURE … TRUNCATE HISTORY</c>.</summary>
     public const string TruncateHistoryRetentionKey = "delta.dropFeatureTruncateHistory.retentionDuration";
 
-    private static readonly TimeSpan DefaultRetention = TimeSpan.FromDays(30);
     private static readonly TimeSpan DefaultTruncateHistoryRetention = TimeSpan.FromHours(24);
 
     /// <summary>Deletes the expired log files; returns their paths.</summary>
@@ -170,14 +169,8 @@ public static class LogCleanup
     }
 
     /// <summary>The log retention: <c>interval N unit</c> as Delta writes it, 30 days when unset or unreadable.</summary>
-    internal static TimeSpan Retention(MetadataAction metadata) =>
-        metadata.Configuration.TryGetValue(RetentionKey, out string? text) && Checkpoints.TryParseInterval(text, out TimeSpan value)
-            ? value
-            : DefaultRetention;
+    internal static TimeSpan Retention(MetadataAction metadata) => Intervals.Of(metadata, RetentionKey, Intervals.DefaultLogRetention);
 
     /// <summary>The retention of <c>TRUNCATE HISTORY</c>: <c>interval N unit</c>, 24 hours when unset or unreadable.</summary>
-    internal static TimeSpan TruncateHistoryRetention(MetadataAction metadata) =>
-        metadata.Configuration.TryGetValue(TruncateHistoryRetentionKey, out string? text) && Checkpoints.TryParseInterval(text, out TimeSpan value)
-            ? value
-            : DefaultTruncateHistoryRetention;
+    internal static TimeSpan TruncateHistoryRetention(MetadataAction metadata) => Intervals.Of(metadata, TruncateHistoryRetentionKey, DefaultTruncateHistoryRetention);
 }

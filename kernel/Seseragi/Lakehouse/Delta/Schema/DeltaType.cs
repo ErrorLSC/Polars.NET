@@ -1,5 +1,7 @@
 using System.Text.Json;
 
+using Kaminari.Seseragi.Lakehouse.Delta.Actions;
+
 namespace Kaminari.Seseragi.Lakehouse.Delta.Schema;
 
 /// <summary>A data type of the Delta schema.</summary>
@@ -101,6 +103,12 @@ public sealed class StructField
     /// </summary>
     public IReadOnlySet<string> JsonMetadataKeys { get; init; } = EmptySet;
 
+    /// <summary>The same field with the parts given replaced (null: kept).</summary>
+    internal StructField With(string? name = null, DeltaType? type = null, bool? nullable = null, IReadOnlyDictionary<string, string>? metadata = null) => new()
+    {
+        Name = name ?? Name, Type = type ?? Type, Nullable = nullable ?? Nullable, Metadata = metadata ?? Metadata, JsonMetadataKeys = JsonMetadataKeys,
+    };
+
     private static readonly IReadOnlySet<string> EmptySet = new HashSet<string>();
 
     /// <summary>The column id under column mapping, or null when the field has none.</summary>
@@ -133,15 +141,7 @@ public sealed class StructType : DeltaType
     public override string ToString() => $"struct<{string.Join(",", Fields.Select(f => $"{f.Name}:{f.Type}"))}>";
 
     /// <summary>The schema as the JSON of <c>metaData.schemaString</c>.</summary>
-    public string ToJson()
-    {
-        using var stream = new MemoryStream();
-        using (var json = new Utf8JsonWriter(stream, Kaminari.Seseragi.Lakehouse.Delta.Actions.ActionWriter.JsonOptions))
-        {
-            WriteType(json, this);
-        }
-        return System.Text.Encoding.UTF8.GetString(stream.ToArray());
-    }
+    public string ToJson() => JsonText.Write(json => WriteType(json, this));
 
     /// <summary>
     /// One field as the schema JSON writes it, under <paramref name="name"/> (Spark's <c>CHANGE COLUMN</c> records
@@ -151,15 +151,7 @@ public sealed class StructType : DeltaType
     /// <param name="name">The name to write.</param>
     /// <param name="typeName">Write the type as its name only (<c>struct</c>, <c>array</c>, <c>map</c> for the nested
     /// ones), as Spark's <c>commitInfo</c> records the columns of some operations.</param>
-    internal static string FieldJson(StructField field, string name, bool typeName = false)
-    {
-        using var stream = new MemoryStream();
-        using (var json = new Utf8JsonWriter(stream, Kaminari.Seseragi.Lakehouse.Delta.Actions.ActionWriter.JsonOptions))
-        {
-            WriteField(json, field, name, typeName);
-        }
-        return System.Text.Encoding.UTF8.GetString(stream.ToArray());
-    }
+    internal static string FieldJson(StructField field, string name, bool typeName = false) => JsonText.Write(json => WriteField(json, field, name, typeName));
 
     private static void WriteField(Utf8JsonWriter json, StructField field, string name, bool typeName = false)
     {
