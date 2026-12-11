@@ -242,6 +242,24 @@ public sealed class RowRanges : IReadOnlyList<(long Start, long Count)>, IEquata
     }
 
     /// <summary>
+    /// The first row of the set within <c>[<paramref name="start"/>, + <paramref name="count"/>)</c> and the row after its
+    /// last one there, renumbered from <paramref name="start"/>; <c>(0, 0)</c> when none lies there. Two binary searches:
+    /// where <see cref="Slice"/> would copy every range of the window only to tell whether it is empty or where it ends.
+    /// </summary>
+    public (long First, long End) Bounds(long start, long count)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(start);
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+        long end = start + count;
+        int first = Array.BinarySearch(_ends, start);
+        first = first < 0 ? ~first : first + 1;
+        if (first >= _starts.Length || _starts[first] >= end) return (0, 0);
+        int last = Array.BinarySearch(_starts, end);
+        last = (last < 0 ? ~last : last) - 1;
+        return (Math.Max(_starts[first], start) - start, Math.Min(_ends[last], end) - start);
+    }
+
+    /// <summary>
     /// The blocks of <paramref name="size"/> rows of <c>[<paramref name="start"/>, + <paramref name="count"/>)</c> (the
     /// last one cut at <paramref name="count"/>) that hold a row of the set, as the rows they cover renumbered from
     /// <paramref name="start"/>: the row groups a reader decodes for the rows selected. When every block holds one (rows

@@ -105,7 +105,7 @@ internal sealed class RowFilter
     /// (<see cref="Masks"/> layout, <paramref name="count"/> of them) and the filter keeps, of the selected columns, in
     /// one copy; null when none is kept.
     /// </summary>
-    public RecordBatch? Apply(RecordBatch batch, ulong[] rows, int count)
+    public RecordBatch? Apply(RecordBatch batch, ReadOnlySpan<ulong> rows, int count)
     {
         int length = batch.Length;
         if (count > 0 && Program is not null)
@@ -122,7 +122,8 @@ internal sealed class RowFilter
                 throw;
             }
             Masks.And(mask, rows);
-            (rows, count) = (mask, Masks.Count(mask));
+            rows = mask;
+            count = Masks.Count(mask);
         }
         if (count == 0)
         {
@@ -136,7 +137,7 @@ internal sealed class RowFilter
     /// The rows of <paramref name="batch"/> (disposed here) that <paramref name="rows"/> holds (<see cref="Masks"/>
     /// layout, <paramref name="count"/> of them, at least one), every column.
     /// </summary>
-    public static RecordBatch Keep(RecordBatch batch, ulong[] rows, int count) => count == batch.Length ? batch : Take(batch, rows, count, null);
+    public static RecordBatch Keep(RecordBatch batch, ReadOnlySpan<ulong> rows, int count) => count == batch.Length ? batch : Take(batch, rows, count, null);
 
 
     // The selected columns of a batch keeping all its rows: the others are freed.
@@ -150,10 +151,10 @@ internal sealed class RowFilter
         return new RecordBatch(Selected, [.. _output.Select(batch.Column)], batch.Length);
     }
 
-    private RecordBatch Take(RecordBatch batch, ulong[] mask, int kept) => Take(batch, mask, kept, this);
+    private RecordBatch Take(RecordBatch batch, ReadOnlySpan<ulong> mask, int kept) => Take(batch, mask, kept, this);
 
     // The rows a mask selects, copied out of the batch (disposed).
-    private static RecordBatch Take(RecordBatch batch, ulong[] mask, int kept, RowFilter? filter)
+    private static RecordBatch Take(RecordBatch batch, ReadOnlySpan<ulong> mask, int kept, RowFilter? filter)
     {
         try
         {

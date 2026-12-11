@@ -4,6 +4,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Network;
@@ -156,7 +157,7 @@ public sealed class OrcReader : IDisposable
     }
 
     /// <summary>Whether stripe <paramref name="index"/> holds rows to read (rows at all, some of them selected).</summary>
-    internal bool Reads(int index) => _file.StripeRows(index) > 0 && _options.Rows?.Slice(_starts[index], _file.StripeRows(index)).IsEmpty != true
+    internal bool Reads(int index) => _file.StripeRows(index) > 0 && (_options.Rows is not { } rows || rows.Bounds(_starts[index], _file.StripeRows(index)).End > 0)
         && _ruledOut?[index] != true;
 
     /// <summary>The stripes the filter's statistics ruled out (for tests).</summary>
@@ -503,8 +504,10 @@ public sealed class OrcReader : IDisposable
     private RecordBatch? Kept(RecordBatch batch, RowRanges? selected, ReadOnlySpan<OrcRun> runs, long rows)
     {
         if (selected is null) return _filter is null ? batch : _filter.Apply(batch);
-        // The rows selected, where they lie among the runs' rows.
-        ulong[] mask = new ulong[Masks.Words((int)rows)];
+        // The rows selected, where they lie among the runs' rows (the mask in native memory: a bit per row decoded).
+        using var words = new NativeArray<ulong>(Masks.Words((int)rows));
+        Span<ulong> mask = words.Span[..Masks.Words((int)rows)];
+        mask.Clear();
         int r = 0;
         long before = 0;
         foreach (var (start, count) in selected)
@@ -653,7 +656,8 @@ public sealed class OrcReader : IDisposable
     private bool Sliceable(int index)
     {
         if (_options.SliceRows <= 0 || _file.RowIndexStride <= 0 || _columns.Length == 0) return false;
-        var (from, to) = GroupsHolding(_options.Rows?.Slice(_starts[index], _file.StripeRows(index)), _file.StripeRows(index));
+        long stripeRows = _file.StripeRows(index);
+        var (from, to) = _options.Rows is { } rows ? GroupsHolding(rows.Bounds(_starts[index], stripeRows)) : (0, Groups(stripeRows));
         return to - from >= 2 * SliceGroups;
     }
 
@@ -661,9 +665,13 @@ public sealed class OrcReader : IDisposable
     private int Groups(long rows) => (int)((rows + _file.RowIndexStride - 1) / _file.RowIndexStride);
 
     /// <summary>The groups from the one holding the first row <paramref name="selected"/> (null: all) to the one after its last.</summary>
-    private (int From, int To) GroupsHolding(RowRanges? selected, long stripeRows) => selected is null or { IsEmpty: true }
-        ? (0, selected is null ? Groups(stripeRows) : 0)
-        : ((int)(selected[0].Start / _file.RowIndexStride), Groups(selected.End));
+    private (int From, int To) GroupsHolding(RowRanges? selected, long stripeRows) => selected is null
+        ? (0, Groups(stripeRows))
+        : GroupsHolding(selected.IsEmpty ? (0, 0) : (selected[0].Start, selected.End));
+
+    /// <summary>The groups from the one holding row <paramref name="bounds"/>.First to the one holding the row before its End (none when it is 0).</summary>
+    private (int From, int To) GroupsHolding((long First, long End) bounds) =>
+        bounds.End == 0 ? (0, 0) : ((int)(bounds.First / _file.RowIndexStride), Groups(bounds.End));
 
     /// <summary>
     /// The slices <paramref name="stripe"/> decodes in, side by side (null: whole): a stripe read with its groups'
@@ -724,7 +732,6 @@ public sealed class OrcReader : IDisposable
     internal RecordBatch?[] DeliverSlices(OrcStripe stripe, OrcRun[] slices, OrcDecoding decoding, DecodeThreads threads, long order, ref int sideBySide)
     {
         long first = _starts[stripe.Index];
-        RowRanges? selected = Selected(stripe);
         decoding.Begin(stripe);
         Schema schema = _batch;
         int n = _columns.Length, at = _options.RowIndexColumn is null ? 0 : 1, k = slices.Length;
@@ -802,15 +809,56 @@ public sealed class OrcReader : IDisposable
                 }
             }
             if (System.Array.Find(work, static w => w?.Failure is not null) is { } failed) ExceptionDispatchInfo.Throw(failed.Failure!);
-            for (int i = 0; i < k; i++)
+            if (_options.Rows is null && stripe.Groups is null && _filter is null)
+            {
+                for (int i = 0; i < k; i++) batches[i] = Finish(i);
+                return batches;
+            }
+            // Rows to select or filter: each slice's batch cut as its own work item, side by side (cut one after another on
+            // this thread, a stripe's selection waited for every thread: 3.5 times as slow as reading every row, a
+            // deletion vector of every tenth row on 16 threads).
+            var cuts = new Work?[k];
+            using (WorkBudget.Holding holding = threads.Work.Hold())
+            {
+                List<Work> forked = new(k);
+                try
+                {
+                    for (int i = 0; i < k; i++)
+                    {
+                        int slice = i;
+                        forked.Add(cuts[i] = threads.Decodes.Fork(() =>
+                        {
+                            threads.DecodeStarts();
+                            try
+                            {
+                                batches[slice] = Finish(slice);
+                            }
+                            finally
+                            {
+                                threads.DecodeEnds();
+                            }
+                        }, order));
+                    }
+                }
+                finally
+                {
+                    foreach (Work item in forked) threads.Decodes.Drain(item);
+                }
+            }
+            if (System.Array.Find(cuts, static w => w?.Failure is not null) is { } cut) ExceptionDispatchInfo.Throw(cut.Failure!);
+            return batches;
+
+            // Slice i's batch: the rows it decoded that are selected and kept by the filter.
+            RecordBatch? Finish(int i)
             {
                 int rows = slices[i].Rows;
                 roots[i]!.EndStructs(rows);
                 RecordBatch batch = roots[i]!.ExportBatch(schema);
-                RowRanges? chosen = selected?.Slice(slices[i].Start, rows);
-                batches[i] = Kept(batch, chosen?.RowCount == rows ? null : chosen, [new OrcRun(0, 0, rows, -1)], rows);
+                // The slice's rows selected, taken from the file's selection here (each slice's own ranges, side by side).
+                RowRanges? chosen = _options.Rows?.Slice(first + slices[i].Start, rows);
+                if (stripe.Groups?.Slice(slices[i].Start, rows) is { } groups) chosen = chosen?.Intersect(groups) ?? groups;
+                return Kept(batch, chosen?.RowCount == rows ? null : chosen, [new OrcRun(0, 0, rows, -1)], rows);
             }
-            return batches;
         }
         catch
         {

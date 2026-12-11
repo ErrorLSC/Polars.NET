@@ -54,7 +54,7 @@ partitions, the shape of a file's batches against the dataset's, field-id renami
 * **Rows of a file** (`OrcDatasetFile.Rows`, a deletion vector's complement): stripes holding none of them are not read,
   row groups holding none are neither read nor decoded (the groups holding them decoded as runs from their positions,
   when the file has a row index and they are not the stripe's first groups on); the rows outside them are left out of
-  the batches.
+  the batches, a stripe in slices cutting each slice's rows as its own work item, side by side.
 * **Filters.** Conjuncts over partition columns decide which files are read (the others are not opened); the rest rule
   out stripes by their statistics and row groups by their row index and Bloom filters, filtering or not; with
   `FilterRows` they filter each file's rows as it decodes them, partition columns replaced by the file's values and

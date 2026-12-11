@@ -90,7 +90,7 @@ public class RowRangesTests
     }
 
     [Fact]
-    public void SliceAndTake_MatchTheModel()
+    public void SliceBoundsAndTake_MatchTheModel()
     {
         var random = new Random(7);
         for (int n = 0; n < 3000; n++)
@@ -101,6 +101,8 @@ public class RowRangesTests
             RowRanges slice = a.Slice(start, count);
             AssertCanonical(slice);
             Assert.Equal(ma.Skip(start).Take(count).Concat(Enumerable.Repeat(false, Universe - count)), Model(slice));
+            // Its bounds without the copy.
+            Assert.Equal(slice.IsEmpty ? (0L, 0L) : (slice[0].Start, slice.End), a.Bounds(start, count));
             int take = random.Next(Universe);
             RowRanges first = a.Take(take);
             AssertCanonical(first);

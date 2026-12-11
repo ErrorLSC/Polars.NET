@@ -280,7 +280,18 @@ internal static unsafe class ArrowFilter
             long begin = long.CreateTruncating(offsets[start]);
             int size = int.CreateChecked(long.CreateTruncating(offsets[start + n]) - begin);
             bytes.Slice(checked((int)begin), size).CopyTo(new Span<byte>(targetBytes + at, size));
-            for (int i = 1; i <= n; i++) targetOffsets[o++] = TOffset.CreateTruncating(at + long.CreateTruncating(offsets[start + i]) - begin);
+            // The run's end offsets moved by where its bytes land (wrapping as the offsets' type does), a vector at a time.
+            ReadOnlySpan<TOffset> ends = offsets.Slice(start + 1, n);
+            var moved = new Span<TOffset>(targetOffsets + o, n);
+            TOffset shift = TOffset.CreateTruncating(at - begin);
+            int i = 0;
+            if (Vector.IsHardwareAccelerated && n >= Vector<TOffset>.Count)
+            {
+                var by = new Vector<TOffset>(shift);
+                for (; i <= n - Vector<TOffset>.Count; i += Vector<TOffset>.Count) (new Vector<TOffset>(ends[i..]) + by).CopyTo(moved[i..]);
+            }
+            for (; i < n; i++) moved[i] = ends[i] + shift;
+            o += n;
             at += size;
         }
         return export.NewArray(count, nulls, [validity, (nint)targetOffsets, (nint)targetBytes], []);

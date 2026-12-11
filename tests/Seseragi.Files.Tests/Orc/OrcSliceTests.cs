@@ -97,7 +97,7 @@ public sealed class OrcSliceTests(ITestOutputHelper output)
     }
 
     /// <summary>Ids in order, a number from 0 to 999 at random, a word of a dictionary, a double: 60 groups of 1000 rows, zstd.</summary>
-    private static byte[] Table(int rows = 60_000, int stride = 1000)
+    private static byte[] Table(int rows = 60_000, int stride = 1000, long stripeBytes = 64L << 20)
     {
         var random = new Random(3);
         using RecordBatch data = Batch(
@@ -105,7 +105,7 @@ public sealed class OrcSliceTests(ITestOutputHelper output)
             ("k", Fixed(Int32Type.Default, [.. Enumerable.Range(0, rows).Select(_ => (int?)random.Next(1000))]), false),
             ("s", Strings([.. Enumerable.Range(0, rows).Select(i => i % 11 == 4 ? null : "word-of-the-dictionary-" + random.Next(500))]), true),
             ("x", Fixed(DoubleType.Default, [.. Enumerable.Range(0, rows).Select(i => (double?)(i * 0.5))]), false));
-        return OrcWriterTests.Write($"slices_table_{rows}_{stride}", new OrcWriteOptions { Compression = OrcCompression.Zstd, RowIndexStride = stride }, data).Bytes;
+        return OrcWriterTests.Write($"slices_table_{rows}_{stride}_{stripeBytes}", new OrcWriteOptions { Compression = OrcCompression.Zstd, RowIndexStride = stride, StripeBytes = stripeBytes }, data).Bytes;
     }
 
     private static ScalarExpr AtLeast(string column, long value) =>
@@ -182,6 +182,32 @@ public sealed class OrcSliceTests(ITestOutputHelper output)
         Assert.Equal(3000 + 17_000 + 10 - 4, kept.Rows.Count);
         Assert.Equal((1, 6L), Same(selected, options with { Filter = k, FilterRows = true }, slice).Sliced);
         Assert.Equal((1, 12L), Same(selected, options with { SeekRowGroups = false }, slice).Sliced);
+    }
+
+    [Fact]
+    public void Each_slice_cuts_its_own_rows_selected_in_every_stripe_and_the_groups_ruled_out_between()
+    {
+        var options = new OrcReadOptions { RowIndexColumn = "_row", MaxDegreeOfParallelism = 4 };
+        const int slice = 5000;
+        // A file of several stripes, rows selected in all of them (a deletion vector's): each slice's rows taken from the
+        // file's numbers (its stripe's first row on).
+        byte[] stripes = Table(120_000, stripeBytes: 128 << 10);
+        using (OrcFile file = OrcFile.Open(stripes))
+            Assert.True(Enumerable.Range(0, file.StripeCount).Count(i => file.StripeRows(i) >= 4000) >= 3,
+                $"stripes of {string.Join(", ", Enumerable.Range(0, file.StripeCount).Select(file.StripeRows))} rows");
+        RowRanges deleted = RowRanges.FromIndices([.. Enumerable.Range(0, 120_000).Where(static r => r % 7 == 2).Select(static r => (long)r)]).Complement(120_000);
+        using OrcDataset selected = Open(null, (new OrcDatasetFile("d/s.orc", Rows: deleted), stripes));
+        Read read = Same(selected, options, 2000); // two groups a slice
+        Assert.True(read.Sliced.Stripes >= 3, $"{read.Sliced} sliced");
+        Assert.Equal(deleted.RowCount, read.Rows.Count);
+        // Groups ruled out apart (12 to 19, 40 to 44 left), rows not filtered, not seeking them: the slices from the first
+        // group left to the last, each cutting the groups ruled out between.
+        using OrcDataset one = Open(Table());
+        ScalarExpr apart = ScalarExpr.NewBinary(BinaryOp.Or, ScalarExpr.NewBinary(BinaryOp.And, AtLeast("id", 12_345), Below("id", 20_000)),
+            ScalarExpr.NewBinary(BinaryOp.And, AtLeast("id", 40_000), Below("id", 45_000)));
+        Read cut = Same(one, options with { Filter = apart, FilterRows = false, SeekRowGroups = false }, slice);
+        Assert.Equal((1, 7L), cut.Sliced);
+        Assert.Equal(8000 + 5000, cut.Rows.Count);
     }
 
     /// <summary>The address of the first data buffer of a column of views.</summary>
