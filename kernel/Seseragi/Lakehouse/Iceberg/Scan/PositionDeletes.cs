@@ -73,7 +73,7 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
         }
         finally
         {
-            Close(source);
+            DatasetFiles.Close(source); // never waits for the pool: an asynchronous-only source's disposal is started
         }
         lock (_files) _files[file.FilePath] = byFile;
         return byFile;
@@ -147,7 +147,7 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
         }
         finally
         {
-            Close(source);
+            DatasetFiles.Close(source); // never waits for the pool: an asynchronous-only source's disposal is started
         }
     }
 
@@ -196,10 +196,4 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
 
     /// <summary>Opens a delete file at its size from the manifest.</summary>
     private IRandomAccess Open(ContentFile file) => DualMode.Sync(_store.OpenAsync(new StoredFile(resolve(file.FilePath), file.FileSizeInBytes)));
-
-    private static void Close(IRandomAccess? source)
-    {
-        if (source is IAsyncDisposable asyncDisposable) asyncDisposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
-        else (source as IDisposable)?.Dispose();
-    }
 }

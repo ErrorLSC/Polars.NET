@@ -258,6 +258,45 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         Assert.Equal(store.Opened, store.Closed);
     }
 
+    /// <summary>
+    /// Iceberg's position deletes read blocking from a store whose sources close only asynchronously, and need the pool
+    /// to, finish with no worker of the pool to spare: the delete file's source is let go without waiting for its
+    /// disposal, which ends once the pool is free again.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(AllPlaces))]
+    public void Position_deletes_read_from_sources_closed_asynchronously_finish_with_no_worker_to_spare(string place)
+    {
+        Directory.CreateDirectory(_dir);
+        string deletes = At("deletes.parquet");
+        var path = new StringArray.Builder().AppendRange(["data.parquet", "data.parquet", "other.parquet"]).Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+        var pos = new Int64Array.Builder().AppendRange([2L, 7L, 1L]).Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance);
+        var schema = new Schema([new Apache.Arrow.Field("file_path", path.Data.DataType, false), new Apache.Arrow.Field("pos", pos.Data.DataType, false)], null);
+        using (var batch = new RecordBatch(schema, [path, pos], 3))
+        using (var writer = ParquetWriter.Create(File.Create(deletes), schema))
+        {
+            writer.Write(batch);
+            writer.Complete();
+        }
+        Kaminari.Seseragi.Lakehouse.Iceberg.Manifests.ContentFile Entry(string at, Kaminari.Seseragi.Lakehouse.Iceberg.Manifests.FileContent content, long rows, long size) => new()
+        {
+            Status = Kaminari.Seseragi.Lakehouse.Iceberg.Manifests.EntryStatus.Added, DataSequenceNumber = 1, FileSequenceNumber = 1, Content = content,
+            FilePath = at, FileFormat = "PARQUET", SpecId = 0, Partition = [], RecordCount = rows, FileSizeInBytes = size,
+        };
+        var task = new Kaminari.Seseragi.Lakehouse.Iceberg.Scan.ScanTask(
+            Entry("data.parquet", Kaminari.Seseragi.Lakehouse.Iceberg.Manifests.FileContent.Data, 10, 100),
+            [Entry(deletes, Kaminari.Seseragi.Lakehouse.Iceberg.Manifests.FileContent.PositionDeletes, 3, new FileInfo(deletes).Length)], null, []);
+        var store = new ClosedAsynchronously(new Kaminari.Seseragi.Files.IO.LocalFileStore());
+        long kept = 0;
+        TimeSpan took = Measure(() => kept = new Kaminari.Seseragi.Lakehouse.Iceberg.Scan.PositionDeletes(store, static p => p).Kept(task)!.RowCount, place, spare: 0);
+        output.WriteLine($"position deletes, source closed asynchronously, {place}: {took.TotalMilliseconds:F0} ms");
+        Assert.True(took < Limit, $"position deletes {place} waited for a thread-pool worker ({took.TotalSeconds:F1} s): a source's disposal was waited for.");
+        Assert.Equal(8, kept);
+        Assert.Equal(1, store.Opened);
+        for (var waited = Stopwatch.StartNew(); store.Closed < store.Opened && waited.Elapsed < TimeSpan.FromSeconds(10);) Thread.Sleep(10);
+        Assert.Equal(1, store.Closed);
+    }
+
     /// <summary>A dataset of the format written under d (4 partitions), its glob.</summary>
     private string DatasetOf(string format)
     {
