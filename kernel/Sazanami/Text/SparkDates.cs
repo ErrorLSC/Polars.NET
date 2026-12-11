@@ -18,12 +18,15 @@ namespace Kaminari.Sazanami.Text;
 /// <c>±h[h]</c>, <c>±hh[:]mm</c>, <c>±hh[:]mm[:]ss</c> (also <c>±h:mm</c> and <c>±hh:m</c>), <c>UTC</c>, <c>GMT</c> or
 /// <c>UT</c> with or without such an offset, Java's short ids (<c>PST</c>, <c>EST</c>, ...) or a region
 /// (<c>Asia/Tokyo</c>).</item>
-/// <item>Without a zone a timestamp is read as UTC (the session time zone these readers assume).</item>
+/// <item>Without a zone a timestamp is read in the session time zone (UTC unless one is given), as Spark reads it
+/// in <c>spark.sql.session.timeZone</c>.</item>
 /// <item>Impossible dates and times (February 30, 24:00, second 60) do not parse.</item>
 /// </list>
 /// Two differences from Spark, both refusals: a time without a date (Spark takes today's date, which no reader can
-/// reproduce), and a region zone before <see cref="FirstRegionYear"/> (.NET rounds the historical offsets that have
-/// seconds, such as local mean time, to the minute; a value off by seconds could rule out a file that holds it).
+/// reproduce), and a region zone (the text's own or the session's) before <see cref="FirstRegionYear"/> (.NET drops
+/// the seconds of historical offsets, such as local mean time; a value off by seconds could rule out a file that holds
+/// it). A reader that must take every value (a scan) asks for those offsets as .NET has them: less than a minute off,
+/// but for a wall time in the last seconds of an overlap, which the cut offset no longer gives back.
 /// </summary>
 internal static class SparkDates
 {
@@ -98,13 +101,36 @@ internal static class SparkDates
     }
 
     /// <summary>An instant in microseconds since the epoch (Spark's <c>stringToTimestamp</c>, the session time zone UTC).</summary>
-    public static bool TryParseTimestamp(ReadOnlySpan<char> text, out long micros)
+    public static bool TryParseTimestamp(ReadOnlySpan<char> text, out long micros) =>
+        TryParseTimestamp(text, TimeZoneInfo.Utc, historicOffsets: false, out micros);
+
+    /// <summary>
+    /// An instant in microseconds since the epoch (Spark's <c>stringToTimestamp</c>): text without a zone is a wall
+    /// time in <paramref name="sessionZone"/>, text with one is read in its own.
+    /// </summary>
+    /// <param name="text">The text.</param>
+    /// <param name="sessionZone">The session time zone (Spark's <c>spark.sql.session.timeZone</c>).</param>
+    /// <param name="historicOffsets">
+    /// Read a region zone also before <see cref="FirstRegionYear"/>, with .NET's offsets (cut to the minute where Java's
+    /// have seconds); false refuses those values.
+    /// </param>
+    /// <param name="micros">The instant.</param>
+    public static bool TryParseTimestamp(ReadOnlySpan<char> text, TimeZoneInfo sessionZone, bool historicOffsets, out long micros)
     {
         micros = 0;
         if (!TryParts(text, out Parts parts) || parts.JustTime) return false;
         if (!TryDays(parts.Year, parts.Month, parts.Day, out long days)) return false;
-        long offsetSeconds = 0;
-        if (parts.ZoneLength > 0 && !TryOffsetAt(text.Slice(parts.ZoneStart, parts.ZoneLength), parts, out offsetSeconds)) return false;
+        long offsetSeconds;
+        if (parts.ZoneLength == 0)
+        {
+            if (!TryOffsetIn(sessionZone, parts, historicOffsets, out offsetSeconds)) return false;
+        }
+        else
+        {
+            if (!TryZone(text.Slice(parts.ZoneStart, parts.ZoneLength), out int fixedSeconds, out TimeZoneInfo? region)) return false;
+            offsetSeconds = fixedSeconds;
+            if (region is not null && !TryOffsetIn(region, parts, historicOffsets, out offsetSeconds)) return false;
+        }
         return TryMicros(days * SecondsPerDay + parts.SecondOfDay - offsetSeconds, parts.Fraction, out micros);
     }
 
@@ -158,6 +184,31 @@ internal static class SparkDates
             }
             at += IsoTemporal.FormatDigits(fraction, digits, text[at..]);
         }
+        return Encoding.ASCII.GetString(text[..at]);
+    }
+
+    /// <summary>
+    /// A timestamp (microseconds, UTC) as Delta writes a partition value (<c>write.utcTimestampPartitionValues</c>,
+    /// delta-spark 3.3 on): <c>yyyy-MM-ddTHH:mm:ss.ffffffZ</c>, all six fraction digits (a sign before a year past
+    /// 9999 or before 1, as <see cref="FormatDate"/>).
+    /// </summary>
+    [SkipLocalsInit] // written before it is read
+    public static string FormatUtcPartition(long micros)
+    {
+        long seconds = Math.DivRem(micros, MicrosPerSecond, out long fraction);
+        if (fraction < 0)
+        {
+            seconds--;
+            fraction += MicrosPerSecond;
+        }
+        long days = IsoTemporal.FloorDays(seconds, out int secondOfDay);
+        Span<byte> text = stackalloc byte[48];
+        int at = IsoTemporal.FormatDate(days, text);
+        text[at++] = (byte)'T';
+        at += IsoTemporal.FormatClock(secondOfDay, text[at..]);
+        text[at++] = (byte)'.';
+        at += IsoTemporal.FormatDigits(fraction, 6, text[at..]);
+        text[at++] = (byte)'Z';
         return Encoding.ASCII.GetString(text[..at]);
     }
 
@@ -319,30 +370,35 @@ internal static class SparkDates
         return true;
     }
 
-    /// <summary>The zone's offset at the wall time of <paramref name="parts"/>, in seconds east of UTC.</summary>
-    private static bool TryOffsetAt(ReadOnlySpan<char> zone, in Parts parts, out long seconds)
+    /// <summary>
+    /// The offset of <paramref name="zone"/> at the wall time of <paramref name="parts"/>, in seconds east of UTC; false
+    /// for a region zone outside the years read in (see <see cref="TryParseTimestamp(ReadOnlySpan{char}, TimeZoneInfo, bool, out long)"/>).
+    /// </summary>
+    private static bool TryOffsetIn(TimeZoneInfo zone, in Parts parts, bool historicOffsets, out long seconds)
     {
         seconds = 0;
-        if (!TryZone(zone, out int fixedSeconds, out TimeZoneInfo? region)) return false;
-        if (region is null)
+        // A zone without rules (UTC, Etc/GMT+5) has one offset in every year, in .NET as in Java.
+        if (ReferenceEquals(zone, TimeZoneInfo.Utc) || !zone.SupportsDaylightSavingTime && zone.GetAdjustmentRules().Length == 0)
         {
-            seconds = fixedSeconds;
+            seconds = (long)zone.BaseUtcOffset.TotalSeconds;
             return true;
         }
-        if (parts.Year is < FirstRegionYear or > 9998) return false; // (two days either side stay within DateTime)
-        DateTime wall = new DateTime((int)parts.Year, parts.Month, parts.Day, 0, 0, 0, DateTimeKind.Unspecified)
+        if (parts.Year is < 1 or > 9999 || !historicOffsets && parts.Year < FirstRegionYear) return false;
+        DateTime wall = new DateTime((int)parts.Year, parts.Month, parts.Day, 0, 0, 0, DateTimeKind.Utc)
             .AddTicks(parts.SecondOfDay * TimeSpan.TicksPerSecond + parts.Fraction * 10);
         // Java's ZonedDateTime.ofLocal: of the offsets in force two days either side, those that give the wall time back.
         // Both (the clocks went back): the earlier one. Neither (the clocks skipped it): the wall time moves on by the
         // gap, which is reading it with the earlier one. (.NET's IsInvalidTime misses changes of the base offset, such
-        // as the day Samoa skipped.)
-        DateTime asUtc = DateTime.SpecifyKind(wall, DateTimeKind.Utc);
-        TimeSpan before = region.GetUtcOffset(asUtc.AddDays(-2)), after = region.GetUtcOffset(asUtc.AddDays(2));
-        TimeSpan offset = before == after || Gives(region, asUtc, before) || !Gives(region, asUtc, after) ? before : after;
+        // as the day Samoa skipped.) The wall time is held as if UTC; shifts stop at DateTime's ends (years 1 and 9999).
+        TimeSpan before = zone.GetUtcOffset(Shift(wall, TimeSpan.FromDays(-2))), after = zone.GetUtcOffset(Shift(wall, TimeSpan.FromDays(2)));
+        TimeSpan offset = before == after || Gives(zone, wall, before) || !Gives(zone, wall, after) ? before : after;
         seconds = (long)offset.TotalSeconds;
         return true;
 
-        static bool Gives(TimeZoneInfo region, DateTime wallAsUtc, TimeSpan offset) => region.GetUtcOffset(wallAsUtc - offset) == offset;
+        static bool Gives(TimeZoneInfo zone, DateTime wallAsUtc, TimeSpan offset) => zone.GetUtcOffset(Shift(wallAsUtc, -offset)) == offset;
+
+        static DateTime Shift(DateTime t, TimeSpan by) =>
+            new(Math.Clamp(t.Ticks + by.Ticks, DateTime.MinValue.Ticks, DateTime.MaxValue.Ticks), DateTimeKind.Utc);
     }
 
     /// <summary>

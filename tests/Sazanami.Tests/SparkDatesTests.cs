@@ -125,5 +125,112 @@ public partial class SparkDatesTests
         Assert.Equal(micros, read);
     }
 
+    // ------------------------------------------------------------------ session time zones
+
+    /// <summary>
+    /// The oracle's casts under other session time zones (spark_dates_zones.jsonl): region zones, so Linux only (see
+    /// <see cref="Oracle"/>).
+    /// </summary>
+    private static IEnumerable<(TimeZoneInfo Zone, string Text, long? Timestamp)> ZoneOracle()
+    {
+        foreach (string line in File.ReadLines(Path.Combine(AppContext.BaseDirectory, "TestData", "spark_dates", "spark_dates_zones.jsonl")))
+        {
+            using JsonDocument row = JsonDocument.Parse(line);
+            JsonElement r = row.RootElement;
+            yield return (TimeZoneInfo.FindSystemTimeZoneById(r.GetProperty("zone").GetString()!), r.GetProperty("s").GetString()!,
+                r.GetProperty("ts") is { ValueKind: JsonValueKind.Number } v ? v.GetInt64() : null);
+        }
+    }
+
+    /// <summary>Whether text has a fixed zone of its own (Z, an offset, UTC/GMT or one of their short ids): the session zone plays no part.</summary>
+    private static bool FixedZone(string text) => text.EndsWith('Z') || text.Contains('+') || text.EndsWith("UTC") || text.Contains("GMT");
+
+    [Fact]
+    public void Timestamps_without_a_zone_are_read_in_the_session_zone_as_Spark_reads_them()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        List<string> wrong = [];
+        int onPurpose = 0;
+        foreach (var (zone, text, timestamp) in ZoneOracle())
+        {
+            long? ours = SparkDates.TryParseTimestamp(text, zone, historicOffsets: false, out long micros) ? micros : null;
+            if (ours == timestamp) continue;
+            if (ours is null && !FixedZone(text) && Year().Match(text) is { Success: true } y && long.Parse(y.Groups[1].Value) < SparkDates.FirstRegionYear)
+            {
+                onPurpose++;
+                continue;
+            }
+            wrong.Add($"{zone.Id} {Quote(text)}: Spark {timestamp?.ToString() ?? "null"}, ours {ours?.ToString() ?? "null"}");
+        }
+        Assert.True(wrong.Count == 0, string.Join('\n', wrong.Take(30)));
+        Assert.InRange(onPurpose, 1, 100);
+    }
+
+    [Fact]
+    public void Historic_offsets_are_read_to_the_minute()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        List<string> wrong = [];
+        int rounded = 0;
+        foreach (var (zone, text, timestamp) in ZoneOracle())
+        {
+            long? ours = SparkDates.TryParseTimestamp(text, zone, historicOffsets: true, out long micros) ? micros : null;
+            if (ours == timestamp) continue;
+            // .NET drops the seconds of an offset (local mean time): less than a minute off, but for a wall time in the
+            // last seconds of an overlap, which that offset no longer gives back.
+            if (ours is long o && timestamp is long t && (Math.Abs(o - t) < 60_000_000 || AtChange(zone, t)))
+            {
+                rounded++;
+                continue;
+            }
+            wrong.Add($"{zone.Id} {Quote(text)}: Spark {timestamp?.ToString() ?? "null"}, ours {ours?.ToString() ?? "null"}");
+        }
+        Assert.True(wrong.Count == 0, string.Join('\n', wrong.Take(30)));
+        Assert.InRange(rounded, 1, 100);
+    }
+
+    /// <summary>Whether the zone's offset changes within the minute after an instant.</summary>
+    private static bool AtChange(TimeZoneInfo zone, long micros)
+    {
+        DateTime instant = DateTime.UnixEpoch.AddTicks(micros * 10);
+        return zone.GetUtcOffset(instant) != zone.GetUtcOffset(instant.AddMinutes(1));
+    }
+
+    [Fact]
+    public void A_zone_without_rules_is_read_in_every_year()
+    {
+        // Etc/UTC is a region by name but has one offset: zone-less text of any year reads as under UTC.
+        TimeZoneInfo etc = TimeZoneInfo.FindSystemTimeZoneById("Etc/UTC");
+        List<string> wrong = [];
+        foreach (var (text, _, timestamp, _) in Oracle())
+        {
+            if (RegionZone().IsMatch(text)) continue;
+            long? ours = SparkDates.TryParseTimestamp(text, etc, historicOffsets: false, out long micros) ? micros : null;
+            if (ours != timestamp && !TimeOnly().IsMatch(text)) wrong.Add($"{Quote(text)}: Spark {timestamp?.ToString() ?? "null"}, ours {ours?.ToString() ?? "null"}");
+        }
+        Assert.True(wrong.Count == 0, string.Join('\n', wrong.Take(30)));
+    }
+
+    [Theory]
+    [InlineData(0L, "1970-01-01T00:00:00.000000Z")]
+    [InlineData(1_704_067_200_123_456L, "2024-01-01T00:00:00.123456Z")]
+    [InlineData(-1L, "1969-12-31T23:59:59.999999Z")]
+    [InlineData(-62_135_596_800_000_000L, "0001-01-01T00:00:00.000000Z")]
+    [InlineData(253_402_300_800_000_000L, "+10000-01-01T00:00:00.000000Z")]
+    [InlineData(-62_167_219_200_000_000L, "0000-01-01T00:00:00.000000Z")]
+    public void Partition_instants_are_written_as_Delta_writes_them(long micros, string text) =>
+        Assert.Equal(text, SparkDates.FormatUtcPartition(micros));
+
+    [Fact]
+    public void Partition_instants_read_back()
+    {
+        foreach (var (text, _, timestamp, _) in Oracle())
+        {
+            if (timestamp is not long micros) continue;
+            Assert.True(SparkDates.TryParseTimestamp(SparkDates.FormatUtcPartition(micros), out long back), text);
+            Assert.Equal(micros, back);
+        }
+    }
+
     private static string Quote(string s) => "\"" + s.Replace("\t", "\\t").Replace("\n", "\\n") + "\"";
 }

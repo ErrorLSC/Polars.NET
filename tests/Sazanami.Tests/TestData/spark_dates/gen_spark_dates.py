@@ -5,6 +5,8 @@ Run with the local Spark venv (JDK 21):
 Each line: {"s": text, "date": days or null, "ts": micros (session time zone UTC) or null, "ntz": micros or null,
 "date_text", "ts_text", "ntz_text": the same values cast back to text}, from CAST(s AS DATE), CAST(s AS TIMESTAMP) and
 CAST(s AS TIMESTAMP_NTZ), non-ANSI (null when Spark cannot read it).
+spark_dates_zones.jsonl: {"zone": session time zone, "s": text, "ts": micros or null}, CAST(s AS TIMESTAMP) under
+other session time zones (text without a zone is a wall time there: gaps and overlaps of daylight saving time).
 """
 import itertools, json
 from pyspark.sql import SparkSession
@@ -67,4 +69,29 @@ with open("spark_dates.jsonl", "w", encoding="utf-8") as f:
         r = rows[i]
         f.write(json.dumps({"s": s, "date": r.d, "ts": r.ts, "ntz": r.ntz, "date_text": r.dt, "ts_text": r.tst, "ntz_text": r.ntzt},
                            ensure_ascii=False) + "\n")
-print(spark.version, len(corpus))
+
+# The same casts under other session time zones.
+zoned = set()
+for y in [1, 1900, 1950, 1972, 1973, 1990, 2024, 9999]:
+    for t in ["01-01 00:00:00", "06-15 12:34:56.123456", "12-31 23:59:59.999999"]:
+        zoned.update([f"{y:04d}-{t}", f"{y:04d}-{t}Z", f"{y:04d}-{t}+05:30", f"{y:04d}-{t} Asia/Tokyo"])
+zoned.update(["2024-06-15", "2024-06-15T12", "2024-06-15 12:34", "2024-06-15T12:34:56", "1970-01-01 00:00:00",
+              "2024-06-15 12:34:56 UTC", "2024-06-15 12:34:56 GMT+8", "2024-06-15 12:34:56 PST", "0001-01-01 00:00:00 UTC",
+              # America/New_York: the clocks skip 02:00-03:00 on 2024-03-10 and repeat 01:00-02:00 on 2024-11-03
+              "2024-03-10 01:59:59", "2024-03-10 02:00:00", "2024-03-10 02:30:00", "2024-03-10 03:00:00",
+              "2024-11-03 00:59:59", "2024-11-03 01:00:00", "2024-11-03 01:30:00", "2024-11-03 02:00:00",
+              # Asia/Shanghai kept daylight saving time 1986-1991: 1986-05-04 02:00 skipped, 1986-09-14 01:00-02:00 twice
+              "1986-05-04 01:59:59", "1986-05-04 02:30:00", "1986-05-04 03:00:00", "1986-09-14 00:59:59",
+              "1986-09-14 01:30:00", "1986-09-14 02:00:00", "1991-04-14 02:30:00", "1991-09-15 01:30:00",
+              # Shanghai's earlier rules (1940s) and local mean time (before 1901)
+              "1945-06-01 12:00:00", "1900-01-01 00:00:00", "1901-01-01 00:00:00"])
+zoned_corpus = sorted(zoned)
+spark.createDataFrame([(i, s) for i, s in enumerate(zoned_corpus)],
+                      StructType([StructField("i", IntegerType()), StructField("s", StringType())])).createOrReplaceTempView("z")
+with open("spark_dates_zones.jsonl", "w", encoding="utf-8") as f:
+    for zone in ["Asia/Shanghai", "America/New_York"]:
+        spark.conf.set("spark.sql.session.timeZone", zone)
+        zrows = {r.i: r.ts for r in spark.sql("SELECT i, unix_micros(CAST(s AS TIMESTAMP)) AS ts FROM z").collect()}
+        for i, s in enumerate(zoned_corpus):
+            f.write(json.dumps({"zone": zone, "s": s, "ts": zrows[i]}, ensure_ascii=False) + "\n")
+print(spark.version, len(corpus), len(zoned_corpus))
