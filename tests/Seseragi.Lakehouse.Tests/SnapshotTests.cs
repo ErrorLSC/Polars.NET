@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 
@@ -244,5 +245,26 @@ public class SnapshotTests
             Lines.Metadata(configuration: "\"delta.columnMapping.mode\":\"name\""));
 
         Assert.Contains("no physical name", Assert.Throws<DeltaException>(() => Snapshot.Load(fs)).Message);
+    }
+
+    [Fact]
+    public void Refusals_name_the_commit_file_and_line_and_the_versions_left()
+    {
+        var fs = new MemoryFileSystem()
+            .Put("_delta_log/00000000000000000000.json", string.Join("\n", Lines.Protocol, Lines.Metadata(), Lines.Add("a.parquet")))
+            .Put("_delta_log/00000000000000000001.json", string.Join("\n", Lines.Add("b.parquet"), "{\"add\":{\"path\":"));
+        Assert.StartsWith("_delta_log/00000000000000000001.json: Line 2: A log line is not valid JSON",
+            Assert.Throws<DeltaException>(() => Snapshot.Load(fs)).Message);
+
+        var cleaned = new MemoryFileSystem()
+            .Put("_delta_log/00000000000000000000.json", string.Join("\n", Lines.Protocol, Lines.Metadata(), Lines.Add("a.parquet")))
+            .Put("_delta_log/00000000000000000001.json", Lines.Add("b.parquet"))
+            .Put("_delta_log/00000000000000000002.json", Lines.Add("c.parquet"));
+        Checkpoints.Write(cleaned, Snapshot.Load(cleaned, 1));
+        cleaned.Delete("_delta_log/00000000000000000000.json");
+        string refusal = Assert.Throws<DeltaException>(() => Snapshot.Load(cleaned, 0)).Message;
+        Assert.Contains("Version 0 cannot be read: the log starts at version 1", refusal);
+        Assert.Contains("Versions from 1 on can be read.", refusal);
+        Assert.Equal(2, Snapshot.Load(cleaned, 1).Files.Count);
     }
 }

@@ -11,8 +11,9 @@ using Kaminari.Sazanami.Concurrency;
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
 /// <summary>
-/// Writes classic single-file checkpoints: the whole state of a table at one version in one Parquet file, so a
-/// reader does not replay every commit, plus the <c>_last_checkpoint</c> hint.
+/// Writes checkpoints: the whole state of a table at one version, so a reader does not replay every commit. A classic
+/// checkpoint is one Parquet file; under the v2 checkpoint policy it is a V2 checkpoint (JSON). Plus the
+/// <c>_last_checkpoint</c> hint, when a checkpoint is due, and the tombstone retention.
 /// </summary>
 public static class Checkpoints
 {
@@ -223,7 +224,6 @@ public static class Checkpoints
             ? value
             : DefaultRetention;
 
-    /// <summary>Reads a duration property such as <c>interval 7 days</c>.</summary>
     /// <summary>Reads an interval property as Spark reads it (see <see cref="Intervals"/>); false when it cannot be used.</summary>
     internal static bool TryParseInterval(string text, out TimeSpan value) => Intervals.TryRead(text, out value);
 
@@ -242,7 +242,6 @@ public static class Checkpoints
     private static ParquetStruct DeletionVectorNode() => Struct("deletionVector",
         Str("storageType"), Str("pathOrInlineDv"), I32("offset"), I32("sizeInBytes"), I64("cardinality"), I64("maxRowIndex"));
 
-    /// <summary>The checkpoint schema; the <c>add</c> columns in Spark's order, statistics as the table asks.</summary>
     /// <summary>
     /// How checkpoint files are written, as Spark writes them: Snappy, statistics and page indexes, row groups of up to
     /// 128 MiB of pages whatever the rows, no stored Arrow schema; the same actions always give the same bytes (a
@@ -250,6 +249,7 @@ public static class Checkpoints
     /// </summary>
     private static readonly ParquetWriteOptions FileOptions = new() { RowGroupRows = int.MaxValue, StoreArrowSchema = false, LeaveOpen = true };
 
+    /// <summary>The checkpoint schema; the <c>add</c> columns in Spark's order, statistics as the table asks.</summary>
     private static IReadOnlyList<ParquetNode> Schema(bool json, CheckpointStatistics? typed) =>
     [
         Struct("txn", Str("appId"), I64("version"), I64("lastUpdated")),

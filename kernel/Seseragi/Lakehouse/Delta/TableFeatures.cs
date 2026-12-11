@@ -164,7 +164,7 @@ public static class TableFeatures
     /// Throws when writing to the table needs something this kernel does not do: an unknown writer feature, or a
     /// supported one the table actually uses in a way the kernel cannot enforce. CHECK constraints, column invariants
     /// and generated columns are enforced on the rows a write adds (Core binds their expressions). Identity columns are checked here to be
-    /// well-formed; generating their values is up to the writer (see <see cref="IdentityColumns"/>).
+    /// well-formed; generating their values is up to the writer (see <see cref="Delta.IdentityColumns"/>).
     /// </summary>
     /// <exception cref="DeltaProtocolException">The table cannot be written by this kernel.</exception>
     public static void EnsureWritable(ProtocolAction protocol, MetadataAction metadata)

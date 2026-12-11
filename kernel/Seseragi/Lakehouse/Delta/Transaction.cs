@@ -100,7 +100,8 @@ public sealed class Transaction
     {
         Transaction transaction = Create(fileSystem, protocol, metadata, operation);
         if (!CatalogManaged.IsCatalogManaged(protocol))
-            throw new DeltaProtocolException($"The protocol of a catalog-managed table names the feature '{TableFeatures.CatalogManaged}'.");
+            throw new DeltaProtocolException(
+                $"The protocol given does not name the feature '{TableFeatures.CatalogManaged}', which a catalog-managed table's protocol names: add it to its reader and writer features.");
         transaction._createsForCatalog = true;
         return transaction;
     }

@@ -14,7 +14,8 @@ namespace Kaminari.Seseragi.Lakehouse.Delta.Actions;
 /// <remarks>
 /// Columns and fields may be missing (older writers, other features); a missing one reads as null. Integers are read
 /// whatever their width; a field of another type than the protocol's is an error. The fields of each column are
-/// resolved once per batch, so a row costs only the reads of its values.
+/// resolved once per batch, so a row costs only the reads of its values (the metaData action's format, rare, is read
+/// per row).
 /// </remarks>
 internal static class CheckpointActions
 {

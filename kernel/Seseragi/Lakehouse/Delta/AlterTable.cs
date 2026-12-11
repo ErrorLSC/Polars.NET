@@ -272,7 +272,7 @@ public static partial class AlterTable
             if (known is null)
             {
                 if (refuseUnknown && key.StartsWith("delta.", StringComparison.OrdinalIgnoreCase))
-                    throw new DeltaException($"The table property '{key}' is not one Delta defines.");
+                    throw new DeltaException($"The table property '{key}' is not one Delta defines: check its spelling, or pass refuseUnknown: false to store it as given.");
                 _configuration[key] = value;
                 return key;
             }
@@ -351,9 +351,10 @@ public static partial class AlterTable
             }
         }
 
-        /// <summary>Commits the change; null when there is none.</summary>
         /// <summary>Sets a property the change does not set and the table does not have.</summary>
         public void SetIfAbsent(string key, string value) => _configuration.TryAdd(key, value);
+
+        /// <summary>Commits the change; null when there is none.</summary>
 
         public async ValueTask<long?> CommitAsync(IWritableFileSystem fileSystem, List<KeyValuePair<string, string>> recorded, DateTimeOffset? now, bool async,
             CancellationToken cancellationToken, string operation = Operation)

@@ -128,7 +128,6 @@ public static class Restore
         return new RestoreResult(version, restored.Count, removed.Length, restoredBytes, removedBytes, missing);
     }
 
-    /// <summary>The protocol the restore commits, or null to keep the current one.</summary>
     /// <summary>
     /// The restored metadata with the current checkpoint protection boundary kept: the protocol keeps the feature
     /// (features are never removed by a restore), so its boundary must stay too. Spark loses it here.
@@ -146,6 +145,7 @@ public static class Restore
         };
     }
 
+    /// <summary>The protocol the restore commits, or null to keep the current one.</summary>
     private static ProtocolAction? Protocol(ProtocolAction current, ProtocolAction target, bool downgradeAllowed)
     {
         if (downgradeAllowed) return SameProtocol(current, target) ? null : target;

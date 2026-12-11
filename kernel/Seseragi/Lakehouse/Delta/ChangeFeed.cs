@@ -179,7 +179,9 @@ public static class ChangeFeed
                 throw new DeltaException($"The commit of version {version} comes before any protocol or metaData action.");
             TableFeatures.EnsureReadable(protocol, metadata);
             if (requireEnabled && !(metadata.Configuration.TryGetValue(EnableKey, out string? on) && string.Equals(on, "true", StringComparison.OrdinalIgnoreCase)))
-                throw new DeltaException($"The change data feed is not enabled at version {version}.");
+                throw new DeltaException(
+                    $"The change data feed is not enabled at version {version}: start the range after the version that set {EnableKey} to true, " +
+                    "or read the changes from added and removed files (requireEnabled: false).");
 
             AppendCommit(result, actions, version, await timeline.TimestampOfAsync(version, async, cancellationToken).ConfigureAwait(false));
         }

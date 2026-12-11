@@ -114,7 +114,8 @@ public class ActionParserDifferentialTests
         int late = commit.IndexOf('\n', commit.Length * 4 / 5) + 1;
         string twice = commit[..middle] + "{\"add\":{\"size\":1}}\n" + commit[middle..late] + "{\"add\":\n" + commit[late..];
         var e = Assert.Throws<DeltaException>(() => ActionParser.ParseCommit(Encoding.UTF8.GetBytes(twice)));
-        Assert.Equal("A 'add' action lacks the required field 'path'.", e.Message);
+        // Named by its line in the commit (the part's own position counted in).
+        Assert.Equal($"Line {commit[..middle].Count(c => c == '\n') + 1}: A 'add' action lacks the required field 'path'.", e.Message);
     }
 
     // ------------------------------------------------------------------

@@ -82,7 +82,9 @@ public sealed class DeletionVector(RoaringBitmap64 rows) : IDisposable
         int read = await fileSystem.ReadRangeAsync(path, offset, memory, null, async, cancellationToken).ConfigureAwait(false) is { } done ? done.Count : -1;
         Span<byte> block = memory.Span;
         if (read < size + 8 || BinaryPrimitives.ReadInt32BigEndian(block) != size)
-            throw NotConformant(path, read < 0 ? "the file is not at the path the protocol derives" : "the size field does not match");
+            throw NotConformant(path, read < 0
+                ? "the file does not exist (a vacuum with a retention shorter than the versions read deletes it; and see below)"
+                : read < size + 8 ? "the file is shorter than its descriptor says" : "the size field does not match");
 
         ReadOnlySpan<byte> data = block.Slice(4, size);
         uint expected = BinaryPrimitives.ReadUInt32BigEndian(block[(4 + size)..]);

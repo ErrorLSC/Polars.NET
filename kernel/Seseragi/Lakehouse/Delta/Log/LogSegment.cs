@@ -176,9 +176,11 @@ internal sealed class LogSegment
             if (!commits.TryGetValue(v, out LogFile commit))
             {
                 error = checkpointVersion < 0 && v == 0
-                    ? (checkpoints.Count > 0
+                    ? (checkpoints.Count > 0 && !useCheckpoints
                         ? "The log does not start at version 0: reading it needs a checkpoint, and checkpoints were not used."
-                        : $"The log starts at version {(commits.Count > 0 ? commits.Keys.Min() : 0)} and has no checkpoint to start from.")
+                        : $"Version {target} cannot be read: the log starts at version {(commits.Count > 0 ? commits.Keys.Min() : 0)}, and no checkpoint at or before " +
+                          $"version {target} is left to start from (older commits were cleaned up)." +
+                          (complete.Count > 0 ? $" Versions from {complete[^1].Version} on can be read." : ""))
                     : $"The log is not contiguous: the commit of version {v} is missing.";
                 return null;
             }

@@ -76,7 +76,7 @@ public static class Intervals
         if (!TryParse(value, out TimeSpan interval, out long months)) throw new DeltaException($"{key}: {value} is not a valid INTERVAL.");
         if (months != 0 || interval < TimeSpan.Zero)
             throw new DeltaException(
-                $"{key} needs to be provided as a calendar interval such as '2 weeks'. Months and years are not accepted. You may specify '365 days' for a year instead.");
+                $"{key} needs to be provided as a calendar interval such as '2 weeks'. Months and years are not accepted. You may specify '365 days' for a year instead. (Given: '{value}'; negative intervals are not accepted either.)");
     }
 
     /// <summary>

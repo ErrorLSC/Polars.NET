@@ -39,7 +39,14 @@ public static class ActionParser
     public static async ValueTask<List<DeltaAction>?> ParseFileAsync(IFileSystem fileSystem, string path, bool async, CancellationToken cancellationToken)
     {
         using FileBytes? content = await fileSystem.ReadFileAsync(path, async, cancellationToken).ConfigureAwait(false);
-        return content is null ? null : ParseCommit(content.Memory);
+        try
+        {
+            return content is null ? null : ParseCommit(content.Memory);
+        }
+        catch (DeltaException e) when (e.GetType() == typeof(DeltaException))
+        {
+            throw new DeltaException($"{path}: {e.Message}", e); // the file the line is in
+        }
     }
 
     /// <summary>Reads all actions of a commit file. Lines holding an action this kernel does not know are skipped.</summary>
@@ -49,7 +56,7 @@ public static class ActionParser
         if (content.Length <= 2 * PartBytes)
         {
             List<DeltaAction> actions = [];
-            ParseLines(content.Span, actions);
+            ParseLines(content.Span, 0, content.Length, actions);
             return actions;
         }
         // Parts cut after a newline, read side by side; the first failing part (in the file's order) fails the commit.
@@ -73,7 +80,7 @@ public static class ActionParser
             try
             {
                 List<DeltaAction> part = [];
-                ParseLines(content.Span.Slice(parts[i].Start, parts[i].Length), part);
+                ParseLines(content.Span, parts[i].Start, parts[i].Length, part);
                 results[i] = part;
             }
             catch (DeltaException e)
@@ -92,14 +99,16 @@ public static class ActionParser
     public static DeltaAction? ParseLine(ReadOnlyMemory<byte> line)
     {
         List<DeltaAction> actions = [];
-        int records = ParseLines(line.Span, actions);
+        int records = ParseLines(line.Span, 0, line.Length, actions);
         if (records != 1) throw new DeltaException("A log line is not valid JSON: it holds no value, or several.");
         return actions.Count == 0 ? null : actions[0];
     }
 
-    // The actions of whole lines (blank lines skipped): the lines read.
-    private static int ParseLines(ReadOnlySpan<byte> lines, List<DeltaAction> actions)
+    // The actions of whole lines (blank lines skipped) of the commit's bytes from start: the lines read. A refusal names
+    // the line of the commit it is about.
+    private static int ParseLines(ReadOnlySpan<byte> commit, int start, int length, List<DeltaAction> actions)
     {
+        ReadOnlySpan<byte> lines = commit.Slice(start, length);
         var reader = JsonTokenReader.Lines(lines);
         // The statistics of these lines take fewer bytes than the lines: a small commit's arena stays small.
         using var shared = new SharedValues(Math.Min(ByteArena.DefaultFirstChunkBytes, lines.Length));
@@ -115,12 +124,20 @@ public static class ActionParser
         }
         catch (JsonSyntaxException e)
         {
-            throw new DeltaException($"A log line is not valid JSON: {e.Message}", e);
+            throw AtLine(commit, start + e.Position, $"A log line is not valid JSON: {e.Message}", e);
         }
         catch (Exception e) when (e is InvalidOperationException or FormatException)
         {
-            throw new DeltaException($"A log action has a field of the wrong type: {e.Message}", e);
+            throw AtLine(commit, start + reader.BytesConsumed, $"A log action has a field of the wrong type: {e.Message}", e);
         }
+        catch (DeltaException e) when (e.GetType() == typeof(DeltaException))
+        {
+            throw AtLine(commit, start + reader.BytesConsumed, e.Message, e);
+        }
+
+        // The line holding a byte of the commit (counted from 1), in front of the refusal: counted only when refused.
+        static DeltaException AtLine(ReadOnlySpan<byte> commit, int at, string message, Exception inner) =>
+            new($"Line {commit[..Math.Clamp(at, 0, commit.Length)].Count((byte)'\n') + 1}: {message}", inner);
     }
 
     // One line (the reader before its first token): its action, the first of its fields that is an object and names an

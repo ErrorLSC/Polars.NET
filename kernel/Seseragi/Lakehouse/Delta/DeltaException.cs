@@ -17,7 +17,11 @@ public class DeltaException : Exception
 /// <summary>There is no Delta table at the location: the log directory holds no commit.</summary>
 public sealed class DeltaTableNotFoundException(string message) : DeltaException(message);
 
-/// <summary>The table needs a protocol version or table feature this kernel does not implement.</summary>
+/// <summary>
+/// The table's protocol or metadata is not one this kernel can honour: a protocol version or table feature it does not
+/// implement, metadata the protocol does not allow (malformed clustering, constraints or invariants), or an action
+/// that breaks the table's rules.
+/// </summary>
 public sealed class DeltaProtocolException(string message) : DeltaException(message);
 
 /// <summary>
