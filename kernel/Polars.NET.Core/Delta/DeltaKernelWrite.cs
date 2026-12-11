@@ -163,12 +163,7 @@ internal static class DeltaKernelWrite
                     // overwriteSchema, as Spark: the data's schema replaces the table's, and so does the partitioning:
                     // partitionBy, or none when it is not given (checked against delta-spark 4.4).
                     partitions = partitionBy ?? [];
-                    foreach (string column in partitions)
-                    {
-                        StructField field = incoming.Field(column) ?? throw new DeltaException($"The partition column '{column}' is not in the data.");
-                        if (!IsPartitionable(field.Type))
-                            throw new DeltaException($"The column '{column}' of type {field.Type} cannot be a partition column.");
-                    }
+                    CheckPartitionColumns(incoming, partitions);
                     changed = SchemaEvolution.Replace(existing.Metadata, incoming, partitions);
                     schema = StructType.Parse(changed.SchemaString);
                     SchemaEvolution.EnsureSupported(existing.Protocol, schema);
@@ -220,21 +215,7 @@ internal static class DeltaKernelWrite
             {
                 // Replacing the table depends on all of it: a concurrent change to it is a conflict.
                 transaction.ReadPredicate(null).ReadFiles(existing.Files);
-                foreach (AddAction old in existing.Files)
-                {
-                    transaction.Add(new RemoveAction
-                    {
-                        Path = old.Path,
-                        DeletionTimestamp = now,
-                        DataChange = true,
-                        ExtendedFileMetadata = true,
-                        PartitionValues = old.PartitionValues,
-                        Size = old.Size,
-                        DeletionVector = old.DeletionVector,
-                        BaseRowId = old.BaseRowId,
-                        DefaultRowCommitVersion = old.DefaultRowCommitVersion,
-                    });
-                }
+                foreach (AddAction old in existing.Files) transaction.Add(old.ToRemove(now));
             }
             long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
             await TryCheckpointAsync(fileSystem, tablePath, version, async).ConfigureAwait(false);
@@ -365,12 +346,7 @@ internal static class DeltaKernelWrite
         // IcebergCompat brings what it needs and was not given (column mapping by name, row tracking for version 3).
         configuration = IcebergCompat.ForNewTable(configuration ?? new Dictionary<string, string>(), replaced?.Configuration);
         ProtocolAction protocol = ProtocolFor(schema, configuration, out Dictionary<string, string> kept);
-        foreach (string column in partitions)
-        {
-            StructField field = schema.Field(column) ?? throw new DeltaException($"The partition column '{column}' is not in the data.");
-            if (!IsPartitionable(field.Type))
-                throw new DeltaException($"The column '{column}' of type {field.Type} cannot be a partition column.");
-        }
+        CheckPartitionColumns(schema, partitions);
         var metadata = new MetadataAction
         {
             Id = id ?? Guid.NewGuid().ToString(),
@@ -415,6 +391,17 @@ internal static class DeltaKernelWrite
         MapType m => AnyType(m.KeyType, test) || AnyType(m.ValueType, test),
         _ => false,
     };
+
+    /// <summary>Refuses partition columns the data lacks or whose type cannot partition a table.</summary>
+    private static void CheckPartitionColumns(StructType schema, string[] partitions)
+    {
+        foreach (string column in partitions)
+        {
+            StructField field = schema.Field(column) ?? throw new DeltaException($"The partition column '{column}' is not in the data.");
+            if (!IsPartitionable(field.Type))
+                throw new DeltaException($"The column '{column}' of type {field.Type} cannot be a partition column.");
+        }
+    }
 
     private static bool IsPartitionable(DeltaType type) =>
         type is DecimalType || type is PrimitiveType { Name: not (PrimitiveType.Binary or PrimitiveType.Variant) };
@@ -539,23 +526,9 @@ internal static class DeltaKernelWrite
         }
     }
 
-    /// <summary>The rows in the table's column order, every column cast to the exact type the table reads.</summary>
-    internal static DataFrameHandle Normalize(DataFrameHandle df, StructType schema)
-    {
-        StructType data = SchemaOf(df);
-        var exprs = new ExprHandle[schema.Fields.Count];
-        for (int i = 0; i < exprs.Length; i++)
-        {
-            StructField field = schema.Fields[i];
-            // A column the data lacks is null (the schema check allowed it).
-            ExprHandle value = ByName(data, field.Name) is { } given ? Conformed(PolarsWrapper.Col(given.Name), field.Type, given.Type) : PolarsWrapper.LitNull();
-            exprs[i] = PolarsWrapper.Alias(
-                DeltaKernelScan.CastTo(value, field.Type, physicalNames: false),
-                field.Name);
-        }
-        LazyFrameHandle lf = PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(df));
-        return PolarsWrapper.LazyCollect(PolarsWrapper.LazySelect(lf, exprs), PlEngine.Auto);
-    }
+    /// <summary>The rows in the table's column order, every column cast to the exact type the table reads (<see cref="NormalizeLazy"/>).</summary>
+    internal static DataFrameHandle Normalize(DataFrameHandle df, StructType schema) =>
+        PolarsWrapper.LazyCollect(NormalizeLazy(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(df)), schema), PlEngine.Auto);
 
     // ------------------------------------------------------------------
     // Data files

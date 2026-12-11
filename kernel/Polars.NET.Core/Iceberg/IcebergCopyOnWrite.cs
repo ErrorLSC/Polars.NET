@@ -45,12 +45,10 @@ internal static class IcebergCopyOnWrite
 
         // The rows of the files that may hold both, counted file by file: live rows (deletes applied) and those matched.
         LazyFrameHandle scan = scans.Rows(candidates.Mixed, paths: true);
-        using DataTypeHandle int64 = PolarsWrapper.NewPrimitiveType((int)PlDataType.Int64);
         LazyFrameHandle counted = PolarsWrapper.LazyGroupByAgg(scan, [PolarsWrapper.Col(PlannedScans.FileColumn)],
         [
-            PolarsWrapper.Alias(PolarsWrapper.ExprCast(PolarsWrapper.Len(), PolarsWrapper.DataTypeExprFromDataType(int64), strict: true, wrapNumerical: false), "live"),
-            PolarsWrapper.Alias(PolarsWrapper.Sum(PolarsWrapper.ExprCast(PolarsWrapper.FillNull(PolarsWrapper.CloneExpr(predicate), PolarsWrapper.Lit(false)),
-                PolarsWrapper.DataTypeExprFromDataType(int64), strict: true, wrapNumerical: false)), "matched"),
+            PolarsWrapper.Alias(EngineExprs.Int64(PolarsWrapper.Len()), "live"),
+            PolarsWrapper.Alias(PolarsWrapper.Sum(EngineExprs.Int64(PolarsWrapper.FillNull(PolarsWrapper.CloneExpr(predicate), PolarsWrapper.Lit(false)))), "matched"),
         ], null, maintainOrder: false);
         using DataFrameHandle df = PolarsWrapper.LazyCollect(counted, PlEngine.Auto);
         string[] paths = Strings(df, PlannedScans.FileColumn);

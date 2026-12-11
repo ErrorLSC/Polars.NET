@@ -122,36 +122,15 @@ internal static class DeltaKernelDelete
     private static void PlanFiles(DmlTable table, IReadOnlyList<AddAction> candidates, RowsByFile hits, DmlPlan plan, CancellationToken cancellationToken)
     {
         Snapshot snapshot = table.Snapshot;
-        bool useVectors = table.DeletionVectorsEnabled;
-        List<(AddAction File, RoaringBitmap64 Rows)> marked = [];
         List<LazyFrameHandle> keptFrames = [];    // live rows of rewritten files
         List<LazyFrameHandle> deletedFrames = [];
         try
         {
-            foreach (var (index, rows) in hits.OrderBy(h => h.Key))
+            if (table.ChangeFeedEnabled)
             {
-                AddAction file = candidates[index];
-                if (table.ChangeFeedEnabled) deletedFrames.Add(table.ScanFile(file, onlyRows: rows));
-
-                long live = table.LiveRows(file);
-                if (rows.Cardinality >= live)
-                {
-                    plan.Remove(file);
-                }
-                else if (useVectors)
-                {
-                    marked.Add((file, rows));
-                }
-                else
-                {
-                    keptFrames.Add(table.ScanFile(file, dropRows: rows));
-                    plan.CopiedRows += live - rows.Cardinality;
-                    plan.Remove(file);
-                    plan.Rewritten++;
-                }
+                foreach (var (index, rows) in hits.OrderBy(h => h.Key)) deletedFrames.Add(table.ScanFile(candidates[index], onlyRows: rows));
             }
-
-            plan.MarkDeleted(table, marked);
+            keptFrames = plan.DropRows(table, candidates, hits);
 
             // The rows the rewritten files keep, streamed into new files (rows unchanged: no NOT NULL check).
             LazyFrameHandle? kept = DmlTable.Concat(keptFrames);

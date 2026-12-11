@@ -233,7 +233,7 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
     /// </summary>
     private ObjectStoreFileSystem? Outside(ref string path)
     {
-        if (!path.Contains("://", StringComparison.Ordinal)) return null;
+        if (!ManagedStores.IsUrl(path)) return null;
         if (path.StartsWith(_root + "/", StringComparison.Ordinal))
         {
             path = Uri.UnescapeDataString(path[(_root.Length + 1)..]);

@@ -460,8 +460,8 @@ public static class DeltaKernelScan
                 }
                 if (tracking is not null)
                 {
-                    if (options!.RowIdColumn is string id) extra.Add(PolarsWrapper.Alias(DmlTable.NullInt64(), id));
-                    if (options.RowCommitVersionColumn is string version) extra.Add(PolarsWrapper.Alias(DmlTable.NullInt64(), version));
+                    if (options!.RowIdColumn is string id) extra.Add(PolarsWrapper.Alias(EngineExprs.NullInt64(), id));
+                    if (options.RowCommitVersionColumn is string version) extra.Add(PolarsWrapper.Alias(EngineExprs.NullInt64(), version));
                 }
                 return extra.Count == 0 ? none : PolarsWrapper.LazyWithColumns(none, [.. extra]);
             }
@@ -515,9 +515,7 @@ public static class DeltaKernelScan
 
         return Project(lf, snapshot, file.PartitionValues, partitionColumns, oldTypes, exprs =>
         {
-            using DataTypeHandle int64 = PolarsWrapper.NewPrimitiveType((int)PlDataType.Int64);
-            ExprHandle Index() =>
-                PolarsWrapper.ExprCast(PolarsWrapper.Col(RowIndexColumn), PolarsWrapper.DataTypeExprFromDataType(int64), strict: true, wrapNumerical: false);
+            static ExprHandle Index() => EngineExprs.Int64(PolarsWrapper.Col(RowIndexColumn));
             if (withRowIndex) exprs.Add(PolarsWrapper.Alias(Index(), RowIndexColumn));
             if (pathColumn is not null && !withRowIndex) exprs.Add(PolarsWrapper.Col(pathColumn));
             if (rowTracking is var (rowId, commitVersion))
@@ -927,8 +925,8 @@ public static class DeltaKernelScan
     {
         // A local file by its URI (a shallow clone's, a deletion vector's): file:/dir/f as Spark writes it, file:///dir/f.
         if (relative.StartsWith("file:", StringComparison.Ordinal)) return LocalPathOf(relative);
-        if (relative.Contains("://", StringComparison.Ordinal) || Path.IsPathRooted(relative)) return relative;
-        return root.Contains("://", StringComparison.Ordinal)
+        if (ManagedStores.IsUrl(relative) || Path.IsPathRooted(relative)) return relative;
+        return ManagedStores.IsUrl(root)
             ? root.TrimEnd('/') + "/" + relative
             : Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
     }
@@ -1024,9 +1022,7 @@ public static class DeltaKernelScan
     /// </summary>
     internal static ExprHandle RowIsListed(RoaringBitmap64 rows)
     {
-        using DataTypeHandle int64 = PolarsWrapper.NewPrimitiveType((int)PlDataType.Int64);
-        ExprHandle Row() => PolarsWrapper.ExprCast(
-            PolarsWrapper.Col(RowIndexColumn), PolarsWrapper.DataTypeExprFromDataType(int64), strict: true, wrapNumerical: false);
+        static ExprHandle Row() => EngineExprs.Int64(PolarsWrapper.Col(RowIndexColumn));
 
         int ranges = 0;
         foreach (var _ in rows.Ranges)

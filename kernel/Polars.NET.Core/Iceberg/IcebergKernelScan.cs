@@ -61,7 +61,7 @@ public static class IcebergKernelScan
         (string root, string? metadataFile) = Split(location.Trim());
         // The table's storage (its metadata and manifests, read while the frame is made and as its runs plan): kept by
         // the scan, released with it.
-        IFileSystem fileSystem = Url(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
+        IFileSystem fileSystem = ManagedStores.IsUrl(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
         return ScanAsync(fileSystem, metadataFile, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, location, async, cancellationToken,
             owner: fileSystem as IDisposable, hooks: includeRowLineage ? new ScanHooks(RowLineage: true) : null);
 
@@ -211,8 +211,6 @@ public static class IcebergKernelScan
         if (reference is not null) ArgumentException.ThrowIfNullOrWhiteSpace(reference);
         if (includePathColumn is not null) ArgumentException.ThrowIfNullOrWhiteSpace(includePathColumn);
     }
-
-    private static bool Url(string path) => path.Contains("://", StringComparison.Ordinal);
 
     /// <summary>
     /// The table's directory and the metadata file named, if any: a location ending in <c>.metadata.json</c> (or

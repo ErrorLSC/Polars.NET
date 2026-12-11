@@ -83,21 +83,7 @@ public static class Restore
         transaction.ReadPredicate(null).ReadFiles(current.Files);
         if (protocol is not null) transaction.SetProtocol(protocol);
         if (metadataChanges) transaction.SetMetadata(restoredMetadata);
-        foreach (AddAction file in removed)
-        {
-            transaction.Add(new RemoveAction
-            {
-                Path = file.Path,
-                DeletionTimestamp = clock,
-                DataChange = true,
-                ExtendedFileMetadata = true,
-                PartitionValues = file.PartitionValues,
-                Size = file.Size,
-                DeletionVector = file.DeletionVector,
-                BaseRowId = file.BaseRowId,
-                DefaultRowCommitVersion = file.DefaultRowCommitVersion,
-            });
-        }
+        foreach (AddAction file in removed) transaction.Add(file.ToRemove(clock));
         foreach (AddAction file in restored)
         {
             transaction.Add(file.With(dataChange: true, file.BaseRowId, file.DefaultRowCommitVersion));

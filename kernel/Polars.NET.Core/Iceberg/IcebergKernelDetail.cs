@@ -46,7 +46,7 @@ public static class IcebergKernelDetail
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(location);
         (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());
-        IFileSystem fileSystem = root.Contains("://", StringComparison.Ordinal) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
+        IFileSystem fileSystem = ManagedStores.IsUrl(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
         try
         {
             (TableMetadata metadata, string path) = await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false);
@@ -107,7 +107,7 @@ public static class IcebergKernelDetail
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(location);
         (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());
-        IFileSystem fileSystem = root.Contains("://", StringComparison.Ordinal) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
+        IFileSystem fileSystem = ManagedStores.IsUrl(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
         try
         {
             return (await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false)).Metadata;

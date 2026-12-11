@@ -2,6 +2,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Wrappers;
+using Polars.NET.Core.Helpers;
 
 namespace Polars.NET.Core.Iceberg;
 
@@ -44,7 +45,6 @@ internal static class IcebergRowLineage
 
     private static ExprHandle NullLong()
     {
-        using DataTypeHandle int64 = PolarsWrapper.NewPrimitiveType((int)PlDataType.Int64);
-        return PolarsWrapper.ExprCast(PolarsWrapper.LitNull(), PolarsWrapper.DataTypeExprFromDataType(int64), strict: true, wrapNumerical: false);
+        return EngineExprs.NullInt64();
     }
 }

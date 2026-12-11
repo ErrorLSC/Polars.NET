@@ -200,13 +200,7 @@ internal static class DeltaKernelCreate
                 ProtocolAction kept = AtLeast(existing.Protocol, protocol);
                 if (!ReferenceEquals(kept, existing.Protocol)) transaction.SetProtocol(kept);
                 long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                foreach (AddAction file in existing.Files)
-                    transaction.Add(new RemoveAction
-                    {
-                        Path = file.Path, DeletionTimestamp = now, DataChange = true, ExtendedFileMetadata = true,
-                        PartitionValues = file.PartitionValues, Size = file.Size, DeletionVector = file.DeletionVector,
-                        BaseRowId = file.BaseRowId, DefaultRowCommitVersion = file.DefaultRowCommitVersion,
-                    });
+                foreach (AddAction file in existing.Files) transaction.Add(file.ToRemove(now));
                 // A clustered table no longer clustered keeps an empty clustering domain, as Spark writes it.
                 if (clustered.Count == 0 && existing.DomainMetadata.ContainsKey(Clustering.Domain)) transaction.Add(Clustering.DomainFor([]));
             }

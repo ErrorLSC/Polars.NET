@@ -8,6 +8,7 @@ using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Network;
+using Polars.NET.Core.Helpers;
 
 namespace Polars.NET.Core.Delta;
 
@@ -54,7 +55,8 @@ internal static class ConflictRetry
 /// </summary>
 internal sealed class DmlTable : IDisposable
 {
-    private const string FileColumn = "__seseragi_file";
+    /// <summary>The column holding each scanned row's candidate index (<see cref="ScanCandidates"/>).</summary>
+    public const string FileColumn = "__seseragi_file";
 
     private DmlTable(TrackingFileSystem fileSystem, string root, CloudArgs? cloud, Snapshot snapshot)
     {
@@ -156,14 +158,7 @@ internal sealed class DmlTable : IDisposable
     /// <summary>Rows that are changed: under row tracking their commit version is cleared (the commit's version applies).</summary>
     public LazyFrameHandle Changed(LazyFrameHandle rows) => MaterializedRowColumns is null
         ? rows
-        : PolarsWrapper.LazyWithColumns(rows, [PolarsWrapper.Alias(NullInt64(), DeltaKernelScan.RowCommitVersionColumn)]);
-
-    /// <summary>A null of type Int64.</summary>
-    public static ExprHandle NullInt64()
-    {
-        using DataTypeHandle int64 = PolarsWrapper.NewPrimitiveType((int)PlDataType.Int64);
-        return PolarsWrapper.ExprCast(PolarsWrapper.LitNull(), PolarsWrapper.DataTypeExprFromDataType(int64), strict: true, wrapNumerical: false);
-    }
+        : PolarsWrapper.LazyWithColumns(rows, [PolarsWrapper.Alias(EngineExprs.NullInt64(), DeltaKernelScan.RowCommitVersionColumn)]);
 
     /// <summary>
     /// The live rows of each candidate file that match the predicate, as ascending row positions in the file, keyed
@@ -172,44 +167,34 @@ internal sealed class DmlTable : IDisposable
     /// </summary>
     public RowsByFile MatchingRows(IReadOnlyList<AddAction> candidates, ExprHandle predicate)
     {
-        var result = new RowsByFile();
         if (candidates.Count == 0)
         {
             predicate.Dispose();
-            return result;
+            return [];
         }
+        LazyFrameHandle matched = PolarsWrapper.LazySelect(
+            PolarsWrapper.LazyFilter(ScanCandidates(candidates, maintainOrder: false)!, predicate),
+            [PolarsWrapper.Col(FileColumn), PolarsWrapper.Col(DeltaKernelScan.RowIndexColumn)]);
+        using DataFrameHandle df = PolarsWrapper.LazyCollect(matched, PlEngine.Auto);
+        return RowsByFile.Of(df);
+    }
 
-        var frames = new List<LazyFrameHandle>(candidates.Count);
+    /// <summary>
+    /// The candidates' live rows with their row index (<see cref="DeltaKernelScan.RowIndexColumn"/>) and candidate
+    /// index (<see cref="FileColumn"/>), as one frame; null for none.
+    /// </summary>
+    public LazyFrameHandle? ScanCandidates(IReadOnlyList<AddAction> candidates, bool maintainOrder)
+    {
+        List<LazyFrameHandle> frames = [];
         try
         {
             for (int i = 0; i < candidates.Count; i++)
-            {
-                LazyFrameHandle lf = ScanFile(candidates[i], withRowIndex: true);
-                frames.Add(PolarsWrapper.LazyWithColumns(lf, [PolarsWrapper.Alias(PolarsWrapper.Lit(i), FileColumn)]));
-            }
-            LazyFrameHandle all = frames.Count == 1
-                ? frames[0]
-                : PolarsWrapper.LazyConcat([.. frames], PlConcatType.Vertical, rechunk: false, parallel: true, toSupertypes: false, maintainOrder: false);
-            frames.Clear(); // owned by the query now
-            LazyFrameHandle matched = PolarsWrapper.LazySelect(
-                PolarsWrapper.LazyFilter(all, predicate),
-                [PolarsWrapper.Col(FileColumn), PolarsWrapper.Col(DeltaKernelScan.RowIndexColumn)]);
-
-            using DataFrameHandle df = PolarsWrapper.LazyCollect(matched, PlEngine.Auto);
-            if (PolarsWrapper.DataFrameHeight(df) == 0) return result;
-            int[] files = Int32Column(df, FileColumn);
-            long[] rows = Int64Column(df, DeltaKernelScan.RowIndexColumn);
-            result.Collect(files, rows);
-            return result;
-        }
-        catch
-        {
-            result.Dispose();
-            throw;
+                frames.Add(PolarsWrapper.LazyWithColumns(ScanFile(candidates[i], withRowIndex: true), [PolarsWrapper.Alias(PolarsWrapper.Lit(i), FileColumn)]));
+            return Concat(frames, maintainOrder);
         }
         finally
         {
-            foreach (LazyFrameHandle frame in frames) frame.Dispose();
+            foreach (LazyFrameHandle frame in frames) frame.Dispose(); // those Concat did not take
         }
     }
 
@@ -218,24 +203,19 @@ internal sealed class DmlTable : IDisposable
     {
         if (file.ParsedStats?.NumRecords is long records)
             return records - (file.DeletionVector?.Cardinality ?? 0);
-        LazyFrameHandle count = PolarsWrapper.LazySelect(ScanFile(file), [PolarsWrapper.Alias(PolarsWrapper.Len(), "n")]);
-        using DataFrameHandle df = PolarsWrapper.LazyCollect(count, PlEngine.Auto);
-        using SeriesHandle n = PolarsWrapper.DataFrameGetColumn(df, "n");
-        using DataTypeHandle int64 = PolarsWrapper.NewPrimitiveType((int)PlDataType.Int64);
-        using SeriesHandle asLong = PolarsWrapper.SeriesCast(n, int64, strict: true, wrapNumerical: false);
-        return PolarsWrapper.SeriesGetInt64Fast(asLong, 0);
+        return EngineExprs.Count(ScanFile(file));
     }
 
     /// <summary>A boolean expression: whether the row (by <see cref="DeltaKernelScan.RowIndexColumn"/>) is one of <paramref name="rows"/>.</summary>
     public static ExprHandle RowIsListed(RoaringBitmap64 rows) => DeltaKernelScan.RowIsListed(rows);
 
-    /// <summary>Concatenates frames in order (taking them), or null for none.</summary>
-    public static LazyFrameHandle? Concat(List<LazyFrameHandle> frames)
+    /// <summary>Concatenates frames (taking them), in order unless <paramref name="maintainOrder"/> is false; null for none.</summary>
+    public static LazyFrameHandle? Concat(List<LazyFrameHandle> frames, bool maintainOrder = true)
     {
         if (frames.Count == 0) return null;
         LazyFrameHandle all = frames.Count == 1
             ? frames[0]
-            : PolarsWrapper.LazyConcat([.. frames], PlConcatType.Vertical, rechunk: false, parallel: true, toSupertypes: false, maintainOrder: true);
+            : PolarsWrapper.LazyConcat([.. frames], PlConcatType.Vertical, rechunk: false, parallel: true, toSupertypes: false, maintainOrder: maintainOrder);
         frames.Clear();
         return all;
     }
@@ -243,14 +223,6 @@ internal sealed class DmlTable : IDisposable
     /// <summary>Adds the change type column.</summary>
     public static LazyFrameHandle WithChangeType(LazyFrameHandle lf, string changeType) =>
         PolarsWrapper.LazyWithColumns(lf, [PolarsWrapper.Alias(PolarsWrapper.Lit(changeType), DeltaKernelScan.ChangeTypeColumn)]);
-
-    internal static int[] Int32Column(DataFrameHandle df, string name)
-    {
-        using SeriesHandle column = PolarsWrapper.DataFrameGetColumn(df, name);
-        using SeriesHandle chunked = PolarsWrapper.SeriesRechunk(column);
-        var array = (Int32Array)PolarsWrapper.SeriesToArrow(chunked);
-        using (array) return array.Values.ToArray();
-    }
 
     internal static long[] Int64Column(DataFrameHandle df, string name)
     {
@@ -270,8 +242,33 @@ internal sealed class RowsByFile : Dictionary<int, RoaringBitmap64>, IDisposable
     /// <summary>The rows touched in all files.</summary>
     public long TotalRows => Values.Sum(r => r.Cardinality);
 
+    /// <summary>
+    /// The rows of a frame's (<see cref="DmlTable.FileColumn"/>, <see cref="DeltaKernelScan.RowIndexColumn"/>) pairs, grouped
+    /// by file (a row that comes more than once counted once).
+    /// </summary>
+    public static RowsByFile Of(DataFrameHandle df)
+    {
+        var result = new RowsByFile();
+        if (PolarsWrapper.DataFrameHeight(df) == 0) return result;
+        try
+        {
+            using SeriesHandle fileColumn = PolarsWrapper.DataFrameGetColumn(df, DmlTable.FileColumn);
+            using SeriesHandle rowColumn = PolarsWrapper.DataFrameGetColumn(df, DeltaKernelScan.RowIndexColumn);
+            using SeriesHandle fileChunk = PolarsWrapper.SeriesRechunk(fileColumn), rowChunk = PolarsWrapper.SeriesRechunk(rowColumn);
+            using var files = (Int32Array)PolarsWrapper.SeriesToArrow(fileChunk);
+            using var rows = (Int64Array)PolarsWrapper.SeriesToArrow(rowChunk);
+            result.Collect(files.Values, rows.Values); // read in place, while the arrays live
+            return result;
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Adds the rows of (file, row) pairs, grouped by file (a row that came more than once counted once).</summary>
-    public void Collect(ReadOnlySpan<int> files, ReadOnlySpan<long> rows)
+    private void Collect(ReadOnlySpan<int> files, ReadOnlySpan<long> rows)
     {
         var builders = new Dictionary<int, RoaringBitmap64.Builder>();
         try
@@ -309,21 +306,51 @@ internal sealed class DmlPlan(long now)
 
     public bool IsEmpty => Removes.Count == 0 && Adds.Count == 0;
 
+    /// <summary>
+    /// Takes the touched rows out of each file (in candidate order): the file is removed when they are all its live
+    /// rows, else they are marked in a deletion vector when the table has them on, else the file is rewritten: removed,
+    /// and the rows it keeps returned (scanned, for the caller to write; owned by the caller).
+    /// </summary>
+    public List<LazyFrameHandle> DropRows(DmlTable table, IReadOnlyList<AddAction> candidates, RowsByFile touched)
+    {
+        List<(AddAction File, RoaringBitmap64 Rows)> marked = [];
+        List<LazyFrameHandle> kept = [];
+        try
+        {
+            foreach (var (index, rows) in touched.OrderBy(h => h.Key))
+            {
+                AddAction file = candidates[index];
+                long live = table.LiveRows(file);
+                if (rows.Cardinality >= live)
+                {
+                    Remove(file);
+                }
+                else if (table.DeletionVectorsEnabled)
+                {
+                    marked.Add((file, rows));
+                }
+                else
+                {
+                    kept.Add(table.ScanFile(file, dropRows: rows));
+                    CopiedRows += live - rows.Cardinality;
+                    Remove(file);
+                    Rewritten++;
+                }
+            }
+            MarkDeleted(table, marked);
+            return kept;
+        }
+        catch
+        {
+            foreach (LazyFrameHandle frame in kept) frame.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Removes a data file (as it is now, deletion vector included).</summary>
     /// <param name="file">The file.</param>
     /// <param name="dataChange">False when the rows stay in the table, rewritten elsewhere (optimize).</param>
-    public void Remove(AddAction file, bool dataChange = true) => Removes.Add(new RemoveAction
-    {
-        Path = file.Path,
-        DeletionTimestamp = now,
-        DataChange = dataChange,
-        ExtendedFileMetadata = true,
-        PartitionValues = file.PartitionValues,
-        Size = file.Size,
-        DeletionVector = file.DeletionVector,
-        BaseRowId = file.BaseRowId,
-        DefaultRowCommitVersion = file.DefaultRowCommitVersion,
-    });
+    public void Remove(AddAction file, bool dataChange = true) => Removes.Add(file.ToRemove(now, dataChange));
 
     /// <summary>
     /// Marks rows of files deleted with deletion vectors, merged with the vectors they have: writes one vector file,

@@ -219,8 +219,8 @@ internal static class DeltaKernelUpdate
             exprs[schema.Fields.Count + k] = extra[k] != DeltaKernelScan.RowCommitVersionColumn
                 ? PolarsWrapper.Col(extra[k])
                 : onlyListed is null
-                    ? PolarsWrapper.Alias(DmlTable.NullInt64(), extra[k])
-                    : PolarsWrapper.Alias(PolarsWrapper.IfElse(DmlTable.RowIsListed(onlyListed), DmlTable.NullInt64(), PolarsWrapper.Col(extra[k])), extra[k]);
+                    ? PolarsWrapper.Alias(EngineExprs.NullInt64(), extra[k])
+                    : PolarsWrapper.Alias(PolarsWrapper.IfElse(DmlTable.RowIsListed(onlyListed), EngineExprs.NullInt64(), PolarsWrapper.Col(extra[k])), extra[k]);
         }
         for (int i = 0; i < schema.Fields.Count; i++)
         {

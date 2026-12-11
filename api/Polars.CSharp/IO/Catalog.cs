@@ -4,7 +4,6 @@ using System.Text.Json;
 using Polars.NET.Core;
 using Polars.NET.Core.Wrappers;
 using Polars.NET.Core.Helpers;
-using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.CSharp;
@@ -1080,19 +1079,10 @@ public class UnityCatalog(string workspaceUrl, string bearerToken) : IDisposable
         if (targetSizeMb <= 0)
             throw new ArgumentException("Target size must be greater than 0 MB.", nameof(targetSizeMb));
 
-        // Serialize partition filters to JSON string for the Rust backend
-        string? filterJson = null;
-        if (partitionFilters?.Count > 0)
-        {
-            filterJson = JsonDictionaryWriter.SerializeDictionary(partitionFilters);
-        }
-
-        // Convert Z-Order columns to array (Rust FFI expects string[] or null)
-        string[]? zOrderColsArr = zOrderColumns?.ToArray();
-        if (zOrderColsArr?.Length == 0)
-        {
-            zOrderColsArr = null;
-        }
+        // Partition filters as columns and values side by side.
+        string[]? filterColumns = partitionFilters is { Count: > 0 } ? [.. partitionFilters.Keys] : null;
+        string?[]? filterValues = partitionFilters is { Count: > 0 } ? [.. partitionFilters.Values] : null;
+        string[]? zOrderColsArr = zOrderColumns is null ? null : [.. zOrderColumns];
 
         var (provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values) =
             CloudOptions.ParseCloudOptions(cloudOptions);
@@ -1103,7 +1093,8 @@ public class UnityCatalog(string workspaceUrl, string bearerToken) : IDisposable
             schemaName,
             tableName,
             targetSizeMb,
-            filterJson,
+            filterColumns,
+            filterValues,
             zOrderColsArr,
             provider.ToNative(),
             retries,

@@ -5,7 +5,6 @@ open System.Threading.Tasks
 open Polars.NET.Core.Wrappers
 open Polars.NET.Core.Helpers
 open System
-open Kaminari.Sazanami.Json
 
 /// <summary>
 /// Common Delta Lake Table Features.
@@ -1430,20 +1429,9 @@ type Delta =
             if pTargetSize <= 0L then
                 invalidArg "targetSizeMb" "Target size must be greater than 0 MB."
 
-            // 2. Prepare Parameters
-            let filterJson = 
-                match partitionFilters with
-                | Some filters -> 
-                    let d = dict filters // Convert F# seq to IDictionary
-                    if d.Count > 0 then JsonDictionaryWriter.SerializeDictionary(d) else null
-                | None -> null
-
-            let zOrderColsArr = 
-                match zOrderColumns with
-                | Some cols -> 
-                    let arr = cols |> Seq.toArray
-                    if arr.Length > 0 then arr else null
-                | None -> null
+            // 2. Prepare Parameters: partition filters as columns and values side by side
+            let filters = partitionFilters |> Option.map Array.ofSeq
+            let zOrderColsArr = zOrderColumns |> Option.map Seq.toArray |> Option.toObj
 
             // 3. Parse Cloud Options
             let cProv, cRet, cToMs, cInitMs, cMaxMs, cCache, cKeys, cVals = 
@@ -1453,7 +1441,8 @@ type Delta =
             let! __r1 = PolarsWrapper.OptimizeAsync(
                     path,
                     pTargetSize,
-                    filterJson,
+                    filters |> Option.map (Array.map fst) |> Option.toObj,
+                    filters |> Option.map (Array.map snd) |> Option.toObj,
                     zOrderColsArr,
                     cProv,
                     cRet,
@@ -3026,18 +3015,8 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
             if targetSize <= 0L then
                 invalidArg "targetSizeMb" "Target size must be greater than 0 MB."
 
-            let filterJson = 
-                match partitionFilters with
-                | Some filters when not filters.IsEmpty -> 
-                    JsonDictionaryWriter.SerializeDictionary(filters)
-                | _ -> null
-
-            let zOrderColsArr =
-                match zOrderColumns with
-                | Some cols -> 
-                    let arr = Seq.toArray cols
-                    if arr.Length = 0 then null else arr
-                | None -> null
+            let filters = partitionFilters |> Option.map Map.toArray
+            let zOrderColsArr = zOrderColumns |> Option.map Seq.toArray |> Option.toObj
 
             let provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, keys, values = 
                 CloudOptions.ParseCloudOptions cloudOptions
@@ -3048,7 +3027,8 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                     schemaName, 
                     tableName, 
                     targetSize,
-                    filterJson,
+                    filters |> Option.map (Array.map fst) |> Option.toObj,
+                    filters |> Option.map (Array.map snd) |> Option.toObj,
                     zOrderColsArr,
                     provider,
                     retries,

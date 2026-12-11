@@ -18,7 +18,6 @@ writing a JSON tokenizer, a field-by-field document reader or a string unescaper
 | A .NET value (scalars, dates, `Guid`, `byte[]`, `JsonElement`, dictionaries, sequences) as JSON text | `JsonValueEncoder.Encode` |
 | A `JsonElement` as .NET objects (`Dictionary<string, object?>`, `List<object?>`, `long`, `double`, `string`, `bool`) | `JsonNormalizeHelper.ConvertJsonElement` / `ConvertJsonElementToDict` |
 | Nested dictionaries flattened into one level of joined keys, to a maximum depth | `JsonNormalizeHelper.SimpleJsonNormalize` |
-| A dictionary written as a JSON object of strings (null values as `null`) | `JsonDictionaryWriter.SerializeDictionary` |
 
 `JsonValueEncoder` writes JSON-shaped values with `Utf8JsonWriter`, matching `JsonSerializer.Serialize(object)` with
 default options; only other objects (POCOs, enums, `TimeSpan`) fall back to reflection-based `JsonSerializer`, which is

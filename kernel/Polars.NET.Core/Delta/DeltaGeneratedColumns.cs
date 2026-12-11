@@ -34,7 +34,7 @@ internal sealed class DeltaGeneratedColumns
     {
         IReadOnlyList<DeltaGeneratedColumn> generated = Constraints.GeneratedColumns(schema);
         if (generated.Count == 0) return new DeltaGeneratedColumns([]);
-        (string, LogicalType)[] columns = [.. schema.Fields.Select(f => (f.Name, DeltaConstraintCheck.LogicalTypeOf(f.Type)))];
+        (string, LogicalType)[] columns = DeltaConstraintCheck.Columns(schema);
         var names = generated.Select(g => g.Column).ToHashSet(StringComparer.Ordinal);
         var bound = new List<(string, ScalarExpr, DeltaType)>(generated.Count);
         foreach (DeltaGeneratedColumn column in generated)
@@ -42,16 +42,7 @@ internal sealed class DeltaGeneratedColumns
             DeltaException Refused(string why) => declaring
                 ? new DeltaException($"The generated column {column.Column} ({column.Expression}) is not valid: {why}")
                 : new DeltaProtocolException($"The generated column {column.Column} ({column.Expression}) cannot be computed by this kernel: {why}");
-            BoundSparkExpression value;
-            try
-            {
-                value = SqlFrontend.BindSparkExpression(
-                    column.Expression, [.. columns], SparkExpressionUse.Generated, DeltaSession.TimeZone, DateTimeOffset.UtcNow);
-            }
-            catch (SqlException e)
-            {
-                throw Refused(e.Reason);
-            }
+            BoundSparkExpression value = DeltaConstraintCheck.Bind(column.Expression, columns, SparkExpressionUse.Generated, DateTimeOffset.UtcNow, e => Refused(e.Reason));
             if (value.Columns.Contains(column.Column, StringComparer.Ordinal))
                 throw Refused("it reads the column itself.");
             if (value.Columns.FirstOrDefault(names.Contains) is { } other)
@@ -72,24 +63,13 @@ internal sealed class DeltaGeneratedColumns
     private static bool IsText(LogicalType t) =>
         t is LogicalType.Arrow { arrowType: Apache.Arrow.Types.StringType or Apache.Arrow.Types.StringViewType or Apache.Arrow.Types.LargeStringType };
 
-    /// <summary>The generated column's value over the row, as the column's type.</summary>
-    private static ExprHandle Value(ScalarExpr expr, DeltaType type)
-    {
-        using DataTypeHandle target = DeltaKernelScan.EngineType(type);
-        return PolarsWrapper.ExprCast(PolarsScalarLowerer.Lower(expr), PolarsWrapper.DataTypeExprFromDataType(target), strict: false, wrapNumerical: false);
-    }
-
     /// <summary>The generated columns a frame's columns lack.</summary>
-    public HashSet<string> Missing(IEnumerable<string> present)
-    {
-        var have = present.ToHashSet(StringComparer.Ordinal);
-        return [.. Names.Where(n => !have.Contains(n))];
-    }
+    public HashSet<string> Missing(IEnumerable<string> present) => DeltaConstraintCheck.Lacking(Names, present);
 
     /// <summary>The rows (table columns; consumed) with the <paramref name="columns"/> computed.</summary>
     public LazyFrameHandle Compute(LazyFrameHandle rows, IReadOnlySet<string> columns)
     {
-        ExprHandle[] computed = [.. _columns.Where(c => columns.Contains(c.Column)).Select(c => PolarsWrapper.Alias(Value(c.Value, c.Type), c.Column))];
+        ExprHandle[] computed = [.. _columns.Where(c => columns.Contains(c.Column)).Select(c => PolarsWrapper.Alias(DeltaConstraintCheck.ColumnValue(c.Value, c.Type), c.Column))];
         return computed.Length == 0 ? rows : PolarsWrapper.LazyWithColumns(rows, computed);
     }
 
@@ -102,7 +82,7 @@ internal sealed class DeltaGeneratedColumns
         ExprHandle[] computed =
         [
             .. _columns.Where(c => !kept.Contains(c.Column)).Select(c =>
-                PolarsWrapper.Alias(PolarsWrapper.IfElse(where(), Value(c.Value, c.Type), PolarsWrapper.Col(c.Column)), c.Column)),
+                PolarsWrapper.Alias(PolarsWrapper.IfElse(where(), DeltaConstraintCheck.ColumnValue(c.Value, c.Type), PolarsWrapper.Col(c.Column)), c.Column)),
         ];
         return computed.Length == 0 ? rows : PolarsWrapper.LazyWithColumns(rows, computed);
     }

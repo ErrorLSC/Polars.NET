@@ -37,7 +37,7 @@ internal static class DeltaKernelMerge
     /// <summary>The suffix that tells source columns apart in clause conditions (the public API's <c>MergeContext</c>).</summary>
     public const string SourceSuffix = "_src_tmp";
 
-    private const string FileColumn = "__seseragi_file";
+    private const string FileColumn = DmlTable.FileColumn;
     private const string ActionColumn = "__seseragi_action";
     private const string InTarget = "__seseragi_in_target";
     private const string InSource = "__seseragi_in_source";
@@ -281,13 +281,7 @@ internal static class DeltaKernelMerge
         DmlTable table, IReadOnlyList<AddAction> candidates, DataFrameHandle sourceRows, StructType tableSchema, StructType sourceSchema,
         StructType writtenSchema, IReadOnlyDictionary<string, MergeStructs.Shape> sourceShapes, string[] keys)
     {
-        var frames = new List<LazyFrameHandle>(candidates.Count);
-        for (int i = 0; i < candidates.Count; i++)
-        {
-            LazyFrameHandle lf = table.ScanFile(candidates[i], withRowIndex: true);
-            frames.Add(PolarsWrapper.LazyWithColumns(lf, [PolarsWrapper.Alias(PolarsWrapper.Lit(i), FileColumn)]));
-        }
-        LazyFrameHandle target = DmlTable.Concat(frames) ?? EmptyTarget(tableSchema, table.RowIdColumns);
+        LazyFrameHandle target = table.ScanCandidates(candidates, maintainOrder: true) ?? EmptyTarget(tableSchema, table.RowIdColumns);
         target = PolarsWrapper.LazyWithColumns(target, [PolarsWrapper.Alias(PolarsWrapper.Lit(true), InTarget)]);
 
         List<ExprHandle> columns = [];
@@ -511,13 +505,12 @@ internal static class DeltaKernelMerge
         long bySourceUpdated = Count(actions, ClausesOf(clauses, MergeClauseKind.NotMatchedBySourceUpdate));
         long bySourceDeleted = Count(actions, ClausesOf(clauses, MergeClauseKind.NotMatchedBySourceDelete));
         // A target row an unconditional delete takes with several source rows is deleted once (Spark counts it once).
-        long touchedRows = hits.Sum(static h => h.Value.Cardinality);
+        long touchedRows = hits.TotalRows;
         long matchedDeleted = touchedRows - matchedUpdated - bySourceUpdated - bySourceDeleted;
         long updated = matchedUpdated + bySourceUpdated;
 
         List<LazyFrameHandle> written = [];
         List<LazyFrameHandle> changes = [];
-        List<(AddAction File, RoaringBitmap64 Rows)> marked = [];
         try
         {
             // Updated and inserted rows: the values their clause gives (an update's assignments or the source row over
@@ -561,29 +554,7 @@ internal static class DeltaKernelMerge
             }
             newRows.Dispose();
 
-            foreach (var (index, touched) in hits.OrderBy(h => h.Key))
-            {
-                AddAction file = candidates[index];
-                long live = table.LiveRows(file);
-                if (touched.Cardinality >= live)
-                {
-                    plan.Remove(file);
-                }
-                else if (table.DeletionVectorsEnabled)
-                {
-                    marked.Add((file, touched));
-                }
-                else
-                {
-                    LazyFrameHandle kept = table.ScanFile(file, dropRows: touched);
-                    written.Add(Conform(kept, schema, snapshot.Schema, rowIds));
-                    plan.CopiedRows += live - touched.Cardinality;
-                    plan.Remove(file);
-                    plan.Rewritten++;
-                }
-            }
-
-            plan.MarkDeleted(table, marked);
+            foreach (LazyFrameHandle kept in plan.DropRows(table, candidates, hits)) written.Add(Conform(kept, schema, snapshot.Schema, rowIds));
             if (inserted > 0 || updated > 0 || plan.Rewritten > 0)
             {
                 plan.Adds.AddRange(DeltaKernelWrite.WriteFiles(table, DmlTable.Concat(written)!, schema, plan.Now, checkNotNull: true,
@@ -608,32 +579,14 @@ internal static class DeltaKernelMerge
     {
         using DataFrameHandle df = PolarsWrapper.LazyCollect(
             PolarsWrapper.LazySelect(rows, [PolarsWrapper.Col(FileColumn), PolarsWrapper.Col(DeltaKernelScan.RowIndexColumn)]), PlEngine.Auto);
-        var result = new RowsByFile();
-        if (PolarsWrapper.DataFrameHeight(df) == 0) return result;
-        int[] files = DmlTable.Int32Column(df, FileColumn);
-        long[] positions = DmlTable.Int64Column(df, DeltaKernelScan.RowIndexColumn);
-        try
-        {
-            result.Collect(files, positions);
-        }
-        catch
-        {
-            result.Dispose();
-            throw;
-        }
-        return result;
+        return RowsByFile.Of(df);
     }
 
     /// <summary>The rows the clauses of <paramref name="indexes"/> take.</summary>
     private static long Count(DataFrameHandle rows, int[] indexes)
     {
         if (indexes.Length == 0) return 0;
-        LazyFrameHandle lf = PolarsWrapper.LazySelect(
-            PolarsWrapper.LazyFilter(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(rows)), InClauses(indexes)),
-            [PolarsWrapper.Alias(PolarsWrapper.Len(), "n")]);
-        using DataFrameHandle df = PolarsWrapper.LazyCollect(lf, PlEngine.Auto);
-        using JsonDocument row = DeltaKernelWrite.OneRow(df, [PolarsWrapper.Col("n")]);
-        return row.RootElement.GetProperty("n").GetInt64();
+        return EngineExprs.Count(PolarsWrapper.LazyFilter(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(rows)), InClauses(indexes)));
     }
 
     /// <summary>
@@ -762,9 +715,7 @@ internal static class DeltaKernelMerge
     /// <summary>The position (0, 1, …) of an inserted row among the inserted rows.</summary>
     private static ExprHandle InsertOrdinal()
     {
-        using DataTypeHandle int64 = PolarsWrapper.NewPrimitiveType((int)PlDataType.Int64);
-        ExprHandle isInsert = PolarsWrapper.ExprCast(
-            PolarsWrapper.Eq(PolarsWrapper.Col(ActionColumn), PolarsWrapper.Lit(Insert)), PolarsWrapper.DataTypeExprFromDataType(int64), strict: true, wrapNumerical: false);
+        ExprHandle isInsert = EngineExprs.Int64(PolarsWrapper.Eq(PolarsWrapper.Col(ActionColumn), PolarsWrapper.Lit(Insert)));
         return PolarsWrapper.Sub(PolarsWrapper.CumSum(isInsert, false), PolarsWrapper.Lit(1L));
     }
 

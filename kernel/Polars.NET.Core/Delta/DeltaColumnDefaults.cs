@@ -34,21 +34,16 @@ internal sealed class DeltaColumnDefaults
         IReadOnlyList<DeltaColumnDefault> defaults = Constraints.ColumnDefaults(schema);
         if (defaults.Count == 0) return new DeltaColumnDefaults([]);
         // The table's columns, so that a default reading one is refused as such.
-        (string, LogicalType)[] columns = [.. schema.Fields.Select(f => (f.Name, DeltaConstraintCheck.LogicalTypeOf(f.Type)))];
+        (string, LogicalType)[] columns = DeltaConstraintCheck.Columns(schema);
         var bound = new List<(string, ScalarExpr, DeltaType)>(defaults.Count);
         foreach (DeltaColumnDefault column in defaults)
         {
             DeltaType type = schema.Field(column.Column)!.Type;
             // As Spark assigns a default: converted to the column's type.
             string text = $"CAST(({column.Expression}) AS {type})";
-            try
-            {
-                bound.Add((column.Column, SqlFrontend.BindSparkExpression(text, [.. columns], SparkExpressionUse.Default, DeltaSession.TimeZone, now).Expr, type));
-            }
-            catch (SqlException e)
-            {
-                throw new DeltaProtocolException($"The default of the column {column.Column} ({column.Expression}) cannot be computed by this kernel: {e.Reason}");
-            }
+            BoundSparkExpression value = DeltaConstraintCheck.Bind(text, columns, SparkExpressionUse.Default, now, e =>
+                new DeltaProtocolException($"The default of the column {column.Column} ({column.Expression}) cannot be computed by this kernel: {e.Reason}"));
+            bound.Add((column.Column, value.Expr, type));
         }
         return new DeltaColumnDefaults([.. bound]);
     }
@@ -67,34 +62,19 @@ internal sealed class DeltaColumnDefaults
     {
         DeltaType type = schema.Field(column)!.Type;
         LogicalType declared = DeltaConstraintCheck.LogicalTypeOf(type);
-        (string, LogicalType)[] columns = [.. schema.Fields.Select(f => (f.Name, DeltaConstraintCheck.LogicalTypeOf(f.Type)))];
+        (string, LogicalType)[] columns = DeltaConstraintCheck.Columns(schema);
         DateTimeOffset now = DateTimeOffset.UtcNow;
         string Refused(string why) => $"The default {expression} of the column {column} is not valid: {why}";
 
-        BoundSparkExpression value, cast;
-        try
-        {
-            value = SqlFrontend.BindSparkExpression(expression, [.. columns], SparkExpressionUse.Default, DeltaSession.TimeZone, now);
-        }
-        catch (SqlException e)
-        {
-            throw new DeltaException(Refused(e.Reason), e);
-        }
+        BoundSparkExpression value = DeltaConstraintCheck.Bind(expression, columns, SparkExpressionUse.Default, now, e => new DeltaException(Refused(e.Reason), e));
         if (!CanStoreAssign(value.Type, declared))
             throw new DeltaException(Refused(
                 $"a value of type {SqlFrontend.SparkTypeName(value.Type)} cannot be stored in a column of type {SqlFrontend.SparkTypeName(declared)}."));
-        try
-        {
-            cast = SqlFrontend.BindSparkExpression($"CAST(({expression}) AS {type})", [.. columns], SparkExpressionUse.Default, DeltaSession.TimeZone, now);
-        }
-        catch (SqlException e)
-        {
-            throw new DeltaException(Refused(e.Reason), e);
-        }
+        BoundSparkExpression cast = DeltaConstraintCheck.Bind(
+            $"CAST(({expression}) AS {type})", columns, SparkExpressionUse.Default, now, e => new DeltaException(Refused(e.Reason), e));
 
         // Computed once, as the column's type: a value that does not fit fails here rather than at the first write.
-        using DataTypeHandle target = DeltaKernelScan.EngineType(type);
-        ExprHandle computed = PolarsWrapper.ExprCast(PolarsScalarLowerer.Lower(cast.Expr), PolarsWrapper.DataTypeExprFromDataType(target), strict: false, wrapNumerical: false);
+        ExprHandle computed = DeltaConstraintCheck.ColumnValue(cast.Expr, type);
         try
         {
             using DataFrameHandle none = PolarsWrapper.DataFrameNew([]);
@@ -142,11 +122,7 @@ internal sealed class DeltaColumnDefaults
     };
 
     /// <summary>The columns with a default a frame's columns lack.</summary>
-    public HashSet<string> Missing(IEnumerable<string> present)
-    {
-        var have = present.ToHashSet(StringComparer.Ordinal);
-        return [.. Names.Where(n => !have.Contains(n))];
-    }
+    public HashSet<string> Missing(IEnumerable<string> present) => DeltaConstraintCheck.Lacking(Names, present);
 
     /// <summary>The rows (table columns; consumed) with the <paramref name="columns"/> set to their defaults, on the
     /// rows <paramref name="where"/> holds for (each call one expression) when given, the other rows' values kept.</summary>
@@ -156,8 +132,7 @@ internal sealed class DeltaColumnDefaults
         [
             .. _columns.Where(c => columns.Contains(c.Column)).Select(c =>
             {
-                using DataTypeHandle target = DeltaKernelScan.EngineType(c.Type);
-                ExprHandle value = PolarsWrapper.ExprCast(PolarsScalarLowerer.Lower(c.Value), PolarsWrapper.DataTypeExprFromDataType(target), strict: false, wrapNumerical: false);
+                ExprHandle value = DeltaConstraintCheck.ColumnValue(c.Value, c.Type);
                 return PolarsWrapper.Alias(where is null ? value : PolarsWrapper.IfElse(where(), value, PolarsWrapper.Col(c.Column)), c.Column);
             }),
         ];

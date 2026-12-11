@@ -114,21 +114,13 @@ internal static partial class DeltaKernelAlter
     {
         IReadOnlyList<AddAction> files = table.Snapshot.Files;
         if (files.Count == 0) return 0;
-        var frames = new List<LazyFrameHandle>(files.Count);
+        List<LazyFrameHandle> frames = [];
         try
         {
             foreach (AddAction file in files) frames.Add(table.ScanFile(file));
-            LazyFrameHandle all = frames.Count == 1
-                ? frames[0]
-                : PolarsWrapper.LazyConcat([.. frames], PlConcatType.Vertical, rechunk: false, parallel: true, toSupertypes: false, maintainOrder: false);
-            frames.Clear(); // owned by the query now
+            LazyFrameHandle all = DmlTable.Concat(frames, maintainOrder: false)!;
             ExprHandle violated = PolarsWrapper.Not(PolarsWrapper.FillNull(PolarsScalarLowerer.Lower(check), PolarsWrapper.Lit(false)));
-            LazyFrameHandle count = PolarsWrapper.LazySelect(PolarsWrapper.LazyFilter(all, violated), [PolarsWrapper.Alias(PolarsWrapper.Len(), "n")]);
-            using DataFrameHandle df = PolarsWrapper.LazyCollect(count, PlEngine.Streaming);
-            using SeriesHandle n = PolarsWrapper.DataFrameGetColumn(df, "n");
-            using DataTypeHandle int64 = PolarsWrapper.NewPrimitiveType((int)PlDataType.Int64);
-            using SeriesHandle asLong = PolarsWrapper.SeriesCast(n, int64, strict: true, wrapNumerical: false);
-            return PolarsWrapper.SeriesGetInt64Fast(asLong, 0);
+            return EngineExprs.Count(PolarsWrapper.LazyFilter(all, violated), PlEngine.Streaming);
         }
         finally
         {

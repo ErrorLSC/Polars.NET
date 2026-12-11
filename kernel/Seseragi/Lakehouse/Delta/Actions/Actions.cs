@@ -105,6 +105,17 @@ public sealed class AddAction : DeltaAction
         DefaultRowCommitVersion = defaultRowCommitVersion, ClusteringProvider = ClusteringProvider,
     };
 
+    /// <summary>
+    /// The remove of this file as Spark writes one: with its extended metadata (partition values, size, deletion vector,
+    /// row tracking fields), at <paramref name="deletionTimestamp"/> (milliseconds since the epoch).
+    /// </summary>
+    public RemoveAction ToRemove(long deletionTimestamp, bool dataChange = true) => new()
+    {
+        Path = Path, DeletionTimestamp = deletionTimestamp, DataChange = dataChange, ExtendedFileMetadata = true,
+        PartitionValues = PartitionValues, Size = Size, DeletionVector = DeletionVector, BaseRowId = BaseRowId,
+        DefaultRowCommitVersion = DefaultRowCommitVersion,
+    };
+
     /// <summary>The statistics as another add holds them (a copy keeps their form).</summary>
     private (string? Text, ReadOnlyMemory<byte>? Utf8) HeldStats
     {

@@ -4,6 +4,7 @@ using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;
+using Polars.NET.Core.Helpers;
 
 namespace Polars.NET.Core.Delta;
 
@@ -46,8 +47,7 @@ internal static class DeltaKernelIdentity
     /// <summary>The value of the identity column for the row at <paramref name="ordinal"/> (0, 1, …) among those generated.</summary>
     public static ExprHandle Value(IdentityColumn column, ExprHandle ordinal)
     {
-        using DataTypeHandle int64 = PolarsWrapper.NewPrimitiveType((int)PlDataType.Int64);
-        ExprHandle position = PolarsWrapper.ExprCast(ordinal, PolarsWrapper.DataTypeExprFromDataType(int64), strict: true, wrapNumerical: false);
+        ExprHandle position = EngineExprs.Int64(ordinal);
         return PolarsWrapper.Add(PolarsWrapper.Lit(column.NextValue), PolarsWrapper.Mul(PolarsWrapper.Lit(column.Step), position));
     }
 

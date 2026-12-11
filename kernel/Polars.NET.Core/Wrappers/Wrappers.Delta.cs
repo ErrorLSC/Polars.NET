@@ -70,41 +70,16 @@ public readonly partial struct PolarsWrapper
             async, cancellationToken).ConfigureAwait(false);
         return Delta.DeltaKernelHistory.ToJson(entries, renameCollisions: true); // flattened into one row per commit
     }
-    public static ulong Optimize(
-        string path,
-        long targetSizeMb,
-        string? filterJson,
-        string[]? zOrderCols,
-        // Cloud Options
-        PlCloudProvider cloudProvider,
-        UIntPtr cloudRetries,
-        ulong cloudRetryTimeoutMs,
-        ulong cloudRetryInitBackoffMs,
-        ulong cloudRetryMaxBackoffMs,
-        ulong cloudCacheTtl,
-        string[]? cloudKeys,
-        string[]? cloudValues,
-        bool full = false
-    ) =>
-        DualMode.Sync(OptimizeAsync(path, targetSizeMb, filterJson, zOrderCols, cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
-            cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, full, async: false, default));
-
-    /// <inheritdoc cref="Optimize"/>
+    /// <summary>OPTIMIZE: compacts small files, or Z-orders (or clusters) the table's rows; returns the files written.</summary>
+    /// <param name="filterColumns">Partition filters' columns, beside <paramref name="filterValues"/> (a null value: the
+    /// column is null); null for the whole table.</param>
     public static async ValueTask<ulong> OptimizeAsync(
-        string path, long targetSizeMb, string? filterJson, string[]? zOrderCols, PlCloudProvider cloudProvider, UIntPtr cloudRetries,
+        string path, long targetSizeMb, string[]? filterColumns, string?[]? filterValues, string[]? zOrderCols, PlCloudProvider cloudProvider, UIntPtr cloudRetries,
         ulong cloudRetryTimeoutMs, ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs, ulong cloudCacheTtl, string[]? cloudKeys,
         string[]? cloudValues, bool full, bool async, CancellationToken cancellationToken)
     {
-        Dictionary<string, string?>? filters = null;
-        if (!string.IsNullOrEmpty(filterJson))
-        {
-            using var doc = System.Text.Json.JsonDocument.Parse(filterJson);
-            filters = new Dictionary<string, string?>(StringComparer.Ordinal);
-            foreach (var property in doc.RootElement.EnumerateObject())
-                filters[property.Name] = property.Value.ValueKind == System.Text.Json.JsonValueKind.Null ? null : property.Value.ToString();
-        }
-        var result = await Delta.DeltaKernelOptimize.OptimizeAsync(path, checked(targetSizeMb * 1024 * 1024), filters,
-            zOrderCols is { Length: > 0 } ? zOrderCols : null, new Delta.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
+        var result = await Delta.DeltaKernelOptimize.OptimizeAsync(path, checked(targetSizeMb * 1024 * 1024), Filters(filterColumns, filterValues),
+            zOrderCols, new Delta.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,
             cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues).WithProviderFrom(path), full, null, async, cancellationToken).ConfigureAwait(false);
         // The number of data files the optimize wrote.
         return (ulong)result.AddedFiles;
@@ -158,6 +133,25 @@ public readonly partial struct PolarsWrapper
         string path, int icebergCompatVersion, string[]? cloudKeys, string[]? cloudValues, bool async, CancellationToken cancellationToken) =>
         (ulong)await Delta.DeltaKernelAlter.UpgradeUniformAsync(path, icebergCompatVersion, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues),
             async, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>Table properties as keys and values side by side; null when none.</summary>
+    internal static Dictionary<string, string>? Properties(string[]? keys, string[]? values)
+    {
+        if (keys is not { Length: > 0 }) return null;
+        if (values is null || values.Length != keys.Length) throw new ArgumentException("Every property needs a value.", nameof(values));
+        var properties = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (int i = 0; i < keys.Length; i++) properties[keys[i]] = values[i];
+        return properties;
+    }
+
+    /// <summary>Identity columns as their parts side by side (start and step 1, GENERATED ALWAYS when not given).</summary>
+    internal static List<Delta.KernelIdentityColumn> IdentityColumns(string[]? columns, long[]? starts, long[]? steps, bool[]? generatedAlways)
+    {
+        List<Delta.KernelIdentityColumn> identity = [];
+        for (int i = 0; i < (columns?.Length ?? 0); i++)
+            identity.Add(new Delta.KernelIdentityColumn(columns![i], starts?[i] ?? 1, steps?[i] ?? 1, generatedAlways?[i] ?? true));
+        return identity;
+    }
 
     /// <summary>Partition filters as columns and values side by side (a null value: the column is null); null when none.</summary>
     internal static Dictionary<string, string?>? Filters(string[]? columns, string?[]? values)
@@ -353,10 +347,7 @@ public readonly partial struct PolarsWrapper
     public static async ValueTask SetTablePropertiesAsync(string path, string[] propKeys, string[] propValues, bool raiseIfNotExists, string[]? cloudKeys,
         string[]? cloudValues, bool async, CancellationToken cancellationToken)
     {
-        if (propKeys.Length != propValues.Length) throw new ArgumentException("Every property needs a value.", nameof(propValues));
-        var properties = new Dictionary<string, string>(StringComparer.Ordinal);
-        for (int i = 0; i < propKeys.Length; i++) properties[propKeys[i]] = propValues[i];
-        await Delta.DeltaKernelAlter.SetTablePropertiesAsync(path, properties, raiseIfNotExists, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues),
+        await Delta.DeltaKernelAlter.SetTablePropertiesAsync(path, Properties(propKeys, propValues) ?? [], raiseIfNotExists, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues),
             async, cancellationToken).ConfigureAwait(false);
     }
     // ---------------------------------------------------------
@@ -556,20 +547,8 @@ public readonly partial struct PolarsWrapper
         bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(schema);
-        Dictionary<string, string>? properties = null;
-        if (propertyKeys is { Length: > 0 })
-        {
-            if (propertyValues is null || propertyValues.Length != propertyKeys.Length)
-                throw new ArgumentException("Every property needs a value.", nameof(propertyValues));
-            properties = new Dictionary<string, string>(StringComparer.Ordinal);
-            for (int i = 0; i < propertyKeys.Length; i++) properties[propertyKeys[i]] = propertyValues[i];
-        }
-        List<Delta.KernelIdentityColumn> identity = [];
-        for (int i = 0; i < (identityColumns?.Length ?? 0); i++)
-        {
-            identity.Add(new Delta.KernelIdentityColumn(
-                identityColumns![i], identityStarts?[i] ?? 1, identitySteps?[i] ?? 1, identityGeneratedAlways?[i] ?? true));
-        }
+        Dictionary<string, string>? properties = Properties(propertyKeys, propertyValues);
+        List<Delta.KernelIdentityColumn> identity = IdentityColumns(identityColumns, identityStarts, identitySteps, identityGeneratedAlways);
         using DataFrameHandle empty = DataFrameFromSchema(schema, 0);
         var tableSchema = Delta.DeltaKernelWrite.SchemaOf(empty);
         var cloud = new Delta.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs,

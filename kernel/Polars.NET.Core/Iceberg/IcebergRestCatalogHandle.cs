@@ -199,7 +199,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
 
         cloud = Options(cloud, storage, location, vended => Bound(planning, Renewable(ns, table, loaded.Metadata.Location, chosenFor, loaded.Name, vended)));
 
-        IFileSystem fileSystem = location.Contains("://", StringComparison.Ordinal) ? new ObjectStoreFileSystem(location, cloud) : new LocalFileSystem(location);
+        IFileSystem fileSystem = Delta.ManagedStores.IsUrl(location) ? new ObjectStoreFileSystem(location, cloud) : new LocalFileSystem(location);
         return await IcebergKernelScan.ScanAsync(fileSystem, loaded.MetadataLocation, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, loaded.Name,
             async, cancellationToken, owner: fileSystem as IDisposable, loaded: loaded.Metadata, planner: planning?.Planner,
             hooks: includeRowLineage ? new IcebergKernelScan.ScanHooks(RowLineage: true) : null).ConfigureAwait(false);

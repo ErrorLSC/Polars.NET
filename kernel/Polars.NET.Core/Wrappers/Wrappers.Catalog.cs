@@ -383,16 +383,16 @@ public readonly partial struct PolarsWrapper
     }
 
     public static ulong CatalogOptimize(CatalogHandle handle, string catalogName, string schemaName, string tableName, long targetSizeMb,
-        string? filterJson, string[]? zOrderCols, PlCloudProvider cloudProvider, UIntPtr cloudRetries, ulong cloudRetryTimeoutMs,
+        string[]? filterColumns, string?[]? filterValues, string[]? zOrderCols, PlCloudProvider cloudProvider, UIntPtr cloudRetries, ulong cloudRetryTimeoutMs,
             ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs, ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues,
                 bool full = false) =>
-        DualMode.Sync(CatalogOptimizeAsync(handle, catalogName, schemaName, tableName, targetSizeMb, filterJson, zOrderCols, cloudProvider,
+        DualMode.Sync(CatalogOptimizeAsync(handle, catalogName, schemaName, tableName, targetSizeMb, filterColumns, filterValues, zOrderCols, cloudProvider,
             cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, full,
                 async: false, default));
 
     /// <inheritdoc cref="CatalogOptimize"/>
     public static async ValueTask<ulong> CatalogOptimizeAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
-        long targetSizeMb, string? filterJson, string[]? zOrderCols, PlCloudProvider cloudProvider, UIntPtr cloudRetries, ulong cloudRetryTimeoutMs,
+        long targetSizeMb, string[]? filterColumns, string?[]? filterValues, string[]? zOrderCols, PlCloudProvider cloudProvider, UIntPtr cloudRetries, ulong cloudRetryTimeoutMs,
             ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs, ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues, bool full,
                 bool async, CancellationToken cancellationToken)
     {
@@ -400,7 +400,7 @@ public readonly partial struct PolarsWrapper
             cloudKeys, cloudValues,
             "OPTIMIZE", allowMissing: false, async, cancellationToken).ConfigureAwait(false);
         using CatalogTable access = resolved!.Entered();
-        return await OptimizeAsync(access.Location, targetSizeMb, filterJson, zOrderCols, cloudProvider, cloudRetries, cloudRetryTimeoutMs,
+        return await OptimizeAsync(access.Location, targetSizeMb, filterColumns, filterValues, zOrderCols, cloudProvider, cloudRetries, cloudRetryTimeoutMs,
             cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, full, async, cancellationToken).ConfigureAwait(false);
     }
 
@@ -902,23 +902,6 @@ public readonly partial struct PolarsWrapper
                 ? $"Version 0 of {name} was written at {location}, but whether the catalog registered the table is not known (no answer): {e.Message}"
                 : $"Version 0 of {name} was written at {location}, but the catalog did not register the table: {e.Message}");
         }
-    }
-
-    private static Dictionary<string, string>? Properties(string[]? keys, string[]? values)
-    {
-        if (keys is not { Length: > 0 }) return null;
-        if (values is null || values.Length != keys.Length) throw new ArgumentException("Every property needs a value.", nameof(values));
-        var properties = new Dictionary<string, string>(StringComparer.Ordinal);
-        for (int i = 0; i < keys.Length; i++) properties[keys[i]] = values[i];
-        return properties;
-    }
-
-    private static List<Delta.KernelIdentityColumn> IdentityColumns(string[]? columns, long[]? starts, long[]? steps, bool[]? generatedAlways)
-    {
-        List<Delta.KernelIdentityColumn> identity = [];
-        for (int i = 0; i < (columns?.Length ?? 0); i++)
-            identity.Add(new Delta.KernelIdentityColumn(columns![i], starts?[i] ?? 1, steps?[i] ?? 1, generatedAlways?[i] ?? true));
-        return identity;
     }
 
     /// <summary>

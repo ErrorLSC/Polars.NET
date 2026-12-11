@@ -52,7 +52,7 @@ internal static partial class DeltaKernelAlter
         string tag = version.ToString(System.Globalization.CultureInfo.InvariantCulture);
         DeltaOptimizeResult? rewritten = await DeltaKernelOptimize.ReorgAsync(
             tablePath, cloud, table => [.. table.Snapshot.Files.Where(f => f.Tags?.GetValueOrDefault(IcebergCompat.VersionTag) != tag)],
-            128L * 1024 * 1024, "[]", async, cancellationToken).ConfigureAwait(false);
+            "[]", async, cancellationToken).ConfigureAwait(false);
         await RunAsync(tablePath, cloud, (table, a, ct) => IcebergCompat.UniformIceberg(table.Snapshot.Metadata.Configuration)
             ? ValueTask.FromResult<long?>(null)
             : AlterTable.SetPropertiesAsync(table.FileSystem, table.Snapshot, new Dictionary<string, string> { [IcebergCompat.EnabledFormatsKey] = "iceberg" },
@@ -234,11 +234,11 @@ internal static partial class DeltaKernelAlter
     private sealed class EngineRewriter(string tablePath, CloudArgs? cloud) : IFeatureRewriter
     {
         public async ValueTask<long?> PurgeDeletionVectorsAsync(bool async, CancellationToken cancellationToken) =>
-            (await DeltaKernelOptimize.ReorgAsync(tablePath, cloud, DeltaKernelOptimize.PurgeFiles, 128L * 1024 * 1024, "[]", async, cancellationToken)
+            (await DeltaKernelOptimize.ReorgAsync(tablePath, cloud, DeltaKernelOptimize.PurgeFiles, "[]", async, cancellationToken)
                 .ConfigureAwait(false))?.Version;
 
         public async ValueTask<long?> RewriteWidenedFilesAsync(bool async, CancellationToken cancellationToken) =>
-            (await DeltaKernelOptimize.ReorgAsync(tablePath, cloud, Widened, 128L * 1024 * 1024, "[]", async, cancellationToken).ConfigureAwait(false))?.Version;
+            (await DeltaKernelOptimize.ReorgAsync(tablePath, cloud, Widened, "[]", async, cancellationToken).ConfigureAwait(false))?.Version;
 
         /// <summary>
         /// Spark's REMOVE COLUMN MAPPING: every file rewritten under the logical column names (one by one, deleted

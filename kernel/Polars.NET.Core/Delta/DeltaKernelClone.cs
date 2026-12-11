@@ -118,7 +118,7 @@ internal static class DeltaKernelClone
 
     /// <summary>An escaped path of the source made absolute (one that is already, a clone's, stays).</summary>
     private static string Absolute(string escaped, string sourceRoot) =>
-        escaped.Contains("://", StringComparison.Ordinal) || escaped.StartsWith("file:", StringComparison.Ordinal)
+        ManagedStores.IsUrl(escaped) || escaped.StartsWith("file:", StringComparison.Ordinal)
             ? escaped
             : ManagedStores.IsUrl(sourceRoot)
                 ? $"{sourceRoot}/{escaped}"

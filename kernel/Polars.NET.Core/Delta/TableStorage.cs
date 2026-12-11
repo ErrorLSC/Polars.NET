@@ -14,7 +14,7 @@ internal static class TableStorage
     {
         IWritableFileSystem store;
         string root;
-        if (tablePath.Contains("://", StringComparison.Ordinal))
+        if (ManagedStores.IsUrl(tablePath))
         {
             root = tablePath.TrimEnd('/');
             store = new ObjectStoreFileSystem(root, cloud);

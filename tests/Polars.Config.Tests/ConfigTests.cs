@@ -1,7 +1,6 @@
 using Pl = Polars.CSharp.Polars;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
-using Kaminari.Sazanami.Json;
 
 namespace Polars.Config.Tests;
 
@@ -694,18 +693,5 @@ public class ConfigTests
             AppContext.SetSwitch("System.Text.Json.JsonSerializer.IsReflectionEnabledByDefault", true);
             Pl.Config.RestoreDefaults();
         }
-    }
-
-    [Fact]
-    [Trait("Config", "JsonDictionaryWriter")]
-    public void Test_JsonDictionaryWriter_SerializeDictionary()
-    {
-        var dict = new Dictionary<string, string>
-        {
-            ["key1"] = "val1",
-            ["key2"] = "val2"
-        };
-        string json = JsonDictionaryWriter.SerializeDictionary(dict);
-        Assert.Equal("{\"key1\":\"val1\",\"key2\":\"val2\"}", json);
     }
 }

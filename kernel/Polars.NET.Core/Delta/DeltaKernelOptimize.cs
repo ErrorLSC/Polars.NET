@@ -52,7 +52,7 @@ internal static class DeltaKernelOptimize
     /// FULL); otherwise only new data is clustered.</param>
     /// <param name="cubeSizes">The cube sizes of clustering; null for Spark's defaults (tests make them small).</param>
     public static DeltaOptimizeResult Optimize(
-        string tablePath, long targetFileSize = 128L * 1024 * 1024, IReadOnlyDictionary<string, string?>? partitionFilters = null,
+        string tablePath, long targetFileSize = KernelWriteOptions.DefaultTargetFileSize, IReadOnlyDictionary<string, string?>? partitionFilters = null,
         string[]? zOrderColumns = null, CloudArgs? cloud = null, bool full = false, CubeSizes? cubeSizes = null) =>
         DualMode.Sync(OptimizeAsync(tablePath, targetFileSize, partitionFilters, zOrderColumns, cloud, full, cubeSizes, async: false, default));
 
@@ -230,18 +230,14 @@ internal static class DeltaKernelOptimize
     /// <param name="tablePath">The table location: a local directory or a cloud URL.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
     /// <param name="choose">The files to rewrite, from the table as it is now.</param>
-    /// <param name="targetFileSize">The size, in bytes, files are packed toward.</param>
     /// <param name="predicate">The commit's <c>predicate</c> parameter, as Spark records the REORG's WHERE.</param>
-    internal static DeltaOptimizeResult? Reorg(
-        string tablePath, CloudArgs? cloud, Func<DmlTable, IReadOnlyList<AddAction>> choose, long targetFileSize = 128L * 1024 * 1024,
-        string predicate = "[]") =>
-        DualMode.Sync(ReorgAsync(tablePath, cloud, choose, targetFileSize, predicate, async: false, default));
-
-    /// <inheritdoc cref="Reorg"/>
+    /// <param name="async">Whether to run asynchronously.</param>
+    /// <param name="cancellationToken">Cancels the rewrite until its commit is sent.</param>
     internal static async ValueTask<DeltaOptimizeResult?> ReorgAsync(
-        string tablePath, CloudArgs? cloud, Func<DmlTable, IReadOnlyList<AddAction>> choose, long targetFileSize, string predicate, bool async,
+        string tablePath, CloudArgs? cloud, Func<DmlTable, IReadOnlyList<AddAction>> choose, string predicate, bool async,
         CancellationToken cancellationToken)
     {
+        const long targetFileSize = KernelWriteOptions.DefaultTargetFileSize;
         // Its own table and rollback: the files it writes are deleted again only if its own commit fails.
         DeltaOptimizeResult result = await ConflictRetry.RunAsync(
             (a, ct) => RunAsync(tablePath, cloud, table => PlanReorg(table, choose, targetFileSize, predicate, ct), a, ct),
@@ -295,12 +291,12 @@ internal static class DeltaKernelOptimize
     internal static ValueTask<DeltaOptimizeResult?> PurgeAsync(
         string tablePath, CloudArgs? cloud, IReadOnlyDictionary<string, string?>? partitionFilters, bool async, CancellationToken cancellationToken)
     {
-        if (partitionFilters is not { Count: > 0 }) return ReorgAsync(tablePath, cloud, PurgeFiles, 128L * 1024 * 1024, "[]", async, cancellationToken);
+        if (partitionFilters is not { Count: > 0 }) return ReorgAsync(tablePath, cloud, PurgeFiles, "[]", async, cancellationToken);
         return ReorgAsync(tablePath, cloud, table =>
         {
             List<(string Column, string? Value)> filters = PartitionFilters(table.Snapshot, partitionFilters);
             return [.. PurgeFiles(table).Where(file => InPartitions(table.Snapshot, file, filters))];
-        }, 128L * 1024 * 1024, WherePredicate(partitionFilters), async, cancellationToken);
+        }, WherePredicate(partitionFilters), async, cancellationToken);
     }
 
     /// <summary>

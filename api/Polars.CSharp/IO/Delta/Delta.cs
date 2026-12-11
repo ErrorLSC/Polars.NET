@@ -4,7 +4,6 @@ using Polars.NET.Core;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Wrappers;
 using Polars.NET.Core.Merging;
-using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.CSharp;
@@ -1270,20 +1269,10 @@ public static class Delta
         if (targetSizeMb <= 0)
             throw new ArgumentException("Target size must be greater than 0 MB.", nameof(targetSizeMb));
 
-        // 2. Prepare Parameters
-        // Serialize partition filters to JSON string for the Rust backend
-        string? filterJson = null;
-        if (partitionFilters != null && partitionFilters.Count > 0)
-        {
-            filterJson = JsonDictionaryWriter.SerializeDictionary(partitionFilters);
-        }
-
-        // Convert Z-Order columns to array (Rust FFI expects string[] or null)
-        string[]? zOrderColsArr = zOrderColumns?.ToArray();
-        if (zOrderColsArr != null && zOrderColsArr.Length == 0)
-        {
-            zOrderColsArr = null;
-        }
+        // 2. Prepare Parameters: partition filters as columns and values side by side
+        string[]? filterColumns = partitionFilters is { Count: > 0 } ? [.. partitionFilters.Keys] : null;
+        string?[]? filterValues = partitionFilters is { Count: > 0 } ? [.. partitionFilters.Values] : null;
+        string[]? zOrderColsArr = zOrderColumns is null ? null : [.. zOrderColumns];
 
         // 3. Parse Cloud Options
         // Unlike Restore, Optimize needs all cloud retry/timeout settings passed down
@@ -1295,7 +1284,8 @@ public static class Delta
         ulong result = await PolarsWrapper.OptimizeAsync(
             path,
             targetSizeMb,
-            filterJson,
+            filterColumns,
+            filterValues,
             zOrderColsArr,
             provider.ToNative(),
             retries,
