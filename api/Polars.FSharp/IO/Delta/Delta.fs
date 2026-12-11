@@ -1157,8 +1157,8 @@ type Delta =
     /// </param>
     /// <param name="vacuumModeFull">
     /// Specifies the vacuum mode:
-    /// <para>false (Lite): Only removes files that are explicitly referenced as removed in the transaction log. Faster.</para>
-    /// <para>true (Full): Scans the entire storage directory to find and remove any files not referenced in the transaction log (including orphan files from failed writes). Slower but more thorough.</para>
+    /// <para>true (Full, the default, as in Spark): lists the whole table and removes every file past the retention that the table no longer references, orphan files of failed writes included.</para>
+    /// <para>false (Lite, Spark's <c>VACUUM LITE</c>): removes only the files the log removed, read from the commits made before the retention since the last vacuum; no listing. Refused when the log no longer holds those commits (after log cleanup): run a full vacuum once.</para>
     /// </param>
     /// <param name="cloudOptions">Cloud storage credentials and configuration (e.g. AWS Keys, Azure Secrets).</param>
     /// <returns>The number of files deleted (or selected for deletion in dry-run mode).</returns>
@@ -1184,8 +1184,8 @@ type Delta =
     /// </param>
     /// <param name="vacuumModeFull">
     /// Specifies the vacuum mode:
-    /// <para>false (Lite): Only removes files that are explicitly referenced as removed in the transaction log. Faster.</para>
-    /// <para>true (Full): Scans the entire storage directory to find and remove any files not referenced in the transaction log (including orphan files from failed writes). Slower but more thorough.</para>
+    /// <para>true (Full, the default, as in Spark): lists the whole table and removes every file past the retention that the table no longer references, orphan files of failed writes included.</para>
+    /// <para>false (Lite, Spark's <c>VACUUM LITE</c>): removes only the files the log removed, read from the commits made before the retention since the last vacuum; no listing. Refused when the log no longer holds those commits (after log cleanup): run a full vacuum once.</para>
     /// </param>
     /// <param name="cloudOptions">Cloud storage credentials and configuration (e.g. AWS Keys, Azure Secrets).</param>
     /// <returns>The number of files deleted (or selected for deletion in dry-run mode).</returns>
@@ -1205,7 +1205,7 @@ type Delta =
 
             let pEnforce = defaultArg enforceRetention true
             let pDryRun = defaultArg dryRun false
-            let pFull = defaultArg vacuumModeFull false
+            let pFull = defaultArg vacuumModeFull true
 
             // Vacuum doesn't need full retry mechanisms, just auth keys
             let _, _, _, _, _, _, cKeys, cVals = CloudOptions.ParseCloudOptions cloudOptions
@@ -3087,8 +3087,9 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// </param>
     /// <param name="dryRun">If true, the method returns the number of files that *would* be deleted without actually removing them.</param>
     /// <param name="vacuumModeFull">
-    /// If true, performs a full scan of the object store to find unreferenced files. 
-    /// If false (Lite mode), uses the Delta log to identify files to be removed.
+    /// True (the default, as in Spark): lists the whole table and removes every file past the retention it no longer
+    /// references. False (Spark's <c>VACUUM LITE</c>): only the files the log removed, read from the commits since the
+    /// last vacuum; refused when the log no longer holds them (run a full vacuum once).
     /// </param>
     /// <param name="cloudOptions">Cloud-specific configurations and credentials resolved via Unity Catalog.</param>
     /// <returns>The total number of physical files deleted from storage (or identified for deletion if <paramref name="dryRun"/> is true).</returns>
@@ -3126,8 +3127,9 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
     /// </param>
     /// <param name="dryRun">If true, the method returns the number of files that *would* be deleted without actually removing them.</param>
     /// <param name="vacuumModeFull">
-    /// If true, performs a full scan of the object store to find unreferenced files. 
-    /// If false (Lite mode), uses the Delta log to identify files to be removed.
+    /// True (the default, as in Spark): lists the whole table and removes every file past the retention it no longer
+    /// references. False (Spark's <c>VACUUM LITE</c>): only the files the log removed, read from the commits since the
+    /// last vacuum; refused when the log no longer holds them (run a full vacuum once).
     /// </param>
     /// <param name="cloudOptions">Cloud-specific configurations and credentials resolved via Unity Catalog.</param>
     /// <returns>The total number of physical files deleted from storage (or identified for deletion if <paramref name="dryRun"/> is true).</returns>
@@ -3152,7 +3154,7 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
             let retentionArg = defaultArg retentionHours -1
             let enforce = defaultArg enforceRetention true
             let dry = defaultArg dryRun false
-            let fullMode = defaultArg vacuumModeFull false
+            let fullMode = defaultArg vacuumModeFull true
 
             let! __r1 = PolarsWrapper.CatalogVacuumAsync(
                             this.Handle,

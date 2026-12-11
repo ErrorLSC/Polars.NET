@@ -1032,13 +1032,13 @@ public static class Delta
     /// </param>
     /// <param name="vacuumModeFull">
     /// Specifies the vacuum mode:
-    /// <para>false (Lite): Only removes files that are explicitly referenced as removed in the transaction log. Faster.</para>
-    /// <para>true (Full): Scans the entire storage directory to find and remove any files not referenced in the transaction log (including orphan files from failed writes). Slower but more thorough.</para>
+    /// <para>true (Full, the default, as in Spark): lists the whole table and removes every file past the retention that the table no longer references, orphan files of failed writes included.</para>
+    /// <para>false (Lite, Spark's <c>VACUUM LITE</c>): removes only the files the log removed, read from the commits made before the retention since the last vacuum; no listing. Refused when the log no longer holds those commits (after log cleanup): run a full vacuum once.</para>
     /// </param>
     /// <param name="cloudOptions">Cloud storage credentials and configuration (e.g. AWS Keys, Azure Secrets).</param>
     /// <returns>The number of files deleted (or selected for deletion in dry-run mode).</returns>
     public static long Vacuum(string path, int? retentionHours = null, bool enforceRetention = true, bool dryRun = false,
-        bool vacuumModeFull = false, CloudOptions? cloudOptions = null) =>
+        bool vacuumModeFull = true, CloudOptions? cloudOptions = null) =>
         DualMode.Sync(VacuumCore(path, retentionHours, enforceRetention, dryRun, vacuumModeFull, cloudOptions, async: false, default));
 
     /// <inheritdoc cref="Vacuum(string, int?, bool, bool, bool, CloudOptions?)"/>
@@ -1056,13 +1056,13 @@ public static class Delta
     /// </param>
     /// <param name="vacuumModeFull">
     /// Specifies the vacuum mode:
-    /// <para>false (Lite): Only removes files that are explicitly referenced as removed in the transaction log. Faster.</para>
-    /// <para>true (Full): Scans the entire storage directory to find and remove any files not referenced in the transaction log (including orphan files from failed writes). Slower but more thorough.</para>
+    /// <para>true (Full, the default, as in Spark): lists the whole table and removes every file past the retention that the table no longer references, orphan files of failed writes included.</para>
+    /// <para>false (Lite, Spark's <c>VACUUM LITE</c>): removes only the files the log removed, read from the commits made before the retention since the last vacuum; no listing. Refused when the log no longer holds those commits (after log cleanup): run a full vacuum once.</para>
     /// </param>
     /// <param name="cloudOptions">Cloud storage credentials and configuration (e.g. AWS Keys, Azure Secrets).</param>
     /// <param name="cancellationToken">Cancels the operation until its commit is sent; a commit sent is not cancelled.</param>
     public static Task<long> VacuumAsync(string path, int? retentionHours = null, bool enforceRetention = true, bool dryRun = false,
-        bool vacuumModeFull = false, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
+        bool vacuumModeFull = true, CloudOptions? cloudOptions = null, CancellationToken cancellationToken = default) =>
         VacuumCore(path, retentionHours, enforceRetention, dryRun, vacuumModeFull, cloudOptions, async: true, cancellationToken).AsTask();
 
     internal static async ValueTask<long> VacuumCore(string path, int? retentionHours, bool enforceRetention, bool dryRun, bool vacuumModeFull,

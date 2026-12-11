@@ -14,10 +14,10 @@ internal static class DeltaKernelVacuum
     /// <param name="retentionHours">How long removed files are kept; the table's retention when null.</param>
     /// <param name="enforceRetention">Refuse a retention shorter than the table's.</param>
     /// <param name="dryRun">Only report what would be deleted.</param>
-    /// <param name="full">List the whole table, so files no commit references go too; else only removed files.</param>
+    /// <param name="full">List the whole table, so files no commit references go too (the default, as in Spark); else only the files the log removed (Spark's VACUUM LITE).</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
     public static VacuumResult Vacuum(
-        string tablePath, double? retentionHours = null, bool enforceRetention = true, bool dryRun = false, bool full = false,
+        string tablePath, double? retentionHours = null, bool enforceRetention = true, bool dryRun = false, bool full = true,
         CloudArgs? cloud = null) =>
         DualMode.Sync(VacuumAsync(tablePath, retentionHours, enforceRetention, dryRun, full, cloud, async: false, default));
 

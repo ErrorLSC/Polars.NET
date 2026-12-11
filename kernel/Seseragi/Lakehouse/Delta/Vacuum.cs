@@ -43,12 +43,12 @@ public static class Vacuum
     /// <param name="enforceRetention">Refuse a retention shorter than the table's (which would break time travel and
     /// may delete files concurrent writers are still committing).</param>
     /// <param name="dryRun">Only report what would be deleted.</param>
-    /// <param name="mode">Which files to consider.</param>
+    /// <param name="mode">Which files to consider: by default every file under the table, as Spark does.</param>
     /// <param name="now">The current time; the clock when null.</param>
     /// <exception cref="DeltaException">The retention is too short, or the table cannot be written by this kernel.</exception>
     public static VacuumResult Run(
         IWritableFileSystem fileSystem, Snapshot snapshot, TimeSpan? retention = null, bool enforceRetention = true, bool dryRun = false,
-        VacuumMode mode = VacuumMode.Lite, DateTimeOffset? now = null) =>
+        VacuumMode mode = VacuumMode.Full, DateTimeOffset? now = null) =>
         DualMode.Sync(RunAsync(fileSystem, snapshot, retention, enforceRetention, dryRun, mode, now, async: false, default));
 
     /// <inheritdoc cref="Run"/>

@@ -573,4 +573,15 @@ public class DeltaTableOperationTests
         Assert.Equal(1, Count(path, Col("W") == Lit(new DateTime(2024, 1, 1, 8, 0, 0))));
         Assert.Equal(0, Count(path, Col("W") == Lit(new DateTime(2024, 1, 1, 0, 0, 0))));
     });
+
+    [Fact]
+    public void Vacuum_is_full_by_default_as_in_Spark() => InDirectory("vacuumdefault", path =>
+    {
+        Write(path, [new Row(1, "a")]);
+        string orphan = Path.Combine(path, "orphan.parquet");
+        File.WriteAllText(orphan, "never committed");
+        File.SetLastWriteTimeUtc(orphan, DateTime.UtcNow.AddDays(-30));
+        Assert.Equal(0, Delta.Vacuum(path, dryRun: true, vacuumModeFull: false)); // the log removed nothing
+        Assert.Equal(1, Delta.Vacuum(path, dryRun: true));                         // the listing finds the orphan
+    });
 }

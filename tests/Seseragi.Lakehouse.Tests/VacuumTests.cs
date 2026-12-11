@@ -52,7 +52,7 @@ public class VacuumTests
     public void Lite_DeletesOnlyFilesRemovedLongerAgoThanTheRetention()
     {
         var (fs, latest) = Table();
-        VacuumResult result = Vacuum.Run(fs, latest, now: Now);
+        VacuumResult result = Vacuum.Run(fs, latest, mode: VacuumMode.Lite, now: Now);
 
         Assert.Equal(["a.parquet"], result.Files);
         Assert.Equal(10, result.Bytes);
@@ -70,7 +70,7 @@ public class VacuumTests
 
         // As Spark, it records the last commit before the retention it read, and starts after it next time: nothing left.
         Assert.Equal("""{"latestCommitVersionOutsideOfRetentionWindow":2}""", LastVacuumInfo(fs));
-        Assert.Empty(Vacuum.Run(fs, after, now: Now).Files);
+        Assert.Empty(Vacuum.Run(fs, after, mode: VacuumMode.Lite, now: Now).Files);
         Assert.Equal(after.Version, Snapshot.Load(fs).Version);
     }
 
@@ -83,7 +83,7 @@ public class VacuumTests
         Snapshot fromCheckpoint = Snapshot.Load(fs);
         Assert.DoesNotContain(fromCheckpoint.Tombstones, r => r.Path == "a.parquet");
 
-        Assert.Equal(["a.parquet"], Vacuum.Run(fs, fromCheckpoint, now: Now).Files);
+        Assert.Equal(["a.parquet"], Vacuum.Run(fs, fromCheckpoint, mode: VacuumMode.Lite, now: Now).Files);
     }
 
     [Fact]
@@ -95,14 +95,14 @@ public class VacuumTests
         fs.Delete("_delta_log/00000000000000000001.json");
         Snapshot cleaned = Snapshot.Load(fs);
 
-        Assert.Contains("Please run VACUUM FULL", Assert.Throws<DeltaException>(() => Vacuum.Run(fs, cleaned, now: Now)).Message);
+        Assert.Contains("Please run VACUUM FULL", Assert.Throws<DeltaException>(() => Vacuum.Run(fs, cleaned, mode: VacuumMode.Lite, now: Now)).Message);
 
         // A full vacuum records no commit; one that read the log up to a version still in it lets a lite one go on.
         Vacuum.Run(fs, cleaned, mode: VacuumMode.Full, now: Now);
         Assert.Equal("{}", LastVacuumInfo(fs));
-        Assert.Throws<DeltaException>(() => Vacuum.Run(fs, Snapshot.Load(fs), now: Now));
+        Assert.Throws<DeltaException>(() => Vacuum.Run(fs, Snapshot.Load(fs), mode: VacuumMode.Lite, now: Now));
         fs.Put("_delta_log/_last_vacuum_info", """{"latestCommitVersionOutsideOfRetentionWindow":2}""");
-        Assert.Empty(Vacuum.Run(fs, Snapshot.Load(fs), now: Now).Files); // a.parquet went with the full vacuum
+        Assert.Empty(Vacuum.Run(fs, Snapshot.Load(fs), mode: VacuumMode.Lite, now: Now).Files); // a.parquet went with the full vacuum
         Assert.Equal("""{"latestCommitVersionOutsideOfRetentionWindow":2}""", LastVacuumInfo(fs));
     }
 
@@ -128,8 +128,8 @@ public class VacuumTests
         Assert.Contains("a.parquet", Data(fs));
         Assert.Equal(latest.Version, Snapshot.Load(fs).Version);
 
-        Assert.Contains("shorter than the table's", Assert.Throws<DeltaException>(() => Vacuum.Run(fs, latest, TimeSpan.FromHours(1), now: Now)).Message);
-        VacuumResult forced = Vacuum.Run(fs, latest, TimeSpan.FromHours(1), enforceRetention: false, now: Now);
+        Assert.Contains("shorter than the table's", Assert.Throws<DeltaException>(() => Vacuum.Run(fs, latest, TimeSpan.FromHours(1), mode: VacuumMode.Lite, now: Now)).Message);
+        VacuumResult forced = Vacuum.Run(fs, latest, TimeSpan.FromHours(1), enforceRetention: false, mode: VacuumMode.Lite, now: Now);
         Assert.Equal(["a.parquet", "b.parquet"], forced.Files);
     }
 
@@ -150,7 +150,7 @@ public class VacuumTests
             .Add(new AddAction { Path = "f.parquet", DeletionVector = second }).Commit();
         CommittedAt(fs, 31, 31, 30);
 
-        VacuumResult result = Vacuum.Run(fs, Snapshot.Load(fs), now: Now);
+        VacuumResult result = Vacuum.Run(fs, Snapshot.Load(fs), mode: VacuumMode.Lite, now: Now);
 
         Assert.Equal([first.FilePath()], result.Files);
         Assert.NotNull(fs.ReadAll(second.FilePath()));
@@ -200,8 +200,16 @@ public class VacuumTests
         fs.PutBytes("_change_data/cdc-old.parquet", [1]);
         fs.PutBytes("_change_data/cdc-new.parquet", [1]);
 
-        VacuumResult result = Vacuum.Run(fs, Snapshot.Load(fs), now: Now);
+        VacuumResult result = Vacuum.Run(fs, Snapshot.Load(fs), mode: VacuumMode.Lite, now: Now);
         Assert.Equal(["_change_data/cdc-old.parquet"], result.Files);
         Assert.Equal(7, result.Bytes);
+    }
+
+    [Fact]
+    public void A_vacuum_is_full_unless_asked_to_be_lite_as_in_Spark()
+    {
+        var (fs, latest) = Table();
+        Assert.Contains("orphan.parquet", Vacuum.Run(fs, latest, dryRun: true, now: Now).Files);
+        Assert.DoesNotContain("orphan.parquet", Vacuum.Run(fs, latest, dryRun: true, mode: VacuumMode.Lite, now: Now).Files);
     }
 }

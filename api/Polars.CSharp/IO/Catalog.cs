@@ -1145,14 +1145,15 @@ public class UnityCatalog(string workspaceUrl, string bearerToken) : IDisposable
     /// </param>
     /// <param name="dryRun">If true, the method returns the number of files that *would* be deleted without actually removing them.</param>
     /// <param name="vacuumModeFull">
-    /// If true, performs a full scan of the object store to find unreferenced files.
-    /// If false (Lite mode), uses the Delta log to identify files to be removed.
+    /// True (the default, as in Spark): lists the whole table and removes every file past the retention it no longer
+    /// references. False (Spark's <c>VACUUM LITE</c>): only the files the log removed, read from the commits since the
+    /// last vacuum; refused when the log no longer holds them (run a full vacuum once).
     /// </param>
     /// <param name="cloudOptions">Cloud-specific configurations and credentials resolved via Unity Catalog.</param>
     /// <returns>The total number of physical files deleted from storage (or identified for deletion if <paramref name="dryRun"/> is true).</returns>
     /// <exception cref="ArgumentException">Thrown when <paramref name="retentionHours"/> is a negative value.</exception>
     public long DeltaVacuum(string catalogName, string schemaName, string tableName, int? retentionHours = null, bool enforceRetention = true,
-        bool dryRun = false, bool vacuumModeFull = false, CloudOptions? cloudOptions = null) =>
+        bool dryRun = false, bool vacuumModeFull = true, CloudOptions? cloudOptions = null) =>
         DualMode.Sync(DeltaVacuumCore(catalogName, schemaName, tableName, retentionHours, enforceRetention, dryRun, vacuumModeFull, cloudOptions,
             async: false, default));
 
@@ -1170,13 +1171,14 @@ public class UnityCatalog(string workspaceUrl, string bearerToken) : IDisposable
     /// </param>
     /// <param name="dryRun">If true, the method returns the number of files that *would* be deleted without actually removing them.</param>
     /// <param name="vacuumModeFull">
-    /// If true, performs a full scan of the object store to find unreferenced files.
-    /// If false (Lite mode), uses the Delta log to identify files to be removed.
+    /// True (the default, as in Spark): lists the whole table and removes every file past the retention it no longer
+    /// references. False (Spark's <c>VACUUM LITE</c>): only the files the log removed, read from the commits since the
+    /// last vacuum; refused when the log no longer holds them (run a full vacuum once).
     /// </param>
     /// <param name="cloudOptions">Cloud-specific configurations and credentials resolved via Unity Catalog.</param>
     /// <param name="cancellationToken">Cancels the operation until its commit is sent (the files written are then deleted); a commit sent is not cancelled.</param>
     public Task<long> DeltaVacuumAsync(string catalogName, string schemaName, string tableName, int? retentionHours = null,
-        bool enforceRetention = true, bool dryRun = false, bool vacuumModeFull = false, CloudOptions? cloudOptions = null,
+        bool enforceRetention = true, bool dryRun = false, bool vacuumModeFull = true, CloudOptions? cloudOptions = null,
         CancellationToken cancellationToken = default) =>
         DeltaVacuumCore(catalogName, schemaName, tableName, retentionHours, enforceRetention, dryRun, vacuumModeFull, cloudOptions, async: true,
             cancellationToken).AsTask();

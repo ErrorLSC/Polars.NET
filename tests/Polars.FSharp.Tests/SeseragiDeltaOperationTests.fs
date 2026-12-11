@@ -834,10 +834,10 @@ let ``Vacuum deletes replaced and orphan files on disk, and the table reads the 
         Directory.CreateDirectory(Path.Combine(path, ".staging")) |> ignore
         let before = Directory.GetFiles(path, "*", SearchOption.AllDirectories) |> Array.filter (fun f -> not (f.Contains "_delta_log"))
 
-        // Removed moments ago: within the default 7 days only the month-old orphan would go, and a shorter
-        // retention needs the check off.
-        Assert.Equal<string seq>([ "region=west/orphan.parquet" ], (DeltaKernelVacuum.Vacuum(path, dryRun = true, full = true)).Files)
-        Assert.Empty((DeltaKernelVacuum.Vacuum(path)).Files)
+        // Removed moments ago: within the default 7 days only the month-old orphan would go (a full vacuum, the
+        // default, lists it; a lite one reads only the log), and a shorter retention needs the check off.
+        Assert.Equal<string seq>([ "region=west/orphan.parquet" ], (DeltaKernelVacuum.Vacuum(path, dryRun = true)).Files)
+        Assert.Empty((DeltaKernelVacuum.Vacuum(path, full = false)).Files)
         Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> DeltaKernelVacuum.Vacuum(path, 0.0) |> ignore) |> ignore
 
         let dry = DeltaKernelVacuum.Vacuum(path, 0.0, enforceRetention = false, dryRun = true, full = true)
