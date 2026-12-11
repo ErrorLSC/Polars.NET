@@ -40,7 +40,13 @@ public static partial class AlterTable
         DualMode.Sync(RenameColumnAsync(fileSystem, table, column, newName, now, async: false, default));
 
     /// <inheritdoc cref="RenameColumn"/>
-    public static async ValueTask<long> RenameColumnAsync(IWritableFileSystem fileSystem, Snapshot table, string column, string newName, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
+    /// <remarks>
+    /// <c>dependents</c>, when given, is called with the column's path (in the schema's names) before it changes: it
+    /// refuses the change when expressions the kernel cannot read depend on the column (CHECK constraints, generated
+    /// columns; Spark's checkDependentExpressions).
+    /// </remarks>
+    public static async ValueTask<long> RenameColumnAsync(IWritableFileSystem fileSystem, Snapshot table, string column, string newName, DateTimeOffset? now, bool async,
+        CancellationToken cancellationToken, Action<IReadOnlyList<string>>? dependents = null)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -55,6 +61,7 @@ public static partial class AlterTable
         var parent = (StructType)TypeAt(schema, steps[..^1]);
         if (parent.Fields.FirstOrDefault(f => string.Equals(f.Name, newName, StringComparison.OrdinalIgnoreCase)) is { } taken)
             throw new DeltaException($"Cannot rename '{Display(steps)}': a column '{Display([.. steps[..^1], new Step(StepKind.Field, taken.Name)])}' already exists.");
+        dependents?.Invoke([.. steps.Select(s => s.Name)]);
 
         string old = steps[^1].Name;
         var renamed = (StructType)Replace(schema, steps[..^1], 0, type => new StructType(
@@ -92,7 +99,13 @@ public static partial class AlterTable
         DualMode.Sync(DropColumnsAsync(fileSystem, table, columns, ifExists, now, async: false, default));
 
     /// <inheritdoc cref="DropColumns"/>
-    public static async ValueTask<long?> DropColumnsAsync(IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<string> columns, bool ifExists, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
+    /// <remarks>
+    /// <c>dependents</c>, when given, is called with the column's path (in the schema's names) before it changes: it
+    /// refuses the change when expressions the kernel cannot read depend on the column (CHECK constraints, generated
+    /// columns; Spark's checkDependentExpressions).
+    /// </remarks>
+    public static async ValueTask<long?> DropColumnsAsync(IWritableFileSystem fileSystem, Snapshot table, IReadOnlyList<string> columns, bool ifExists, DateTimeOffset? now,
+        bool async, CancellationToken cancellationToken, Action<IReadOnlyList<string>>? dependents = null)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -132,6 +145,7 @@ public static partial class AlterTable
                 throw new DeltaException(steps.Count == 1
                     ? $"Cannot drop '{shown}': it is the table's only column."
                     : $"Cannot drop '{shown}': it is the only field of {Display(steps[..^1])}.");
+            dependents?.Invoke([.. steps.Select(s => s.Name)]);
             string name = steps[^1].Name;
             schema = (StructType)Replace(schema, steps[..^1], 0, type => new StructType([.. ((StructType)type).Fields.Where(f => f.Name != name)]));
             RewriteStatsColumns(configuration, steps, _ => null);
@@ -156,7 +170,13 @@ public static partial class AlterTable
         DualMode.Sync(ChangeColumnTypeAsync(fileSystem, table, column, type, now, async: false, default));
 
     /// <inheritdoc cref="ChangeColumnType"/>
-    public static async ValueTask<long?> ChangeColumnTypeAsync(IWritableFileSystem fileSystem, Snapshot table, string column, DeltaType type, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
+    /// <remarks>
+    /// <c>dependents</c>, when given, is called with the column's path (in the schema's names) before it changes: it
+    /// refuses the change when expressions the kernel cannot read depend on the column (CHECK constraints, generated
+    /// columns; Spark's checkDependentExpressions).
+    /// </remarks>
+    public static async ValueTask<long?> ChangeColumnTypeAsync(IWritableFileSystem fileSystem, Snapshot table, string column, DeltaType type, DateTimeOffset? now, bool async,
+        CancellationToken cancellationToken, Action<IReadOnlyList<string>>? dependents = null)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(table);
@@ -175,6 +195,7 @@ public static partial class AlterTable
         if (!SchemaEvolution.WideningEnabled(table.Metadata, table.Protocol))
             throw new DeltaException(
                 $"Changing '{shown}' from {current} to {type} needs type widening: set {SchemaEvolution.EnableTypeWideningKey} to true first.");
+        dependents?.Invoke([.. steps.Select(s => s.Name)]);
 
         // The table's schema with the one type replaced, merged in as a widening write would: the change is recorded
         // where Spark records it (on the field, or on the nearest field with the path to the element, key or value).

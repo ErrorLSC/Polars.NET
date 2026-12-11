@@ -305,6 +305,28 @@ public class DeltaTableOperationTests
         Assert.Equal([new Row(1, "a")], Rows<Row>(path));
     });
 
+    [Fact]
+    public void Columns_that_constraints_or_generated_columns_read_are_not_dropped_renamed_or_retyped() => InDirectory("dependents", path =>
+    {
+        Delta.CreateTable(path, PolarsSchema.From<Wide>(), generatedColumns: [new("N", "CAST(Id AS BIGINT) * 2")], properties: new()
+        {
+            ["delta.columnMapping.mode"] = "name", ["delta.enableTypeWidening"] = "true",
+        });
+        Delta.AddConstraint(path, "named", "length(S) > 0");
+        const string ByConstraint = "because this column is referenced by the following check constraint(s):\ndelta.constraints.named -> length(S) > 0";
+        Assert.Equal($"Cannot alter column S {ByConstraint}", Refusal(() => Delta.DropColumns(path, ["s"])));
+        Assert.Equal($"Cannot alter column S {ByConstraint}", Refusal(() => Delta.RenameColumn(path, "S", "T")));
+        const string ByGenerated = "because this column is referenced by the following generated column(s):\nN -> CAST(Id AS BIGINT) * 2";
+        Assert.Equal($"Cannot alter column Id {ByGenerated}", Refusal(() => Delta.ChangeColumnType(path, "Id", DataType.Int64)));
+        Assert.Equal($"Cannot alter column Id {ByGenerated}", Refusal(() => Delta.RenameColumn(path, "Id", "Key")));
+        Assert.Equal(1, Latest(path).Version); // nothing committed after the constraint
+
+        // Once the constraint is gone, the column goes too.
+        Delta.DropConstraint(path, "named");
+        Delta.DropColumns(path, ["S"]);
+        Assert.Equal(["Id", "N"], Latest(path).Schema.Fields.Select(f => f.Name));
+    });
+
     // ---- REPLACE TABLE ----
 
     [Fact]
