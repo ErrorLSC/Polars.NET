@@ -534,21 +534,17 @@ public static class ActionParser
         return texts.Take(JsonStrings.Unescape(content, texts.GetSpan(content.Length), slot.Start));
     }
 
-    // A string's value: its content unescaped.
+    // A string's value: its content unescaped (into scratch written before it is read: not zeroed).
+    [System.Runtime.CompilerServices.SkipLocalsInit]
     private static string Text(ReadOnlySpan<byte> source, Slot slot)
     {
         ReadOnlySpan<byte> content = source.Slice(slot.Start, slot.Length);
         if (!slot.Escaped) return Encoding.UTF8.GetString(content);
         const int StackBytes = 512;
-        byte[]? rented = content.Length > StackBytes ? System.Buffers.ArrayPool<byte>.Shared.Rent(content.Length) : null;
-        Span<byte> buffer = rented ?? stackalloc byte[StackBytes];
-        try
-        {
-            return Encoding.UTF8.GetString(buffer[..JsonStrings.Unescape(content, buffer, slot.Start)]);
-        }
-        finally
-        {
-            if (rented is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
-        }
+        if (content.Length <= StackBytes) return Unescaped(content, stackalloc byte[StackBytes], slot.Start);
+        using var scratch = new NativeByteBuffer(content.Length, pooled: true);
+        return Unescaped(content, scratch.Span, slot.Start);
+
+        static string Unescaped(ReadOnlySpan<byte> content, Span<byte> into, int at) => Encoding.UTF8.GetString(into[..JsonStrings.Unescape(content, into, at)]);
     }
 }

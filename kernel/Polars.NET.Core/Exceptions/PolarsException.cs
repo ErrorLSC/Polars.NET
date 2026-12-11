@@ -106,16 +106,7 @@ internal static partial class ErrorHelper
         {
             unsafe
             {
-                var utf8Span = new ReadOnlySpan<byte>((void*)ptr, (int)len);
-                int charCount = Encoding.UTF8.GetCharCount(utf8Span);
-
-                // Allocate UTF-16 chars on stack for common lengths to avoid intermediate heap allocation
-                Span<char> charBuffer = charCount <= 512
-                    ? stackalloc char[charCount]
-                    : new char[charCount];
-
-                int actualChars = Encoding.UTF8.GetChars(utf8Span, charBuffer);
-                return new string(charBuffer[..actualChars]);
+                return Encoding.UTF8.GetString(new ReadOnlySpan<byte>((void*)ptr, (int)len));
             }
         }
         finally
