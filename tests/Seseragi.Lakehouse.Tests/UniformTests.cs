@@ -21,6 +21,14 @@ public class UniformTests
     public void Timestamp_defaults_without_a_zone_are_UTC(string literal, string json) =>
         Assert.Equal(json, UniformSchema.DefaultValue(literal, new Kaminari.Seseragi.Lakehouse.Delta.Schema.PrimitiveType(Kaminari.Seseragi.Lakehouse.Delta.Schema.PrimitiveType.Timestamp), "ts"));
 
+    [Theory]
+    [InlineData("1.5", 10, 2, "\"1.50\"")]
+    [InlineData("-7", 5, 0, "\"-7\"")]
+    [InlineData("1.555", 10, 2, "\"1.56\"")] // rounded to the scale, as before
+    [InlineData("123456789012345678901234567890123.45", 38, 2, "\"123456789012345678901234567890123.45\"")] // past .NET's decimal
+    public void Decimal_defaults_keep_the_column_scale(string literal, int precision, int scale, string json) =>
+        Assert.Equal(json, UniformSchema.DefaultValue(literal, new Kaminari.Seseragi.Lakehouse.Delta.Schema.DecimalType(precision, scale), "d"));
+
     [Fact]
     public void TheNameMapping_IsTheTextDeltaSparksConverterStores()
     {

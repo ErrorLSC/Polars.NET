@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
@@ -164,8 +165,7 @@ internal static class UniformSchema
         {
             return type switch
             {
-                DecimalType d => Json(w => w.WriteStringValue(decimal.Parse(t, NumberStyles.Float, CultureInfo.InvariantCulture)
-                    .ToString("F" + d.Scale.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture))),
+                DecimalType d => Json(w => w.WriteStringValue(Decimal(t, d))),
                 DeltaPrimitive p => p.Name switch
                 {
                     DeltaPrimitive.String => Json(w => w.WriteStringValue(Unquote(t))),
@@ -190,6 +190,12 @@ internal static class UniformSchema
         }
 
         static string Json(Action<Utf8JsonWriter> write) => JsonText.Write(write);
+
+        // At the column's scale, all its digits (past .NET's decimal too); more fraction digits are rounded.
+        static string Decimal(string s, DecimalType d) =>
+            DecimalText.TryParse(Encoding.UTF8.GetBytes(s), d.Precision, d.Scale, out Int128 unscaled)
+                ? DecimalText.Format(unscaled, d.Scale, strip: false)
+                : decimal.Parse(s, NumberStyles.Float, CultureInfo.InvariantCulture).ToString("F" + d.Scale.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
 
         static string Unquote(string s) =>
             s.Length > 1 && ((s[0] == '\'' && s[^1] == '\'') || (s[0] == '"' && s[^1] == '"'))
