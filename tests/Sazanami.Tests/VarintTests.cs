@@ -4,7 +4,8 @@ namespace Sazanami.Tests;
 
 /// <summary>
 /// <see cref="Varint"/>: every length from 1 to 10 bytes on every path (one byte inline, the 8-byte load, byte by byte
-/// near the end of the data), the zigzag mapping, and refusals of truncated, overlong and overflowing varints.
+/// near the end of the data; written with the 8-byte store and byte by byte), the zigzag mapping, and refusals of
+/// truncated, overlong and overflowing varints.
 /// </summary>
 public class VarintTests
 {
@@ -35,10 +36,7 @@ public class VarintTests
         byte[][] inputs = [encoded, [.. encoded, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]];
         foreach (byte[] data in inputs)
         {
-            int position = 0;
-            Assert.True(Varint.TryRead(data, ref position, out ulong read));
-            Assert.Equal(value, read);
-            Assert.Equal(encoded.Length, position);
+            Assert.Equal((value, encoded.Length), Varint.Read(data, 0));
         }
     }
 
@@ -51,7 +49,7 @@ public class VarintTests
         int position = 1;
         foreach (ulong value in values)
         {
-            Assert.True(Varint.TryRead(data, ref position, out ulong read));
+            (ulong read, position) = Varint.Read(data, position);
             Assert.Equal(value, read);
         }
         Assert.Equal(data.Length, position);
@@ -74,15 +72,14 @@ public class VarintTests
         bool[] endsInside = [true, true, true, false, false, false, false, true];
         for (int i = 0; i < bad.Length; i++)
         {
-            int position = 0;
-            Assert.False(Varint.TryRead(bad[i], ref position, out ulong value));
-            Assert.Equal(0, position);
-            Assert.Equal(0UL, value);
-            Assert.Equal(endsInside[i], Varint.EndsInside(bad[i], position));
+            Assert.Equal((0UL, -1), Varint.Read(bad[i], 0));
+            Assert.Equal(endsInside[i], Varint.EndsInside(bad[i], 0));
+            // At an offset too, on the 8-byte load where the data leaves room.
+            byte[] padded = [0x05, .. bad[i]];
+            Assert.Equal((0UL, -1), Varint.Read(padded, 1));
         }
         // A position past the end reads nothing.
-        int past = 5;
-        Assert.False(Varint.TryRead([0x01], ref past, out _));
+        Assert.Equal((0UL, -1), Varint.Read([0x01], 5));
     }
 
     [Fact]
@@ -99,20 +96,15 @@ public class VarintTests
                 v >>= 7;
                 bytes.Add(v != 0 ? (byte)(b | 0x80) : b);
             } while (v != 0);
-            int position = 0;
-            Assert.True(Varint.TryRead128([.. bytes], ref position, out UInt128 read));
-            Assert.Equal(value, read);
-            Assert.Equal(bytes.Count, position);
+            Assert.Equal((value, bytes.Count), Varint.Read128([.. bytes], 0));
         }
         Assert.Equal(19, Encoded128(UInt128.MaxValue));
         // A nineteenth byte above 3 holds bits past the 128th; a twentieth byte is too many; cut short is refused.
         byte[] overflow = [.. Enumerable.Repeat((byte)0xFF, 18), 0x04];
         byte[] tooLong = [.. Enumerable.Repeat((byte)0x80, 19), 0x00];
-        int at = 0;
-        Assert.False(Varint.TryRead128(overflow, ref at, out _));
-        Assert.False(Varint.TryRead128(tooLong, ref at, out _));
-        Assert.False(Varint.TryRead128([0xFF, 0xFF], ref at, out _));
-        Assert.Equal(0, at);
+        Assert.Equal(((UInt128)0, -1), Varint.Read128(overflow, 0));
+        Assert.Equal(((UInt128)0, -1), Varint.Read128(tooLong, 0));
+        Assert.Equal(((UInt128)0, -1), Varint.Read128([0xFF, 0xFF], 0));
         // Zigzag of 128 bits.
         Assert.Equal(Int128.MinValue, Varint.ZigZag(UInt128.MaxValue));
         Assert.Equal((Int128)(-3), Varint.ZigZag((UInt128)5));
@@ -136,19 +128,27 @@ public class VarintTests
         }
     }
 
-    [Fact]
-    public void Written_varints_read_back_and_take_their_length()
+    [Theory]
+    [MemberData(nameof(Values))]
+    public void Written_varints_read_back_and_take_their_length(ulong value)
     {
-        ulong[] values = [0, 1, 127, 128, 255, 300, 16383, 16384, (1UL << 21) - 1, 1UL << 21, (1UL << 56) - 1, 1UL << 56, (1UL << 63) - 1, 1UL << 63, ulong.MaxValue];
-        Span<byte> buffer = stackalloc byte[Varint.MaxLength];
-        foreach (ulong value in values)
+        int length = Math.Max(1, (64 - System.Numerics.BitOperations.LeadingZeroCount(value) + 6) / 7);
+        Assert.Equal(length, Varint.Length(value));
+        Assert.Equal(Encode(value), Written(Varint.MaxLength));
+        // Every room from the varint's length up: one 8-byte store once there are 8 bytes (beyond the varint, at most
+        // up to the eighth byte overwritten), byte by byte below.
+        for (int room = length; room <= 12; room++)
+            Assert.Equal(Encode(value), Written(room));
+        Assert.Equal((value, length), Varint.Read(Written(Varint.MaxLength), 0));
+
+        byte[] Written(int room)
         {
-            int n = Varint.Write(buffer, value);
-            Assert.Equal(Varint.Length(value), n);
-            Assert.Equal(Math.Max(1, (64 - System.Numerics.BitOperations.LeadingZeroCount(value) + 6) / 7), n);
-            int at = 0;
-            Assert.True(Varint.TryRead(buffer[..n], ref at, out ulong read));
-            Assert.Equal((value, n), (read, at));
+            byte[] buffer = [.. Enumerable.Repeat((byte)0xEE, 16)];
+            int n = Varint.Write(buffer.AsSpan(0, room), value);
+            Assert.Equal(length, n);
+            Assert.All(buffer[Math.Max(n, 8)..], b => Assert.Equal(0xEE, b));
+            if (room < 8) Assert.All(buffer[n..], b => Assert.Equal(0xEE, b));
+            return buffer[..n];
         }
     }
 
@@ -163,9 +163,7 @@ public class VarintTests
             UInt128 encoded = Varint.ToZigZag(value);
             Assert.Equal(value, Varint.ZigZag(encoded));
             int n = Varint.Write128(buffer, encoded);
-            int at = 0;
-            Assert.True(Varint.TryRead128(buffer[..n], ref at, out UInt128 read));
-            Assert.Equal((encoded, n), (read, at));
+            Assert.Equal((encoded, n), Varint.Read128(buffer[..n], 0));
         }
     }
 }

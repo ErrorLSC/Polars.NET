@@ -101,8 +101,9 @@ internal static class DeltaBinaryPacked
     /// <summary>An unsigned LEB128 value (at most <paramref name="bits"/> bits).</summary>
     private static long Uleb(ReadOnlySpan<byte> data, ref int position, string what, int bits = 63)
     {
-        if (!Varint.TryRead(data, ref position, out ulong value))
-            throw new ParquetFormatException($"a DELTA_BINARY_PACKED {what} is {(Varint.EndsInside(data, position) ? "cut short" : "too long")}.");
+        (ulong value, int end) = Varint.Read(data, position);
+        if (end < 0) throw new ParquetFormatException($"a DELTA_BINARY_PACKED {what} is {(Varint.EndsInside(data, position) ? "cut short" : "too long")}.");
+        position = end;
         if (bits < 64 && value > long.MaxValue) throw new ParquetFormatException($"a DELTA_BINARY_PACKED {what} is too large.");
         return (long)value;
     }

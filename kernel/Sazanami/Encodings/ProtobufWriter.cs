@@ -116,7 +116,8 @@ internal readonly struct ProtobufWriter(NativeBufferWriter output)
         Span<byte> written = output.Written;
         int start = token + LengthRoom, length = written.Length - start;
         if ((uint)token > (uint)written.Length - LengthRoom) throw new InvalidOperationException("The message ended was not begun here.");
-        int n = Encodings.Varint.Write(written[token..], (ulong)length);
+        // Into the room alone: given 8 bytes, Write stores 8 at once, over the start of the message.
+        int n = Encodings.Varint.Write(written.Slice(token, LengthRoom), (ulong)length);
         if (n == LengthRoom) return;
         written.Slice(start, length).CopyTo(written[(token + n)..]);
         output.Unwrite(LengthRoom - n);

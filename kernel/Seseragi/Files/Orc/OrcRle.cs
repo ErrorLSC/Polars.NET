@@ -192,10 +192,13 @@ internal static class OrcRle
     ];
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static long ReadVarint(ReadOnlySpan<byte> stream, ref int pos, bool signed) =>
-        Varint.TryRead(stream, ref pos, out ulong raw)
-            ? signed ? Varint.ZigZag(raw) : (long)raw
-            : throw new InvalidDataException("A varint of the integer stream is damaged or runs past its end.");
+    internal static long ReadVarint(ReadOnlySpan<byte> stream, ref int pos, bool signed)
+    {
+        (ulong raw, int end) = Varint.Read(stream, pos);
+        if (end < 0) throw new InvalidDataException("A varint of the integer stream is damaged or runs past its end.");
+        pos = end;
+        return signed ? Varint.ZigZag(raw) : (long)raw;
+    }
 
     internal static InvalidDataException Ended(long read, long wanted) => new($"The stream ends after {read} of its {wanted} values.");
 

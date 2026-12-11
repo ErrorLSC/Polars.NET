@@ -52,7 +52,13 @@ internal ref struct ProtobufReader(ReadOnlySpan<byte> data)
 
     /// <summary>A varint field's value (uint32, uint64, int64, bool and enum fields).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public ulong ReadVarint() => Varint.TryRead(_data, ref _position, out ulong value) ? value : throw Damaged("varint");
+    public ulong ReadVarint()
+    {
+        (ulong value, int end) = Varint.Read(_data, _position);
+        if (end < 0) throw Damaged("varint");
+        _position = end;
+        return value;
+    }
 
     /// <summary>A sint32 or sint64 field's value (zigzag-encoded).</summary>
     public long ReadSInt64() => Varint.ZigZag(ReadVarint());

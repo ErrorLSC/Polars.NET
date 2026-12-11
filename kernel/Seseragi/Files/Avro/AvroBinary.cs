@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Encodings;
 
 namespace Kaminari.Seseragi.Files.Avro;
 
@@ -20,65 +21,15 @@ internal ref struct AvroSpanReader(ReadOnlySpan<byte> data)
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long ReadLong()
     {
-        // Fast path: one-byte varints are the common case for lengths, counts and branch indexes.
-        if ((uint)Position < (uint)_data.Length)
-        {
-            byte b = _data[Position];
-            if (b < 0x80)
-            {
-                Position++;
-                return (long)((ulong)b >> 1) ^ -(long)(b & 1);
-            }
-        }
-        return ReadLongSlow();
+        (ulong value, int end) = Varint.Read(_data, Position);
+        if (end < 0) throw BadVarint();
+        Position = end;
+        return Varint.ZigZag(value);
     }
 
-    // Sazanami's Varint decodes the same way; reading through it (or its bit helpers) read a file of a million rows 4-5 %
-    // slower: the calls into the other assembly are not inlined on this path, which most timestamps and large longs take.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private long ReadLongSlow()
-    {
-        // Multi-byte varints up to 8 bytes (values below 2^55 after zigzag, e.g. microsecond timestamps) decode
-        // branch-free from one 8-byte load: find the terminating byte, mask it off, compact the 7-bit groups.
-        if (_data.Length - Position >= 8)
-        {
-            ulong word = BinaryPrimitives.ReadUInt64LittleEndian(_data[Position..]);
-            ulong stops = ~word & 0x8080808080808080UL;
-            if (stops != 0)
-            {
-                int length = (System.Numerics.BitOperations.TrailingZeroCount(stops) >> 3) + 1;
-                Position += length;
-                ulong raw = length == 8 ? word : word & ((1UL << (length * 8)) - 1);
-                ulong value = CompactSevenBitGroups(raw);
-                return (long)(value >> 1) ^ -(long)(value & 1);
-            }
-        }
-        return ReadLongBytewise();
-    }
-
-    /// <summary>Packs the low 7 bits of each of 8 little-endian bytes into 56 contiguous bits (SWAR).</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static ulong CompactSevenBitGroups(ulong x)
-    {
-        x &= 0x7F7F7F7F7F7F7F7FUL;
-        x = (x & 0x007F007F007F007FUL) | ((x & 0x7F007F007F007F00UL) >> 1);
-        x = (x & 0x00003FFF00003FFFUL) | ((x & 0x3FFF00003FFF0000UL) >> 2);
-        return (x & 0x000000000FFFFFFFUL) | ((x & 0x0FFFFFFF00000000UL) >> 4);
-    }
-
-    private long ReadLongBytewise()
-    {
-        ulong value = 0;
-        for (int shift = 0; ; shift += 7)
-        {
-            if ((uint)Position >= (uint)_data.Length) throw Truncated();
-            byte b = _data[Position++];
-            // The tenth byte may only hold the 64th bit.
-            if (shift == 63 && b > 1) throw new AvroFormatException("An Avro varint is longer than 10 bytes, or holds more than 64 bits.");
-            value |= (ulong)(b & 0x7F) << shift;
-            if (b < 0x80) return (long)(value >> 1) ^ -(long)(value & 1);
-        }
-    }
+    private readonly AvroFormatException BadVarint() => Varint.EndsInside(_data, Position) ? Truncated()
+        : new AvroFormatException("An Avro varint is longer than 10 bytes, or holds more than 64 bits.");
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int ReadInt()
@@ -213,44 +164,7 @@ internal sealed class AvroBufferWriter(int initialCapacity = 64 * 1024) : IDispo
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void WriteLong(long value)
-    {
-        ulong n = (ulong)((value << 1) ^ (value >> 63));
-        var span = GetSpan(10);
-        if (n < 0x80)
-        {
-            span[0] = (byte)n;
-            Length++;
-            return;
-        }
-        if (n < 1UL << 56)
-        {
-            // Up to 8 bytes in one store: spread the 7-bit groups into bytes, set the continuation bits (SWAR).
-            int length = (64 - System.Numerics.BitOperations.LeadingZeroCount(n) + 6) / 7;
-            ulong continuation = 0x8080808080808080UL & ((1UL << ((length - 1) * 8)) - 1);
-            BinaryPrimitives.WriteUInt64LittleEndian(span, SpreadSevenBitGroups(n) | continuation);
-            Length += length;
-            return;
-        }
-        int i = 0;
-        while (n >= 0x80)
-        {
-            span[i++] = (byte)(n | 0x80);
-            n >>= 7;
-        }
-        span[i++] = (byte)n;
-        Length += i;
-    }
-
-    /// <summary>Spreads 56 bits into the low 7 bits of 8 little-endian bytes (inverse of
-    /// <see cref="AvroSpanReader.CompactSevenBitGroups"/>).</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static ulong SpreadSevenBitGroups(ulong x)
-    {
-        x = (x & 0x000000000FFFFFFFUL) | ((x & 0x00FFFFFFF0000000UL) << 4);
-        x = (x & 0x00003FFF00003FFFUL) | ((x & 0x0FFFC0000FFFC000UL) << 2);
-        return (x & 0x007F007F007F007FUL) | ((x & 0x3F803F803F803F80UL) << 1);
-    }
+    public void WriteLong(long value) => Length += Varint.Write(GetSpan(Varint.MaxLength), Varint.ToZigZag(value));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteBoolean(bool value)

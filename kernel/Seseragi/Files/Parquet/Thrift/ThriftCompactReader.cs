@@ -270,8 +270,13 @@ internal ref struct ThriftCompactReader(ReadOnlySpan<byte> data)
         return slice;
     }
 
-    private ulong ReadVarint() => Varint.TryRead(_data, ref _position, out ulong value) ? value
-        : throw (Varint.EndsInside(_data, _position) ? Truncated() : new ParquetFormatException("A varint in the Parquet metadata is too long."));
+    private ulong ReadVarint()
+    {
+        (ulong value, int end) = Varint.Read(_data, _position);
+        if (end < 0) throw Varint.EndsInside(_data, _position) ? Truncated() : new ParquetFormatException("A varint in the Parquet metadata is too long.");
+        _position = end;
+        return value;
+    }
 
     private static ParquetFormatException Truncated() => new("The Parquet metadata is truncated or damaged.");
 }

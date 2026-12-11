@@ -930,15 +930,19 @@ internal sealed class DecimalColumn(int column, string path, Decimal128Type type
                     pos = 0;
                 }
                 long scale = blockScales[i];
-                if (scale == type.Scale && Varint.TryRead(data, ref pos, out ulong small))
+                (ulong small, int end) = scale == type.Scale ? Varint.Read(data, pos) : (0, -1);
+                if (end >= 0)
                 {
+                    pos = end;
                     long unscaled = Varint.ZigZag(small);
                     if (longsChecked && (unscaled >= most || unscaled <= -most)) throw Unfit(decoding, done + i, unscaled, type.Scale);
                     slots[i] = unscaled;
                     continue;
                 }
                 // Another scale, or a value beyond 64 bits (the 64-bit read leaves the position where it was).
-                if (!Varint.TryRead128(data, ref pos, out UInt128 raw)) throw Invalid(decoding, $"value {done + i}'s varint is damaged or runs past the DATA stream");
+                (UInt128 raw, end) = Varint.Read128(data, pos);
+                if (end < 0) throw Invalid(decoding, $"value {done + i}'s varint is damaged or runs past the DATA stream");
+                pos = end;
                 Int128 value = Varint.ZigZag(raw);
                 if (scale != type.Scale)
                 {

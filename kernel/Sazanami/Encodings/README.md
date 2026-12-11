@@ -10,11 +10,20 @@ dictionaries. Look here before writing a packer, a varint or a hash table of you
 | Values of 0–32 bits packed least significant bit first (Parquet's hybrid encoding, Arrow bitmaps) | `BitPacker` / `BitUnpacking` (`BitUnpack` is its fast path, whole groups of 8) |
 | Values of 1–64 bits packed most significant bit first (ORC's run-length encodings) | `BitPackingMsb` / `BitUnpackingMsb` |
 | A kernel generated per bit width (constant shifts and offsets) | `BitWidths` (widths 1–64 as types) |
-| Base-128 varints, zigzag (Protocol Buffers, ORC, Avro, Parquet's Thrift and encodings) | `Varint` (`TryRead`, `EndsInside` to tell a cut-short varint from an overlong one, `Write`, `ZigZag`, `ToZigZag`) |
+| Base-128 varints, zigzag (Protocol Buffers, ORC, Avro, Parquet's Thrift and encodings) | `Varint` (`Read` / `Read128`: the value and the position after it, `EndsInside` to tell a cut-short varint from an overlong one, `Write`, `ZigZag`, `ToZigZag`) |
 | Parquet's `BYTE_STREAM_SPLIT` | `ByteStreamSplit` |
 | The Protocol Buffers wire format | `ProtobufReader` (a `ref struct` over a span) / `ProtobufWriter` (into a `NativeBufferWriter`) |
 | Distinct values in order of first appearance, with the index of each (dictionary encoding) | `FixedValueDictionary<T>` (fixed-width values) / `ByteArrayDictionary` (byte strings) |
 | A fast non-cryptographic hash of bytes | `ByteHash` (`Of`, `Mix`) |
+
+## Varints
+
+`Varint.Read(data, position)` returns the value with the position after it (-1 when the varint is cut short, overlong
+or overflows), instead of taking the position by reference: a position passed by `ref` to the call that decodes the
+longer varints keeps the caller's position in memory for the whole caller, and Avro reads through that shape were
+11–12 % slower (inside one assembly as much as across two). Keep the shape when adding a reader of this kind.
+`Write` stores up to 8 bytes at once when the destination has 8: give it only the room the varint may take when bytes
+after it are already written (`ProtobufWriter.End`).
 
 ## Dictionaries
 

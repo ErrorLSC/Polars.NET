@@ -275,7 +275,9 @@ internal sealed class OrcSeekIndex : IDisposable
                 ReadOnlySpan<byte> packed = inner.ReadBytes();
                 for (int at = 0; at < packed.Length;)
                 {
-                    if (!Varint.TryRead(packed, ref at, out ulong value)) return $"entry {entry}'s positions are damaged";
+                    (ulong value, int end) = Varint.Read(packed, at);
+                    if (end < 0) return $"entry {entry}'s positions are damaged";
+                    at = end;
                     if (n == count) return $"entry {entry} holds more than {count} positions";
                     target[n++] = (long)value;
                 }
