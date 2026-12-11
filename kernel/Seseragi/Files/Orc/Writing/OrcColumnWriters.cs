@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -430,9 +431,11 @@ internal sealed class BooleanColumnWriter : OrcColumnWriter
     protected override void WriteValues(IArrowArray array, ReadOnlySpan<int> positions)
     {
         var booleans = (BooleanArray)array;
+        ReadOnlySpan<byte> bits = booleans.ValueBuffer.Span;
+        int offset = booleans.Offset;
         foreach (int p in positions)
         {
-            bool value = booleans.GetValue(p)!.Value;
+            bool value = BitUtility.GetBit(bits, offset + p);
             _bits.Write(value);
             Group.Add(value);
         }
@@ -590,12 +593,8 @@ internal sealed class FloatColumnWriter : OrcColumnWriter
         if (array is FloatArray floats)
         {
             ReadOnlySpan<float> values = floats.Values;
-            foreach (int p in positions)
-            {
-                BinaryPrimitives.WriteSingleLittleEndian(_data.GetSpan(4), values[p]);
-                _data.Advance(4);
-                Group.Add(values[p]);
-            }
+            WriteData(values, positions);
+            foreach (int p in positions) Group.Add(values[p]);
             if (Bloom is { } bloom)
             {
                 foreach (int p in positions) bloom.AddDouble(values[p]);
@@ -604,16 +603,36 @@ internal sealed class FloatColumnWriter : OrcColumnWriter
         else
         {
             ReadOnlySpan<double> values = ((DoubleArray)array).Values;
-            foreach (int p in positions)
-            {
-                BinaryPrimitives.WriteDoubleLittleEndian(_data.GetSpan(8), values[p]);
-                _data.Advance(8);
-                Group.Add(values[p]);
-            }
+            WriteData(values, positions);
+            foreach (int p in positions) Group.Add(values[p]);
             if (Bloom is { } bloom)
             {
                 foreach (int p in positions) bloom.AddDouble(values[p]);
             }
+        }
+    }
+
+    // The values at the positions as little-endian bytes: in one write when they lie side by side (no nulls among them),
+    // else gathered a block at a time (one write per block, not a span and an advance per value).
+    private void WriteData<T>(ReadOnlySpan<T> values, ReadOnlySpan<int> positions) where T : unmanaged
+    {
+        if (positions.IsEmpty) return;
+        if (BitConverter.IsLittleEndian && positions[^1] - positions[0] == positions.Length - 1)
+        {
+            _data.Write(MemoryMarshal.AsBytes(values.Slice(positions[0], positions.Length)));
+            return;
+        }
+        Span<T> block = stackalloc T[256];
+        for (int start = 0; start < positions.Length; start += block.Length)
+        {
+            int n = Math.Min(block.Length, positions.Length - start);
+            for (int k = 0; k < n; k++) block[k] = values[positions[start + k]];
+            Span<byte> bytes = MemoryMarshal.AsBytes(block[..n]);
+            if (!BitConverter.IsLittleEndian)
+            {
+                for (int at = 0; at < bytes.Length; at += Unsafe.SizeOf<T>()) bytes.Slice(at, Unsafe.SizeOf<T>()).Reverse();
+            }
+            _data.Write(bytes);
         }
     }
 
