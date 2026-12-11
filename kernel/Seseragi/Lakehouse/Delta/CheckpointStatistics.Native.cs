@@ -13,7 +13,7 @@ namespace Kaminari.Seseragi.Lakehouse.Delta;
 internal sealed partial class CheckpointStatistics
 {
     /// <summary>How a typed column's values are appended (the Arrow builder its node gives).</summary>
-    private enum ValueKind { Int8, Int16, Int32, Int64, Float, Double, Date, Timestamp, Boolean, String, Binary, Decimal }
+    private enum ValueKind { Int8, Int16, Int32, Int64, Float, Double, Date, Timestamp, WallTimestamp, Boolean, String, Binary, Decimal }
 
     /// <summary>
     /// Appends the typed columns of add actions straight into native Arrow builders (the <c>partitionValues_parsed</c>
@@ -142,14 +142,17 @@ internal sealed partial class CheckpointStatistics
                 case ValueKind.String:
                     ((NativeBinaryBuilder)builder).AppendUtf8(text);
                     return true;
+                // Dates and timestamps as Spark types them: its cast for a partition value, its JSON reader for statistics
+                // (a wall time's zone left out of a partition value, refused in statistics).
                 case ValueKind.Date:
-                    if (!DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly date)) return false;
-                    ((NativeFixedWidthBuilder<int>)builder).Append(date.DayNumber - EpochDay);
+                    if (!SparkDates.TryParseDate(text, out int days)) return false;
+                    ((NativeFixedWidthBuilder<int>)builder).Append(days);
                     return true;
-                case ValueKind.Timestamp:
-                    if (!DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-                            out DateTimeOffset ts)) return false;
-                    ((NativeFixedWidthBuilder<long>)builder).Append((ts.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / TimeSpan.TicksPerMicrosecond);
+                case ValueKind.Timestamp or ValueKind.WallTimestamp:
+                    long micros;
+                    if (!(kind == ValueKind.Timestamp ? SparkDates.TryParseTimestamp(text, out micros) : SparkDates.TryParseTimestampNtz(text, allowZone: partition, out micros)))
+                        return false;
+                    ((NativeFixedWidthBuilder<long>)builder).Append(micros);
                     return true;
                 case ValueKind.Double when !partition:
                     // A float column widened to double keeps its old statistics as text in some writers.
@@ -485,7 +488,7 @@ internal sealed partial class CheckpointStatistics
                 ((NativeBinaryBuilder)builder).Append(utf8);
                 return true;
             }
-            if (leaf.Kind is not (ValueKind.Decimal or ValueKind.Date or ValueKind.Timestamp or ValueKind.Double)) return false;
+            if (leaf.Kind is not (ValueKind.Decimal or ValueKind.Date or ValueKind.Timestamp or ValueKind.WallTimestamp or ValueKind.Double)) return false;
             if (utf8.Length > 256) return false; // longer than any date, timestamp or 38-digit decimal
             Span<char> text = stackalloc char[256];
             int length = Encoding.UTF8.GetChars(utf8, text);

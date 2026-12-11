@@ -1,4 +1,3 @@
-using System.Numerics;
 using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
@@ -109,7 +108,7 @@ internal sealed partial class CheckpointStatistics
                 PrimitiveType.Date => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int32, Annotation: Annotation.Date), ValueKind.Date),
                 // Spark writes INT96 here; INT64 microseconds is the modern encoding every reader takes for a timestamp.
                 PrimitiveType.Timestamp => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int64, Annotation: Annotation.TimestampMicros), ValueKind.Timestamp),
-                PrimitiveType.TimestampNtz => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int64, Annotation: Annotation.LocalTimestampMicros), ValueKind.Timestamp),
+                PrimitiveType.TimestampNtz => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.Int64, Annotation: Annotation.LocalTimestampMicros), ValueKind.WallTimestamp),
                 PrimitiveType.Boolean => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.Boolean), ValueKind.Boolean),
                 PrimitiveType.Binary => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.ByteArray), ValueKind.Binary),
                 _ => (new ParquetLeaf(name, Repetition.Optional, PhysicalType.ByteArray, Utf8: true), ValueKind.String),

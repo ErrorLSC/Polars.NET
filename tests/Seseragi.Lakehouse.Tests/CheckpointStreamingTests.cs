@@ -100,4 +100,32 @@ public class CheckpointStreamingTests
         Assert.Equal("{}", partitions[^1]);
         Assert.Equal("1000", Snapshot.Load(memory).Files.Single(f => f.Path == "p=1000/part-wide.parquet").PartitionValues["p"]);
     }
+
+    [Fact]
+    public void Dates_and_timestamps_are_typed_as_Spark_types_them()
+    {
+        // Partition values as Spark's cast reads them (unpadded fields; a wall time's zone left out), statistics as its
+        // JSON reader does (a wall time with a zone is none).
+        var memory = new MemoryFileSystem();
+        var metadata = new MetadataAction
+        {
+            Id = "t",
+            SchemaString = """{"type":"struct","fields":[{"name":"ts","type":"timestamp_ntz","nullable":true,"metadata":{}},{"name":"d","type":"date","nullable":true,"metadata":{}},{"name":"w","type":"timestamp_ntz","nullable":true,"metadata":{}}]}""",
+            PartitionColumns = ["d", "w"],
+        };
+        Transaction.Create(memory, new ProtocolAction { MinReaderVersion = 3, MinWriterVersion = 7, ReaderFeatures = ["timestampNtz"], WriterFeatures = ["timestampNtz"] }, metadata)
+            .Add(new AddAction
+            {
+                Path = "a.parquet", Size = 1,
+                PartitionValues = new Dictionary<string, string?> { ["d"] = "2024-1-5", ["w"] = "2024-01-01 08:00:00+08:00" },
+                Stats = """{"numRecords":1,"minValues":{"ts":"2024-01-01T08:00:00.000+08:00"},"maxValues":{"ts":"2024-01-01T09:00:00.000"},"nullCount":{"ts":0}}""",
+            })
+            .Commit();
+
+        byte[] written = memory.ReadAll(Checkpoints.Write(memory, Snapshot.Load(memory)))!;
+        Assert.Equal("{d:19727d,w:1704096000000000us}", CheckpointRead.Column(written, "add", "partitionValues_parsed").Single(v => v is not null));
+        string stats = CheckpointRead.Column(written, "add", "stats_parsed").Single(v => v is not null)!;
+        Assert.Contains("maxValues:{ts:1704099600000000us}", stats);
+        Assert.DoesNotContain("minValues:{ts:", stats);
+    }
 }

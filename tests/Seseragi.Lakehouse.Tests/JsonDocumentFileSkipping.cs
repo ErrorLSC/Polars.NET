@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Text;
 using Kaminari.Samidare.IR;
 using Kaminari.Seseragi.Files.Pruning;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
@@ -63,7 +64,7 @@ internal sealed class JsonDocumentFileSkipping
     /// <param name="Float32Stats">A double column widened from float: older files' statistics are float values.</param>
     /// <param name="Scale">The scale of a decimal.</param>
     /// <param name="Storage">The stored width of an integer or decimal: 4, 8, or the bytes of a fixed-length decimal.</param>
-    private sealed record Leaf(string[] Physical, Kind Kind, bool IsPartition, bool Float32Stats, int Scale, int Storage);
+    private sealed record Leaf(string[] Physical, Kind Kind, bool IsPartition, bool Float32Stats, int Scale, int Storage, bool Wall = false);
 
     /// <summary>Adds the field's leaves under <paramref name="parent"/>; a struct's fields under it, those with no testable leaf left out.</summary>
     private static void Add(PruneTree tree, PruneColumn? parent, StructField field, string[] parentPath, bool partition, List<Leaf> leaves)
@@ -86,7 +87,7 @@ internal sealed class JsonDocumentFileSkipping
     /// </summary>
     private static (LeafColumn?, Leaf)? Compared(StructField field, string[] physical, bool partition)
     {
-        Leaf L(Kind kind, int storage = 0, int scale = 0, bool float32 = false) => new(physical, kind, partition, float32, scale, storage);
+        Leaf L(Kind kind, int storage = 0, int scale = 0, bool float32 = false, bool wall = false) => new(physical, kind, partition, float32, scale, storage, wall);
 
         switch (field.Type)
         {
@@ -113,7 +114,7 @@ internal sealed class JsonDocumentFileSkipping
                     PrimitiveType.Boolean => (new LeafColumn(Arrow.BooleanType.Default, StoredBounds.Boolean), L(Kind.Boolean)),
                     PrimitiveType.Date => (new LeafColumn(Arrow.Date32Type.Default, StoredBounds.Int32), L(Kind.Date, 4)),
                     PrimitiveType.Timestamp => (new LeafColumn(new Arrow.TimestampType(Arrow.TimeUnit.Microsecond, "UTC"), StoredBounds.Int64), L(Kind.Timestamp, 8)),
-                    PrimitiveType.TimestampNtz => (new LeafColumn(new Arrow.TimestampType(Arrow.TimeUnit.Microsecond, (string?)null), StoredBounds.Int64), L(Kind.Timestamp, 8)),
+                    PrimitiveType.TimestampNtz => (new LeafColumn(new Arrow.TimestampType(Arrow.TimeUnit.Microsecond, (string?)null), StoredBounds.Int64), L(Kind.Timestamp, 8, wall: true)),
                     _ => null, // binary, variant: no statistics of their values
                 };
             default:
@@ -242,11 +243,13 @@ internal sealed class JsonDocumentFileSkipping
                 return Encoding.UTF8.GetBytes(text);
             case Kind.Boolean when bool.TryParse(text, out bool b):
                 return [b ? (byte)1 : (byte)0];
-            case Kind.Date when DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly date):
-                return IntegerBytes(date.DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber, 4);
-            case Kind.Timestamp when DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTimeOffset ts):
-                return Int64Bytes((ts.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10);
+            // As Spark reads them: its cast for a partition value, its JSON reader for statistics.
+            case Kind.Date when SparkDates.TryParseDate(text, out int days):
+                return IntegerBytes(days, 4);
+            case Kind.Timestamp when column.Wall && SparkDates.TryParseTimestampNtz(text, allowZone: column.IsPartition, out long wall):
+                return Int64Bytes(wall);
+            case Kind.Timestamp when !column.Wall && SparkDates.TryParseTimestamp(text, out long micros):
+                return Int64Bytes(micros);
             default:
                 return null;
         }

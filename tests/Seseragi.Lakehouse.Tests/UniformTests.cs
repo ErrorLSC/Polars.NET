@@ -104,4 +104,24 @@ public class UniformTests
     [InlineData("file:///tmp/t", "s3://other/x.parquet", "s3://other/x.parquet")]
     public void DataFiles_ResolveUnderTheTable_Decoded(string table, string logPath, string hadoop) =>
         Assert.Equal(hadoop, HadoopPaths.Resolve(table, logPath));
+
+    [Fact]
+    public void Metrics_read_dates_and_timestamps_as_Spark_reads_them()
+    {
+        // Delta's converter reads statistics with Spark's JSON reader: unpadded fields and offsets read, a wall time
+        // with a zone none (no bound).
+        var metadata = new MetadataAction
+        {
+            Id = "t",
+            SchemaString = $$"""{"type":"struct","fields":[{{Column(1, "day", "date")}},{{Column(2, "ts", "timestamp")}},{{Column(3, "w", "timestamp_ntz")}},{{Column(4, "z", "timestamp_ntz")}}]}""",
+        };
+        var (_, lower, _) = new UniformFiles("file:///tmp/t", metadata, new PartitionSpec(0, [])).Metrics("""
+            {"numRecords":1,
+             "minValues":{"col-1":"2024-1-2","col-2":"2024-01-02T11:04:05.123+08:00","col-3":"2024-01-02 03:04:05.123","col-4":"2024-01-02T03:04:05.123Z"}}
+            """);
+        long micros = new DateTimeOffset(2024, 1, 2, 3, 4, 5, 123, TimeSpan.Zero).ToUnixTimeMilliseconds() * 1000;
+        int days = new DateOnly(2024, 1, 2).DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
+        Assert.Equal([(1, (long)days), (2, micros), (3, micros)],
+            lower.Select(static b => (b.Id, b.Value.Length == 4 ? (long)BinaryPrimitives.ReadInt32LittleEndian(b.Value) : BinaryPrimitives.ReadInt64LittleEndian(b.Value))));
+    }
 }

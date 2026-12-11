@@ -253,4 +253,48 @@ public class IrFileFilterTests
         Assert.True(Might(Bin(BinaryOp.Eq, Col("b"), Lit(-3))));
         Assert.True(Might(Bin(BinaryOp.Eq, Col("s"), Lit(700))));
     }
+
+    [Fact]
+    public void Temporal_text_is_read_as_Spark_reads_it()
+    {
+        StructType schema = StructType.Parse("""
+            {"type":"struct","fields":[
+              {"name":"d","type":"date","nullable":true,"metadata":{}},
+              {"name":"t","type":"timestamp","nullable":true,"metadata":{}},
+              {"name":"w","type":"timestamp_ntz","nullable":true,"metadata":{}},
+              {"name":"x","type":"long","nullable":true,"metadata":{}}
+            ]}
+            """);
+        string[] partitions = ["d", "t", "w"];
+        var file = new AddAction
+        {
+            Path = "p.parquet",
+            // As Spark's cast reads partition values: unpadded fields, a zone (left out of a wall time).
+            PartitionValues = new Dictionary<string, string?> { ["d"] = "2024-1-5", ["t"] = "2024-01-01 08:00:00+08:00", ["w"] = "2024-01-01 08:00:00+08:00" },
+        };
+        bool On(ScalarExpr filter)
+        {
+            bool might = new FileFilter(schema, partitions, filter).MightMatch(file);
+            Assert.Equal(JsonDocumentFileSkipping.Create(schema, partitions, filter)?.MightMatch(file) ?? true, might);
+            return might;
+        }
+        ScalarExpr Day(int d) => ScalarExpr.NewLiteral(LiteralValue.NewDate(new DateOnly(2024, 1, d)));
+        Assert.True(On(Bin(BinaryOp.Eq, Col("d"), Day(5))));
+        Assert.False(On(Bin(BinaryOp.Eq, Col("d"), Day(6))));
+        ScalarExpr Instant(int hour) => ScalarExpr.NewLiteral(LiteralValue.NewDateTimeOffset(new DateTimeOffset(2024, 1, 1, hour, 0, 0, TimeSpan.Zero)));
+        Assert.True(On(Bin(BinaryOp.Eq, Col("t"), Instant(0))));
+        Assert.False(On(Bin(BinaryOp.Eq, Col("t"), Instant(8))));
+        ScalarExpr Wall(int hour) => ScalarExpr.NewLiteral(LiteralValue.NewDateTime(new DateTime(2024, 1, 1, hour, 0, 0)));
+        Assert.True(On(Bin(BinaryOp.Eq, Col("w"), Wall(8))));
+        Assert.False(On(Bin(BinaryOp.Eq, Col("w"), Wall(0))));
+
+        // A wall time with a zone in the statistics: Spark's JSON reader reads none, so it is no bound (read as an
+        // instant, 00:00, or with its zone left out, 08:00, it would rule the file out).
+        var zoned = new AddAction
+        {
+            Path = "z.parquet", PartitionValues = s_file.PartitionValues,
+            Stats = """{"numRecords":1,"minValues":{"ts":"2024-01-01T00:00:00.000"},"maxValues":{"ts":"2024-01-01T08:00:00.000+08:00"},"nullCount":{"ts":0}}""",
+        };
+        Assert.True(MightOn(zoned, Bin(BinaryOp.Gt, Col("ts"), ScalarExpr.NewLiteral(LiteralValue.NewDateTime(new DateTime(2024, 1, 1, 9, 0, 0))))));
+    }
 }

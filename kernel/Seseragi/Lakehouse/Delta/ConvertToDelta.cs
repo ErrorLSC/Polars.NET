@@ -1,4 +1,5 @@
 using System.Globalization;
+using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
@@ -244,12 +245,28 @@ public static class ConvertToDelta
                 throw new DeltaException($"The directory '{directories[i]}' of {path} names no partition column (expected key=value with one of: {string.Join(", ", partitions.Select(p => p.Name))}).");
             string raw = directories[i][(eq + 1)..];
             string? value = raw.Length == 0 || raw == NullPartition ? null : Uri.UnescapeDataString(raw);
-            if (value is not null && !Fits(value, column.Type))
-                throw new DeltaException($"The partition value '{value}' of {path} is not a valid {column.Type} (the partition column {column.Name}).");
+            if (value is not null)
+            {
+                value = Normalized(value, column.Type)
+                    ?? throw new DeltaException($"The partition value '{value}' of {path} is not a valid {column.Type} (the partition column {column.Name}).");
+            }
             values[column.Name] = value;
         }
         return values;
     }
+
+    /// <summary>
+    /// Partition text as the log keeps it, as Spark's CONVERT writes it: a date or timestamp read as Spark's cast reads
+    /// it and written as it writes it (the session time zone UTC), other values as given; null when the text is not a
+    /// value of the type.
+    /// </summary>
+    private static string? Normalized(string value, DeltaType type) => type switch
+    {
+        PrimitiveType { Name: PrimitiveType.Date } => SparkDates.TryParseDate(value, out int days) ? SparkDates.FormatDate(days) : null,
+        PrimitiveType { Name: PrimitiveType.Timestamp } => SparkDates.TryParseTimestamp(value, out long micros) ? SparkDates.FormatTimestamp(micros) : null,
+        PrimitiveType { Name: PrimitiveType.TimestampNtz } => SparkDates.TryParseTimestampNtz(value, allowZone: true, out long wall) ? SparkDates.FormatTimestamp(wall) : null,
+        _ => Fits(value, type) ? value : null,
+    };
 
     /// <summary>Whether partition text is a value of the type (as the log's partition values are written).</summary>
     private static bool Fits(string value, DeltaType type) => type switch
@@ -261,9 +278,6 @@ public static class ConvertToDelta
         PrimitiveType { Name: PrimitiveType.Long } => long.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _),
         PrimitiveType { Name: PrimitiveType.Float or PrimitiveType.Double } => double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out _),
         DecimalType => decimal.TryParse(value, NumberStyles.Number, CultureInfo.InvariantCulture, out _),
-        PrimitiveType { Name: PrimitiveType.Date } => DateOnly.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _),
-        PrimitiveType { Name: PrimitiveType.Timestamp or PrimitiveType.TimestampNtz } =>
-            DateTime.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out _),
         PrimitiveType { Name: PrimitiveType.String or PrimitiveType.Binary } => true,
         _ => false,
     };

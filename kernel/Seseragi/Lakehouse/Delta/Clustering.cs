@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;

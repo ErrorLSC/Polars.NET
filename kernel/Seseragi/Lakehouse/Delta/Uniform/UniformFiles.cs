@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
@@ -174,10 +175,12 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
                     DeltaPrimitive.Long when v.TryGetInt64(out long l) => LittleEndianBytes.Int64(l),
                     DeltaPrimitive.Float when v.ValueKind == JsonValueKind.Number && v.GetSingle() is var f && !float.IsNaN(f) => LittleEndianBytes.Single(f),
                     DeltaPrimitive.Double when v.ValueKind == JsonValueKind.Number && v.GetDouble() is var x && !double.IsNaN(x) => LittleEndianBytes.Double(x),
-                    DeltaPrimitive.Date when v.ValueKind == JsonValueKind.String => LittleEndianBytes.Int32(Days(DateOnly.ParseExact(v.GetString()!, "yyyy-MM-dd", CultureInfo.InvariantCulture))),
-                    DeltaPrimitive.Timestamp or DeltaPrimitive.TimestampNtz when v.ValueKind == JsonValueKind.String =>
-                        LittleEndianBytes.Int64(Micros(DateTime.Parse(v.GetString()!, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal))
-                           + (upper ? 999 : 0)),
+                    // As Delta's converter reads statistics: Spark's JSON reader (a wall time with a zone is none).
+                    DeltaPrimitive.Date when v.ValueKind == JsonValueKind.String && SparkDates.TryParseDate(v.GetString(), out int days) => LittleEndianBytes.Int32(days),
+                    DeltaPrimitive.Timestamp when v.ValueKind == JsonValueKind.String && SparkDates.TryParseTimestamp(v.GetString(), out long micros) =>
+                        LittleEndianBytes.Int64(micros + (upper ? 999 : 0)),
+                    DeltaPrimitive.TimestampNtz when v.ValueKind == JsonValueKind.String && SparkDates.TryParseTimestampNtz(v.GetString(), allowZone: false, out long wall) =>
+                        LittleEndianBytes.Int64(wall + (upper ? 999 : 0)),
                     _ => null,
                 },
                 _ => null,

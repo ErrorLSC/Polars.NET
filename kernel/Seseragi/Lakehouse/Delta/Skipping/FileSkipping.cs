@@ -110,7 +110,8 @@ internal sealed class FileSkipping
     /// <param name="Float32Stats">A double column widened from float: older files' statistics are float values.</param>
     /// <param name="Scale">The scale of a decimal.</param>
     /// <param name="Storage">The stored width of an integer or decimal: 4, 8, or the bytes of a fixed-length decimal.</param>
-    private sealed record Leaf(string[] Physical, Kind Kind, bool IsPartition, bool Float32Stats, int Scale, int Storage);
+    /// <param name="Wall">A timestamp without a time zone (a zone is left out of its partition values, refused in its statistics).</param>
+    private sealed record Leaf(string[] Physical, Kind Kind, bool IsPartition, bool Float32Stats, int Scale, int Storage, bool Wall = false);
 
     /// <summary>Adds the field's leaves under <paramref name="parent"/>; a struct's fields under it, those with no testable leaf left out.</summary>
     private static void Add(PruneTree tree, PruneColumn? parent, StructField field, string[] parentPath, bool partition, List<Leaf> leaves)
@@ -133,7 +134,7 @@ internal sealed class FileSkipping
     /// </summary>
     private static (LeafColumn?, Leaf)? Compared(StructField field, string[] physical, bool partition)
     {
-        Leaf L(Kind kind, int storage = 0, int scale = 0, bool float32 = false) => new(physical, kind, partition, float32, scale, storage);
+        Leaf L(Kind kind, int storage = 0, int scale = 0, bool float32 = false, bool wall = false) => new(physical, kind, partition, float32, scale, storage, wall);
 
         switch (field.Type)
         {
@@ -160,7 +161,7 @@ internal sealed class FileSkipping
                     PrimitiveType.Boolean => (new LeafColumn(Arrow.BooleanType.Default, StoredBounds.Boolean), L(Kind.Boolean)),
                     PrimitiveType.Date => (new LeafColumn(Arrow.Date32Type.Default, StoredBounds.Int32), L(Kind.Date, 4)),
                     PrimitiveType.Timestamp => (new LeafColumn(new Arrow.TimestampType(Arrow.TimeUnit.Microsecond, "UTC"), StoredBounds.Int64), L(Kind.Timestamp, 8)),
-                    PrimitiveType.TimestampNtz => (new LeafColumn(new Arrow.TimestampType(Arrow.TimeUnit.Microsecond, (string?)null), StoredBounds.Int64), L(Kind.Timestamp, 8)),
+                    PrimitiveType.TimestampNtz => (new LeafColumn(new Arrow.TimestampType(Arrow.TimeUnit.Microsecond, (string?)null), StoredBounds.Int64), L(Kind.Timestamp, 8, wall: true)),
                     _ => null, // binary, variant: no statistics of their values
                 };
             default:
@@ -468,7 +469,7 @@ internal sealed class FileSkipping
                     };
                 // Integers and floats as text are not trusted; booleans have no statistics.
                 case JsonTokenType.String when column.Kind is Kind.String or Kind.Date or Kind.Timestamp or Kind.Decimal:
-                    if (!value.Escaped) return column.Kind switch { Kind.String => raw.ToArray(), Kind.Decimal => DecimalBytes(raw, column), _ => FromText(Encoding.UTF8.GetString(raw), column) };
+                    if (!value.Escaped) return column.Kind switch { Kind.String => raw.ToArray(), Kind.Decimal => DecimalBytes(raw, column), _ => Temporal(raw, column) };
                     byte[] unescaped = new byte[raw.Length];
                     int length;
                     try
@@ -483,7 +484,7 @@ internal sealed class FileSkipping
                     {
                         Kind.String => unescaped[..length],
                         Kind.Decimal => DecimalBytes(unescaped.AsSpan(0, length), column),
-                        _ => FromText(Encoding.UTF8.GetString(unescaped, 0, length), column),
+                        _ => Temporal(unescaped.AsSpan(0, length), column),
                     };
                 default:
                     return null;
@@ -500,12 +501,30 @@ internal sealed class FileSkipping
         Kind.Decimal => DecimalBytes(text, column),
         Kind.String => Encoding.UTF8.GetBytes(text),
         Kind.Boolean when bool.TryParse(text, out bool b) => [b ? (byte)1 : (byte)0],
-        Kind.Date when DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly date) =>
-            IntegerBytes(date.DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber, 4),
-        Kind.Timestamp when DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTimeOffset ts) =>
-            LittleEndianBytes.Int64((ts.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10),
+        Kind.Date or Kind.Timestamp => Temporal(text, column),
         _ => null,
     };
+
+    /// <summary>
+    /// A date or timestamp as Spark reads it (its cast for a partition value, its JSON reader for statistics: a wall
+    /// time's zone left out of a partition value, refused in statistics) as stored bytes; null when Spark reads none.
+    /// </summary>
+    private static byte[]? Temporal(ReadOnlySpan<char> text, Leaf column)
+    {
+        if (column.Kind == Kind.Date) return SparkDates.TryParseDate(text, out int days) ? LittleEndianBytes.Int32(days) : null;
+        long micros;
+        bool read = column.Wall ? SparkDates.TryParseTimestampNtz(text, allowZone: column.IsPartition, out micros) : SparkDates.TryParseTimestamp(text, out micros);
+        return read ? LittleEndianBytes.Int64(micros) : null;
+    }
+
+    /// <summary>A date or timestamp of the statistics, from its UTF-8 (decoded on the stack).</summary>
+    [SkipLocalsInit] // per bound: decoded before it is read
+    private static byte[]? Temporal(ReadOnlySpan<byte> utf8, Leaf column)
+    {
+        if (utf8.Length > 128) return Temporal(Encoding.UTF8.GetString(utf8), column);
+        Span<char> text = stackalloc char[128];
+        return Temporal(text[..Encoding.UTF8.GetChars(utf8, text)], column);
+    }
 
     private static byte[]? IntegerBytes(long value, int width)
     {
