@@ -149,6 +149,10 @@ public sealed class CommitTimeline
         return _commits[low].Version;
     }
 
+    /// <summary>The file of the commit of a version, as the log lists it (a catalog's ratified commit may not be published yet).</summary>
+    /// <exception cref="DeltaException">The commit of the version is not in the log.</exception>
+    internal string PathOf(long version) => _commits[IndexOf(version)].Entry.Path;
+
     private int IndexOf(long version)
     {
         long index = version - EarliestVersion;

@@ -11,6 +11,15 @@ namespace Seseragi.Lakehouse.Tests;
 /// </summary>
 public class UniformTests
 {
+    [Theory]
+    [InlineData("'2021-01-01 10:00:00'", "\"2021-01-01T10:00:00.000000+00:00\"")] // no zone: UTC, whatever the machine's zone
+    [InlineData("'2021-01-01T10:00:00'", "\"2021-01-01T10:00:00.000000+00:00\"")]
+    [InlineData("'2021-01-01 10:00:00+02:00'", "\"2021-01-01T08:00:00.000000+00:00\"")]
+    [InlineData("'2021-01-01 10:00:00Z'", "\"2021-01-01T10:00:00.000000+00:00\"")]
+    [InlineData("'2021-01-01'", "\"2021-01-01T00:00:00.000000+00:00\"")]
+    public void Timestamp_defaults_without_a_zone_are_UTC(string literal, string json) =>
+        Assert.Equal(json, UniformSchema.DefaultValue(literal, new Kaminari.Seseragi.Lakehouse.Delta.Schema.PrimitiveType(Kaminari.Seseragi.Lakehouse.Delta.Schema.PrimitiveType.Timestamp), "ts"));
+
     [Fact]
     public void TheNameMapping_IsTheTextDeltaSparksConverterStores()
     {

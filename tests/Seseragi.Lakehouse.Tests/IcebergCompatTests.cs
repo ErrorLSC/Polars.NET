@@ -127,6 +127,9 @@ public class IcebergCompatTests
     [InlineData("'2024-01-02 03:04:05'", "timestamp_ntz", true)]
     [InlineData("'2024-01-02T03:04:05Z'", "timestamp", true)]
     [InlineData("X'0102'", "binary", true)]
+    [InlineData("'ab'", "binary", true)]
+    [InlineData("ab", "binary", false)]
+    [InlineData("unhex('01')", "binary", false)]
     public void ColumnDefaults_AreLiterals_AsDeltaJudgesThem(string text, string type, bool literal)
     {
         DeltaType parsed = StructType.Parse($$$"""{"type":"struct","fields":[{"name":"c","type":"{{{type}}}","nullable":true,"metadata":{}}]}""").Fields[0].Type;

@@ -123,8 +123,8 @@ public static class Checkpoints
             json.WriteEndObject();
         }
         // The hint only ever moves forward; a stale or missing one costs readers a longer listing, nothing more.
-        if (await LastCheckpointVersionAsync(fileSystem, async, cancellationToken).ConfigureAwait(false) < snapshot.Version)
-            await fileSystem.OverwriteAsync($"{LogFile.LogDirectory}/_last_checkpoint", hint.WrittenMemory, async, cancellationToken).ConfigureAwait(false);
+        if (!(await LogSegment.LastCheckpointVersionAsync(fileSystem, async, cancellationToken).ConfigureAwait(false) >= snapshot.Version))
+            await fileSystem.OverwriteAsync(LogFile.LastCheckpointPath, hint.WrittenMemory, async, cancellationToken).ConfigureAwait(false);
         return path;
     }
 
@@ -216,21 +216,6 @@ public static class Checkpoints
         PartitionValues = r.PartitionValues, Size = r.Size, DeletionVector = r.DeletionVector, BaseRowId = r.BaseRowId,
         DefaultRowCommitVersion = r.DefaultRowCommitVersion,
     };
-
-    private static async ValueTask<long> LastCheckpointVersionAsync(IFileSystem fileSystem, bool async, CancellationToken cancellationToken)
-    {
-        try
-        {
-            using FileBytes? bytes = await fileSystem.ReadFileAsync($"{LogFile.LogDirectory}/_last_checkpoint", async, cancellationToken).ConfigureAwait(false);
-            if (bytes is null) return -1;
-            using JsonDocument doc = JsonDocument.Parse(bytes.Memory);
-            return doc.RootElement.TryGetProperty("version", out JsonElement v) && v.TryGetInt64(out long version) ? version : -1;
-        }
-        catch (JsonException)
-        {
-            return -1;
-        }
-    }
 
     /// <summary>The tombstone retention: <c>interval N unit</c> as Delta writes it, 7 days when unset or unreadable.</summary>
     internal static TimeSpan Retention(MetadataAction metadata) =>

@@ -1,9 +1,11 @@
+using System.Runtime.CompilerServices;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 
@@ -129,9 +131,7 @@ internal sealed partial class CheckpointStatistics
                     ((NativeBooleanBuilder)builder).Append(b);
                     return true;
                 case ValueKind.Int8 or ValueKind.Int16 or ValueKind.Int32:
-                    if (!int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int i)) return false;
-                    AppendInt(builder, kind, i);
-                    return true;
+                    return int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int i) && AppendInt(builder, kind, i);
                 case ValueKind.Int64:
                     if (!long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long l)) return false;
                     ((NativeFixedWidthBuilder<long>)builder).Append(l);
@@ -182,13 +182,22 @@ internal sealed partial class CheckpointStatistics
             }
         }
 
-        private static void AppendInt(NativeColumnBuilder builder, ValueKind kind, int value)
+        /// <summary>An integer as the column's width; false (nothing appended) when the width does not hold it.</summary>
+        private static bool AppendInt(NativeColumnBuilder builder, ValueKind kind, int value)
         {
             switch (kind)
             {
-                case ValueKind.Int8: ((NativeFixedWidthBuilder<sbyte>)builder).Append(checked((sbyte)value)); break;
-                case ValueKind.Int16: ((NativeFixedWidthBuilder<short>)builder).Append(checked((short)value)); break;
-                default: ((NativeFixedWidthBuilder<int>)builder).Append(value); break;
+                case ValueKind.Int8 when value is >= sbyte.MinValue and <= sbyte.MaxValue:
+                    ((NativeFixedWidthBuilder<sbyte>)builder).Append((sbyte)value);
+                    return true;
+                case ValueKind.Int16 when value is >= short.MinValue and <= short.MaxValue:
+                    ((NativeFixedWidthBuilder<short>)builder).Append((short)value);
+                    return true;
+                case ValueKind.Int32:
+                    ((NativeFixedWidthBuilder<int>)builder).Append(value);
+                    return true;
+                default:
+                    return false;
             }
         }
 
@@ -437,6 +446,7 @@ internal sealed partial class CheckpointStatistics
         }
 
         /// <summary>A statistic as the column's value (a number, or text for decimals, dates, timestamps, strings); false (nothing appended) when it is not one.</summary>
+        [SkipLocalsInit] // the text's characters are written before they are read
         private bool AppendStat(ref Utf8JsonReader reader, NativeColumnBuilder builder, Node leaf)
         {
             if (leaf.NullCount)
@@ -450,19 +460,11 @@ internal sealed partial class CheckpointStatistics
                 switch (leaf.Kind)
                 {
                     case ValueKind.Decimal:
-                    {
-                        ReadOnlySpan<byte> raw = reader.ValueSpan;
-                        if (raw.Length > 256) return false;
-                        Span<char> chars = stackalloc char[raw.Length];
-                        for (int i = 0; i < raw.Length; i++) chars[i] = (char)raw[i]; // JSON numbers are ASCII
-                        if (Unscaled(chars, leaf.Decimal!) is not { } unscaled) return false;
+                        if (Unscaled(reader.ValueSpan, leaf.Decimal!) is not { } unscaled) return false;
                         ((NativeFixedWidthBuilder<Int128>)builder).Append(unscaled);
                         return true;
-                    }
                     case ValueKind.Int8 or ValueKind.Int16 or ValueKind.Int32:
-                        if (!reader.TryGetInt32(out int i32)) return false;
-                        AppendInt(builder, leaf.Kind, i32);
-                        return true;
+                        return reader.TryGetInt32(out int i32) && AppendInt(builder, leaf.Kind, i32);
                     case ValueKind.Int64:
                         if (!reader.TryGetInt64(out long i64)) return false;
                         ((NativeFixedWidthBuilder<long>)builder).Append(i64);
@@ -512,32 +514,21 @@ internal sealed partial class CheckpointStatistics
         }
 
         /// <summary>
-        /// The unscaled value of decimal text (<c>-12.5</c> at scale 2 is -1250); null when it has
+        /// The unscaled value of decimal text (<c>-12.5</c> at scale 2 is -1250, <c>1.25E+1</c> 1250); null when it has
         /// more fraction digits than the scale, more digits than the precision, or is not a number.
         /// </summary>
+        private static Int128? Unscaled(ReadOnlySpan<byte> utf8, DecimalType type) =>
+            type.Precision is >= 1 and <= 38 && DecimalText.TryParse(utf8, type.Precision, type.Scale, out Int128 unscaled) ? unscaled : null;
+
+        /// <inheritdoc cref="Unscaled(ReadOnlySpan{byte}, DecimalType)"/>
+        [SkipLocalsInit] // the text's bytes are written before they are read
         private static Int128? Unscaled(ReadOnlySpan<char> text, DecimalType type)
         {
-            ReadOnlySpan<char> trimmed = text.Trim();
-            bool negative = trimmed.Length > 0 && trimmed[0] == '-';
-            scoped ReadOnlySpan<char> digits = trimmed.TrimStart("-+");
-            Span<char> plainDigits = stackalloc char[64];
-            if (digits.ContainsAny('e', 'E'))
-            {
-                if (!decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out decimal plain)
-                    || !Math.Abs(plain).TryFormat(plainDigits, out int written, default, CultureInfo.InvariantCulture))
-                    return null;
-                digits = plainDigits[..written];
-            }
-            int dot = digits.IndexOf('.');
-            ReadOnlySpan<char> whole = (dot < 0 ? digits : digits[..dot]).TrimStart('0');
-            ReadOnlySpan<char> fraction = dot < 0 ? [] : digits[(dot + 1)..].TrimEnd('0');
-            if (fraction.Length > type.Scale || whole.ContainsAnyExceptInRange('0', '9') || fraction.ContainsAnyExceptInRange('0', '9')) return null;
-            if (whole.Length + type.Scale > type.Precision) return null; // at least 10^precision
-            Int128 unscaled = 0;
-            foreach (char c in whole) unscaled = unscaled * 10 + (c - '0');
-            foreach (char c in fraction) unscaled = unscaled * 10 + (c - '0');
-            for (int i = fraction.Length; i < type.Scale; i++) unscaled *= 10;
-            return negative ? -unscaled : unscaled;
+            text = text.Trim();
+            if (text.Length > 256 || !Ascii.IsValid(text)) return null;
+            Span<byte> utf8 = stackalloc byte[256];
+            Ascii.FromUtf16(text, utf8, out int written);
+            return Unscaled(utf8[..written], type);
         }
     }
 }

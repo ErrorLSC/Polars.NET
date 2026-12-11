@@ -26,6 +26,22 @@ public class CheckpointWriteTests
     public void TombstoneRetention_ReadsTheIntervalProperty(string value, double hours) =>
         Assert.Equal(TimeSpan.FromHours(hours), Checkpoints.Retention(Metadata((Checkpoints.TombstoneRetentionKey, value))));
 
+    [Theory]
+    [InlineData("""{"version":"0"}""")]
+    [InlineData("""{"version":null}""")]
+    [InlineData("[1]")]
+    [InlineData("5")]
+    public void A_hint_that_names_no_version_is_ignored_by_readers_and_replaced_by_the_next_checkpoint(string hint)
+    {
+        var fs = new MemoryFileSystem();
+        Transaction.Create(fs, new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 2 }, Metadata()).Add(new AddAction { Path = "a.parquet" }).Commit();
+        fs.Put("_delta_log/_last_checkpoint", hint);
+        Snapshot table = Snapshot.Load(fs);
+        Assert.Single(table.Files);
+        Checkpoints.Write(fs, table);
+        Assert.StartsWith("""{"version":0,""", System.Text.Encoding.UTF8.GetString(fs.ReadAll("_delta_log/_last_checkpoint")!));
+    }
+
     [Fact]
     public void Checkpoints_AreDueEveryInterval_AndTombstonesExpire()
     {

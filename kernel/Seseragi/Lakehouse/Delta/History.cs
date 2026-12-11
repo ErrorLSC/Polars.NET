@@ -29,7 +29,8 @@ public static class History
         for (long version = timeline.LatestVersion; version >= timeline.EarliestVersion; version--)
         {
             if (limit > 0 && entries.Count == limit) break;
-            if ((await ActionParser.ParseFileAsync(fileSystem, LogFile.CommitPath(version), async, cancellationToken).ConfigureAwait(false)) is not { } actions) continue; // only a checkpoint left for it
+            // The commit file the timeline lists (for a catalog-managed table, a ratified commit not yet published too).
+            if ((await ActionParser.ParseFileAsync(fileSystem, timeline.PathOf(version), async, cancellationToken).ConfigureAwait(false)) is not { } actions) continue; // only a checkpoint left for it
             CommitInfoAction? info = actions.OfType<CommitInfoAction>().FirstOrDefault();
             entries.Add(new HistoryEntry(version, await timeline.TimestampOfAsync(version, async, cancellationToken).ConfigureAwait(false), info));
         }

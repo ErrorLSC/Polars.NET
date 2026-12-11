@@ -52,6 +52,17 @@ public class CatalogManagedTests
     }
 
     [Fact]
+    public void History_ListsRatifiedCommitsNotYetPublished()
+    {
+        var (store, catalog) = NewTable();
+        catalog.RatifyStaged(1, string.Join("\n", CommitInfoLine(1001), Lines.Add("a.parquet")));
+
+        List<HistoryEntry> history = History.Read(new CatalogManagedFileSystem(store, catalog));
+        Assert.Equal([1L, 0L], history.Select(h => h.Version));
+        Assert.NotNull(history[0].CommitInfo);
+    }
+
+    [Fact]
     public void ACommit_IsStaged_Ratified_ThenPublished()
     {
         var (store, catalog) = NewTable();

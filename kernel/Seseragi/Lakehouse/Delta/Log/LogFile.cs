@@ -34,6 +34,9 @@ public readonly record struct LogFile(
     /// <summary>The name of the log directory inside a table.</summary>
     public const string LogDirectory = "_delta_log";
 
+    /// <summary>The checkpoint hint: where the latest checkpoint is.</summary>
+    public const string LastCheckpointPath = $"{LogDirectory}/_last_checkpoint";
+
     /// <summary>The table-relative path of the commit file of a version.</summary>
     public static string CommitPath(long version) => $"{LogDirectory}/{version:D20}.json";
 

@@ -39,7 +39,7 @@ internal sealed class LogSegment
 
         // The hint lets a long log be listed from its last checkpoint on. It may be stale or missing, and it is of
         // no use for a version before it; then the whole log is listed.
-        long? hint = useCheckpoints ? await ReadLastCheckpointHintAsync(fileSystem, async, cancellationToken).ConfigureAwait(false) : null;
+        long? hint = useCheckpoints ? await LastCheckpointVersionAsync(fileSystem, async, cancellationToken).ConfigureAwait(false) : null;
         if (hint is long from && (version is null || version >= from))
         {
             List<LogFile> tail = await ListedAsync(fileSystem, $"{from:D20}", log, async, cancellationToken).ConfigureAwait(false);
@@ -91,15 +91,16 @@ internal sealed class LogSegment
         return files;
     }
 
-    private static async ValueTask<long?> ReadLastCheckpointHintAsync(IFileSystem fileSystem, bool async, CancellationToken cancellationToken)
+    /// <summary>The version the <c>_last_checkpoint</c> hint names; null when there is none or it cannot be read (a corrupt hint is ignored, as the protocol allows).</summary>
+    internal static async ValueTask<long?> LastCheckpointVersionAsync(IFileSystem fileSystem, bool async, CancellationToken cancellationToken)
     {
-        using FileBytes? bytes = await fileSystem.ReadFileAsync($"{LogFile.LogDirectory}/_last_checkpoint", async, cancellationToken).ConfigureAwait(false);
+        using FileBytes? bytes = await fileSystem.ReadFileAsync(LogFile.LastCheckpointPath, async, cancellationToken).ConfigureAwait(false);
         if (bytes is null) return null;
         try
         {
             using JsonDocument doc = JsonDocument.Parse(bytes.Memory);
             return doc.RootElement.ValueKind == JsonValueKind.Object
-                && doc.RootElement.TryGetProperty("version", out JsonElement v) && v.TryGetInt64(out long version)
+                && doc.RootElement.TryGetProperty("version", out JsonElement v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out long version)
                 ? version
                 : null;
         }

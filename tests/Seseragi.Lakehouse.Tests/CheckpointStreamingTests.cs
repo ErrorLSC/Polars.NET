@@ -76,11 +76,10 @@ public class CheckpointStreamingTests
     }
 
     [Fact]
-    public void AFailureOutsideTheWriter_SendsNoRowGroup_AndAbortsTheStream()
+    public void APartitionValueItsColumnCannotHold_IsNullInTheTypedValues_AndTheCheckpointIsWritten()
     {
-        // The last add's partition value does not fit its byte column: the checkpoint fails while building its rows,
-        // the others buffered in its one row group. The writer is aborted: nothing of that row group (nor a footer) is
-        // encoded and sent.
+        // The last add's partition value does not fit its byte column: its typed value is null (the map keeps the
+        // text), as for any text that does not read as the column's type; it used to fail the checkpoint.
         var memory = new MemoryFileSystem();
         var metadata = new MetadataAction
         {
@@ -94,12 +93,11 @@ public class CheckpointStreamingTests
         transaction.Add(new AddAction { Path = "p=1000/part-wide.parquet", PartitionValues = new Dictionary<string, string?> { ["p"] = "1000" }, Size = 1 });
         transaction.Commit();
         Snapshot snapshot = Snapshot.Load(memory);
-        string[] before = [.. memory.ListAll("").Select(e => e.Path)];
 
-        var store = new FailingStore(memory, failAfter: long.MaxValue);
-        Assert.Throws<OverflowException>(() => Checkpoints.Write(store, snapshot));
-        Assert.Equal(1, store.Aborts);
-        Assert.InRange(store.Written, 0, 4); // at most the leading magic
-        Assert.Equal(before, memory.ListAll("").Select(f => f.Path));
+        byte[] written = memory.ReadAll(Checkpoints.Write(memory, snapshot))!;
+        List<string?> partitions = CheckpointRead.Column(written, "add", "partitionValues_parsed");
+        Assert.Equal("{p:1}", partitions[2]);
+        Assert.Equal("{}", partitions[^1]);
+        Assert.Equal("1000", Snapshot.Load(memory).Files.Single(f => f.Path == "p=1000/part-wide.parquet").PartitionValues["p"]);
     }
 }

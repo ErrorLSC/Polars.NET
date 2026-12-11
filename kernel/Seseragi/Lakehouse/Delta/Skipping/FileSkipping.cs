@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Buffers.Text;
 using System.Globalization;
-using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using Kaminari.Samidare.IR;
@@ -218,7 +218,7 @@ internal sealed class FileSkipping
                 {
                     node.Below.Add(number);
                     byte[] bytes = Encoding.UTF8.GetBytes(name);
-                    Node? child = node.Children.FirstOrDefault(c => c.Name.AsSpan().SequenceEqual(bytes));
+                    Node? child = node.Find(bytes);
                     if (child is null) node.Children.Add(child = new Node(bytes));
                     node = child;
                 }
@@ -302,7 +302,8 @@ internal sealed class FileSkipping
                 // number: with no nulls, or all rows null, what the filter decides does not depend on it, so the
                 // statistics are not read for it.
                 if (!file.PartitionValues.TryGetValue(column.Physical[0], out string? partition)) return false;
-                if (partition is null)
+                // An empty value is null, as the protocol says and the scan reads it.
+                if (string.IsNullOrEmpty(partition))
                 {
                     statistics = new LeafStatistics(null, null, 1, 1, 0);
                     return true;
@@ -364,6 +365,7 @@ internal sealed class FileSkipping
 
         private ReadOnlySpan<byte> Text => _transcodedLength >= 0 ? _transcoded!.AsSpan(0, _transcodedLength) : _text.Span;
 
+        [SkipLocalsInit] // the name scratch is written before it is read
         private bool Walk(ReadOnlySpan<byte> text)
         {
             var reader = JsonTokenReader.Value(text);
@@ -479,15 +481,28 @@ internal sealed class FileSkipping
                         Kind.Integer when TryInt64(raw, out long l) => IntegerBytes(l, column.Storage),
                         Kind.Float when TryDouble(raw, out double d) && Fits((float)d, d) => LittleEndianBytes.Single((float)d),
                         Kind.Double when TryDouble(raw, out double d) && double.IsFinite(d) => LittleEndianBytes.Double(d),
-                        Kind.Decimal => DecimalBytes(Encoding.UTF8.GetString(raw), column),
+                        Kind.Decimal => DecimalBytes(raw, column),
                         _ => null,
                     };
                 // Integers and floats as text are not trusted; booleans have no statistics.
                 case JsonTokenType.String when column.Kind is Kind.String or Kind.Date or Kind.Timestamp or Kind.Decimal:
-                    if (!value.Escaped) return column.Kind == Kind.String ? raw.ToArray() : FromText(Encoding.UTF8.GetString(raw), column);
+                    if (!value.Escaped) return column.Kind switch { Kind.String => raw.ToArray(), Kind.Decimal => DecimalBytes(raw, column), _ => FromText(Encoding.UTF8.GetString(raw), column) };
                     byte[] unescaped = new byte[raw.Length];
-                    int length = JsonStrings.Unescape(raw, unescaped, value.Start);
-                    return column.Kind == Kind.String ? unescaped[..length] : FromText(Encoding.UTF8.GetString(unescaped, 0, length), column);
+                    int length;
+                    try
+                    {
+                        length = JsonStrings.Unescape(raw, unescaped, value.Start);
+                    }
+                    catch (JsonSyntaxException)
+                    {
+                        return null; // half a surrogate pair: no value, as unreadable statistics are none
+                    }
+                    return column.Kind switch
+                    {
+                        Kind.String => unescaped[..length],
+                        Kind.Decimal => DecimalBytes(unescaped.AsSpan(0, length), column),
+                        _ => FromText(Encoding.UTF8.GetString(unescaped, 0, length), column),
+                    };
                 default:
                     return null;
             }
@@ -495,31 +510,20 @@ internal sealed class FileSkipping
     }
 
     /// <summary>A value as the log writes partition values (text) as stored bytes; null when unusable.</summary>
-    private static byte[]? FromText(string text, Leaf column)
+    private static byte[]? FromText(string text, Leaf column) => column.Kind switch
     {
-        switch (column.Kind)
-        {
-            case Kind.Integer when long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long l):
-                return IntegerBytes(l, column.Storage);
-            case Kind.Float when float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out float f) && float.IsFinite(f):
-                return LittleEndianBytes.Single(f);
-            case Kind.Double when double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) && double.IsFinite(d):
-                return LittleEndianBytes.Double(d);
-            case Kind.Decimal:
-                return DecimalBytes(text, column);
-            case Kind.String:
-                return Encoding.UTF8.GetBytes(text);
-            case Kind.Boolean when bool.TryParse(text, out bool b):
-                return [b ? (byte)1 : (byte)0];
-            case Kind.Date when DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly date):
-                return IntegerBytes(date.DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber, 4);
-            case Kind.Timestamp when DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTimeOffset ts):
-                return LittleEndianBytes.Int64((ts.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10);
-            default:
-                return null;
-        }
-    }
+        Kind.Integer when long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long l) => IntegerBytes(l, column.Storage),
+        Kind.Float when float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out float f) && float.IsFinite(f) => LittleEndianBytes.Single(f),
+        Kind.Double when double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) && double.IsFinite(d) => LittleEndianBytes.Double(d),
+        Kind.Decimal => DecimalBytes(text, column),
+        Kind.String => Encoding.UTF8.GetBytes(text),
+        Kind.Boolean when bool.TryParse(text, out bool b) => [b ? (byte)1 : (byte)0],
+        Kind.Date when DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly date) =>
+            IntegerBytes(date.DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber, 4),
+        Kind.Timestamp when DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTimeOffset ts) =>
+            LittleEndianBytes.Int64((ts.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks) / 10),
+        _ => null,
+    };
 
     private static bool Fits(float f, double d) => float.IsFinite(f) && double.IsFinite(d);
 
@@ -533,39 +537,37 @@ internal sealed class FileSkipping
         return LittleEndianBytes.Int64(value);
     }
 
-    /// <summary>A decimal's text (plain, as the log writes it) as its unscaled value in the column's storage; null when it does not fit exactly.</summary>
+    /// <summary>A decimal's text (a partition value) as <see cref="DecimalBytes(ReadOnlySpan{byte}, Leaf)"/> reads it.</summary>
+    [SkipLocalsInit] // the text's bytes are written before they are read
     private static byte[]? DecimalBytes(string text, Leaf column)
     {
-        if (!TryUnscaled(text, column.Scale, out BigInteger unscaled)) return null;
+        if (text.Length > MaxDecimalText || !Ascii.IsValid(text)) return null;
+        Span<byte> utf8 = stackalloc byte[MaxDecimalText];
+        Ascii.FromUtf16(text, utf8, out int written);
+        return DecimalBytes(utf8[..written], column);
+    }
+
+    /// <summary>The longest decimal text read: 38 digits with a sign, a point and an exponent, and room to spare.</summary>
+    private const int MaxDecimalText = 128;
+
+    /// <summary>
+    /// A decimal's text (digits with an optional fraction and exponent, as the log writes it) as its unscaled value in the
+    /// column's storage; null when it does not fit exactly.
+    /// </summary>
+    private static byte[]? DecimalBytes(ReadOnlySpan<byte> text, Leaf column)
+    {
+        if (!DecimalText.TryParse(text, 38, column.Scale, out Int128 unscaled)) return null;
         switch (column.Storage)
         {
             case 4 or 8:
                 return unscaled >= long.MinValue && unscaled <= long.MaxValue ? IntegerBytes((long)unscaled, column.Storage) : null;
             default:
             {
-                // Big-endian two's complement, sign-extended to the fixed length.
-                byte[] fixedLength = GC.AllocateUninitializedArray<byte>(column.Storage);
-                return TwosComplement.TryResizeBigEndian(unscaled.ToByteArray(isUnsigned: false, isBigEndian: true), fixedLength) ? fixedLength : null;
+                // Big-endian two's complement of 16 bytes.
+                byte[] fixedLength = GC.AllocateUninitializedArray<byte>(16);
+                BinaryPrimitives.WriteInt128BigEndian(fixedLength, unscaled);
+                return fixedLength;
             }
         }
-    }
-
-    /// <summary>The value of a plain decimal text (sign, digits, optional fraction) times 10^scale; false when inexact or not plain.</summary>
-    private static bool TryUnscaled(string text, int scale, out BigInteger unscaled)
-    {
-        unscaled = default;
-        ReadOnlySpan<char> s = text.AsSpan().Trim();
-        bool negative = s.StartsWith("-");
-        if (negative || s.StartsWith("+")) s = s[1..];
-        int dot = s.IndexOf('.');
-        ReadOnlySpan<char> whole = dot < 0 ? s : s[..dot], fraction = dot < 0 ? [] : s[(dot + 1)..];
-        fraction = fraction.TrimEnd('0');
-        if (whole.IsEmpty && fraction.IsEmpty || fraction.Length > scale) return false;
-        foreach (char c in whole) if (!char.IsAsciiDigit(c)) return false;
-        foreach (char c in fraction) if (!char.IsAsciiDigit(c)) return false;
-        string digits = string.Concat(whole, fraction, new string('0', scale - fraction.Length));
-        if (!BigInteger.TryParse(digits.Length == 0 ? "0" : digits, NumberStyles.None, CultureInfo.InvariantCulture, out unscaled)) return false;
-        if (negative) unscaled = -unscaled;
-        return true;
     }
 }

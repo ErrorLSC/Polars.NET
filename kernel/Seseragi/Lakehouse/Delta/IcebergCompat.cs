@@ -365,7 +365,8 @@ public static class IcebergCompat
             PrimitiveType { Name: PrimitiveType.Float or PrimitiveType.Double } => double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out _),
             DecimalType => decimal.TryParse(text, NumberStyles.Number, CultureInfo.InvariantCulture, out _),
             PrimitiveType { Name: PrimitiveType.Boolean } => true, // Java's Boolean.valueOf takes any text (false unless "true")
-            PrimitiveType { Name: PrimitiveType.Binary } => text.Length > 0 && (text[0] is not ('x' or 'X') || Quoted(text[1..]) is { } hex && hex.All(char.IsAsciiHexDigit)),
+            // X'hex' or a quoted string (its bytes); anything else is no literal.
+            PrimitiveType { Name: PrimitiveType.Binary } => text.Length > 0 && (text[0] is 'x' or 'X' ? Quoted(text[1..]) is { } hex && hex.All(char.IsAsciiHexDigit) : Quoted(text) is not null),
             PrimitiveType { Name: PrimitiveType.Date } => Quoted(text) is { } date && DateOnly.TryParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _),
             PrimitiveType { Name: PrimitiveType.Timestamp } => Quoted(text) is { } ts
                 && (DateTimeOffset.TryParse(ts, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _) || LocalTimestamp(ts)),

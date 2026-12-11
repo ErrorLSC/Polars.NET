@@ -140,15 +140,12 @@ public static class ChangeFeed
             throw new DeltaException(
                 $"Versions {startVersion} to {end} are not all in the log, which holds versions {timeline.EarliestVersion} to {timeline.LatestVersion}.");
 
-        // The state just before the range says whether the feed is already on and which protocol applies.
-        ProtocolAction? protocol = null;
-        MetadataAction? metadata = null;
-        if (startVersion > 0)
-        {
-            TableHead before = await Snapshot.LoadHeadAsync(fileSystem, startVersion - 1, async, cancellationToken).ConfigureAwait(false);
-            protocol = before.Protocol;
-            metadata = before.Metadata;
-        }
+        // The state at the start version says whether the feed is on and which protocol applies, as Spark checks it
+        // (its commit's own protocol and metadata are the same once more below). Unlike the state before it, the start
+        // version can be rebuilt whenever it is in the log from a checkpoint on.
+        TableHead atStart = await Snapshot.LoadHeadAsync(fileSystem, startVersion, async, cancellationToken).ConfigureAwait(false);
+        ProtocolAction? protocol = atStart.Protocol;
+        MetadataAction? metadata = atStart.Metadata;
 
         // Spark reads a column-mapped table with the end version's schema, any other with the latest one.
         TableHead latest = await Snapshot.LoadHeadAsync(fileSystem, null, async, cancellationToken).ConfigureAwait(false);

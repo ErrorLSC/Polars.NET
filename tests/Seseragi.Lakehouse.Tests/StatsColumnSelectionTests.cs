@@ -35,6 +35,24 @@ public class StatsColumnSelectionTests
     }
 
     [Fact]
+    public void NamedColumns_AreMatchedByTheirParts_SoADottedColumnIsNotAField()
+    {
+        // `s.x` is a top-level column named "s.x"; s.x is the field x of the struct s.
+        StructField[] fields =
+        [.. StructType.Parse("""
+            {"type":"struct","fields":[
+              {"name":"s.x","type":"integer","nullable":true,"metadata":{}},
+              {"name":"s","type":{"type":"struct","fields":[{"name":"x","type":"integer","nullable":true,"metadata":{}}]},"nullable":true,"metadata":{}}]}
+            """).Fields];
+        string[] Named(string columns) =>
+            [.. FileStatistics.IndexedLeaves(fields, new Dictionary<string, string> { [FileStatistics.StatsColumnsKey] = columns }).Select(p => string.Join('/', p.Select(f => f.Name)))];
+
+        Assert.Equal(["s.x"], Named("`s.x`"));
+        Assert.Equal(["s/x"], Named("s.x"));
+        Assert.Equal(["s/x"], Named("S.X"));
+    }
+
+    [Fact]
     public void NamedColumns_TakePrecedence()
     {
         Assert.Equal(["s.y", "c"], Selected((FileStatistics.StatsColumnsKey, "c,s.y")));

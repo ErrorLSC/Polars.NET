@@ -230,7 +230,7 @@ public static class ActionParser
                     FormatProvider = provider,
                     FormatOptions = formatOptions,
                     SchemaString = Required(source, f[4], "schemaString", "metaData"),
-                    PartitionColumns = Strings(source, f[5]) ?? [],
+                    PartitionColumns = Strings(source, f[5], "partitionColumns") ?? [],
                     Configuration = Map(source, f[6]),
                     CreatedTime = Long(source, f[7]),
                 };
@@ -241,10 +241,10 @@ public static class ActionParser
                 JsonFields.Collect(ref reader, ProtocolFields, f, MaxDepth);
                 return new ProtocolAction
                 {
-                    MinReaderVersion = (int)(Long(source, f[0]) ?? throw Missing("minReaderVersion", "protocol")),
-                    MinWriterVersion = (int)(Long(source, f[1]) ?? throw Missing("minWriterVersion", "protocol")),
-                    ReaderFeatures = Strings(source, f[2]),
-                    WriterFeatures = Strings(source, f[3]),
+                    MinReaderVersion = ActionValues.Int32(Long(source, f[0]) ?? throw Missing("minReaderVersion", "protocol"), "minReaderVersion", "protocol"),
+                    MinWriterVersion = ActionValues.Int32(Long(source, f[1]) ?? throw Missing("minWriterVersion", "protocol"), "minWriterVersion", "protocol"),
+                    ReaderFeatures = Strings(source, f[2], "readerFeatures"),
+                    WriterFeatures = Strings(source, f[3], "writerFeatures"),
                 };
             }
             case 6:
@@ -321,8 +321,8 @@ public static class ActionParser
         {
             StorageType = Required(source, f[0], "storageType", "deletionVector"),
             PathOrInlineDv = Required(source, f[1], "pathOrInlineDv", "deletionVector"),
-            Offset = (int?)Long(source, f[2]),
-            SizeInBytes = (int)(Long(source, f[3]) ?? throw Missing("sizeInBytes", "deletionVector")),
+            Offset = Long(source, f[2]) is long offset ? ActionValues.Int32(offset, "offset", "deletionVector", nonNegative: true) : null,
+            SizeInBytes = ActionValues.Int32(Long(source, f[3]) ?? throw Missing("sizeInBytes", "deletionVector"), "sizeInBytes", "deletionVector", nonNegative: true),
             Cardinality = Long(source, f[4]) ?? throw Missing("cardinality", "deletionVector"),
         };
     }
@@ -360,8 +360,7 @@ public static class ActionParser
 
     // ------------------------------------------------------------------ values, as a JSON document reader reads them
 
-    private static DeltaException Missing(string field, string action) =>
-        new($"A '{action}' action lacks the required field '{field}'.");
+    private static DeltaException Missing(string field, string action) => ActionValues.Missing(field, action);
 
     private static string? Str(ReadOnlySpan<byte> source, JsonSlot slot) =>
         slot.Type == JsonTokenType.String ? Text(source, slot) : null;
@@ -385,8 +384,8 @@ public static class ActionParser
         _ => fallback,
     };
 
-    // An array of strings (null items kept); an item of another kind is an error.
-    private static List<string>? Strings(ReadOnlySpan<byte> source, JsonSlot slot)
+    // An array of strings; an item of another kind, null among them, is an error.
+    private static List<string>? Strings(ReadOnlySpan<byte> source, JsonSlot slot, string name)
     {
         if (slot.Type != JsonTokenType.StartArray) return null;
         var reader = JsonTokenReader.Value(source.Slice(slot.Start, slot.Length));
@@ -397,8 +396,8 @@ public static class ActionParser
             list.Add(reader.TokenType switch
             {
                 JsonTokenType.String => reader.GetString()!,
-                JsonTokenType.Null => null!,
-                _ => throw new InvalidOperationException($"An array item is a {reader.TokenType}, not a string."),
+                JsonTokenType.Null => throw new DeltaException($"The list '{name}' holds a null."),
+                _ => throw new InvalidOperationException($"An item of the list '{name}' is a {reader.TokenType}, not a string."),
             });
         }
         return list;

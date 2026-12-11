@@ -52,8 +52,7 @@ internal static class CheckpointActions
         }
     }
 
-    private static DeltaException Missing(string field, string action) =>
-        new($"A '{action}' action lacks the required field '{field}'.");
+    private static DeltaException Missing(string field, string action) => ActionValues.Missing(field, action);
 
     private static IReadOnlyDictionary<string, string> NonNull(Dictionary<string, string?>? map)
     {
@@ -224,8 +223,8 @@ internal static class CheckpointActions
             {
                 StorageType = _storageType.Get(i) ?? throw Missing("storageType", "deletionVector"),
                 PathOrInlineDv = _pathOrInline.Get(i) ?? throw Missing("pathOrInlineDv", "deletionVector"),
-                Offset = (int?)_offset.Get(i),
-                SizeInBytes = (int)(_size.Get(i) ?? throw Missing("sizeInBytes", "deletionVector")),
+                Offset = _offset.Get(i) is long offset ? ActionValues.Int32(offset, "offset", "deletionVector", nonNegative: true) : null,
+                SizeInBytes = ActionValues.Int32(_size.Get(i) ?? throw Missing("sizeInBytes", "deletionVector"), "sizeInBytes", "deletionVector", nonNegative: true),
                 Cardinality = _cardinality.Get(i) ?? throw Missing("cardinality", "deletionVector"),
             };
         }
@@ -273,8 +272,8 @@ internal static class CheckpointActions
             if (_reader.Get(i) is not long reader) return null;
             return new ProtocolAction
             {
-                MinReaderVersion = (int)reader,
-                MinWriterVersion = (int)(_writer.Get(i) ?? throw Missing("minWriterVersion", "protocol")),
+                MinReaderVersion = ActionValues.Int32(reader, "minReaderVersion", "protocol"),
+                MinWriterVersion = ActionValues.Int32(_writer.Get(i) ?? throw Missing("minWriterVersion", "protocol"), "minWriterVersion", "protocol"),
                 ReaderFeatures = _readerFeatures.Get(i),
                 WriterFeatures = _writerFeatures.Get(i),
             };

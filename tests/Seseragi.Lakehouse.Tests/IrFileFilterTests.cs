@@ -49,6 +49,43 @@ public class IrFileFilterTests
         return might;
     }
 
+    // The decision on another file, as Might decides it (as UTF-8 too, and by the replaced reader).
+    private static bool MightOn(AddAction file, ScalarExpr filter)
+    {
+        var fileFilter = new FileFilter(s_schema, ["region"], filter);
+        bool might = fileFilter.MightMatch(file);
+        if (file.Stats is { } stats)
+            Assert.Equal(might, fileFilter.MightMatch(new AddAction { Path = file.Path, PartitionValues = file.PartitionValues, StatsText = System.Text.Encoding.UTF8.GetBytes(stats) }));
+        Assert.Equal(JsonDocumentFileSkipping.Create(s_schema, ["region"], filter)?.MightMatch(file) ?? true, might);
+        return might;
+    }
+
+    [Fact]
+    public void Empty_partition_values_are_null_and_odd_statistics_text_is_read_or_passed_over()
+    {
+        // An empty partition value is null, as the protocol says and the scan reads it.
+        var empty = new AddAction { Path = "e.parquet", PartitionValues = new Dictionary<string, string?> { ["region"] = "" } };
+        Assert.True(MightOn(empty, ScalarExpr.NewUnary(UnaryOp.IsNull, Col("region"))));
+        Assert.False(MightOn(empty, Bin(BinaryOp.Eq, Col("region"), Lit("east"))));
+
+        // Half a surrogate pair in a string bound: no bound, the file kept.
+        var surrogate = new AddAction
+        {
+            Path = "s.parquet", PartitionValues = s_file.PartitionValues,
+            Stats = """{"numRecords":1,"minValues":{"name":"\ud800"},"maxValues":{"name":"\ud800"},"nullCount":{"name":0}}""",
+        };
+        Assert.True(MightOn(surrogate, Bin(BinaryOp.Eq, Col("name"), Lit("zzz"))));
+
+        // Decimal bounds with an exponent (as Java prints a BigDecimal) are read.
+        var exponent = new AddAction
+        {
+            Path = "x.parquet", PartitionValues = s_file.PartitionValues,
+            Stats = """{"numRecords":1,"minValues":{"amount":2.5E+1},"maxValues":{"amount":"3E+1"},"nullCount":{"amount":0}}""",
+        };
+        Assert.False(MightOn(exponent, Bin(BinaryOp.Gt, Col("amount"), ScalarExpr.NewLiteral(LiteralValue.NewDecimal(99.99m)))));
+        Assert.True(MightOn(exponent, Bin(BinaryOp.Gt, Col("amount"), ScalarExpr.NewLiteral(LiteralValue.NewDecimal(29.99m)))));
+    }
+
     private static readonly AddAction s_utf8File = new()
     {
         Path = s_file.Path,

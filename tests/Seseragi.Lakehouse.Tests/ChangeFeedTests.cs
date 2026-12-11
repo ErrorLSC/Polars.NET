@@ -54,6 +54,18 @@ public class ChangeFeedTests
     }
 
     [Fact]
+    public void Range_FromTheEarliestVersionLeftAfterCleanup_IsRead()
+    {
+        // Commits 0 and 1 cleaned up behind a checkpoint of version 2: the feed from version 2 on needs nothing before it.
+        MemoryFileSystem fs = Table();
+        Checkpoints.Write(fs, Snapshot.Load(fs, 2), s_t0);
+        fs.Delete(LogFile.CommitPath(0));
+        fs.Delete(LogFile.CommitPath(1));
+
+        Assert.Equal(["2:Cdc:_change_data/c1.parquet"], Describe(ChangeFeed.Read(fs, 2)));
+    }
+
+    [Fact]
     public void ReadBetween_SelectsCommitsByTime()
     {
         MemoryFileSystem fs = Table();

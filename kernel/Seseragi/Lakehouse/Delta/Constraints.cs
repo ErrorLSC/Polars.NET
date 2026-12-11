@@ -145,7 +145,8 @@ public static class Constraints
         try
         {
             using JsonDocument doc = JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("expression", out JsonElement outer)
+            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("expression", out JsonElement outer)
                 && outer.ValueKind == JsonValueKind.Object
                 && outer.TryGetProperty("expression", out JsonElement text)
                 && text.ValueKind == JsonValueKind.String)

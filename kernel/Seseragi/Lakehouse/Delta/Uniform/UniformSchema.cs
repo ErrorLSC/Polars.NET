@@ -220,7 +220,14 @@ internal static class UniformSchema
 
         static DateTime Local(string s) => DateTime.Parse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal);
 
-        static bool HasZone(string s) => s.EndsWith('Z') || s.EndsWith('z') || s.LastIndexOfAny(['+', '-']) > s.IndexOf('T');
+        // A zone (Z or an offset) after the time of day, which follows the date after a T or a space.
+        static bool HasZone(string s)
+        {
+            int time = s.IndexOfAny(['T', 't', ' ']);
+            if (time < 0) return false;
+            ReadOnlySpan<char> clock = s.AsSpan(time + 1).TrimEnd();
+            return clock is [.., 'Z' or 'z'] || clock.IndexOfAny('+', '-') >= 0;
+        }
     }
 
     /// <summary>Spark SQL's escapes in a quoted string (<c>\n</c>, <c>\t</c>, <c>\'</c>, <c>\uXXXX</c>, …), as Delta's converter reads them.</summary>

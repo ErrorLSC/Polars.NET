@@ -599,14 +599,14 @@ public static class FileStatistics
             result.HasMax = !result.MaxUnknown && result.Max.Kind != BoundKind.None && Written(result.Max, type, isMax: true, footer);
         }
 
-        // Whether a bound is written: not a non-finite float, not a string maximum longer than the prefix kept. A date
-        // or time the log cannot hold fails here, leaf by leaf, as when the bounds were formatted while gathered.
+        // Whether a bound is written: not a non-finite float, not a string maximum longer than the prefix kept, not a
+        // date or time beyond those the log's text holds (years 1 to 9999), as a checkpoint's typed statistics leave it out.
         static bool Written(in Bound bound, DeltaType type, bool isMax, ReadOnlySpan<byte> footer) => type switch
         {
             PrimitiveType { Name: PrimitiveType.Float or PrimitiveType.Double } => double.IsFinite(bound.Float),
             PrimitiveType { Name: PrimitiveType.String } => !isMax || Utf8Text.Utf16UnitEnd(bound.Bytes.In(footer), StringPrefixLength) == bound.Bytes.Length,
-            PrimitiveType { Name: PrimitiveType.Date } => DayOf(bound) >= DateOnly.MinValue,
-            PrimitiveType { Name: PrimitiveType.Timestamp or PrimitiveType.TimestampNtz } => InstantOf(bound) >= DateTime.MinValue,
+            PrimitiveType { Name: PrimitiveType.Date } => DayOf(bound) is not null,
+            PrimitiveType { Name: PrimitiveType.Timestamp or PrimitiveType.TimestampNtz } => InstantOf(bound) is not null,
             _ => true,
         };
     }
@@ -792,14 +792,14 @@ public static class FileStatistics
                     break;
                 case PrimitiveType { Name: PrimitiveType.Date }:
                     text[0] = (byte)'"';
-                    DayOf(bound).TryFormat(text[1..], out length, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    DayOf(bound)!.Value.TryFormat(text[1..], out length, "yyyy-MM-dd", CultureInfo.InvariantCulture);
                     text[++length] = (byte)'"';
                     length++;
                     break;
                 case PrimitiveType { Name: PrimitiveType.Timestamp or PrimitiveType.TimestampNtz } p:
                 {
                     text[0] = (byte)'"';
-                    InstantOf(bound).TryFormat(text[1..], out length, p.Name == PrimitiveType.Timestamp ? "yyyy-MM-dd'T'HH:mm:ss.fff'Z'" : "yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture);
+                    InstantOf(bound)!.Value.TryFormat(text[1..], out length, p.Name == PrimitiveType.Timestamp ? "yyyy-MM-dd'T'HH:mm:ss.fff'Z'" : "yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture);
                     text[++length] = (byte)'"';
                     length++;
                     break;
@@ -817,7 +817,7 @@ public static class FileStatistics
     }
 
     /// <summary>The leaves under the columns (struct fields at any depth, arrays and maps as leaves), in schema order, where <paramref name="keep"/> holds.</summary>
-    private static List<StructField[]> Leaves(IReadOnlyList<StructField> fields, Func<string, bool> keep)
+    private static List<StructField[]> Leaves(IReadOnlyList<StructField> fields, Func<List<StructField>, bool> keep)
     {
         List<StructField[]> result = [];
         void Walk(StructField field, List<StructField> path)
@@ -827,7 +827,7 @@ public static class FileStatistics
             {
                 foreach (StructField child in s.Fields) Walk(child, path);
             }
-            else if (keep(string.Join('.', path.Select(f => f.Name))))
+            else if (keep(path))
             {
                 result.Add([.. path]);
             }
@@ -867,11 +867,18 @@ public static class FileStatistics
         List<StructField[]> leaves;
         if (configuration is not null && configuration.TryGetValue(StatsColumnsKey, out string? named))
         {
-            // Set, even empty (Spark: an empty list collects no column statistics, only the row count).
-            List<string> names = [];
-            foreach (IReadOnlyList<string> parts in StatsColumns(named)) names.Add(string.Join('.', parts));
-            leaves = Leaves(dataFields, path => names.Any(n =>
-                path.Equals(n, StringComparison.OrdinalIgnoreCase) || path.StartsWith(n + ".", StringComparison.OrdinalIgnoreCase)));
+            // Set, even empty (Spark: an empty list collects no column statistics, only the row count). An entry names a
+            // leaf, or a struct and so all its fields, by its parts (any case): `a.b` is the column a.b, a.b the field b of a.
+            List<IReadOnlyList<string>> names = StatsColumns(named);
+            leaves = Leaves(dataFields, path => names.Any(name => Names(name, path)));
+
+            static bool Names(IReadOnlyList<string> name, List<StructField> path)
+            {
+                if (name.Count > path.Count) return false;
+                for (int i = 0; i < name.Count; i++)
+                    if (!string.Equals(name[i], path[i].Name, StringComparison.OrdinalIgnoreCase)) return false;
+                return true;
+            }
         }
         else
         {
@@ -960,20 +967,26 @@ public static class FileStatistics
             Kind == BoundKind.LongDecimal ? new BigInteger(Bytes.In(footer), isUnsigned: false, isBigEndian: true) : (BigInteger)Integer;
     }
 
-    /// <summary>The day of a date bound (days since the epoch).</summary>
-    /// <exception cref="ArgumentOutOfRangeException">The day is beyond the dates .NET holds.</exception>
-    private static DateOnly DayOf(in Bound bound) =>
-        DateOnly.FromDayNumber(DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber + checked((int)bound.Integer));
-
-    /// <summary>The instant of a timestamp bound (microseconds since the epoch), cut down to milliseconds (readers allow for the cut).</summary>
-    /// <exception cref="OverflowException">The microseconds are beyond a long.</exception>
-    /// <exception cref="ArgumentOutOfRangeException">The instant is beyond the times .NET holds.</exception>
-    private static DateTime InstantOf(in Bound bound)
+    /// <summary>The day of a date bound (days since the epoch); null when .NET holds no such date.</summary>
+    private static DateOnly? DayOf(in Bound bound)
     {
-        long micros = checked((long)bound.Integer);
-        long millis = micros / 1000 - (micros % 1000 < 0 ? 1 : 0); // floor
-        return DateTime.UnixEpoch.AddMilliseconds(millis);
+        Int128 day = DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber + bound.Integer;
+        return day >= DateOnly.MinValue.DayNumber && day <= DateOnly.MaxValue.DayNumber ? DateOnly.FromDayNumber((int)day) : null;
     }
+
+    /// <summary>
+    /// The instant of a timestamp bound (microseconds since the epoch), cut down to milliseconds (readers allow for the
+    /// cut); null when .NET holds no such time.
+    /// </summary>
+    private static DateTime? InstantOf(in Bound bound)
+    {
+        Int128 micros = bound.Integer;
+        Int128 millis = micros / 1000 - (micros % 1000 < 0 ? 1 : 0); // floor
+        return millis >= MinMillis && millis <= MaxMillis ? DateTime.UnixEpoch.AddMilliseconds((long)millis) : null;
+    }
+
+    private static readonly long MinMillis = (DateTime.MinValue.Ticks - DateTime.UnixEpoch.Ticks) / TimeSpan.TicksPerMillisecond;
+    private static readonly long MaxMillis = (DateTime.MaxValue.Ticks - DateTime.UnixEpoch.Ticks) / TimeSpan.TicksPerMillisecond;
 
 }
 

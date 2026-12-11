@@ -165,7 +165,7 @@ internal sealed class JsonDocumentFileSkipping
                 // Every row holds the partition value; a missing entry tells nothing.
                 if (!file.PartitionValues.TryGetValue(column.Physical[0], out string? text)) return false;
                 long rows = Math.Max(records ?? 1, 1);
-                if (text is null)
+                if (string.IsNullOrEmpty(text)) // an empty value is null, as the protocol says
                 {
                     statistics = new LeafStatistics(null, null, rows, rows, 0);
                     return true;
@@ -208,9 +208,22 @@ internal sealed class JsonDocumentFileSkipping
             _ => null,
         },
         // Integers and floats as text are not trusted; booleans have no statistics.
-        JsonValueKind.String when column.Kind is Kind.String or Kind.Date or Kind.Timestamp or Kind.Decimal => FromText(stat.GetString()!, column),
+        JsonValueKind.String when column.Kind is Kind.String or Kind.Date or Kind.Timestamp or Kind.Decimal => Text(stat) is { } text ? FromText(text, column) : null,
         _ => null,
     };
+
+    /// <summary>A string's value; null when it holds half a surrogate pair (the reader refuses to give it).</summary>
+    private static string? Text(JsonElement stat)
+    {
+        try
+        {
+            return stat.GetString()!;
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
 
     /// <summary>A value as the log writes partition values (text) as stored bytes; null when unusable.</summary>
     private static byte[]? FromText(string text, Leaf column)
@@ -285,22 +298,42 @@ internal sealed class JsonDocumentFileSkipping
         }
     }
 
-    /// <summary>The value of a plain decimal text (sign, digits, optional fraction) times 10^scale; false when inexact or not plain.</summary>
+    /// <summary>
+    /// The value of a decimal text (sign, digits, optional fraction and exponent) times 10^scale; false when inexact, not a
+    /// number, of more than 38 significant digits, or 10^38 or more.
+    /// </summary>
     private static bool TryUnscaled(string text, int scale, out BigInteger unscaled)
     {
         unscaled = default;
-        ReadOnlySpan<char> s = text.AsSpan().Trim();
+        ReadOnlySpan<char> s = text;
         bool negative = s.StartsWith("-");
         if (negative || s.StartsWith("+")) s = s[1..];
+        int e = s.IndexOfAny('e', 'E');
+        int exponent = 0;
+        if (e >= 0)
+        {
+            if (!int.TryParse(s[(e + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out exponent) || Math.Abs(exponent) > 400) return false;
+            s = s[..e];
+        }
         int dot = s.IndexOf('.');
         ReadOnlySpan<char> whole = dot < 0 ? s : s[..dot], fraction = dot < 0 ? [] : s[(dot + 1)..];
-        fraction = fraction.TrimEnd('0');
-        if (whole.IsEmpty && fraction.IsEmpty || fraction.Length > scale) return false;
+        if (whole.IsEmpty && fraction.IsEmpty) return false;
         foreach (char c in whole) if (!char.IsAsciiDigit(c)) return false;
         foreach (char c in fraction) if (!char.IsAsciiDigit(c)) return false;
-        string digits = string.Concat(whole, fraction, new string('0', scale - fraction.Length));
-        if (!BigInteger.TryParse(digits.Length == 0 ? "0" : digits, NumberStyles.None, CultureInfo.InvariantCulture, out unscaled)) return false;
-        if (negative) unscaled = -unscaled;
+        string digits = string.Concat(whole, fraction).TrimStart('0');
+        if (digits.TrimEnd('0').Length > 38) return false; // zeros at the end are not digits to keep
+        BigInteger value = digits.Length == 0 ? BigInteger.Zero : BigInteger.Parse(digits, CultureInfo.InvariantCulture);
+        // value * 10^(exponent - fraction digits + scale), which must be a whole number.
+        int shift = exponent - fraction.Length + scale;
+        if (shift >= 0) value *= BigInteger.Pow(10, shift);
+        else
+        {
+            BigInteger divisor = BigInteger.Pow(10, -shift);
+            if (!(value % divisor).IsZero) return false;
+            value /= divisor;
+        }
+        if (value >= BigInteger.Pow(10, 38)) return false;
+        unscaled = negative ? -value : value;
         return true;
     }
 }

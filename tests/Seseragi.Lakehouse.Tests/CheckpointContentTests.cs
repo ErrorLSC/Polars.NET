@@ -80,6 +80,8 @@ public class CheckpointContentTests
         // Names given twice take their last value; escaped names are names too.
         """{"numRecords":1,"numRecords":5,"minValues":{"i":1,"i":2,"st":{"x":1},"st":{"x":3,"x":4}},"maxValues":{"l":1},"maxValues":{"d":4.5}}""",
         """{"minValues":{"\u0069":9,"i":10,"s":"\u00e9"},"nullC\u006funt":{"i":3}}""",
+        // Out of the column's range or not a number: no value (a byte of 300, decimal text without digits or with two signs).
+        """{"minValues":{"by":300,"sh":40000,"dec5":"","dec15":"--5","dec25":"1.5E+3"}}""",
     ];
 
     private static readonly IReadOnlyDictionary<string, string?>[] PartitionValueSets =
@@ -89,7 +91,7 @@ public class CheckpointContentTests
             ["p_s"] = "é東\"x", ["p_i"] = "-7", ["p_l"] = "9000000000", ["p_d"] = "2020-02-02", ["p_dec"] = "-12.30",
             ["p_ts"] = "2024-01-02 03:04:05.123456", ["p_b"] = "true", ["p_f"] = "-0.0", ["p_dbl"] = "1e10", ["p_by"] = "12", ["p_bin"] = "\\x00",
         },
-        new Dictionary<string, string?> { ["p_s"] = "", ["p_i"] = null, ["p_d"] = "nope", ["p_dec"] = "1.234", ["p_b"] = "maybe", ["p_f"] = "x" },
+        new Dictionary<string, string?> { ["p_s"] = "", ["p_i"] = null, ["p_d"] = "nope", ["p_dec"] = "1.234", ["p_b"] = "maybe", ["p_f"] = "x", ["p_by"] = "300" },
         new Dictionary<string, string?>(),
         new Dictionary<string, string?> { ["p_ts"] = "2024-01-02T03:04:05Z", ["p_dec"] = "99999999.99", ["p_i"] = "1.5", ["p_dbl"] = "NaN" },
     ];
@@ -270,12 +272,13 @@ public class CheckpointContentTests
         """{}""",
         """{numRecords:12,tightBounds:true}""",
         """{numRecords:3,minValues:{by:-5,sh:-300,i:-1,l:-9000000000,f:0,d:0,dec5:12.50,dec15:-123456789012.345,dec25:-0.001,s:"aé\"q\\n",dt:18321d,ts:-302486400000000us,tn:1704164645123000us,st:{x:1,deep:{y:"z"}}},maxValues:{by:127,sh:32767,i:2147483647,l:9000000000,f:3.5,d:1E+300,dec5:999.99,dec15:150.000,dec25:1234567890123456789012.345,s:"zz",ts:1704164645000000us,tn:1704153600000000us,st:{}},nullCount:{by:0,i:0,b:3,st:{x:1,deep:{y:2}},arr:2},tightBounds:false}""",
-        """{minValues:{d:NaN,dec5:3.10,dec15:0.000,dec25:0.000},nullCount:{}}""",
+        """{minValues:{d:NaN,dec5:3.10,dec15:0.000},nullCount:{}}""",
         """{minValues:{st:{deep:{}}}}""",
         $$$$"""{maxValues:{d:1.25,dec5:-0.01,s:"{{{{Long}}}}"}}""",
         """{numRecords:1,minValues:{},nullCount:{i:1}}""",
         """{numRecords:5,minValues:{i:2,st:{x:4}},maxValues:{d:4.5}}""",
         """{minValues:{i:10,s:"é"},nullCount:{i:3}}""",
+        """{minValues:{dec25:1500.000}}""",
     ];
     private static readonly string?[] PartitionsExpected =
     [

@@ -54,6 +54,17 @@ public class FileStatisticsTests
     }
 
     [Fact]
+    public void Dates_and_times_beyond_the_logs_text_have_no_bounds()
+    {
+        // Year 10183 and a timestamp at the end of a long: no bound written, the others kept (not a failed write).
+        ParquetMetadata footer = Footer(10,
+            ("day", Primitive(Date32Type.Default, 4, 0, 3_000_000)),
+            ("us", Primitive(new TimestampType(TimeUnit.Microsecond, "UTC"), 8, 0, long.MaxValue)));
+        string stats = FileStatistics.FromParquet(footer, [Field("day", Primitive(PrimitiveType.Date)), Field("us", Primitive(PrimitiveType.Timestamp))]);
+        Assert.Equal("""{"numRecords":2,"minValues":{"day":"1970-01-01","us":"1970-01-01T00:00:00.000Z"},"maxValues":{},"nullCount":{"day":0,"us":0}}""", stats);
+    }
+
+    [Fact]
     public void Structs_HoldWhatIsWrittenForTheirFields_InTheOrderOfTheirFirstLeaf()
     {
         ParquetMetadata footer = NestedFooter();

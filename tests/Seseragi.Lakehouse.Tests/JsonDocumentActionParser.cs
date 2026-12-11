@@ -151,7 +151,7 @@ internal static class JsonDocumentActionParser
         var partitionColumns = new List<string>();
         if (e.TryGetProperty("partitionColumns", out JsonElement pc) && pc.ValueKind == JsonValueKind.Array)
         {
-            foreach (JsonElement c in pc.EnumerateArray()) partitionColumns.Add(c.GetString()!);
+            foreach (JsonElement c in pc.EnumerateArray()) partitionColumns.Add(Item(c, "partitionColumns"));
         }
 
         return new MetadataAction
@@ -170,8 +170,8 @@ internal static class JsonDocumentActionParser
 
     private static ProtocolAction ReadProtocol(JsonElement e) => new()
     {
-        MinReaderVersion = (int)(Long(e, "minReaderVersion") ?? throw Missing("minReaderVersion", "protocol")),
-        MinWriterVersion = (int)(Long(e, "minWriterVersion") ?? throw Missing("minWriterVersion", "protocol")),
+        MinReaderVersion = Narrow(Long(e, "minReaderVersion") ?? throw Missing("minReaderVersion", "protocol"), unsigned: false),
+        MinWriterVersion = Narrow(Long(e, "minWriterVersion") ?? throw Missing("minWriterVersion", "protocol"), unsigned: false),
         ReaderFeatures = Strings(e, "readerFeatures"),
         WriterFeatures = Strings(e, "writerFeatures"),
     };
@@ -205,8 +205,8 @@ internal static class JsonDocumentActionParser
         {
             StorageType = Required(e, "storageType", "deletionVector"),
             PathOrInlineDv = Required(e, "pathOrInlineDv", "deletionVector"),
-            Offset = (int?)Long(e, "offset"),
-            SizeInBytes = (int)(Long(e, "sizeInBytes") ?? throw Missing("sizeInBytes", "deletionVector")),
+            Offset = Long(e, "offset") is long offset ? Narrow(offset, unsigned: true) : null,
+            SizeInBytes = Narrow(Long(e, "sizeInBytes") ?? throw Missing("sizeInBytes", "deletionVector"), unsigned: true),
             Cardinality = Long(e, "cardinality") ?? throw Missing("cardinality", "deletionVector"),
         };
     }
@@ -233,9 +233,17 @@ internal static class JsonDocumentActionParser
     {
         if (!e.TryGetProperty(name, out JsonElement v) || v.ValueKind != JsonValueKind.Array) return null;
         var list = new List<string>(v.GetArrayLength());
-        foreach (JsonElement item in v.EnumerateArray()) list.Add(item.GetString()!);
+        foreach (JsonElement item in v.EnumerateArray()) list.Add(Item(item, name));
         return list;
     }
+
+    // A list item: a string (null is refused, as the checkpoint's lists refuse it).
+    private static string Item(JsonElement item, string list) =>
+        item.ValueKind == JsonValueKind.Null ? throw new DeltaException($"The list '{list}' holds a null.") : item.GetString()!;
+
+    // A field of 32 bits (sizes and offsets without a sign); anything else is refused.
+    private static int Narrow(long value, bool unsigned) =>
+        value < (unsigned ? 0 : int.MinValue) || value > int.MaxValue ? throw new DeltaException($"{value} does not fit.") : (int)value;
 
     private static IReadOnlyDictionary<string, string> Map(JsonElement e, string name)
     {
