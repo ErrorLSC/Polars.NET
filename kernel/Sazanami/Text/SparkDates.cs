@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Runtime.CompilerServices;
+using System.Text;
 
 namespace Kaminari.Sazanami.Text;
 
@@ -118,6 +119,46 @@ internal static class SparkDates
         if (parts.ZoneLength > 0 && (!allowZone || !TryZone(text.Slice(parts.ZoneStart, parts.ZoneLength), out _, out _))) return false;
         if (!TryDays(parts.Year, parts.Month, parts.Day, out long days)) return false;
         return TryMicros(days * SecondsPerDay + parts.SecondOfDay, parts.Fraction, out micros);
+    }
+
+    /// <summary>A date as Spark's cast writes it: <c>yyyy-MM-dd</c> (a sign before a year past 9999 or before 1).</summary>
+    [SkipLocalsInit] // written before it is read
+    public static string FormatDate(int days)
+    {
+        Span<byte> text = stackalloc byte[24];
+        return Encoding.ASCII.GetString(text[..IsoTemporal.FormatDate(days, text)]);
+    }
+
+    /// <summary>
+    /// A timestamp (microseconds, UTC) or wall time as Spark's cast writes it, the session time zone UTC:
+    /// <c>yyyy-MM-dd HH:mm:ss</c> and the fraction without its trailing zeros.
+    /// </summary>
+    [SkipLocalsInit] // written before it is read
+    public static string FormatTimestamp(long micros)
+    {
+        long seconds = Math.DivRem(micros, MicrosPerSecond, out long fraction);
+        if (fraction < 0)
+        {
+            seconds--;
+            fraction += MicrosPerSecond;
+        }
+        long days = IsoTemporal.FloorDays(seconds, out int secondOfDay);
+        Span<byte> text = stackalloc byte[48];
+        int at = IsoTemporal.FormatDate(days, text);
+        text[at++] = (byte)' ';
+        at += IsoTemporal.FormatClock(secondOfDay, text[at..]);
+        if (fraction != 0)
+        {
+            text[at++] = (byte)'.';
+            int digits = 6;
+            while (fraction % 10 == 0)
+            {
+                fraction /= 10;
+                digits--;
+            }
+            at += IsoTemporal.FormatDigits(fraction, digits, text[at..]);
+        }
+        return Encoding.ASCII.GetString(text[..at]);
     }
 
     // ---------------------------------------------------------------------------------------------------------------

@@ -77,6 +77,28 @@ public partial class SparkDatesTests
         Assert.True(wrong.Count == 0, string.Join('\n', wrong.Take(30)));
     }
 
+    [Fact]
+    public void Values_are_written_as_Spark_casts_them_to_text()
+    {
+        List<string> wrong = [];
+        foreach (string line in File.ReadLines(Path.Combine(AppContext.BaseDirectory, "TestData", "spark_dates", "spark_dates.jsonl")))
+        {
+            using JsonDocument row = JsonDocument.Parse(line);
+            JsonElement r = row.RootElement;
+            Check(r, "date", "date_text", v => SparkDates.FormatDate(checked((int)v)));
+            Check(r, "ts", "ts_text", SparkDates.FormatTimestamp);
+            Check(r, "ntz", "ntz_text", SparkDates.FormatTimestamp);
+        }
+        Assert.True(wrong.Count == 0, string.Join('\n', wrong.Take(30)));
+
+        void Check(JsonElement r, string value, string text, Func<long, string> format)
+        {
+            if (r.GetProperty(value) is not { ValueKind: JsonValueKind.Number } v) return;
+            string spark = r.GetProperty(text).GetString()!, ours = format(v.GetInt64());
+            if (ours != spark) wrong.Add($"{value} {v.GetInt64()}: Spark {spark}, ours {ours}");
+        }
+    }
+
     [Theory]
     [InlineData("2024-01-01 00:00:00", true)]
     [InlineData("2024-01-01T00:00:00.123456", true)]

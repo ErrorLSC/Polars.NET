@@ -2,8 +2,9 @@
 
 Run with the local Spark venv (JDK 21):
     JAVA_HOME=$HOME/.local/jdk-21 ~/.cache/seseragi/spark-venv/bin/python gen_spark_dates.py
-Each line: {"s": text, "date": days or null, "ts": micros (session time zone UTC) or null, "ntz": micros or null},
-from CAST(s AS DATE), CAST(s AS TIMESTAMP) and CAST(s AS TIMESTAMP_NTZ), non-ANSI (null when Spark cannot read it).
+Each line: {"s": text, "date": days or null, "ts": micros (session time zone UTC) or null, "ntz": micros or null,
+"date_text", "ts_text", "ntz_text": the same values cast back to text}, from CAST(s AS DATE), CAST(s AS TIMESTAMP) and
+CAST(s AS TIMESTAMP_NTZ), non-ANSI (null when Spark cannot read it).
 """
 import itertools, json
 from pyspark.sql import SparkSession
@@ -58,9 +59,12 @@ spark.createDataFrame([(i, s) for i, s in enumerate(corpus)],
                       StructType([StructField("i", IntegerType()), StructField("s", StringType())])).createOrReplaceTempView("c")
 rows = {r.i: r for r in spark.sql("""
     SELECT i, unix_date(CAST(s AS DATE)) AS d, unix_micros(CAST(s AS TIMESTAMP)) AS ts,
-           unix_micros(CAST(CAST(s AS TIMESTAMP_NTZ) AS TIMESTAMP)) AS ntz FROM c""").collect()}
+           unix_micros(CAST(CAST(s AS TIMESTAMP_NTZ) AS TIMESTAMP)) AS ntz,
+           CAST(CAST(s AS DATE) AS STRING) AS dt, CAST(CAST(s AS TIMESTAMP) AS STRING) AS tst,
+           CAST(CAST(s AS TIMESTAMP_NTZ) AS STRING) AS ntzt FROM c""").collect()}
 with open("spark_dates.jsonl", "w", encoding="utf-8") as f:
     for i, s in enumerate(corpus):
         r = rows[i]
-        f.write(json.dumps({"s": s, "date": r.d, "ts": r.ts, "ntz": r.ntz}, ensure_ascii=False) + "\n")
+        f.write(json.dumps({"s": s, "date": r.d, "ts": r.ts, "ntz": r.ntz, "date_text": r.dt, "ts_text": r.tst, "ntz_text": r.ntzt},
+                           ensure_ascii=False) + "\n")
 print(spark.version, len(corpus))
