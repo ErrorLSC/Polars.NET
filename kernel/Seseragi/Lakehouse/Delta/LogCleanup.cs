@@ -156,8 +156,9 @@ public static class LogCleanup
         {
             if (!checkpoint.Entry.Path.EndsWith(".json", StringComparison.Ordinal)) return deleted;
             if ((await ActionParser.ParseFileAsync(fileSystem, checkpoint.Entry.Path, async, cancellationToken).ConfigureAwait(false)) is not { } actions) return deleted;
+            // By file name, as Spark compares them: a sidecar may be named by a path relative to _sidecars or a URI.
             foreach (SidecarAction sidecar in actions.OfType<SidecarAction>())
-                referenced.Add(sidecar.Path);
+                referenced.Add(Uri.UnescapeDataString(sidecar.Path[(sidecar.Path.LastIndexOf('/') + 1)..]));
         }
         foreach (FileEntry entry in (await fileSystem.ListAsync($"{LogFile.LogDirectory}/_sidecars", null, async, cancellationToken).ConfigureAwait(false)))
         {

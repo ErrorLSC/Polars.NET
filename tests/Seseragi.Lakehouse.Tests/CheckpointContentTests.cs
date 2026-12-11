@@ -140,7 +140,7 @@ public class CheckpointContentTests
         {
             actions.Add(new RemoveAction
             {
-                Path = $"gone-{n}.parquet", DeletionTimestamp = n % 2 == 0 ? 1_800_000_000_000 : null, ExtendedFileMetadata = n % 3 == 0,
+                Path = $"gone-{n}.parquet", DeletionTimestamp = n % 2 == 0 ? 1_800_000_000_000 : 1_800_000_000_001, ExtendedFileMetadata = n % 3 == 0, // untimed removes are expired
                 PartitionValues = n % 2 == 0 ? new Dictionary<string, string?> { ["p_s"] = "x" } : null, Size = n % 4 == 0 ? null : n,
                 DeletionVector = n % 5 == 0 ? new DeletionVectorDescriptor { StorageType = "i", PathOrInlineDv = "wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{0", SizeInBytes = 2, Cardinality = 1 } : null,
                 BaseRowId = n, DefaultRowCommitVersion = n % 2 == 0 ? 2 : null,

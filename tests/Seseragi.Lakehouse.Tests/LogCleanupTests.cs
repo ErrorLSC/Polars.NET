@@ -157,8 +157,13 @@ public class LogCleanupTests
         fs.PutBytes("_delta_log/_sidecars/kept.parquet", kept);
         fs.Put("_delta_log/_sidecars/orphan.parquet", "x");
         fs.Put("_delta_log/_sidecars/fresh.parquet", "x", DateTimeOffset.UtcNow.AddDays(40));
+        // A sidecar named by a URI, as other writers may name it, is the same file name in _sidecars.
+        Snapshot loaded = Snapshot.Load(fs);
+        fs.Put(referencing, System.Text.Encoding.UTF8.GetString(fs.ReadAll(referencing)!)
+            + "\n" + """{"sidecar":{"path":"s3://bucket/table/_delta_log/_sidecars/by%20uri.parquet","sizeInBytes":1,"modificationTime":1}}""");
+        fs.Put("_delta_log/_sidecars/by uri.parquet", "x");
 
-        IReadOnlyList<string> deleted = LogCleanup.Run(fs, Snapshot.Load(fs), DateTimeOffset.UtcNow.AddDays(31));
+        IReadOnlyList<string> deleted = LogCleanup.Run(fs, loaded, DateTimeOffset.UtcNow.AddDays(31));
 
         string[] log = [.. fs.List("_delta_log").Select(f => f.Path)];
         Assert.Contains(latestCheckpoint!, log);           // the boundary (version 4) stays
@@ -167,7 +172,7 @@ public class LogCleanupTests
         Assert.DoesNotContain("_delta_log/00000000000000000003.json", log);
         Assert.Contains("_delta_log/00000000000000000004.json", log);
         string[] sidecars = [.. fs.List("_delta_log/_sidecars").Select(f => f.Path)];
-        Assert.Equal(["_delta_log/_sidecars/fresh.parquet", "_delta_log/_sidecars/kept.parquet"], sidecars);
+        Assert.Equal(["_delta_log/_sidecars/by uri.parquet", "_delta_log/_sidecars/fresh.parquet", "_delta_log/_sidecars/kept.parquet"], sidecars);
         Assert.Contains("_delta_log/_sidecars/orphan.parquet", deleted);
     }
 }

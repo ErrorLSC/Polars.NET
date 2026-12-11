@@ -24,6 +24,8 @@ public class VacuumTests
             .Add(new AddAction { Path = "c.parquet", Size = 30 }).Commit();
         Transaction.Start(fs, Snapshot.Load(fs), "DELETE")
             .Add(new RemoveAction { Path = "b.parquet", DeletionTimestamp = DaysAgo(1), ExtendedFileMetadata = true, Size = 20 }).Commit();
+        // A lite vacuum goes by the time of the commits: each was made when it removed its file.
+        CommittedAt(fs, 20, 20, 10, 1);
 
         string[] paths = [
                      "a.parquet", "b.parquet", "c.parquet", "orphan.parquet", "region=east/old.parquet", "_change_data/cdc-1.parquet",
@@ -34,6 +36,15 @@ public class VacuumTests
         fs.Put("recent-orphan.parquet", "x", Now);
         return (fs, Snapshot.Load(fs));
     }
+
+    /// <summary>Sets the times of the commits from version 0 on, in days before now.</summary>
+    private static void CommittedAt(MemoryFileSystem fs, params double[] daysAgo)
+    {
+        for (int version = 0; version < daysAgo.Length; version++)
+            fs.Touch($"_delta_log/{version:D20}.json", Now.AddDays(-daysAgo[version]));
+    }
+
+    private static string LastVacuumInfo(MemoryFileSystem fs) => System.Text.Encoding.UTF8.GetString(fs.ReadAll("_delta_log/_last_vacuum_info")!);
 
     private static string[] Data(MemoryFileSystem fs) => [.. fs.ListAll("").Select(f => f.Path).Where(p => !p.StartsWith("_delta_log/", StringComparison.Ordinal))];
 
@@ -57,9 +68,42 @@ public class VacuumTests
         Assert.Contains("\"numDeletedFiles\":\"1\"", end);
         Assert.Equal(latest.Files.Select(f => f.Path), after.Files.Select(f => f.Path));
 
-        // Nothing left to do: no further commits.
+        // As Spark, it records the last commit before the retention it read, and starts after it next time: nothing left.
+        Assert.Equal("""{"latestCommitVersionOutsideOfRetentionWindow":2}""", LastVacuumInfo(fs));
         Assert.Empty(Vacuum.Run(fs, after, now: Now).Files);
         Assert.Equal(after.Version, Snapshot.Load(fs).Version);
+    }
+
+    [Fact]
+    public void Lite_DeletesFilesWhoseRemovesACheckpointDropped()
+    {
+        // A checkpoint keeps only unexpired removes: the files of the others are known from the commits alone.
+        var (fs, latest) = Table();
+        Checkpoints.Write(fs, latest, Now);
+        Snapshot fromCheckpoint = Snapshot.Load(fs);
+        Assert.DoesNotContain(fromCheckpoint.Tombstones, r => r.Path == "a.parquet");
+
+        Assert.Equal(["a.parquet"], Vacuum.Run(fs, fromCheckpoint, now: Now).Files);
+    }
+
+    [Fact]
+    public void Lite_IsRefused_WhenCommitsSinceTheLastVacuumAreGone_AsSparkRefusesIt()
+    {
+        var (fs, latest) = Table();
+        Checkpoints.Write(fs, latest, Now);
+        fs.Delete("_delta_log/00000000000000000000.json");
+        fs.Delete("_delta_log/00000000000000000001.json");
+        Snapshot cleaned = Snapshot.Load(fs);
+
+        Assert.Contains("Please run VACUUM FULL", Assert.Throws<DeltaException>(() => Vacuum.Run(fs, cleaned, now: Now)).Message);
+
+        // A full vacuum records no commit; one that read the log up to a version still in it lets a lite one go on.
+        Vacuum.Run(fs, cleaned, mode: VacuumMode.Full, now: Now);
+        Assert.Equal("{}", LastVacuumInfo(fs));
+        Assert.Throws<DeltaException>(() => Vacuum.Run(fs, Snapshot.Load(fs), now: Now));
+        fs.Put("_delta_log/_last_vacuum_info", """{"latestCommitVersionOutsideOfRetentionWindow":2}""");
+        Assert.Empty(Vacuum.Run(fs, Snapshot.Load(fs), now: Now).Files); // a.parquet went with the full vacuum
+        Assert.Equal("""{"latestCommitVersionOutsideOfRetentionWindow":2}""", LastVacuumInfo(fs));
     }
 
     [Fact]
@@ -104,6 +148,7 @@ public class VacuumTests
         Transaction.Start(fs, Snapshot.Load(fs), "DELETE")
             .Add(new RemoveAction { Path = "f.parquet", DeletionVector = first, DeletionTimestamp = DaysAgo(30) })
             .Add(new AddAction { Path = "f.parquet", DeletionVector = second }).Commit();
+        CommittedAt(fs, 31, 31, 30);
 
         VacuumResult result = Vacuum.Run(fs, Snapshot.Load(fs), now: Now);
 
@@ -113,12 +158,19 @@ public class VacuumTests
     }
 
     [Theory]
-    [InlineData("_delta_log/00000000000000000000.json", true)]
-    [InlineData("_change_data/cdc.parquet", false)]
-    [InlineData("x/_change_data/cdc.parquet", true)]
-    [InlineData("_col=1/f.parquet", false)]
-    [InlineData("region=east/_tmp/f.parquet", true)]
-    [InlineData("region=east/.f.crc", true)]
-    [InlineData("deletion_vector_x.bin", false)]
-    public void HiddenFiles(string path, bool hidden) => Assert.Equal(hidden, Vacuum.IsHidden(path));
+    [InlineData("_delta_log/00000000000000000000.json", "", false, true)]
+    [InlineData("_change_data/cdc.parquet", "", false, false)]
+    [InlineData("x/_change_data/cdc.parquet", "", false, false)]
+    [InlineData("_delta_index/x.parquet", "", false, false)]
+    [InlineData("_col=1/f.parquet", "_col", false, false)]
+    [InlineData("_col=1/f.parquet", "", false, true)]
+    [InlineData("_other=1/f.parquet", "_col", false, true)]
+    [InlineData("region=east/_tmp/f.parquet", "region", false, true)]
+    [InlineData("region=east/.f.crc", "region", false, true)]
+    [InlineData("deletion_vector_x.bin", "", false, false)]
+    [InlineData("metadata/00001-x.metadata.json", "", true, true)]
+    [InlineData("metadata/00001-x.metadata.json", "", false, false)]
+    [InlineData("data/metadata/f.parquet", "", true, true)]
+    public void HiddenFiles_AsSparkJudgesEveryName(string path, string partitionColumn, bool icebergMetadata, bool hidden) =>
+        Assert.Equal(hidden, Vacuum.IsHidden(path, partitionColumn.Length == 0 ? [] : [partitionColumn], icebergMetadata));
 }

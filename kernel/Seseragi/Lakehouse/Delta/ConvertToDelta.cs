@@ -22,7 +22,8 @@ public static class ConvertToDelta
 
     /// <summary>
     /// Converts the directory; returns 0, or null when it holds a Delta table already (nothing is done, as in Spark).
-    /// Every file outside directories (and files) whose names start with <c>_</c> or <c>.</c> is read as Parquet. The
+    /// Every file is read as Parquet except those whose names, or the names of directories holding them, start with
+    /// <c>_</c> or <c>.</c> (a directory whose name holds <c>=</c> is a partition directory: read). The
     /// schema is the union of the files' columns (the first file's order, others' new columns after it); a column
     /// whose type differs between files is refused, as Spark refuses it. Partitioned data lies in Hive directories
     /// (<c>key=value</c>, the value percent-encoded, <c>__HIVE_DEFAULT_PARTITION__</c> for null), whose keys are
@@ -45,7 +46,7 @@ public static class ConvertToDelta
         IReadOnlyList<StructField> partitions = partitionSchema?.Fields ?? [];
         if ((await Log.LogSegment.ListCommitsAsync(fileSystem, async, cancellationToken).ConfigureAwait(false)).Count > 0) return null;
 
-        FileEntry[] files = [.. (await fileSystem.ListAllAsync("", async, cancellationToken).ConfigureAwait(false)).Where(f => !f.Path.Split('/').Any(part => part.StartsWith('_') || part.StartsWith('.'))).OrderBy(f => f.Path, StringComparer.Ordinal)];
+        FileEntry[] files = [.. (await fileSystem.ListAllAsync("", async, cancellationToken).ConfigureAwait(false)).Where(f => !Hidden(f.Path)).OrderBy(f => f.Path, StringComparer.Ordinal)];
         if (files.Length == 0) throw new DeltaException("No file found in the directory: there is nothing to convert.");
 
         (long Size, ParquetMetadata Footer)[] footers;
@@ -53,7 +54,11 @@ public static class ConvertToDelta
         {
             footers = await ParquetFooters.ReadAsync(fileSystem, [.. files.Select(f => f.Path)], async, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception e) when (e is InvalidDataException or DeltaException or FormatException)
+        catch (FileNotFoundException e)
+        {
+            throw new DeltaException($"The file {e.FileName} disappeared while the directory was converted: another writer is changing it. Convert it once nothing writes to it.", e);
+        }
+        catch (Exception e) when (e is InvalidDataException or FormatException)
         {
             throw new DeltaException($"Could not read the footers of the files: every file of the directory is read as Parquet ({e.Message}).", e);
         }
@@ -82,16 +87,32 @@ public static class ConvertToDelta
             .WithParameter("collectStats", collectStatistics)
             .WithParameter("sourceFormat", "parquet")
             .WithMetric("numConvertedFiles", files.Length);
+        // The columns that get statistics, as a write picks them (Spark's CONVERT honours dataSkippingNumIndexedCols and
+        // dataSkippingStatsColumns), placed once for every file.
+        StatisticsLeaves? indexed = collectStatistics ? new StatisticsLeaves(FileStatistics.IndexedLeaves(data.Fields, metadata.Configuration)) : null;
         for (int i = 0; i < files.Length; i++)
         {
             transaction.Add(new AddAction
             {
                 Path = EncodedPath(files[i].Path), PartitionValues = PartitionValues(files[i].Path, partitions), Size = files[i].Size,
                 ModificationTime = files[i].LastModified.ToUnixTimeMilliseconds(), DataChange = true,
-                Stats = collectStatistics ? FileStatistics.FromParquet(footers[i].Footer, data.Fields) : null,
+                Stats = indexed is null ? null : FileStatistics.FromParquet(footers[i].Footer, indexed),
             });
         }
         return await transaction.CommitAsync(now, async, cancellationToken).ConfigureAwait(false);
+
+        // As Spark lists the directory: a directory whose name starts with _ or . is passed over unless it holds a =
+        // (a partition directory), a file whose name does.
+        static bool Hidden(string path)
+        {
+            string[] names = path.Split('/');
+            for (int i = 0; i < names.Length; i++)
+            {
+                if (names[i].StartsWith('_') || names[i].StartsWith('.'))
+                    if (i == names.Length - 1 || !names[i].Contains('=')) return true;
+            }
+            return false;
+        }
     }
 
     /// <summary>

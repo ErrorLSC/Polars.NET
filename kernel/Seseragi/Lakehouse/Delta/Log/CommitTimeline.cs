@@ -108,12 +108,16 @@ public sealed class CommitTimeline
     public long VersionAsOf(DateTimeOffset timestamp) => DualMode.Sync(VersionAsOfAsync(timestamp, async: false, default));
 
     /// <inheritdoc cref="VersionAsOf"/>
-    public async ValueTask<long> VersionAsOfAsync(DateTimeOffset timestamp, bool async, CancellationToken cancellationToken)
+    public async ValueTask<long> VersionAsOfAsync(DateTimeOffset timestamp, bool async, CancellationToken cancellationToken) =>
+        await VersionAtOrBeforeAsync(timestamp, async, cancellationToken).ConfigureAwait(false)
+        ?? throw new DeltaException(
+            $"The time {timestamp:O} is before the earliest version still in the log (version {EarliestVersion}, committed at {await TimestampOfAsync(EarliestVersion, async, cancellationToken).ConfigureAwait(false):O}).");
+
+    /// <summary>The latest version committed at or before a time (the latest version when the time is after it), or null when the time is before the earliest commit still in the log.</summary>
+    internal async ValueTask<long?> VersionAtOrBeforeAsync(DateTimeOffset timestamp, bool async, CancellationToken cancellationToken)
     {
         long target = timestamp.ToUnixTimeMilliseconds();
-        if (await MillisAtAsync(0, async, cancellationToken).ConfigureAwait(false) > target)
-            throw new DeltaException(
-                $"The time {timestamp:O} is before the earliest version still in the log (version {EarliestVersion}, committed at {await TimestampOfAsync(EarliestVersion, async, cancellationToken).ConfigureAwait(false):O}).");
+        if (await MillisAtAsync(0, async, cancellationToken).ConfigureAwait(false) > target) return null;
 
         // Times increase with the version, so the answer is the last index whose time is not after the target.
         int low = 0, high = _commits.Count - 1;

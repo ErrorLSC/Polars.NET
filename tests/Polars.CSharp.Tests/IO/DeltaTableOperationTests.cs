@@ -456,6 +456,29 @@ public class DeltaTableOperationTests
     });
 
     [Fact]
+    public void Convert_lists_as_Spark_lists_and_indexes_the_first_32_columns() => InDirectory("convertspark", root =>
+    {
+        // A directory whose name starts with _ is a partition directory when it holds a =; other hidden names are passed over.
+        string parts = Path.Combine(root, "parts");
+        Parquet(Path.Combine(parts, "_p=1", "f.parquet"), [new IdOnly(1)]);
+        Parquet(Path.Combine(parts, "_tmp", "g.parquet"), [new IdOnly(2)]);
+        Parquet(Path.Combine(parts, "_p=2", "_h.parquet"), [new IdOnly(3)]);
+        Delta.ConvertToDelta(parts, partitionBy: PolarsSchema.From([("_p", DataType.Int64)]));
+        Assert.Equal(["_p=1/f.parquet"], Latest(parts).Files.Select(f => f.Path));
+
+        // Statistics for the first 32 columns only (delta.dataSkippingNumIndexedCols' default), as a write gives them.
+        string wide = Path.Combine(root, "wide");
+        Directory.CreateDirectory(wide);
+        using (DataFrame df = DataFrame.FromSeries(Enumerable.Range(0, 34).Select(static i => new Series($"c{i}", [(long)i]))))
+            df.WriteParquet(Path.Combine(wide, "f.parquet"), statistics: true);
+        Delta.ConvertToDelta(wide);
+        using JsonDocument stats = JsonDocument.Parse(Assert.Single(Latest(wide).Files).Stats!);
+        JsonElement minValues = stats.RootElement.GetProperty("minValues");
+        Assert.True(minValues.TryGetProperty("c31", out _));
+        Assert.False(minValues.TryGetProperty("c32", out _));
+    });
+
+    [Fact]
     public void Convert_reads_the_types_as_Spark_reads_them() => InDirectory("converttypes", root =>
     {
         string path = Path.Combine(root, "types");

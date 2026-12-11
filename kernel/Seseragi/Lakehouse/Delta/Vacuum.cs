@@ -1,5 +1,8 @@
 using System.Globalization;
+using System.Text;
+using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
+using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Sazanami.Concurrency;
 
@@ -8,7 +11,11 @@ namespace Kaminari.Seseragi.Lakehouse.Delta;
 /// <summary>Which files a vacuum considers.</summary>
 public enum VacuumMode
 {
-    /// <summary>Only files the log says were removed (and their deletion vectors): no listing of the storage.</summary>
+    /// <summary>
+    /// Only files the log names: those removed (with their deletion vectors) and the change data written by the commits
+    /// made before the retention, since the ones the last vacuum read; no listing of the storage. Refused, as Spark
+    /// refuses it, when commits since the last vacuum are no longer in the log.
+    /// </summary>
     Lite,
     /// <summary>Every file under the table, so files no commit ever referenced (failed writes) go too.</summary>
     Full,
@@ -63,36 +70,62 @@ public static class Vacuum
         DateTimeOffset clock = now ?? DateTimeOffset.UtcNow;
         long cutoff = (clock - keep).ToUnixTimeMilliseconds();
 
-        // Everything the latest version and unexpired removes still point at.
-        var referenced = new HashSet<string>(StringComparer.Ordinal);
+        // Everything the latest version and unexpired removes still point at (a remove without a time has expired: Spark
+        // reads it as time 0).
+        HashSet<string> referenced = new(StringComparer.Ordinal);
         foreach (AddAction file in snapshot.Files) Reference(referenced, file.DecodedPath, file.DeletionVector);
         foreach (RemoveAction removed in snapshot.Tombstones)
         {
-            if (removed.DeletionTimestamp is null || removed.DeletionTimestamp >= cutoff)
+            if ((removed.DeletionTimestamp ?? 0) >= cutoff)
                 Reference(referenced, Uri.UnescapeDataString(removed.Path), removed.DeletionVector);
         }
 
         List<(string Path, long Size)> victims = [];
+        long? lastOutsideRetention = null;
         if (mode == VacuumMode.Full)
         {
+            bool icebergMetadata = IcebergCompat.UniformIceberg(snapshot.Metadata.Configuration);
             foreach (FileEntry entry in await fileSystem.ListAllAsync("", async, cancellationToken).ConfigureAwait(false))
             {
-                if (IsHidden(entry.Path) || referenced.Contains(entry.Path)) continue;
+                if (IsHidden(entry.Path, snapshot.PartitionColumns, icebergMetadata) || referenced.Contains(entry.Path)) continue;
                 if (entry.LastModified.ToUnixTimeMilliseconds() >= cutoff) continue; // maybe a write about to commit
                 victims.Add((entry.Path, entry.Size));
             }
         }
         else
         {
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (RemoveAction removed in snapshot.Tombstones)
+            // As Spark: the files a lite vacuum deletes are those removed by the commits made before the retention
+            // (since the last vacuum's), as their actions name them.
+            CommitTimeline timeline = await CommitTimeline.LoadAsync(fileSystem, snapshot.Metadata, async, cancellationToken).ConfigureAwait(false);
+            lastOutsideRetention = await timeline.VersionAtOrBeforeAsync(DateTimeOffset.FromUnixTimeMilliseconds(cutoff), async, cancellationToken).ConfigureAwait(false);
+            if (lastOutsideRetention is long end)
             {
-                if (removed.DeletionTimestamp is null || removed.DeletionTimestamp >= cutoff) continue;
-                string path = Uri.UnescapeDataString(removed.Path);
-                if (!IsInside(path)) continue;
-                if (!referenced.Contains(path) && seen.Add(path) && await fileSystem.ExistsAsync(path, async, cancellationToken).ConfigureAwait(false)) victims.Add((path, removed.Size ?? 0));
-                if (VectorFile(removed.DeletionVector) is string vector && !referenced.Contains(vector) && seen.Add(vector) && await fileSystem.ExistsAsync(vector, async, cancellationToken).ConfigureAwait(false))
-                    victims.Add((vector, 0));
+                long? lastVacuumed = await LastVacuumedAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
+                if (timeline.EarliestVersion != 0 && !(lastVacuumed >= timeline.EarliestVersion))
+                    throw new DeltaException(
+                        "VACUUM LITE cannot delete all eligible files as some files are not referenced by the Delta log: the log starts at " +
+                        $"version {timeline.EarliestVersion}, and no vacuum recorded how far it read the log since then. Please run VACUUM FULL.");
+                long start = Math.Min(snapshot.Version, lastVacuumed + 1 ?? timeline.EarliestVersion);
+                HashSet<string> seen = new(StringComparer.Ordinal);
+                for (long version = start; version <= end; version++)
+                {
+                    if (await ActionParser.ParseFileAsync(fileSystem, LogFile.CommitPath(version), async, cancellationToken).ConfigureAwait(false) is not { } actions) continue;
+                    foreach (DeltaAction action in actions)
+                    {
+                        (string Path, long Size, DeletionVectorDescriptor? Vector)? removed = action switch
+                        {
+                            RemoveAction r => (r.Path, r.Size ?? 0, r.DeletionVector),
+                            CdcAction c => (c.Path, c.Size, null),
+                            _ => null,
+                        };
+                        if (removed is not var (encoded, size, vector)) continue;
+                        string path = Uri.UnescapeDataString(encoded);
+                        if (!IsInside(path)) continue;
+                        if (!referenced.Contains(path) && seen.Add(path) && await fileSystem.ExistsAsync(path, async, cancellationToken).ConfigureAwait(false)) victims.Add((path, size));
+                        if (VectorFile(vector) is string file && !referenced.Contains(file) && seen.Add(file) && await fileSystem.ExistsAsync(file, async, cancellationToken).ConfigureAwait(false))
+                            victims.Add((file, 0));
+                    }
+                }
             }
         }
         victims.Sort(static (a, b) => string.CompareOrdinal(a.Path, b.Path));
@@ -100,10 +133,15 @@ public static class Vacuum
         if (dryRun) return new VacuumResult([.. victims.Select(v => v.Path)], bytes, DryRun: true);
         // Directories that hold no file (any more): deepest first, so a parent empties after its children.
         string[] emptyCandidates = mode == VacuumMode.Full
-            ? [.. fileSystem.ListDirectories("").Where(d => !IsHidden(d + "/f")).OrderByDescending(d => d.Count(c => c == '/')).ThenBy(d => d, StringComparer.Ordinal)]
+            ? [.. fileSystem.ListDirectories("").Where(d => !IsHidden(d, snapshot.PartitionColumns, IcebergCompat.UniformIceberg(snapshot.Metadata.Configuration)))
+                .OrderByDescending(d => d.Count(c => c == '/')).ThenBy(d => d, StringComparer.Ordinal)]
             : [];
         if (victims.Count == 0)
-            return new VacuumResult([], 0, DryRun: false, emptyCandidates.Count(fileSystem.DeleteDirectoryIfEmpty));
+        {
+            int emptied = emptyCandidates.Count(fileSystem.DeleteDirectoryIfEmpty);
+            await RecordAsync(fileSystem, lastOutsideRetention, async, cancellationToken).ConfigureAwait(false);
+            return new VacuumResult([], 0, DryRun: false, emptied);
+        }
 
         // As Spark: a commit before and after, without actions, so the history shows the vacuum.
         static string Millis(TimeSpan t) => ((long)t.TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
@@ -131,8 +169,38 @@ public static class Vacuum
             .WithMetric("numDeletedFiles", deleted.Count)
             .WithMetric("numVacuumedDirectories", directories)
             .CommitAsync(clock, async, cancellationToken).ConfigureAwait(false);
+        await RecordAsync(fileSystem, lastOutsideRetention, async, cancellationToken).ConfigureAwait(false);
         return new VacuumResult(deleted, deletedBytes, DryRun: false, directories);
     }
+
+    /// <summary>Where Spark keeps how far the last vacuum read the log (<c>latestCommitVersionOutsideOfRetentionWindow</c>).</summary>
+    internal const string LastVacuumInfoPath = $"{LogFile.LogDirectory}/_last_vacuum_info";
+
+    /// <summary>The last commit before the retention that the last vacuum read; null when none is recorded (a full vacuum records none) or the record is unreadable.</summary>
+    private static async ValueTask<long?> LastVacuumedAsync(IFileSystem fileSystem, bool async, CancellationToken cancellationToken)
+    {
+        using FileBytes? bytes = await fileSystem.ReadFileAsync(LastVacuumInfoPath, async, cancellationToken).ConfigureAwait(false);
+        if (bytes is null) return null;
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(bytes.Memory);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                   && doc.RootElement.TryGetProperty("latestCommitVersionOutsideOfRetentionWindow", out JsonElement v)
+                   && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out long version)
+                ? version
+                : null;
+        }
+        catch (JsonException)
+        {
+            return null; // as Spark: a corrupt record is none
+        }
+    }
+
+    /// <summary>Records how far this vacuum read the log, as Spark does after every vacuum (a full vacuum: nothing).</summary>
+    private static ValueTask RecordAsync(IWritableFileSystem fileSystem, long? lastOutsideRetention, bool async, CancellationToken cancellationToken) =>
+        fileSystem.OverwriteAsync(LastVacuumInfoPath, lastOutsideRetention is long version
+            ? Encoding.UTF8.GetBytes(string.Create(CultureInfo.InvariantCulture, $"{{\"latestCommitVersionOutsideOfRetentionWindow\":{version}}}"))
+            : "{}"u8.ToArray(), async, cancellationToken);
 
     private static void Reference(HashSet<string> referenced, string path, DeletionVectorDescriptor? vector)
     {
@@ -148,19 +216,19 @@ public static class Vacuum
     private static bool IsInside(string path) => !path.Contains("://", StringComparison.Ordinal) && !path.StartsWith('/');
 
     /// <summary>
-    /// Files a vacuum never touches: the log, and anything in a directory or with a name starting with <c>_</c> or
-    /// <c>.</c>, except the change data directory and partition directories (<c>name=value</c>).
+    /// Files a vacuum never touches, as Spark's <c>isHiddenDirectory</c> judges every directory and file name of a path:
+    /// a name starting with <c>_</c> or <c>.</c> (the log among them), except change data (<c>_change_data</c>), indexes
+    /// (<c>_delta_index</c>) and partition directories (<c>partitionColumn=</c>); and, on a UniForm Iceberg table, the
+    /// Iceberg metadata (<c>metadata</c>).
     /// </summary>
-    internal static bool IsHidden(string path)
+    internal static bool IsHidden(string path, IReadOnlyList<string> partitionColumns, bool icebergMetadata)
     {
-        string[] segments = path.Split('/');
-        if (segments[0] == "_delta_log") return true;
-        for (int i = 0; i < segments.Length; i++)
+        foreach (string name in path.Split('/'))
         {
-            string segment = segments[i];
-            if (segment.Length == 0 || segment[0] is not ('_' or '.')) continue;
-            bool isDirectory = i < segments.Length - 1;
-            if (isDirectory && (segment.Contains('=') || (i == 0 && segment == "_change_data"))) continue;
+            if (icebergMetadata && name == "metadata") return true;
+            if (name.Length == 0 || name[0] is not ('_' or '.')) continue;
+            if (name.StartsWith("_delta_index", StringComparison.Ordinal) || name.StartsWith("_change_data", StringComparison.Ordinal)) continue;
+            if (partitionColumns.Any(c => name.StartsWith(c + "=", StringComparison.Ordinal))) continue;
             return true;
         }
         return false;

@@ -128,11 +128,14 @@ public static class Checkpoints
         return path;
     }
 
-    /// <summary>The tombstones a checkpoint keeps: those not yet expired at <paramref name="now"/>.</summary>
+    /// <summary>
+    /// The tombstones a checkpoint keeps: those removed after the retention's start at <paramref name="now"/>, as Spark
+    /// keeps them (a remove without a time is read as time 0: expired).
+    /// </summary>
     private static RemoveAction[] LiveTombstones(Snapshot snapshot, DateTimeOffset? now)
     {
-        long expiredBefore = ((now ?? DateTimeOffset.UtcNow) - Retention(snapshot.Metadata)).ToUnixTimeMilliseconds();
-        return [.. snapshot.Tombstones.Where(r => r.DeletionTimestamp is null || r.DeletionTimestamp >= expiredBefore)];
+        long retainedAfter = ((now ?? DateTimeOffset.UtcNow) - Retention(snapshot.Metadata)).ToUnixTimeMilliseconds();
+        return [.. snapshot.Tombstones.Where(r => (r.DeletionTimestamp ?? 0) > retainedAfter)];
     }
 
     /// <summary>

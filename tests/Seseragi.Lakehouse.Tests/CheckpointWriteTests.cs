@@ -37,10 +37,11 @@ public class CheckpointWriteTests
         Transaction.Start(fs, Snapshot.Load(fs), "DELETE")
             .Add(new RemoveAction { Path = "a.parquet", DeletionTimestamp = day.AddDays(-3).ToUnixTimeMilliseconds() })
             .Add(new RemoveAction { Path = "b.parquet", DeletionTimestamp = day.AddHours(-1).ToUnixTimeMilliseconds() })
+            .Add(new RemoveAction { Path = "untimed.parquet" }) // Spark reads no time as 0: expired
             .Commit();
         Snapshot v1 = Snapshot.Load(fs);
         Assert.False(Checkpoints.IsDue(v1));
-        Assert.Equal(["a.parquet", "b.parquet"], v1.Tombstones.Select(t => t.Path).Order());
+        Assert.Equal(["a.parquet", "b.parquet", "untimed.parquet"], v1.Tombstones.Select(t => t.Path).Order());
 
         Transaction.Start(fs, v1, "WRITE").Add(new AddAction { Path = "c.parquet" }).Commit();
         Snapshot v2 = Snapshot.Load(fs);
