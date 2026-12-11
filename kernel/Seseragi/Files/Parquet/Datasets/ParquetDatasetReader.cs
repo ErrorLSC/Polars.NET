@@ -52,7 +52,7 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// </list>
 /// Errors in a file name it.
 /// </remarks>
-public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable
+public sealed class ParquetDatasetReader : IDisposable, IAsyncDisposable, IDatasetBatchReader
 {
     private readonly ParquetDataset _dataset;
     private readonly ParquetReadOptions _options;

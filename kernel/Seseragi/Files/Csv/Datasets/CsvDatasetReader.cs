@@ -37,7 +37,7 @@ namespace Kaminari.Seseragi.Files.Csv;
 /// </list>
 /// Errors in a file name it, and the row and line in it.
 /// </remarks>
-public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable
+public sealed class CsvDatasetReader : IDisposable, IAsyncDisposable, IDatasetBatchReader
 {
     private readonly CsvDataset _dataset;
     private readonly CsvReadOptions _options;

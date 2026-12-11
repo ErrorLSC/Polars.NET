@@ -12,11 +12,17 @@ namespace Kaminari.Seseragi.Files.Parquet;
 /// evaluate exactly over the dataset's types, are evaluated on the rows as the compiler's client evaluation policy
 /// allows. Batches are turned into rows on several threads at once, the rows delivered in order.
 /// </summary>
-public sealed class ParquetDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
+public sealed class ParquetDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowReader<T>
 {
-    private readonly TypedRows<T> _rows;
-
     internal ParquetDatasetReader(ParquetDataset dataset, Expression<Func<T, bool>>? where, ParquetReadOptions? options)
+        : this(Open(dataset, where, options))
+    {
+    }
+
+    private ParquetDatasetReader((ParquetDatasetReader Inner, TypedPlan<T> Plan, int Threads) open) : base(open.Inner, open.Plan, open.Threads) => Inner = open.Inner;
+
+    /// <summary>The dataset's reader of the batches, opened with the plan's options; the plan; the threads making rows.</summary>
+    private static (ParquetDatasetReader Inner, TypedPlan<T> Plan, int Threads) Open(ParquetDataset dataset, Expression<Func<T, bool>>? where, ParquetReadOptions? options)
     {
         options ??= new ParquetReadOptions();
         string? path = dataset.Options.FilePathColumn;
@@ -24,38 +30,10 @@ public sealed class ParquetDatasetReader<[DynamicallyAccessedMembers(Dynamically
             columns => dataset.FilterSchema(options with { Columns = columns }), options.TypedRequest, "dataset");
         ParquetReadOptions typed = options.Typed(plan);
         // The file path column is not selected: every batch carries it.
-        ParquetReadOptions selected = path is not null && typed.Columns is { } columns && columns.Contains(path)
-            ? typed with { Columns = [.. columns.Where(c => c != path)] }
-            : typed;
-        Inner = dataset.OpenReader(selected);
-        FiltersExactly = plan.Exact ?? Inner.FiltersExactly;
-        _rows = new TypedRows<T>(Inner.ReadBatches, Inner.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.MaxDegreeOfParallelism);
+        ParquetReadOptions selected = typed with { Columns = DatasetFiles.Without(typed.Columns, path) };
+        return (dataset.OpenReader(selected), plan, options.MaxDegreeOfParallelism);
     }
-
-    /// <inheritdoc cref="ParquetReader{T}.FiltersExactly"/>
-    public bool FiltersExactly { get; }
-
-    /// <summary>The batches' schema: the columns read for the members of <typeparamref name="T"/>.</summary>
-    public Apache.Arrow.Schema Schema => Inner.Schema;
 
     /// <summary>The reader of the batches (tests).</summary>
     internal ParquetDatasetReader Inner { get; }
-
-    /// <inheritdoc cref="ParquetReader{T}.ReadRows"/>
-    public IEnumerable<T> ReadRows() => _rows.ReadRows();
-
-    /// <inheritdoc cref="ParquetReader{T}.ReadRowsAsync"/>
-    public IAsyncEnumerable<T> ReadRowsAsync(CancellationToken cancellationToken = default) => _rows.ReadRowsAsync(cancellationToken);
-
-    /// <summary>All the rows in a list (<see cref="ParquetDataset.ReadList{T}"/>), copied once into a list of the exact size.</summary>
-    internal List<T> ReadList() => _rows.ReadList();
-
-    /// <inheritdoc cref="ReadList"/>
-    internal Task<List<T>> ReadListAsync(CancellationToken cancellationToken) => _rows.ReadListAsync(cancellationToken);
-
-    /// <summary>Disposes the reader.</summary>
-    public void Dispose() => Inner.Dispose();
-
-    /// <inheritdoc cref="Dispose"/>
-    public ValueTask DisposeAsync() => Inner.DisposeAsync();
 }

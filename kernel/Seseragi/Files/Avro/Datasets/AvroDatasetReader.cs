@@ -50,7 +50,7 @@ namespace Kaminari.Seseragi.Files.Avro;
 /// </list>
 /// Errors in a file name it.
 /// </remarks>
-public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable
+public sealed class AvroDatasetReader : IDisposable, IAsyncDisposable, IDatasetBatchReader
 {
     private readonly AvroDataset _dataset;
     private readonly AvroReadOptions _options;

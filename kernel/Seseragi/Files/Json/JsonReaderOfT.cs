@@ -115,10 +115,8 @@ public sealed class JsonReader<[DynamicallyAccessedMembers(DynamicallyAccessedMe
         if (options.RowIndexColumn is not null) throw new ArgumentException("Rows take no row index column.", nameof(options));
         Schema schema = JsonRowSchema<T>.Read;
         TypedPlan<T> plan = TypedRows.Plan(where, [.. schema.FieldsList.Select(f => f.Name)], columns => Project(schema, columns),
-            new TypedRequest(options.Columns, false, options.Filter, options.MaxRows, "JSON"), "JSON");
-        JsonReadOptions chosen = options with { Schema = schema, KeysIgnoreCase = true, Columns = plan.Columns, MaxRows = plan.MaxRows };
-        if (plan.FilterRows) chosen = chosen with { Filter = plan.Filter, FilterRows = true };
-        return (plan, chosen);
+            options.TypedRequest, "JSON");
+        return (plan, options.Typed(plan, plan.Columns) with { Schema = schema, KeysIgnoreCase = true });
     }
 
     private static Schema Project(Schema schema, IReadOnlyList<string>? columns) =>

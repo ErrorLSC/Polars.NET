@@ -12,47 +12,26 @@ namespace Kaminari.Seseragi.Files.Ipc;
 /// the dataset's types, are evaluated on the rows as the compiler's client evaluation policy allows. Batches are turned
 /// into rows on several threads at once, the rows delivered in order.
 /// </summary>
-public sealed class IpcDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
+public sealed class IpcDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowReader<T>
 {
-    private readonly TypedRows<T> _rows;
-
     internal IpcDatasetReader(IpcDataset dataset, Expression<Func<T, bool>>? where, IpcReadOptions? options)
+        : this(Open(dataset, where, options))
+    {
+    }
+
+    private IpcDatasetReader((IpcDatasetReader Inner, TypedPlan<T> Plan, int Threads) open) : base(open.Inner, open.Plan, open.Threads) => Inner = open.Inner;
+
+    /// <summary>The dataset's reader of the batches, opened with the plan's options; the plan; the threads making rows.</summary>
+    private static (IpcDatasetReader Inner, TypedPlan<T> Plan, int Threads) Open(IpcDataset dataset, Expression<Func<T, bool>>? where, IpcReadOptions? options)
     {
         options ??= new IpcReadOptions();
         string? path = dataset.Options.FilePathColumn;
         TypedPlan<T> plan = TypedRows.Plan(where, [.. dataset.Schema.FieldsList.Select(f => f.Name)], _ => dataset.FilterSchema(), options.TypedRequest, "dataset");
         // The file path column is not selected: every batch carries it.
-        IReadOnlyList<string>? columns = path is not null && plan.Columns is { } named && named.Contains(path) ? [.. named.Where(c => c != path)] : plan.Columns;
-        options = options.Typed(plan, columns);
-        Inner = dataset.OpenReader(options);
-        FiltersExactly = plan.Exact ?? Inner.FiltersExactly;
-        _rows = new TypedRows<T>(Inner.ReadBatches, Inner.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.MaxDegreeOfParallelism);
+        options = options.Typed(plan, DatasetFiles.Without(plan.Columns, path));
+        return (dataset.OpenReader(options), plan, options.MaxDegreeOfParallelism);
     }
-
-    /// <inheritdoc cref="IpcReader{T}.FiltersExactly"/>
-    public bool FiltersExactly { get; }
-
-    /// <summary>The batches' schema: the columns read for the members of <typeparamref name="T"/>.</summary>
-    public Apache.Arrow.Schema Schema => Inner.Schema;
 
     /// <summary>The reader of the batches (tests).</summary>
     internal IpcDatasetReader Inner { get; }
-
-    /// <inheritdoc cref="IpcReader{T}.ReadRows"/>
-    public IEnumerable<T> ReadRows() => _rows.ReadRows();
-
-    /// <inheritdoc cref="IpcReader{T}.ReadRowsAsync"/>
-    public IAsyncEnumerable<T> ReadRowsAsync(CancellationToken cancellationToken = default) => _rows.ReadRowsAsync(cancellationToken);
-
-    /// <summary>All the rows in a list (<see cref="IpcDataset.ReadList{T}"/>), copied once into a list of the exact size.</summary>
-    internal List<T> ReadList() => _rows.ReadList();
-
-    /// <inheritdoc cref="ReadList"/>
-    internal Task<List<T>> ReadListAsync(CancellationToken cancellationToken) => _rows.ReadListAsync(cancellationToken);
-
-    /// <summary>Disposes the reader.</summary>
-    public void Dispose() => Inner.Dispose();
-
-    /// <inheritdoc cref="Dispose"/>
-    public ValueTask DisposeAsync() => Inner.DisposeAsync();
 }

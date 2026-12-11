@@ -17,11 +17,17 @@ namespace Kaminari.Seseragi.Files.Json;
 /// names or numbers, dictionaries keyed by strings from objects, nothing inferred), not the dataset's own; members a
 /// partition column names (ignoring case) are the paths' values.
 /// </remarks>
-public sealed class JsonDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
+public sealed class JsonDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowReader<T>
 {
-    private readonly TypedRows<T> _rows;
-
     internal JsonDatasetReader(JsonDataset dataset, Expression<Func<T, bool>>? where, JsonReadOptions? options)
+        : this(Open(dataset, where, options))
+    {
+    }
+
+    private JsonDatasetReader((JsonDatasetReader Inner, TypedPlan<T> Plan, int Threads) open) : base(open.Inner, open.Plan, open.Threads) => Inner = open.Inner;
+
+    /// <summary>The dataset's reader of the batches, opened with the plan's options; the plan; the threads making rows.</summary>
+    private static (JsonDatasetReader Inner, TypedPlan<T> Plan, int Threads) Open(JsonDataset dataset, Expression<Func<T, bool>>? where, JsonReadOptions? options)
     {
         options ??= new JsonReadOptions();
         if (options.RowIndexColumn is not null) throw new ArgumentException("Rows take no row index column.", nameof(options));
@@ -29,40 +35,12 @@ public sealed class JsonDatasetReader<[DynamicallyAccessedMembers(DynamicallyAcc
         dataset = dataset.Typed(JsonRowSchema<T>.Read);
         string? path = dataset.Options.FilePathColumn;
         TypedPlan<T> plan = TypedRows.Plan(where, [.. dataset.Schema.FieldsList.Select(f => f.Name)], _ => dataset.FilterSchema(),
-            new TypedRequest(options.Columns, false, options.Filter, options.MaxRows, "JSON"), "dataset");
+            options.TypedRequest, "dataset");
         // The file path column is not selected: every batch carries it.
-        IReadOnlyList<string>? columns = path is not null && plan.Columns is { } named && named.Contains(path) ? [.. named.Where(c => c != path)] : plan.Columns;
-        options = options with { Columns = columns, MaxRows = plan.MaxRows, KeysIgnoreCase = true };
-        if (plan.FilterRows) options = options with { Filter = plan.Filter, FilterRows = true };
-        Inner = dataset.OpenReader(options);
-        FiltersExactly = plan.Exact ?? Inner.FiltersExactly;
-        _rows = new TypedRows<T>(Inner.ReadBatches, Inner.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.MaxDegreeOfParallelism);
+        options = options.Typed(plan, DatasetFiles.Without(plan.Columns, path)) with { KeysIgnoreCase = true };
+        return (dataset.OpenReader(options), plan, options.MaxDegreeOfParallelism);
     }
-
-    /// <inheritdoc cref="JsonReader{T}.FiltersExactly"/>
-    public bool FiltersExactly { get; }
-
-    /// <summary>The batches' schema: the columns read for the members of <typeparamref name="T"/>.</summary>
-    public Apache.Arrow.Schema Schema => Inner.Schema;
 
     /// <summary>The reader of the batches (tests).</summary>
     internal JsonDatasetReader Inner { get; }
-
-    /// <inheritdoc cref="JsonReader{T}.ReadRows"/>
-    public IEnumerable<T> ReadRows() => _rows.ReadRows();
-
-    /// <inheritdoc cref="JsonReader{T}.ReadRowsAsync"/>
-    public IAsyncEnumerable<T> ReadRowsAsync(CancellationToken cancellationToken = default) => _rows.ReadRowsAsync(cancellationToken);
-
-    /// <summary>All the rows in a list (<see cref="JsonDataset.ReadList{T}"/>), copied once into a list of the exact size.</summary>
-    internal List<T> ReadList() => _rows.ReadList();
-
-    /// <inheritdoc cref="ReadList"/>
-    internal Task<List<T>> ReadListAsync(CancellationToken cancellationToken) => _rows.ReadListAsync(cancellationToken);
-
-    /// <summary>Disposes the reader.</summary>
-    public void Dispose() => Inner.Dispose();
-
-    /// <inheritdoc cref="Dispose"/>
-    public ValueTask DisposeAsync() => Inner.DisposeAsync();
 }

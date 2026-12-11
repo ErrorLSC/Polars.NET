@@ -108,10 +108,8 @@ public sealed class CsvReader<[DynamicallyAccessedMembers(DynamicallyAccessedMem
         if (options.RowIndexColumn is not null) throw new ArgumentException("Rows take no row index column.", nameof(options));
         Schema schema = CsvRowSchema<T>.Read;
         TypedPlan<T> plan = TypedRows.Plan(where, [.. schema.FieldsList.Select(f => f.Name)], columns => Project(schema, columns),
-            new TypedRequest(options.Columns, false, options.Filter, options.MaxRows, "CSV"), "CSV");
-        CsvReadOptions chosen = options with { Schema = schema, MembersByName = true, Columns = plan.Columns, MaxRows = plan.MaxRows };
-        if (plan.FilterRows) chosen = chosen with { Filter = plan.Filter, FilterRows = true };
-        return (plan, chosen);
+            options.TypedRequest, "CSV");
+        return (plan, options.Typed(plan, plan.Columns) with { Schema = schema, MembersByName = true });
     }
 
     private static Schema Project(Schema schema, IReadOnlyList<string>? columns) =>

@@ -94,6 +94,16 @@ public sealed record JsonReadOptions
 
     /// <summary>The bytes of a unit of work (tests cut the input finely with it).</summary>
     internal int UnitBytes { get; init; } = TextUnits.DefaultUnitBytes;
+
+    /// <summary>What a typed reader asks of its plan: these options' columns, filter and rows.</summary>
+    internal TypedRequest TypedRequest => new(Columns, false, Filter, MaxRows, "JSON");
+
+    /// <summary>The options a typed reader reads its batches with: <paramref name="columns"/>, and the plan's rows and filter.</summary>
+    internal JsonReadOptions Typed<T>(TypedPlan<T> plan, IReadOnlyList<string>? columns)
+    {
+        JsonReadOptions chosen = this with { Columns = columns, MaxRows = plan.MaxRows };
+        return plan.FilterRows ? chosen with { Filter = plan.Filter, FilterRows = true } : chosen;
+    }
 }
 
 /// <summary>The layout of JSON input.</summary>

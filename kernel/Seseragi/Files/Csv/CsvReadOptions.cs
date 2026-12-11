@@ -165,6 +165,16 @@ public sealed record CsvReadOptions
     /// does not name is an error naming it.
     /// </summary>
     internal bool MembersByName { get; init; }
+
+    /// <summary>What a typed reader asks of its plan: these options' columns, filter and rows.</summary>
+    internal TypedRequest TypedRequest => new(Columns, false, Filter, MaxRows, "CSV");
+
+    /// <summary>The options a typed reader reads its batches with: <paramref name="columns"/>, and the plan's rows and filter.</summary>
+    internal CsvReadOptions Typed<T>(TypedPlan<T> plan, IReadOnlyList<string>? columns)
+    {
+        CsvReadOptions chosen = this with { Columns = columns, MaxRows = plan.MaxRows };
+        return plan.FilterRows ? chosen with { Filter = plan.Filter, FilterRows = true } : chosen;
+    }
 }
 
 /// <summary>

@@ -44,7 +44,7 @@ namespace Kaminari.Seseragi.Files.Ipc;
 /// </list>
 /// Errors in a file name it.
 /// </remarks>
-public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable
+public sealed class IpcDatasetReader : IDisposable, IAsyncDisposable, IDatasetBatchReader
 {
     private readonly IpcDataset _dataset;
     private readonly IpcReadOptions _options;

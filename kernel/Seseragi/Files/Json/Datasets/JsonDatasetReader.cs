@@ -35,7 +35,7 @@ namespace Kaminari.Seseragi.Files.Json;
 /// </list>
 /// Errors in a file name it, and the line (and array index) in it.
 /// </remarks>
-public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable
+public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable, IDatasetBatchReader
 {
     private readonly JsonDataset _dataset;
     private readonly JsonReadOptions _options;

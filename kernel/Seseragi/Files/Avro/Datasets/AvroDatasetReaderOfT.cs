@@ -12,48 +12,27 @@ namespace Kaminari.Seseragi.Files.Avro;
 /// the dataset's types, are evaluated on the rows as the compiler's client evaluation policy allows. Batches are turned
 /// into rows on several threads at once, the rows delivered in order.
 /// </summary>
-public sealed class AvroDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : IDisposable, IAsyncDisposable
+public sealed class AvroDatasetReader<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)] T> : DatasetRowReader<T>
 {
-    private readonly TypedRows<T> _rows;
-
     internal AvroDatasetReader(AvroDataset dataset, Expression<Func<T, bool>>? where, AvroReadOptions? options)
+        : this(Open(dataset, where, options))
+    {
+    }
+
+    private AvroDatasetReader((AvroDatasetReader Inner, TypedPlan<T> Plan, int Threads) open) : base(open.Inner, open.Plan, open.Threads) => Inner = open.Inner;
+
+    /// <summary>The dataset's reader of the batches, opened with the plan's options; the plan; the threads making rows.</summary>
+    private static (AvroDatasetReader Inner, TypedPlan<T> Plan, int Threads) Open(AvroDataset dataset, Expression<Func<T, bool>>? where, AvroReadOptions? options)
     {
         options ??= new AvroReadOptions();
         string? path = dataset.Options.FilePathColumn;
         TypedPlan<T> plan = TypedRows.Plan(where, [.. dataset.Schema.FieldsList.Select(f => f.Name)], _ => dataset.FilterSchema(),
             options.TypedRequest(dataset.Schema), "dataset");
         // The file path column is not selected: every batch carries it.
-        IReadOnlyList<string>? columns = path is not null && plan.Columns is { } named && named.Contains(path) ? [.. named.Where(c => c != path)] : plan.Columns;
-        options = options.Typed(plan, columns);
-        Inner = dataset.OpenReader(options);
-        FiltersExactly = plan.Exact ?? Inner.FiltersExactly;
-        _rows = new TypedRows<T>(Inner.ReadBatches, Inner.ReadBatchesAsync, plan.Client, plan.ClientMaxRows, options.Threads);
+        options = options.Typed(plan, DatasetFiles.Without(plan.Columns, path));
+        return (dataset.OpenReader(options), plan, options.Threads);
     }
-
-    /// <summary>Whether the rows delivered are exactly those <c>where</c> keeps (as far as the reader and the compiler tell).</summary>
-    public bool FiltersExactly { get; }
-
-    /// <summary>The batches' schema: the columns read for the members of <typeparamref name="T"/>.</summary>
-    public Apache.Arrow.Schema Schema => Inner.Schema;
 
     /// <summary>The reader of the batches (tests).</summary>
     internal AvroDatasetReader Inner { get; }
-
-    /// <summary>Reads the rows, in file order.</summary>
-    public IEnumerable<T> ReadRows() => _rows.ReadRows();
-
-    /// <inheritdoc cref="ReadRows"/>
-    public IAsyncEnumerable<T> ReadRowsAsync(CancellationToken cancellationToken = default) => _rows.ReadRowsAsync(cancellationToken);
-
-    /// <summary>All the rows in a list (<see cref="AvroDataset.ReadList{T}"/>), copied once into a list of the exact size.</summary>
-    internal List<T> ReadList() => _rows.ReadList();
-
-    /// <inheritdoc cref="ReadList"/>
-    internal Task<List<T>> ReadListAsync(CancellationToken cancellationToken) => _rows.ReadListAsync(cancellationToken);
-
-    /// <summary>Disposes the reader.</summary>
-    public void Dispose() => Inner.Dispose();
-
-    /// <inheritdoc cref="Dispose"/>
-    public ValueTask DisposeAsync() => Inner.DisposeAsync();
 }
