@@ -82,7 +82,9 @@ internal sealed class CachedCredential<T> : CredentialSource<T> where T : class
                 return fresh.Value;
             }
         }
-        return fetching.GetAwaiter().GetResult().Value; // the asynchronous callers' fetch
+        // The asynchronous callers' fetch, under way: a network request whose completions need the pool's workers, as
+        // every blocking call over a remote store does (see CloudWriteStream).
+        return fetching.GetAwaiter().GetResult().Value;
     }
 
     /// <inheritdoc/>

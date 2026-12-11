@@ -17,6 +17,12 @@ namespace Kaminari.Seseragi.Lakehouse.Storage;
 /// Every part but the last has the same size (stores such as R2 require it). Beyond <c>maxParts</c> parts the write is
 /// refused (S3 and GCS take 10 000). Buffers are native memory from <see cref="NativeMemoryPool"/>, handed to the HTTP
 /// requests as they are; the first part's buffer grows as bytes come, so a small file holds little.
+/// <para>
+/// The parts go up as tasks on the thread pool in either mode (a request's signing and its HTTP completions run there),
+/// so a blocking write waits for the pool's workers, as every blocking read or write over a store that is not local
+/// does (Seseragi.Files' README, "Datasets and stores"): the one exception to "a blocking wait waits only for work a
+/// running thread is doing". Over a remote store on a busy pool, write asynchronously.
+/// </para>
 /// </remarks>
 internal sealed class CloudWriteStream(ObjectStoreClient client, string key, bool createOnly, int partSize, int concurrency, int maxParts)
     : FileWriteStream
