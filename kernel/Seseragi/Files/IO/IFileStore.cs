@@ -15,7 +15,9 @@ public readonly record struct StoredFile(string Path, long Size, DateTimeOffset?
 /// <remarks>
 /// Paths are the store's own spelling: local paths for a local file system, keys or URLs for remote stores, with '/'
 /// separating directories. A source an open returns that is <see cref="IDisposable"/> or <see cref="IAsyncDisposable"/>
-/// belongs to the caller, who disposes it when done.
+/// belongs to the caller, who disposes it when done. The dataset readers dispose a file's source on whichever thread lets the
+/// file go last, with <see cref="IDisposable.Dispose"/> when it is <see cref="IDisposable"/> (so that must not wait for
+/// the thread pool); one that is only <see cref="IAsyncDisposable"/> has its disposal started, not waited for.
 /// </remarks>
 public interface IFileStore
 {

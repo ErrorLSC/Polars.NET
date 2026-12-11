@@ -87,28 +87,37 @@ internal sealed class DatasetRows<[DynamicallyAccessedMembers(DynamicallyAccesse
     }
 
     /// <summary>Writes the open batch, then completes the write.</summary>
-    public DatasetWriteResult<TFile> Complete()
-    {
-        DualMode.Sync(_rows.FlushAsync(false, default));
-        return _writing.Complete();
-    }
+    public DatasetWriteResult<TFile> Complete() => DualMode.Sync(CompleteAsync(useAsync: false, default));
 
     /// <inheritdoc cref="Complete"/>
-    public async Task<DatasetWriteResult<TFile>> CompleteAsync(CancellationToken ct)
+    public async ValueTask<DatasetWriteResult<TFile>> CompleteAsync(bool useAsync, CancellationToken ct)
     {
-        await _rows.FlushAsync(true, ct).ConfigureAwait(false);
-        return await Task.Run(_writing.Complete, ct).ConfigureAwait(false);
+        try
+        {
+            await _rows.FlushAsync(useAsync, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (_sink.TakeLeft() is { } left)
+        {
+            throw Left(e, left);
+        }
+        return await _writing.CompleteAsync(useAsync, ct).ConfigureAwait(false);
     }
 
     /// <summary>Gives the write up (the rows of the open batch dropped).</summary>
     public void Abort() => _writing.Abort();
 
+    /// <inheritdoc cref="Abort"/>
+    public ValueTask AbortAsync() => _writing.AbortAsync(useAsync: true);
+
     /// <summary>Gives the write up unless it completed; frees the batches' builders.</summary>
-    public void Dispose()
+    public void Dispose() => DualMode.Sync(DisposeAsync(useAsync: false));
+
+    /// <inheritdoc cref="Dispose"/>
+    public async ValueTask DisposeAsync(bool useAsync)
     {
         try
         {
-            _writing.Dispose();
+            await _writing.DisposeAsync(useAsync).ConfigureAwait(false);
         }
         finally
         {
@@ -152,13 +161,8 @@ internal sealed class DatasetRows<[DynamicallyAccessedMembers(DynamicallyAccesse
             return left;
         }
 
-        public ValueTask WriteAsync(RecordBatch batch, bool useAsync, CancellationToken ct)
-        {
-            // Not cancelled once handed over: the batch's rows are counted, and freed after this (a cancelled run
-            // would lose them while the write goes on). Cancellation stops the rows at their source.
-            if (useAsync) return new ValueTask(Task.Run(() => writing.Write(batch), CancellationToken.None));
-            writing.Write(batch);
-            return ValueTask.CompletedTask;
-        }
+        // Not cancelled once handed over: the batch's rows are counted, and freed after this (a cancelled write
+        // would lose them while the write goes on). Cancellation stops the rows at their source.
+        public ValueTask WriteAsync(RecordBatch batch, bool useAsync, CancellationToken ct) => writing.WriteAsync(batch, useAsync, CancellationToken.None);
     }
 }

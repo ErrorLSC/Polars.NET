@@ -217,7 +217,7 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
     internal static async ValueTask<ParquetFile> OpenOwnedAsync(IRandomAccess source, ParquetMetadata? metadata, ParquetDecryptionOptions? decryption,
         bool useAsync, CancellationToken ct, FooterRead? footerRead = null, FooterInterner? interner = null)
     {
-        var owned = source as IDisposable;
+        IDisposable? owned = DatasetFiles.Owner(source);
         try
         {
             return metadata is null

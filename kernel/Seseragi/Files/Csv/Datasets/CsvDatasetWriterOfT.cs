@@ -41,10 +41,14 @@ public sealed class CsvDatasetWriter<[DynamicallyAccessedMembers(DynamicallyAcce
     /// <exception cref="IOException">Files are there already (<see cref="ExistingData.Error"/>).</exception>
     /// <exception cref="ArgumentException">A partition column is not a column of <typeparamref name="T"/>, or of a type partition paths cannot hold.</exception>
     public static CsvDatasetWriter<T> Create(string path, CsvDatasetWriteOptions? options = null) =>
-        CreateAsync(path, options).GetAwaiter().GetResult();
+        DualMode.Sync(OpenAsync(path, options, default));
 
     /// <inheritdoc cref="Create"/>
-    public static async Task<CsvDatasetWriter<T>> CreateAsync(string path, CsvDatasetWriteOptions? options = null, CancellationToken cancellationToken = default)
+    public static Task<CsvDatasetWriter<T>> CreateAsync(string path, CsvDatasetWriteOptions? options = null, CancellationToken cancellationToken = default) =>
+        OpenAsync(path, options, cancellationToken).AsTask();
+
+    /// <summary>Starts the write (<see cref="Create"/> blocking, <see cref="CreateAsync"/>).</summary>
+    private static async ValueTask<CsvDatasetWriter<T>> OpenAsync(string path, CsvDatasetWriteOptions? options, CancellationToken cancellationToken)
     {
         options ??= new CsvDatasetWriteOptions();
         DatasetWriting<DatasetWrittenFile> writing = await CsvDatasetWriter.StartAsync(path, CsvRowSchema<T>.Write, options, cancellationToken)
@@ -88,18 +92,17 @@ public sealed class CsvDatasetWriter<[DynamicallyAccessedMembers(DynamicallyAcce
     public DatasetWriteResult<DatasetWrittenFile> Complete() => _rows.Complete();
 
     /// <inheritdoc cref="Complete"/>
-    public Task<DatasetWriteResult<DatasetWrittenFile>> CompleteAsync(CancellationToken cancellationToken = default) => _rows.CompleteAsync(cancellationToken);
+    public Task<DatasetWriteResult<DatasetWrittenFile>> CompleteAsync(CancellationToken cancellationToken = default) => _rows.CompleteAsync(useAsync: true, cancellationToken).AsTask();
 
     /// <summary>Gives the write up: nothing of it stays (files that cannot be deleted are listed by a <see cref="DatasetWriteException"/>).</summary>
     public void Abort() => _rows.Abort();
+
+    /// <inheritdoc cref="Abort"/>
+    public Task AbortAsync() => _rows.AbortAsync().AsTask();
 
     /// <summary>Gives the write up unless it completed.</summary>
     public void Dispose() => _rows.Dispose();
 
     /// <inheritdoc cref="Dispose"/>
-    public ValueTask DisposeAsync()
-    {
-        Dispose();
-        return ValueTask.CompletedTask;
-    }
+    public ValueTask DisposeAsync() => _rows.DisposeAsync(useAsync: true);
 }

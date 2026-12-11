@@ -94,6 +94,10 @@ hold their bytes within a memory budget (`MemoryBudget`: an eighth of the memory
 files being published are waited for, then the largest files' row groups ended early (as many as it takes), then the
 largest files closed early. Rows of a type are gathered into native batches and written the same way; a row the
 layout refuses gives the write up, a null row is refused alone, disposing an uncompleted writer gives the write up.
+Asynchronously the rows are grouped and encoded on the calling thread and the store's work (listing, deleting, the
+publications helpers took) is awaited; a file's bytes go into its stream blocking. A cancellation between batches, or
+before the completion publishes the files, gives the write up (what it published deleted); once publishing, the write
+completes.
 
 **The shared folders.** `IO/` holds what the formats share for reading at offsets: `IRandomAccess`, the stream-backed
 source (in-memory streams sliced without a lock), the native copy of streams that cannot seek, coalesced ranged reads,

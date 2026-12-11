@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Csv;
 
@@ -34,9 +35,11 @@ public sealed record CsvDatasetWriteOptions : DatasetWriteOptions
 /// </summary>
 /// <remarks>
 /// Batches are the caller's: each may be disposed once <see cref="Write(RecordBatch)"/> returns. Each file's rows are
-/// written as <see cref="CsvWriter"/> writes them. The asynchronous methods run the work on the thread pool.
+/// written as <see cref="CsvWriter"/> writes them. The asynchronous methods group and encode the rows on the
+/// calling thread and await the store's work (the files published, listed, deleted); a file's bytes go into its
+/// stream blocking (a cloud file waits there while its parts are uploading).
 /// </remarks>
-public sealed class CsvDatasetWriter : IDisposable
+public sealed class CsvDatasetWriter : IDisposable, IAsyncDisposable
 {
     private readonly DatasetWriting<DatasetWrittenFile> _writing;
 
@@ -46,7 +49,7 @@ public sealed class CsvDatasetWriter : IDisposable
     /// <exception cref="IOException">Files are there already (<see cref="ExistingData.Error"/>).</exception>
     /// <exception cref="NotSupportedException">The schema has a column CSV cannot hold (binary, nested, a time zone not known).</exception>
     public static CsvDatasetWriter Create(string path, Schema schema, CsvDatasetWriteOptions? options = null) =>
-        CreateAsync(path, schema, options).GetAwaiter().GetResult();
+        new(DualMode.Sync(StartAsync(path, schema, options ?? new CsvDatasetWriteOptions(), default)));
 
     /// <inheritdoc cref="Create"/>
     public static async Task<CsvDatasetWriter> CreateAsync(string path, Schema schema, CsvDatasetWriteOptions? options = null,
@@ -54,7 +57,7 @@ public sealed class CsvDatasetWriter : IDisposable
         => new(await StartAsync(path, schema, options ?? new CsvDatasetWriteOptions(), cancellationToken).ConfigureAwait(false));
 
     /// <summary>Starts the dataset write of CSV files (the typed writer's too).</summary>
-    internal static async Task<DatasetWriting<DatasetWrittenFile>> StartAsync(string path, Schema schema, CsvDatasetWriteOptions options,
+    internal static async ValueTask<DatasetWriting<DatasetWrittenFile>> StartAsync(string path, Schema schema, CsvDatasetWriteOptions options,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options.Writer, nameof(options.Writer));
@@ -76,20 +79,26 @@ public sealed class CsvDatasetWriter : IDisposable
     public void Write(RecordBatch batch) => _writing.Write(batch);
 
     /// <inheritdoc cref="Write(RecordBatch)"/>
-    public Task WriteAsync(RecordBatch batch, CancellationToken cancellationToken = default) => Task.Run(() => _writing.Write(batch), cancellationToken);
+    public Task WriteAsync(RecordBatch batch, CancellationToken cancellationToken = default) => _writing.WriteAsync(batch, useAsync: true, cancellationToken).AsTask();
 
     /// <summary>Completes the write: the files closed and published (then, replacing data, the old files deleted).</summary>
     public DatasetWriteResult<DatasetWrittenFile> Complete() => _writing.Complete();
 
     /// <inheritdoc cref="Complete"/>
     public Task<DatasetWriteResult<DatasetWrittenFile>> CompleteAsync(CancellationToken cancellationToken = default) =>
-        Task.Run(_writing.Complete, cancellationToken);
+        _writing.CompleteAsync(useAsync: true, cancellationToken).AsTask();
 
     /// <summary>Gives the write up: nothing of it stays (files that cannot be deleted are listed by a <see cref="DatasetWriteException"/>).</summary>
     public void Abort() => _writing.Abort();
 
+    /// <inheritdoc cref="Abort"/>
+    public Task AbortAsync() => _writing.AbortAsync(useAsync: true).AsTask();
+
     /// <summary>Gives the write up unless it completed.</summary>
     public void Dispose() => _writing.Dispose();
+
+    /// <inheritdoc cref="Dispose"/>
+    public ValueTask DisposeAsync() => _writing.DisposeAsync(useAsync: true);
 
     /// <summary>Writes the batches as a dataset under <paramref name="path"/>, in one call.</summary>
     public static DatasetWriteResult<DatasetWrittenFile> Write(string path, Schema schema, IEnumerable<RecordBatch> batches, CsvDatasetWriteOptions? options = null)
@@ -105,7 +114,7 @@ public sealed class CsvDatasetWriter : IDisposable
         CsvDatasetWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(batches);
-        using CsvDatasetWriter writer = await CreateAsync(path, schema, options, cancellationToken).ConfigureAwait(false);
+        await using CsvDatasetWriter writer = await CreateAsync(path, schema, options, cancellationToken).ConfigureAwait(false);
         await foreach (RecordBatch batch in batches.WithCancellation(cancellationToken).ConfigureAwait(false))
             await writer.WriteAsync(batch, cancellationToken).ConfigureAwait(false);
         return await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);

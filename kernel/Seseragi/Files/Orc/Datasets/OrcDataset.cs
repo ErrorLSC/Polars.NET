@@ -199,7 +199,7 @@ public sealed class OrcDataset : IDisposable, IAsyncDisposable
         }
         finally
         {
-            await DatasetFiles.CloseAsync(source).ConfigureAwait(false);
+            await DatasetFiles.CloseAsync(source, useAsync).ConfigureAwait(false);
         }
     }
 

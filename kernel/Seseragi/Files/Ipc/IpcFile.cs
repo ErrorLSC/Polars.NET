@@ -241,13 +241,14 @@ public sealed class IpcFile : IDisposable, IAsyncDisposable
     internal static async ValueTask<IpcFile> OpenOwnedAsync(IRandomAccess source, ReadOnlyMemory<byte>? footer, FooterRead? footerRead, bool map,
         bool useAsync, CancellationToken ct)
     {
+        IDisposable? owned = DatasetFiles.Owner(source);
         try
         {
-            return await OpenCoreAsync(source, source as IDisposable, useAsync, ct, footer, footerRead, map).ConfigureAwait(false);
+            return await OpenCoreAsync(source, owned, useAsync, ct, footer, footerRead, map).ConfigureAwait(false);
         }
         catch
         {
-            (source as IDisposable)?.Dispose();
+            owned?.Dispose();
             throw;
         }
     }

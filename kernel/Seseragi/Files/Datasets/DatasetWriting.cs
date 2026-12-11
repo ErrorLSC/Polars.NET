@@ -1,6 +1,7 @@
 using System.Runtime.ExceptionServices;
 using Apache.Arrow;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.IO;
 
 namespace Kaminari.Seseragi.Files;
@@ -16,7 +17,9 @@ internal sealed record DatasetPartition(string Directory, IReadOnlyDictionary<st
 /// files there already, the rows handed to a <see cref="DatasetSink{TPartition}"/>, the files named, the old files
 /// deleted once every new one is published (<see cref="ExistingData.ReplacePartitions"/>). A failed write gives its
 /// open files up and deletes the files it published (the target is as it was); files it cannot delete are listed by a
-/// <see cref="DatasetWriteException"/>. One thread at a time.
+/// <see cref="DatasetWriteException"/>. One thread at a time. Each step runs in either mode (dual-mode: the blocking
+/// form completes on the caller's thread); the store's own work (listing, deleting) is awaited in both, so a blocking
+/// step over a remote store waits for its completions.
 /// </summary>
 internal sealed class DatasetWriting<TFile> : IDisposable where TFile : DatasetWrittenFile
 {
@@ -136,7 +139,14 @@ internal sealed class DatasetWriting<TFile> : IDisposable where TFile : DatasetW
 
     /// <summary>Writes a batch's rows (the caller keeps it, and may let it go once this returns).</summary>
     /// <exception cref="ArgumentException">The batch does not match the schema (nothing is written).</exception>
-    public void Write(RecordBatch batch)
+    public void Write(RecordBatch batch) => DualMode.Sync(WriteAsync(batch, useAsync: false, default));
+
+    /// <summary>
+    /// <see cref="Write"/> in either mode: the rows grouped and encoded on this thread, the files being published
+    /// awaited (<paramref name="useAsync"/>) or waited for when they hold too much memory. A cancellation asked for
+    /// before the batch is taken gives the write up (<see cref="Abort"/>) and throws <see cref="OperationCanceledException"/>.
+    /// </summary>
+    public async ValueTask WriteAsync(RecordBatch batch, bool useAsync, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(batch);
         EnsureOpen();
@@ -144,12 +154,13 @@ internal sealed class DatasetWriting<TFile> : IDisposable where TFile : DatasetW
             throw new ArgumentException($"The batch's columns ({Describe(batch.Schema)}) are not the dataset's ({Describe(Schema)}).", nameof(batch));
         try
         {
+            ct.ThrowIfCancellationRequested();
             _sink.Write(_keys.Length == 0 || batch.Length <= ChunkRows ? [batch] : Chunks(batch), _options.KeysPreGrouped);
-            _sink.HoldMemory();
+            await _sink.HoldMemoryAsync(useAsync).ConfigureAwait(false);
         }
         catch (Exception e)
         {
-            Fail(e);
+            await FailAsync(e, useAsync).ConfigureAwait(false);
             throw; // not reached
         }
     }
@@ -158,24 +169,32 @@ internal sealed class DatasetWriting<TFile> : IDisposable where TFile : DatasetW
     /// Completes the write: the open files closed and published, then, replacing data, the files that were there
     /// deleted.
     /// </summary>
-    public DatasetWriteResult<TFile> Complete()
+    public DatasetWriteResult<TFile> Complete() => DualMode.Sync(CompleteAsync(useAsync: false, default));
+
+    /// <summary>
+    /// <see cref="Complete"/> in either mode (the publications and deletions awaited with <paramref name="useAsync"/>). A
+    /// cancellation asked for before the files are published gives the write up and throws
+    /// <see cref="OperationCanceledException"/>; once they are, it is not heeded (the write completes).
+    /// </summary>
+    public async ValueTask<DatasetWriteResult<TFile>> CompleteAsync(bool useAsync, CancellationToken ct)
     {
         EnsureOpen();
         List<SunkFile<DatasetPartition>> files;
         try
         {
-            files = _sink.Finish();
+            ct.ThrowIfCancellationRequested();
+            files = await _sink.FinishAsync(useAsync).ConfigureAwait(false);
         }
         catch (Exception e)
         {
-            Fail(e);
+            await FailAsync(e, useAsync).ConfigureAwait(false);
             throw; // not reached
         }
         _state = Completed;
         try
         {
             if (_options.ExistingData == ExistingData.ReplacePartitions)
-                DeleteOld([.. files.Select(f => Normalized(f.Path))], [.. files.Select(f => f.Partition.Directory).Distinct()]);
+                await DeleteOldAsync([.. files.Select(f => Normalized(f.Path))], [.. files.Select(f => f.Partition.Directory).Distinct()]).ConfigureAwait(false);
             return new DatasetWriteResult<TFile>(WriteId, [.. files.Select(_file)]);
         }
         finally
@@ -188,22 +207,25 @@ internal sealed class DatasetWriting<TFile> : IDisposable where TFile : DatasetW
     /// Gives the write up: its open files given up, the files it published deleted (those that cannot be are listed by
     /// a <see cref="DatasetWriteException"/>). Nothing once completed or given up.
     /// </summary>
-    public void Abort()
+    public void Abort() => DualMode.Sync(AbortAsync(useAsync: false));
+
+    /// <inheritdoc cref="Abort"/>
+    public async ValueTask AbortAsync(bool useAsync)
     {
         if (_state != Open) return;
         _state = Failed;
-        List<string> left = Undo();
+        List<string> left = await UndoAsync(useAsync).ConfigureAwait(false);
         if (left.Count > 0) throw new DatasetWriteException($"The dataset write was given up; {left.Count} of the files it published could not be deleted.", left, null);
     }
 
     /// <summary>Gives the write up after a failure, and throws: the failure, or a <see cref="DatasetWriteException"/> naming the files left.</summary>
-    private void Fail(Exception failure)
+    private async ValueTask FailAsync(Exception failure, bool useAsync)
     {
         _state = Failed;
         List<string> left;
         try
         {
-            left = Undo();
+            left = await UndoAsync(useAsync).ConfigureAwait(false);
         }
         catch (Exception e)
         {
@@ -214,16 +236,19 @@ internal sealed class DatasetWriting<TFile> : IDisposable where TFile : DatasetW
         ExceptionDispatchInfo.Throw(failure);
     }
 
-    /// <summary>Gives the open files up and deletes the files published; returns those that could not be deleted.</summary>
-    private List<string> Undo()
+    /// <summary>
+    /// Gives the open files up and deletes the files published (whatever a cancellation asks); returns those that could
+    /// not be deleted.
+    /// </summary>
+    private async ValueTask<List<string>> UndoAsync(bool useAsync)
     {
-        _sink.GiveUp();
+        await _sink.GiveUpAsync(useAsync).ConfigureAwait(false);
         List<string> left = [];
         foreach (SunkFile<DatasetPartition> file in _sink.Landed())
         {
             try
             {
-                _store.DeleteAsync(file.Path).AsTask().GetAwaiter().GetResult();
+                await _store.DeleteAsync(file.Path, CancellationToken.None).ConfigureAwait(false);
             }
             catch (Exception)
             {
@@ -235,42 +260,34 @@ internal sealed class DatasetWriting<TFile> : IDisposable where TFile : DatasetW
 
     /// <summary>
     /// Deletes the files under the directories of the partitions written (without partitions: under the dataset's path)
-    /// that the write did not publish; those it cannot are listed by a <see cref="DatasetWriteException"/>.
+    /// that the write did not publish (whatever a cancellation asks); those it cannot are listed by a
+    /// <see cref="DatasetWriteException"/>.
     /// </summary>
-    private void DeleteOld(HashSet<string> written, List<string> directories)
+    private async ValueTask DeleteOldAsync(HashSet<string> written, List<string> directories)
     {
         List<string> left = [];
         Exception? first = null;
-        foreach (string old in directories.SelectMany(ListAll))
+        foreach (string directory in directories)
         {
-            if (written.Contains(Normalized(old))) continue;
-            try
+            List<string> there = [];
+            await foreach (StoredFile file in _store.ListAsync($"{_root}/{directory}", recursive: true, CancellationToken.None).ConfigureAwait(false))
+                there.Add(file.Path);
+            foreach (string old in there)
             {
-                _store.DeleteAsync(old).AsTask().GetAwaiter().GetResult();
-            }
-            catch (Exception e)
-            {
-                first ??= e;
-                left.Add(old);
+                if (written.Contains(Normalized(old))) continue;
+                try
+                {
+                    await _store.DeleteAsync(old, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception e)
+                {
+                    first ??= e;
+                    left.Add(old);
+                }
             }
         }
         if (left.Count > 0)
             throw new DatasetWriteException($"The dataset was written; {left.Count} of the files it replaces could not be deleted.", left, first);
-
-        List<string> ListAll(string directory)
-        {
-            List<string> paths = [];
-            IAsyncEnumerator<StoredFile> files = _store.ListAsync($"{_root}/{directory}", recursive: true).GetAsyncEnumerator();
-            try
-            {
-                while (files.MoveNextAsync().AsTask().GetAwaiter().GetResult()) paths.Add(files.Current.Path);
-            }
-            finally
-            {
-                files.DisposeAsync().AsTask().GetAwaiter().GetResult();
-            }
-            return paths;
-        }
     }
 
     // A local store lists files below directories with the system's separator.
@@ -289,11 +306,14 @@ internal sealed class DatasetWriting<TFile> : IDisposable where TFile : DatasetW
     }
 
     /// <summary>Gives the write up unless it completed (files that cannot be deleted are reported as a warning only); frees the sink.</summary>
-    public void Dispose()
+    public void Dispose() => DualMode.Sync(DisposeAsync(useAsync: false));
+
+    /// <inheritdoc cref="Dispose"/>
+    public async ValueTask DisposeAsync(bool useAsync)
     {
         try
         {
-            Abort();
+            await AbortAsync(useAsync).ConfigureAwait(false);
         }
         catch (Exception e)
         {

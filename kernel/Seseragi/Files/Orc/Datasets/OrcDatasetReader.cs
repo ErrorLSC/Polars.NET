@@ -399,7 +399,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
             if (source is not null)
             {
                 owner._dataset.Versions.Note(Index, source); // the version read (a store learns it reading)
-                DatasetFiles.CloseAsync(source).AsTask().GetAwaiter().GetResult();
+                DatasetFiles.Close(source);
             }
         }
     }
@@ -459,7 +459,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
                     long rows = file.RowCount;
                     file.Dispose();
                     owner._dataset.Versions.Note(index, source);
-                    await DatasetFiles.CloseAsync(source).ConfigureAwait(false);
+                    await DatasetFiles.CloseAsync(source, async).ConfigureAwait(false);
                     return new FileSlot(owner, index, null, null, null, [], rows);
                 }
                 FilePlan plan = owner.Plan(file, index);
@@ -479,7 +479,7 @@ public sealed class OrcDatasetReader : IDisposable, IAsyncDisposable
             catch
             {
                 file?.Dispose();
-                if (source is not null) await DatasetFiles.CloseAsync(source).ConfigureAwait(false);
+                if (source is not null) await DatasetFiles.CloseAsync(source, async).ConfigureAwait(false);
                 throw;
             }
         }

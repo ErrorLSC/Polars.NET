@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Ipc;
 
@@ -24,9 +25,11 @@ public sealed record IpcDatasetWriteOptions : DatasetWriteOptions
 /// </summary>
 /// <remarks>
 /// Batches are the caller's: each may be disposed once <see cref="Write(RecordBatch)"/> returns. Each batch (or the part of it a file
-/// takes) becomes a record batch of a file. The asynchronous methods run the work on the thread pool.
+/// takes) becomes a record batch of a file. The asynchronous methods group and encode the rows on the
+/// calling thread and await the store's work (the files published, listed, deleted); a file's bytes go into its
+/// stream blocking (a cloud file waits there while its parts are uploading).
 /// </remarks>
-public sealed class IpcDatasetWriter : IDisposable
+public sealed class IpcDatasetWriter : IDisposable, IAsyncDisposable
 {
     private readonly DatasetWriting<DatasetWrittenFile> _writing;
 
@@ -35,7 +38,7 @@ public sealed class IpcDatasetWriter : IDisposable
     /// <summary>Starts a write of a dataset under <paramref name="path"/> (a path of <see cref="DatasetWriteOptions.Store"/>).</summary>
     /// <exception cref="IOException">Files are there already (<see cref="ExistingData.Error"/>).</exception>
     public static IpcDatasetWriter Create(string path, Schema schema, IpcDatasetWriteOptions? options = null) =>
-        CreateAsync(path, schema, options).GetAwaiter().GetResult();
+        new(DualMode.Sync(StartAsync(path, schema, options ?? new IpcDatasetWriteOptions(), default)));
 
     /// <inheritdoc cref="Create"/>
     public static async Task<IpcDatasetWriter> CreateAsync(string path, Schema schema, IpcDatasetWriteOptions? options = null,
@@ -43,7 +46,7 @@ public sealed class IpcDatasetWriter : IDisposable
         => new(await StartAsync(path, schema, options ?? new IpcDatasetWriteOptions(), cancellationToken).ConfigureAwait(false));
 
     /// <summary>Starts the dataset write of Arrow IPC files (the typed writer's too).</summary>
-    internal static async Task<DatasetWriting<DatasetWrittenFile>> StartAsync(string path, Schema schema, IpcDatasetWriteOptions options,
+    internal static async ValueTask<DatasetWriting<DatasetWrittenFile>> StartAsync(string path, Schema schema, IpcDatasetWriteOptions options,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options.Writer, nameof(options.Writer));
@@ -65,20 +68,26 @@ public sealed class IpcDatasetWriter : IDisposable
     public void Write(RecordBatch batch) => _writing.Write(batch);
 
     /// <inheritdoc cref="Write(RecordBatch)"/>
-    public Task WriteAsync(RecordBatch batch, CancellationToken cancellationToken = default) => Task.Run(() => _writing.Write(batch), cancellationToken);
+    public Task WriteAsync(RecordBatch batch, CancellationToken cancellationToken = default) => _writing.WriteAsync(batch, useAsync: true, cancellationToken).AsTask();
 
     /// <summary>Completes the write: the files closed and published (then, replacing data, the old files deleted).</summary>
     public DatasetWriteResult<DatasetWrittenFile> Complete() => _writing.Complete();
 
     /// <inheritdoc cref="Complete"/>
     public Task<DatasetWriteResult<DatasetWrittenFile>> CompleteAsync(CancellationToken cancellationToken = default) =>
-        Task.Run(_writing.Complete, cancellationToken);
+        _writing.CompleteAsync(useAsync: true, cancellationToken).AsTask();
 
     /// <summary>Gives the write up: nothing of it stays (files that cannot be deleted are listed by a <see cref="DatasetWriteException"/>).</summary>
     public void Abort() => _writing.Abort();
 
+    /// <inheritdoc cref="Abort"/>
+    public Task AbortAsync() => _writing.AbortAsync(useAsync: true).AsTask();
+
     /// <summary>Gives the write up unless it completed.</summary>
     public void Dispose() => _writing.Dispose();
+
+    /// <inheritdoc cref="Dispose"/>
+    public ValueTask DisposeAsync() => _writing.DisposeAsync(useAsync: true);
 
     /// <summary>Writes the batches as a dataset under <paramref name="path"/>, in one call.</summary>
     public static DatasetWriteResult<DatasetWrittenFile> Write(string path, Schema schema, IEnumerable<RecordBatch> batches, IpcDatasetWriteOptions? options = null)
@@ -94,7 +103,7 @@ public sealed class IpcDatasetWriter : IDisposable
         IpcDatasetWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(batches);
-        using IpcDatasetWriter writer = await CreateAsync(path, schema, options, cancellationToken).ConfigureAwait(false);
+        await using IpcDatasetWriter writer = await CreateAsync(path, schema, options, cancellationToken).ConfigureAwait(false);
         await foreach (RecordBatch batch in batches.WithCancellation(cancellationToken).ConfigureAwait(false))
             await writer.WriteAsync(batch, cancellationToken).ConfigureAwait(false);
         return await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);

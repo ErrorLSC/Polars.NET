@@ -362,10 +362,11 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
     }
 
     /// <summary>
-    /// Waits for the oldest file still publishing, published here when no helper has started it (the others not started
-    /// yet published here meanwhile); none: returns false. Its failure is thrown by <see cref="ForgetPublished"/>.
+    /// Waits for the oldest file still publishing, published here when no helper has started it (blocking, the others
+    /// not started yet published here meanwhile; <paramref name="async"/>: awaited when a helper has, never helped with);
+    /// none: returns false. Its failure is thrown by <see cref="ForgetPublished"/>.
     /// </summary>
-    private bool WaitForOldest()
+    private async ValueTask<bool> WaitForOldestAsync(bool async)
     {
         Work oldest;
         lock (_publishingLock)
@@ -373,7 +374,8 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
             if (_publishing.Count == 0) return false;
             oldest = _publishing[0].Commit;
         }
-        _publishers.Wait(oldest);
+        if (!async) _publishers.Wait(oldest);
+        else if (!_publishers.TryRun(oldest)) await oldest.Done.ConfigureAwait(false);
         return true;
     }
 
@@ -383,13 +385,17 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
     /// (<see cref="DatasetFileWriter.EndChunk"/>), as many as it takes; then, still beyond (streams holding their
     /// bytes), the largest files closed early. Side by side.
     /// </summary>
-    public void HoldMemory()
+    public void HoldMemory() => DualMode.Sync(HoldMemoryAsync(async: false));
+
+    /// <inheritdoc cref="HoldMemory"/>
+    /// <param name="async">Whether the files being published are awaited (else waited for, blocking).</param>
+    public async ValueTask HoldMemoryAsync(bool async)
     {
         long budget = settings.MemoryBudget;
         List<Partition> open = [.. _partitions.Where(p => p.Open is not null)];
         long publishing = ForgetPublished();
         long held = open.Sum(p => p.Open!.HeldBytes);
-        while (held + publishing > budget && WaitForOldest()) publishing = ForgetPublished();
+        while (held + publishing > budget && await WaitForOldestAsync(async).ConfigureAwait(false)) publishing = ForgetPublished();
         if (held <= budget) return;
         // In rounds, the largest first: a file whose pages went out keeps some scratch, which the estimate leaves out
         // (counted as its stream's bytes alone); the files not ended yet go next while some remain.
@@ -424,21 +430,33 @@ internal sealed class DatasetSink<TPartition>(DatasetSinkSettings settings, Func
     /// Closes the files still open, side by side, and waits for every publication; every file written, partition by
     /// partition. Their footers (disposable where the format's are) are the caller's from then on.
     /// </summary>
-    public List<SunkFile<TPartition>> Finish()
+    public List<SunkFile<TPartition>> Finish() => DualMode.Sync(FinishAsync(async: false));
+
+    /// <inheritdoc cref="Finish"/>
+    /// <param name="async">Whether the publications are awaited (else waited for, blocking).</param>
+    public async ValueTask<List<SunkFile<TPartition>>> FinishAsync(bool async)
     {
         ForEachPartition([.. _partitions.Where(p => p.Open is not null)], Close);
-        while (WaitForOldest()) ForgetPublished();
+        while (await WaitForOldestAsync(async).ConfigureAwait(false)) ForgetPublished();
         List<SunkFile<TPartition>> files = [.. _partitions.SelectMany(p => p.Closed).Select(f => f.Sunk!)];
         _footersHandedOut = true;
         return files;
     }
 
     /// <summary>Gives up every open file (nothing of them stays), once the files being published have landed or not.</summary>
-    public void GiveUp()
+    public void GiveUp() => DualMode.Sync(GiveUpAsync(async: false));
+
+    /// <inheritdoc cref="GiveUp"/>
+    /// <param name="async">Whether the files being published are awaited (else waited for, blocking).</param>
+    public async ValueTask GiveUpAsync(bool async)
     {
         Work[] publishing;
         lock (_publishingLock) publishing = [.. _publishing.Select(static p => p.Commit)];
-        foreach (Work commit in publishing) _publishers.Wait(commit);
+        foreach (Work commit in publishing)
+        {
+            if (!async) _publishers.Wait(commit);
+            else if (!_publishers.TryRun(commit)) await commit.Done.ConfigureAwait(false);
+        }
         foreach (Partition partition in _partitions)
         {
             try

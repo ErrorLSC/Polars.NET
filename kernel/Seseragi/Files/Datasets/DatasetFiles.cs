@@ -163,11 +163,66 @@ internal static class DatasetFiles
         }
     }
 
-    /// <summary>Closes a source a store opened (when it holds something).</summary>
-    internal static async ValueTask CloseAsync(IRandomAccess source)
+    /// <summary>
+    /// Closes a source a store opened (when it holds something): asynchronously, its disposal awaited; else as
+    /// <see cref="Close"/> does (never waiting for the pool).
+    /// </summary>
+    internal static async ValueTask CloseAsync(IRandomAccess source, bool useAsync)
     {
-        if (source is IAsyncDisposable asyncDisposable) await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+        if (!useAsync) Close(source);
+        else if (source is IAsyncDisposable asyncDisposable) await asyncDisposable.DisposeAsync().ConfigureAwait(false);
         else (source as IDisposable)?.Dispose();
+    }
+
+    /// <summary>
+    /// Closes a source a store opened (when it holds something) on this thread, never waiting for the thread pool: one
+    /// that is <see cref="IDisposable"/> is disposed; one that is only <see cref="IAsyncDisposable"/> has its disposal
+    /// started, not waited for (a failure is traced). For a file's last user, whichever thread lets it go.
+    /// </summary>
+    internal static void Close(IRandomAccess? source) => Owner(source)?.Dispose();
+
+    /// <summary>What closes a source a store opened, as <see cref="Close"/> does (null when it holds nothing).</summary>
+    internal static IDisposable? Owner(IRandomAccess? source) => source switch
+    {
+        IDisposable disposable => disposable,
+        IAsyncDisposable asyncDisposable => new AsyncOwner(asyncDisposable),
+        _ => null,
+    };
+
+    private sealed class AsyncOwner(IAsyncDisposable source) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            ValueTask closing;
+            try
+            {
+                closing = source.DisposeAsync();
+            }
+            catch (Exception e)
+            {
+                Traced(e);
+                return;
+            }
+            if (closing.IsCompletedSuccessfully) return;
+            _ = Observe(closing);
+
+            static async Task Observe(ValueTask closing)
+            {
+                try
+                {
+                    await closing.ConfigureAwait(false);
+                }
+                catch (Exception e)
+                {
+                    Traced(e);
+                }
+            }
+
+            static void Traced(Exception e) => System.Diagnostics.Trace.TraceWarning($"A source of a dataset failed to close: {e.Message}");
+        }
     }
 
     /// <summary>The version an opened source tells (its ETag, when it was written), or null when it tells none.</summary>

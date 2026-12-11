@@ -310,7 +310,7 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
         finally
         {
             versions.Note(index, source); // the version read (a store learns it reading)
-            await DatasetFiles.CloseAsync(source).ConfigureAwait(false);
+            await DatasetFiles.CloseAsync(source, useAsync).ConfigureAwait(false);
         }
     }
 

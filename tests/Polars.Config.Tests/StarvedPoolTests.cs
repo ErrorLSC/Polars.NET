@@ -161,6 +161,190 @@ public sealed class StarvedPoolTests(ITestOutputHelper output) : IDisposable
         }
     }
 
+    private static readonly string[] AsyncDatasetWrites =
+    [
+        "parquet dataset writer", "csv dataset writer", "json dataset writer", "ipc dataset writer", "avro dataset writer",
+        "parquet typed dataset writer", "csv typed dataset writer", "json typed dataset writer", "ipc typed dataset writer", "avro typed dataset writer",
+    ];
+
+    public static IEnumerable<object[]> AsynchronousDatasetWrites() => AsyncDatasetWrites.SelectMany(call => Places.Select(place => (object[])[call, place]));
+
+    /// <summary>
+    /// An asynchronous dataset write to a local store, waited for with no worker of the pool to spare, finishes: its rows
+    /// are grouped and encoded on the calling thread, a file published there when no helper takes it (no hop to the pool).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(AsynchronousDatasetWrites))]
+    public void An_async_dataset_write_finishes_with_no_worker_to_spare(string call, string place)
+    {
+        Directory.CreateDirectory(_dir);
+        string path = At("d");
+        Func<Task> write = call switch
+        {
+            "parquet dataset writer" => () => ParquetDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "csv dataset writer" => () => CsvDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), new CsvDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "json dataset writer" => () => JsonDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), new JsonDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "ipc dataset writer" => () => IpcDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), new IpcDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "avro dataset writer" => () => AvroDatasetWriter.WriteAsync(path, PartedSchema, PartedBatches(), new AvroDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "parquet typed dataset writer" => () => ParquetDatasetWriter.WriteRowsAsync(path, Make(Rows), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "csv typed dataset writer" => () => CsvDatasetWriter.WriteRowsAsync(path, Make(Rows), new CsvDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "json typed dataset writer" => () => JsonDatasetWriter.WriteRowsAsync(path, Make(Rows), new JsonDatasetWriteOptions { PartitionBy = ["Part"] }),
+            "ipc typed dataset writer" => () => IpcDatasetWriter.WriteRowsAsync(path, Make(Rows), new IpcDatasetWriteOptions { PartitionBy = ["Part"] }),
+            _ => () => AvroDatasetWriter.WriteRowsAsync(path, Make(Rows), new AvroDatasetWriteOptions { PartitionBy = ["Part"] }),
+        };
+        TimeSpan took = Measure(() => write().GetAwaiter().GetResult(), place, spare: 0);
+        output.WriteLine($"{call} async {place}: {took.TotalMilliseconds:F0} ms");
+        Assert.True(took < Limit, $"{call} async {place} waited for a thread-pool worker ({took.TotalSeconds:F1} s).");
+        Assert.Equal(4, Directory.GetDirectories(path).Length);
+    }
+
+    private static readonly Schema PartedSchema = new(
+        [new Apache.Arrow.Field("Id", Apache.Arrow.Types.Int64Type.Default, false), new Apache.Arrow.Field("Part", Apache.Arrow.Types.StringType.Default, false)], null);
+
+    // Batches of rows in 4 parts, made on the caller's thread (no hop to the pool of their own).
+    private static async IAsyncEnumerable<RecordBatch> PartedBatches()
+    {
+        for (int b = 0; b < 4; b++)
+        {
+            await Task.CompletedTask;
+            int rows = Rows / 4, first = b * rows;
+            yield return new RecordBatch(PartedSchema,
+            [
+                new Int64Array.Builder().AppendRange(Enumerable.Range(first, rows).Select(i => (long)i)).Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance),
+                new StringArray.Builder().AppendRange(Enumerable.Range(first, rows).Select(i => $"p{i % 4}")).Build(Kaminari.Sazanami.Arrow.Builders.PooledArrowAllocator.Instance),
+            ], rows);
+        }
+    }
+
+    private static readonly string[] AsyncClosedSources = ["parquet", "csv", "json", "ipc", "avro", "orc"];
+
+    public static IEnumerable<object[]> AsynchronouslyClosedSources() => AsyncClosedSources.SelectMany(call => Places.Select(place => (object[])[call, place]));
+
+    /// <summary>
+    /// A blocking dataset read whose store opens sources that close only asynchronously, and need the pool to (an
+    /// outside store's), finishes with no worker of the pool to spare: a file let go starts its source's disposal and
+    /// does not wait for it; every source is closed once the pool is free again.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(AsynchronouslyClosedSources))]
+    public void A_dataset_read_of_sources_closed_asynchronously_finishes_with_no_worker_to_spare(string format, string place)
+    {
+        Directory.CreateDirectory(_dir);
+        string glob = format switch
+        {
+            "orc" => OrcCopies("d"),
+            _ => DatasetOf(format),
+        };
+        var store = new ClosedAsynchronously(new Kaminari.Seseragi.Files.IO.LocalFileStore());
+        long expected = format == "orc" ? 7500 : Rows;
+        TimeSpan took = Measure(() =>
+        {
+            long rows;
+            switch (format)
+            {
+                case "parquet": { using var d = ParquetDataset.Open(glob, new ParquetDatasetOptions { Store = store }); using var r = d.OpenReader(); rows = Count(r.ReadBatches()); break; }
+                case "csv": { using var d = CsvDataset.Open(glob, new CsvDatasetOptions { Store = store }); using var r = d.OpenReader(); rows = Count(r.ReadBatches()); break; }
+                case "json": { using var d = JsonDataset.Open(glob, new JsonDatasetOptions { Store = store }); using var r = d.OpenReader(); rows = Count(r.ReadBatches()); break; }
+                case "ipc": { using var d = IpcDataset.Open(glob, new IpcDatasetOptions { Store = store }); using var r = d.OpenReader(); rows = Count(r.ReadBatches()); break; }
+                case "avro": { using var d = AvroDataset.Open(glob, new AvroDatasetOptions { Store = store }); using var r = d.OpenReader(); rows = Count(r.ReadBatches()); break; }
+                default: { using var d = OrcDataset.Open(glob, new OrcDatasetOptions { Store = store }); using var r = d.OpenReader(); rows = Count(r.ReadBatches()); break; }
+            }
+            Assert.Equal(expected, rows);
+        }, place, spare: 0);
+        output.WriteLine($"{format} dataset read, sources closed asynchronously, {place}: {took.TotalMilliseconds:F0} ms, {store.Opened} sources");
+        Assert.True(took < Limit, $"{format} dataset read {place} waited for a thread-pool worker ({took.TotalSeconds:F1} s): a source's disposal was waited for.");
+        Assert.True(store.Opened > 0);
+        for (var waited = Stopwatch.StartNew(); store.Closed < store.Opened && waited.Elapsed < TimeSpan.FromSeconds(10);) Thread.Sleep(10);
+        Assert.Equal(store.Opened, store.Closed);
+    }
+
+    /// <summary>A dataset of the format written under d (4 partitions), its glob.</summary>
+    private string DatasetOf(string format)
+    {
+        string path = At("d");
+        switch (format)
+        {
+            case "parquet":
+                ParquetDatasetWriter.WriteRows(path, Make(Rows), new ParquetDatasetWriteOptions { PartitionBy = ["Part"] });
+                return path + "/**/*.parquet";
+            case "csv":
+                CsvDatasetWriter.WriteRows(path, Make(Rows), new CsvDatasetWriteOptions { PartitionBy = ["Part"] });
+                return path + "/**/*.csv";
+            case "json":
+                JsonDatasetWriter.WriteRows(path, Make(Rows), new JsonDatasetWriteOptions { PartitionBy = ["Part"] });
+                return path + "/**/*.json*";
+            case "ipc":
+                IpcDatasetWriter.WriteRows(path, Make(Rows), new IpcDatasetWriteOptions { PartitionBy = ["Part"] });
+                return path + "/**/*.arrow";
+            default:
+                AvroDatasetWriter.WriteRows(path, Make(Rows), new AvroDatasetWriteOptions { PartitionBy = ["Part"] });
+                return path + "/**/*.avro";
+        }
+    }
+
+    /// <summary>
+    /// A local store whose sources are only <see cref="IAsyncDisposable"/>, their disposal finishing on the pool (as an
+    /// outside store's might); read as local files are (local limits, mapped, small reads cheap: a remote store's blocking
+    /// reads wait for the pool anyway).
+    /// </summary>
+    private sealed class ClosedAsynchronously(Kaminari.Seseragi.Files.IO.LocalFileStore inner)
+        : Kaminari.Seseragi.Files.IO.IFileStore, Kaminari.Seseragi.Files.IO.IDirectoryAware, Kaminari.Seseragi.Files.IO.ILocalFileStore
+    {
+        public bool IsDirectory(string path) => ((Kaminari.Seseragi.Files.IO.IDirectoryAware)inner).IsDirectory(path);
+
+        private int _opened, _closed;
+
+        public int Opened => Volatile.Read(ref _opened);
+
+        public int Closed => Volatile.Read(ref _closed);
+
+        public bool CanList => inner.CanList;
+
+        public IAsyncEnumerable<Kaminari.Seseragi.Files.IO.StoredFile> ListAsync(string prefix, bool recursive, CancellationToken cancellationToken = default) =>
+            inner.ListAsync(prefix, recursive, cancellationToken);
+
+        public ValueTask<Kaminari.Seseragi.Files.IO.StoredFile?> StatAsync(string path, CancellationToken cancellationToken = default) => inner.StatAsync(path, cancellationToken);
+
+        public async ValueTask<Kaminari.Seseragi.Files.IO.IRandomAccess> OpenAsync(Kaminari.Seseragi.Files.IO.StoredFile file, CancellationToken cancellationToken = default) =>
+            Wrap(await inner.OpenAsync(file, cancellationToken).ConfigureAwait(false));
+
+        public async ValueTask<Kaminari.Seseragi.Files.IO.IRandomAccess?> OpenAsync(string path, CancellationToken cancellationToken = default) =>
+            await inner.OpenAsync(path, cancellationToken).ConfigureAwait(false) is { } source ? Wrap(source) : null;
+
+        private Source Wrap(Kaminari.Seseragi.Files.IO.IRandomAccess source)
+        {
+            Interlocked.Increment(ref _opened);
+            return new Source(source, this);
+        }
+
+        private sealed class Source(Kaminari.Seseragi.Files.IO.IRandomAccess inner, ClosedAsynchronously owner)
+            : Kaminari.Seseragi.Files.IO.IRandomAccess, Kaminari.Seseragi.Files.IO.ILocalSource, IAsyncDisposable
+        {
+            private int _disposed;
+
+            public long Length => inner.Length;
+
+            public int ReadAt(long offset, Span<byte> destination) => inner.ReadAt(offset, destination);
+
+            public ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken) =>
+                inner.ReadAtAsync(offset, destination, cancellationToken);
+
+            public bool TryGetMemory(out ReadOnlyMemory<byte> memory) => ((Kaminari.Seseragi.Files.IO.ILocalSource)inner).TryGetMemory(out memory);
+
+            public bool SmallReadsAreCheap => ((Kaminari.Seseragi.Files.IO.ILocalSource)inner).SmallReadsAreCheap;
+
+            public Kaminari.Sazanami.Buffers.MappedFile? Map(out long start) => ((Kaminari.Seseragi.Files.IO.ILocalSource)inner).Map(out start);
+
+            public async ValueTask DisposeAsync()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+                await Task.Yield(); // on the pool from here
+                (inner as IDisposable)?.Dispose();
+                Interlocked.Increment(ref owner._closed);
+            }
+        }
+    }
+
     // Rows of increasing ids and a few strings.
     private static RecordBatch SortedIds(int rows)
     {

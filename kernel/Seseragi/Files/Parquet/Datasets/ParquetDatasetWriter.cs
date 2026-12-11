@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using Kaminari.Sazanami.Concurrency;
 
 namespace Kaminari.Seseragi.Files.Parquet;
 
@@ -30,10 +31,11 @@ public sealed record ParquetWrittenFile(string Path, long Rows, long Bytes, IRea
 /// deletes what it published (<see cref="DatasetWriteException"/> lists what it could not). One thread at a time.
 /// </summary>
 /// <remarks>
-/// Batches are the caller's: each may be disposed once <see cref="Write(Apache.Arrow.RecordBatch)"/> returns. The asynchronous methods run the
-/// work (encoding, the store's writes) on the thread pool.
+/// Batches are the caller's: each may be disposed once <see cref="Write(Apache.Arrow.RecordBatch)"/> returns. The asynchronous methods group and encode the rows on the
+/// calling thread and await the store's work (the files published, listed, deleted); a file's bytes go into its
+/// stream blocking (a cloud file waits there while its parts are uploading).
 /// </remarks>
-public sealed class ParquetDatasetWriter : IDisposable
+public sealed class ParquetDatasetWriter : IDisposable, IAsyncDisposable
 {
     private readonly DatasetWriting<ParquetWrittenFile> _writing;
 
@@ -42,7 +44,7 @@ public sealed class ParquetDatasetWriter : IDisposable
     /// <summary>Starts a write of a dataset under <paramref name="path"/> (a path of <see cref="DatasetWriteOptions.Store"/>).</summary>
     /// <exception cref="IOException">Files are there already (<see cref="ExistingData.Error"/>).</exception>
     public static ParquetDatasetWriter Create(string path, Apache.Arrow.Schema schema, ParquetDatasetWriteOptions? options = null) =>
-        CreateAsync(path, schema, options).GetAwaiter().GetResult();
+        new(DualMode.Sync(StartAsync(path, schema, options ?? new ParquetDatasetWriteOptions(), default)));
 
     /// <inheritdoc cref="Create"/>
     public static async Task<ParquetDatasetWriter> CreateAsync(string path, Apache.Arrow.Schema schema, ParquetDatasetWriteOptions? options = null,
@@ -50,7 +52,7 @@ public sealed class ParquetDatasetWriter : IDisposable
         => new(await StartAsync(path, schema, options ?? new ParquetDatasetWriteOptions(), cancellationToken).ConfigureAwait(false));
 
     /// <summary>Starts the dataset write of Parquet files (the typed writer's too).</summary>
-    internal static async Task<DatasetWriting<ParquetWrittenFile>> StartAsync(string path, Apache.Arrow.Schema schema, ParquetDatasetWriteOptions options,
+    internal static async ValueTask<DatasetWriting<ParquetWrittenFile>> StartAsync(string path, Apache.Arrow.Schema schema, ParquetDatasetWriteOptions options,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options.Writer, nameof(options.Writer));
@@ -79,20 +81,26 @@ public sealed class ParquetDatasetWriter : IDisposable
 
     /// <inheritdoc cref="Write(Apache.Arrow.RecordBatch)"/>
     public Task WriteAsync(Apache.Arrow.RecordBatch batch, CancellationToken cancellationToken = default) =>
-        Task.Run(() => _writing.Write(batch), cancellationToken);
+        _writing.WriteAsync(batch, useAsync: true, cancellationToken).AsTask();
 
     /// <summary>Completes the write: the files closed and published (then, replacing data, the old files deleted).</summary>
     public DatasetWriteResult<ParquetWrittenFile> Complete() => _writing.Complete();
 
     /// <inheritdoc cref="Complete"/>
     public Task<DatasetWriteResult<ParquetWrittenFile>> CompleteAsync(CancellationToken cancellationToken = default) =>
-        Task.Run(_writing.Complete, cancellationToken);
+        _writing.CompleteAsync(useAsync: true, cancellationToken).AsTask();
 
     /// <summary>Gives the write up: nothing of it stays (files that cannot be deleted are listed by a <see cref="DatasetWriteException"/>).</summary>
     public void Abort() => _writing.Abort();
 
+    /// <inheritdoc cref="Abort"/>
+    public Task AbortAsync() => _writing.AbortAsync(useAsync: true).AsTask();
+
     /// <summary>Gives the write up unless it completed.</summary>
     public void Dispose() => _writing.Dispose();
+
+    /// <inheritdoc cref="Dispose"/>
+    public ValueTask DisposeAsync() => _writing.DisposeAsync(useAsync: true);
 
     /// <summary>Writes the batches as a dataset under <paramref name="path"/>, in one call.</summary>
     public static DatasetWriteResult<ParquetWrittenFile> Write(string path, Apache.Arrow.Schema schema, IEnumerable<Apache.Arrow.RecordBatch> batches,
@@ -109,7 +117,7 @@ public sealed class ParquetDatasetWriter : IDisposable
         IAsyncEnumerable<Apache.Arrow.RecordBatch> batches, ParquetDatasetWriteOptions? options = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(batches);
-        using ParquetDatasetWriter writer = await CreateAsync(path, schema, options, cancellationToken).ConfigureAwait(false);
+        await using ParquetDatasetWriter writer = await CreateAsync(path, schema, options, cancellationToken).ConfigureAwait(false);
         await foreach (Apache.Arrow.RecordBatch batch in batches.WithCancellation(cancellationToken).ConfigureAwait(false))
             await writer.WriteAsync(batch, cancellationToken).ConfigureAwait(false);
         return await writer.CompleteAsync(cancellationToken).ConfigureAwait(false);

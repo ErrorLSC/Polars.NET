@@ -486,7 +486,7 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable
             }
             input.Dispose();
             owner._dataset.Versions.Note(Index, source); // the version read (a store learns it reading)
-            DatasetFiles.CloseAsync(source).AsTask().GetAwaiter().GetResult();
+            DatasetFiles.Close(source);
         }
     }
 
@@ -545,7 +545,7 @@ public sealed class JsonDatasetReader : IDisposable, IAsyncDisposable
             catch (Exception e)
             {
                 input?.Dispose();
-                if (source is not null) await DatasetFiles.CloseAsync(source).ConfigureAwait(false);
+                if (source is not null) await DatasetFiles.CloseAsync(source, async).ConfigureAwait(false);
                 if (owner.InFile(index, e) is var named && !ReferenceEquals(named, e)) throw named;
                 throw;
             }
