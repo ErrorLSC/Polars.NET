@@ -48,10 +48,13 @@ partitions, the shape of a file's batches against the dataset's, field-id renami
   store the window runs asynchronously. Decoding contexts are pooled per file.
 * **Stripes in slices.** With more than one thread, a stripe whose rows read span two slices or more (262,144 rows
   each, in whole row groups) and whose row index positions its groups decodes its columns in slices side by side, a
-  batch each; its dictionaries are loaded once, before the slices that read them. Positions in doubt: the stripe
-  decodes whole. A stripe whose decode from positions falls short of its bytes is read again whole.
-* **Rows of a file** (`OrcDatasetFile.Rows`, a deletion vector's complement): stripes holding none of them are not read;
-  the rows outside them are left out of the batches.
+  batch each; its dictionaries are loaded once, before the slices that read them. A stripe read as runs of row groups
+  (groups ruled out, or holding no row selected) is sliced run by run. Positions in doubt: the stripe decodes whole. A
+  stripe whose decode from positions falls short of its bytes is read again whole.
+* **Rows of a file** (`OrcDatasetFile.Rows`, a deletion vector's complement): stripes holding none of them are not read,
+  row groups holding none are neither read nor decoded (the groups holding them decoded as runs from their positions,
+  when the file has a row index and they are not the stripe's first groups on); the rows outside them are left out of
+  the batches.
 * **Filters.** Conjuncts over partition columns decide which files are read (the others are not opened); the rest rule
   out stripes by their statistics and row groups by their row index and Bloom filters, filtering or not; with
   `FilterRows` they filter each file's rows as it decodes them, partition columns replaced by the file's values and

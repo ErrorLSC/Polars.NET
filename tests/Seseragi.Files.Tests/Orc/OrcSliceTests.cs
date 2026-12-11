@@ -139,28 +139,31 @@ public sealed class OrcSliceTests(ITestOutputHelper output)
         ScalarExpr k = AtLeast("k", 700);
         Assert.Equal((1, 12L), Same(dataset, options with { Filter = k, FilterRows = true }, slice).Sliced);
         Assert.Equal((1, 12L), Same(dataset, options with { Filter = k, FilterRows = true }, slice, async: true).Sliced);
-        // Groups ruled out: decoded as runs of the groups left, not in slices; not seeking them, in slices of the
-        // groups from the first left to the last (12 to 39: 6 slices), each slice keeping its rows of the groups left;
-        // too few of them for two slices (0 to 5), whole.
+        // Groups ruled out: decoded as runs of the groups left, the runs in slices (12 to 39: 6 slices); not seeking them,
+        // in slices of the groups from the first left to the last, each slice keeping its rows of the groups left; too
+        // few of them for two slices (0 to 5), whole.
         ScalarExpr ids = ScalarExpr.NewBinary(BinaryOp.And, AtLeast("id", 12_345), Below("id", 40_000));
-        Assert.Equal((0, 0L), Same(dataset, options with { Filter = ids, FilterRows = true }, slice).Sliced);
+        Assert.Equal((1, 6L), Same(dataset, options with { Filter = ids, FilterRows = true }, slice).Sliced);
+        Assert.Equal((1, 6L), Same(dataset, options with { Filter = ids, FilterRows = true }, slice, async: true).Sliced);
         Assert.Equal((1, 6L), Same(dataset, options with { Filter = ids, FilterRows = true, SeekRowGroups = false }, slice).Sliced);
         Assert.Equal((1, 6L), Same(dataset, options with { Filter = ids, FilterRows = false, SeekRowGroups = false }, slice).Sliced);
         Assert.Equal((0, 0L), Same(dataset, options with { Filter = Below("id", 6000), FilterRows = true, SeekRowGroups = false }, slice).Sliced);
-        // Rows chosen by the file row index, others filtered, no group ruled out: in slices of the groups chosen (41
-        // to 59: 4 slices), not as runs.
+        // Rows chosen by the file row index, others filtered: the groups holding none of them (0 to 40) left out, the
+        // stripe read as a run of the groups chosen (41 to 59), in slices (4); with no group ruled out by the row index
+        // too; not seeking them, in slices of the groups chosen too.
         ScalarExpr late = ScalarExpr.NewBinary(BinaryOp.And, k, AtLeast("_pos", 41_000));
         Read lateRead = Same(dataset, options with { Filter = late, FilterRows = true }, slice);
         Assert.Equal((1, 4L), lateRead.Sliced);
         Assert.True(lateRead.Largest <= slice, $"a batch of {lateRead.Largest} rows");
-        // Every group kept by the row index (none ruled out): in slices too, not as runs.
         Read kept4 = Same(dataset, options with { Filter = AtLeast("_pos", 41_000), FilterRows = true, KeepGroups = static (_, n) => [.. Enumerable.Repeat(true, n)] }, slice);
         Assert.Equal((1, 4L), kept4.Sliced);
         Assert.Equal(19_000, kept4.Rows.Count);
-        Assert.True(kept4.Largest <= slice, $"a batch of {kept4.Largest} rows"); // (slices from group 41 on)
-        // Rows chosen by the file row index: the slices up to the last one chosen.
+        Assert.Equal((1, 4L), Same(dataset, options with { Filter = late, FilterRows = true, SeekRowGroups = false }, slice).Sliced);
+        // Groups chosen apart (0 to 2, 41 to 59): runs, sliced run by run (1 + 4 slices); not seeking them, the slices
+        // from the first group chosen to the last (12); chosen from the first group on: the slices up to the last one.
         ScalarExpr positions = ScalarExpr.NewBinary(BinaryOp.Or, Below("_pos", 2500), AtLeast("_pos", 41_000));
-        Assert.Equal((1, 12L), Same(dataset, options with { Filter = positions, FilterRows = true }, slice).Sliced);
+        Assert.Equal((1, 5L), Same(dataset, options with { Filter = positions, FilterRows = true }, slice).Sliced);
+        Assert.Equal((1, 12L), Same(dataset, options with { Filter = positions, FilterRows = true, SeekRowGroups = false }, slice).Sliced);
         Assert.Equal((1, 6L), Same(dataset, options with { Filter = Below("_pos", 30_000), FilterRows = true }, slice).Sliced);
         // Too few rows chosen for two slices: whole.
         Assert.Equal((0, 0L), Same(dataset, options with { Filter = Below("_pos", 9000), FilterRows = true }, slice).Sliced);
@@ -173,10 +176,12 @@ public sealed class OrcSliceTests(ITestOutputHelper output)
         var wide = new Schema([new Field("id", Int64Type.Default, false), new Field("k", Int64Type.Default, true), new Field("s", StringViewType.Default, true),
             new Field("x", DoubleType.Default, true)], null);
         using OrcDataset selected = Open(new OrcDatasetOptions { Schema = wide }, (file, bytes));
+        // The groups holding them (0 to 3, 20 to 36, 59) as runs in slices: 1 + 4 + 1.
         Read kept = Same(selected, options, slice);
-        Assert.Equal((1, 12L), kept.Sliced);
+        Assert.Equal((1, 6L), kept.Sliced);
         Assert.Equal(3000 + 17_000 + 10 - 4, kept.Rows.Count);
-        Assert.Equal((1, 12L), Same(selected, options with { Filter = k, FilterRows = true }, slice).Sliced);
+        Assert.Equal((1, 6L), Same(selected, options with { Filter = k, FilterRows = true }, slice).Sliced);
+        Assert.Equal((1, 12L), Same(selected, options with { SeekRowGroups = false }, slice).Sliced);
     }
 
     /// <summary>The address of the first data buffer of a column of views.</summary>

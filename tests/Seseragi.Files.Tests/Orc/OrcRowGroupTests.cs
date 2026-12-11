@@ -254,6 +254,80 @@ public sealed class OrcRowGroupTests
         Assert.Equal(Range(5000, 5010), Read(bytes, Between(5500, 6200), filterRows: false, max: 10).Ids);
     }
 
+    /// <summary>
+    /// The ids a read of the rows selected delivers (each checked against its row number), the groups left out as holding
+    /// none of them, the stripes decoded as runs, the data bytes read and the stripes skipped, no group left.
+    /// </summary>
+    private static (List<long> Ids, long NotSelected, int Seeked, long BytesRead, int Skipped) Selected(byte[] bytes, RowRanges rows, bool seek = true, ScalarExpr? filter = null)
+    {
+        var source = new Counting(bytes);
+        using OrcFile file = OrcFile.Open(source);
+        long tail = source.Read;
+        using OrcReader reader = file.OpenReader(new OrcReadOptions
+        {
+            Columns = ["id", "s"], RowIndexColumn = "n", Rows = rows, SeekRowGroups = seek, Filter = filter, FilterRows = filter is not null,
+        });
+        List<long> ids = [];
+        foreach (RecordBatch batch in reader.ReadBatches())
+        {
+            using (batch)
+            {
+                var n = (Int64Array)batch.Column(batch.Schema.GetFieldIndex("n"));
+                var id = (Int64Array)batch.Column(batch.Schema.GetFieldIndex("id"));
+                var text = (StringArray)batch.Column(batch.Schema.GetFieldIndex("s"));
+                for (int r = 0; r < batch.Length; r++)
+                {
+                    long row = id.GetValue(r)!.Value;
+                    Assert.Equal(row, n.GetValue(r));
+                    Assert.Equal(row % 97 == 0 ? null : S(row), text.GetString(r));
+                    ids.Add(row);
+                }
+            }
+        }
+        return (ids, reader.GroupsNotSelected, reader.StripesSeeked, source.Read - tail, reader.StripesSkippedByGroups);
+    }
+
+    [Fact]
+    public void Groups_holding_no_row_selected_are_neither_read_nor_decoded()
+    {
+        byte[] bytes = File1.Value; // one stripe of 25 groups
+        (RowRanges Rows, int NotSelected)[] cases =
+        [
+            (RowRanges.Of([(5500, 100)]), 24),
+            (RowRanges.Of([(0, 10), (24_990, 10)]), 23), // the first and last groups: what lies between left out
+            (RowRanges.Of([(999, 2), (7000, 2500), (20_500, 1)]), 19), // across a group's end; whole groups; one row
+            (RowRanges.Of([(3000, 22_000)]), 3), // up to the stripe's end, the groups before it left out
+        ];
+        foreach (var (rows, notSelected) in cases)
+        {
+            var seeked = Selected(bytes, rows);
+            var decoded = Selected(bytes, rows, seek: false);
+            List<long> expected = [.. rows.SelectMany(static r => Range(r.Start, r.Start + r.Count))];
+            Assert.Equal(expected, seeked.Ids);
+            Assert.Equal(expected, decoded.Ids);
+            Assert.Equal((notSelected, 1), (seeked.NotSelected, seeked.Seeked));
+            Assert.Equal((0, 0), ((int)decoded.NotSelected, decoded.Seeked));
+            Assert.True(seeked.BytesRead < decoded.BytesRead, $"{rows}: {seeked.BytesRead} bytes read, {decoded.BytesRead} decoding every group");
+        }
+        // Rows in every group (a deletion vector's scattered rows), or from the start to a group's end: read as before.
+        foreach (RowRanges rows in (RowRanges[])[RowRanges.FromIndices([.. Range(0, Rows).Where(static r => r % 10 == 3)]).Complement(Rows), RowRanges.Of([(0, 4321)])])
+        {
+            var read = Selected(bytes, rows);
+            Assert.Equal([.. rows.SelectMany(static r => Range(r.Start, r.Start + r.Count))], read.Ids);
+            Assert.Equal((0L, 0), (read.NotSelected, read.Seeked));
+        }
+        // With a filter: the groups it leaves that hold rows selected (5000 to 6999 by the filter, 6000 to 8999 selected).
+        var both = Selected(bytes, RowRanges.Of([(6000, 3000)]), filter: Between(5500, 6200));
+        Assert.Equal(Range(6000, 6200), both.Ids);
+        Assert.Equal((22L, 1), (both.NotSelected, both.Seeked));
+        // The groups the filter leaves hold none selected (8000 to 8999): the stripe's data not read.
+        var neither = Selected(bytes, RowRanges.Of([(8000, 1000)]), filter: Between(5500, 6200));
+        var unfiltered = Selected(bytes, RowRanges.Of([(8000, 1000)]));
+        Assert.Empty(neither.Ids);
+        Assert.Equal(1, neither.Skipped);
+        Assert.True(neither.BytesRead < unfiltered.BytesRead, $"{neither.BytesRead} bytes read, {unfiltered.BytesRead} reading the group selected");
+    }
+
     /// <summary>ORC Java's reader leaves out the Bloom filters of ORC C++ versions it lists (and of C++ files without a version); others hash otherwise.</summary>
     [Theory]
     [InlineData(null, null, true)] // ORC Java

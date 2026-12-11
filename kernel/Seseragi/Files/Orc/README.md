@@ -48,7 +48,8 @@ writing).
   their bytes (nearby pieces coalesced into one read); positions in doubt decode the stripe front to back. With
   `FilterRows` the rows are filtered as they decode; `FiltersExactly` tells whether every conjunct was evaluated.
 * **Row numbers.** `RowIndexColumn` numbers rows in file order before any filter (a row keeps its number).
-* **Datasets** read a file's selected rows by number (stripes holding none not read), decode stripes of several files
+* **Datasets** read a file's selected rows by number (stripes holding none not read, row groups holding none left out as
+  the filter's are: the groups holding them decoded as runs from their positions), decode stripes of several files
   and slices of large stripes side by side, and read columns straight into a dataset's types: see
   [Datasets](Datasets/README.md).
 

@@ -241,6 +241,53 @@ public sealed class RowRanges : IReadOnlyList<(long Start, long Count)>, IEquata
         return starts.Count == 0 ? Empty : new([.. starts], [.. ends]);
     }
 
+    /// <summary>
+    /// The blocks of <paramref name="size"/> rows of <c>[<paramref name="start"/>, + <paramref name="count"/>)</c> (the
+    /// last one cut at <paramref name="count"/>) that hold a row of the set, as the rows they cover renumbered from
+    /// <paramref name="start"/>: the row groups a reader decodes for the rows selected. When every block holds one (rows
+    /// scattered across all of them) it costs a pass over the ranges in the window and nothing more.
+    /// </summary>
+    public RowRanges Blocks(long start, long count, long size)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(start);
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(size);
+        long end = start + count;
+        int first = Array.BinarySearch(_ends, start);
+        first = first < 0 ? ~first : first + 1;
+        // First whether a block holds none: one inside a gap between the ranges (or before the first, after the last), a
+        // gap shorter than a block never holding one (no division then: rows scattered over every block cost a compare).
+        long after = start;
+        bool gap = false;
+        for (int i = first; i < _starts.Length && _starts[i] < end && !gap; i++)
+        {
+            gap = BlockWithin(after, Math.Max(_starts[i], start));
+            after = Math.Min(_ends[i], end);
+        }
+        if (!gap && !BlockWithin(after, end)) return All(count);
+        List<long> starts = [], ends = [];
+        for (int i = first; i < _starts.Length && _starts[i] < end; i++)
+        {
+            long from = (Math.Max(_starts[i], start) - start) / size * size;
+            long to = Math.Min(((Math.Min(_ends[i], end) - start - 1) / size + 1) * size, count);
+            if (ends.Count > 0 && from <= ends[^1]) ends[^1] = Math.Max(ends[^1], to);
+            else
+            {
+                starts.Add(from);
+                ends.Add(to);
+            }
+        }
+        return starts.Count == 0 ? Empty : new([.. starts], [.. ends]);
+
+        // Whether a whole block (the last one cut at the window's end) lies within rows [from, to).
+        bool BlockWithin(long from, long to)
+        {
+            if (to - from < Math.Min(size, end - from)) return false;
+            long block = (from - start + size - 1) / size * size;
+            return block < count && Math.Min(block + size, count) <= to - start;
+        }
+    }
+
     /// <summary>The first <paramref name="rows"/> rows of the set (all of them when it holds fewer).</summary>
     public RowRanges Take(long rows)
     {

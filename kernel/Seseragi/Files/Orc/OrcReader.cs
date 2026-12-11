@@ -41,7 +41,7 @@ public sealed class OrcReader : IDisposable
     private readonly bool[]? _indexed; // by ORC column, those whose row indexes rule on a stripe's row groups (null: none do)
     private readonly bool[]? _bloomed; // by ORC column, those whose Bloom filters do (none when the file's are not taken)
     private readonly bool _blooms; // whether the file's Bloom filters are taken
-    private long _groupsPruned;
+    private long _groupsPruned, _groupsNotSelected;
     private int _stripesSkippedByGroups, _stripesSeeked, _stripesNotSeekable, _stripesReadAgain;
     private readonly int[] _neededColumns; // the ORC columns decoded (their streams read)
     private readonly RootColumn? _root;
@@ -165,6 +165,9 @@ public sealed class OrcReader : IDisposable
     /// <summary>The row groups the filter's row indexes and Bloom filters ruled out in the stripes read so far (for tests).</summary>
     internal long GroupsPruned => Interlocked.Read(ref _groupsPruned);
 
+    /// <summary>The row groups holding none of the rows <see cref="OrcReadOptions.Rows"/> selects, left out of the stripes read so far (for tests).</summary>
+    internal long GroupsNotSelected => Interlocked.Read(ref _groupsNotSelected);
+
     /// <summary>The stripes read so far whose every row group was ruled out: their data not read (for tests).</summary>
     internal int StripesSkippedByGroups => Volatile.Read(ref _stripesSkippedByGroups);
 
@@ -260,8 +263,9 @@ public sealed class OrcReader : IDisposable
         OrcStripeFooter footer = await _file.ReadStripeFooterAsync(index, useAsync, ct, gate, order).ConfigureAwait(false);
         if (!fromPositions) Interlocked.Increment(ref _stripesReadAgain);
         bool slicing = slices && fromPositions && Sliceable(index); // (a stripe read again whole never in slices)
-        var (groups, seek, asRuns) = _indexed is null ? (null, null, false)
-            : await KeptGroupsAsync(index, footer, fromPositions, slicing, useAsync, ct, gate, order).ConfigureAwait(false);
+        RowRanges? selectedGroups = fromPositions ? SelectedGroups(index) : null;
+        var (groups, seek, asRuns) = _indexed is null && selectedGroups is null ? (null, null, false)
+            : await KeptGroupsAsync(index, footer, selectedGroups, fromPositions, slicing, useAsync, ct, gate, order).ConfigureAwait(false);
         if (seek is not null)
         {
             (int, OrcStreamKind, long, long)[] pieces;
@@ -385,6 +389,22 @@ public sealed class OrcReader : IDisposable
     }
 
     /// <summary>
+    /// The row groups of stripe <paramref name="index"/> holding rows <see cref="OrcReadOptions.Rows"/> selects (whole
+    /// groups, the stripe's rows numbered from 0) when it leaves a whole group out, to be decoded as runs of those groups
+    /// from their positions (a dataset's selection of a file's rows, an Iceberg file's deletion vector); null when every
+    /// group holds a row selected, when they are the groups from the stripe's first on, or when groups are not read
+    /// from their positions.
+    /// </summary>
+    private RowRanges? SelectedGroups(int index)
+    {
+        long stride = _file.RowIndexStride, stripeRows = _file.StripeRows(index);
+        if (_options.Rows is not { } rows || !_options.SeekRowGroups || stride <= 0 || stripeRows <= stride) return null;
+        RowRanges selected = rows.Blocks(_starts[index], stripeRows, stride);
+        // Groups from the stripe's first on: decoded front to back up to the last row selected, as without this.
+        return selected.Count > 1 || selected.Count == 1 && selected[0].Start > 0 ? selected : null;
+    }
+
+    /// <summary>
     /// The rows of stripe <paramref name="index"/> in the row groups its row indexes and Bloom filters do not rule out
     /// (see <see cref="OrcStripePruning.KeptGroups"/>; null: every row), and, when groups are ruled out of a stripe of
     /// several (AsRuns: decoded as runs of the groups left), or it is to decode in slices
@@ -392,31 +412,46 @@ public sealed class OrcReader : IDisposable
     /// doubtful: see <see cref="OrcSeekIndex.Read"/>). Not read when they cannot tell more than the stripe's statistics
     /// did (a single group, no Bloom filter), or lie outside the stripe's index.
     /// </summary>
-    private async ValueTask<(RowRanges? Kept, OrcSeekIndex? Seek, bool AsRuns)> KeptGroupsAsync(int index, OrcStripeFooter footer, bool fromPositions, bool slicing,
-        bool useAsync, CancellationToken ct, RequestGate? gate, long order)
+    private async ValueTask<(RowRanges? Kept, OrcSeekIndex? Seek, bool AsRuns)> KeptGroupsAsync(int index, OrcStripeFooter footer, RowRanges? selectedGroups,
+        bool fromPositions, bool slicing, bool useAsync, CancellationToken ct, RequestGate? gate, long order)
     {
-        bool[] indexed = _indexed!, bloomed = _bloomed!, needed = _needed;
+        bool[]? indexed = _indexed, bloomed = _bloomed;
+        bool[] needed = _needed;
         OrcStripeInfo info = _file.Footer.Stripes[index];
         long stride = _file.RowIndexStride;
-        bool blooms = footer.Streams.Any(s => s.Kind == OrcStreamKind.BloomFilterUtf8 && s.Length > 0 && (uint)s.Column < (uint)bloomed.Length && bloomed[s.Column]);
+        bool blooms = bloomed is not null
+            && footer.Streams.Any(s => s.Kind == OrcStreamKind.BloomFilterUtf8 && s.Length > 0 && (uint)s.Column < (uint)bloomed.Length && bloomed[s.Column]);
         if ((long)info.Rows <= stride && !blooms) return (null, null, false);
         // Of several groups, the row indexes of the columns decoded come with the filter's (in the same reads).
         bool several = (long)info.Rows > stride;
-        if (OrcStripe.IndexPieces(index, info, footer, indexed.Length, c => indexed[c] || several && needed[c], c => bloomed[c]) is not { Length: > 0 } pieces)
+        if (OrcStripe.IndexPieces(index, info, footer, needed.Length, c => indexed?[c] == true || several && needed[c], c => bloomed?[c] == true) is not { Length: > 0 } pieces)
             return (null, null, false);
         using OrcStripe read = await _file.ReadPiecesAsync(index, footer, pieces, null, null, null, useAsync, ct, _options.FetchGap, gate, order).ConfigureAwait(false);
         int groups = Groups((long)info.Rows);
-        int ruledOut;
-        RowRanges? kept = _options.KeepGroups is { } keep ? Chosen(keep(index, groups), stride, (long)info.Rows, out ruledOut)
-            : _pruning!.KeptGroups(read, stride, _blooms, indexed.Length, out ruledOut);
+        int ruledOut = 0;
+        RowRanges? kept = _options.KeepGroups is { } keep && indexed is not null ? Chosen(keep(index, groups), stride, (long)info.Rows, out ruledOut)
+            : _pruning?.KeptGroups(read, stride, _blooms, needed.Length, out ruledOut);
         if (!fromPositions) return (kept, null, false); // read again whole: counted the first time
         if (ruledOut > 0) Interlocked.Add(ref _groupsPruned, ruledOut);
+        // The groups holding none of the rows selected are left out too.
+        if (selectedGroups is not null)
+        {
+            Interlocked.Add(ref _groupsNotSelected, groups - GroupCount(selectedGroups, stride));
+            kept = kept?.Intersect(selectedGroups) ?? selectedGroups;
+        }
         if (kept is { IsEmpty: true }) Interlocked.Increment(ref _stripesSkippedByGroups);
-        bool asRuns = ruledOut > 0 && kept is not null && _options.SeekRowGroups;
+        bool asRuns = (ruledOut > 0 || selectedGroups is not null) && kept is not null && _options.SeekRowGroups;
         if (!several || kept is { IsEmpty: true } || !asRuns && !slicing) return (kept, null, false);
         OrcSeekIndex? seek = OrcSeekIndex.Read(read, _neededColumns, groups, _file.OrcSchema.Types, _fullChunks, out _);
         if (seek is null && asRuns) Interlocked.Increment(ref _stripesNotSeekable);
         return (kept, seek, asRuns);
+
+        static int GroupCount(RowRanges groups, long stride)
+        {
+            int n = 0;
+            foreach (var (start, count) in groups) n += (int)((start + count - 1) / stride - start / stride + 1);
+            return n;
+        }
 
         // The rows of the groups keep keeps (tests), the others counted in ruledOut.
         static RowRanges Chosen(bool[] keep, long stride, long rows, out int ruledOut)
@@ -632,13 +667,15 @@ public sealed class OrcReader : IDisposable
 
     /// <summary>
     /// The slices <paramref name="stripe"/> decodes in, side by side (null: whole): a stripe read with its groups'
-    /// positions and not as runs (see <see cref="FetchStripeAsync"/>), the groups holding its rows selected (from the
-    /// first to the last) cut into runs of whole groups, as many as slices of <see cref="OrcReadOptions.SliceRows"/> at
-    /// most take, of rows as even as groups allow; the last cut at the last row selected.
+    /// positions (see <see cref="FetchStripeAsync"/>), the groups holding its rows selected (from the first to the last)
+    /// cut into runs of whole groups, as many as slices of <see cref="OrcReadOptions.SliceRows"/> at most take, of rows
+    /// as even as groups allow; the last cut at the last row selected. A stripe read as runs of groups (groups ruled
+    /// out, or holding no row selected) is sliced the same way run by run, of two slices or more in all.
     /// </summary>
     internal OrcRun[]? Slices(OrcStripe stripe)
     {
-        if (stripe.Seek is null || stripe.Runs is not null || _columns.Length == 0) return null;
+        if (stripe.Seek is null || _columns.Length == 0) return null;
+        if (stripe.Runs is { } runs) return RunSlices(runs);
         long stride = _file.RowIndexStride, stripeRows = _file.StripeRows(stripe.Index), per = SliceGroups;
         RowRanges? selected = Selected(stripe);
         var (from, to) = GroupsHolding(selected, stripeRows);
@@ -653,6 +690,24 @@ public sealed class OrcReader : IDisposable
             slices[i] = new OrcRun(g0, g0 * stride, Math.Min(g1 * stride, end), g1 < all ? g1 : -1);
         }
         return slices;
+    }
+
+    /// <summary>The slices of a stripe read as <paramref name="runs"/>: each run cut as <see cref="Slices"/> cuts a stripe's groups (null: fewer than two in all).</summary>
+    private OrcRun[]? RunSlices(OrcRun[] runs)
+    {
+        if (_options.SliceRows <= 0) return null;
+        long stride = _file.RowIndexStride, per = SliceGroups;
+        List<OrcRun> slices = [];
+        foreach (OrcRun run in runs)
+        {
+            int groups = (int)((run.End - 1) / stride) - run.Group + 1, k = (int)((groups + per - 1) / per);
+            for (int i = 0; i < k; i++)
+            {
+                int g0 = run.Group + (int)((long)i * groups / k), g1 = run.Group + (int)((long)(i + 1) * groups / k);
+                slices.Add(i == k - 1 ? new OrcRun(g0, g0 * stride, run.End, run.Next) : new OrcRun(g0, g0 * stride, g1 * stride, g1));
+            }
+        }
+        return slices.Count < 2 ? null : [.. slices];
     }
 
     /// <summary>
@@ -686,7 +741,7 @@ public sealed class OrcReader : IDisposable
                 long start = first + _options.RowIndexOffset + slices[i].Start;
                 for (int r = 0; r < numbers.Length; r++) numbers[r] = start + r;
             }
-            CheckRoot(decoding, [new OrcRun(0, 0, slices[^1].End, -1)]);
+            CheckRoot(decoding, stripe.Runs is null ? [new OrcRun(0, 0, slices[^1].End, -1)] : slices);
             // This thread works for the read while it decodes (as Decode's).
             using (WorkBudget.Holding holding = threads.Work.Hold())
             {

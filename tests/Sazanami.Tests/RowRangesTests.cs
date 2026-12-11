@@ -110,6 +110,29 @@ public class RowRangesTests
     }
 
     [Fact]
+    public void Blocks_AreTheBlocksOfTheWindowHoldingARow()
+    {
+        var random = new Random(11);
+        for (int n = 0; n < 5000; n++)
+        {
+            // Dense sets too (gaps shorter than a block), scattered rows in every block among them.
+            RowRanges a = random.Next(3) == 0 ? RowRanges.FromIndices([.. Enumerable.Range(0, Universe).Where(_ => random.Next(4) != 0).Select(static i => (long)i)]) : Random(random);
+            bool[] ma = Model(a);
+            int start = random.Next(Universe), count = random.Next(Universe - start + 1), size = random.Next(1, 40);
+            RowRanges blocks = a.Blocks(start, count, size);
+            AssertCanonical(blocks);
+            var expected = new bool[Universe];
+            for (int b = 0; b < count; b += size)
+            {
+                int length = Math.Min(size, count - b);
+                if (ma.AsSpan(start + b, length).Contains(true)) expected.AsSpan(b, length).Fill(true);
+            }
+            Assert.Equal(expected, Model(blocks));
+        }
+        Assert.Throws<ArgumentOutOfRangeException>(() => RowRanges.All(10).Blocks(0, 10, 0));
+    }
+
+    [Fact]
     public void FromBits_ReadsEveryBit_AtAnyOffset()
     {
         var random = new Random(3);
