@@ -327,6 +327,39 @@ public class DeltaTableOperationTests
         Assert.Equal(["Id", "N"], Latest(path).Schema.Fields.Select(f => f.Name));
     });
 
+    private sealed record Shouted(int ID, string? s);
+    private sealed record ShoutedNested(int ID, ShoutedInner t);
+    private sealed record ShoutedInner(int a, string? B);
+    private sealed record Twins(int Id, int ID);
+
+    [Fact]
+    public void Written_columns_and_fields_match_the_tables_in_any_case() => InDirectory("anycase", path =>
+    {
+        // As Spark (normalizeColumnNames): the data's names take the table's spelling, at any depth.
+        Write(path, [new Row(1, "a")]);
+        Write(path, [new Shouted(2, "b")]);
+        Assert.Equal(["Id", "S"], Latest(path).Schema.Fields.Select(f => f.Name));
+        Assert.Equal([new Row(1, "a"), new Row(2, "b")], Rows<Row>(path));
+
+        string nested = path + "_nested";
+        try
+        {
+            Write(nested, [new Nested(1, new Inner(10, "x"))]);
+            Write(nested, [new ShoutedNested(2, new ShoutedInner(20, "y"))]);
+            Assert.Equal([new Nested(1, new Inner(10, "x")), new Nested(2, new Inner(20, "y"))], Rows<Nested>(nested));
+            // With evolution too: a new column is added, the others keep the table's names.
+            using (DataFrame more = DataFrame.From<Wide>([new(3, "c", 7)]).Rename(["Id", "S"], ["ID", "s"]))
+                more.WriteDelta(path, mode: DeltaSaveMode.Append, canEvolve: true);
+            Assert.Equal(["Id", "S", "N"], Latest(path).Schema.Fields.Select(f => f.Name));
+            Assert.Equal("The data has the columns 'Id' and 'ID', which differ only in case: Delta matches column names without regard to case; rename one of them.",
+                Refusal(() => Write(path, [new Twins(4, 4)])));
+        }
+        finally
+        {
+            if (Directory.Exists(nested)) Directory.Delete(nested, true);
+        }
+    });
+
     // ---- REPLACE TABLE ----
 
     [Fact]
