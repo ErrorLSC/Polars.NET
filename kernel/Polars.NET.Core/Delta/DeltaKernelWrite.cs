@@ -891,29 +891,16 @@ internal static class DeltaKernelWrite
 
     /// <summary>
     /// The file size the table aims at: <c>delta.targetFileSize</c> as a byte count (delta-rs) or a size such as
-    /// <c>128mb</c> (Databricks; b, k, m, g, t with an optional b, 1024-based), else 128 MiB.
+    /// <c>128mb</c> (as Spark reads a size: 1024-based), else 128 MiB.
     /// </summary>
     /// <exception cref="DeltaException">The property is set to something that is not a positive size.</exception>
     internal static ulong TargetFileSize(IReadOnlyDictionary<string, string>? properties)
     {
         if (properties is null || !properties.TryGetValue("delta.targetFileSize", out string? text))
             return KernelWriteOptions.DefaultTargetFileSize;
-        string value = text.Trim().ToLowerInvariant();
-        int digits = 0;
-        while (digits < value.Length && char.IsAsciiDigit(value[digits])) digits++;
-        ulong unit = value[digits..].TrimStart() switch
-        {
-            "" or "b" => 1,
-            "k" or "kb" => 1UL << 10,
-            "m" or "mb" => 1UL << 20,
-            "g" or "gb" => 1UL << 30,
-            "t" or "tb" => 1UL << 40,
-            _ => 0,
-        };
-        if (digits == 0 || unit == 0 || !ulong.TryParse(value.AsSpan(0, digits), NumberStyles.None, CultureInfo.InvariantCulture, out ulong count)
-            || count == 0 || count > ulong.MaxValue / unit)
+        if (!ByteSizes.TryParseSpark(text, out long bytes) || bytes == 0)
             throw new DeltaException($"The table property delta.targetFileSize is '{text}', which is not a size (such as 134217728 or 128mb).");
-        return count * unit;
+        return (ulong)bytes;
     }
 
     /// <summary>The file name ending Spark gives a codec.</summary>

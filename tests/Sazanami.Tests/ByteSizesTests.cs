@@ -39,6 +39,31 @@ public class ByteSizesTests
     public void OtherText_IsRefused(string text) => Assert.False(ByteSizes.TryParse(text, out _));
 
     [Theory]
+    [InlineData("134217728", 134217728L)]
+    [InlineData("128mb", 128L << 20)]
+    [InlineData(" 64 MB ", 64L << 20)]
+    [InlineData("1g", 1L << 30)]
+    [InlineData("3KB", 3L << 10)]
+    [InlineData("2t", 2L << 40)]
+    [InlineData("1pb", 1L << 50)]
+    [InlineData("0", 0L)]
+    public void SparkSizes_AreRead_In1024s(string text, long bytes)
+    {
+        Assert.True(ByteSizes.TryParseSpark(text, out long read));
+        Assert.Equal(bytes, read);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("mb")]
+    [InlineData("-5")]
+    [InlineData("1.5g")]
+    [InlineData("12 parsecs")]
+    [InlineData("1MiB")]
+    [InlineData("8193pb")]
+    public void OtherSparkText_IsRefused(string text) => Assert.False(ByteSizes.TryParseSpark(text, out _));
+
+    [Theory]
     [InlineData("25%", 250L)]
     [InlineData(" 12.5 % ", 125L)]
     [InlineData("100%", 1000L)]

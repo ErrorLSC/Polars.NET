@@ -1,4 +1,5 @@
 using System.Globalization;
+using Kaminari.Sazanami.Network;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
@@ -11,11 +12,7 @@ internal sealed record RetryPolicy(int Retries, TimeSpan MinWait, TimeSpan MaxWa
         TimeSpan.FromMilliseconds(Int(properties, "commit.retry.max-wait-ms", 60_000)));
 
     /// <summary>The wait before attempt <paramref name="attempt"/> + 1: doubling from the least, at most the most, with jitter.</summary>
-    public TimeSpan Wait(int attempt)
-    {
-        double ms = Math.Min(MaxWait.TotalMilliseconds, MinWait.TotalMilliseconds * Math.Pow(2, attempt - 1));
-        return TimeSpan.FromMilliseconds(ms * (0.5 + Random.Shared.NextDouble() / 2));
-    }
+    public TimeSpan Wait(int attempt) => Backoff.Doubling(attempt, MinWait, MaxWait);
 
     private static int Int(IReadOnlyDictionary<string, string> p, string key, int fallback) =>
         p.TryGetValue(key, out string? v) && int.TryParse(v, NumberStyles.None, CultureInfo.InvariantCulture, out int n) ? n : fallback;

@@ -40,6 +40,36 @@ internal static class ByteSizes
     }
 
     /// <summary>
+    /// Reads a size as Spark reads one in a setting (<c>JavaUtils.byteStringAsBytes</c>): a whole number and a unit,
+    /// case-insensitive, spaces around and between ignored: none or <c>b</c> for bytes; <c>k</c>/<c>kb</c>, <c>m</c>/<c>mb</c>,
+    /// <c>g</c>/<c>gb</c>, <c>t</c>/<c>tb</c>, <c>p</c>/<c>pb</c> all in powers of 1024 (Spark's <c>128mb</c> is
+    /// 128 MiB). False for anything else, a fraction (Spark refuses one) or a size beyond <see cref="long.MaxValue"/>.
+    /// </summary>
+    public static bool TryParseSpark(ReadOnlySpan<char> text, out long bytes)
+    {
+        bytes = 0;
+        text = text.Trim();
+        int digits = 0;
+        while (digits < text.Length && char.IsAsciiDigit(text[digits])) digits++;
+        int shift = text[digits..].TrimStart().ToString().ToLowerInvariant() switch
+        {
+            "" or "b" => 0,
+            "k" or "kb" => 10,
+            "m" or "mb" => 20,
+            "g" or "gb" => 30,
+            "t" or "tb" => 40,
+            "p" or "pb" => 50,
+            _ => -1,
+        };
+        if (digits == 0 || shift < 0
+            || !long.TryParse(text[..digits], NumberStyles.None, CultureInfo.InvariantCulture, out long count)
+            || count > long.MaxValue >> shift)
+            return false;
+        bytes = count << shift;
+        return true;
+    }
+
+    /// <summary>
     /// Reads a size as <see cref="TryParse"/> does, or a share of <paramref name="whole"/> bytes: a number above 0 and at
     /// most 100 followed by <c>%</c> (<c>25%</c>, <c>12.5 %</c>), at least one byte.
     /// </summary>

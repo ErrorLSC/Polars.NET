@@ -7,13 +7,15 @@ using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Network;
 
 namespace Polars.NET.Core.Delta;
 
 /// <summary>
 /// Runs a whole operation again when its commit conflicts with another writer's: each attempt reads the table anew
 /// and plans from it (its files of a failed attempt were already deleted). Up to <c>POLARS_DELTA_MAX_RETRIES</c>
-/// attempts (5 by default), with exponential backoff and jitter, as the native implementation did.
+/// attempts (5 by default), waiting a random 50-100 ms before the first retry, twice that before each next one (at most
+/// 3.2-6.4 s).
 /// </summary>
 internal static class ConflictRetry
 {
@@ -36,8 +38,8 @@ internal static class ConflictRetry
             }
             catch (Exception e) when (i < max && IsConflict(e))
             {
-                int wait = 50 << Math.Min(i - 1, 6);
-                await DualMode.Delay(TimeSpan.FromMilliseconds(wait + Random.Shared.Next(wait)), async, cancellationToken).ConfigureAwait(false);
+                TimeSpan wait = Backoff.Doubling(i, TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(6400));
+                await DualMode.Delay(wait, async, cancellationToken).ConfigureAwait(false);
             }
         }
     }

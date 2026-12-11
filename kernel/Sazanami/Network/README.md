@@ -12,6 +12,7 @@ Look here before writing a retry loop, a backoff or a request limiter of your ow
 | A request sent with retries, its answer read by your own code (a body streamed) | `HttpSender.Send<T>` / `SendAsync<T>` with a `read` function |
 | How failed requests are retried | `RetrySettings` (`Default`) |
 | The waits of one request's retries, outside `HttpSender` | `Backoff` (`CanRetry`, `Wait` / `WaitAsync`) |
+| The wait before a whole operation is tried again (a commit that lost to another writer) | `Backoff.Doubling` |
 | An answer's body read whole into native memory | `HttpSender.ReadBody` / `ReadBodyAsync` |
 | A failure the answer decided, never to be retried | `HttpAnswerException` (or `FileNotFoundException`) |
 | At most a number of requests at once, let in by order | `RequestGate` (`Enter` / `EnterAsync` → `Lease`) |

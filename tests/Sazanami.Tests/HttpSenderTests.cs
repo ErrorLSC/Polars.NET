@@ -189,4 +189,20 @@ public sealed class HttpSenderTests
         });
         Assert.Equal(1, outer); // the inner flow counts its own
     }
+
+    [Theory]
+    [InlineData(1, 50, 100)]
+    [InlineData(2, 100, 200)]
+    [InlineData(4, 400, 800)]
+    [InlineData(7, 3200, 6400)]
+    [InlineData(8, 3200, 6400)]   // at most the most
+    [InlineData(200, 3200, 6400)] // no overflow however many attempts
+    public void Doubling_TakesHalfToAllOfTheDoubledWait(int attempt, double low, double high)
+    {
+        for (int i = 0; i < 200; i++)
+        {
+            double ms = Backoff.Doubling(attempt, TimeSpan.FromMilliseconds(100), TimeSpan.FromMilliseconds(6400)).TotalMilliseconds;
+            Assert.InRange(ms, low, high);
+        }
+    }
 }

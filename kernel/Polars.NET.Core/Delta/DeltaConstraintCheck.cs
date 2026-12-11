@@ -5,6 +5,8 @@ using Kaminari.Samidare;
 using Kaminari.Samidare.IR;
 using Kaminari.Samidare.Sql;
 using Kaminari.Sazanami.Arrow.Builders;
+using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Variants;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Exceptions;
@@ -118,9 +120,7 @@ internal static class DeltaConstraintCheck
                 throw ManagedErrorRelay.Capture(new DeltaConstraintViolationException(constraint.Name, constraint.Expression, values));
             }
         }
-        var passes = new BooleanArray.Builder();
-        passes.AppendRange(Enumerable.Repeat(true, violated.Length));
-        return passes.Build(PooledArrowAllocator.Instance);
+        return ConstantArrays.Of(new ArrowScalar(BooleanType.Default, true), violated.Length);
     }
 
     /// <summary>The columns an expression reads, a struct's field by its path (<c>st.x</c>).</summary>
@@ -196,8 +196,8 @@ internal static class DeltaConstraintCheck
             Int16Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
             Int32Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
             Int64Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
-            DoubleArray a => JavaText(a.GetValue(i)!.Value),
-            FloatArray a => JavaText(a.GetValue(i)!.Value),
+            DoubleArray a => JavaNumbers.Double(a.GetValue(i)!.Value),
+            FloatArray a => JavaNumbers.Float(a.GetValue(i)!.Value),
             Decimal128Array a => a.GetValue(i)!.Value.ToString("F" + ((Decimal128Type)a.Data.DataType).Scale, CultureInfo.InvariantCulture),
             Date32Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
             TimestampArray a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
@@ -207,64 +207,5 @@ internal static class DeltaConstraintCheck
                 .Select(e => SparkText(m.Keys, e) + " -> " + SparkText(m.Values, e))) + "}",
             _ => array.Data.DataType.Name,
         };
-    }
-
-    /// <summary>A floating value as Java's Double.toString / Float.toString write it: the shortest digits that read back,
-    /// plain from 10^-3 to 10^7 (<c>1.5</c>, <c>100.0</c>), else as <c>d.dddE±n</c> (<c>1.0E10</c>, <c>1.234E-5</c>).</summary>
-    internal static string JavaText(double value) => JavaText(value, value.ToString("R", CultureInfo.InvariantCulture));
-
-    /// <inheritdoc cref="JavaText(double)"/>
-    internal static string JavaText(float value) => JavaText(value, value.ToString("R", CultureInfo.InvariantCulture));
-
-    private static string JavaText(double value, string shortest)
-    {
-        if (double.IsNaN(value)) return "NaN";
-        if (double.IsInfinity(value)) return value > 0 ? "Infinity" : "-Infinity";
-        string sign = value < 0 || (value == 0 && double.IsNegative(value)) ? "-" : "";
-        string text = shortest.TrimStart('-');
-        double magnitude = Math.Abs(value);
-        if (magnitude == 0) return sign + "0.0";
-        // The digits and the exponent of the first one.
-        string digits;
-        int exponent;
-        int e = text.IndexOfAny(['E', 'e']);
-        if (e >= 0)
-        {
-            string mantissa = text[..e];
-            exponent = int.Parse(text[(e + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
-            int point = mantissa.IndexOf('.');
-            digits = mantissa.Replace(".", "");
-            exponent += (point < 0 ? mantissa.Length : point) - 1;
-            int zeros = digits.Length - digits.TrimStart('0').Length;
-            digits = digits.TrimStart('0');
-            exponent -= zeros;
-        }
-        else
-        {
-            int point = text.IndexOf('.');
-            string all = text.Replace(".", "");
-            int zeros = all.Length - all.TrimStart('0').Length;
-            exponent = (point < 0 ? text.Length : point) - 1 - zeros;
-            digits = all.TrimStart('0');
-        }
-        digits = digits.TrimEnd('0');
-        if (digits.Length == 0) digits = "0";
-        if (magnitude >= 1e-3 && magnitude < 1e7)
-        {
-            // Plain: the integral digits (at least one), a point, the fraction (at least one digit).
-            string integral, fraction;
-            if (exponent >= 0)
-            {
-                integral = digits.Length > exponent + 1 ? digits[..(exponent + 1)] : digits.PadRight(exponent + 1, '0');
-                fraction = digits.Length > exponent + 1 ? digits[(exponent + 1)..] : "0";
-            }
-            else
-            {
-                integral = "0";
-                fraction = new string('0', -exponent - 1) + digits;
-            }
-            return sign + integral + "." + fraction;
-        }
-        return sign + digits[0] + "." + (digits.Length > 1 ? digits[1..] : "0") + "E" + exponent.ToString(CultureInfo.InvariantCulture);
     }
 }

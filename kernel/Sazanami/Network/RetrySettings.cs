@@ -52,4 +52,15 @@ internal sealed class Backoff(RetrySettings settings)
     /// <summary>Waits before the next retry: on a timer, or (<paramref name="async"/> false) blocking the thread.</summary>
     public ValueTask WaitAsync(TimeSpan? retryAfter, bool async, CancellationToken cancellationToken) =>
         DualMode.Delay(Next(retryAfter), async, cancellationToken);
+
+    /// <summary>
+    /// The wait before retry <paramref name="attempt"/> (from 1) of a whole operation tried again (a commit that lost
+    /// to another writer): <paramref name="least"/> doubled each attempt, at most <paramref name="most"/>, of which a
+    /// random half to all is taken, so that writers that collided do not collide again.
+    /// </summary>
+    public static TimeSpan Doubling(int attempt, TimeSpan least, TimeSpan most)
+    {
+        double ms = Math.Min(most.TotalMilliseconds, least.TotalMilliseconds * Math.Pow(2, Math.Min(attempt - 1, 62)));
+        return TimeSpan.FromMilliseconds(ms * (0.5 + Random.Shared.NextDouble() / 2));
+    }
 }

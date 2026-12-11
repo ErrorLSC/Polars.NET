@@ -4,6 +4,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Sazanami.Variants;
+using Kaminari.Sazanami.Data.Mapping;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Wrappers;
@@ -76,19 +77,12 @@ internal static class VariantColumns
                     continue;
                 }
                 text.ResetWrittenCount();
-                VariantJson.Write(Bytes(metadata, i), Bytes(value, i), text);
+                VariantJson.Write(BinaryValues.Of(metadata, i), BinaryValues.Of(value, i), text);
                 builder.Append(text.WrittenSpan);
             }
             return builder.Build(PooledArrowAllocator.Instance);
         }
 
-        static ReadOnlySpan<byte> Bytes(IArrowArray binaries, int index) => binaries switch
-        {
-            BinaryViewArray view => view.GetBytes(index),
-            LargeBinaryArray large => large.GetBytes(index),
-            BinaryArray plain => plain.GetBytes(index),
-            _ => throw new PolarsException($"A variant's binaries came back from the engine as {binaries.Data.DataType.Name}."),
-        };
 
         // A struct's children are slices of the struct's rows: converted one by one, the struct rebuilt around them.
         static StructArray Struct(StructArray structs, DeltaStructType type)

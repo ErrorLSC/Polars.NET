@@ -207,26 +207,4 @@ public class DeltaConstraintTests
         Write(path, [new Plain(2, 0)]);
         Assert.Equal([1, 2], Ids(path));
     });
-
-    [Theory]
-    [InlineData(1.5, "1.5")]
-    [InlineData(100.0, "100.0")]
-    [InlineData(0.001, "0.001")]
-    [InlineData(9999999.5, "9999999.5")]
-    [InlineData(1e7, "1.0E7")]
-    [InlineData(12345678.9, "1.23456789E7")]
-    [InlineData(1e10, "1.0E10")]
-    [InlineData(0.0001234, "1.234E-4")]
-    [InlineData(-2.5e-10, "-2.5E-10")]
-    [InlineData(1.7976931348623157e308, "1.7976931348623157E308")]
-    [InlineData(0.0, "0.0")]
-    [InlineData(-0.0, "-0.0")]
-    [InlineData(double.NaN, "NaN")]
-    [InlineData(double.NegativeInfinity, "-Infinity")]
-    public void Floating_values_are_written_as_Java_writes_them(double value, string text) =>
-        Assert.Equal(text, DeltaConstraintCheck.JavaText(value));
-
-    [Fact]
-    public void Float_values_take_their_own_shortest_digits() =>
-        Assert.Equal(["0.1", "3.4028235E38", "1.0E-5"], [.. new[] { 0.1f, float.MaxValue, 1e-5f }.Select(DeltaConstraintCheck.JavaText)]);
 }
