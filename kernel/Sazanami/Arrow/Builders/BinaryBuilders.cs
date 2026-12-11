@@ -456,6 +456,9 @@ internal sealed unsafe class NativeBinaryViewBuilder(IArrowType type) : NativeCo
     /// </summary>
     public bool WritesPastCaches { get; set; }
 
+    // The staging blocks are written before they are read: not zeroed per call (20 KB, which a reader appending a few
+    // rows at a time paid per append: measured 46 % of a 16-thread read of rows selected one run in three).
+    [System.Runtime.CompilerServices.SkipLocalsInit]
     private void AppendValuesStaged(ReadOnlySpan<byte> source, ReadOnlySpan<int> starts, ReadOnlySpan<int> lengths, Kernels.SlotMask mask, Int128* views, int rows)
     {
         const int ViewBlock = 256, DataBlock = 16 * 1024;

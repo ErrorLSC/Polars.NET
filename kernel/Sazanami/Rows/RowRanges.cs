@@ -221,24 +221,30 @@ public sealed class RowRanges : IReadOnlyList<(long Start, long Count)>, IEquata
         return starts.Count == 0 ? Empty : new([.. starts], [.. ends]);
     }
 
-    /// <summary>The rows within <c>[<paramref name="start"/>, + <paramref name="count"/>)</c>, renumbered from 0.</summary>
+    /// <summary>
+    /// The rows within <c>[<paramref name="start"/>, + <paramref name="count"/>)</c>, renumbered from 0: the ranges of
+    /// the window found by two binary searches and copied once, at their size.
+    /// </summary>
     public RowRanges Slice(long start, long count)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(start);
         ArgumentOutOfRangeException.ThrowIfNegative(count);
         long end = start + count;
-        List<long> starts = [], ends = [];
-        int i = Array.BinarySearch(_ends, start);
-        for (i = i < 0 ? ~i : i + 1; i < Count && _starts[i] < end; i++)
+        int first = Array.BinarySearch(_ends, start);
+        first = first < 0 ? ~first : first + 1;
+        int last = Array.BinarySearch(_starts, end);
+        last = last < 0 ? ~last : last;
+        int n = last - first;
+        if (n <= 0 || count == 0) return Empty;
+        long[] starts = _starts.AsSpan(first, n).ToArray(), ends = _ends.AsSpan(first, n).ToArray();
+        starts[0] = Math.Max(starts[0], start);
+        ends[^1] = Math.Min(ends[^1], end);
+        for (int i = 0; i < n; i++)
         {
-            long s = Math.Max(_starts[i], start), e = Math.Min(_ends[i], end);
-            if (s < e)
-            {
-                starts.Add(s - start);
-                ends.Add(e - start);
-            }
+            starts[i] -= start;
+            ends[i] -= start;
         }
-        return starts.Count == 0 ? Empty : new([.. starts], [.. ends]);
+        return new(starts, ends);
     }
 
     /// <summary>
