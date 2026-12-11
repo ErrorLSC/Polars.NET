@@ -58,11 +58,15 @@ public static class DropFeature
     private const string UnsetOperation = "UNSET TBLPROPERTIES";
     private const string UnbackfillOperation = "ROW TRACKING UNBACKFILL";
 
-    /// <summary>Features Spark cannot drop.</summary>
-    private static readonly FrozenSet<string> NonRemovable = ((string[])
+    /// <summary>
+    /// The features Spark can drop (its <c>RemovableFeature</c>s this kernel knows); every other one is refused, as Spark
+    /// refuses it. (catalogManaged is removable in Spark, whose drop of it always fails: refused here.)
+    /// </summary>
+    private static readonly FrozenSet<string> Removable = ((string[])
     [
-        TableFeatures.AppendOnly, TableFeatures.Invariants, TableFeatures.ChangeDataFeed, TableFeatures.GeneratedColumns,
-        TableFeatures.IdentityColumns, TableFeatures.TimestampNtz, Clustering.Feature,
+        TableFeatures.DeletionVectors, TableFeatures.TypeWidening, TableFeatures.TypeWideningPreview, TableFeatures.ColumnMapping,
+        TableFeatures.V2Checkpoint, TableFeatures.VacuumProtocolCheck, TableFeatures.InCommitTimestamp, RowTracking.Feature,
+        TableFeatures.DomainMetadata, TableFeatures.CheckConstraints, TableFeatures.CheckpointProtection,
     ]).ToFrozenSet(StringComparer.Ordinal);
 
     /// <summary>
@@ -390,7 +394,7 @@ public static class DropFeature
         }
         string feature = inProtocol;
 
-        if (NonRemovable.Contains(feature))
+        if (!Removable.Contains(feature))
             throw new DeltaException($"Cannot drop {feature} because dropping this feature is not supported.");
         if (truncateHistory && !TableFeatures.IsReaderWriterFeature(feature) && feature != TableFeatures.CheckpointProtection)
             throw new DeltaException($"Cannot drop {feature} with TRUNCATE HISTORY: the particular feature does not require history truncation.");
@@ -406,7 +410,10 @@ public static class DropFeature
 
         return feature switch
         {
-            TableFeatures.CheckConstraints when table.Metadata.Configuration.Keys.Any(k => k.StartsWith("delta.constraints.", StringComparison.OrdinalIgnoreCase)) => throw new DeltaException("Cannot drop the CHECK constraints table feature: the table has check constraints; drop them first."),
+            TableFeatures.CheckConstraints when table.Metadata.Configuration.Keys
+                    .Where(k => k.StartsWith(Constraints.ConfigurationPrefix, StringComparison.OrdinalIgnoreCase)).ToArray() is { Length: > 0 } keys
+                => throw new DeltaException(
+                    $"Cannot drop the CHECK constraints table feature: the table has check constraints ({string.Join(", ", keys.Select(k => k[Constraints.ConfigurationPrefix.Length..]))}); drop them first."),
             TableFeatures.DomainMetadata when table.DomainMetadata.Values.Any(d => !d.Removed) => throw new DeltaException(
                                 $"Cannot drop domainMetadata: the table has domains ({string.Join(", ", table.DomainMetadata.Values.Where(d => !d.Removed).Select(d => d.Domain))})."),
             TableFeatures.ColumnMapping when InvalidNames(table.Schema).FirstOrDefault() is string name => throw new DeltaException(

@@ -241,7 +241,7 @@ public static partial class AlterTable
                 recorded = new StructField { Name = shown, Type = TypeAt(schema, steps), Nullable = true };
                 break;
         }
-        return CommitChange(fileSystem, table, changed, recorded, shown, position: null, now);
+        return await CommitChangeAsync(fileSystem, table, changed, recorded, shown, position: null, now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -268,7 +268,7 @@ public static partial class AlterTable
             throw new DeltaException($"Can't add a comment to {shown}. Adding a comment to a map key/value or array element is not supported.");
         StructField field = FieldAt(schema, steps);
         StructField commented = Copy(field, metadata: new Dictionary<string, string>(field.Metadata) { [CommentKey] = comment });
-        return CommitChange(fileSystem, table, WithField(schema, steps, commented), commented, shown, position: null, now);
+        return await CommitChangeAsync(fileSystem, table, WithField(schema, steps, commented), commented, shown, position: null, now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -315,19 +315,20 @@ public static partial class AlterTable
             fields.Insert(anchor is null ? 0 : fields.IndexOf(anchor) + 1, field);
             return new StructType(fields);
         });
-        return CommitChange(fileSystem, table, changed, field, shown, anchor is null ? "FIRST" : $"AFTER {anchor.Name}", now);
+        return await CommitChangeAsync(fileSystem, table, changed, field, shown, anchor is null ? "FIRST" : $"AFTER {anchor.Name}", now, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Spark's <c>CHANGE COLUMN</c> commit: the field as changed (named by its path), the position when moved.</summary>
-    private static long CommitChange(
-        IWritableFileSystem fileSystem, Snapshot table, StructType schema, StructField recorded, string shown, string? position, DateTimeOffset? now)
+    private static ValueTask<long> CommitChangeAsync(
+        IWritableFileSystem fileSystem, Snapshot table, StructType schema, StructField recorded, string shown, string? position, DateTimeOffset? now,
+        bool async, CancellationToken cancellationToken)
     {
         Transaction transaction = Transaction.Start(fileSystem, table, ChangeColumnOperation)
             .WithParameter("column", StructType.FieldJson(recorded, shown, typeName: true));
         if (position is not null) transaction.WithParameter("position", position);
         return transaction
             .SetMetadata(WithSchema(table.Metadata, schema, table.PartitionColumns, table.Metadata.Configuration))
-            .Commit(now);
+            .CommitAsync(now, async, cancellationToken);
     }
 
     /// <summary>The schema with the field the path ends in replaced.</summary>

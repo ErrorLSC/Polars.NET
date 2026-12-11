@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 
@@ -72,12 +73,13 @@ public static class TableFeatures
     public static ColumnMappingMode ColumnMappingModeOf(IReadOnlyDictionary<string, string> configuration)
     {
         if (!configuration.TryGetValue(ColumnMappingModeKey, out string? mode)) return ColumnMappingMode.None;
-        return mode switch
+        // In any case, as Spark reads the mode.
+        return mode.ToLowerInvariant() switch
         {
             "none" => ColumnMappingMode.None,
             "name" => ColumnMappingMode.Name,
             "id" => ColumnMappingMode.Id,
-            _ => throw new DeltaProtocolException($"Unknown column mapping mode '{mode}'."),
+            _ => throw new DeltaProtocolException($"Unknown column mapping mode '{mode}' in {ColumnMappingModeKey}: it takes none, name or id."),
         };
     }
 
@@ -85,8 +87,8 @@ public static class TableFeatures
     public const int MaxReaderVersion = 3;
 
     /// <summary>The reader table features this kernel implements.</summary>
-    public static IReadOnlySet<string> SupportedReaderFeatures { get; } = new HashSet<string>(StringComparer.Ordinal)
-    {
+    public static IReadOnlySet<string> SupportedReaderFeatures { get; } = ((string[])
+    [
         DeletionVectors,
         TimestampNtz,
         VacuumProtocolCheck,
@@ -101,7 +103,7 @@ public static class TableFeatures
         VariantTypePreview,
         // Read through the managing catalog only: Snapshot.Load refuses the table when its storage brings no catalog.
         CatalogManaged,
-    };
+    ]).ToFrozenSet(StringComparer.Ordinal);
 
     /// <summary>Throws when reading the table needs something this kernel does not implement.</summary>
     /// <exception cref="DeltaProtocolException">The reader version or a reader feature is not supported.</exception>
@@ -133,8 +135,8 @@ public static class TableFeatures
     /// The writer features this kernel can honour. Some only while the table does not use what they govern:
     /// <see cref="EnsureWritable"/> checks that.
     /// </summary>
-    public static IReadOnlySet<string> SupportedWriterFeatures { get; } = new HashSet<string>(StringComparer.Ordinal)
-    {
+    public static IReadOnlySet<string> SupportedWriterFeatures { get; } = ((string[])
+    [
         AppendOnly, Invariants, CheckConstraints, ChangeDataFeed, GeneratedColumns, AllowColumnDefaults, ColumnMapping, IdentityColumns,
         DeletionVectors, TimestampNtz, DomainMetadata, VacuumProtocolCheck, V2Checkpoint, InCommitTimestamp,
         TypeWidening, TypeWideningPreview, RowTracking.Feature, Clustering.Feature, CheckpointProtection,
@@ -142,7 +144,7 @@ public static class TableFeatures
         CatalogManaged,
         // IcebergCompat: versions 2 and 3 written by their rules, version 1 only while it is off (IcebergCompat.Check).
         IcebergCompat.V1Feature, IcebergCompat.V2Feature, IcebergCompat.V3Feature,
-    };
+    ]).ToFrozenSet(StringComparer.Ordinal);
 
     /// <summary>The writer features a protocol puts in force: listed for version 7, implied by the older versions.</summary>
     public static IEnumerable<string> WriterFeaturesOf(ProtocolAction protocol)
@@ -187,12 +189,12 @@ public static class TableFeatures
         IcebergCompat.EnsureWritable(protocol, metadata);
     }
 
-    /// <summary>The features that are reader and writer features; every other known feature is a writer feature only.</summary>
-    private static readonly HashSet<string> ReaderWriterFeatures = new(StringComparer.Ordinal)
-    {
+    /// <summary>The features that are reader and writer features (as Spark declares them); every other known feature is a writer feature only.</summary>
+    private static readonly FrozenSet<string> ReaderWriterFeatures = ((string[])
+    [
         DeletionVectors, TimestampNtz, ColumnMapping, VacuumProtocolCheck, V2Checkpoint, TypeWidening, TypeWideningPreview,
-        CatalogManaged,
-    };
+        VariantType, VariantTypePreview, CatalogManaged,
+    ]).ToFrozenSet(StringComparer.Ordinal);
 
     /// <summary>Whether a feature is a reader (and writer) feature, not a writer feature only.</summary>
     public static bool IsReaderWriterFeature(string feature) => ReaderWriterFeatures.Contains(feature);
@@ -282,7 +284,7 @@ public static class TableFeatures
         bool legacyReader = reader.All(f => f == ColumnMapping);
         int readerVersion = reader.Count == 0 ? 1 : legacyReader ? 2 : 3;
         // A legacy writer version that implies exactly these features (and, with column mapping, writer 5 or 6).
-        for (int version = 2; version <= 6 && legacyReader; version++)
+        for (int version = 1; version <= 6 && legacyReader; version++) // version 1: no writer feature left, as Spark normalizes it
         {
             var implied = WriterFeaturesOf(new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = version }).ToHashSet(StringComparer.Ordinal);
             if (implied.SetEquals(writer))

@@ -174,8 +174,10 @@ public static class IcebergCompat
         if (enabled.Length == 0)
         {
             if (iceberg)
-                throw new DeltaException(
-                    $"UniForm Iceberg ({EnabledFormatsKey} = iceberg) needs an IcebergCompat version: set {EnableV2Key} or {EnableV3Key} to true as well.");
+                throw new DeltaException(before is null
+                    ? $"UniForm Iceberg ({EnabledFormatsKey} = iceberg) needs an IcebergCompat version: set {EnableV2Key} or {EnableV3Key} to true as well."
+                    : $"UniForm Iceberg ({EnabledFormatsKey} = iceberg) needs an IcebergCompat version, and this change turns IcebergCompatV{before} off: " +
+                      $"set {(before == 2 ? EnableV2Key : EnableV1Key)} to false (which takes iceberg out of {EnabledFormatsKey}), or remove iceberg from {EnabledFormatsKey} in the same change.");
             return;
         }
 

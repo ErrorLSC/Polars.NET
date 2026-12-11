@@ -228,7 +228,7 @@ public class DropFeatureTests
     [Fact]
     public void Refusals_FollowSpark_AndChangeNothing()
     {
-        MemoryFileSystem fs = Table(P(1, 7, null, ["appendOnly", "invariants", "changeDataFeed", "domainMetadata", "clustering", "checkpointProtection"]));
+        MemoryFileSystem fs = Table(P(1, 7, null, ["appendOnly", "invariants", "changeDataFeed", "domainMetadata", "clustering", "checkpointProtection", "allowColumnDefaults"]));
         string Refused(string feature) => Assert.Throws<DeltaException>(() => Drop(fs, feature)).Message;
 
         Assert.Contains("not currently present", Refused("deletionVectors"));
@@ -236,6 +236,7 @@ public class DropFeatureTests
         Assert.Contains("not supported", Refused("changeDataFeed"));
         Assert.Contains("not supported", Refused("appendOnly"));
         Assert.Contains("not supported", Refused("clustering"));
+        Assert.Contains("not supported", Refused("allowColumnDefaults")); // not one of Spark's removable features
         Assert.Contains("depend on", Refused("domainMetadata"));        // clustering keeps its columns in a domain
         Assert.Contains("TRUNCATE HISTORY", Refused("checkpointProtection"));
         Assert.Equal(2, Snapshot.Load(fs).Version);
@@ -247,7 +248,7 @@ public class DropFeatureTests
             P(1, 7, null, ["appendOnly", "invariants", "checkConstraints"]),
             new MetadataAction { Id = "t", SchemaString = Schema, Configuration = new Dictionary<string, string> { ["delta.constraints.positive"] = "id > 0" } },
         ])), DateTimeOffset.UtcNow);
-        Assert.Contains("check constraints", Assert.Throws<DeltaException>(() => Drop(constrained, "checkConstraints")).Message);
+        Assert.Contains("check constraints (positive)", Assert.Throws<DeltaException>(() => Drop(constrained, "checkConstraints")).Message);
 
         MemoryFileSystem dv = Table(P(3, 7, ["deletionVectors"], ["deletionVectors", "appendOnly", "invariants"]));
         Assert.Contains("engine", Assert.Throws<DeltaException>(() => Drop(dv, "deletionVectors")).Message); // rewrites need the engine

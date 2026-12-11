@@ -100,6 +100,10 @@ public class DeltaDualModeTests
         Snapshot atOne = await Snapshot.LoadAsync(fs, 1, async, default);
         RestoreResult restored = await Restore.RunAsync(fs, latest, atOne, true, false, Now, async, default);
         Assert.Equal(6, restored.Version);
+        // Column changes that only change the schema commit in the operation's mode too.
+        Assert.Equal(7, await AlterTable.SetCommentAsync(fs, await Latest(), "id", "the key", Now, async, default));
+        Assert.Equal(8, await AlterTable.MoveColumnAsync(fs, await Latest(), "id", null, Now, async, default));
+        Assert.Equal(9, await AlterTable.DropNotNullAsync(fs, await Latest(), "id", Now, async, default));
         await LogCleanup.RunAsync(fs, await Latest(), Now, async, default);
         VacuumResult vacuum = await Vacuum.RunAsync(fs, await Latest(), TimeSpan.Zero, false, true, VacuumMode.Lite, Now, async, default);
         Assert.True(vacuum.DryRun);
@@ -121,7 +125,7 @@ public class DeltaDualModeTests
         List<string> blocking = await WriteAsync(async: false);
         List<string> awaited = await WriteAsync(async: true);
         Assert.Equal(blocking, awaited);
-        Assert.Equal(7, blocking.Count - 1);
+        Assert.Equal(10, blocking.Count - 1);
     }
 
     [Fact]

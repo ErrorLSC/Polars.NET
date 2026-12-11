@@ -204,4 +204,21 @@ public class LocalFileSystemTests
             Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public void Protocols_are_normalized_and_features_classified_as_Spark_does()
+    {
+        // Dropping the last writer feature leaves the lowest protocol, (1, 1).
+        ProtocolAction last = TableFeatures.WithoutFeature(new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 7, WriterFeatures = ["domainMetadata"] }, "domainMetadata", protect: false);
+        Assert.Equal((1, 1, true), (last.MinReaderVersion, last.MinWriterVersion, last.WriterFeatures is null));
+
+        // variantType is a reader and writer feature.
+        Assert.True(TableFeatures.IsReaderWriterFeature(TableFeatures.VariantType));
+        Assert.True(TableFeatures.IsReaderWriterFeature(TableFeatures.VariantTypePreview));
+        Assert.False(TableFeatures.IsReaderWriterFeature(TableFeatures.DomainMetadata));
+
+        // The column mapping mode in any case; another value names the ones it takes.
+        Assert.Equal(ColumnMappingMode.Name, TableFeatures.ColumnMappingModeOf(new Dictionary<string, string> { [TableFeatures.ColumnMappingModeKey] = "Name" }));
+        Assert.Contains("none, name or id", Assert.Throws<DeltaProtocolException>(() => TableFeatures.ColumnMappingModeOf(new Dictionary<string, string> { [TableFeatures.ColumnMappingModeKey] = "x" })).Message);
+    }
 }
