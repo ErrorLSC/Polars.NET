@@ -18,6 +18,13 @@ This is the project's highest rule. It applies to new code, to code you touch, a
 
 - Stay off the managed heap wherever you can. Data buffers (Arrow columns, pages, upload parts, scratch) live in native memory from `Sazanami/Buffers/NativeMemoryPool` (`NativeByteBuffer`, `NativeBufferWriter`, `NativeArray<T>`, `PointerMemory`; Arrow columns through the native column builders in `Sazanami/Arrow/Builders`, `NativeColumnBuilder` and its subclasses), not in `byte[]` or `ArrayPool`. Whenever you see a `byte[]`, ask whether it can be a `Span<byte>` / `ReadOnlySpan<byte>` (or `Memory<byte>` over native memory) instead.
 - Avoid needless managed allocations: take parameters, slices and read-only views as `ReadOnlySpan<T>`; `stackalloc` is fine for small buffers.
+- Zeroing is work: decide it for every buffer you take. `stackalloc` is zeroed on every call unless the method (or its
+  type) has `[SkipLocalsInit]`; `NativeBatchExport.Allocate`, `NativeMemory.AllocZeroed` and `.Clear()` zero what they
+  hand out. When every byte is written before it is read, take it unzeroed (`[SkipLocalsInit]` on the method,
+  `AllocateUninitialized`); zero only where zero is the value (offsets and indices of nulls, an all-null validity, a
+  bitmap built by OR), and clear yourself the bits past the last row of a bitmap you write. A `stackalloc` of 1 KB or
+  more in a method called per row, value or small block says in a comment which it is. Tests run with the pool
+  poisoned (`Poisoned`, 0xCC): a byte left unwritten shows.
 - Static lookup dictionaries and sets queried often must be `System.Collections.Frozen` (`FrozenDictionary`, `FrozenSet`).
 - Search for characters or patterns with `SearchValues<T>` (SIMD-accelerated).
 - Never let Apache.Arrow report native memory to the GC as memory pressure: with our small managed heap it forces a full (gen2) collection per batch. Arrow arrays cross the C data interface through `Sazanami/Arrow/Interop/ArrowCImport` and `ArrowCExport` (Apache.Arrow's `CArrowArrayImporter`/`Exporter` and their stream versions are banned in `BannedSymbols.txt`), and every Apache.Arrow builder is built with `Build(PooledArrowAllocator.Instance)` (also `ArrowBuffer.Builder<T>`), never the default allocator: the analyzer cannot catch that one.
