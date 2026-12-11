@@ -38,26 +38,25 @@ internal static class DeltaKernelUpdate
     /// null is not updated.</param>
     /// <param name="assignments">Column name and new value, over the row before the update; consumed. Each value is
     /// cast to the column's type; a value that does not fit fails the update.</param>
-    /// <param name="fileFilter">Optional: a predicate every updated row satisfies, to leave out files without one.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
     public static DeltaUpdateResult Update(
         string tablePath, ExprHandle? predicate, IReadOnlyList<(string Column, ExprHandle Value)> assignments,
-        Predicate? fileFilter = null, CloudArgs? cloud = null) =>
-        DualMode.Sync(UpdateAsync(tablePath, predicate, assignments, fileFilter, cloud, async: false, default));
+        CloudArgs? cloud = null) =>
+        DualMode.Sync(UpdateAsync(tablePath, predicate, assignments, cloud, async: false, default));
 
     /// <inheritdoc cref="Update"/>
     /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
     /// <param name="cancellationToken">Cancels the update until its commit is sent (the files written are then deleted).</param>
     public static async ValueTask<DeltaUpdateResult> UpdateAsync(
         string tablePath, ExprHandle? predicate, IReadOnlyList<(string Column, ExprHandle Value)> assignments,
-        Predicate? fileFilter, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+        CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         // Retried as a whole on a commit conflict, each attempt with its own copies of the expressions.
         try
         {
             return await ConflictRetry.RunAsync((a, ct) => UpdateOnceAsync(
                 tablePath, predicate is null ? null : PolarsWrapper.CloneExpr(predicate),
-                [.. assignments.Select(a => (a.Column, PolarsWrapper.CloneExpr(a.Value)))], fileFilter, cloud, a, ct), async, cancellationToken)
+                [.. assignments.Select(a => (a.Column, PolarsWrapper.CloneExpr(a.Value)))], cloud, a, ct), async, cancellationToken)
                 .ConfigureAwait(false);
         }
         finally
@@ -69,14 +68,12 @@ internal static class DeltaKernelUpdate
 
     private static async ValueTask<DeltaUpdateResult> UpdateOnceAsync(
         string tablePath, ExprHandle? predicate, IReadOnlyList<(string Column, ExprHandle Value)> assignments,
-        Predicate? fileFilter, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+        CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         DmlTable? opened = null;
         try
         {
             if (assignments.Count == 0) throw new ArgumentException("An update sets at least one column.", nameof(assignments));
-            if (predicate is null && fileFilter is not null)
-                throw new ArgumentException("A file filter narrows a predicate; without a predicate every row is updated.", nameof(fileFilter));
             var duplicate = assignments.GroupBy(a => a.Column, StringComparer.Ordinal).FirstOrDefault(g => g.Count() > 1);
             if (duplicate is not null) throw new DeltaException($"An update sets the column '{duplicate.Key}' twice: set it once.");
 
@@ -90,9 +87,9 @@ internal static class DeltaKernelUpdate
                 if (identity.Contains(column)) throw DeltaKernelIdentity.UpdateNotSupported(column);
             }
 
-            IReadOnlyList<AddAction> candidates = fileFilter is null ? snapshot.Files : snapshot.FilesMatching(fileFilter);
+            IReadOnlyList<AddAction> candidates = snapshot.Files;
             var transaction = Transaction.Start(table.FileSystem, snapshot, "UPDATE");
-            transaction.ReadPredicate(fileFilter).ReadFiles(candidates);
+            transaction.ReadPredicate(null).ReadFiles(candidates);
             string predicateText = predicate is null ? "true" : PolarsWrapper.ExprToString(predicate);
             transaction.WithParameter("predicate", JsonText.StringArray([predicateText]));
 

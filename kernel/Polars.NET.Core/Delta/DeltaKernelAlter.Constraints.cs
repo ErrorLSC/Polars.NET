@@ -14,6 +14,7 @@ namespace Polars.NET.Core.Delta;
 
 internal static partial class DeltaKernelAlter
 {
+
     /// <summary>
     /// Adds a CHECK constraint (Spark's <c>ALTER TABLE … ADD CONSTRAINT</c>); returns the version committed. The
     /// expression is bound as writes bind it, then the table's rows are checked: a row for which it is false or null
@@ -24,10 +25,6 @@ internal static partial class DeltaKernelAlter
     /// <param name="expression">A Boolean Spark SQL expression over the table's columns.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
     /// <exception cref="DeltaException">The name is taken or empty, the expression cannot be a constraint, or rows violate it.</exception>
-    public static long AddConstraint(string tablePath, string name, string expression, CloudArgs? cloud = null) =>
-        DualMode.Sync(AddConstraintAsync(tablePath, name, expression, cloud, async: false, default));
-
-    /// <inheritdoc cref="AddConstraint"/>
     public static async ValueTask<long> AddConstraintAsync(string tablePath, string name, string expression, CloudArgs? cloud, bool async,
         CancellationToken cancellationToken)
     {
@@ -56,10 +53,6 @@ internal static partial class DeltaKernelAlter
     /// <param name="name">The constraint's name, any case.</param>
     /// <param name="ifExists">Skip a missing constraint instead of failing.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static long? DropConstraint(string tablePath, string name, bool ifExists = false, CloudArgs? cloud = null) =>
-        DualMode.Sync(DropConstraintAsync(tablePath, name, ifExists, cloud, async: false, default));
-
-    /// <inheritdoc cref="DropConstraint"/>
     public static async ValueTask<long?> DropConstraintAsync(string tablePath, string name, bool ifExists, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(name);
@@ -75,10 +68,6 @@ internal static partial class DeltaKernelAlter
     /// <param name="column">A top-level column, any case; not a generated or an identity column.</param>
     /// <param name="expression">The default: a constant Spark SQL expression.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static long SetColumnDefault(string tablePath, string column, string expression, CloudArgs? cloud = null) =>
-        DualMode.Sync(SetColumnDefaultAsync(tablePath, column, expression, cloud, async: false, default));
-
-    /// <inheritdoc cref="SetColumnDefault"/>
     public static async ValueTask<long> SetColumnDefaultAsync(string tablePath, string column, string expression, CloudArgs? cloud, bool async,
         CancellationToken cancellationToken)
     {
@@ -99,10 +88,6 @@ internal static partial class DeltaKernelAlter
     /// <param name="tablePath">The table location: a local directory or a cloud URL.</param>
     /// <param name="column">A top-level column, any case.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static long? DropColumnDefault(string tablePath, string column, CloudArgs? cloud = null) =>
-        DualMode.Sync(DropColumnDefaultAsync(tablePath, column, cloud, async: false, default));
-
-    /// <inheritdoc cref="DropColumnDefault"/>
     public static async ValueTask<long?> DropColumnDefaultAsync(string tablePath, string column, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(column);

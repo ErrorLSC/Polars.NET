@@ -213,23 +213,19 @@ public partial class LazyFrame : IDisposable
             canEvolve,
             // --- Partition Params ---
             partitionByH,
-            includeKeys,
             keysPreGrouped,
             maxRowsPerFile > 0 ? (nuint)maxRowsPerFile : 0,
             approxBytesPerFile > 0 ? (ulong)approxBytesPerFile : 0,
 
-            // --- Parquet Options ---
+            // --- Parquet Options --- (includeKeys, statistics, compatLevel and mkdir do not apply: see SinkDelta)
             compression.ToNative(),
             compressionLevel,
-            statistics,
             rowGroupSize > 0 ? rowGroupSize : 0,
             dataPageSize > 0 ? dataPageSize : 0,
-            compatLevel,
 
             // --- Unified Options ---
             maintainOrder,
             syncOnClose.ToNative(),
-            mkdir,
 
             // --- Cloud Params ---
             provider.ToNative(),

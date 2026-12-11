@@ -197,52 +197,7 @@ public readonly partial struct PolarsWrapper
         return lf;
     }
 
-    public static void SinkCatalogTable
-    (
-        CatalogHandle handle,
-        string catalogName,
-        string schemaName,
-        string tableName,
-        LazyFrameHandle lf,
-        // --- Delta Options ---
-        PlDeltaSaveMode mode,
-        bool canEvolve,
-        // --- Partition Params ---
-        SelectorHandle? partitionBy,
-        bool includeKeys,
-        bool keysPreGrouped,
-        nuint maxRowsPerFile,
-        ulong approxBytesPerFile,
-
-        // --- Parquet Options ---
-        PlParquetCompression compression,
-        int compressionLevel,
-        bool statistics,
-        nuint rowGroupSize,
-        nuint dataPageSize,
-        int compatLevel,
-
-        // --- Unified Options ---
-        bool maintainOrder,
-        PlSyncOnClose syncOnClose,
-        bool mkdir,
-
-        // --- Cloud Params ---
-        PlCloudProvider cloudProvider,
-        nuint cloudRetries,
-        ulong cloudRetryTimeoutMs,
-        ulong cloudRetryInitBackoffMs,
-        ulong cloudRetryMaxBackoffMs,
-        ulong cloudCacheTtl,
-        string[]? cloudKeys,
-        string[]? cloudValues,
-        string[]? clusterBy = null) =>
-        DualMode.Sync(SinkCatalogTableAsync(handle, catalogName, schemaName, tableName, lf, mode, canEvolve, partitionBy, includeKeys, keysPreGrouped,
-            maxRowsPerFile, approxBytesPerFile, compression, compressionLevel, statistics, rowGroupSize, dataPageSize, compatLevel, maintainOrder,
-            syncOnClose, mkdir, cloudProvider, cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl,
-                cloudKeys, cloudValues, clusterBy, async: false, default));
-
-    /// <inheritdoc cref="SinkCatalogTable"/>
+    /// <summary>Writes rows to a Unity Catalog table (a managed table is created when there is none).</summary>
     /// <remarks>
     /// Asynchronously (<paramref name="async"/>): catalog calls, the log read and the commit awaited, the engine's
     /// streaming of the files on a thread of its own; cancelled until the commit is sent (a new table's registration,
@@ -250,9 +205,9 @@ public readonly partial struct PolarsWrapper
     /// </remarks>
     public static async ValueTask SinkCatalogTableAsync(
         CatalogHandle handle, string catalogName, string schemaName, string tableName, LazyFrameHandle lf, PlDeltaSaveMode mode, bool canEvolve,
-        SelectorHandle? partitionBy, bool includeKeys, bool keysPreGrouped, nuint maxRowsPerFile, ulong approxBytesPerFile,
-        PlParquetCompression compression, int compressionLevel, bool statistics, nuint rowGroupSize, nuint dataPageSize, int compatLevel,
-        bool maintainOrder, PlSyncOnClose syncOnClose, bool mkdir, PlCloudProvider cloudProvider, nuint cloudRetries, ulong cloudRetryTimeoutMs,
+        SelectorHandle? partitionBy, bool keysPreGrouped, nuint maxRowsPerFile, ulong approxBytesPerFile,
+        PlParquetCompression compression, int compressionLevel, nuint rowGroupSize, nuint dataPageSize,
+        bool maintainOrder, PlSyncOnClose syncOnClose, PlCloudProvider cloudProvider, nuint cloudRetries, ulong cloudRetryTimeoutMs,
             ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs,
         ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues, string[]? clusterBy, bool async,
         CancellationToken cancellationToken)
@@ -292,19 +247,15 @@ public readonly partial struct PolarsWrapper
                 mode,
                 canEvolve,
                 partitionBy,
-                includeKeys,
                 keysPreGrouped,
                 maxRowsPerFile,
                 approxBytesPerFile,
                 compression,
                 compressionLevel,
-                statistics,
                 rowGroupSize,
                 dataPageSize,
-                compatLevel,
                 maintainOrder,
                 syncOnClose,
-                mkdir,
                 cloudProvider,
                 cloudRetries,
                 cloudRetryTimeoutMs,

@@ -309,15 +309,6 @@ public static class DeltaKernelScan
             exprs.Add(PolarsWrapper.Alias(time, CommitTimestampColumn));
         });
 
-    /// <summary>Scans the files of a snapshot.</summary>
-    /// <param name="fileSystem">The table storage, used to read deletion vectors.</param>
-    /// <param name="tableRoot">The location data file paths are relative to.</param>
-    /// <param name="snapshot">The table state to read.</param>
-    /// <param name="filter">Leaves out files that cannot hold a matching row. It does not filter rows.</param>
-    /// <param name="cloud">Cloud settings used to read the data files; null for a local table.</param>
-    public static LazyFrameHandle Scan(IFileSystem fileSystem, string tableRoot, Snapshot snapshot, Predicate? filter = null, CloudArgs? cloud = null) =>
-        ScanSnapshot(fileSystem, tableRoot, snapshot, filter, cloud, scannedFiles: null);
-
     /// <summary>Whether a given schema gives a column of the frame another type than it has.</summary>
     private static bool CastsTypes(SchemaHandle wanted, LazyFrameHandle frame)
     {

@@ -97,7 +97,9 @@ internal static class ManagedSink
     /// Each chunk is shown to <paramref name="inspect"/> first (it may throw to refuse the rows); its last
     /// <paramref name="trailing"/> columns are not written. A cancellation is seen between the engine's batches: the
     /// engine stops, the open files are given up (as on a failure) and <see cref="OperationCanceledException"/> thrown.
-    /// With <paramref name="reshape"/>, each chunk is converted first (before it is inspected and written).
+    /// With <paramref name="reshape"/>, each chunk is converted first (before it is inspected and written). Rows split by
+    /// keys are written as they come: <paramref name="inspect"/> and <paramref name="reshape"/> take keyless rows only
+    /// (<see cref="SinkKeyed"/> takes keys with them).
     /// </summary>
     public static SinkResult Sink<TPartition>(
         IWritableFileSystem fileSystem, LazyFrameHandle rows, string[] keys, bool keysPreGrouped,
@@ -106,6 +108,8 @@ internal static class ManagedSink
         Action<RecordBatch>? inspect = null, int trailing = 0, DatasetFileFormat? format = null, CancellationToken cancellationToken = default,
         Func<RecordBatch, ReshapedBatch>? reshape = null)
     {
+        if (keys.Length > 0 && (inspect is not null || reshape is not null))
+            throw new ArgumentException("Rows split by keys are written as they come: inspect and reshape them through SinkKeyed.");
         int rowGroupRows = options.RowGroupSize > 0 ? options.RowGroupSize : DefaultRowGroupRows;
         long budget = MemoryBudget;
         DatasetSink<TPartition>? sink = null;
@@ -138,16 +142,9 @@ internal static class ManagedSink
                     continue;
                 }
                 List<RecordBatch> chunks = [.. Chunks(batch)];
-                List<ReshapedBatch> reshaped = [];
                 try
                 {
                     if (chunks.Count == 0) continue;
-                    if (reshape is not null)
-                    {
-                        foreach (RecordBatch chunk in chunks) reshaped.Add(reshape(chunk));
-                        chunks = [.. reshaped.Select(static r => r.Batch)];
-                    }
-                    if (inspect is not null) foreach (RecordBatch chunk in chunks) inspect(chunk);
                     // The columns are known with the first batch: the keys first, every other one written.
                     sink ??= new DatasetSink<TPartition>(Settings(chunks[0].ColumnCount), Describe, pathFor);
                     frame = batch;
@@ -163,9 +160,7 @@ internal static class ManagedSink
                 finally
                 {
                     frame = null;
-                    // Converted chunks own only their converted arrays: the chunks they came of are disposed after them.
-                    foreach (ReshapedBatch r in reshaped) r.Dispose();
-                    foreach (RecordBatch chunk in reshaped.Count > 0 ? reshaped.Select(static r => r.Source) : chunks) chunk.Dispose();
+                    foreach (RecordBatch chunk in chunks) chunk.Dispose();
                 }
                 sink.HoldMemory();
             }

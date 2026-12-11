@@ -41,10 +41,6 @@ internal static partial class DeltaKernelAlter
     /// <param name="tablePath">The table location: a local directory or a cloud URL.</param>
     /// <param name="version">The version: 2 (Delta upgrades to 2 only).</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static long UpgradeUniform(string tablePath, int version, CloudArgs? cloud = null) =>
-        DualMode.Sync(UpgradeUniformAsync(tablePath, version, cloud, async: false, default));
-
-    /// <inheritdoc cref="UpgradeUniform"/>
     public static async ValueTask<long> UpgradeUniformAsync(string tablePath, int version, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         await RunAsync(tablePath, cloud, (table, a, ct) => AlterTable.UpgradeUniformPropertiesAsync(table.FileSystem, table.Snapshot, version, null, a, ct),
@@ -100,10 +96,6 @@ internal static partial class DeltaKernelAlter
     /// <param name="column">The column, dotted for a nested field (<c>element</c>, <c>key</c>, <c>value</c> inside arrays and maps).</param>
     /// <param name="newName">The new name of the column (of its last part when nested).</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static long RenameColumn(string tablePath, string column, string newName, CloudArgs? cloud = null) =>
-        DualMode.Sync(RenameColumnAsync(tablePath, column, newName, cloud, async: false, default));
-
-    /// <inheritdoc cref="RenameColumn"/>
     public static async ValueTask<long> RenameColumnAsync(string tablePath, string column, string newName, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(column);
@@ -120,10 +112,6 @@ internal static partial class DeltaKernelAlter
     /// <param name="columns">The columns, dotted for nested fields.</param>
     /// <param name="ifExists">Skip columns the table does not have.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static long? DropColumns(string tablePath, IReadOnlyList<string> columns, bool ifExists = false, CloudArgs? cloud = null) =>
-        DualMode.Sync(DropColumnsAsync(tablePath, columns, ifExists, cloud, async: false, default));
-
-    /// <inheritdoc cref="DropColumns"/>
     public static async ValueTask<long?> DropColumnsAsync(string tablePath, IReadOnlyList<string> columns, bool ifExists, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(columns);
@@ -139,10 +127,6 @@ internal static partial class DeltaKernelAlter
     /// <param name="column">The column, dotted for a nested field (<c>element</c>, <c>key</c>, <c>value</c> inside arrays and maps).</param>
     /// <param name="type">The engine type.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static long? ChangeColumnType(string tablePath, string column, DataTypeHandle type, CloudArgs? cloud = null) =>
-        DualMode.Sync(ChangeColumnTypeAsync(tablePath, column, type, cloud, async: false, default));
-
-    /// <inheritdoc cref="ChangeColumnType"/>
     public static async ValueTask<long?> ChangeColumnTypeAsync(string tablePath, string column, DataTypeHandle type, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(column);
@@ -156,10 +140,6 @@ internal static partial class DeltaKernelAlter
     /// <param name="tablePath">The table location: a local directory or a cloud URL.</param>
     /// <param name="column">The column, dotted for nested fields (<c>element</c> / <c>value</c> for an array's or map's).</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static long DropNotNull(string tablePath, string column, CloudArgs? cloud = null) =>
-        DualMode.Sync(DropNotNullAsync(tablePath, column, cloud, async: false, default));
-
-    /// <inheritdoc cref="DropNotNull"/>
     public static async ValueTask<long> DropNotNullAsync(string tablePath, string column, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(column);
@@ -171,10 +151,6 @@ internal static partial class DeltaKernelAlter
     /// <param name="column">The column, dotted for nested fields.</param>
     /// <param name="comment">The comment; empty is kept as empty.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static long SetComment(string tablePath, string column, string comment, CloudArgs? cloud = null) =>
-        DualMode.Sync(SetCommentAsync(tablePath, column, comment, cloud, async: false, default));
-
-    /// <inheritdoc cref="SetComment"/>
     public static async ValueTask<long> SetCommentAsync(string tablePath, string column, string comment, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(column);
@@ -187,10 +163,6 @@ internal static partial class DeltaKernelAlter
     /// <param name="column">The column, dotted for nested fields.</param>
     /// <param name="after">The field of the same struct to place it after (its name only); null for the first place.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static long MoveColumn(string tablePath, string column, string? after, CloudArgs? cloud = null) =>
-        DualMode.Sync(MoveColumnAsync(tablePath, column, after, cloud, async: false, default));
-
-    /// <inheritdoc cref="MoveColumn"/>
     public static async ValueTask<long> MoveColumnAsync(string tablePath, string column, string? after, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(column);
@@ -205,10 +177,6 @@ internal static partial class DeltaKernelAlter
     /// <param name="feature">The feature name, any case.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
     /// <param name="truncateHistory">Spark's <c>TRUNCATE HISTORY</c>: delete the history instead of protecting it.</param>
-    public static long DropFeature(string tablePath, string feature, CloudArgs? cloud = null, bool truncateHistory = false) =>
-        DualMode.Sync(DropFeatureAsync(tablePath, feature, cloud, truncateHistory, async: false, default));
-
-    /// <inheritdoc cref="DropFeature"/>
     public static async ValueTask<long> DropFeatureAsync(string tablePath, string feature, CloudArgs? cloud, bool truncateHistory, bool async,
         CancellationToken cancellationToken)
     {

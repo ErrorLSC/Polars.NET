@@ -23,10 +23,7 @@ internal static class ConflictRetry
     internal static int MaxAttempts =>
         int.TryParse(Environment.GetEnvironmentVariable("POLARS_DELTA_MAX_RETRIES"), out int n) && n > 0 ? n : 5;
 
-    internal static T Run<T>(Func<T> attempt) =>
-        DualMode.Sync(RunAsync((_, _) => ValueTask.FromResult(attempt()), async: false, default));
-
-    /// <inheritdoc cref="Run"/>
+    /// <summary>Runs <paramref name="attempt"/>, again on a commit conflict (see the class).</summary>
     /// <remarks>The waits between attempts are timers, or (<paramref name="async"/> false) block the calling thread.</remarks>
     internal static async ValueTask<T> RunAsync<T>(Func<bool, CancellationToken, ValueTask<T>> attempt, bool async, CancellationToken cancellationToken)
     {
@@ -53,7 +50,7 @@ internal static class ConflictRetry
 /// What the operations that commit through Core share (delete, update, merge, optimize, ALTER, restore, vacuum): the
 /// table they work on, finding the rows a predicate matches file by file, and collecting the actions they commit.
 /// </summary>
-internal sealed class DmlTable : IDisposable
+internal sealed class DmlTable
 {
     /// <summary>The column holding each scanned row's candidate index (<see cref="ScanCandidates"/>).</summary>
     public const string FileColumn = "__seseragi_file";
@@ -79,9 +76,6 @@ internal sealed class DmlTable : IDisposable
 
     /// <summary>Opens the table at its latest version.</summary>
     /// <exception cref="DeltaTableNotFoundException">There is no table at the path.</exception>
-    public static DmlTable Open(string tablePath, CloudArgs? cloud) => DualMode.Sync(OpenAsync(tablePath, cloud, async: false, default));
-
-    /// <inheritdoc cref="Open"/>
     public static async ValueTask<DmlTable> OpenAsync(string tablePath, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         var (store, root) = TableStorage.Open(tablePath, cloud);
@@ -107,9 +101,6 @@ internal sealed class DmlTable : IDisposable
     /// Ends the operation: files it wrote are deleted when its commit certainly did not land (it failed, or never
     /// committed); after a commit, or when its fate is unknown, they stay. Then releases the storage.
     /// </summary>
-    public void Dispose() => DualMode.Sync(CloseAsync(async: false));
-
-    /// <inheritdoc cref="Dispose"/>
     /// <remarks>Whatever stopped the operation (a cancellation too), its files are deleted to the end: not cancelled.</remarks>
     public async ValueTask CloseAsync(bool async)
     {

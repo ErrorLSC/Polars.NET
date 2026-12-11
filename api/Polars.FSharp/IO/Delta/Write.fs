@@ -154,7 +154,6 @@ module DeltaWrite =
                             
                                 // --- Partition Params ---
                                 partitionByH,
-                                pIncKeys,
                                 pPreGrouped,
                                 maxRowsNuint,
                                 approxBytesUlong,
@@ -162,15 +161,12 @@ module DeltaWrite =
                                 // --- Parquet Options ---
                                 pComp.ToNative(),
                                 pCompLevel,
-                                pStats,
                                 rowGrpSzNuint,  
                                 dataPgSzNuint,
-                                pCompat,
                             
                                 // --- Unified Options ---
                                 pMaintain,
                                 pSync.ToNative(),
-                                pMkdir,
                             
                                 // --- Cloud Params ---
                                 cProv,

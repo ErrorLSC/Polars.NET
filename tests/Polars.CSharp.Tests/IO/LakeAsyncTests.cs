@@ -381,8 +381,8 @@ public class LakeAsyncTests
     {
         await DeltaKernelWrite.WriteAsync(table, Lazy([new(5, "a", 5), new(6, "d", 6)]), KernelWriteMode.Append, null, null, null, false, null, null, null,
             async, default);
-        await DeltaKernelDelete.DeleteAsync(table, Handle(Col("id") == 1L), null, null, async, default);
-        await DeltaKernelUpdate.UpdateAsync(table, Handle(Col("part") == "a"), [("x", Handle(Col("x") * 2.0))], null, null, async, default);
+        await DeltaKernelDelete.DeleteAsync(table, Handle(Col("id") == 1L), null, async, default);
+        await DeltaKernelUpdate.UpdateAsync(table, Handle(Col("part") == "a"), [("x", Handle(Col("x") * 2.0))], null, async, default);
         await DeltaKernelMerge.MergeAsync(table, Lazy(Source), ["id"], [], false, null, async, default);
     }
 
@@ -414,7 +414,7 @@ public class LakeAsyncTests
             "append" => DeltaKernelWrite.WriteAsync(table, Cancelling(Many(CancelRows), cancel, CancelRows * 3 / 4), KernelWriteMode.Append, null, null, null, false, null,
                 null, null, async: true, cancel.Token).AsTask(),
             "update" => DeltaKernelUpdate.UpdateAsync(table, Handle(Col("part") == "a"),
-                [("x", Handle(CancellingX(cancel, CancelRows / 4)))], null, null, async: true, cancel.Token).AsTask(),
+                [("x", Handle(CancellingX(cancel, CancelRows / 4)))], null, async: true, cancel.Token).AsTask(),
             _ => DeltaKernelMerge.MergeAsync(table, Cancelling([new(2, "a", 9), new(9, "e", 9)], cancel, 1), ["id"], [], false, null, async: true,
                 cancel.Token).AsTask(),
         };

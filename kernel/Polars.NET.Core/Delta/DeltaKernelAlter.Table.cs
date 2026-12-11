@@ -11,14 +11,11 @@ internal sealed record KernelNewColumn(string Column, DataTypeHandle Type, strin
 
 internal static partial class DeltaKernelAlter
 {
+
     /// <summary>Adds columns (Spark's <c>ALTER TABLE … ADD COLUMNS</c>); returns the version committed.</summary>
     /// <param name="tablePath">The table location: a local directory or a cloud URL.</param>
     /// <param name="columns">The columns, dotted for nested fields; their types are borrowed.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static long AddColumns(string tablePath, IReadOnlyList<KernelNewColumn> columns, CloudArgs? cloud = null) =>
-        DualMode.Sync(AddColumnsAsync(tablePath, columns, cloud, async: false, default));
-
-    /// <inheritdoc cref="AddColumns"/>
     public static async ValueTask<long> AddColumnsAsync(string tablePath, IReadOnlyList<KernelNewColumn> columns, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(columns);
@@ -36,10 +33,6 @@ internal static partial class DeltaKernelAlter
     /// <param name="keys">The properties.</param>
     /// <param name="ifExists">Skip properties the table does not have.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static long? UnsetProperties(string tablePath, IReadOnlyList<string> keys, bool ifExists = false, CloudArgs? cloud = null) =>
-        DualMode.Sync(UnsetPropertiesAsync(tablePath, keys, ifExists, cloud, async: false, default));
-
-    /// <inheritdoc cref="UnsetProperties"/>
     public static async ValueTask<long?> UnsetPropertiesAsync(string tablePath, IReadOnlyList<string> keys, bool ifExists, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(keys);
@@ -50,10 +43,6 @@ internal static partial class DeltaKernelAlter
     /// <param name="tablePath">The table location: a local directory or a cloud URL.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
     /// <exception cref="DeltaTableNotFoundException">There is no table at the path.</exception>
-    public static TableDetail Detail(string tablePath, CloudArgs? cloud = null) =>
-        DualMode.Sync(DetailAsync(tablePath, cloud, async: false, default));
-
-    /// <inheritdoc cref="Detail"/>
     public static async ValueTask<TableDetail> DetailAsync(string tablePath, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         var (fileSystem, _) = TableStorage.Open(tablePath, cloud);

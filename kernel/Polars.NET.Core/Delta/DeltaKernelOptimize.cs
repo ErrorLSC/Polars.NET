@@ -282,10 +282,6 @@ internal static class DeltaKernelOptimize
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
     /// <param name="partitionFilters">Only partitions whose partition columns have these values (text as in the log;
     /// null: the column is null), as Spark's <c>REORG TABLE … WHERE</c>; null or empty: the whole table.</param>
-    internal static DeltaOptimizeResult? Purge(string tablePath, CloudArgs? cloud, IReadOnlyDictionary<string, string?>? partitionFilters = null) =>
-        DualMode.Sync(PurgeAsync(tablePath, cloud, partitionFilters, async: false, default));
-
-    /// <inheritdoc cref="Purge"/>
     internal static ValueTask<DeltaOptimizeResult?> PurgeAsync(
         string tablePath, CloudArgs? cloud, IReadOnlyDictionary<string, string?>? partitionFilters, bool async, CancellationToken cancellationToken)
     {

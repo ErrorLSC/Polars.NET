@@ -2036,21 +2036,17 @@ and UnityCatalog(workspaceUrl: string, bearerToken: string) =
                             evolve,
                             // --- Partition Params ---
                             partitionByH,
-                            incKeys,
                             preGrouped,
                             actualMaxRows,
                             actualApproxBytes,
                             // --- Parquet Options ---
                             comp.ToNative(),
                             compLevel,
-                            stats,
                             (if rowGrpSize > 0u then unativeint rowGrpSize else 0un),
                             (if dataPgSize > 0u then unativeint dataPgSize else 0un),
-                            compat, 
                             // --- Unified Options ---
                             order,
                             syncClose.ToNative(),
-                            makeDir,
                             // --- Cloud Params ---
                             provider,
                             retries,

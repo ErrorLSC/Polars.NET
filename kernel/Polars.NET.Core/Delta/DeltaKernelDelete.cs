@@ -32,23 +32,21 @@ internal static class DeltaKernelDelete
     /// <param name="tablePath">The table location: a local directory or a cloud URL.</param>
     /// <param name="predicate">The rows to delete, over the table's logical columns; consumed. A row for which it is
     /// null is kept. Null deletes every row.</param>
-    /// <param name="fileFilter">Optional: a predicate that every deleted row satisfies, used to leave out files that
-    /// hold none (and to narrow what counts as a conflicting concurrent write). It does not choose rows.</param>
     /// <param name="cloud">Cloud settings for a cloud URL.</param>
-    public static DeltaDeleteResult Delete(string tablePath, ExprHandle? predicate, Predicate? fileFilter = null, CloudArgs? cloud = null) =>
-        DualMode.Sync(DeleteAsync(tablePath, predicate, fileFilter, cloud, async: false, default));
+    public static DeltaDeleteResult Delete(string tablePath, ExprHandle? predicate, CloudArgs? cloud = null) =>
+        DualMode.Sync(DeleteAsync(tablePath, predicate, cloud, async: false, default));
 
     /// <inheritdoc cref="Delete"/>
     /// <param name="async">Whether to run asynchronously (the engine's part on a thread of its own: <see cref="EngineWork"/>).</param>
     /// <param name="cancellationToken">Cancels the delete until its commit is sent (the files written are then deleted).</param>
     public static async ValueTask<DeltaDeleteResult> DeleteAsync(
-        string tablePath, ExprHandle? predicate, Predicate? fileFilter, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+        string tablePath, ExprHandle? predicate, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         // Retried as a whole on a commit conflict, each attempt with its own copy of the predicate.
         try
         {
             return await ConflictRetry.RunAsync(
-                (a, ct) => DeleteOnceAsync(tablePath, predicate is null ? null : PolarsWrapper.CloneExpr(predicate), fileFilter, cloud, a, ct),
+                (a, ct) => DeleteOnceAsync(tablePath, predicate is null ? null : PolarsWrapper.CloneExpr(predicate), cloud, a, ct),
                 async, cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -58,14 +56,11 @@ internal static class DeltaKernelDelete
     }
 
     private static async ValueTask<DeltaDeleteResult> DeleteOnceAsync(
-        string tablePath, ExprHandle? predicate, Predicate? fileFilter, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
+        string tablePath, ExprHandle? predicate, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         DmlTable? opened = null;
         try
         {
-            if (predicate is null && fileFilter is not null)
-                throw new ArgumentException("A file filter narrows a predicate; without a predicate every row is deleted.", nameof(fileFilter));
-
             DmlTable table = opened = await DmlTable.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
             (Transaction transaction, DmlPlan plan, long deleted)? planned = await EngineWork.RunAsync(Prepare, async, cancellationToken).ConfigureAwait(false);
             if (planned is not var (transaction, plan, deleted)) return new DeltaDeleteResult(null, 0, 0, 0, 0, 0, 0);
@@ -78,10 +73,10 @@ internal static class DeltaKernelDelete
             (Transaction, DmlPlan, long)? Prepare(CancellationToken token)
             {
                 Snapshot snapshot = table.Snapshot;
-                IReadOnlyList<AddAction> candidates = fileFilter is null ? snapshot.Files : snapshot.FilesMatching(fileFilter);
+                IReadOnlyList<AddAction> candidates = snapshot.Files;
 
                 var transaction = Transaction.Start(table.FileSystem, snapshot, "DELETE");
-                transaction.ReadPredicate(fileFilter).ReadFiles(candidates);
+                transaction.ReadPredicate(null).ReadFiles(candidates);
                 string predicateText = predicate is null ? "true" : PolarsWrapper.ExprToString(predicate);
                 transaction.WithParameter("predicate", JsonText.StringArray([predicateText]));
 
