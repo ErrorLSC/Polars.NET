@@ -90,9 +90,7 @@ public sealed class DatasetAsyncWriteTests : IDisposable
         {
             try
             {
-                Task<long> write = WriteAsync(format, typed, path, store);
-                store.Start(); // once the write waits for it: its continuations are registered, not run on the pool for being late
-                files = write.GetAwaiter().GetResult();
+                files = WriteAsync(format, typed, path, store).GetAwaiter().GetResult();
             }
             catch (Exception e)
             {
@@ -131,7 +129,6 @@ public sealed class DatasetAsyncWriteTests : IDisposable
             }
         });
         caller.Start();
-        store.Start();
         Assert.True(caller.Join(TimeSpan.FromMinutes(1)), "the write did not end");
         if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
         Assert.Contains(store.Calls, c => c.Name == "ListAsync");
@@ -218,14 +215,18 @@ public sealed class DatasetAsyncWriteTests : IDisposable
 
     /// <summary>
     /// A store standing for a remote one: its work (listing, deleting, opening) completes asynchronously on a thread of
-    /// its own — not the pool's —, once <see cref="Start"/> lets it, where its callers' continuations then run; every call
-    /// is recorded with whether it came from a thread of the pool. Writes go to the inner store as they come.
+    /// its own — not the pool's —, where its callers' continuations then run; every call is recorded with whether it came
+    /// from a thread of the pool. Writes go to the inner store as they come.
     /// </summary>
+    /// <remarks>
+    /// A continuation registered after its task completed goes to the pool: work a caller asked for is completed only once
+    /// that caller has registered every continuation of its wait (it waits, blocked, or it is the store's own thread), as
+    /// a real store's latency would let it; else the caller would be seen on the pool for that alone.
+    /// </remarks>
     internal sealed class OffPoolStore : IWritableFileStore, IDisposable
     {
         private readonly IWritableFileStore _inner;
-        private readonly BlockingCollection<Action> _work = [];
-        private readonly ManualResetEventSlim _started = new();
+        private readonly BlockingCollection<(Action Work, Thread From)> _work = [];
         private readonly Thread _thread;
 
         public OffPoolStore(IWritableFileStore inner)
@@ -233,9 +234,11 @@ public sealed class DatasetAsyncWriteTests : IDisposable
             _inner = inner;
             _thread = new Thread(() =>
             {
-                foreach (Action work in _work.GetConsumingEnumerable())
+                foreach (var (work, from) in _work.GetConsumingEnumerable())
                 {
-                    _started.Wait();
+                    for (var waited = System.Diagnostics.Stopwatch.StartNew();
+                         from != Thread.CurrentThread && from.IsAlive && (from.ThreadState & ThreadState.WaitSleepJoin) == 0 && waited.Elapsed < TimeSpan.FromSeconds(10);)
+                        Thread.Sleep(1);
                     work();
                 }
             }) { IsBackground = true, Name = "off-pool store" };
@@ -244,19 +247,12 @@ public sealed class DatasetAsyncWriteTests : IDisposable
 
         public ConcurrentQueue<(string Name, bool OnPool)> Calls { get; } = new();
 
-        /// <summary>
-        /// Lets the store's work go on. A continuation registered after its task completed goes to the pool: a caller
-        /// that has not yet registered every continuation of its first wait (a real store's latency gives it the time)
-        /// would be seen on the pool for that alone.
-        /// </summary>
-        public void Start() => _started.Set();
-
         private void Called([CallerMemberName] string name = "") => Calls.Enqueue((name, Thread.CurrentThread.IsThreadPoolThread));
 
         /// <summary>Continues the awaiting method on the store's thread.</summary>
         private Hopping Hop() => new(_work);
 
-        private readonly struct Hopping(BlockingCollection<Action> work) : ICriticalNotifyCompletion
+        private readonly struct Hopping(BlockingCollection<(Action, Thread)> work) : ICriticalNotifyCompletion
         {
             public Hopping GetAwaiter() => this;
 
@@ -264,9 +260,9 @@ public sealed class DatasetAsyncWriteTests : IDisposable
 
             public void GetResult() { }
 
-            public void OnCompleted(Action continuation) => work.Add(continuation);
+            public void OnCompleted(Action continuation) => work.Add((continuation, Thread.CurrentThread));
 
-            public void UnsafeOnCompleted(Action continuation) => work.Add(continuation);
+            public void UnsafeOnCompleted(Action continuation) => work.Add((continuation, Thread.CurrentThread));
         }
 
         public bool CanList => _inner.CanList;
