@@ -477,6 +477,20 @@ public sealed class OrcReader : IDisposable
     internal RecordBatch? Deliver(OrcStripe stripe, long wanted, OrcDecoding decoding, DecodeThreads? threads, bool parallel, long order, ref int sideBySide)
     {
         long first = _starts[stripe.Index], stripeRows = _file.StripeRows(stripe.Index);
+        // Rows selected (by OrcReadOptions.Rows, in the groups left) and not cut by the rows still wanted: decoded up to
+        // where they end, then kept by a mask made from the file's selection, neither copied.
+        if (stripeRows > 0 && (_options.Rows is not null || stripe.Groups is not null)
+            && (_filter is not null || wanted >= stripeRows || wanted >= (_options.Rows?.CountWithin(first, stripeRows) ?? stripeRows)))
+        {
+            long end = Math.Min(_options.Rows?.Bounds(first, stripeRows).End ?? stripeRows, stripe.Groups?.End ?? stripeRows);
+            if (end == 0) return null;
+            OrcRun[] read = stripe.Runs ?? [new OrcRun(0, 0, end, -1)];
+            long decoded = 0;
+            foreach (OrcRun run in read) decoded += run.Rows;
+            RecordBatch whole = Decode(stripe, decoding, read, (int)decoded, first, threads, parallel, order, ref sideBySide);
+            if (stripe.ChunksReused > 0) Interlocked.Add(ref _chunksReused, stripe.ChunksReused);
+            return Kept(whole, stripe, read, decoded);
+        }
         RowRanges? selected = Selected(stripe);
         if (stripeRows == 0 || selected is { IsEmpty: true }) return null;
         if (_filter is null && selected is not null) selected = selected.Take(wanted);
@@ -495,6 +509,57 @@ public sealed class OrcReader : IDisposable
     {
         RowRanges? selected = _options.Rows?.Slice(_starts[stripe.Index], _file.StripeRows(stripe.Index));
         return stripe.Groups is { } groups ? selected?.Intersect(groups) ?? groups : selected;
+    }
+
+    /// <summary>
+    /// The rows the reader delivers of <paramref name="batch"/>, decoded from <paramref name="runs"/> of
+    /// <paramref name="stripe"/> (<paramref name="rows"/> of them): those the file's selection and the stripe's groups
+    /// both hold (see <see cref="SelectedBits"/>), kept by the filter; null when none.
+    /// </summary>
+    private RecordBatch? Kept(RecordBatch batch, OrcStripe stripe, ReadOnlySpan<OrcRun> runs, long rows)
+    {
+        int words = Masks.Words((int)rows);
+        using var scratch = new NativeArray<ulong>(Math.Max(1, (stripe.Groups is null ? 1 : 2) * words));
+        Span<ulong> mask = scratch.Span[..words];
+        int count = SelectedBits(stripe, runs, mask, stripe.Groups is null ? default : scratch.Span.Slice(words, words));
+        if (count == 0)
+        {
+            batch.Dispose();
+            return null;
+        }
+        if (count == rows) return _filter is null ? batch : _filter.Apply(batch);
+        return _filter is null ? RowFilter.Keep(batch, mask, count) : _filter.Apply(batch, mask, count);
+    }
+
+    /// <summary>
+    /// The rows of <paramref name="runs"/> decoded from <paramref name="stripe"/> (bits of <paramref name="mask"/>, run
+    /// after run; the mask cleared first) that <see cref="OrcReadOptions.Rows"/> selects (null: all) and the stripe's
+    /// groups hold (null: all; <paramref name="scratch"/> as long as the mask for them), read from both without copying
+    /// either; returns how many.
+    /// </summary>
+    private int SelectedBits(OrcStripe stripe, ReadOnlySpan<OrcRun> runs, Span<ulong> mask, Span<ulong> scratch)
+    {
+        long first = _starts[stripe.Index];
+        mask.Clear();
+        int at = 0;
+        foreach (OrcRun run in runs)
+        {
+            if (_options.Rows is { } rows) rows.ToMask(first + run.Start, run.Rows, mask, at);
+            else Masks.SetRange(mask, at, run.Rows);
+            at += run.Rows;
+        }
+        if (stripe.Groups is { } groups)
+        {
+            scratch.Clear();
+            at = 0;
+            foreach (OrcRun run in runs)
+            {
+                groups.ToMask(run.Start, run.Rows, scratch, at);
+                at += run.Rows;
+            }
+            Masks.And(mask, scratch);
+        }
+        return Masks.Count(mask);
     }
 
     /// <summary>
@@ -685,9 +750,21 @@ public sealed class OrcReader : IDisposable
         if (stripe.Seek is null || _columns.Length == 0) return null;
         if (stripe.Runs is { } runs) return RunSlices(runs);
         long stride = _file.RowIndexStride, stripeRows = _file.StripeRows(stripe.Index), per = SliceGroups;
-        RowRanges? selected = Selected(stripe);
-        var (from, to) = GroupsHolding(selected, stripeRows);
-        long end = selected?.End ?? stripeRows;
+        // Where the rows selected begin and end: without groups left out, from the file's selection, not copied.
+        int from, to;
+        long end;
+        if (stripe.Groups is null && _options.Rows is { } rows)
+        {
+            (long First, long End) bounds = rows.Bounds(_starts[stripe.Index], stripeRows);
+            (from, to) = GroupsHolding(bounds);
+            end = bounds.End;
+        }
+        else
+        {
+            RowRanges? selected = Selected(stripe);
+            (from, to) = GroupsHolding(selected, stripeRows);
+            end = selected?.End ?? stripeRows;
+        }
         int groups = to - from, all = Groups(stripeRows);
         if (groups < 2 * per) return null;
         int k = (int)((groups + per - 1) / per);
@@ -854,10 +931,8 @@ public sealed class OrcReader : IDisposable
                 int rows = slices[i].Rows;
                 roots[i]!.EndStructs(rows);
                 RecordBatch batch = roots[i]!.ExportBatch(schema);
-                // The slice's rows selected, taken from the file's selection here (each slice's own ranges, side by side).
-                RowRanges? chosen = _options.Rows?.Slice(first + slices[i].Start, rows);
-                if (stripe.Groups?.Slice(slices[i].Start, rows) is { } groups) chosen = chosen?.Intersect(groups) ?? groups;
-                return Kept(batch, chosen?.RowCount == rows ? null : chosen, [new OrcRun(0, 0, rows, -1)], rows);
+                // The slice's rows selected, a mask made from the file's selection here (each slice's own, side by side).
+                return Kept(batch, stripe, [slices[i]], rows);
             }
         }
         catch

@@ -255,6 +255,28 @@ public sealed class OrcRowGroupTests
     }
 
     /// <summary>
+    /// Rows selected only outside the groups the filter leaves (selected 2000–2999, the filter's groups 5000–6999):
+    /// no batch at all, not an empty one, whether the groups are read from their positions or the stripe front to back.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Rows_selected_only_outside_the_groups_left_deliver_no_batch(bool seek)
+    {
+        using OrcFile file = OrcFile.Open(File1.Value);
+        using OrcReader reader = file.OpenReader(new OrcReadOptions
+        {
+            Columns = ["id"], Rows = RowRanges.Of([(2000, 1000)]), Filter = Between(5500, 6200), FilterRows = true, SeekRowGroups = seek,
+        });
+        int batches = 0;
+        foreach (RecordBatch batch in reader.ReadBatches())
+        {
+            using (batch) batches++;
+        }
+        Assert.Equal(0, batches);
+    }
+
+    /// <summary>
     /// The ids a read of the rows selected delivers (each checked against its row number), the groups left out as holding
     /// none of them, the stripes decoded as runs, the data bytes read and the stripes skipped, no group left.
     /// </summary>

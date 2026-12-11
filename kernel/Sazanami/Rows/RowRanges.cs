@@ -267,6 +267,33 @@ public sealed class RowRanges : IReadOnlyList<(long Start, long Count)>, IEquata
     }
 
     /// <summary>
+    /// Sets in <paramref name="mask"/> (<see cref="Filters.Masks"/> layout) bit <paramref name="at"/> + i for each row
+    /// <paramref name="start"/> + i of the set within <c>[<paramref name="start"/>, + <paramref name="count"/>)</c>,
+    /// leaving the other bits as they are; returns how many rows it set. A binary search, then a bit range per range
+    /// of the window: a reader's mask of the rows it selects among those it decoded, without copying the window's
+    /// ranges as <see cref="Slice"/> would.
+    /// </summary>
+    /// <exception cref="ArgumentException">The mask holds fewer than <paramref name="at"/> + <paramref name="count"/> bits.</exception>
+    public int ToMask(long start, int count, Span<ulong> mask, int at = 0)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(start);
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+        ArgumentOutOfRangeException.ThrowIfNegative(at);
+        if ((long)mask.Length * 64 < (long)at + count) throw new ArgumentException($"The mask holds fewer than {(long)at + count} bits.", nameof(mask));
+        long end = start + count;
+        int i = Array.BinarySearch(_ends, start);
+        int rows = 0;
+        for (i = i < 0 ? ~i : i + 1; i < _starts.Length && _starts[i] < end; i++)
+        {
+            long from = Math.Max(_starts[i], start);
+            int n = (int)(Math.Min(_ends[i], end) - from);
+            Filters.Masks.SetRange(mask, at + (int)(from - start), n);
+            rows += n;
+        }
+        return rows;
+    }
+
+    /// <summary>
     /// The first row of the set within <c>[<paramref name="start"/>, + <paramref name="count"/>)</c> and the row after its
     /// last one there, renumbered from <paramref name="start"/>; <c>(0, 0)</c> when none lies there. Two binary searches:
     /// where <see cref="Slice"/> would copy every range of the window only to tell whether it is empty or where it ends.

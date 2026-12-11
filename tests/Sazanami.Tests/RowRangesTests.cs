@@ -103,6 +103,17 @@ public class RowRangesTests
             Assert.Equal(ma.Skip(start).Take(count).Concat(Enumerable.Repeat(false, Universe - count)), Model(slice));
             // Its rows and bounds without the copy.
             Assert.Equal(slice.RowCount, a.CountWithin(start, count));
+            // As mask bits from a bit offset, the bits around them left as they were (set here).
+            int at = random.Next(70);
+            var mask = new ulong[(at + count + 63) / 64 + 1];
+            int before = random.Next(at + 1);
+            Kaminari.Sazanami.Filters.Masks.SetRange(mask, 0, before);
+            Assert.Equal(slice.RowCount, a.ToMask(start, count, mask, at));
+            for (int i = 0; i < mask.Length * 64; i++)
+            {
+                bool want = i < before || i >= at && i < at + count && ma[start + i - at];
+                Assert.True(want == ((mask[i >> 6] >> (i & 63) & 1) != 0), $"bit {i} (at {at}, window {start}+{count})");
+            }
             Assert.Equal(slice.IsEmpty ? (0L, 0L) : (slice[0].Start, slice.End), a.Bounds(start, count));
             int take = random.Next(Universe);
             RowRanges first = a.Take(take);

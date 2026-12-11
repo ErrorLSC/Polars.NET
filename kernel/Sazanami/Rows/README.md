@@ -16,6 +16,7 @@ operations over one, of your own.
 | The rows inside a window, renumbered from 0 (a row group's share of a file's selection) | `Slice(start, count)` |
 | Where a window's rows of the set start and end, or whether it holds any, without copying them | `Bounds(start, count)` |
 | How many rows of the set a window holds, without copying them | `CountWithin(start, count)` |
+| A window's rows of the set as bits of a mask (a reader's rows selected among those it decoded), without copying them | `ToMask(start, count, mask, at)` |
 | The first n rows of a set (a limit) | `Take(rows)` |
 | The blocks of n rows of a window that hold a row of the set (the row groups a reader decodes for a selection) | `Blocks(start, count, size)` |
 
