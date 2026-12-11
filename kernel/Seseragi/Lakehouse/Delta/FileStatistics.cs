@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Text.Unicode;
 using System.Diagnostics.CodeAnalysis;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Kernels;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Files.Parquet.Schema;
 using Kaminari.Seseragi.Files.Parquet.Thrift;
@@ -501,7 +502,8 @@ public static class FileStatistics
                     {
                         1 => new Bound { Kind = BoundKind.Integer, Integer = BinaryPrimitives.ReadInt32LittleEndian(bytes) },
                         2 => new Bound { Kind = BoundKind.Integer, Integer = BinaryPrimitives.ReadInt64LittleEndian(bytes) },
-                        _ when bytes.Length <= 16 => new Bound { Kind = BoundKind.Integer, Integer = BigEndian(bytes) },
+                        // Two's complement, big-endian: wider than 16 bytes only when the rest is sign extension, else a long decimal.
+                        _ when TwosComplement.TryReadInt128(bytes, out Int128 unscaled) => new Bound { Kind = BoundKind.Integer, Integer = unscaled },
                         _ => new Bound { Kind = BoundKind.LongDecimal, Bytes = slice },
                     };
                     return true;
@@ -551,14 +553,6 @@ public static class FileStatistics
             }
             return false;
 
-            // A two's complement big-endian integer of at most 16 bytes.
-            static Int128 BigEndian(ReadOnlySpan<byte> bytes)
-            {
-                Span<byte> wide = stackalloc byte[16];
-                wide[..^bytes.Length].Fill((bytes[0] & 0x80) != 0 ? (byte)0xFF : (byte)0);
-                bytes.CopyTo(wide[^bytes.Length..]);
-                return BinaryPrimitives.ReadInt128BigEndian(wide);
-            }
         }
 
         static int Compare(in Bound a, in Bound b, ReadOnlySpan<byte> footer) => (a.Kind, b.Kind) switch

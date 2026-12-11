@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Text;
 using Kaminari.Sazanami.Buffers;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -108,8 +109,7 @@ internal sealed class ParsedStatsText(IReadOnlySet<string> instantLeaves) : IDis
             {
                 int days = ((Date32Array)column.Values).GetValue(child)!.Value;
                 if ((long)EpochDay + days is not (>= 0 and <= 3_652_058)) continue; // DateOnly's range: 0001-01-01 to 9999-12-31
-                DateOnly.FromDayNumber(EpochDay + days).Deconstruct(out int year, out int month, out int day);
-                length = FormatDate(year, month, day, text);
+                length = IsoTemporal.FormatDate(days, text);
             }
             else if (column.Kind == Kind.Timestamp && (length = TimestampText((TimestampArray)column.Values, child, column.Instant, text)) == 0) continue;
             if (!first) Put(","u8);
@@ -192,27 +192,6 @@ internal sealed class ParsedStatsText(IReadOnlySet<string> instantLeaves) : IDis
         Kaminari.Sazanami.Text.DecimalText.Format(BinaryPrimitives.ReadInt128LittleEndian(array.ValueBuffer.Span.Slice((array.Offset + i) * 16, 16)),
             ((Decimal128Type)array.Data.DataType).Scale, strip: false, text);
 
-    /// <summary>Writes <c>yyyy-MM-dd</c>; returns its length.</summary>
-    private static int FormatDate(int year, int month, int day, Span<byte> text)
-    {
-        int at = Digits(text, 0, year, 4);
-        text[at++] = (byte)'-';
-        at = Digits(text, at, month, 2);
-        text[at++] = (byte)'-';
-        return Digits(text, at, day, 2);
-    }
-
-    /// <summary>Writes a non-negative number in exactly <paramref name="count"/> digits at <paramref name="at"/>; returns the end.</summary>
-    private static int Digits(Span<byte> text, int at, int value, int count)
-    {
-        for (int k = at + count - 1; k >= at; k--)
-        {
-            text[k] = (byte)('0' + value % 10);
-            value /= 10;
-        }
-        return at + count;
-    }
-
     /// <summary>A timestamp cut to milliseconds as Spark writes it; 0 when it is outside years 1 to 9999.</summary>
     private static int TimestampText(TimestampArray array, int i, bool int96, Span<byte> text)
     {
@@ -228,19 +207,14 @@ internal sealed class ParsedStatsText(IReadOnlySet<string> instantLeaves) : IDis
         const long Min = -62_135_596_800_000; // 0001-01-01T00:00:00Z
         const long Max = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
         if (millis is < Min or > Max) return 0;
-        DateTime time = DateTime.UnixEpoch.AddTicks(millis * TimeSpan.TicksPerMillisecond);
-        time.Deconstruct(out int year, out int month, out int day);
         // yyyy-MM-ddTHH:mm:ss.fff, then Z for an instant.
-        int at = FormatDate(year, month, day, text);
-        long ofDay = millis - FloorDiv(millis, 86_400_000) * 86_400_000;
+        long days = IsoTemporal.DaysOfMillis(millis);
+        long ofDay = millis - days * 86_400_000;
+        int at = IsoTemporal.FormatDate(days, text);
         text[at++] = (byte)'T';
-        at = Digits(text, at, (int)(ofDay / 3_600_000), 2);
-        text[at++] = (byte)':';
-        at = Digits(text, at, (int)(ofDay / 60_000 % 60), 2);
-        text[at++] = (byte)':';
-        at = Digits(text, at, (int)(ofDay / 1000 % 60), 2);
+        at += IsoTemporal.FormatClock((int)(ofDay / 1000), text[at..]);
         text[at++] = (byte)'.';
-        at = Digits(text, at, (int)(ofDay % 1000), 3);
+        at += IsoTemporal.FormatDigits(ofDay % 1000, 3, text[at..]);
         if (!string.IsNullOrEmpty(type.Timezone) || int96) text[at++] = (byte)'Z';
         return at;
 
