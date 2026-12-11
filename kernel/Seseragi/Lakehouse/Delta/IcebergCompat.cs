@@ -109,7 +109,7 @@ public static class IcebergCompat
     }
 
     /// <summary>The table features the compat version the properties turn on needs: its own, column mapping, and row tracking for version 3.</summary>
-    public static IEnumerable<string> RequiredFeatures(IReadOnlyDictionary<string, string> configuration) => EnabledVersion(configuration) switch
+    public static string[] RequiredFeatures(IReadOnlyDictionary<string, string> configuration) => EnabledVersion(configuration) switch
     {
         1 => [V1Feature, TableFeatures.ColumnMapping],
         2 => [V2Feature, TableFeatures.ColumnMapping],
@@ -118,7 +118,7 @@ public static class IcebergCompat
     };
 
     /// <summary>The ids of the list elements and map keys and values inside a field (<see cref="NestedIdsKey"/>), by path; empty when it has none.</summary>
-    public static IReadOnlyDictionary<string, int> NestedIds(StructField field)
+    public static Dictionary<string, int> NestedIds(StructField field)
     {
         ArgumentNullException.ThrowIfNull(field);
         var ids = new Dictionary<string, int>(StringComparer.Ordinal);

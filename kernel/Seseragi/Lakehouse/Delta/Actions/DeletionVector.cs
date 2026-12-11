@@ -55,6 +55,7 @@ public sealed class DeletionVector(RoaringBitmap64 rows) : IDisposable
     }
 
     /// <summary>The rows of an inline vector: its Z85 text decoded on the stack (native memory when large).</summary>
+    [System.Runtime.CompilerServices.SkipLocalsInit] // 1 KiB per vector read: the decoder writes every byte it hands back
     private static RoaringBitmap64 DecodeInline(DeletionVectorDescriptor descriptor)
     {
         const int StackBytes = 1024;
@@ -167,12 +168,12 @@ public sealed class DeletionVector(RoaringBitmap64 rows) : IDisposable
     /// <param name="prefixLength">The length of the random directory the file goes into (the descriptors carry it);
     /// 0 for the table root. See <see cref="FilePrefixes.ForDeletionVectors"/>.</param>
     /// <exception cref="DeltaException">The file could not be created.</exception>
-    public static IReadOnlyList<DeletionVectorDescriptor> WriteFile(
+    public static List<DeletionVectorDescriptor> WriteFile(
         IWritableFileSystem fileSystem, IReadOnlyList<DeletionVector> vectors, int prefixLength = 0) =>
         DualMode.Sync(WriteFileAsync(fileSystem, vectors, prefixLength, async: false, default));
 
     /// <inheritdoc cref="WriteFile"/>
-    public static async ValueTask<IReadOnlyList<DeletionVectorDescriptor>> WriteFileAsync(IWritableFileSystem fileSystem, IReadOnlyList<DeletionVector> vectors, int prefixLength, bool async, CancellationToken cancellationToken)
+    public static async ValueTask<List<DeletionVectorDescriptor>> WriteFileAsync(IWritableFileSystem fileSystem, IReadOnlyList<DeletionVector> vectors, int prefixLength, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(vectors);

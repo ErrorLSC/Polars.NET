@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Text.Json;
 
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
@@ -109,7 +110,7 @@ public sealed class StructField
         Name = name ?? Name, Type = type ?? Type, Nullable = nullable ?? Nullable, Metadata = metadata ?? Metadata, JsonMetadataKeys = JsonMetadataKeys,
     };
 
-    private static readonly IReadOnlySet<string> EmptySet = new HashSet<string>();
+    private static readonly IReadOnlySet<string> EmptySet = FrozenSet<string>.Empty;
 
     /// <summary>The column id under column mapping, or null when the field has none.</summary>
     public int? FieldId => Metadata.TryGetValue(ColumnIdKey, out string? id) && int.TryParse(id, out int value) ? value : null;
@@ -253,30 +254,25 @@ public sealed class StructType : DeltaType
         if (e.ValueKind != JsonValueKind.Object || !e.TryGetProperty("type", out JsonElement kind) || kind.ValueKind != JsonValueKind.String)
             throw new DeltaException($"Unexpected type in the table schema: {e.GetRawText()}");
 
-        switch (kind.GetString())
+        return kind.GetString() switch
         {
-            case "struct":
+            "struct" => new StructType([.. Prop(e, "fields").EnumerateArray().Select(ReadField)]),
+            "array" => new ArrayType(ReadType(Prop(e, "elementType")), Flag(e, "containsNull")),
+            "map" => new MapType(ReadType(Prop(e, "keyType")), ReadType(Prop(e, "valueType")), Flag(e, "valueContainsNull")),
+            _ => throw new DeltaException($"Unexpected type in the table schema: {e.GetRawText()}"),
+        };
+
+        static StructField ReadField(JsonElement f)
+        {
+            IReadOnlyDictionary<string, string> metadata = ReadMetadata(f, out IReadOnlySet<string> jsonKeys);
+            return new StructField
             {
-                List<StructField> fields = [];
-                foreach (JsonElement f in Prop(e, "fields").EnumerateArray())
-                {
-                    fields.Add(new StructField
-                    {
-                        Name = Prop(f, "name").GetString()!,
-                        Type = ReadType(Prop(f, "type")),
-                        Nullable = !f.TryGetProperty("nullable", out JsonElement n) || n.ValueKind != JsonValueKind.False,
-                        Metadata = ReadMetadata(f, out IReadOnlySet<string> jsonKeys),
-                        JsonMetadataKeys = jsonKeys,
-                    });
-                }
-                return new StructType(fields);
-            }
-            case "array":
-                return new ArrayType(ReadType(Prop(e, "elementType")), Flag(e, "containsNull"));
-            case "map":
-                return new MapType(ReadType(Prop(e, "keyType")), ReadType(Prop(e, "valueType")), Flag(e, "valueContainsNull"));
-            default:
-                throw new DeltaException($"Unexpected type in the table schema: {e.GetRawText()}");
+                Name = Prop(f, "name").GetString()!,
+                Type = ReadType(Prop(f, "type")),
+                Nullable = !f.TryGetProperty("nullable", out JsonElement n) || n.ValueKind != JsonValueKind.False,
+                Metadata = metadata,
+                JsonMetadataKeys = jsonKeys,
+            };
         }
     }
 
@@ -305,7 +301,7 @@ public sealed class StructType : DeltaType
 
     private static IReadOnlyDictionary<string, string> ReadMetadata(JsonElement field, out IReadOnlySet<string> jsonKeys)
     {
-        jsonKeys = new HashSet<string>();
+        jsonKeys = FrozenSet<string>.Empty;
         if (!field.TryGetProperty("metadata", out JsonElement m) || m.ValueKind != JsonValueKind.Object) return EmptyMap.Instance;
 
         Dictionary<string, string>? map = null;
@@ -330,6 +326,6 @@ public sealed class StructType : DeltaType
 
 internal static class EmptyMap
 {
-    public static readonly IReadOnlyDictionary<string, string> Instance = new Dictionary<string, string>();
-    public static readonly IReadOnlyDictionary<string, string?> Nullable = new Dictionary<string, string?>();
+    public static readonly IReadOnlyDictionary<string, string> Instance = FrozenDictionary<string, string>.Empty;
+    public static readonly IReadOnlyDictionary<string, string?> Nullable = FrozenDictionary<string, string?>.Empty;
 }

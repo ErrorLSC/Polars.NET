@@ -194,7 +194,7 @@ public static class FileStatistics
         return new LeafPlacement
         {
             Key = key, Schema = schema, Paths = paths, Types = types, Element = element, Ordinal = ordinal,
-            LeafCount = leafCount, LeavesAt = [.. byChunk.Select(l => l is null ? [] : l.ToArray())],
+            LeafCount = leafCount, LeavesAt = [.. byChunk.Select(l => l is null ? [] : (int[])[.. l])],
         };
 
         // Indexes the flattened schema: for each element the index after its subtree and the ordinal of its first leaf (a
@@ -764,6 +764,7 @@ public static class FileStatistics
         }
 
         // Writes a bound as the log holds it.
+        [System.Runtime.CompilerServices.SkipLocalsInit] // per bound: the text is written before it is read
         static void Write(Utf8JsonWriter json, in Bound bound, DeltaType type, ReadOnlySpan<byte> footer)
         {
             Span<byte> text = stackalloc byte[64];
@@ -846,7 +847,7 @@ public static class FileStatistics
     /// <param name="dataFields">The table columns that are not partition columns, in schema order.</param>
     /// <param name="configuration">The table properties.</param>
     /// <returns>Paths of fields from a column down to the leaf, in schema order.</returns>
-    public static IReadOnlyList<StructField[]> IndexedLeaves(IReadOnlyList<StructField> dataFields, IReadOnlyDictionary<string, string>? configuration) =>
+    public static List<StructField[]> IndexedLeaves(IReadOnlyList<StructField> dataFields, IReadOnlyDictionary<string, string>? configuration) =>
         IndexedLeaves(dataFields, configuration, includeContainers: false);
 
     /// <summary>
@@ -854,7 +855,7 @@ public static class FileStatistics
     /// maps kept when <paramref name="includeContainers"/>: Spark counts their nulls (a checkpoint's
     /// <c>nullCount</c> lists them) though it keeps no bounds for them.
     /// </summary>
-    internal static IReadOnlyList<StructField[]> IndexedLeaves(
+    internal static List<StructField[]> IndexedLeaves(
         IReadOnlyList<StructField> dataFields, IReadOnlyDictionary<string, string>? configuration, bool includeContainers)
     {
         ArgumentNullException.ThrowIfNull(dataFields);

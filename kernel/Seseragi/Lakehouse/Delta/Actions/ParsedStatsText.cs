@@ -95,6 +95,7 @@ internal sealed class ParsedStatsText(IReadOnlySet<string> instantLeaves) : IDis
         return columns;
     }
 
+    [System.Runtime.CompilerServices.SkipLocalsInit] // per value: the text is written before it is read
     private void WriteStruct(Column[] columns, int child)
     {
         Put("{"u8);

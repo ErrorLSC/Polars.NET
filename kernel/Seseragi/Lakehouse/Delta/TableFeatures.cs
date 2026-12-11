@@ -147,7 +147,7 @@ public static class TableFeatures
     ]).ToFrozenSet(StringComparer.Ordinal);
 
     /// <summary>The writer features a protocol puts in force: listed for version 7, implied by the older versions.</summary>
-    public static IEnumerable<string> WriterFeaturesOf(ProtocolAction protocol)
+    public static IReadOnlyList<string> WriterFeaturesOf(ProtocolAction protocol)
     {
         ArgumentNullException.ThrowIfNull(protocol);
         if (protocol.MinWriterVersion >= 7) return protocol.WriterFeatures ?? [];
@@ -216,7 +216,7 @@ public static class TableFeatures
     }
 
     /// <summary>The reader features a protocol puts in force: listed for version 3, column mapping for version 2.</summary>
-    public static IEnumerable<string> ReaderFeaturesOf(ProtocolAction protocol)
+    public static IReadOnlyList<string> ReaderFeaturesOf(ProtocolAction protocol)
     {
         ArgumentNullException.ThrowIfNull(protocol);
         if (protocol.MinReaderVersion >= 3) return protocol.ReaderFeatures ?? [];

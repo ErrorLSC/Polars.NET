@@ -352,7 +352,7 @@ internal sealed partial class CheckpointStatistics
             {
                 using JsonDocument document = JsonDocument.Parse(json);
                 var output = new System.Buffers.ArrayBufferWriter<byte>(json.Length);
-                using (var writer = new Utf8JsonWriter(output, new JsonWriterOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
+                using (var writer = new Utf8JsonWriter(output, ActionWriter.JsonOptions))
                     Write(document.RootElement, writer);
                 return output; // a rare row: managed is fine
             }

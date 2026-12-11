@@ -48,7 +48,7 @@ public static class Constraints
 
     /// <summary>The table's column defaults, in schema order.</summary>
     /// <exception cref="DeltaProtocolException">A nested field has a default (Spark gives top-level columns one).</exception>
-    public static IReadOnlyList<DeltaColumnDefault> ColumnDefaults(StructType schema)
+    public static DeltaColumnDefault[] ColumnDefaults(StructType schema)
     {
         ArgumentNullException.ThrowIfNull(schema);
         foreach (StructField field in schema.Fields)
@@ -71,7 +71,7 @@ public static class Constraints
 
     /// <summary>The table's generated columns, in schema order.</summary>
     /// <exception cref="DeltaProtocolException">A nested field is generated (Delta generates top-level columns).</exception>
-    public static IReadOnlyList<DeltaGeneratedColumn> GeneratedColumns(StructType schema)
+    public static DeltaGeneratedColumn[] GeneratedColumns(StructType schema)
     {
         ArgumentNullException.ThrowIfNull(schema);
         foreach (StructField field in schema.Fields)
@@ -86,14 +86,14 @@ public static class Constraints
     /// </summary>
     /// <exception cref="DeltaProtocolException">An invariant is not of the form Delta writes, or sits inside an array
     /// or a map.</exception>
-    public static IReadOnlyList<DeltaConstraint> Of(MetadataAction metadata)
+    public static List<DeltaConstraint> Of(MetadataAction metadata)
     {
         ArgumentNullException.ThrowIfNull(metadata);
         return Of(StructType.Parse(metadata.SchemaString), metadata.Configuration);
     }
 
     /// <inheritdoc cref="Of(MetadataAction)"/>
-    public static IReadOnlyList<DeltaConstraint> Of(StructType schema, IReadOnlyDictionary<string, string> configuration)
+    public static List<DeltaConstraint> Of(StructType schema, IReadOnlyDictionary<string, string> configuration)
     {
         ArgumentNullException.ThrowIfNull(schema);
         ArgumentNullException.ThrowIfNull(configuration);

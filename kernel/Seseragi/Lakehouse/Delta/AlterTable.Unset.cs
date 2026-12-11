@@ -67,17 +67,21 @@ public static partial class AlterTable
     /// <summary>Why a property cannot be removed by <see cref="UnsetProperties"/>; null when it can.</summary>
     private static string? UnsetRefused(string key)
     {
+        return key switch
+        {
+            _ when Is(TableFeatures.ColumnMappingModeKey) =>
+                $"The property {key} cannot be removed: drop column mapping with Delta.DropFeature(\"columnMapping\"), which rewrites the files under their column names.",
+            _ when key.StartsWith(ConstraintPrefix, StringComparison.OrdinalIgnoreCase) =>
+                $"The property {key} cannot be removed: drop CHECK constraints with Delta.DropConstraint.",
+            _ when key.StartsWith(FeaturePrefix, StringComparison.OrdinalIgnoreCase) || Is(MinReaderVersionKey) || Is(MinWriterVersionKey) =>
+                $"The property {key} cannot be removed: the protocol is not lowered this way; drop table features with Delta.DropFeature.",
+            _ when Is(SchemaEvolution.MaxColumnIdKey) || Is(RowTracking.MaterializedRowIdKey) || Is(RowTracking.MaterializedRowCommitVersionKey)
+                   || Is(CommitTimeline.EnablementVersionKey) || Is(CommitTimeline.EnablementTimestampKey)
+                   || Is(TableFeatures.RequireCheckpointProtectionBeforeVersionKey) =>
+                $"The property {key} cannot be removed: the table keeps it itself.",
+            _ => null,
+        };
+
         bool Is(string other) => string.Equals(key, other, StringComparison.OrdinalIgnoreCase);
-        if (Is(TableFeatures.ColumnMappingModeKey))
-            return $"The property {key} cannot be removed: drop column mapping with Delta.DropFeature(\"columnMapping\"), which rewrites the files under their column names.";
-        if (key.StartsWith(ConstraintPrefix, StringComparison.OrdinalIgnoreCase))
-            return $"The property {key} cannot be removed: drop CHECK constraints with Delta.DropConstraint.";
-        if (key.StartsWith(FeaturePrefix, StringComparison.OrdinalIgnoreCase) || Is(MinReaderVersionKey) || Is(MinWriterVersionKey))
-            return $"The property {key} cannot be removed: the protocol is not lowered this way; drop table features with Delta.DropFeature.";
-        if (Is(SchemaEvolution.MaxColumnIdKey) || Is(RowTracking.MaterializedRowIdKey) || Is(RowTracking.MaterializedRowCommitVersionKey)
-            || Is(CommitTimeline.EnablementVersionKey) || Is(CommitTimeline.EnablementTimestampKey)
-            || Is(TableFeatures.RequireCheckpointProtectionBeforeVersionKey))
-            return $"The property {key} cannot be removed: the table keeps it itself.";
-        return null;
     }
 }

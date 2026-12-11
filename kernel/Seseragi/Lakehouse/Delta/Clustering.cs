@@ -38,7 +38,7 @@ public static class Clustering
     /// after <c>CLUSTER BY NONE</c>.
     /// </summary>
     /// <exception cref="DeltaProtocolException">The domain does not hold clustering columns.</exception>
-    public static IReadOnlyList<string[]>? PhysicalColumns(IReadOnlyDictionary<string, DomainMetadataAction> domains)
+    public static List<string[]>? PhysicalColumns(IReadOnlyDictionary<string, DomainMetadataAction> domains)
     {
         ArgumentNullException.ThrowIfNull(domains);
         if (!domains.TryGetValue(Domain, out DomainMetadataAction? domain) || domain.Removed) return null;

@@ -59,7 +59,7 @@ internal sealed class LogReplay
     /// <summary>The files that are part of the table, oldest commit first.</summary>
     public List<AddAction> ActiveFiles()
     {
-        var files = new List<AddAction>(_active);
+        List<AddAction> files = [.. _active];
         files.Reverse();
         return files;
     }

@@ -31,11 +31,11 @@ public static class LogCleanup
     /// <param name="fileSystem">The table storage.</param>
     /// <param name="snapshot">The latest state of the table; its properties decide the retention.</param>
     /// <param name="now">The clock; the current time when null.</param>
-    public static IReadOnlyList<string> Run(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now = null) =>
+    public static List<string> Run(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now = null) =>
         DualMode.Sync(RunAsync(fileSystem, snapshot, now, async: false, default));
 
     /// <inheritdoc cref="Run"/>
-    public static async ValueTask<IReadOnlyList<string>> RunAsync(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
+    public static async ValueTask<List<string>> RunAsync(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(snapshot);
@@ -57,11 +57,11 @@ public static class LogCleanup
     /// <param name="fileSystem">The table storage.</param>
     /// <param name="snapshot">The latest state of the table, with the checkpoint the history may be truncated to.</param>
     /// <param name="now">The clock; the current time when null.</param>
-    public static IReadOnlyList<string> Truncate(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now = null) =>
+    public static List<string> Truncate(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now = null) =>
         DualMode.Sync(TruncateAsync(fileSystem, snapshot, now, async: false, default));
 
     /// <inheritdoc cref="Truncate"/>
-    public static async ValueTask<IReadOnlyList<string>> TruncateAsync(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
+    public static async ValueTask<List<string>> TruncateAsync(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset? now, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         ArgumentNullException.ThrowIfNull(snapshot);
@@ -70,7 +70,7 @@ public static class LogCleanup
         return await CleanAsync(fileSystem, snapshot, cutoff, async, cancellationToken).ConfigureAwait(false);
     }
 
-    private static async ValueTask<IReadOnlyList<string>> CleanAsync(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset cutoff, bool async, CancellationToken cancellationToken)
+    private static async ValueTask<List<string>> CleanAsync(IWritableFileSystem fileSystem, Snapshot snapshot, DateTimeOffset cutoff, bool async, CancellationToken cancellationToken)
     {
         List<LogFile> files = await LogSegment.ListLogAsync(fileSystem, null, async, cancellationToken).ConfigureAwait(false);
         long keepFrom = Boundary(files, snapshot.Version, cutoff);

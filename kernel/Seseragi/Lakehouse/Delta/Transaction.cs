@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
@@ -279,7 +280,8 @@ public sealed class Transaction
                 actions.AddRange(_actions);
             }
 
-            byte[] content = ActionWriter.WriteCommit(actions);
+            using NativeBufferWriter written = ActionWriter.WriteCommitBuffer(actions);
+            ReadOnlyMemory<byte> content = written.WrittenMemory;
             // A table with UniForm Iceberg whose catalog keeps its Iceberg metadata: this attempt converted first, as
             // Delta Spark does (the catalog takes no commit of such a table without it).
             UniformConversion.Result? uniform = catalog is not null && IcebergCompat.UniformIceberg(metadata.Configuration)
@@ -352,7 +354,7 @@ public sealed class Transaction
     /// the catalog ratify it, then publishes it. False when another writer's commit took the version. Not cancelled:
     /// it is the commit itself.
     /// </summary>
-    private async ValueTask<bool> TryCommitThroughCatalogAsync(ICatalogCommitter catalog, long version, byte[] content, long inCommitTimestamp,
+    private async ValueTask<bool> TryCommitThroughCatalogAsync(ICatalogCommitter catalog, long version, ReadOnlyMemory<byte> content, long inCommitTimestamp,
         UniformIcebergMetadata? uniform, bool async)
     {
         CancellationToken none = CancellationToken.None;
@@ -502,7 +504,7 @@ public sealed class Transaction
     private void Validate(MetadataAction metadata)
     {
         bool appendOnly = TableFeatures.IsTrue(metadata.Configuration, TableFeatures.AppendOnlyKey);
-        var added = new HashSet<(string, string?)>();
+        HashSet<(string, string?)> added = [];
         foreach (DeltaAction action in _actions)
         {
             switch (action)
