@@ -67,6 +67,7 @@ public class ArrowConcatTests
             Assert.Equal(expected.Count, joined.Length);
             Assert.Equal(expected.Count(v => v == "null"), column.NullCount);
             Assert.Equal(expected, Enumerable.Range(0, column.Length).Select(i => ReadAny(kind, column, i)));
+            BitmapTails.AssertClear(column, $"round {round}: {kind}");
         }
     }
 

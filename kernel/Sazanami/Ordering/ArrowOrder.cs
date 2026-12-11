@@ -691,6 +691,9 @@ public static class ArrowOrder
     {
         protected override ReadOnlySpan<byte> Get(int i) => array.GetBytes(i);
 
+        // Its scratch (about 49 KB a chunk of rows: each row's bytes' place and length) is written before it is read:
+        // not zeroed per chunk.
+        [System.Runtime.CompilerServices.SkipLocalsInit]
         public override unsafe void ValuePairs(int first, int n, bool descending, Span<ulong> bad, Span<ulong> tie, bool ties, ReadOnlySpan<ulong> both)
         {
             ArrowBuffer[] buffers = Array.Data.Buffers;

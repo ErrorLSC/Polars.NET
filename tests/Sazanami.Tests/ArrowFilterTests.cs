@@ -44,23 +44,6 @@ public class ArrowFilterTests
         : a is double x && b is double y ? BitConverter.DoubleToInt64Bits(x) == BitConverter.DoubleToInt64Bits(y) || double.IsNaN(x) && double.IsNaN(y)
         : Compare(a, b) == 0;
 
-    /// <summary>
-    /// Leaves blocks of the native pool of the sizes a filter of <paramref name="length"/> rows takes full of 0xA5:
-    /// output buffers are not zeroed, so a byte a kernel leaves unwritten shows as garbage.
-    /// </summary>
-    private static unsafe void Dirty(int length)
-    {
-        long[] sizes = [8, Masks.Words(length) * 8L, length + 1L, 2L * length, 4L * (length + 1), 8L * (length + 1), 16L * length, 32L * length, 64L * length];
-        var blocks = new nint[sizes.Length];
-        for (int i = 0; i < sizes.Length; i++)
-        {
-            byte* p = Kaminari.Sazanami.Buffers.NativeMemoryPool.Alloc(Math.Max(8, sizes[i]));
-            new Span<byte>(p, (int)Math.Max(8, sizes[i])).Fill(0xA5);
-            blocks[i] = (nint)p;
-        }
-        foreach (nint p in blocks) Kaminari.Sazanami.Buffers.NativeMemoryPool.Free((void*)p);
-    }
-
     [Fact]
     public void RandomArrays_KeepTheSelectedRows()
     {
@@ -82,15 +65,13 @@ public class ArrowFilterTests
             IArrowArray array = offset == 0 ? whole : ArrowArrayFactory.Slice(whole, offset, length);
             ulong[] mask = RandomMask(random, length);
             bool? share = random.Next(3) switch { 0 => true, 1 => false, _ => null };
-            Dirty(length);
             using IArrowArray filtered = ArrowFilter.Filter(array, mask, share);
             int[] kept = [.. Enumerable.Range(0, length).Where(i => (mask[i >> 6] >> (i & 63) & 1) != 0)];
             string where = $"round {round}: {kind} length {length} offset {offset} kept {kept.Length}";
             Assert.True(kept.Length == filtered.Length, where);
             Assert.Equal(filtered.NullCount, Enumerable.Range(0, filtered.Length).Count(filtered.IsNull));
             if (filtered.NullCount == 0) Assert.True(filtered.Data.Buffers[0].IsEmpty, $"{where}: a validity buffer without nulls");
-            // The validity's bits past the last row are clear (its buffers are not zeroed first).
-            else if (filtered.Length % 8 != 0) Assert.True(filtered.Data.Buffers[0].Span[filtered.Length / 8] >> (filtered.Length % 8) == 0, $"{where}: validity bits past the last row");
+            BitmapTails.AssertClear(filtered, where); // (its buffers are not zeroed first: poisoned here)
             for (int j = 0; j < kept.Length; j++)
             {
                 object? want = values[offset + kept[j]], got = Read(kind, filtered, j);

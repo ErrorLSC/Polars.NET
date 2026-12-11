@@ -431,7 +431,7 @@ internal sealed unsafe class UnifyConversion(DictionaryType target, GlobalDictio
         ReadOnlySpan<int> ids = source.Dictionary is { } values ? dictionary.Ids(values) : [];
         if (dictionary.Count - 1L > _most)
             throw new OverflowException($"'{dictionary.Path}': {dictionary.Count} distinct dictionary values cannot be indexed by {target.IndexType.Name} indices (declare a wider index type).");
-        var indices = (byte*)export.Allocate(Math.Max(1, length) * (long)_width);
+        var indices = (byte*)export.AllocateUninitialized(Math.Max(1, length) * (long)_width); // a null's index written 0
         var valid = (ulong*)export.Allocate(Math.Max(1, Filters.Masks.Words(length)) * 8L);
         long nulls = 0;
         var slots = new Slots(source, 1, indexType);
@@ -443,10 +443,11 @@ internal sealed unsafe class UnifyConversion(DictionaryType target, GlobalDictio
                 long index = slots[i];
                 id = (ulong)index < (ulong)ids.Length ? ids[(int)index] : throw new InvalidDataException($"Dictionary index {index} is past its {ids.Length} entries.");
             }
-            if (id < 0)
+            bool isNull = id < 0;
+            if (isNull)
             {
                 nulls++;
-                continue;
+                id = 0;
             }
             switch (_width)
             {
@@ -455,7 +456,7 @@ internal sealed unsafe class UnifyConversion(DictionaryType target, GlobalDictio
                 case 4: ((int*)indices)[i] = id; break;
                 default: ((long*)indices)[i] = id; break;
             }
-            valid[i >> 6] |= 1UL << (i & 63);
+            if (!isNull) valid[i >> 6] |= 1UL << (i & 63);
         }
         NativeCArray* snapshot = dictionary.Snapshot(export);
         return export.NewArray(length, nulls, [nulls == 0 ? 0 : (nint)valid, (nint)indices], [], snapshot);

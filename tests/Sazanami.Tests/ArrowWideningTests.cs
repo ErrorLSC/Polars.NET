@@ -198,6 +198,7 @@ public class ArrowWideningTests
                     using var converted = (IArrowArray)conversion.Convert(source);
                     Assert.Equal(length, converted.Length);
                     Assert.Equal(values.Skip(offset).Count(v => v is null), converted.NullCount);
+                    BitmapTails.AssertClear(converted, $"{from.Name} -> {to.Name}, {length} rows");
                     for (int i = 0; i < length; i++)
                     {
                         double? expected = values[offset + i] is { } v ? Expected(from, to, v) : null;

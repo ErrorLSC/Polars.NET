@@ -38,7 +38,7 @@ internal static unsafe class ArrowNulls
             {
                 ArrowBuffer buffer = data.Buffers[b];
                 if (buffer.IsEmpty || export.TryShare(buffer, out buffers[b])) continue;
-                byte* copy = (byte*)export.Allocate(buffer.Length);
+                byte* copy = (byte*)export.AllocateUninitialized(buffer.Length);
                 buffer.Span.CopyTo(new Span<byte>(copy, buffer.Length));
                 buffers[b] = (nint)copy;
             }

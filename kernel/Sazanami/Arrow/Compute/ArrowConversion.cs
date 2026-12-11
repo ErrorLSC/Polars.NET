@@ -57,7 +57,7 @@ internal abstract unsafe class ArrowConversion(IArrowType target)
         {
             ArrowBuffer buffer = data.Buffers[b];
             if (buffer.IsEmpty || export.TryShare(buffer, out pointers[b])) continue;
-            byte* copy = (byte*)export.Allocate(buffer.Length);
+            byte* copy = (byte*)export.AllocateUninitialized(buffer.Length);
             buffer.Span.CopyTo(new Span<byte>(copy, buffer.Length));
             pointers[b] = (nint)copy;
         }
@@ -75,7 +75,8 @@ internal abstract unsafe class ArrowConversion(IArrowType target)
         int nulls = NullCount(data);
         if (nulls == 0) return (0, 0);
         long bytes = Masks.Words(data.Length) * 8L;
-        byte* bits = (byte*)export.Allocate(bytes);
+        byte* bits = (byte*)export.AllocateUninitialized(bytes);
+        ((ulong*)bits)[bytes / 8 - 1] = 0; // the bits past the last row clear (the copy leaves them as they are)
         Bits.Copy(data.Buffers[0].Span, data.Offset, new Span<byte>(bits, (int)bytes), 0, data.Length);
         return ((nint)bits, nulls);
     }
@@ -167,7 +168,7 @@ internal sealed unsafe class NumericConversion<TFrom, TTo>(IArrowType target) : 
     internal override NativeCArray* Build(NativeBatchExport export, ArrayData source)
     {
         var (validity, nulls) = Validity(export, source);
-        var values = (TTo*)export.Allocate((long)source.Length * sizeof(TTo));
+        var values = (TTo*)export.AllocateUninitialized((long)source.Length * sizeof(TTo));
         NumericKernels.Convert(Values<TFrom>(source), new Span<TTo>(values, source.Length));
         return export.NewArray(source.Length, nulls, [validity, (nint)values], []);
     }
@@ -183,7 +184,7 @@ internal sealed unsafe class ScaleConversion(IArrowType target, int sourceWidth,
     {
         var (validity, nulls) = Validity(export, source);
         int length = source.Length;
-        void* values = export.Allocate((long)length * targetWidth);
+        void* values = export.AllocateUninitialized((long)length * targetWidth);
         ReadOnlySpan<int> narrow = sourceWidth == 4 ? Values<int>(source) : default;
         ReadOnlySpan<long> wide = sourceWidth == 8 ? Values<long>(source) : default;
         for (int i = 0; i < length; i++)
@@ -232,7 +233,7 @@ internal sealed unsafe class DecimalConversion : ArrowConversion
         int length = source.Length;
         if (Target is Decimal256Type)
         {
-            var wide = (byte*)export.Allocate(length * 32L);
+            var wide = (byte*)export.AllocateUninitialized(length * 32L);
             BigInteger wideFactor = BigInteger.Pow(10, _shift);
             for (int i = 0; i < length; i++)
                 Decimals.Write256(IsValid(source, i) ? Decimals.ReadBig(_source, source, i) * wideFactor : BigInteger.Zero, new Span<byte>(wide + 32L * i, 32));
@@ -241,7 +242,7 @@ internal sealed unsafe class DecimalConversion : ArrowConversion
 
         Int128 factor = Decimals.Pow10(_shift);
         int width = Target switch { Decimal32Type => 4, Decimal64Type => 8, _ => 16 };
-        void* values = export.Allocate(length * (long)width);
+        void* values = export.AllocateUninitialized(length * (long)width);
         for (int i = 0; i < length; i++)
         {
             // Null slots hold anything: zero, never an overflow.
@@ -266,7 +267,7 @@ internal sealed unsafe class DecimalToFloatConversion(IArrowType source, IArrowT
     {
         var (validity, nulls) = Validity(export, data);
         int length = data.Length, width = Target switch { HalfFloatType => 2, FloatType => 4, _ => 8 };
-        var values = (byte*)export.Allocate((long)length * width);
+        var values = (byte*)export.AllocateUninitialized((long)length * width);
         for (int i = 0; i < length; i++)
         {
             double value = ToDouble(Decimals.ReadBig(source, data, i), _scale);
@@ -498,7 +499,7 @@ internal sealed unsafe class DictionaryIndexConversion(DictionaryType target, Ar
         var (validity, nulls) = Validity(export, source);
         var from = (IntegerType)((DictionaryType)source.DataType).IndexType;
         int width = ((IntegerType)target.IndexType).BitWidth / 8;
-        var indices = (byte*)export.Allocate(Math.Max(1, source.Length) * (long)width);
+        var indices = (byte*)export.AllocateUninitialized(Math.Max(1, source.Length) * (long)width);
         var slots = new Slots(source, 1, from);
         for (int i = 0; i < source.Length; i++)
         {
@@ -530,7 +531,7 @@ internal sealed unsafe class DictionaryEncodeConversion(DictionaryType target, A
         if (source.Length - 1 > most)
             throw new OverflowException($"{source.Length} values cannot be indexed by the dictionary's {index.Name} indices.");
         var (validity, nulls) = Validity(export, source);
-        var indices = (byte*)export.Allocate(Math.Max(1, source.Length) * (long)width);
+        var indices = (byte*)export.AllocateUninitialized(Math.Max(1, source.Length) * (long)width);
         for (int i = 0; i < source.Length; i++)
         {
             switch (width)
@@ -612,7 +613,7 @@ internal sealed unsafe class RelayoutConversion(IArrowType target) : ArrowConver
     {
         var (validity, nulls) = Validity(export, source);
         ReadOnlySpan<int> offsets = source.Buffers[1].Span.CastTo<int>().Slice(source.Offset, source.Length + 1);
-        var wide = (long*)export.Allocate((source.Length + 1) * 8L);
+        var wide = (long*)export.AllocateUninitialized((source.Length + 1) * 8L);
         for (int i = 0; i <= source.Length; i++) wide[i] = offsets[i];
         return export.NewArray(source.Length, nulls, [validity, (nint)wide, Data(export, source.Buffers[2])], []);
     }
@@ -626,7 +627,7 @@ internal sealed unsafe class RelayoutConversion(IArrowType target) : ArrowConver
     {
         var (validity, nulls) = Validity(export, source);
         ReadOnlySpan<long> offsets = source.Buffers[1].Span.CastTo<long>().Slice(source.Offset, source.Length + 1);
-        var narrow = (int*)export.Allocate((source.Length + 1) * 4L);
+        var narrow = (int*)export.AllocateUninitialized((source.Length + 1) * 4L);
         for (int i = 0; i <= source.Length; i++) narrow[i] = (int)offsets[i];
         return export.NewArray(source.Length, nulls, [validity, (nint)narrow, Data(export, source.Buffers[2])], []);
     }
@@ -636,7 +637,7 @@ internal sealed unsafe class RelayoutConversion(IArrowType target) : ArrowConver
     {
         if (buffer.IsEmpty) return 0;
         if (export.TryShare(buffer, out nint pointer)) return pointer;
-        byte* copy = (byte*)export.Allocate(buffer.Length);
+        byte* copy = (byte*)export.AllocateUninitialized(buffer.Length);
         buffer.Span.CopyTo(new Span<byte>(copy, buffer.Length));
         return (nint)copy;
     }

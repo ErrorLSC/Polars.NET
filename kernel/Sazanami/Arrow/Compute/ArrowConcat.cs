@@ -129,7 +129,8 @@ internal static unsafe class ArrowConcat
                 throw new NotSupportedException("Concatenating dictionary arrays is not supported (their dictionaries would have to be unified).");
             case BooleanType:
             {
-                var values = (byte*)export.Allocate(((total + 63) >> 6) * 8);
+                var values = (byte*)export.AllocateUninitialized(((total + 63) >> 6) * 8);
+                if (total > 0) ((ulong*)values)[(total - 1) >> 6] = 0; // the bits past the last row clear (copies leave them)
                 long at = 0;
                 foreach (ArrayData part in parts)
                 {
@@ -181,7 +182,8 @@ internal static unsafe class ArrowConcat
         bool any = false;
         foreach (ArrayData part in parts) any |= part.NullCount != 0 && !part.Buffers[0].IsEmpty;
         if (!any) return (0, 0);
-        var bitmap = (byte*)export.Allocate(((total + 63) >> 6) * 8);
+        var bitmap = (byte*)export.AllocateUninitialized(((total + 63) >> 6) * 8);
+        if (total > 0) ((ulong*)bitmap)[(total - 1) >> 6] = 0; // the bits past the last row clear (copies leave them)
         var target = new Span<byte>(bitmap, (int)((total + 7) >> 3));
         long at = 0;
         foreach (ArrayData part in parts)

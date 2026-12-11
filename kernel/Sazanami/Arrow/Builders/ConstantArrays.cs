@@ -47,6 +47,14 @@ internal static unsafe class ConstantArrays
         }
     }
 
+    /// <summary>Sets the bits of <paramref name="length"/> rows, those past the last row clear.</summary>
+    private static void SetAll(byte* bits, int length)
+    {
+        int bytes = (length + 7) / 8;
+        new Span<byte>(bits, bytes).Fill(0xFF);
+        if ((length & 7) != 0) bits[bytes - 1] = (byte)((1 << (length & 7)) - 1);
+    }
+
     /// <summary>
     /// <paramref name="length"/> rows of <paramref name="value"/> in the export's memory: nulls of any type; booleans,
     /// fixed-width values, strings and binaries in any layout (views pointing at one copy of the bytes), structs (their
@@ -64,7 +72,7 @@ internal static unsafe class ConstantArrays
             {
                 long bytes = (length + 7) / 8;
                 var data = (byte*)export.Allocate(bytes);
-                if ((bool)value.Value) new Span<byte>(data, (int)bytes).Fill(0xFF);
+                if ((bool)value.Value) SetAll(data, length);
                 return export.NewArray(length, 0, [0, (nint)data], []);
             }
             case DictionaryType d: // (a fixed-width type to Apache.Arrow: before those)
@@ -156,12 +164,15 @@ internal static unsafe class ConstantArrays
                 {
                     nint validity = valid ? 0 : (nint)export.Allocate((length + 7) / 8); // zeroed: every row null
                     long bytes = type is BooleanType ? (length + 7) / 8 : (long)((FixedWidthType)type).BitWidth / 8 * length;
-                    var data = (byte*)export.Allocate(bytes);
+                    // Written whole below: a boolean's bits set or clear, a value doubled over the rest, nulls' slots zero.
+                    var data = (byte*)export.AllocateUninitialized(bytes);
                     if (type is BooleanType)
                     {
-                        if (valid && ((BooleanArray)source).GetValue(index) == true) new Span<byte>(data, (int)bytes).Fill(0xFF);
+                        if (valid && ((BooleanArray)source).GetValue(index) == true) SetAll(data, length);
+                        else new Span<byte>(data, (int)bytes).Clear();
                     }
-                    else if (valid && length > 0)
+                    else if (!valid || length == 0) new Span<byte>(data, (int)bytes).Clear();
+                    else
                     {
                         int width = ((FixedWidthType)type).BitWidth / 8;
                         source.Data.Buffers[1].Span.Slice((source.Offset + index) * width, width).CopyTo(new Span<byte>(data, width));
