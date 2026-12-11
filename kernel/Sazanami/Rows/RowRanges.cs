@@ -248,6 +248,25 @@ public sealed class RowRanges : IReadOnlyList<(long Start, long Count)>, IEquata
     }
 
     /// <summary>
+    /// The number of rows of the set within <c>[<paramref name="start"/>, + <paramref name="count"/>)</c>: two binary
+    /// searches and a sum over the window's ranges, where <see cref="Slice"/> would copy them to count.
+    /// </summary>
+    public long CountWithin(long start, long count)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(start);
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+        long end = start + count;
+        int first = Array.BinarySearch(_ends, start);
+        first = first < 0 ? ~first : first + 1;
+        int last = Array.BinarySearch(_starts, end);
+        last = last < 0 ? ~last : last;
+        if (first >= last || count == 0) return 0;
+        long rows = 0;
+        for (int i = first; i < last; i++) rows += _ends[i] - _starts[i];
+        return rows - Math.Max(0, start - _starts[first]) - Math.Max(0, _ends[last - 1] - end);
+    }
+
+    /// <summary>
     /// The first row of the set within <c>[<paramref name="start"/>, + <paramref name="count"/>)</c> and the row after its
     /// last one there, renumbered from <paramref name="start"/>; <c>(0, 0)</c> when none lies there. Two binary searches:
     /// where <see cref="Slice"/> would copy every range of the window only to tell whether it is empty or where it ends.

@@ -176,6 +176,22 @@ public sealed class ParquetSortingVerifyTests
         Assert.Equal(6, Read(file, options).Rows.Count);
     }
 
+    /// <summary>
+    /// Rows selected in many short runs, read as runs and masks: only the rows selected are checked (a row out of order
+    /// left out passes), and a row out of order among them is named by its number in the row group.
+    /// </summary>
+    [Fact]
+    public void ScatteredSelections_CheckTheRowsSelected()
+    {
+        byte[] file = AbFile([Asc("a")], G(1, 2), G(3, 9, 5, 4, 6));
+        var options = new ParquetReadOptions { MaxDegreeOfParallelism = 1 };
+        // Rows 3 and 4 of the file (9 and 5) left out: 3, 4, 6 are in order.
+        Assert.Equal(5, Passes(file, options with { Rows = RowRanges.Of([(0, 3), (5, 2)]) }).Count);
+        // Row 3 (9) left out: 5 then 4 is out of order, at row 3 of row group 1.
+        string error = Refused(file, options with { Rows = RowRanges.Of([(0, 3), (4, 3)]) });
+        Assert.Contains("Row 3 of row group 1 sorts before the row read before it by 'a': 4 after 5", error);
+    }
+
     [Fact]
     public void LaterKeysOrderOnlyTiedRows_AndNullsGoWhereDeclared()
     {

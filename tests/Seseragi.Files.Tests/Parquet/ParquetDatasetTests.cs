@@ -295,6 +295,18 @@ public sealed class ParquetDatasetTests : IDisposable
         Assert.Equal(["0", "1", "18", "19"], Read(dataset, new ParquetReadOptions { RowIndexColumn = "n" }).Select(r => r.Split('|')[0]));
     }
 
+    /// <summary>
+    /// Files of 100 rows of which one is selected count one row each against MaxRows while the read is planned: more
+    /// files than are planned at once are planned and read for the rows still wanted.
+    /// </summary>
+    [Fact]
+    public void MaxRows_CountsTheRowsSelected_WhenPlanningTheFilesToRead()
+    {
+        ParquetDatasetFile[] files = [.. Enumerable.Range(0, 40).Select(f => new ParquetDatasetFile(Write($"m/{f:D2}.parquet", f * 100, 100), Rows: RowRanges.Of([(f % 7, 1)])))];
+        using var dataset = ParquetDataset.Open(files);
+        Assert.Equal(Expected([.. Enumerable.Range(0, 30).Select(f => ((long)f * 100 + f % 7, 1))]), Read(dataset, new ParquetReadOptions { MaxRows = 30 }));
+    }
+
     [Fact]
     public void OptionsNumberingPerFile_AreRefused()
     {

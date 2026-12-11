@@ -564,6 +564,134 @@ public class ParquetFilterRowsTests
     }
 
     /// <summary>
+    /// Rows selected in many short runs (a deletion vector's) and a filter: the filter's columns are read over the runs
+    /// and its masks keep only the rows selected, the other columns read whichever way: the rows both keep, numbered.
+    /// </summary>
+    [Theory]
+    [InlineData("Auto", 1000)]
+    [InlineData("Masked", 100)]
+    [InlineData("Dense", 1000)]
+    [InlineData("Sparse", 64)]
+    public void ScatteredSelections_AndAFilter_KeepTheRowsBothKeep(string way, int batchSize)
+    {
+        LateMaterialization mode = Enum.Parse<LateMaterialization>(way);
+        ParquetNode[] schema =
+        [
+            new ParquetLeaf("id", Repetition.Required, PhysicalType.Int64),
+            new ParquetLeaf("k", Repetition.Required, PhysicalType.Int64),
+            new ParquetLeaf("v", Repetition.Optional, PhysicalType.Int64),
+            new ParquetLeaf("s", Repetition.Optional, PhysicalType.ByteArray, Utf8: true),
+            new ParquetLeaf("b", Repetition.Optional, PhysicalType.Boolean),
+        ];
+        IReadOnlyDictionary<string, object?> Row(long i) => new Dictionary<string, object?>
+        {
+            ["id"] = i,
+            ["k"] = i * 7919 % 11,
+            ["v"] = i % 5 == 0 ? null : i * 3,
+            ["s"] = i % 4 == 0 ? null : i % 3 == 0 ? $"s{i}" : $"a long string value {i}",
+            ["b"] = i % 6 == 0 ? null : i % 2 == 0,
+        };
+        IReadOnlyDictionary<string, object?>[] rows = [.. Enumerable.Range(0, 3000).Select(i => Row(i))];
+        byte[] bytes = MinimalParquetWriter.Write(schema, rows);
+        static bool Selected(long i) => i % 3 != 1 && i % 17 != 5;
+        RowRanges selection = RowRanges.FromIndices([.. Enumerable.Range(0, 3000).Where(i => !Selected(i)).Select(i => (long)i)]).Complement(3000);
+        string[] expected = [.. rows.Where(r => Selected((long)r["id"]!) && (long)r["k"]! < 4)
+            .Select(r => $"{r["id"]}|" + string.Join("|", schema.Select(c => r[c.Name]?.ToString() ?? "null")))];
+
+        using var file = ParquetFile.Open(new MemoryStream(bytes));
+        using var reader = file.OpenReader(new ParquetReadOptions
+        {
+            Rows = selection, Filter = Bin(BinaryOp.Lt, Col("k"), Lit(LiteralValue.NewInt64(4))), FilterRows = true, BatchSize = batchSize,
+            LateMaterialization = mode, RowIndexColumn = "__row",
+        });
+        List<string> read = [];
+        foreach (RecordBatch batch in reader.ReadBatches())
+        {
+            using (batch)
+            {
+                for (int r = 0; r < batch.Length; r++)
+                {
+                    read.Add(string.Join("|", Enumerable.Range(0, batch.ColumnCount).Select(c => batch.Column(c) switch
+                    {
+                        Int64Array a => a.GetValue(r)?.ToString() ?? "null",
+                        StringViewArray a => a.IsNull(r) ? "null" : a.GetString(r),
+                        StringArray a => a.IsNull(r) ? "null" : a.GetString(r),
+                        BooleanArray a => a.GetValue(r)?.ToString() ?? "null",
+                        var other => throw new InvalidOperationException(other.GetType().Name),
+                    })));
+                }
+            }
+        }
+        Assert.Equal(expected, read);
+        Assert.True(reader.ScatteredUnits >= 1);
+        Assert.Equal(1, reader.MaskedUnits + reader.DenseUnits + reader.SparseUnits);
+        if (mode == LateMaterialization.Auto) return;
+        Assert.Equal(mode == LateMaterialization.Masked ? 1 : 0, reader.MaskedUnits);
+        Assert.Equal(mode == LateMaterialization.Dense ? 1 : 0, reader.DenseUnits);
+        Assert.Equal(mode == LateMaterialization.Sparse ? 1 : 0, reader.SparseUnits);
+    }
+
+    /// <summary>
+    /// Pages of 8 rows, a scattered selection leaving out whole pages in gaps short enough to be read with the runs:
+    /// those pages are read (not skipped by the offset index, nor left out of the bytes fetched), with a filter
+    /// whichever way the other columns are read, and without one.
+    /// </summary>
+    [Theory]
+    [InlineData("Masked", false)]
+    [InlineData("Dense", false)]
+    [InlineData("Sparse", false)]
+    [InlineData("None", false)]
+    [InlineData("Masked", true)]
+    [InlineData("Dense", true)]
+    [InlineData("None", true)]
+    public void ScatteredSelections_ReadThePagesWithinTheGapsTheyRead(string way, bool fetched)
+    {
+        const int Count = 3000;
+        var ids = new Int64Array.Builder();
+        var k = new Int64Array.Builder();
+        var s = new StringArray.Builder();
+        for (int i = 0; i < Count; i++)
+        {
+            ids.Append(i);
+            k.Append(i * 7919 % 11);
+            s.Append($"value {i}");
+        }
+        var schema = new Apache.Arrow.Schema([new Field("id", Int64Type.Default, false), new Field("k", Int64Type.Default, false),
+            new Field("s", StringType.Default, false)], null);
+        var stream = new MemoryStream();
+        ParquetWriter.Write(stream, schema, [new RecordBatch(schema, [ids.Build(), k.Build(), s.Build()], Count)],
+            new ParquetWriteOptions { DataPageRows = 8, Dictionary = false });
+        // Every third row of the pages kept, and every third page of 8 rows, left out.
+        static bool Selected(long i) => i % 3 != 1 && i / 8 % 3 != 1;
+        RowRanges selection = RowRanges.FromIndices([.. Enumerable.Range(0, Count).Where(i => !Selected(i)).Select(i => (long)i)]).Complement(Count);
+        bool filtered = way != "None";
+        long[] expected = [.. Enumerable.Range(0, Count).Where(i => Selected(i) && (!filtered || i * 7919 % 11 < 4)).Select(i => (long)i)];
+
+        using var file = ParquetFile.Open(new MemoryStream(stream.ToArray()));
+        using var reader = file.OpenReader(new ParquetReadOptions
+        {
+            Rows = selection, Filter = filtered ? Bin(BinaryOp.Lt, Col("k"), Lit(LiteralValue.NewInt64(4))) : null, FilterRows = filtered,
+            LateMaterialization = filtered ? Enum.Parse<LateMaterialization>(way) : LateMaterialization.Auto, Columns = ["id", "s"],
+            Reading = fetched ? ChunkReading.Fetch : ChunkReading.Stream,
+        });
+        List<long> read = [];
+        foreach (RecordBatch batch in reader.ReadBatches())
+        {
+            using (batch)
+            {
+                var id = (Int64Array)batch.Column(0);
+                for (int r = 0; r < batch.Length; r++)
+                {
+                    read.Add(id.GetValue(r)!.Value);
+                    Assert.Equal($"value {id.GetValue(r)}", batch.Column(1) is StringViewArray v ? v.GetString(r) : ((StringArray)batch.Column(1)).GetString(r));
+                }
+            }
+        }
+        Assert.Equal(expected, read);
+        Assert.True(reader.ScatteredUnits >= 1);
+    }
+
+    /// <summary>
     /// Masked reads check the strings they keep, value by value when the rows kept are scattered: an invalid one kept is
     /// refused, one not kept is not looked at (as when rows are skipped by ranges), and valid non-ASCII text passes.
     /// </summary>

@@ -105,6 +105,109 @@ public class ParquetRowSelectionTests
         }
     }
 
+    /// <summary>
+    /// Rows selected in many short runs (a deletion vector's: every third row deleted, and one in ten more) are read as
+    /// runs and masks: the full read's rows at those numbers, in every way of reading chunks, nested columns among them,
+    /// in the batches reading by steps gives (each full but the last of its row group).
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(CorpusFiles))]
+    public void ScatteredSelections_ReadAsRunsAndMasks_AreTheFullReadsRows(string name)
+    {
+        List<string[]> all;
+        ParquetFile? file = null;
+        try
+        {
+            file = ParquetFile.Open(PathOf(name));
+            if (file.Metadata.RowCount is > 200_000 or < 3)
+            {
+                file.Dispose();
+                return;
+            }
+            all = Rows(file, new ParquetReadOptions { MaxDegreeOfParallelism = 1 });
+        }
+        catch (Exception)
+        {
+            file?.Dispose();
+            return; // refused files are covered by ParquetValueTests
+        }
+        using (file)
+        {
+            var random = new Random(name.Length);
+            RowRanges selection = RowRanges.FromIndices([.. Enumerable.Range(0, all.Count).Where(i => i % 3 == 1 || random.Next(10) == 0).Select(i => (long)i)])
+                .Complement(all.Count);
+            long[] numbers = [.. selection.SelectMany(r => Enumerable.Range(0, (int)r.Count).Select(i => r.Start + i))];
+            long[] groupEnds = [.. file.Metadata.RowGroups.Select(g => g.RowCount)];
+            for (int g = 1; g < groupEnds.Length; g++) groupEnds[g] += groupEnds[g - 1];
+            foreach (var (reading, parallelism) in (ValueTuple<ChunkReading, int>[])[(ChunkReading.Stream, 1), (ChunkReading.Slice, 4), (ChunkReading.Fetch, 2)])
+            {
+                using var reader = file.OpenReader(new ParquetReadOptions
+                {
+                    Rows = selection, RowIndexColumn = "__row", MaxDegreeOfParallelism = parallelism, Reading = reading, BatchSize = 37,
+                });
+                List<string[]> read = [];
+                List<(int Length, int Group, long Last)> batches = [];
+                foreach (RecordBatch batch in reader.ReadBatches())
+                {
+                    using (batch)
+                    {
+                        for (int i = 0; i < batch.Length; i++)
+                            read.Add([.. Enumerable.Range(0, batch.ColumnCount).Select(c => CanonicalRender.Value(batch.Column(c), i))]);
+                        long last = long.Parse(read[^1][0], System.Globalization.CultureInfo.InvariantCulture);
+                        batches.Add((batch.Length, System.Array.FindIndex(groupEnds, end => last < end), last));
+                    }
+                }
+                string context = $"{name}, {reading}, {parallelism} threads";
+                if (file.Metadata.RowGroups.Any(g => g.RowCount >= 40)) Assert.True(reader.ScatteredUnits > 0, context);
+                Assert.Equal(numbers.Length, read.Count);
+                for (int i = 0; i < numbers.Length; i++)
+                    Assert.Equal([numbers[i].ToString(System.Globalization.CultureInfo.InvariantCulture), .. all[(int)numbers[i]]], read[i]);
+                // Batches never span row groups: within each, all but the last are full.
+                for (int b = 0; b + 1 < batches.Count; b++)
+                {
+                    if (batches[b].Group == batches[b + 1].Group) Assert.True(batches[b].Length == 37, $"{context}: batch {b} holds {batches[b].Length} rows");
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Rows scattered within the first and last rows of each row group, none between: read as runs and masks, the pages
+    /// wholly within the gap are still not read.
+    /// </summary>
+    [Theory]
+    [InlineData("pushdown:nested_v2_pages.parquet")]
+    [InlineData("pushdown:flat_v1_pages.parquet")]
+    [InlineData("pushdown:flat_v2_pages.parquet")]
+    public void PagesWhollyInAGapOfScatteredRows_AreNotRead(string name)
+    {
+        using var file = ParquetFile.OpenOnSource(PathOf(name));
+        List<string[]> all = Rows(file, new ParquetReadOptions { MaxDegreeOfParallelism = 1 });
+        long first = 0;
+        List<long> chosen = [];
+        foreach (ParquetRowGroup group in file.Metadata.RowGroups)
+        {
+            for (long r = 0; r < Math.Min(12, group.RowCount); r += 2) chosen.Add(first + r);
+            for (long r = Math.Max(12, group.RowCount - 12); r < group.RowCount; r += 2) chosen.Add(first + r);
+            first += group.RowCount;
+        }
+        RowRanges selection = RowRanges.FromIndices([.. chosen]);
+        using var reader = file.OpenReader(new ParquetReadOptions { Rows = selection, MaxDegreeOfParallelism = 1, RowIndexColumn = "__row" });
+        List<string[]> read = [];
+        foreach (RecordBatch batch in reader.ReadBatches())
+        {
+            using (batch)
+            {
+                for (int i = 0; i < batch.Length; i++)
+                    read.Add([.. Enumerable.Range(0, batch.ColumnCount).Select(c => CanonicalRender.Value(batch.Column(c), i))]);
+            }
+        }
+        Assert.Equal(chosen.Select(r => r.ToString(System.Globalization.CultureInfo.InvariantCulture)), read.Select(r => r[0]));
+        foreach (string[] row in read) Assert.Equal(all[int.Parse(row[0], System.Globalization.CultureInfo.InvariantCulture)], row[1..]);
+        Assert.Equal(file.Metadata.RowGroups.Count, reader.ScatteredUnits);
+        Assert.True(reader.PagesSkipped > file.Metadata.RowGroups.Count, $"only {reader.PagesSkipped} pages skipped");
+    }
+
     [Theory]
     [InlineData("pushdown:nested_v2_pages.parquet")]
     [InlineData("pushdown:flat_v1_pages.parquet")]
