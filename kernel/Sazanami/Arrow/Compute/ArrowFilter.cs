@@ -22,6 +22,9 @@ namespace Kaminari.Sazanami.Arrow.Compute;
 /// arrays are shared with the input instead of copied when the input's memory is a native batch's
 /// (<see cref="NativeBatchExport.TryShare"/>): the result then keeps that memory until it is disposed. Views are
 /// shared only when enough rows are kept (<see cref="ShareViewDataFrom"/>): a few rows would hold a whole batch's bytes.
+/// Output buffers are not zeroed first: every kernel writes each of their bytes (bitmaps whole words, the bits past the
+/// last row clear; one value, offset or byte per row or byte kept), as many as the mask selects. Zeroing them was 41 %
+/// of the samples of an ORC read keeping a deletion vector's rows.
 /// </remarks>
 internal static unsafe class ArrowFilter
 {
@@ -74,7 +77,7 @@ internal static unsafe class ArrowFilter
         // A null array (no buffers at all: nested ones reach here) has no validity to gather.
         if (data.NullCount != 0 && data.Buffers.Length > 0 && !data.Buffers[0].IsEmpty)
         {
-            var bits = (ulong*)export.Allocate(Masks.Words(count) * 8L);
+            var bits = (ulong*)export.AllocateUninitialized(Masks.Words(count) * 8L);
             int set = GatherBits(data.Buffers[0].Span, data.Offset, selected, length, bits);
             nulls = count - set;
             if (nulls > 0) validity = (nint)bits;
@@ -91,14 +94,14 @@ internal static unsafe class ArrowFilter
             }
             case BooleanType:
             {
-                var bits = (ulong*)export.Allocate(Masks.Words(count) * 8L);
+                var bits = (ulong*)export.AllocateUninitialized(Masks.Words(count) * 8L);
                 GatherBits(data.Buffers[1].Span, data.Offset, selected, length, bits);
                 return export.NewArray(count, nulls, [validity, (nint)bits], []);
             }
             case FixedSizeBinaryType f:
             {
                 int width = f.ByteWidth;
-                byte* values = (byte*)export.Allocate((long)count * width);
+                byte* values = (byte*)export.AllocateUninitialized((long)count * width);
                 ReadOnlySpan<byte> source = data.Buffers[1].Span.Slice(data.Offset * width, length * width);
                 long at = 0;
                 var runs = new Runs(selected, length);
@@ -153,7 +156,7 @@ internal static unsafe class ArrowFilter
         ReadOnlySpan<TOffset> offsets = data.Buffers[1].Span.CastTo<TOffset>().Slice(data.Offset, length + 1);
         int first = int.CreateChecked(offsets[0]), span = int.CreateChecked(offsets[length]) - first;
         var elements = new ulong[Masks.Words(span) + 1];
-        var targetOffsets = (TOffset*)export.Allocate((count + 1L) * sizeof(TOffset));
+        var targetOffsets = (TOffset*)export.AllocateUninitialized((count + 1L) * sizeof(TOffset));
         int o = 0, at = 0;
         targetOffsets[o++] = TOffset.Zero;
         var runs = new Runs(selected, length);
@@ -226,7 +229,7 @@ internal static unsafe class ArrowFilter
 
     private static nint GatherFixed(NativeBatchExport export, ReadOnlySpan<byte> buffer, int offset, int width, ReadOnlySpan<ulong> selected, int length, int count)
     {
-        void* values = export.Allocate((long)count * width);
+        void* values = export.AllocateUninitialized((long)count * width);
         switch (width)
         {
             case 1: Gather(buffer.CastTo<byte>().Slice(offset, length), selected, (byte*)values); break;
@@ -269,8 +272,8 @@ internal static unsafe class ArrowFilter
         long total = 0;
         var runs = new Runs(selected, length);
         while (runs.Next(out int start, out int n)) total += long.CreateTruncating(offsets[start + n] - offsets[start]);
-        var targetOffsets = (TOffset*)export.Allocate((count + 1L) * sizeof(TOffset));
-        byte* targetBytes = (byte*)export.Allocate(total);
+        var targetOffsets = (TOffset*)export.AllocateUninitialized((count + 1L) * sizeof(TOffset));
+        byte* targetBytes = (byte*)export.AllocateUninitialized(total);
         long at = 0;
         int o = 0;
         targetOffsets[o++] = TOffset.Zero;
@@ -345,7 +348,7 @@ internal static unsafe class ArrowFilter
         sizes[^1] = current;
         var targets = new nint[2 + sizes.Count];
         (targets[0], targets[1]) = (validity, (nint)views);
-        for (int b = 0; b < sizes.Count; b++) targets[2 + b] = (nint)export.Allocate(sizes[b]);
+        for (int b = 0; b < sizes.Count; b++) targets[2 + b] = (nint)export.AllocateUninitialized(sizes[b]);
         int buffer = 0, offset = 0;
         for (int i = 0; i < count; i++)
         {
