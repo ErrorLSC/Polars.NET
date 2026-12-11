@@ -236,20 +236,34 @@ public class DeltaTableOperationTests
         Write(path, [new Row(1, "a")]);
         Assert.Equal([new Row(1, "a")], Rows<Row>(path));
 
-        // Versions alone: the lowest protocol that says so.
+        // Versions alone: the lowest protocol that says so, as Spark's denormalizedNormalized: (2, 5) needs reader 2
+        // for column mapping, (2, 3) is (1, 3), (1, 5) is (1, 4) (column mapping needs reader 2 too), and writer 7
+        // with only the features writer 2 implies is (1, 2).
         string versions = path + "_versions";
         try
         {
-            Delta.CreateTable(versions, PolarsSchema.From<Row>(), properties: new() { ["delta.minReaderVersion"] = "2", ["delta.minWriterVersion"] = "5" });
-            Snapshot raised = Latest(versions);
-            Assert.Equal((2, 5), (raised.Protocol.MinReaderVersion, raised.Protocol.MinWriterVersion));
-            Assert.Empty(raised.Metadata.Configuration);
+            Assert.Equal((2, 5), Created("2", "5"));
+            Assert.Empty(Latest(versions).Metadata.Configuration);
+            Assert.Equal((1, 3), Created("2", "3"));
+            Assert.Equal((1, 4), Created(null, "5"));
+            Assert.Equal((1, 2), Created(null, "7"));
+            Assert.Null(Latest(versions).Protocol.WriterFeatures);
             Assert.Equal("The property delta.feature.deletionVectors takes 'supported', not 'on'.",
                 Refusal(() => Delta.CreateTable(versions + "_bad", PolarsSchema.From<Row>(), properties: new() { ["delta.feature.deletionVectors"] = "on" })));
         }
         finally
         {
             if (Directory.Exists(versions)) Directory.Delete(versions, true);
+        }
+
+        (int, int) Created(string? reader, string writer)
+        {
+            if (Directory.Exists(versions)) Directory.Delete(versions, true);
+            Dictionary<string, string> properties = new() { ["delta.minWriterVersion"] = writer };
+            if (reader is not null) properties["delta.minReaderVersion"] = reader;
+            Delta.CreateTable(versions, PolarsSchema.From<Row>(), properties: properties);
+            Snapshot raised = Latest(versions);
+            return (raised.Protocol.MinReaderVersion, raised.Protocol.MinWriterVersion);
         }
     });
 

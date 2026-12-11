@@ -146,7 +146,11 @@ public static class TableFeatures
         IcebergCompat.V1Feature, IcebergCompat.V2Feature, IcebergCompat.V3Feature,
     ]).ToFrozenSet(StringComparer.Ordinal);
 
-    /// <summary>The writer features a protocol puts in force: listed for version 7, implied by the older versions.</summary>
+    /// <summary>
+    /// The writer features a protocol puts in force: listed for version 7, implied by the older versions. As Spark
+    /// reads a legacy protocol (<c>implicitlySupportedFeatures</c>), a feature is implied only when both versions reach
+    /// its own: column mapping needs reader 2 as well as writer 5.
+    /// </summary>
     public static IReadOnlyList<string> WriterFeaturesOf(ProtocolAction protocol)
     {
         ArgumentNullException.ThrowIfNull(protocol);
@@ -155,7 +159,7 @@ public static class TableFeatures
         if (protocol.MinWriterVersion >= 2) implied.AddRange([AppendOnly, Invariants]);
         if (protocol.MinWriterVersion >= 3) implied.Add(CheckConstraints);
         if (protocol.MinWriterVersion >= 4) implied.AddRange([ChangeDataFeed, GeneratedColumns]);
-        if (protocol.MinWriterVersion >= 5) implied.Add(ColumnMapping);
+        if (protocol.MinWriterVersion >= 5 && protocol.MinReaderVersion >= 2) implied.Add(ColumnMapping);
         if (protocol.MinWriterVersion >= 6) implied.Add(IdentityColumns);
         return implied;
     }
@@ -215,12 +219,15 @@ public static class TableFeatures
         return SupportedWriterFeatures.FirstOrDefault(f => f != CatalogManaged && string.Equals(f, name, StringComparison.OrdinalIgnoreCase));
     }
 
-    /// <summary>The reader features a protocol puts in force: listed for version 3, column mapping for version 2.</summary>
+    /// <summary>
+    /// The reader features a protocol puts in force: listed for version 3; for version 2, column mapping when the
+    /// writer side puts it in force too (writer 5 or 6, or listed for writer 7), as Spark reads it.
+    /// </summary>
     public static IReadOnlyList<string> ReaderFeaturesOf(ProtocolAction protocol)
     {
         ArgumentNullException.ThrowIfNull(protocol);
         if (protocol.MinReaderVersion >= 3) return protocol.ReaderFeatures ?? [];
-        return protocol.MinReaderVersion == 2 ? [ColumnMapping] : [];
+        return protocol.MinReaderVersion == 2 && WriterFeaturesOf(protocol).Contains(ColumnMapping) ? [ColumnMapping] : [];
     }
 
     /// <summary>
@@ -306,7 +313,7 @@ public static class TableFeatures
         // A legacy writer version that implies exactly these features (and, with column mapping, writer 5 or 6).
         for (int version = 1; version <= 6 && legacyReader; version++) // version 1: no writer feature left, as Spark normalizes it
         {
-            var implied = WriterFeaturesOf(new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = version }).ToHashSet(StringComparer.Ordinal);
+            var implied = WriterFeaturesOf(new ProtocolAction { MinReaderVersion = readerVersion, MinWriterVersion = version }).ToHashSet(StringComparer.Ordinal);
             if (implied.SetEquals(writer))
                 return new ProtocolAction { MinReaderVersion = readerVersion, MinWriterVersion = version };
         }
