@@ -236,4 +236,12 @@ public class LocalFileSystemTests
         StructType schema = StructType.Parse("""{"type":"struct","fields":[{"name":"x","type":"integer","nullable":true,"metadata":{"delta.invariants":"[1]"}}]}""");
         Assert.Contains("column invariant of 'x'", Assert.Throws<DeltaProtocolException>(() => Constraints.Of(schema, new Dictionary<string, string>())).Message);
     }
+
+    [Fact]
+    public void Statistics_that_are_not_UTF8_are_written_with_replacement_characters()
+    {
+        var add = new AddAction { Path = "a.parquet", Size = 1, StatsText = new byte[] { (byte)'{', 0xFF, (byte)'}' } };
+        AddAction read = ActionParser.ParseCommit(ActionWriter.WriteCommit([add])).OfType<AddAction>().Single();
+        Assert.Equal("{\uFFFD}", read.Stats);
+    }
 }

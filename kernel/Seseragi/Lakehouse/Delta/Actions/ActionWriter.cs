@@ -118,7 +118,8 @@ public static class ActionWriter
                 json.WriteNumber("size", a.Size);
                 json.WriteNumber("modificationTime", a.ModificationTime);
                 json.WriteBoolean("dataChange", a.DataChange);
-                // Statistics read from the log are written from their UTF-8 (no string made of them).
+                // Statistics read from the log are written from their UTF-8 (no string made of them; bytes that are not
+                // UTF-8, which a checkpoint column may hold, are written as replacement characters, as the string had them).
                 if (a.StatsText is { } statsText) json.WriteString("stats", statsText.Span);
                 else if (a.Stats is not null) json.WriteString("stats", a.Stats);
                 if (a.Tags is not null) WriteNullableMap(json, "tags", a.Tags);
