@@ -18,7 +18,7 @@ namespace Kaminari.Seseragi.Files.Csv;
 /// (the digits of their unit; with a zone, its local time and offset <c>+0900</c>), durations in ISO 8601 (<c>PT1.5S</c>),
 /// categoricals as their values, nulls as <see cref="CsvWriteOptions.NullValue"/>. Binary and nested columns are refused.
 /// </summary>
-public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCell>
+public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCell>, IBatchWriter
 {
     private readonly CsvSyntax _syntax;
     private readonly RowWriter<CsvCell> _rows;
@@ -153,6 +153,8 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     /// <summary>Whether batches can still be written.</summary>
     internal bool IsWritable => _rows.IsWritable;
 
+    bool IBatchWriter.IsWritable => IsWritable;
+
     /// <summary>The most pieces encoded at once so far (tests: never more than MaxDegreeOfParallelism).</summary>
     internal int PeakEncoding => _rows.PeakEncoding;
 
@@ -251,28 +253,28 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
     public static void Write(Stream stream, Schema schema, IEnumerable<RecordBatch> batches, CsvWriteOptions? options = null)
     {
         using CsvWriter writer = Create(stream, schema, options);
-        WriteAll(writer, batches);
+        BatchWriters.WriteAll(writer, batches);
     }
 
     /// <summary>Writes all batches to a file.</summary>
     public static void Write(string path, Schema schema, IEnumerable<RecordBatch> batches, CsvWriteOptions? options = null)
     {
         using CsvWriter writer = Create(path, schema, options);
-        WriteAll(writer, batches);
+        BatchWriters.WriteAll(writer, batches);
     }
 
     /// <summary>Writes all batches to a buffer writer.</summary>
     public static void Write(IBufferWriter<byte> output, Schema schema, IEnumerable<RecordBatch> batches, CsvWriteOptions? options = null)
     {
         using CsvWriter writer = Create(output, schema, options);
-        WriteAll(writer, batches);
+        BatchWriters.WriteAll(writer, batches);
     }
 
     /// <summary>Writes all batches to a text writer.</summary>
     public static void Write(TextWriter output, Schema schema, IEnumerable<RecordBatch> batches, CsvWriteOptions? options = null)
     {
         using CsvWriter writer = Create(output, schema, options);
-        WriteAll(writer, batches);
+        BatchWriters.WriteAll(writer, batches);
     }
 
     /// <summary>The batches as a string of CSV.</summary>
@@ -282,7 +284,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         var sink = new StringSink();
         try
         {
-            using (var writer = new CsvWriter(sink, schema, options ?? new())) WriteAll(writer, batches);
+            using (var writer = new CsvWriter(sink, schema, options ?? new())) BatchWriters.WriteAll(writer, batches);
             return sink.TakeText();
         }
         catch
@@ -297,7 +299,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         CancellationToken cancellationToken = default)
     {
         await using CsvWriter writer = Create(stream, schema, options);
-        await WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
+        await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Writes all batches to a file.</summary>
@@ -305,7 +307,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         CancellationToken cancellationToken = default)
     {
         await using CsvWriter writer = Create(path, schema, options);
-        await WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
+        await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Writes all batches to a buffer writer.</summary>
@@ -313,7 +315,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         CancellationToken cancellationToken = default)
     {
         await using CsvWriter writer = Create(output, schema, options);
-        await WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
+        await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Writes all batches to a text writer.</summary>
@@ -321,37 +323,7 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         CancellationToken cancellationToken = default)
     {
         await using CsvWriter writer = Create(output, schema, options);
-        await WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
-    }
-
-    private static void WriteAll(CsvWriter writer, IEnumerable<RecordBatch> batches)
-    {
-        ArgumentNullException.ThrowIfNull(batches);
-        try
-        {
-            foreach (RecordBatch batch in batches) writer.Write(batch);
-            writer.Complete();
-        }
-        catch
-        {
-            writer.Abort();
-            throw;
-        }
-    }
-
-    private static async Task WriteAllAsync(CsvWriter writer, IAsyncEnumerable<RecordBatch> batches, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(batches);
-        try
-        {
-            await foreach (RecordBatch batch in batches.WithCancellation(ct).ConfigureAwait(false)) await writer.WriteAsync(batch, ct).ConfigureAwait(false);
-            await writer.CompleteAsync(ct).ConfigureAwait(false);
-        }
-        catch
-        {
-            writer.Abort();
-            throw;
-        }
+        await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Writes a batch's rows (taken over with <see cref="BatchOwnership.Writer"/>).</summary>

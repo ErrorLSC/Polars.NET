@@ -7,6 +7,7 @@ using Kaminari.Sazanami.Arrow.Ipc;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Seseragi.Files.IO.Writing;
 
 namespace Kaminari.Seseragi.Files.Ipc;
 
@@ -21,7 +22,7 @@ namespace Kaminari.Seseragi.Files.Ipc;
 /// stream, a large record batch is written buffer by buffer while the rest is compressed, its metadata last, over a
 /// placeholder. Not thread-safe.
 /// </summary>
-public sealed class IpcWriter : IDisposable, IAsyncDisposable
+public sealed class IpcWriter : IDisposable, IAsyncDisposable, IBatchWriter
 {
     private static readonly byte[] EndOfStream = [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
     private static readonly byte[] FileStart = [.. "ARROW1\0\0"u8];
@@ -77,6 +78,8 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
     /// <summary>Whether batches can still be written.</summary>
     internal bool IsWritable => !_completed && !_aborted && !_faulted && !_disposed;
 
+    bool IBatchWriter.IsWritable => IsWritable;
+
     /// <summary>Creates a writer over a stream (nothing is written before the first batch, or <see cref="Complete"/>).</summary>
     /// <exception cref="NotSupportedException">The schema has a type Arrow IPC cannot hold.</exception>
     public static IpcWriter Create(Stream stream, Schema schema, IpcWriteOptions? options = null)
@@ -116,7 +119,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
     public static void Write(Stream stream, Schema schema, IEnumerable<RecordBatch> batches, IpcWriteOptions? options = null)
     {
         using IpcWriter writer = Create(stream, schema, options);
-        WriteAll(writer, batches);
+        BatchWriters.WriteAll(writer, batches);
     }
 
     /// <summary>Writes all batches to a file and completes it. If writing fails, the partial file is deleted.</summary>
@@ -125,7 +128,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
         IpcWriter writer = Create(path, schema, options);
         try
         {
-            WriteAll(writer, batches);
+            BatchWriters.WriteAll(writer, batches);
         }
         catch
         {
@@ -242,27 +245,12 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
         IpcWriteOptions? options = null, CancellationToken cancellationToken = default) =>
         WriteRowsAsync(BufferWriterStream.Over(output), rows, options, cancellationToken);
 
-    private static void WriteAll(IpcWriter writer, IEnumerable<RecordBatch> batches)
-    {
-        ArgumentNullException.ThrowIfNull(batches);
-        try
-        {
-            foreach (RecordBatch batch in batches) writer.Write(batch);
-            writer.Complete();
-        }
-        catch
-        {
-            writer.Abort();
-            throw;
-        }
-    }
-
     /// <inheritdoc cref="Write(Stream, Schema, IEnumerable{RecordBatch}, IpcWriteOptions?)"/>
     public static async Task WriteAsync(Stream stream, Schema schema, IAsyncEnumerable<RecordBatch> batches, IpcWriteOptions? options = null,
         CancellationToken cancellationToken = default)
     {
         await using IpcWriter writer = Create(stream, schema, options);
-        await WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
+        await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc cref="Write(string, Schema, IEnumerable{RecordBatch}, IpcWriteOptions?)"/>
@@ -272,7 +260,7 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
         IpcWriter writer = Create(path, schema, options);
         try
         {
-            await WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
+            await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -281,21 +269,6 @@ public sealed class IpcWriter : IDisposable, IAsyncDisposable
             throw;
         }
         await writer.DisposeAsync().ConfigureAwait(false);
-    }
-
-    private static async Task WriteAllAsync(IpcWriter writer, IAsyncEnumerable<RecordBatch> batches, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(batches);
-        try
-        {
-            await foreach (RecordBatch batch in batches.WithCancellation(ct).ConfigureAwait(false)) await writer.WriteAsync(batch, ct).ConfigureAwait(false);
-            await writer.CompleteAsync(ct).ConfigureAwait(false);
-        }
-        catch
-        {
-            writer.Abort();
-            throw;
-        }
     }
 
     /// <summary>

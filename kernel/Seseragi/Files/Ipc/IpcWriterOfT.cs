@@ -4,6 +4,7 @@ using Apache.Arrow;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Seseragi.Files.IO.Writing;
 
 namespace Kaminari.Seseragi.Files.Ipc;
 
@@ -37,25 +38,7 @@ public sealed class IpcWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMem
     private IpcWriter(IpcWriter writer, IpcWriteOptions? options)
     {
         _writer = writer;
-        _rows = new RowBatcher<T>(new Sink(writer), options?.MaxDegreeOfParallelism ?? Environment.ProcessorCount, "Arrow IPC");
-    }
-
-    /// <summary>The IPC writer as the batches' sink.</summary>
-    private sealed class Sink(IpcWriter writer) : IBatchSink
-    {
-        public bool IsWritable => writer.IsWritable;
-
-        public bool TakesBatches => true; // the writer owns the batches: several are compressed side by side
-
-        public void Abort() => writer.Abort();
-
-        public async ValueTask WriteAsync(RecordBatch batch, bool useAsync, CancellationToken ct)
-        {
-            // Not cancelled once handed over: the batch's rows are counted already (a write that gave up waiting
-            // would drop them while the output goes on). Cancellation stops the rows at their source.
-            if (useAsync) await writer.WriteAsync(batch, CancellationToken.None).ConfigureAwait(false);
-            else writer.Write(batch);
-        }
+        _rows = new RowBatcher<T>(new BatchWriters.Sink(writer), options?.MaxDegreeOfParallelism ?? Environment.ProcessorCount, "Arrow IPC");
     }
 
     /// <summary>Creates a writer over a stream (nothing is written before the first batch, or <see cref="Complete"/>).</summary>

@@ -3,6 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using Apache.Arrow;
 using Kaminari.Sazanami.Data.Building;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Seseragi.Files.IO.Writing;
 
 namespace Kaminari.Seseragi.Files.Csv;
 
@@ -35,24 +36,7 @@ public sealed class CsvWriter<[DynamicallyAccessedMembers(DynamicallyAccessedMem
     private CsvWriter(CsvWriter writer, CsvWriteOptions? options)
     {
         _writer = writer;
-        _rows = new RowBatcher<T>(new Sink(writer), (options ?? new()).MaxDegreeOfParallelism, "CSV");
-    }
-
-    /// <summary>The CSV writer as the batches' sink.</summary>
-    private sealed class Sink(CsvWriter writer) : IBatchSink
-    {
-        public bool IsWritable => writer.IsWritable;
-
-        public bool TakesBatches => true; // the writer owns the batches: several are encoded side by side
-
-        public void Abort() => writer.Abort();
-
-        public async ValueTask WriteAsync(RecordBatch batch, bool useAsync, CancellationToken ct)
-        {
-            // Not cancelled once handed over (the rows are counted already); cancellation stops the rows at their source.
-            if (useAsync) await writer.WriteAsync(batch, CancellationToken.None).ConfigureAwait(false);
-            else writer.Write(batch);
-        }
+        _rows = new RowBatcher<T>(new BatchWriters.Sink(writer), (options ?? new()).MaxDegreeOfParallelism, "CSV");
     }
 
     /// <summary>Creates a writer over a stream.</summary>

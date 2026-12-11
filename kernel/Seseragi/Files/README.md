@@ -73,7 +73,8 @@ comparisons, lists) only decide which files are read (the IR's semantics, evalua
 conjuncts over both these and file columns get each file's values as literals, folded (`FilterShapes.foldConstants`)
 before the file is read. Row numbers count the rows of files left out.
 
-**Writing datasets** (`DatasetWriteOptions`, `DatasetWriteResult`, shared by every format's dataset writer): record
+**Writing datasets** (`DatasetWriteOptions`, `DatasetWriteResult`, shared by every format's dataset writer, each a
+`DatasetWriter<TFile>`, and its typed writer a `DatasetRowWriter<T, TFile>`): record
 batches written as files under a path (a directory, or a prefix of an `IWritableFileStore`), sync or async, or in one
 call. `PartitionBy` splits the rows into Hive partitions: a directory `key=value/` per column, in order, values
 rendered as Polars renders them (floats by their shortest digits, timestamps with their unit's digits and their zone's
@@ -117,7 +118,8 @@ results (`DatasetWriteOptions`), the sink every format's dataset writer writes t
 their keys' values, files cut, written side by side within a memory budget and published while the next rows are
 written), the format seam (`DatasetFileFormat`), the write around it (`DatasetWriting`: partitions, existing files,
 names, undoing a failed write), typed rows written through it (`DatasetRows`: `RowBatcher` batches handed to the
-write, a refused row giving it up) and Hive partition paths (`HivePaths`: values rendered and escaped, shared with the
+write, a refused row giving it up), the writers every format's derive from (`DatasetWriter`, `DatasetRowWriter`: the
+write's members and the one-call writes) and Hive partition paths (`HivePaths`: values rendered and escaped, shared with the
 Delta writer). Each format's datasets live in its own `Datasets/` folder.
 
 ## Arrow IPC
@@ -178,9 +180,10 @@ streaming. See [Excel/README.md](Excel/README.md), and its folders' READMEs.
 | `Excel/` | Excel: workbooks (xlsx, xlsb, xls, ods) read, xlsx written. See [Excel/README.md](Excel/README.md). |
 | `IO/OwningBatchStream.cs` | A reader's batches as an Arrow stream that owns them (the `ReadArrowStream` of the IPC, Parquet, ORC and Avro readers): each batch disposed when the next is read or the stream is. |
 | `IO/RandomAccessReads.cs` | Reads of a source for code that runs blocking or asynchronously: one read at an offset, or exactly a length (data that ends sooner refused in the caller's format's words). |
+| `IO/Writing/BatchWriters.cs` | `IBatchWriter`, what the CSV, JSON and Arrow IPC writers share: their one-call writes (`WriteAll`: a failure gives the output up) and the sink their typed writers hand batches to. |
 | `IO/RandomAccessSource.cs`, `IO/NativeCopy.cs` | A seekable stream read at offsets by several readers (`RandomAccessSource`: a file handle, bytes in memory, or any stream under a gate) and a read-only stream over a range of a source (`RandomAccessStream`); a stream that cannot seek copied into native memory (`NativeCopy`). |
 | `Ipc/` | Arrow IPC: files and stream-format data read, streams read forward, writing, typed rows, datasets. See [Ipc/README.md](Ipc/README.md). |
-| `Datasets/` | What datasets of every format share (see "Datasets and stores" above): `DatasetOptions`, `DatasetFiles`, `Partitions`, `DatasetShape`, `KeptFooters`, `DatasetLimits`. |
+| `Datasets/` | What datasets of every format share (see "Datasets and stores" above): `DatasetOptions`, `DatasetFiles`, `Partitions`, `DatasetShape`, `KeptFooters`, `DatasetLimits`; for writing `DatasetWriter`, `DatasetRowWriter`, `DatasetWriting`, `DatasetSink`. |
 | `Parquet/` | Parquet: files and metadata read, reading, writing, typed rows, datasets, encryption. See [Parquet/README.md](Parquet/README.md). |
 | `TypedRows.cs` | Typed rows read (every format's `XReader<T>` and dataset reader of `T`): the `where` predicate translated by Samidare and pushed into the read, the rest evaluated on the rows by the client policy; batches turned into rows in parallel (`OrderedParallel`), `ReadList` copying the batches' rows once into an exact-size list. |
 | `BatchOwnership.cs` | Who owns the batches given to a writer (Parquet's and Arrow IPC's): the caller, or the writer, which then encodes several side by side and disposes them. |

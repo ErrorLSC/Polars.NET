@@ -16,7 +16,7 @@ namespace Kaminari.Seseragi.Files.Json;
 /// infinities null), decimals as strings, dates, times and timestamps in ISO 8601 (with the zone's offset), durations
 /// as <c>PT…S</c>, binaries as base64 strings, lists as arrays, structs and maps as objects.
 /// </summary>
-public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<JsonCell>
+public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<JsonCell>, IBatchWriter
 {
     private readonly JsonWriteOptions _options;
     private readonly byte[][] _prefixes;    // per column: '{' or ',' then its name and a colon
@@ -53,6 +53,8 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
 
     /// <summary>Whether batches can still be written.</summary>
     internal bool IsWritable => _rows.IsWritable;
+
+    bool IBatchWriter.IsWritable => IsWritable;
 
     /// <summary>The most pieces encoded at once so far (tests: never more than MaxDegreeOfParallelism).</summary>
     internal int PeakEncoding => _rows.PeakEncoding;
@@ -121,28 +123,28 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     public static void Write(Stream stream, Schema schema, IEnumerable<RecordBatch> batches, JsonWriteOptions? options = null)
     {
         using JsonWriter writer = Create(stream, schema, options);
-        WriteAll(writer, batches);
+        BatchWriters.WriteAll(writer, batches);
     }
 
     /// <summary>Writes all batches to a file.</summary>
     public static void Write(string path, Schema schema, IEnumerable<RecordBatch> batches, JsonWriteOptions? options = null)
     {
         using JsonWriter writer = Create(path, schema, options);
-        WriteAll(writer, batches);
+        BatchWriters.WriteAll(writer, batches);
     }
 
     /// <summary>Writes all batches to a buffer writer.</summary>
     public static void Write(IBufferWriter<byte> output, Schema schema, IEnumerable<RecordBatch> batches, JsonWriteOptions? options = null)
     {
         using JsonWriter writer = Create(output, schema, options);
-        WriteAll(writer, batches);
+        BatchWriters.WriteAll(writer, batches);
     }
 
     /// <summary>Writes all batches to a text writer.</summary>
     public static void Write(TextWriter output, Schema schema, IEnumerable<RecordBatch> batches, JsonWriteOptions? options = null)
     {
         using JsonWriter writer = Create(output, schema, options);
-        WriteAll(writer, batches);
+        BatchWriters.WriteAll(writer, batches);
     }
 
     /// <summary>The batches as a string of JSON.</summary>
@@ -152,7 +154,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
         var sink = new StringSink();
         try
         {
-            using (var writer = new JsonWriter(sink, schema, options ?? new())) WriteAll(writer, batches);
+            using (var writer = new JsonWriter(sink, schema, options ?? new())) BatchWriters.WriteAll(writer, batches);
             return sink.TakeText();
         }
         catch
@@ -167,7 +169,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
         CancellationToken cancellationToken = default)
     {
         await using JsonWriter writer = Create(stream, schema, options);
-        await WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
+        await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Writes all batches to a file.</summary>
@@ -175,7 +177,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
         CancellationToken cancellationToken = default)
     {
         await using JsonWriter writer = Create(path, schema, options);
-        await WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
+        await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Writes all batches to a buffer writer.</summary>
@@ -183,7 +185,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
         CancellationToken cancellationToken = default)
     {
         await using JsonWriter writer = Create(output, schema, options);
-        await WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
+        await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Writes all batches to a text writer.</summary>
@@ -191,7 +193,7 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
         CancellationToken cancellationToken = default)
     {
         await using JsonWriter writer = Create(output, schema, options);
-        await WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
+        await BatchWriters.WriteAllAsync(writer, batches, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -322,36 +324,6 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
         {
             writer.WriteRows(rows);
             writer.Complete();
-        }
-        catch
-        {
-            writer.Abort();
-            throw;
-        }
-    }
-
-    private static void WriteAll(JsonWriter writer, IEnumerable<RecordBatch> batches)
-    {
-        ArgumentNullException.ThrowIfNull(batches);
-        try
-        {
-            foreach (RecordBatch batch in batches) writer.Write(batch);
-            writer.Complete();
-        }
-        catch
-        {
-            writer.Abort();
-            throw;
-        }
-    }
-
-    private static async Task WriteAllAsync(JsonWriter writer, IAsyncEnumerable<RecordBatch> batches, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(batches);
-        try
-        {
-            await foreach (RecordBatch batch in batches.WithCancellation(ct).ConfigureAwait(false)) await writer.WriteAsync(batch, ct).ConfigureAwait(false);
-            await writer.CompleteAsync(ct).ConfigureAwait(false);
         }
         catch
         {
