@@ -1,0 +1,12 @@
+# Polars.NET.Core.Merging
+
+What MERGE means independently of the table format: the clauses a merge takes, the source columns schema evolution
+takes, and how struct values are fitted to a table's struct types. The Delta merge (`Delta/DeltaKernelMerge.cs`) and
+the Iceberg merge (`Iceberg/IcebergMerge.cs`) both build on it.
+
+## Files
+
+| File | What it holds |
+|---|---|
+| `MergeClauses.cs` | `MergeClauseKind`, `MergeAssignment`, `MergeClause` (a kind, a condition over target and suffixed source columns, assignments or whole rows); `MergeEvolution`: the source columns a merge's clauses take (whole rows take every one, assignments those they name) and the refusal for whole rows that lack table columns. |
+| `MergeStructs.cs` | `MergeStructs`: engine types as trees (`Shape`); a source struct compared with the table's by field name at any depth, through lists and maps (`Compare`, `Difference`); a value fitted to the table's struct (`Fit`: fields matched by name, missing ones null or kept from the target, new ones added with evolution). |

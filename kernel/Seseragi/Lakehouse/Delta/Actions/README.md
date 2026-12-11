@@ -18,7 +18,7 @@ Parquet checkpoint's rows into actions, the writer of commit lines, file statist
 
 | File | What it holds |
 |---|---|
-| `Actions.cs` | `DeltaAction` and its kinds: `ProtocolAction`, `MetadataAction`, `AddAction`, `RemoveAction`, `CdcAction`, `TxnAction`, `DomainMetadataAction`, `CommitInfoAction`, `SidecarAction`, `CheckpointMetadataAction`. `AddAction` keeps its statistics as UTF-8 and parses them when asked. |
+| `Actions.cs` | `DeltaAction` and its kinds: `ProtocolAction`, `MetadataAction`, `AddAction`, `RemoveAction`, `CdcAction`, `TxnAction`, `DomainMetadataAction`, `CommitInfoAction`, `SidecarAction`, `CheckpointMetadataAction`. `AddAction` keeps its statistics as UTF-8 and parses them when asked; `ToRemove` gives the remove Spark writes of it. |
 | `ActionParser.cs` | The log's JSON read token by token into actions, only the fields an action has; partition maps shared between adds that hold the same values. |
 | `CheckpointActions.cs` | Actions from a Parquet checkpoint's Arrow batches: columns resolved per batch, partition maps and statistics bytes shared. |
 | `ParsedStatsText.cs` | A checkpoint's `add.stats_parsed` struct turned into the statistics JSON delta-spark writes (for checkpoints that hold only the struct). |

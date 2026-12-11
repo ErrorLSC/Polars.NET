@@ -17,7 +17,7 @@ The root namespace holds the entry points; the log's pieces live in the folders 
 | The files that may hold rows matching a predicate or an IR filter | `Snapshot.FilesMatching` (or `Skipping/FileFilter`) |
 | A new version (or a new table) committed from actions | `Transaction.Start` / `Create` / `CreateCatalogManaged`, then its `Add…` / `Set…` members and `Commit` / `CommitAsync` |
 | Table properties, features, clustering | `AlterTable.SetProperties`, `UnsetProperties`, `AddFeatures`, `ClusterBy` |
-| Column DDL (add, rename, drop, change type, NOT NULL, comment, position) | `AlterTable.AddColumns`, `RenameColumn`, `DropColumns`, `ChangeColumnType`, `DropNotNull`, `SetComment`, `MoveColumn` |
+| Column DDL (add, rename, drop, change type, NOT NULL, comment, position) | `AlterTable.AddColumns`, `RenameColumn`, `DropColumns`, `ChangeColumnType`, `DropNotNull`, `SetComment`, `MoveColumn` (rename, drop and change type take a `dependents` check of the expressions that read the column) |
 | CHECK constraints and column defaults | `AlterTable.AddConstraint` / `DropConstraint`, `SetColumnDefault` / `DropColumnDefault`; read them back with `Constraints` |
 | A table feature dropped (with or without TRUNCATE HISTORY) | `DropFeature.Run`, with an `IFeatureRewriter` for the data rewrites a feature needs |
 | A checkpoint, or old log files removed | `Checkpoints.IsDue` / `Write`; `LogCleanup.Run` / `Truncate` |
@@ -56,12 +56,12 @@ The root namespace holds the entry points; the log's pieces live in the folders 
 | `History.cs` | `History`, `HistoryEntry`: the commits newest first, with timestamp and `commitInfo`. |
 | `TableDetail.cs` | `TableDetail`: what DESCRIBE DETAIL reports. |
 | `CatalogManaged.cs` | The catalogManaged feature: the catalog's contract (`ICatalogCommitter`, `CatalogCommit`, `RatifiedCommit`, `CatalogLog`, outcomes), the storage wrapper that carries the catalog (`CatalogManagedFileSystem`, `ICatalogManagedStorage`), staged commit paths. |
-| `TableFeatures.cs` | Feature names, the features this kernel reads and writes, `EnsureReadable` / `EnsureWritable`, the features a protocol puts in force (legacy versions included), protocol algebra (`WithFeatures`, `WithoutFeature`, `WithVersions`, `Union`); `ColumnMappingMode`. |
+| `TableFeatures.cs` | Feature names, the features this kernel reads and writes, `EnsureReadable` / `EnsureWritable`, the features a protocol puts in force (legacy versions included), protocol algebra (`WithFeatures`, `WithoutFeature`, `WithVersions`, `Union`, `Normalized`); `ColumnMappingMode`. |
 | `DropFeature.cs` | `ALTER TABLE … DROP FEATURE`: the feature's traces removed, then the feature, under checkpoint protection or with TRUNCATE HISTORY; `IFeatureRewriter` for data rewrites. |
 | `RowTracking.cs` | Row tracking: properties, enabled or suspended, materialized column names, the high-water-mark domain, fresh row ids and commit versions for new files (`AssignFresh`). |
 | `IdentityColumns.cs` | `IdentityColumn`, `IdentityColumns`: identity columns read and checked from field metadata, declared, advanced with overflow checks, high-water marks written or kept. |
 | `FileStatistics.cs` | A data file's `stats` JSON (row count; null count, min and max per leaf, nested as Spark nests them) from its Parquet footer, parsed or read in place; the columns that get statistics (`delta.dataSkippingStatsColumns`, `delta.dataSkippingNumIndexedCols`); top-level null counts. |
-| `AlterTable.cs` | `AlterTable` (one partial class, a file per family): table properties and protocol (enabling properties bring their features), `AddFeatures`, `UpgradeUniformProperties`, `ClusterBy`. |
+| `AlterTable.cs` | `AlterTable` (one partial class, a file per family): table properties and protocol (enabling properties bring their features), a new table's protocol properties (`WithProtocolProperties`: `delta.feature.*`, `delta.minReader/WriterVersion`), `AddFeatures`, `UpgradeUniformProperties`, `ClusterBy`. |
 | `AlterTable.Columns.cs` | Column DDL that changes metadata only: rename, drop (both need column mapping), change type (type widening), drop NOT NULL, comment, move; the column-path resolver the others share. |
 | `AlterTable.AddColumns.cs` | `ADD COLUMNS` (`NewColumn`), nested fields included; ids under column mapping; timestampNtz brought in when needed. |
 | `AlterTable.Constraints.cs` | CHECK constraints added and dropped; column defaults set and dropped. |
