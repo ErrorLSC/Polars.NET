@@ -547,4 +547,30 @@ public class DeltaTableOperationTests
         Assert.Equal("2024-01-05", values["D"]);
         Assert.Equal("2024-01-01 00:00:00", values["T"]);
     });
+
+    private sealed record Moment(int Id, DateOnly D, DateTime W);
+
+    [Fact]
+    public void Scan_reads_partition_dates_and_timestamps_as_skipping_reads_them() => InDirectory("scantemporal", path =>
+    {
+        // A log another writer wrote: an unpadded date, a wall time with a zone. Read as Spark's cast reads them (the
+        // zone left out), the same in the rows as in file skipping, so filters find the row.
+        using (DataFrame df = DataFrame.From([new Moment(1, new DateOnly(2024, 1, 5), new DateTime(2024, 1, 1, 8, 0, 0))]))
+            df.WriteDelta(path, partitionBy: Selectors.ByName("D", "W"), mkdir: true);
+        string commit = Path.Combine(path, "_delta_log", $"{0:D20}.json");
+        string log = File.ReadAllText(commit);
+        log = System.Text.RegularExpressions.Regex.Replace(log, "\"D\":\"[^\"]*\"", "\"D\":\"2024-1-5\"");
+        log = System.Text.RegularExpressions.Regex.Replace(log, "\"W\":\"[^\"]*\"", "\"W\":\"2024-01-01 08:00:00+08:00\"");
+        File.WriteAllText(commit, log);
+
+        Assert.Equal([new Moment(1, new DateOnly(2024, 1, 5), new DateTime(2024, 1, 1, 8, 0, 0))], Rows<Moment>(path));
+        static long Count(string path, Expr filter)
+        {
+            using DataFrame found = LazyFrame.ScanDelta(path).Filter(filter).Collect();
+            return found.Height;
+        }
+        Assert.Equal(1, Count(path, Col("D") == Lit(new DateOnly(2024, 1, 5))));
+        Assert.Equal(1, Count(path, Col("W") == Lit(new DateTime(2024, 1, 1, 8, 0, 0))));
+        Assert.Equal(0, Count(path, Col("W") == Lit(new DateTime(2024, 1, 1, 0, 0, 0))));
+    });
 }

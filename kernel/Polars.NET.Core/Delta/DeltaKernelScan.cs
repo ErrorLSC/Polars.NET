@@ -1,4 +1,5 @@
 using System.Globalization;
+using Kaminari.Sazanami.Text;
 using Kaminari.Sazanami.Bitmaps;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Lakehouse.Delta;
@@ -880,9 +881,7 @@ public static class DeltaKernelScan
                 string? value = byLogicalName[field.Name];
                 values[field.PhysicalName] = string.IsNullOrEmpty(value) ? null : (field.Type as PrimitiveType)?.Name switch
                 {
-                    PrimitiveType.Date when DateOnly.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly date) => date,
-                    PrimitiveType.Timestamp or PrimitiveType.TimestampNtz
-                        when DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTimeOffset ts) => ts.UtcDateTime,
+                    PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz when TryTemporalPartition(((PrimitiveType)field.Type).Name, value, out object? typed) => typed,
                     PrimitiveType.Boolean when bool.TryParse(value, out bool flag) => flag,
                     PrimitiveType.Float or PrimitiveType.Double when double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double real) => real,
                     PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz or PrimitiveType.Boolean or PrimitiveType.Float or PrimitiveType.Double =>
@@ -1061,12 +1060,8 @@ public static class DeltaKernelScan
         {
             switch (primitive.Name)
             {
-                case PrimitiveType.Date
-                    when DateOnly.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly date):
-                    return PolarsWrapper.Lit(date);
-                case PrimitiveType.Timestamp or PrimitiveType.TimestampNtz
-                    when DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTimeOffset ts):
-                    return PolarsWrapper.Lit(ts.UtcDateTime);
+                case PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz when TryTemporalPartition(primitive.Name, value, out object? typed):
+                    return typed is DateOnly date ? PolarsWrapper.Lit(date) : PolarsWrapper.Lit((DateTime)typed!);
                 case PrimitiveType.Boolean when bool.TryParse(value, out bool flag):
                     return PolarsWrapper.Lit(flag);
                 case PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz or PrimitiveType.Boolean:
@@ -1075,6 +1070,31 @@ public static class DeltaKernelScan
         }
         return PolarsWrapper.Lit(value);
     }
+
+    /// <summary>
+    /// A date or timestamp partition value as Spark's cast reads it (the session time zone UTC; a wall time's zone left
+    /// out), as file skipping reads it: a DateOnly or a DateTime (UTC); false when Spark reads none or it lies outside
+    /// .NET's years.
+    /// </summary>
+    private static bool TryTemporalPartition(string type, string value, out object? typed)
+    {
+        typed = null;
+        if (type == PrimitiveType.Date)
+        {
+            if (!SparkDates.TryParseDate(value, out int days) || EpochDay + (long)days is < 0 or > 3_652_058) return false; // DateOnly's range
+            typed = DateOnly.FromDayNumber(EpochDay + days);
+            return true;
+        }
+        long micros;
+        bool read = type == PrimitiveType.Timestamp ? SparkDates.TryParseTimestamp(value, out micros) : SparkDates.TryParseTimestampNtz(value, allowZone: true, out micros);
+        if (!read || micros < MinMicros || micros > MaxMicros) return false;
+        typed = DateTime.UnixEpoch.AddTicks(micros * TimeSpan.TicksPerMicrosecond);
+        return true;
+    }
+
+    private static readonly int EpochDay = DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
+    private static readonly long MinMicros = (DateTime.MinValue - DateTime.UnixEpoch).Ticks / TimeSpan.TicksPerMicrosecond;
+    private static readonly long MaxMicros = (DateTime.MaxValue - DateTime.UnixEpoch).Ticks / TimeSpan.TicksPerMicrosecond;
 
     /// <summary>Whether a column has a field, at some depth, whose physical name differs from its logical one.</summary>
     internal static bool NeedsRenaming(DeltaType type) => type switch
