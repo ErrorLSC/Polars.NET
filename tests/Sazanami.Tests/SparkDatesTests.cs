@@ -11,12 +11,17 @@ namespace Sazanami.Tests;
 /// </summary>
 public partial class SparkDatesTests
 {
+    /// <summary>
+    /// The oracle's rows. Region zones are resolved through the system's time zones: their rows are checked on Linux
+    /// only, whose tzdata is the JDK's (Windows maps ids through ICU and may refuse some; a refusal is safe, not a test).
+    /// </summary>
     private static IEnumerable<(string Text, int? Date, long? Timestamp, long? Ntz)> Oracle()
     {
         foreach (string line in File.ReadLines(Path.Combine(AppContext.BaseDirectory, "TestData", "spark_dates", "spark_dates.jsonl")))
         {
             using JsonDocument row = JsonDocument.Parse(line);
             JsonElement r = row.RootElement;
+            if (!OperatingSystem.IsLinux() && RegionZone().IsMatch(r.GetProperty("s").GetString()!)) continue;
             yield return (r.GetProperty("s").GetString()!, Value(r, "date") is long d ? (int)d : null, Value(r, "ts"), Value(r, "ntz"));
         }
 

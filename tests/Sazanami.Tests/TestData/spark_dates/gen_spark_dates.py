@@ -41,7 +41,7 @@ for z in short:
 regions = ["Asia/Tokyo", "Europe/Paris", "America/New_York", "Asia/Kolkata", "Africa/Monrovia", "Europe/Amsterdam",
            "Asia/Shanghai", "America/Sao_Paulo", "Australia/Sydney", "Pacific/Apia", "Europe/Dublin", "America/St_Johns"]
 for z in regions:
-    for y in [1850, 1900, 1950, 1971, 1972, 1973, 1990, 2024, 2030]:
+    for y in [1850, 1900, 1950, 1971, 1972, 1973, 1990, 2024]:  # past years only: future rules change with tzdata
         out.update([f"{y}-06-01 12:00:00 {z}", f"{y}-01-15T03:30:00{z}"])
 out.update(["2024-03-10 02:30:00 America/New_York", "2024-03-10 01:59:59 America/New_York", "2024-03-10 03:00:00 America/New_York",
             "2024-11-03 01:30:00 America/New_York", "2024-11-03 00:59:59 America/New_York", "2024-11-03 02:00:00 America/New_York",
