@@ -143,12 +143,15 @@ public sealed class JsonDataset : IDisposable, IAsyncDisposable
 
     /// <summary>
     /// The dataset over the same files whose columns from files are <paramref name="rows"/>' (the columns typed rows read,
-    /// nothing inferred), but those a partition column names (ignoring case: the paths give them).
+    /// nothing inferred), but those a partition column names (ignoring case: the paths give them) and the file path and
+    /// file row index columns.
     /// </summary>
     internal JsonDataset Typed(Schema rows)
     {
         HashSet<string> partitions = new(Partitions?.Fields.Select(f => f.Name) ?? [], StringComparer.OrdinalIgnoreCase);
-        var schema = new Schema([.. rows.FieldsList.Where(f => !partitions.Contains(f.Name)).Select(DatasetFiles.Nullable)], null);
+        // Members the dataset fills itself (the file path, the file row index) are not the files' columns either.
+        var schema = new Schema([.. rows.FieldsList.Where(f => !partitions.Contains(f.Name) && f.Name != Options.FilePathColumn && f.Name != Options.FileRowIndexColumn)
+            .Select(DatasetFiles.Nullable)], null);
         return new JsonDataset(Store, Options, [.. Files], Versions, schema, inferred: false, Partitions);
     }
 

@@ -51,6 +51,35 @@ public sealed class DatasetRowReaderTests : IDisposable
         return path;
     }
 
+    public sealed record Located(long Id, string Text, string File);
+
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public void AFilePathMember_IsTheFilePathColumn(string format)
+    {
+        // The dataset fills the member: it is no column of the files (JSON's typed reader once looked for it there).
+        string path = Write(format);
+        using IDisposable dataset = format switch
+        {
+            "parquet" => ParquetDataset.Open(path, new ParquetDatasetOptions { FilePathColumn = "File" }),
+            "csv" => CsvDataset.Open(path, new CsvDatasetOptions { FilePathColumn = "File" }),
+            "json" => JsonDataset.Open(path, new JsonDatasetOptions { FilePathColumn = "File" }),
+            "ipc" => IpcDataset.Open(path, new IpcDatasetOptions { FilePathColumn = "File" }),
+            _ => AvroDataset.Open(path, new AvroDatasetOptions { FilePathColumn = "File" }),
+        };
+        using DatasetRowReader<Located> reader = dataset switch
+        {
+            ParquetDataset d => d.OpenReader<Located>(r => r.Id % 2 == 0),
+            CsvDataset d => d.OpenReader<Located>(r => r.Id % 2 == 0),
+            JsonDataset d => d.OpenReader<Located>(r => r.Id % 2 == 0),
+            IpcDataset d => d.OpenReader<Located>(r => r.Id % 2 == 0),
+            _ => ((AvroDataset)dataset).OpenReader<Located>(r => r.Id % 2 == 0),
+        };
+        Located[] rows = [.. reader.ReadRows()];
+        Assert.Equal(50, rows.Length);
+        Assert.All(rows, r => Assert.StartsWith(path, r.File, StringComparison.Ordinal));
+    }
+
     [Theory]
     [MemberData(nameof(Formats))]
     public void WithoutAPredicate_FiltersExactlyAsTheDatasetReaderTells(string format)
