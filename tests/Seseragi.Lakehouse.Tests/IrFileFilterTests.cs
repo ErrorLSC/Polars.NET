@@ -195,4 +195,25 @@ public class IrFileFilterTests
         Assert.False(Might(Bin(BinaryOp.Eq, Col("ratio"), Lit(2.0f))));
         Assert.False(Might(Bin(BinaryOp.Lt, Col("ratio"), Lit(0.25f))));
     }
+    [Fact]
+    public void BytesAndShortsAreComparedAsTheirIntegers()
+    {
+        StructType schema = StructType.Parse("""
+            {"type":"struct","fields":[
+              {"name":"b","type":"byte","nullable":true,"metadata":{}},
+              {"name":"s","type":"short","nullable":true,"metadata":{}}
+            ]}
+            """);
+        var file = new AddAction
+        {
+            Path = "f.parquet",
+            Stats = """{"numRecords":10,"minValues":{"b":-3,"s":-300},"maxValues":{"b":5,"s":700},"nullCount":{"b":0,"s":0}}""",
+        };
+        bool Might(ScalarExpr filter) => new FileFilter(schema, [], filter).MightMatch(file);
+
+        Assert.False(Might(Bin(BinaryOp.Gt, Col("b"), Lit(5))));
+        Assert.False(Might(Bin(BinaryOp.Lt, Col("s"), Lit(-300))));
+        Assert.True(Might(Bin(BinaryOp.Eq, Col("b"), Lit(-3))));
+        Assert.True(Might(Bin(BinaryOp.Eq, Col("s"), Lit(700))));
+    }
 }

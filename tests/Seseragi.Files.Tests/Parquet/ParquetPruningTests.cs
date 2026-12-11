@@ -1062,9 +1062,9 @@ public class ParquetPruningTests
         using var file = ParquetFile.Open(output.ToArray().AsMemory());
         var leaf = file.Tree.Leaves[0];
         Assert.Equal(9, leaf.Element.TypeLength); // the fewest bytes of precision 20
-        var domain = Kaminari.Seseragi.Files.Parquet.Pruning.LeafDomain.Create(leaf,
-            Kaminari.Seseragi.Files.Parquet.Schema.LeafTypes.Resolve(leaf.Element, new ParquetReadOptions()), file.Thrift.ColumnOrders, 1)!;
-        byte[][] Keys(Int128 v) => domain.BloomKeys(new Kaminari.Seseragi.Files.Parquet.Pruning.Bound(Integer: v));
+        var domain = Kaminari.Seseragi.Files.Pruning.LeafDomain.Create(leaf.LeafIndex,
+            Kaminari.Seseragi.Files.Parquet.Pruning.ParquetPruneColumns.Column(leaf, new ParquetReadOptions())!)!;
+        byte[][] Keys(Int128 v) => domain.BloomKeys(new Kaminari.Seseragi.Files.Pruning.Bound(Integer: v));
         Assert.Equal([[0, 0, 0, 0, 0, 0, 0, 0, 5]], Keys(5));
         Assert.Equal([[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]], Keys(-1));
         Assert.Equal([[0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]], Keys(((Int128)1 << 71) - 1)); // the largest 9 bytes hold

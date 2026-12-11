@@ -1,6 +1,6 @@
 using Apache.Arrow.Types;
 
-namespace Kaminari.Seseragi.Files.Parquet.Pruning;
+namespace Kaminari.Seseragi.Files.Pruning;
 
 /// <summary>
 /// The values an integer-valued expression may take over the rows of a unit: a closed interval when bounded (no

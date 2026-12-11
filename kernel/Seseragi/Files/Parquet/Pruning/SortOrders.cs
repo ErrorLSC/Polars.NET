@@ -1,5 +1,6 @@
 using Kaminari.Seseragi.Files.Parquet.Metadata;
 using Kaminari.Seseragi.Files.Parquet.Schema;
+using Kaminari.Seseragi.Files.Pruning;
 
 namespace Kaminari.Seseragi.Files.Parquet.Pruning;
 
@@ -68,18 +69,19 @@ internal static class SortOrders
         LeafDomain? domain;
         try
         {
-            domain = LeafDomain.Create(leaf, LeafTypes.Resolve(leaf.Element, Defaults), meta.ColumnOrders, tree.Leaves.Length);
+            domain = ParquetPruneColumns.Column(leaf, Defaults) is { } column ? LeafDomain.Create(leaf.LeafIndex, column) : null;
         }
         catch (ParquetFormatException)
         {
             return [];
         }
         if (domain is null) return [];
+        var bounds = FooterBounds.Of(meta, tree);
         int proven = declared.Length;
         for (int g = 1; g < groups.Count; g++)
         {
-            if (!new RowGroupStatistics(groups[g - 1]).TryGet(leaf.LeafIndex, domain, out LeafStatistics a)
-                || !new RowGroupStatistics(groups[g]).TryGet(leaf.LeafIndex, domain, out LeafStatistics b))
+            if (!new RowGroupStatistics(groups[g - 1], bounds).TryGet(leaf.LeafIndex, domain, out LeafStatistics a)
+                || !new RowGroupStatistics(groups[g], bounds).TryGet(leaf.LeafIndex, domain, out LeafStatistics b))
                 return [];
             if (Boundary(domain, key, a, b) is not int order || order > 0) return [];
             if (order == 0) proven = 1;

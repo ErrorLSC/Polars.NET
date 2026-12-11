@@ -7,11 +7,7 @@ using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Filters;
 using Kaminari.Sazanami.Hashing;
 using Kaminari.Sazanami.Rows;
-using Kaminari.Seseragi.Files.Parquet;
-using Kaminari.Seseragi.Files.Parquet.Metadata;
-using Kaminari.Seseragi.Files.Parquet.Pruning;
-using Kaminari.Seseragi.Files.Parquet.Schema;
-using ParquetLogicalType = Kaminari.Seseragi.Files.Parquet.Metadata.LogicalType;
+using Kaminari.Seseragi.Files.Pruning;
 using ArrowTimeUnit = Apache.Arrow.Types.TimeUnit;
 using Kaminari.Sazanami.Kernels;
 
@@ -20,8 +16,8 @@ namespace Kaminari.Seseragi.Files.Orc;
 /// <summary>
 /// Decides, from a stripe's statistics, whether the stripe may hold a row a filter keeps (the file's footer statistics
 /// first, as a unit of the whole file). The filter, over the reader's columns as it decodes them, is compiled by the
-/// Parquet reader's statistics pruning: the columns' primitive values laid out as Parquet leaves (struct fields
-/// through their structs), each stripe a unit whose statistics are its columns'. A filter on anything else (lists, maps,
+/// statistics pruning every format shares (<see cref="FilterCompiler"/>): the columns' primitive values as leaves
+/// (struct fields through their structs), each stripe a unit whose statistics are its columns'. A filter on anything else (lists, maps,
 /// unions, decimals, booleans, CHAR, binaries, the row index) cannot rule a stripe out.
 /// </summary>
 /// <remarks>
@@ -72,24 +68,13 @@ internal sealed class OrcStripePruning
         OrcType[] types = file.OrcSchema.Types;
         bool strings = TrustsStrings(file.Footer.Writer, file.PostScript.WriterVersion);
         List<Leaf> leaves = [];
-        List<SchemaElement> elements = [new() { Name = "schema", NumChildren = 0 }];
-        int top = 0;
+        var tree = new PruneTree();
         foreach ((Field named, Field decoded, int column) in fields)
         {
-            if (Add([decoded.Name], named.DataType, decoded.DataType, column, types, strings, elements, leaves)) top++;
+            Add(tree, null, [decoded.Name], named.DataType, decoded.DataType, column, types, strings, leaves);
         }
         if (leaves.Count == 0) return null;
-        elements[0] = new SchemaElement { Name = "schema", NumChildren = top };
-        SchemaElement[] all = [.. elements];
-        var meta = new FileMetaData
-        {
-            Version = 1,
-            Schema = all,
-            NumRows = 0,
-            RowGroups = [],
-            ColumnOrders = [.. leaves.Select(_ => ColumnOrder.TypeDefinedOrder)],
-        };
-        var compiler = new FilterCompiler(ParquetSchemaTree.Build(all), meta, new ParquetReadOptions());
+        var compiler = new FilterCompiler(tree);
         if (compiler.Compile(FilterShapes.normalize(filter)) is not { } root) return null;
         // The leaves the compiler took the rules of: those the filter reads; of them, those it tests for equality.
         return new OrcStripePruning(root, [.. leaves], [.. compiler.Leaves.Select(d => leaves[d.Leaf].Column).Distinct()],
@@ -166,77 +151,46 @@ internal sealed class OrcStripePruning
     /// <summary>A primitive column of the filter: its path, its ORC column, its ORC type and the type it is decoded as.</summary>
     private sealed record Leaf(string[] Path, int Column, OrcTypeKind Kind, IArrowType Type);
 
-    /// <summary>Adds the field's elements and leaves; false when the field has no leaf statistics can tell of (and adds nothing).</summary>
-    private static bool Add(string[] path, IArrowType named, IArrowType type, int column, OrcType[] types, bool strings, List<SchemaElement> elements,
-        List<Leaf> leaves)
+    /// <summary>Adds the field's leaves under <paramref name="parent"/>; a struct's fields under it, those statistics cannot tell of left out.</summary>
+    private static void Add(PruneTree tree, PruneColumn? parent, string[] path, IArrowType named, IArrowType type, int column, OrcType[] types,
+        bool strings, List<Leaf> leaves)
     {
         string name = path[^1];
-        if ((uint)column >= (uint)types.Length) return false;
+        if ((uint)column >= (uint)types.Length) return;
         OrcType orc = types[column];
         if (type is StructType st)
         {
             // The file's fields by position (their ORC columns), each decoded as the decoded struct's field of its name.
-            if (orc.Kind != OrcTypeKind.Struct || named is not StructType file || orc.Subtypes.Length != file.Fields.Count) return false;
-            int at = elements.Count;
-            elements.Add(null!); // the group, once its children are known
-            int children = 0;
+            if (orc.Kind != OrcTypeKind.Struct || named is not StructType file || orc.Subtypes.Length != file.Fields.Count) return;
+            PruneColumn group = tree.AddStruct(parent, name);
             for (int i = 0; i < file.Fields.Count; i++)
             {
                 Field held = file.Fields[i];
-                if (st.GetFieldIndex(held.Name) is int d and >= 0
-                    && Add([.. path, held.Name], held.DataType, st.Fields[d].DataType, orc.Subtypes[i], types, strings, elements, leaves)) children++;
+                if (st.GetFieldIndex(held.Name) is int d and >= 0)
+                    Add(tree, group, [.. path, held.Name], held.DataType, st.Fields[d].DataType, orc.Subtypes[i], types, strings, leaves);
             }
-            if (children == 0)
-            {
-                elements.RemoveAt(at);
-                return false;
-            }
-            elements[at] = new SchemaElement { Name = name, Repetition = FieldRepetition.Optional, NumChildren = children };
-            return true;
+            return;
         }
-        if (Element(name, orc.Kind, type, strings) is not { } element) return false;
-        elements.Add(element);
+        if (Compared(orc.Kind, type, strings) is not { } compared) return;
+        tree.AddLeaf(parent, name, compared);
         leaves.Add(new Leaf(path, column, orc.Kind, type));
-        return true;
     }
 
-    /// <summary>The Parquet element a column of this ORC type, decoded as <paramref name="type"/>, is compared as; null: none.</summary>
-    private static SchemaElement? Element(string name, OrcTypeKind kind, IArrowType type, bool strings)
+    /// <summary>How a column of this ORC type, decoded as <paramref name="type"/>, is compared (its bounds as plain values); null: not at all.</summary>
+    internal static LeafColumn? Compared(OrcTypeKind kind, IArrowType type, bool strings) => (kind, type) switch
     {
-        SchemaElement Make(ParquetType physical, ParquetLogicalType? logical = null, ConvertedType? converted = null) => new()
-        {
-            Name = name, Type = physical, Repetition = FieldRepetition.Optional, LogicalType = logical, ConvertedType = converted,
-        };
-        static ParquetLogicalType Integer(sbyte bits) => new(LogicalTypeKind.Integer) { BitWidth = bits, IsSigned = true };
-        return (kind, type) switch
-        {
-            (OrcTypeKind.Byte, Int8Type) => Make(ParquetType.Int32, Integer(8), ConvertedType.Int8),
-            (OrcTypeKind.Byte or OrcTypeKind.Short, Int16Type) => Make(ParquetType.Int32, Integer(16), ConvertedType.Int16),
-            (OrcTypeKind.Byte or OrcTypeKind.Short or OrcTypeKind.Int, Int32Type) => Make(ParquetType.Int32),
-            (OrcTypeKind.Byte or OrcTypeKind.Short or OrcTypeKind.Int or OrcTypeKind.Long, Int64Type) => Make(ParquetType.Int64),
-            (OrcTypeKind.Float, FloatType) => Make(ParquetType.Float),
-            (OrcTypeKind.Float or OrcTypeKind.Double, DoubleType) => Make(ParquetType.Double),
-            (OrcTypeKind.String or OrcTypeKind.Varchar, StringType or StringViewType) when strings
-                => Make(ParquetType.ByteArray, new ParquetLogicalType(LogicalTypeKind.String), ConvertedType.Utf8),
-            (OrcTypeKind.Date, Date32Type) => Make(ParquetType.Int32, new ParquetLogicalType(LogicalTypeKind.Date), ConvertedType.Date),
-            (OrcTypeKind.Timestamp or OrcTypeKind.TimestampInstant, TimestampType ts) when Unit(ts.Unit) is { } unit
-                => Make(ParquetType.Int64, new ParquetLogicalType(LogicalTypeKind.Timestamp)
-                {
-                    IsAdjustedToUtc = !string.IsNullOrEmpty(ts.Timezone),
-                    Unit = unit,
-                    UnitMember = unit switch { ParquetTimeUnit.Millis => 1, ParquetTimeUnit.Micros => 2, _ => 3 },
-                }),
-            _ => null, // decimals, booleans, CHAR, binaries, and decodings into other types: no bounds taken
-        };
-
-        static ParquetTimeUnit? Unit(ArrowTimeUnit unit) => unit switch
-        {
-            ArrowTimeUnit.Millisecond => ParquetTimeUnit.Millis,
-            ArrowTimeUnit.Microsecond => ParquetTimeUnit.Micros,
-            ArrowTimeUnit.Nanosecond => ParquetTimeUnit.Nanos,
-            _ => null,
-        };
-    }
+        (OrcTypeKind.Byte, Int8Type) => new(Int8Type.Default, StoredBounds.Int32),
+        (OrcTypeKind.Byte or OrcTypeKind.Short, Int16Type) => new(Int16Type.Default, StoredBounds.Int32),
+        (OrcTypeKind.Byte or OrcTypeKind.Short or OrcTypeKind.Int, Int32Type) => new(Int32Type.Default, StoredBounds.Int32),
+        (OrcTypeKind.Byte or OrcTypeKind.Short or OrcTypeKind.Int or OrcTypeKind.Long, Int64Type) => new(Int64Type.Default, StoredBounds.Int64),
+        (OrcTypeKind.Float, FloatType) => new(FloatType.Default, StoredBounds.Float),
+        (OrcTypeKind.Float or OrcTypeKind.Double, DoubleType) => new(DoubleType.Default, StoredBounds.Double),
+        (OrcTypeKind.String or OrcTypeKind.Varchar, StringType or StringViewType) when strings => new(StringType.Default, StoredBounds.Bytes),
+        (OrcTypeKind.Date, Date32Type) => new(Date32Type.Default, StoredBounds.Int32),
+        (OrcTypeKind.Timestamp or OrcTypeKind.TimestampInstant, TimestampType ts) when ts.Unit != ArrowTimeUnit.Second
+            => new(new TimestampType(ts.Unit, string.IsNullOrEmpty(ts.Timezone) ? null : "UTC"), StoredBounds.Int64),
+        _ => null, // decimals, booleans, CHAR, binaries, and decodings into other types: no bounds taken
+    };
 
     /// <summary>
     /// A stripe's (or the file's, or a row group's) statistics as the statistics of the leaves (by ORC column); a row

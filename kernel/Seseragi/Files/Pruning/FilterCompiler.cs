@@ -1,19 +1,18 @@
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
-using Kaminari.Seseragi.Files.Parquet.Metadata;
-using Kaminari.Seseragi.Files.Parquet.Schema;
 using Microsoft.FSharp.Collections;
 
-namespace Kaminari.Seseragi.Files.Parquet.Pruning;
+namespace Kaminari.Seseragi.Files.Pruning;
 
 /// <summary>
 /// Compiles a row filter of the query compiler's IR (<see cref="ScalarExpr"/>, semantics in Samidare's
 /// IR/SEMANTICS.md) into a <see cref="PruneNode"/> tree that bounds the filter's outcomes on a unit from its
-/// statistics. Columns are top-level names of the file, struct fields reached through <c>StructFieldByName</c>;
-/// only leaves with no repeated ancestor are tested. Whatever is not modelled becomes <see cref="UnknownNode"/>,
-/// which only makes pruning weaker.
+/// statistics. Columns are top-level names of <paramref name="columns"/>, struct fields reached through
+/// <c>StructFieldByName</c>; only leaves the columns describe (<see cref="PruneColumns.Leaf"/>) are tested. Whatever is
+/// not modelled becomes <see cref="UnknownNode"/>, which only makes pruning weaker. Format-neutral: Parquet row groups
+/// and pages, ORC stripes and row groups, Delta and Iceberg data files are all judged by it.
 /// </summary>
-internal sealed class FilterCompiler(ParquetSchemaTree tree, FileMetaData meta, ParquetReadOptions options)
+internal sealed class FilterCompiler(PruneColumns columns)
 {
     private static readonly HashSet<int> s_noGuards = [];
     private readonly Dictionary<int, LeafDomain?> _domains = [];
@@ -195,7 +194,7 @@ internal sealed class FilterCompiler(ParquetSchemaTree tree, FileMetaData meta, 
     }
 
     /// <summary>The leaf an expression names directly (no cast).</summary>
-    private LeafDomain? Leaf(ScalarExpr expr) => expr is ScalarExpr.Alias a ? Leaf(a.expr) : Node(expr) is { IsLeaf: true } node ? Domain(node) : null;
+    private LeafDomain? Leaf(ScalarExpr expr) => expr is ScalarExpr.Alias a ? Leaf(a.expr) : Node(expr) is { IsLeaf: true } node ? Domain(node.Leaf) : null;
 
     /// <summary>
     /// The range of an integer-valued expression (SEMANTICS.md, Arithmetic: operands of one type, a literal of that
@@ -235,10 +234,10 @@ internal sealed class FilterCompiler(ParquetSchemaTree tree, FileMetaData meta, 
             }
             default:
             {
-                if (Node(expr) is not { IsLeaf: true } node || Domain(node) is not { Kind: DomainKind.Integer } domain) return null;
+                if (Node(expr) is not { IsLeaf: true } node || Domain(node.Leaf) is not { Kind: DomainKind.Integer } domain) return null;
                 return domain.Shape switch
                 {
-                    LiteralShape.Integer => new LeafRange(domain, "int", LeafTypeOf(node).ArrowType),
+                    LiteralShape.Integer => new LeafRange(domain, "int", domain.Type),
                     LiteralShape.Boolean => new LeafRange(domain, "bool", null),
                     LiteralShape.Date => new LeafRange(domain, "date", null),
                     LiteralShape.Decimal => new LeafRange(domain, $"decimal:{domain.Scale}", null),
@@ -316,81 +315,31 @@ internal sealed class FilterCompiler(ParquetSchemaTree tree, FileMetaData meta, 
         {
             case ScalarExpr.Cast cast:
             {
-                if (Node(cast.expr) is not { IsLeaf: true } leaf || Domain(leaf) is not LeafDomain domain) return null;
-                return cast.targetType is Samidare.IR.LogicalType.Arrow target && FilterShapes.castKeepsValues(LeafTypeOf(leaf).ArrowType, target.arrowType) ? domain : null;
+                if (Node(cast.expr) is not { IsLeaf: true } leaf || Domain(leaf.Leaf) is not LeafDomain domain) return null;
+                return cast.targetType is Samidare.IR.LogicalType.Arrow target && FilterShapes.castKeepsValues(domain.Type, target.arrowType) ? domain : null;
             }
             default:
-                return Node(expr) is { IsLeaf: true } node ? Domain(node) : null;
+                return Node(expr) is { IsLeaf: true } node ? Domain(node.Leaf) : null;
         }
     }
 
-    /// <summary>The schema node of a column or a struct field path.</summary>
-    private SchemaNode? Node(ScalarExpr expr) => expr switch
+    /// <summary>The column or struct field an expression names.</summary>
+    private PruneColumn? Node(ScalarExpr expr) => expr switch
     {
-        ScalarExpr.Column c => Child(tree.Root, c.name),
+        ScalarExpr.Column c => columns.Find(null, c.name),
         ScalarExpr.Function f when f.func.IsStructFieldByName && f.args.Length == 2
                                    && f.args.Tail.Head is ScalarExpr.Literal { value: LiteralValue.String name }
-                                   && Node(f.args.Head) is { IsLeaf: false } parent => Child(parent, name.Item),
+                                   && Node(f.args.Head) is { IsLeaf: false } parent => columns.Find(parent, name.Item),
         _ => null,
     };
 
-    private static SchemaNode? Child(SchemaNode parent, string name)
+    private LeafDomain? Domain(int leaf)
     {
-        foreach (SchemaNode child in parent.Children)
+        if (!_domains.TryGetValue(leaf, out LeafDomain? domain))
         {
-            if (child.Name == name) return child;
-        }
-        return null;
-    }
-
-    private LeafType LeafTypeOf(SchemaNode leaf) => LeafTypes.Resolve(leaf.Element, options);
-
-    private LeafDomain? Domain(SchemaNode leaf)
-    {
-        if (!_domains.TryGetValue(leaf.LeafIndex, out LeafDomain? domain))
-        {
-            try
-            {
-                domain = LeafDomain.Create(leaf, LeafTypeOf(leaf), meta.ColumnOrders, tree.Leaves.Length);
-            }
-            catch (ParquetFormatException)
-            {
-                domain = null; // the read reports a type it cannot map; pruning just keeps
-            }
-            _domains[leaf.LeafIndex] = domain;
+            domain = columns.Leaf(leaf) is { } column ? LeafDomain.Create(leaf, column) : null;
+            _domains[leaf] = domain;
         }
         return domain;
-    }
-}
-
-/// <summary>The statistics of a row group's column chunks, by the rules of each leaf, and its Bloom filters when loaded.</summary>
-internal sealed class RowGroupStatistics(RowGroup group, Func<int, Kaminari.Sazanami.Filters.SplitBlockBloomFilter?>? blooms = null) : IUnitStatistics
-{
-    public bool MightContain(int leaf, LeafDomain domain, in Bound literal)
-    {
-        if (blooms?.Invoke(leaf) is not { } bloom) return true;
-        byte[][] keys = domain.BloomKeys(literal);
-        if (keys.Length == 0) return true;
-        foreach (byte[] key in keys)
-        {
-            if (bloom.MightContain(BloomFilters.Hash(key))) return true;
-        }
-        return false;
-    }
-
-    public bool TryGet(int leaf, LeafDomain domain, out LeafStatistics statistics)
-    {
-        statistics = default;
-        if ((uint)leaf >= (uint)group.Columns.Length || group.Columns[leaf].MetaData is not ColumnMetaData meta) return false;
-        // A flat leaf holds a value or a null per row; any other count is damage, about which nothing is assumed.
-        if (meta.NumValues != group.NumRows) return false;
-        Statistics? s = meta.Statistics;
-        byte[]? min = null, max = null;
-        if (s is not null && domain.TypedStatistics) (min, max) = (s.MinValue, s.MaxValue);
-        else if (s is not null && domain.LegacyStatistics) (min, max) = (s.Min, s.Max);
-        long? nulls = s?.NullCount is long n && n >= 0 && n <= meta.NumValues ? n : null;
-        long? nans = s?.NanCount is long m && m >= 0 && m <= meta.NumValues ? m : null;
-        statistics = new LeafStatistics(min, max, nulls, meta.NumValues, nans);
-        return true;
     }
 }

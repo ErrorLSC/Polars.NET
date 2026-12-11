@@ -192,6 +192,7 @@ streaming. See [Excel/README.md](Excel/README.md), and its folders' READMEs.
 | `BatchOwnership.cs` | Who owns the batches given to a writer (Parquet's and Arrow IPC's): the caller, or the writer, which then encodes several side by side and disposes them. |
 | `RowBatcher.cs` | Typed rows written (every format's `XWriter<T>` and dataset writers of `T`): rows gathered into native batches by Sazanami's `ArrowRowBuilder<T>` (an array's or a list's whole batches made in parallel by a pool of builders, up to its first null row), handed in order to the writer; a refused value aborts the output. |
 | `Orc/` | ORC: files read, reading (stripes, row groups, pruning), datasets, writing. See [Orc/README.md](Orc/README.md). |
+| `Pruning/` | Pruning by statistics for every format: a filter compiled into outcomes over a unit's statistics (Parquet row groups and pages, ORC stripes and row groups, Delta and Iceberg files), each format naming its columns and giving its units. See [Pruning/README.md](Pruning/README.md). |
 
 In Sazanami (generic, reusable by other formats):
 

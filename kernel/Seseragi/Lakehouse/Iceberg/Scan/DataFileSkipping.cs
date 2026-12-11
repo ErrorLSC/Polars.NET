@@ -1,13 +1,10 @@
 using System.Buffers.Binary;
 using Kaminari.Samidare.IR;
-using Kaminari.Seseragi.Files.Parquet;
-using Kaminari.Seseragi.Files.Parquet.Metadata;
-using Kaminari.Seseragi.Files.Parquet.Pruning;
-using Kaminari.Seseragi.Files.Parquet.Schema;
+using Apache.Arrow.Types;
+using Kaminari.Seseragi.Files.Pruning;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
-using ParquetLogicalType = Kaminari.Seseragi.Files.Parquet.Metadata.LogicalType;
 using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
@@ -57,25 +54,11 @@ internal sealed class DataFileSkipping
     {
         ArgumentNullException.ThrowIfNull(schema);
         ArgumentNullException.ThrowIfNull(filter);
-        var leaves = new List<Leaf>();
-        var elements = new List<SchemaElement> { new() { Name = "schema", NumChildren = 0 } };
-        int top = 0;
-        foreach (IcebergField field in schema.Fields)
-        {
-            if (Add(field, elements, leaves)) top++;
-        }
+        List<Leaf> leaves = [];
+        var tree = new PruneTree();
+        foreach (IcebergField field in schema.Fields) Add(tree, null, field, leaves);
         if (leaves.Count == 0) return null;
-        elements[0] = new SchemaElement { Name = "schema", NumChildren = top };
-        SchemaElement[] all = [.. elements];
-        var meta = new FileMetaData
-        {
-            Version = 1,
-            Schema = all,
-            NumRows = 0,
-            RowGroups = [],
-            ColumnOrders = [.. leaves.Select(_ => ColumnOrder.TypeDefinedOrder)],
-        };
-        var compiler = new FilterCompiler(ParquetSchemaTree.Build(all), meta, new ParquetReadOptions());
+        var compiler = new FilterCompiler(tree);
         // The canonical shapes the compiler reads (a StartsWith call as the operator, constants folded), as a reader's filter.
         return compiler.Compile(FilterShapes.normalize(filter)) is { } root ? new DataFileSkipping(root, [.. leaves], metadata) : null;
     }
@@ -170,7 +153,7 @@ internal sealed class DataFileSkipping
     /// <summary>The tasks whose data files may hold a row the filter keeps, in their order.</summary>
     public List<ScanTask> Matching(IReadOnlyList<ScanTask> tasks) => [.. tasks.Where(t => MightMatch(t.File))];
 
-    // ------------------------------------------------------------------ the schema as Parquet leaves
+    // ------------------------------------------------------------------ the schema as leaves
 
     /// <summary>A partition field whose values tell its source column's range: its place in the partition tuple, the source's leaf, its transform.</summary>
     private readonly record struct Derived(int Index, int Leaf, Transform Transform);
@@ -202,71 +185,43 @@ internal sealed class DataFileSkipping
     /// <param name="Type">Its type in the schema the rows are read in.</param>
     private sealed record Leaf(int FieldId, IcebergPrimitive Type);
 
-    /// <summary>Adds the field's elements and leaves; false when the field has no leaf metrics can tell of (and adds nothing).</summary>
-    private static bool Add(IcebergField field, List<SchemaElement> elements, List<Leaf> leaves)
+    /// <summary>Adds the field's leaves under <paramref name="parent"/>; a struct's fields under it, those metrics cannot tell of left out.</summary>
+    private static void Add(PruneTree tree, PruneColumn? parent, IcebergField field, List<Leaf> leaves)
     {
         if (field.Type is IcebergStruct nested)
         {
-            int at = elements.Count;
-            elements.Add(null!); // the group, once its children are known
-            int children = 0;
-            foreach (IcebergField child in nested.Fields)
-            {
-                if (Add(child, elements, leaves)) children++;
-            }
-            if (children == 0)
-            {
-                elements.RemoveAt(at);
-                return false;
-            }
-            elements[at] = new SchemaElement { Name = field.Name, Repetition = FieldRepetition.Optional, NumChildren = children };
-            return true;
+            PruneColumn group = tree.AddStruct(parent, field.Name);
+            foreach (IcebergField child in nested.Fields) Add(tree, group, child, leaves);
+            return;
         }
-        if (field.Type is not IcebergPrimitive primitive || Element(field.Name, primitive) is not { } element) return false;
-        elements.Add(element);
+        if (field.Type is not IcebergPrimitive primitive || Compared(primitive) is not { } column) return;
+        tree.AddLeaf(parent, field.Name, column);
         leaves.Add(new Leaf(field.Id, primitive));
-        return true;
     }
 
-    /// <summary>The Parquet element a column of this type is compared as (its statistics in Parquet's plain encoding).</summary>
-    private static SchemaElement? Element(string name, IcebergPrimitive type)
+    /// <summary>
+    /// How a column of this type is compared (its metrics in the single-value serialization, read as Parquet's plain
+    /// statistics); null for types whose bounds are not compared (binary, fixed, uuid, a decimal past 38 digits,
+    /// unknown, variant, geometry, geography).
+    /// </summary>
+    private static LeafColumn? Compared(IcebergPrimitive type) => type.Kind switch
     {
-        SchemaElement Make(ParquetType physical, ParquetLogicalType? logical = null, ConvertedType? converted = null, int? length = null,
-            int? scale = null, int? precision = null) => new()
-        {
-            Name = name, Type = physical, Repetition = FieldRepetition.Optional, LogicalType = logical, ConvertedType = converted,
-            TypeLength = length, Scale = scale, Precision = precision,
-        };
-        return type.Kind switch
-        {
-            PrimitiveKind.Boolean => Make(ParquetType.Boolean),
-            PrimitiveKind.Int => Make(ParquetType.Int32),
-            PrimitiveKind.Long => Make(ParquetType.Int64),
-            PrimitiveKind.Float => Make(ParquetType.Float),
-            PrimitiveKind.Double => Make(ParquetType.Double),
-            PrimitiveKind.Decimal => Make(ParquetType.FixedLenByteArray,
-                new ParquetLogicalType(LogicalTypeKind.Decimal) { Precision = type.Precision, Scale = type.Scale }, ConvertedType.Decimal,
-                length: 16, scale: type.Scale, precision: type.Precision),
-            PrimitiveKind.Date => Make(ParquetType.Int32, new ParquetLogicalType(LogicalTypeKind.Date), ConvertedType.Date),
-            PrimitiveKind.Time => Make(ParquetType.Int64, Temporal(LogicalTypeKind.Time, utc: false, nanos: false)),
-            PrimitiveKind.Timestamp => Make(ParquetType.Int64, Temporal(LogicalTypeKind.Timestamp, utc: false, nanos: false)),
-            PrimitiveKind.TimestampTz => Make(ParquetType.Int64, Temporal(LogicalTypeKind.Timestamp, utc: true, nanos: false)),
-            PrimitiveKind.TimestampNs => Make(ParquetType.Int64, Temporal(LogicalTypeKind.Timestamp, utc: false, nanos: true)),
-            PrimitiveKind.TimestampTzNs => Make(ParquetType.Int64, Temporal(LogicalTypeKind.Timestamp, utc: true, nanos: true)),
-            PrimitiveKind.String => Make(ParquetType.ByteArray, new ParquetLogicalType(LogicalTypeKind.String), ConvertedType.Utf8),
-            PrimitiveKind.Binary => Make(ParquetType.ByteArray),
-            PrimitiveKind.Fixed => Make(ParquetType.FixedLenByteArray, length: type.Length),
-            PrimitiveKind.Uuid => Make(ParquetType.FixedLenByteArray, new ParquetLogicalType(LogicalTypeKind.Uuid), length: 16),
-            _ => null, // unknown, variant, geometry, geography: no bounds of their values to compare
-        };
-
-        static ParquetLogicalType Temporal(LogicalTypeKind kind, bool utc, bool nanos) => new(kind)
-        {
-            IsAdjustedToUtc = utc,
-            Unit = nanos ? ParquetTimeUnit.Nanos : ParquetTimeUnit.Micros,
-            UnitMember = (short)(nanos ? 3 : 2),
-        };
-    }
+        PrimitiveKind.Boolean => new(BooleanType.Default, StoredBounds.Boolean),
+        PrimitiveKind.Int => new(Int32Type.Default, StoredBounds.Int32),
+        PrimitiveKind.Long => new(Int64Type.Default, StoredBounds.Int64),
+        PrimitiveKind.Float => new(FloatType.Default, StoredBounds.Float),
+        PrimitiveKind.Double => new(DoubleType.Default, StoredBounds.Double),
+        PrimitiveKind.Decimal when type.Precision is >= 1 and <= 38 && type.Scale >= 0 && type.Scale <= type.Precision =>
+            new(new Decimal128Type(type.Precision, type.Scale), StoredBounds.BigEndianFixed, 16),
+        PrimitiveKind.Date => new(Date32Type.Default, StoredBounds.Int32),
+        PrimitiveKind.Time => new(new Time64Type(TimeUnit.Microsecond), StoredBounds.Int64),
+        PrimitiveKind.Timestamp => new(new TimestampType(TimeUnit.Microsecond, (string?)null), StoredBounds.Int64),
+        PrimitiveKind.TimestampTz => new(new TimestampType(TimeUnit.Microsecond, "UTC"), StoredBounds.Int64),
+        PrimitiveKind.TimestampNs => new(new TimestampType(TimeUnit.Nanosecond, (string?)null), StoredBounds.Int64),
+        PrimitiveKind.TimestampTzNs => new(new TimestampType(TimeUnit.Nanosecond, "UTC"), StoredBounds.Int64),
+        PrimitiveKind.String => new(StringType.Default, StoredBounds.Bytes),
+        _ => null,
+    };
 
     // ------------------------------------------------------------------ a file's metrics
 

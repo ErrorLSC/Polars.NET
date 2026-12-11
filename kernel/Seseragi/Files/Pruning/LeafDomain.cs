@@ -1,12 +1,10 @@
 using System.Buffers.Binary;
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
-using Kaminari.Seseragi.Files.Parquet.Metadata;
-using Kaminari.Seseragi.Files.Parquet.Schema;
 using TimeUnit = Apache.Arrow.Types.TimeUnit;
 using Kaminari.Sazanami.Kernels;
 
-namespace Kaminari.Seseragi.Files.Parquet.Pruning;
+namespace Kaminari.Seseragi.Files.Pruning;
 
 /// <summary>How the stored values of a leaf compare.</summary>
 internal enum DomainKind
@@ -40,27 +38,67 @@ internal enum LiteralShape
 /// </summary>
 internal readonly record struct Bound(Int128 Integer = default, bool Half = false, double Float = 0, byte[]? Bytes = null);
 
+/// <summary>How a leaf's bounds (and a Bloom filter's keys) are stored: the bytes <see cref="LeafStatistics"/> holds.</summary>
+internal enum StoredBounds
+{
+    /// <summary>One byte, 0 or 1.</summary>
+    Boolean,
+    /// <summary>A 4-byte little-endian integer (narrower integers, dates, milliseconds of a day, small decimals too).</summary>
+    Int32,
+    /// <summary>An 8-byte little-endian integer (times, timestamps, decimals of up to 18 digits too).</summary>
+    Int64,
+    /// <summary>A 4-byte IEEE 754 float, little-endian.</summary>
+    Float,
+    /// <summary>An 8-byte IEEE 754 double, little-endian.</summary>
+    Double,
+    /// <summary>A 2-byte IEEE 754 half float, little-endian.</summary>
+    Half,
+    /// <summary>A decimal's unscaled value in big-endian two's complement bytes of a fixed length (<see cref="LeafColumn.TypeLength"/>).</summary>
+    BigEndianFixed,
+    /// <summary>A decimal's unscaled value in big-endian two's complement bytes of any length.</summary>
+    BigEndianVariable,
+    /// <summary>A string's UTF-8 bytes.</summary>
+    Bytes,
+}
+
 /// <summary>
-/// The statistics rules of one leaf: which statistics fields may be used (the column order and the physical type
-/// decide), how its stored bounds decode, and how IR literals convert into the stored representation. A literal that
-/// does not convert exactly to a modelled kind is refused, which keeps every unit.
+/// What a leaf a filter may test holds, as its statistics tell it: the Arrow type it is read as (what casts and
+/// arithmetic in the filter see) and how its bounds are stored.
+/// </summary>
+/// <param name="Type">The type the leaf is read as.</param>
+/// <param name="Stored">How its bounds are stored.</param>
+/// <param name="TypeLength">The bytes of a fixed-length value (<see cref="StoredBounds.BigEndianFixed"/>); 0 for others.</param>
+internal sealed record LeafColumn(IArrowType Type, StoredBounds Stored, int TypeLength = 0);
+
+/// <summary>
+/// The statistics rules of one leaf: how its stored bounds decode, and how IR literals convert into the stored
+/// representation. A literal that does not convert exactly to a modelled kind is refused, which keeps every unit.
+/// Which statistics of a unit may be used at all is the unit's business (a Parquet footer's column orders, say).
 /// </summary>
 internal sealed class LeafDomain
 {
-    private LeafDomain(int leaf, DomainKind kind, LiteralShape shape, ParquetType physical)
+    private LeafDomain(int leaf, DomainKind kind, LiteralShape shape, LeafColumn column)
     {
         Leaf = leaf;
         Kind = kind;
         Shape = shape;
-        Physical = physical;
+        Column = column;
     }
 
     public int Leaf { get; }
     public DomainKind Kind { get; }
     public LiteralShape Shape { get; }
-    public ParquetType Physical { get; }
 
-    /// <summary>INT32 / INT64 read as unsigned (UINT annotations).</summary>
+    /// <summary>The leaf's type and how its bounds are stored.</summary>
+    public LeafColumn Column { get; }
+
+    /// <summary>How the leaf's bounds are stored.</summary>
+    public StoredBounds Stored => Column.Stored;
+
+    /// <summary>The type the leaf is read as.</summary>
+    public IArrowType Type => Column.Type;
+
+    /// <summary>Integers read as unsigned (UInt types over 32- or 64-bit storage).</summary>
     public bool Unsigned { get; private init; }
 
     /// <summary>The scale of a decimal.</summary>
@@ -69,82 +107,36 @@ internal sealed class LeafDomain
     /// <summary>The stored unit of a time or timestamp.</summary>
     public TimeUnit Unit { get; private init; }
 
-    /// <summary>A FLOAT16 (FIXED_LEN_BYTE_ARRAY(2)).</summary>
-    public bool Half16 { get; private init; }
-
-    /// <summary>The bytes of a FIXED_LEN_BYTE_ARRAY value.</summary>
-    public int TypeLength { get; private init; }
-
     /// <summary>A decimal in big-endian two's complement bytes.</summary>
-    public bool BigEndianDecimal { get; private init; }
-
-    /// <summary>Whether <c>min_value</c> / <c>max_value</c> may be used (the file gives this leaf an order that fits it).</summary>
-    public bool TypedStatistics { get; private set; }
-
-    /// <summary>Whether the deprecated signed <c>min</c> / <c>max</c> may be used (no column orders, a signed fixed-width type).</summary>
-    public bool LegacyStatistics { get; private set; }
+    public bool BigEndianDecimal => Stored is StoredBounds.BigEndianFixed or StoredBounds.BigEndianVariable;
 
     /// <summary>
-    /// The rules of <paramref name="leaf"/>; null when its values cannot be compared by statistics (repeated, INT96,
-    /// INTERVAL, binary, unsigned decimals, …).
+    /// The rules of leaf <paramref name="leaf"/> holding <paramref name="column"/>; null when its values cannot be
+    /// compared by statistics (types not modelled, or bounds stored in a way that does not fit the type).
     /// </summary>
-    /// <param name="leaf">The leaf.</param>
-    /// <param name="type">The leaf's type from its Parquet annotations (not the file's Arrow schema).</param>
-    /// <param name="orders">The file's column orders, or null when it has none.</param>
-    /// <param name="leafCount">The number of leaves of the file (column orders must give one each).</param>
-    public static LeafDomain? Create(SchemaNode leaf, LeafType type, ColumnOrder[]? orders, int leafCount)
+    public static LeafDomain? Create(int leaf, LeafColumn column)
     {
-        if (leaf.MaxRepetition != 0) return null; // a row holds many values: no row-level meaning
-        ParquetType physical = leaf.Element.Type!.Value;
-        LeafDomain? domain = (type.Kind, type.ArrowType) switch
+        StoredBounds stored = column.Stored;
+        bool integers = stored is StoredBounds.Int32 or StoredBounds.Int64;
+        return column.Type switch
         {
-            (ValueKind.Boolean, _) => new(leaf.LeafIndex, DomainKind.Integer, LiteralShape.Boolean, physical),
-            (ValueKind.Int32 or ValueKind.Int8 or ValueKind.Int16 or ValueKind.UInt8 or ValueKind.UInt16 or ValueKind.Int64, var arrow) =>
-                arrow switch
-                {
-                    Int8Type or Int16Type or Int32Type or Int64Type => new(leaf.LeafIndex, DomainKind.Integer, LiteralShape.Integer, physical),
-                    UInt8Type or UInt16Type or UInt32Type or UInt64Type => new(leaf.LeafIndex, DomainKind.Integer, LiteralShape.Integer, physical) { Unsigned = true },
-                    Date32Type => new(leaf.LeafIndex, DomainKind.Integer, LiteralShape.Date, physical),
-                    Time32Type t => new(leaf.LeafIndex, DomainKind.Integer, LiteralShape.Time, physical) { Unit = t.Unit },
-                    Time64Type t => new(leaf.LeafIndex, DomainKind.Integer, LiteralShape.Time, physical) { Unit = t.Unit },
-                    TimestampType t => new(leaf.LeafIndex, DomainKind.Integer,
-                        string.IsNullOrEmpty(t.Timezone) ? LiteralShape.Timestamp : LiteralShape.TimestampUtc, physical) { Unit = t.Unit },
-                    _ => null,
-                },
-            (ValueKind.DecimalFromInt32 or ValueKind.DecimalFromInt64, _) =>
-                new(leaf.LeafIndex, DomainKind.Integer, LiteralShape.Decimal, physical) { Scale = type.Scale },
-            (ValueKind.DecimalFromBytes, _) =>
-                new(leaf.LeafIndex, DomainKind.Integer, LiteralShape.Decimal, physical) { Scale = type.Scale, BigEndianDecimal = true },
-            (ValueKind.Float or ValueKind.Double, _) => new(leaf.LeafIndex, DomainKind.Floating, LiteralShape.Floating, physical),
-            (ValueKind.Float16, _) => new(leaf.LeafIndex, DomainKind.Floating, LiteralShape.Floating, physical) { Half16 = true },
-            (ValueKind.Utf8, _) => new(leaf.LeafIndex, DomainKind.Bytes, LiteralShape.String, physical),
+            BooleanType when stored == StoredBounds.Boolean => new(leaf, DomainKind.Integer, LiteralShape.Boolean, column),
+            Int8Type or Int16Type or Int32Type or Int64Type when integers => new(leaf, DomainKind.Integer, LiteralShape.Integer, column),
+            UInt8Type or UInt16Type or UInt32Type or UInt64Type when integers => new(leaf, DomainKind.Integer, LiteralShape.Integer, column) { Unsigned = true },
+            Date32Type when integers => new(leaf, DomainKind.Integer, LiteralShape.Date, column),
+            Time32Type t when integers => new(leaf, DomainKind.Integer, LiteralShape.Time, column) { Unit = t.Unit },
+            Time64Type t when integers => new(leaf, DomainKind.Integer, LiteralShape.Time, column) { Unit = t.Unit },
+            TimestampType t when integers => new(leaf, DomainKind.Integer,
+                string.IsNullOrEmpty(t.Timezone) ? LiteralShape.Timestamp : LiteralShape.TimestampUtc, column) { Unit = t.Unit },
+            Decimal128Type d when integers || stored is StoredBounds.BigEndianFixed or StoredBounds.BigEndianVariable =>
+                new(leaf, DomainKind.Integer, LiteralShape.Decimal, column) { Scale = d.Scale },
+            Decimal256Type d when integers || stored is StoredBounds.BigEndianFixed or StoredBounds.BigEndianVariable =>
+                new(leaf, DomainKind.Integer, LiteralShape.Decimal, column) { Scale = d.Scale },
+            FloatType or DoubleType when stored is StoredBounds.Float or StoredBounds.Double => new(leaf, DomainKind.Floating, LiteralShape.Floating, column),
+            HalfFloatType when stored == StoredBounds.Half => new(leaf, DomainKind.Floating, LiteralShape.Floating, column),
+            StringType or StringViewType or LargeStringType when stored == StoredBounds.Bytes => new(leaf, DomainKind.Bytes, LiteralShape.String, column),
             _ => null,
         };
-        if (domain is null) return null;
-        domain = new LeafDomain(domain.Leaf, domain.Kind, domain.Shape, physical)
-        {
-            Unsigned = domain.Unsigned, Scale = domain.Scale, Unit = domain.Unit, Half16 = domain.Half16,
-            BigEndianDecimal = domain.BigEndianDecimal, TypeLength = leaf.Element.TypeLength ?? 0,
-        };
-
-        // Statistics rules (probed against pyarrow 26 / Arrow C++, see the pushdown notes): with column orders, only
-        // min_value / max_value and only under an order that fits the type; without, only the deprecated min / max,
-        // and only for signed fixed-width physical types (their old byte order was signed comparison).
-        if (orders is not null)
-        {
-            if (orders.Length == leafCount)
-            {
-                ColumnOrder order = orders[leaf.LeafIndex];
-                domain.TypedStatistics = order == ColumnOrder.TypeDefinedOrder
-                                         || order == ColumnOrder.Ieee754TotalOrder && domain.Kind == DomainKind.Floating;
-            }
-        }
-        else
-        {
-            domain.LegacyStatistics = physical is ParquetType.Int32 or ParquetType.Int64 or ParquetType.Float or ParquetType.Double
-                                      && !domain.Unsigned;
-        }
-        return domain;
     }
 
     // ------------------------------------------------------------------
@@ -209,10 +201,10 @@ internal sealed class LeafDomain
         {
             case DomainKind.Bytes:
                 return [literal.Bytes!];
-            case DomainKind.Floating when !Half16 && !double.IsNaN(literal.Float):
+            case DomainKind.Floating when Stored != StoredBounds.Half && !double.IsNaN(literal.Float):
             {
                 double v = literal.Float;
-                if (Physical == ParquetType.Double) return v == 0 ? [Bytes(0.0), Bytes(-0.0)] : [Bytes(v)];
+                if (Stored == StoredBounds.Double) return v == 0 ? [Bytes(0.0), Bytes(-0.0)] : [Bytes(v)];
                 float f = (float)v;
                 if ((double)f != v) return [];
                 return f == 0 ? [Bytes(0f), Bytes(-0f)] : [Bytes(f)];
@@ -222,24 +214,24 @@ internal sealed class LeafDomain
                 Int128 v = literal.Integer;
                 if (BigEndianDecimal)
                 {
-                    if (Physical != ParquetType.FixedLenByteArray || TypeLength is <= 0 or > 16) return [];
+                    if (Stored != StoredBounds.BigEndianFixed || Column.TypeLength is <= 0 or > 16) return [];
                     Span<byte> little = stackalloc byte[16];
                     BinaryPrimitives.WriteInt128LittleEndian(little, v);
                     // The value must fit the width (the bytes dropped are sign extension).
-                    byte[] bytes = new byte[TypeLength];
+                    byte[] bytes = new byte[Column.TypeLength];
                     return TwosComplement.TryWriteBigEndian(little, bytes) ? [bytes] : [];
                 }
-                bool fits = (Physical, Unsigned) switch
+                bool fits = (Stored, Unsigned) switch
                 {
-                    (ParquetType.Int32, false) => v >= int.MinValue && v <= int.MaxValue,
-                    (ParquetType.Int32, true) => v >= 0 && v <= uint.MaxValue,
-                    (ParquetType.Int64, false) => v >= long.MinValue && v <= long.MaxValue,
-                    (ParquetType.Int64, true) => v >= 0 && v <= ulong.MaxValue,
+                    (StoredBounds.Int32, false) => v >= int.MinValue && v <= int.MaxValue,
+                    (StoredBounds.Int32, true) => v >= 0 && v <= uint.MaxValue,
+                    (StoredBounds.Int64, false) => v >= long.MinValue && v <= long.MaxValue,
+                    (StoredBounds.Int64, true) => v >= 0 && v <= ulong.MaxValue,
                     _ => false,
                 };
                 if (!fits) return [];
                 // Unsigned values are stored as the same bits.
-                return Physical == ParquetType.Int32
+                return Stored == StoredBounds.Int32
                     ? [Little(Unsigned ? unchecked((int)(uint)v) : (int)v)]
                     : [Little(Unsigned ? unchecked((long)(ulong)v) : (long)v)];
             }
@@ -306,16 +298,16 @@ internal sealed class LeafDomain
         value = default;
         // A decimal's bound in big-endian bytes (an empty one is no bound).
         if (BigEndianDecimal) return !b.IsEmpty && TwosComplement.TryReadInt128(b, out value);
-        switch (Physical)
+        switch (Stored)
         {
-            case ParquetType.Boolean when b.Length == 1:
+            case StoredBounds.Boolean when b.Length == 1:
                 if (b[0] > 1) return false;
                 value = b[0];
                 return true;
-            case ParquetType.Int32 when b.Length == 4:
+            case StoredBounds.Int32 when b.Length == 4:
                 value = Unsigned ? BinaryPrimitives.ReadUInt32LittleEndian(b) : BinaryPrimitives.ReadInt32LittleEndian(b);
                 return true;
-            case ParquetType.Int64 when b.Length == 8:
+            case StoredBounds.Int64 when b.Length == 8:
                 value = Unsigned ? BinaryPrimitives.ReadUInt64LittleEndian(b) : BinaryPrimitives.ReadInt64LittleEndian(b);
                 return true;
             default:
@@ -326,18 +318,15 @@ internal sealed class LeafDomain
     internal bool TryDecodeFloat(ReadOnlySpan<byte> b, out double value)
     {
         value = 0;
-        if (Half16)
+        switch (Stored)
         {
-            if (b.Length != 2) return false;
-            value = (double)BinaryPrimitives.ReadHalfLittleEndian(b);
-            return true;
-        }
-        switch (Physical)
-        {
-            case ParquetType.Float when b.Length == 4:
+            case StoredBounds.Half when b.Length == 2:
+                value = (double)BinaryPrimitives.ReadHalfLittleEndian(b);
+                return true;
+            case StoredBounds.Float when b.Length == 4:
                 value = BinaryPrimitives.ReadSingleLittleEndian(b);
                 return true;
-            case ParquetType.Double when b.Length == 8:
+            case StoredBounds.Double when b.Length == 8:
                 value = BinaryPrimitives.ReadDoubleLittleEndian(b);
                 return true;
             default:
@@ -359,7 +348,7 @@ internal sealed class LeafDomain
         ValueDomain domain = Shape switch
         {
             // A double holds every 32-bit value; 64-bit ones compare with floating literals as doubles (rounded).
-            LiteralShape.Integer => Physical == ParquetType.Int64 ? ValueDomain.WideInteger : ValueDomain.Integer,
+            LiteralShape.Integer => Stored == StoredBounds.Int64 ? ValueDomain.WideInteger : ValueDomain.Integer,
             LiteralShape.Decimal => ValueDomain.NewDecimal(Scale),
             LiteralShape.Boolean => ValueDomain.Boolean,
             LiteralShape.Date => ValueDomain.Date,

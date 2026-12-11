@@ -3,7 +3,7 @@ using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
 using Kaminari.Seseragi.Files.Orc;
-using Kaminari.Seseragi.Files.Parquet.Pruning;
+using Kaminari.Seseragi.Files.Pruning;
 
 namespace Seseragi.Files.Tests.Orc;
 
@@ -290,6 +290,23 @@ public sealed class OrcStripePruningTests
     [InlineData(99u, 6u, false)]
     public void String_bounds_are_taken_from_the_writers_that_compare_bytes(uint? writer, uint? version, bool taken) =>
         Assert.Equal(taken, OrcStripePruning.TrustsStrings(writer, version));
+
+    /// <summary>
+    /// A string column is compared only when its writer's bounds are bytes (<see cref="OrcStripePruning.TrustsStrings"/>),
+    /// as a string either way; columns decoded into other types are compared as what they are decoded into.
+    /// </summary>
+    [Fact]
+    public void Columns_are_compared_as_they_are_decoded_strings_only_from_writers_trusted()
+    {
+        Assert.Null(OrcStripePruning.Compared(OrcTypeKind.String, StringType.Default, strings: false));
+        Assert.Null(OrcStripePruning.Compared(OrcTypeKind.Varchar, StringViewType.Default, strings: false));
+        Assert.Equal(new LeafColumn(StringType.Default, StoredBounds.Bytes), OrcStripePruning.Compared(OrcTypeKind.Varchar, StringViewType.Default, strings: true));
+        Assert.Equal(StoredBounds.Int32, OrcStripePruning.Compared(OrcTypeKind.Byte, Int8Type.Default, strings: false)!.Stored);
+        Assert.IsType<Date32Type>(OrcStripePruning.Compared(OrcTypeKind.Date, Date32Type.Default, strings: false)!.Type);
+        Assert.Null(OrcStripePruning.Compared(OrcTypeKind.Long, Int32Type.Default, strings: false)); // narrowed: values may not fit
+        Assert.Null(OrcStripePruning.Compared(OrcTypeKind.Timestamp, new TimestampType(TimeUnit.Second, (string?)null), strings: false));
+        Assert.Equal("UTC", ((TimestampType)OrcStripePruning.Compared(OrcTypeKind.TimestampInstant, new TimestampType(TimeUnit.Microsecond, "Europe/Paris"), strings: false)!.Type).Timezone);
+    }
 
     /// <summary>
     /// Bounds turned into the decoded column's values (wide_a's columns, its statistics made up): timestamps from their

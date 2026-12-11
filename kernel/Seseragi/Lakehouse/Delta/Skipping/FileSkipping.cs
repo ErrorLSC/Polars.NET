@@ -8,15 +8,12 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Text;
-using Kaminari.Seseragi.Files.Parquet;
-using Kaminari.Seseragi.Files.Parquet.Metadata;
-using Kaminari.Seseragi.Files.Parquet.Pruning;
-using Kaminari.Seseragi.Files.Parquet.Schema;
+using Kaminari.Seseragi.Files.Pruning;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using DecimalType = Kaminari.Seseragi.Lakehouse.Delta.Schema.DecimalType;
 using StructType = Kaminari.Seseragi.Lakehouse.Delta.Schema.StructType;
-using ParquetLogicalType = Kaminari.Seseragi.Files.Parquet.Metadata.LogicalType;
+using Arrow = Apache.Arrow.Types;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Kernels;
 
@@ -56,27 +53,14 @@ internal sealed class FileSkipping
         ArgumentNullException.ThrowIfNull(schema);
         ArgumentNullException.ThrowIfNull(partitionColumns);
         ArgumentNullException.ThrowIfNull(filter);
-        var leaves = new List<Leaf>();
-        var elements = new List<SchemaElement> { new() { Name = "schema", NumChildren = 0 } };
-        int top = 0;
+        List<Leaf> leaves = [];
+        var tree = new PruneTree();
         foreach (StructField field in schema.Fields)
         {
-            bool partition = partitionColumns.Contains(field.Name);
-            if (Add(field, [], partition, elements, leaves)) top++;
+            Add(tree, null, field, [], partitionColumns.Contains(field.Name), leaves);
         }
-        elements[0] = new SchemaElement { Name = "schema", NumChildren = top };
         if (leaves.Count == 0) return null;
-
-        SchemaElement[] all = [.. elements];
-        var meta = new FileMetaData
-        {
-            Version = 1,
-            Schema = all,
-            NumRows = 0,
-            RowGroups = [],
-            ColumnOrders = [.. leaves.Select(_ => ColumnOrder.TypeDefinedOrder)],
-        };
-        var compiler = new FilterCompiler(ParquetSchemaTree.Build(all), meta, new ParquetReadOptions());
+        var compiler = new FilterCompiler(tree);
         // The canonical shapes the compiler reads (a StartsWith call as the operator, constants folded), as a reader's filter.
         if (compiler.Compile(FilterShapes.normalize(filter)) is not { } root) return null;
         // Only the leaves the filter tests are looked for in a file's statistics (partition values are elsewhere).
@@ -115,7 +99,7 @@ internal sealed class FileSkipping
         return matching;
     }
 
-    // ------------------------------------------------------------------ the table as Parquet leaves
+    // ------------------------------------------------------------------ the table as leaves
 
     /// <summary>How a leaf's statistics are read.</summary>
     private enum Kind { Integer, Float, Double, Decimal, String, Boolean, Date, Timestamp }
@@ -128,77 +112,60 @@ internal sealed class FileSkipping
     /// <param name="Storage">The stored width of an integer or decimal: 4, 8, or the bytes of a fixed-length decimal.</param>
     private sealed record Leaf(string[] Physical, Kind Kind, bool IsPartition, bool Float32Stats, int Scale, int Storage);
 
-    /// <summary>Adds the field's elements and leaves; false when the field has no testable leaf (and adds nothing).</summary>
-    private static bool Add(StructField field, string[] parent, bool partition, List<SchemaElement> elements, List<Leaf> leaves)
+    /// <summary>Adds the field's leaves under <paramref name="parent"/>; a struct's fields under it, those with no testable leaf left out.</summary>
+    private static void Add(PruneTree tree, PruneColumn? parent, StructField field, string[] parentPath, bool partition, List<Leaf> leaves)
     {
-        string[] physical = [.. parent, field.PhysicalName];
+        string[] physical = [.. parentPath, field.PhysicalName];
         if (field.Type is StructType nested)
         {
-            int at = elements.Count;
-            elements.Add(null!); // the group, once its children are known
-            int children = 0;
-            foreach (StructField child in nested.Fields)
-            {
-                if (Add(child, physical, partition: false, elements, leaves)) children++;
-            }
-            if (children == 0)
-            {
-                elements.RemoveAt(at);
-                return false;
-            }
-            elements[at] = new SchemaElement { Name = field.Name, Repetition = FieldRepetition.Optional, NumChildren = children };
-            return true;
+            PruneColumn group = tree.AddStruct(parent, field.Name);
+            foreach (StructField child in nested.Fields) Add(tree, group, child, physical, partition: false, leaves);
+            return;
         }
-        if (Element(field, physical, partition) is not var (element, leaf)) return false;
-        elements.Add(element);
+        if (Compared(field, physical, partition) is not var (column, leaf)) return;
+        tree.AddLeaf(parent, field.Name, column);
         leaves.Add(leaf);
-        return true;
     }
 
-    /// <summary>The Parquet element of a primitive field, as Spark writes it, and how its statistics are read.</summary>
-    private static (SchemaElement, Leaf)? Element(StructField field, string[] physical, bool partition)
+    /// <summary>
+    /// How a primitive field is compared, as Spark writes it to Parquet (its statistics in that form), and how its
+    /// statistics are read; null for a field without statistics of its values.
+    /// </summary>
+    private static (LeafColumn?, Leaf)? Compared(StructField field, string[] physical, bool partition)
     {
-        SchemaElement Make(ParquetType type, ParquetLogicalType? logical = null, ConvertedType? converted = null, int? length = null,
-            int? scale = null, int? precision = null) => new()
-        {
-            Name = field.Name, Type = type, Repetition = FieldRepetition.Optional, LogicalType = logical, ConvertedType = converted,
-            TypeLength = length, Scale = scale, Precision = precision,
-        };
         Leaf L(Kind kind, int storage = 0, int scale = 0, bool float32 = false) => new(physical, kind, partition, float32, scale, storage);
 
         switch (field.Type)
         {
             case DecimalType d:
             {
-                var logical = new ParquetLogicalType(LogicalTypeKind.Decimal) { Precision = d.Precision, Scale = d.Scale };
-                if (d.Precision <= 9) return (Make(ParquetType.Int32, logical, ConvertedType.Decimal, scale: d.Scale, precision: d.Precision), L(Kind.Decimal, 4, d.Scale));
-                if (d.Precision <= 18) return (Make(ParquetType.Int64, logical, ConvertedType.Decimal, scale: d.Scale, precision: d.Precision), L(Kind.Decimal, 8, d.Scale));
-                return (Make(ParquetType.FixedLenByteArray, logical, ConvertedType.Decimal, length: 16, scale: d.Scale, precision: d.Precision), L(Kind.Decimal, 16, d.Scale));
+                Arrow.IArrowType? type = d.Precision >= 1 && d.Scale >= 0 && d.Scale <= d.Precision
+                    ? d.Precision <= 38 ? new Arrow.Decimal128Type(d.Precision, d.Scale) : new Arrow.Decimal256Type(d.Precision, d.Scale)
+                    : null;
+                // Spark's widths: INT32 up to 9 digits, INT64 up to 18, 16 bytes past (which hold 38 digits).
+                if (d.Precision <= 9) return (new LeafColumn(type ?? Arrow.Int32Type.Default, StoredBounds.Int32), L(Kind.Decimal, 4, d.Scale));
+                if (d.Precision <= 18) return (new LeafColumn(type ?? Arrow.Int64Type.Default, StoredBounds.Int64), L(Kind.Decimal, 8, d.Scale));
+                return (type is not null && d.Precision <= 38 ? new LeafColumn(type, StoredBounds.BigEndianFixed, 16) : null, L(Kind.Decimal, 16, d.Scale));
             }
             case PrimitiveType p:
                 return p.Name switch
                 {
-                    PrimitiveType.Byte => (Make(ParquetType.Int32, Integer(8)), L(Kind.Integer, 4)),
-                    PrimitiveType.Short => (Make(ParquetType.Int32, Integer(16)), L(Kind.Integer, 4)),
-                    PrimitiveType.Integer => (Make(ParquetType.Int32), L(Kind.Integer, 4)),
-                    PrimitiveType.Long => (Make(ParquetType.Int64), L(Kind.Integer, 8)),
-                    PrimitiveType.Float => (Make(ParquetType.Float), L(Kind.Float)),
-                    PrimitiveType.Double => (Make(ParquetType.Double), L(Kind.Double, float32: WidenedFrom(field, PrimitiveType.Float))),
-                    PrimitiveType.String => (Make(ParquetType.ByteArray, new ParquetLogicalType(LogicalTypeKind.String), ConvertedType.Utf8), L(Kind.String)),
-                    PrimitiveType.Boolean => (Make(ParquetType.Boolean), L(Kind.Boolean)),
-                    PrimitiveType.Date => (Make(ParquetType.Int32, new ParquetLogicalType(LogicalTypeKind.Date), ConvertedType.Date), L(Kind.Date, 4)),
-                    PrimitiveType.Timestamp => (Make(ParquetType.Int64, Timestamp(utc: true)), L(Kind.Timestamp, 8)),
-                    PrimitiveType.TimestampNtz => (Make(ParquetType.Int64, Timestamp(utc: false)), L(Kind.Timestamp, 8)),
+                    PrimitiveType.Byte => (new LeafColumn(Arrow.Int8Type.Default, StoredBounds.Int32), L(Kind.Integer, 4)),
+                    PrimitiveType.Short => (new LeafColumn(Arrow.Int16Type.Default, StoredBounds.Int32), L(Kind.Integer, 4)),
+                    PrimitiveType.Integer => (new LeafColumn(Arrow.Int32Type.Default, StoredBounds.Int32), L(Kind.Integer, 4)),
+                    PrimitiveType.Long => (new LeafColumn(Arrow.Int64Type.Default, StoredBounds.Int64), L(Kind.Integer, 8)),
+                    PrimitiveType.Float => (new LeafColumn(Arrow.FloatType.Default, StoredBounds.Float), L(Kind.Float)),
+                    PrimitiveType.Double => (new LeafColumn(Arrow.DoubleType.Default, StoredBounds.Double), L(Kind.Double, float32: WidenedFrom(field, PrimitiveType.Float))),
+                    PrimitiveType.String => (new LeafColumn(Arrow.StringType.Default, StoredBounds.Bytes), L(Kind.String)),
+                    PrimitiveType.Boolean => (new LeafColumn(Arrow.BooleanType.Default, StoredBounds.Boolean), L(Kind.Boolean)),
+                    PrimitiveType.Date => (new LeafColumn(Arrow.Date32Type.Default, StoredBounds.Int32), L(Kind.Date, 4)),
+                    PrimitiveType.Timestamp => (new LeafColumn(new Arrow.TimestampType(Arrow.TimeUnit.Microsecond, "UTC"), StoredBounds.Int64), L(Kind.Timestamp, 8)),
+                    PrimitiveType.TimestampNtz => (new LeafColumn(new Arrow.TimestampType(Arrow.TimeUnit.Microsecond, (string?)null), StoredBounds.Int64), L(Kind.Timestamp, 8)),
                     _ => null, // binary, variant: no statistics of their values
                 };
             default:
                 return null; // arrays and maps: many values per row
         }
-
-        static ParquetLogicalType Integer(int bits) => new(LogicalTypeKind.Integer) { BitWidth = (sbyte)bits, IsSigned = true };
-
-        static ParquetLogicalType Timestamp(bool utc) =>
-            new(LogicalTypeKind.Timestamp) { IsAdjustedToUtc = utc, Unit = ParquetTimeUnit.Micros, UnitMember = 2 };
     }
 
     /// <summary>

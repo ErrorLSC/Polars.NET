@@ -15,6 +15,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Filters;
 using Microsoft.FSharp.Core;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Seseragi.Files.Pruning;
 
 namespace Kaminari.Seseragi.Files.Parquet;
 
@@ -36,9 +37,10 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
     private readonly Dictionary<int, RowGroupOrder>? _orders; // with VerifySortingColumns: the keys checked per row group declaring an order
     private readonly LateFilter? _late;              // with FilterRows: the filter's program and the columns it reads
     private readonly int[] _candidates;              // the row groups to read, in order, after pruning by their statistics
-    private readonly Pruning.PruneNode? _pruning;    // the compiled filter, when it can rule something out
-    private readonly Pruning.LeafDomain[] _predicates; // the leaves the filter tests
+    private readonly PruneNode? _pruning;    // the compiled filter, when it can rule something out
+    private readonly LeafDomain[] _predicates; // the leaves the filter tests
     private readonly int[] _equalities;              // the leaves it tests for equality (Bloom filters answer those)
+    private readonly Pruning.FooterBounds _bounds;   // which footer statistics each leaf's bounds may be read from
     private ReadUnit[]? _planned;                    // the units, once planned (on the first read)
     private readonly bool _oldParquetMr;
 
@@ -99,15 +101,16 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
         }
         _predicates = [];
         _equalities = [];
+        _bounds = Pruning.FooterBounds.Of(file.Thrift, file.Tree);
         if (options.Filter is { } filter)
         {
-            var compiler = new Pruning.FilterCompiler(file.Tree, file.Thrift, options);
+            var compiler = new FilterCompiler(new Pruning.ParquetPruneColumns(file.Tree, options));
             _pruning = compiler.Compile(filter);
             _predicates = [.. compiler.Leaves];
             _equalities = [.. compiler.EqualityLeaves];
         }
         if (_pruning is { } pruning)
-            rowGroups = [.. rowGroups.Where(g => (pruning.Evaluate(new Pruning.RowGroupStatistics(file.Thrift.RowGroups[g])) & Pruning.Outcomes.True) != 0)];
+            rowGroups = [.. rowGroups.Where(g => (pruning.Evaluate(new Pruning.RowGroupStatistics(file.Thrift.RowGroups[g], _bounds)) & Outcomes.True) != 0)];
         // The columns read: the selection's, then the key columns of declared orders it lacks (per reader, not in the
         // selection a dataset shares: declarations differ from file to file).
         ColumnMapping[] hidden = [];
@@ -451,7 +454,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             if (withBlooms.Length > 0)
             {
                 await blooms.LoadAsync(withBlooms, useAsync, cancellationToken).ConfigureAwait(false);
-                selected.RemoveAll(u => (bloomed.Evaluate(new Pruning.RowGroupStatistics(groups[u.Group], l => blooms.Get(u.Group, l))) & Pruning.Outcomes.True) == 0);
+                selected.RemoveAll(u => (bloomed.Evaluate(new Pruning.RowGroupStatistics(groups[u.Group], _bounds, l => blooms.Get(u.Group, l))) & Outcomes.True) == 0);
             }
         }
 
@@ -463,7 +466,7 @@ public sealed class ParquetReader : IDisposable, IAsyncDisposable
             for (int i = selected.Count - 1; i >= 0; i--)
             {
                 var (g, rows) = selected[i];
-                if (Pruning.PagePruning.Keep(pruning, _predicates, groups[g], g, _file.PageIndexes) is not { } kept) continue;
+                if (Pruning.PagePruning.Keep(pruning, _predicates, groups[g], g, _file.PageIndexes, _bounds) is not { } kept) continue;
                 RowRanges pruned = rows is null ? kept : rows.Rows.Intersect(kept);
                 if (pruned.IsEmpty) selected.RemoveAt(i);
                 else selected[i] = (g, new GroupRows(pruned));

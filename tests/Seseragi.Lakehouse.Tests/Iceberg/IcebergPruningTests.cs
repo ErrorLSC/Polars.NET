@@ -4,7 +4,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
-using Kaminari.Seseragi.Files.Parquet.Pruning;
+using Kaminari.Seseragi.Files.Pruning;
 using Microsoft.FSharp.Collections;
 
 namespace Seseragi.Lakehouse.Tests.Iceberg;
@@ -373,5 +373,24 @@ public sealed class IcebergPruningTests
             new IcebergPrimitive(PrimitiveKind.Decimal, Precision: 9, Scale: 2)));
         Assert.Equal(1.5f, DataFileSkipping.Decode(F32(1.5f), new Transform(TransformKind.Identity, 0, "identity"), IcebergPrimitive.Double)); // a float of a promoted double
         Assert.Null(DataFileSkipping.Decode([1, 2, 3], new Transform(TransformKind.Bucket, 4, "bucket[4]"), IcebergPrimitive.Long));
+    }
+    [Fact]
+    public void NanosecondTimestampsCompareInNanoseconds()
+    {
+        var schema = new IcebergSchema(0, new IcebergStruct([
+            new IcebergField(1, "tsn", false, IcebergPrimitive.TimestampNs),
+            new IcebergField(2, "tzn", false, IcebergPrimitive.TimestampTzNs),
+        ]), []);
+        var t0 = new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        long nanos = (t0 - DateTime.UnixEpoch).Ticks * 100;
+        ContentFile file = File(lower: [(1, I64(nanos)), (2, I64(nanos))], upper: [(1, I64(nanos + 999)), (2, I64(nanos + 999))]);
+        bool Might(ScalarExpr filter) => DataFileSkipping.Create(null, schema, filter) is not { } skipping || skipping.MightMatch(file);
+        ScalarExpr Offset(DateTimeOffset v) => ScalarExpr.NewLiteral(LiteralValue.NewDateTimeOffset(v));
+
+        Assert.False(Might(Bin(BinaryOp.Gt, Col("tsn"), Lit(t0.AddDays(1)))));
+        Assert.False(Might(Bin(BinaryOp.Gt, Col("tzn"), Offset(new DateTimeOffset(t0).AddDays(1)))));
+        Assert.False(Might(Bin(BinaryOp.Lt, Col("tzn"), Offset(new DateTimeOffset(t0)))));
+        Assert.True(Might(Bin(BinaryOp.Eq, Col("tzn"), Offset(new DateTimeOffset(t0).AddTicks(5))))); // 500 ns in
+        Assert.True(Might(Bin(BinaryOp.GtEq, Col("tsn"), Lit(t0))));
     }
 }

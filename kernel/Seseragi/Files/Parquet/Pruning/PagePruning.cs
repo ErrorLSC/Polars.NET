@@ -1,5 +1,6 @@
 using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
+using Kaminari.Seseragi.Files.Pruning;
 
 namespace Kaminari.Seseragi.Files.Parquet.Pruning;
 
@@ -12,7 +13,7 @@ namespace Kaminari.Seseragi.Files.Parquet.Pruning;
 internal static class PagePruning
 {
     /// <summary>The rows to keep; null when no tested leaf has a usable column index (the row group stays whole).</summary>
-    public static RowRanges? Keep(PruneNode filter, LeafDomain[] leaves, RowGroup group, int g, PageIndexes indexes)
+    public static RowRanges? Keep(PruneNode filter, LeafDomain[] leaves, RowGroup group, int g, PageIndexes indexes, FooterBounds bounds)
     {
         Dictionary<int, ChunkPageIndex> indexed = [];
         foreach (LeafDomain leaf in leaves)
@@ -22,7 +23,7 @@ internal static class PagePruning
         if (indexed.Count == 0) return null;
         long rows = group.NumRows;
         long[] cuts = [.. indexed.Values.SelectMany(i => i.FirstRows).Append(rows).Distinct().Order()];
-        var unit = new PageStatistics(group, indexed);
+        var unit = new PageStatistics(group, indexed, bounds);
         List<(long Start, long Count)> kept = [];
         for (int i = 0; i + 1 < cuts.Length; i++)
         {
@@ -33,9 +34,9 @@ internal static class PagePruning
     }
 
     /// <summary>The statistics around one row: its page's for leaves with a column index, the row group's for the others.</summary>
-    private sealed class PageStatistics(RowGroup group, Dictionary<int, ChunkPageIndex> indexed) : IUnitStatistics
+    private sealed class PageStatistics(RowGroup group, Dictionary<int, ChunkPageIndex> indexed, FooterBounds bounds) : IUnitStatistics
     {
-        private readonly RowGroupStatistics _group = new(group);
+        private readonly RowGroupStatistics _group = new(group, bounds);
 
         public long Row { get; set; }
 
@@ -51,7 +52,7 @@ internal static class PagePruning
             long? nulls = columns.NullCounts?[page] is long n && n >= 0 && n <= rows ? n : null;
             bool allNull = columns.NullPages[page] && nulls == rows;
             byte[]? min = null, max = null;
-            if (!columns.NullPages[page] && domain.TypedStatistics) (min, max) = (columns.MinValues[page], columns.MaxValues[page]);
+            if (!columns.NullPages[page] && bounds.Typed(domain)) (min, max) = (columns.MinValues[page], columns.MaxValues[page]);
             long? nans = columns.NanCounts?[page] is long m && m >= 0 && m <= rows ? m : null;
             statistics = new LeafStatistics(min, max, allNull ? rows : nulls, rows, nans);
             return true;

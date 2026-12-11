@@ -77,7 +77,7 @@ keys here, and the masked copy is not the data; the other columns read.
 | `OrcProto.cs` | The protobuf messages of the tail, stripe footers, row indexes and Bloom filters (Sazanami's `ProtobufReader`; unknown fields skipped); `OrcCompression` and the format's enums |
 | `OrcSchema.cs` | The type tree (column ids in preorder) to an Arrow schema, attributes as field metadata; versions read and refused |
 | `OrcStripe.cs` | A stripe's streams by column and kind, checked against the stripe; encodings checked; runs of row groups (`OrcRun`) |
-| `OrcStripePruning.cs` | Stripes and row groups ruled out by statistics, row indexes and Bloom filters (the filter compiled by the Parquet reader's statistics pruning) |
+| `OrcStripePruning.cs` | Stripes and row groups ruled out by statistics, row indexes and Bloom filters (the filter compiled by the statistics pruning every format shares, `Pruning/`) |
 | `OrcSeek.cs` | `OrcSeekIndex`: the row groups' positions in the streams decoded, from the row indexes, taken only when every one is sound |
 | `OrcCodec.cs` | Compressed streams: 3-byte chunk headers, each chunk decompressed with Sazanami's codecs into native scratch |
 | `OrcStreamWindow.cs` | A stream read front to back, its chunks decompressed into a small window as the reading reaches them |

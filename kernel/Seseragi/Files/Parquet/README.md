@@ -54,7 +54,8 @@ A read is planned when its enumeration starts, then decoded row group by row gro
   its rows: those `Rows` selects (Sazanami `RowRanges`, a deletion vector's complement), less the pages whose column
   index shows no row passes, up to `MaxRows`. A row group left without rows is not read. Page indexes are read only when
   rows are selected or the filter tests a leaf, kept on the `ParquetFile` for every reader of it
-  (`PageIndexes`). The pruning itself is [Pruning](Pruning/README.md)'s.
+  (`PageIndexes`). Parquet's units and footer rules are [Pruning](Pruning/README.md)'s, the filter compiler
+  [Files/Pruning](../Pruning/README.md)'s.
 * **The unit of work** is a column of a row group (a nested column's leaves together), decoded from its first page to
   its last into native Arrow builders and cut into batches of `BatchSize` rows; the row group's batches are put
   together once its columns are done, the row index column (`RowIndexColumn`) first.
@@ -200,7 +201,7 @@ Parquet types, and the lakehouse builds the batches straight into native column 
 | [Encryption](Encryption/README.md) | Modular encryption: files' and columns' ciphers, modules sealed and opened |
 | [Codecs](Codecs/README.md) | The page codecs |
 | [Encodings](Encodings/README.md) | The RLE / bit-packing hybrid and the delta encodings, both ways |
-| [Pruning](Pruning/README.md) | Filters compiled to outcomes over statistics, Bloom filters and column indexes; declared and proven orders |
+| [Pruning](Pruning/README.md) | Row groups, their Bloom filters and pages as units of the shared filter compiler (`Files/Pruning`); which footer statistics may be used; declared and proven orders |
 | [Reading](Reading/README.md) | Pages, leaf readers, value conversion, nested assembly, variants, order checks |
 | [Writing](Writing/README.md) | The write schema, shredding, column writers, page jobs, statistics, Bloom filters, the footer |
 | [Datasets](Datasets/README.md) | Datasets of Parquet files: opened, matched by name or field id, read side by side, written partitioned |

@@ -1,4 +1,4 @@
-namespace Kaminari.Seseragi.Files.Parquet.Pruning;
+namespace Kaminari.Seseragi.Files.Pruning;
 
 /// <summary>
 /// The results a filter may give on the rows of a unit (a row group, later a page): a set of true, false and null

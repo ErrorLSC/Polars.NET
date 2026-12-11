@@ -4,7 +4,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Sazanami.Rows;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Orc;
-using Kaminari.Seseragi.Files.Parquet.Pruning;
+using Kaminari.Seseragi.Files.Pruning;
 using static Seseragi.Files.Tests.TestBatches;
 
 namespace Seseragi.Files.Tests.Orc;
