@@ -192,8 +192,16 @@ internal static class SparkDates
     /// delta-spark 3.3 on): <c>yyyy-MM-ddTHH:mm:ss.ffffffZ</c>, all six fraction digits (a sign before a year past
     /// 9999 or before 1, as <see cref="FormatDate"/>).
     /// </summary>
+    public static string FormatUtcPartition(long micros) => Partition(micros, (byte)'T', zulu: true);
+
+    /// <summary>
+    /// A wall time (microseconds) as Delta writes a <c>timestamp_ntz</c> partition value under IcebergCompat:
+    /// <c>yyyy-MM-dd HH:mm:ss.ffffff</c>, all six fraction digits (a sign before a year past 9999 or before 1).
+    /// </summary>
+    public static string FormatNtzPartition(long micros) => Partition(micros, (byte)' ', zulu: false);
+
     [SkipLocalsInit] // written before it is read
-    public static string FormatUtcPartition(long micros)
+    private static string Partition(long micros, byte separator, bool zulu)
     {
         long seconds = Math.DivRem(micros, MicrosPerSecond, out long fraction);
         if (fraction < 0)
@@ -204,11 +212,11 @@ internal static class SparkDates
         long days = IsoTemporal.FloorDays(seconds, out int secondOfDay);
         Span<byte> text = stackalloc byte[48];
         int at = IsoTemporal.FormatDate(days, text);
-        text[at++] = (byte)'T';
+        text[at++] = separator;
         at += IsoTemporal.FormatClock(secondOfDay, text[at..]);
         text[at++] = (byte)'.';
         at += IsoTemporal.FormatDigits(fraction, 6, text[at..]);
-        text[at++] = (byte)'Z';
+        if (zulu) text[at++] = (byte)'Z';
         return Encoding.ASCII.GetString(text[..at]);
     }
 

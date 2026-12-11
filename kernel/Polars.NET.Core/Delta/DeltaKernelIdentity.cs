@@ -71,9 +71,9 @@ internal static class DeltaKernelIdentity
 
     /// <summary>Spark's error for values given to a GENERATED ALWAYS column.</summary>
     public static DeltaException ExplicitInsert(string column) =>
-        new($"Providing values for GENERATED ALWAYS AS IDENTITY column {column} is not supported.");
+        new($"Providing values for GENERATED ALWAYS AS IDENTITY column {column} is not supported. Leave the column out: the table gives its values.");
 
     /// <summary>Spark's error for changing an identity column's values.</summary>
     public static DeltaException UpdateNotSupported(string column) =>
-        new($"UPDATE on IDENTITY column {column} is not supported.");
+        new($"UPDATE on IDENTITY column {column} is not supported. Drop the assignment to it: its values stay as the table gave them.");
 }

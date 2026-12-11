@@ -38,6 +38,7 @@ namespace Polars.NET.Core.Delta;
 /// name; null for none. The table must have row tracking on.</param>
 /// <param name="RowCommitVersionColumn">Adds the version that last changed each row (row tracking; Spark's
 /// <c>_metadata.row_commit_version</c>) under this name; null for none. The table must have row tracking on.</param>
+/// <param name="VariantAsJson">Read variant columns, at any depth, as their JSON text (Spark's <c>to_json</c>).</param>
 public sealed record KernelScanOptions(
     ulong? NRows = null,
     string? RowIndexName = null,
@@ -318,10 +319,6 @@ public static class DeltaKernelScan
     public static LazyFrameHandle Scan(IFileSystem fileSystem, string tableRoot, Snapshot snapshot, Predicate? filter = null, CloudArgs? cloud = null) =>
         ScanSnapshot(fileSystem, tableRoot, snapshot, filter, cloud, scannedFiles: null);
 
-    /// <summary>
-    /// The scan options that act on the whole result: the columns of <see cref="KernelScanOptions.Schema"/> (strict
-    /// casts), then a row index, then the row limit.
-    /// </summary>
     /// <summary>Whether a given schema gives a column of the frame another type than it has.</summary>
     private static bool CastsTypes(SchemaHandle wanted, LazyFrameHandle frame)
     {
@@ -342,8 +339,18 @@ public static class DeltaKernelScan
         return false;
     }
 
+    /// <summary>
+    /// The scan options that act on the whole result: the columns of <see cref="KernelScanOptions.Schema"/> (strict
+    /// casts), then a row index, then the row limit.
+    /// </summary>
     private static LazyFrameHandle ApplyOptions(LazyFrameHandle lf, StructType tableSchema, KernelScanOptions options)
     {
+        if (options.RowIndexName is not null && options.RowIndexOffset > int.MaxValue)
+        {
+            lf.Dispose();
+            throw new ArgumentOutOfRangeException(nameof(options),
+                $"The row index offset {options.RowIndexOffset} is above {int.MaxValue}, the largest the engine takes; give a smaller one.");
+        }
         if (options.Schema is SchemaHandle wanted)
         {
             ulong count = PolarsWrapper.GetSchemaLen(wanted);
@@ -369,12 +376,7 @@ public static class DeltaKernelScan
             }
             lf = PolarsWrapper.LazySelect(lf, exprs);
         }
-        if (options.RowIndexName is string index)
-        {
-            if (options.RowIndexOffset > int.MaxValue)
-                throw new ArgumentOutOfRangeException(nameof(options), $"The row index offset {options.RowIndexOffset} is too large.");
-            lf = PolarsWrapper.LazyFrameWithRowIndex(lf, index, (int)options.RowIndexOffset);
-        }
+        if (options.RowIndexName is string index) lf = PolarsWrapper.LazyFrameWithRowIndex(lf, index, (int)options.RowIndexOffset);
         if (options.NRows is ulong n)
             lf = PolarsWrapper.LazySlice(lf, 0, (uint)Math.Min(n, uint.MaxValue));
         return lf;
@@ -496,7 +498,10 @@ public static class DeltaKernelScan
         bool anyDead = dead is { IsEmpty: false };
         bool needIndex = withRowIndex || anyDead || onlyRows is not null || rowTracking is not null;
         if (rowTracking is not null && (file.BaseRowId is null || file.DefaultRowCommitVersion is null))
-            throw new DeltaException($"The file {file.Path} of a table with row tracking has no base row id or default row commit version.");
+            throw new DeltaException(
+                $"The file {file.Path} of a table with row tracking has no base row id or default row commit version: the table's row "
+                + "tracking metadata is incomplete. Turning row tracking on again in Spark (ALTER TABLE ... SET TBLPROPERTIES "
+                + $"('{RowTracking.EnableKey}' = 'true')) backfills it.");
 
         string path = Combine(tableRoot, file.DecodedPath);
         string? variants = VariantTable(snapshot, tableRoot);
@@ -550,7 +555,8 @@ public static class DeltaKernelScan
             .Where(f => !snapshot.PartitionColumns.Contains(f.Name) && Widened(f)) // partition values are text
             .Select(f => f.PhysicalName)];
 
-    private static bool Widened(StructField field) => TypeChanges(field).Count > 0 || WidenedInside(field.Type);
+    // A record that cannot be read counts as widened: each file is then read in its own types, which is always right.
+    private static bool Widened(StructField field) => SchemaEvolution.TypeChanges(field) is not { Count: 0 } || WidenedInside(field.Type);
 
     private static bool WidenedInside(DeltaType type) => type switch
     {
@@ -559,21 +565,6 @@ public static class DeltaKernelScan
         MapType m => WidenedInside(m.KeyType) || WidenedInside(m.ValueType),
         _ => false,
     };
-
-    /// <summary>The field's type widening history (<c>delta.typeChanges</c>).</summary>
-    private static List<(string From, string To, string? FieldPath)> TypeChanges(StructField field)
-    {
-        List<(string, string, string?)> result = [];
-        if (!field.Metadata.TryGetValue("delta.typeChanges", out string? json)) return result;
-        using var doc = System.Text.Json.JsonDocument.Parse(json);
-        if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Array) return result;
-        foreach (var change in doc.RootElement.EnumerateArray())
-        {
-            string? Text(string name) => change.TryGetProperty(name, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() : null;
-            result.Add((Text("fromType") ?? "", Text("toType") ?? "", Text("fieldPath")));
-        }
-        return result;
-    }
 
     /// <summary>
     /// Of <paramref name="candidates"/>, the columns the file at <paramref name="path"/> holds in another type than
@@ -881,7 +872,8 @@ public static class DeltaKernelScan
                 string? value = byLogicalName[field.Name];
                 values[field.PhysicalName] = string.IsNullOrEmpty(value) ? null : (field.Type as PrimitiveType)?.Name switch
                 {
-                    PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz when TryTemporalPartition(((PrimitiveType)field.Type).Name, value, out object? typed) => typed,
+                    PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz when TryTemporalPartition(((PrimitiveType)field.Type).Name, value, out long units) =>
+                        Temporal(field, value, units),
                     PrimitiveType.Boolean when bool.TryParse(value, out bool flag) => flag,
                     PrimitiveType.Float or PrimitiveType.Double when double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double real) => real,
                     PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz or PrimitiveType.Boolean or PrimitiveType.Float or PrimitiveType.Double =>
@@ -890,6 +882,17 @@ public static class DeltaKernelScan
                 };
             }
             return values;
+        }
+
+        // The managed reader takes dates and timestamps as .NET values: within .NET's years.
+        static object Temporal(StructField field, string value, long units)
+        {
+            bool date = ((PrimitiveType)field.Type).Name == PrimitiveType.Date;
+            (long min, long max) = date ? (-EpochDay, 3_652_058L - EpochDay) : (MinMicros, MaxMicros); // DateOnly's, DateTime's range
+            if (units < min || units > max)
+                throw new DeltaException(
+                    $"The partition value '{value}' of column '{field.Name}' lies outside the years 1 to 9999, the years a table with variant columns is read in.");
+            return date ? DateOnly.FromDayNumber(EpochDay + (int)units) : DateTime.UnixEpoch.AddTicks(units * TimeSpan.TicksPerMicrosecond);
         }
     }
 
@@ -1060,8 +1063,11 @@ public static class DeltaKernelScan
         {
             switch (primitive.Name)
             {
-                case PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz when TryTemporalPartition(primitive.Name, value, out object? typed):
-                    return typed is DateOnly date ? PolarsWrapper.Lit(date) : PolarsWrapper.Lit((DateTime)typed!);
+                // Days or microseconds: the caller's cast makes them a date or a timestamp, in any year.
+                case PrimitiveType.Date when TryTemporalPartition(primitive.Name, value, out long days):
+                    return PolarsWrapper.Lit((int)days);
+                case PrimitiveType.Timestamp or PrimitiveType.TimestampNtz when TryTemporalPartition(primitive.Name, value, out long micros):
+                    return PolarsWrapper.Lit(micros);
                 case PrimitiveType.Boolean when bool.TryParse(value, out bool flag):
                     return PolarsWrapper.Lit(flag);
                 case PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz or PrimitiveType.Boolean:
@@ -1073,26 +1079,19 @@ public static class DeltaKernelScan
 
     /// <summary>
     /// A date or timestamp partition value as Spark's cast reads it (an instant without a zone in the session time zone,
-    /// <see cref="DeltaSession.Zone"/>; a wall time's zone left out), as file skipping reads it: a DateOnly or a DateTime
-    /// (UTC); false when Spark reads none or it lies outside .NET's years. A region zone's offsets before 1973 are .NET's
-    /// (skipping, which cannot be sure of them, keeps such files).
+    /// <see cref="DeltaSession.Zone"/>; a wall time's zone left out), as file skipping reads it: days or microseconds
+    /// since 1970-01-01 (UTC); false when Spark reads none. A region zone's offsets before 1973 are .NET's (skipping,
+    /// which cannot be sure of them, keeps such files).
     /// </summary>
-    private static bool TryTemporalPartition(string type, string value, out object? typed)
+    private static bool TryTemporalPartition(string type, string value, out long units)
     {
-        typed = null;
-        if (type == PrimitiveType.Date)
-        {
-            if (!SparkDates.TryParseDate(value, out int days) || EpochDay + (long)days is < 0 or > 3_652_058) return false; // DateOnly's range
-            typed = DateOnly.FromDayNumber(EpochDay + days);
-            return true;
-        }
-        long micros;
-        bool read = type == PrimitiveType.Timestamp
-            ? SparkDates.TryParseTimestamp(value, DeltaSession.Zone, historicOffsets: true, out micros)
-            : SparkDates.TryParseTimestampNtz(value, allowZone: true, out micros);
-        if (!read || micros < MinMicros || micros > MaxMicros) return false;
-        typed = DateTime.UnixEpoch.AddTicks(micros * TimeSpan.TicksPerMicrosecond);
-        return true;
+        if (type != PrimitiveType.Date)
+            return type == PrimitiveType.Timestamp
+                ? SparkDates.TryParseTimestamp(value, DeltaSession.Zone, historicOffsets: true, out units)
+                : SparkDates.TryParseTimestampNtz(value, allowZone: true, out units);
+        bool read = SparkDates.TryParseDate(value, out int days);
+        units = days;
+        return read;
     }
 
     private static readonly int EpochDay = DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;

@@ -28,8 +28,7 @@ internal sealed record DeltaUpdateResult(
 /// Updates rows of a Delta table through the managed kernel. The engine finds the matching rows file by file. With
 /// deletion vectors on, the old rows are marked deleted and the updated rows written to new files; otherwise each
 /// file with a match is rewritten with the updated rows in place. On a table with the change data feed, the rows
-/// before and after are written as change data (update_preimage, update_postimage). Not reachable from the public
-/// API yet.
+/// before and after are written as change data (update_preimage, update_postimage). The public Delta API calls it.
 /// </summary>
 internal static class DeltaKernelUpdate
 {
@@ -79,7 +78,7 @@ internal static class DeltaKernelUpdate
             if (predicate is null && fileFilter is not null)
                 throw new ArgumentException("A file filter narrows a predicate; without a predicate every row is updated.", nameof(fileFilter));
             var duplicate = assignments.GroupBy(a => a.Column, StringComparer.Ordinal).FirstOrDefault(g => g.Count() > 1);
-            if (duplicate is not null) throw new ArgumentException($"The column '{duplicate.Key}' is set twice.", nameof(assignments));
+            if (duplicate is not null) throw new DeltaException($"An update sets the column '{duplicate.Key}' twice: set it once.");
 
             DmlTable table = opened = await DmlTable.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
             Snapshot snapshot = table.Snapshot;
@@ -87,7 +86,7 @@ internal static class DeltaKernelUpdate
             foreach (var (column, _) in assignments)
             {
                 if (snapshot.Schema.Field(column) is null)
-                    throw new DeltaException($"The table has no column '{column}'.");
+                    throw new DeltaException($"The table has no column '{column}' to set (its columns: {string.Join(", ", snapshot.Schema.Fields.Select(f => f.Name))}).");
                 if (identity.Contains(column)) throw DeltaKernelIdentity.UpdateNotSupported(column);
             }
 

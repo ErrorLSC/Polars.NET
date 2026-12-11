@@ -19,6 +19,7 @@ public class DeltaConstraintTests
     private sealed record Point(int Id, double F, string? S, DateOnly D, DateTimeOffset Ts, Inner St);
     private sealed record Inner(int X);
     private sealed record Plain(int Id, int? A);
+    private sealed record IdOnly(int Id);
 
     private static void InTable(string name, Action<string> body)
     {
@@ -145,6 +146,18 @@ public class DeltaConstraintTests
             [.. values.OrderBy(v => v.Key, StringComparer.OrdinalIgnoreCase)]);
         Assert.Equal("null", Written(Good with { S = null }).Values.Single(v => v.Key == "S").Value);
         Assert.Single(Ids(path));
+    });
+
+    [Fact]
+    public void A_violating_decimal_past_28_digits_is_shown_whole() => InTable("bigdecimal", path =>
+    {
+        static DataFrame Rows(string value) =>
+            DataFrame.From<IdOnly>([new(1)]).WithColumns(Lit(value).Cast(DataType.Decimal(38, 2)).Alias("D"));
+        using (DataFrame first = Rows("-1")) first.WriteDelta(path, mode: DeltaSaveMode.Append, mkdir: true);
+        AddConstraint(path, "negative", "D < 0");
+        using DataFrame big = Rows("123456789012345678901234567890123.45");
+        var e = Violation(() => big.WriteDelta(path, mode: DeltaSaveMode.Append));
+        Assert.Equal([KeyValuePair.Create("D", "123456789012345678901234567890123.45")], e.Values);
     });
 
     [Fact]

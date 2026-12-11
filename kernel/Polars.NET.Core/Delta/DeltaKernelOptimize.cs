@@ -106,23 +106,26 @@ internal static class DeltaKernelOptimize
             if (zOrderColumns is not null)
                 throw new DeltaException(
                     $"OPTIMIZE for a Delta table with clustering cannot specify ZORDER BY. Please remove ZORDER BY ({string.Join(", ", zOrderColumns)}).");
-            if (partitionFilters is { Count: > 0 }) PartitionFilters(snapshot, partitionFilters); // no partitions: always refused
+            if (partitionFilters is { Count: > 0 })
+                throw new DeltaException(
+                    "OPTIMIZE command for Delta table with clustering doesn't support partition predicates. Please remove the predicates: "
+                    + string.Join(", ", partitionFilters.Select(static f => f.Value is null ? $"isnull({f.Key})" : $"({f.Key} = {f.Value})")) + ".");
             return Cluster(table, Clustering.Fields(snapshot.Schema, clustering), targetFileSize, full, cubeSizes, cancellationToken);
         }
         if (full) throw new DeltaException("OPTIMIZE FULL is only supported for clustered tables.");
         List<(string Column, string? Value)> filters = PartitionFilters(snapshot, partitionFilters);
-        Check(snapshot, zOrderColumns);
+        string[]? zOrderBy = ZOrderColumns(snapshot, zOrderColumns);
 
         // Files of the chosen partitions, by partition.
         List<List<AddAction>> partitions = [.. ByPartition(snapshot, snapshot.Files.Where(file => InPartitions(snapshot, file, filters)))];
 
-        List<List<AddAction>> bins = zOrderColumns is null
+        List<List<AddAction>> bins = zOrderBy is null
             ? [.. partitions.SelectMany(files => CompactionBins(files, targetFileSize))]
             : partitions; // Z-ordering rewrites every file of a chosen partition
         if (bins.Count == 0) return null;
 
         var plan = new DmlPlan(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-        RewriteBins(table, bins, zOrderColumns, targetFileSize, plan, cancellationToken);
+        RewriteBins(table, bins, zOrderBy, targetFileSize, plan, cancellationToken);
 
         var transaction = Transaction.Start(table.FileSystem, snapshot, "OPTIMIZE");
         // Rewriting reads the files: a concurrent change to one of them is a conflict; new files are not.
@@ -164,17 +167,18 @@ internal static class DeltaKernelOptimize
         return new DeltaOptimizeResult(version, plan.Removes.Count, plan.Adds.Count, removedBytes, addedBytes, vectorsRemoved);
     }
 
-    private static void Check(Snapshot snapshot, string[]? zOrderColumns)
+    /// <summary>The Z-order columns by the table's names (given in any case, as Spark resolves them); checked.</summary>
+    private static string[]? ZOrderColumns(Snapshot snapshot, string[]? zOrderColumns) => zOrderColumns is null ? null : [.. zOrderColumns.Select(column =>
     {
-        foreach (string column in zOrderColumns ?? [])
-        {
-            StructField field = snapshot.Schema.Field(column) ?? throw new DeltaException($"The table has no column '{column}' to Z-order by.");
-            if (snapshot.PartitionColumns.Contains(column))
-                throw new DeltaException($"'{column}' is a partition column: every row of a partition has the same value, so Z-ordering by it does nothing.");
-            if (field.Type is not (PrimitiveType or DecimalType) || field.Type is PrimitiveType { Name: PrimitiveType.Binary or PrimitiveType.Variant })
-                throw new DeltaException($"The column '{column}' of type {field.Type} cannot be Z-ordered by.");
-        }
-    }
+        StructField field = snapshot.Schema.Fields.FirstOrDefault(f => string.Equals(f.Name, column, StringComparison.OrdinalIgnoreCase))
+            ?? throw new DeltaException(
+                $"The table has no column '{column}' to Z-order by (its columns: {string.Join(", ", snapshot.Schema.Fields.Select(f => f.Name))}).");
+        if (snapshot.PartitionColumns.Contains(field.Name))
+            throw new DeltaException($"'{column}' is a partition column: every row of a partition has the same value, so Z-ordering by it does nothing.");
+        if (field.Type is not (PrimitiveType or DecimalType) || field.Type is PrimitiveType { Name: PrimitiveType.Binary or PrimitiveType.Variant })
+            throw new DeltaException($"The column '{column}' of type {field.Type} cannot be Z-ordered by.");
+        return field.Name;
+    })];
 
     /// <summary>
     /// Bins of one partition's files to compact into one file each: files below half the target size, or with a
@@ -505,7 +509,8 @@ internal static class DeltaKernelOptimize
 
         // The data: every row's bucket, from its key; the sink writes each bucket to its own file.
         ExprHandle[] keys = Keys();
-        ExprHandle bucket = PolarsWrapper.Alias(PolarsWrapper.MapMany(keys[0], keys[1..], Buckets, PolarsWrapper.NewPrimitiveType((int)PlDataType.UInt32)), BucketColumn);
+        using DataTypeHandle uint32 = PolarsWrapper.NewPrimitiveType((int)PlDataType.UInt32);
+        ExprHandle bucket = PolarsWrapper.Alias(PolarsWrapper.MapMany(keys[0], keys[1..], Buckets, uint32), BucketColumn);
         LazyFrameHandle bucketed = PolarsWrapper.LazyWithColumns(Rows(), [bucket]);
 
         // Files of about the target size: a bucket holds about that much, give or take what the sample missed, and is one

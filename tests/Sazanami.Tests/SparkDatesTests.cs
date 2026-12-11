@@ -221,6 +221,14 @@ public partial class SparkDatesTests
     public void Partition_instants_are_written_as_Delta_writes_them(long micros, string text) =>
         Assert.Equal(text, SparkDates.FormatUtcPartition(micros));
 
+    [Theory]
+    [InlineData(0L, "1970-01-01 00:00:00.000000")]
+    [InlineData(1_704_067_200_123_456L, "2024-01-01 00:00:00.123456")]
+    [InlineData(-1L, "1969-12-31 23:59:59.999999")]
+    [InlineData(253_402_300_800_000_000L, "+10000-01-01 00:00:00.000000")]
+    public void Partition_wall_times_are_written_with_all_six_digits(long micros, string text) =>
+        Assert.Equal(text, SparkDates.FormatNtzPartition(micros));
+
     [Fact]
     public void Partition_instants_read_back()
     {

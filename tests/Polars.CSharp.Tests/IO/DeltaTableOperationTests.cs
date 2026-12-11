@@ -217,7 +217,116 @@ public class DeltaTableOperationTests
         Assert.Equal("No Delta table at " + path + "_none.", Refusal(() => Delta.Detail(path + "_none")));
     });
 
+    [Fact]
+    public void Protocol_properties_at_create_go_into_the_protocol_as_Spark_takes_them() => InDirectory("protocolprops", path =>
+    {
+        // A mapping mode in another case, a feature asked for by name, versions given: the protocol says so, and none
+        // of the protocol properties stays a table property (Spark's Protocol.forNewTable).
+        Delta.CreateTable(path, PolarsSchema.From<Row>(), properties: new()
+        {
+            ["delta.columnMapping.mode"] = "Name", ["delta.feature.deletionVectors"] = "supported", ["delta.minWriterVersion"] = "7",
+            ["delta.ignoreProtocolDefaults"] = "true", ["foo"] = "1",
+        });
+        Snapshot table = Latest(path);
+        Assert.Equal(3, table.Protocol.MinReaderVersion);
+        Assert.Equal(7, table.Protocol.MinWriterVersion);
+        Assert.Contains("deletionVectors", table.Protocol.ReaderFeatures!);
+        Assert.Contains("columnMapping", table.Protocol.WriterFeatures!);
+        Assert.Equal(["delta.columnMapping.maxColumnId", "delta.columnMapping.mode", "foo"], table.Metadata.Configuration.Keys.Order(StringComparer.Ordinal));
+        Write(path, [new Row(1, "a")]);
+        Assert.Equal([new Row(1, "a")], Rows<Row>(path));
+
+        // Versions alone: the lowest protocol that says so.
+        string versions = path + "_versions";
+        try
+        {
+            Delta.CreateTable(versions, PolarsSchema.From<Row>(), properties: new() { ["delta.minReaderVersion"] = "2", ["delta.minWriterVersion"] = "5" });
+            Snapshot raised = Latest(versions);
+            Assert.Equal((2, 5), (raised.Protocol.MinReaderVersion, raised.Protocol.MinWriterVersion));
+            Assert.Empty(raised.Metadata.Configuration);
+            Assert.Equal("The property delta.feature.deletionVectors takes 'supported', not 'on'.",
+                Refusal(() => Delta.CreateTable(versions + "_bad", PolarsSchema.From<Row>(), properties: new() { ["delta.feature.deletionVectors"] = "on" })));
+        }
+        finally
+        {
+            if (Directory.Exists(versions)) Directory.Delete(versions, true);
+        }
+    });
+
+    [Fact]
+    public void Optimize_resolves_z_order_columns_in_any_case_and_refuses_partition_filters_on_clustered_tables() => InDirectory("zorder", path =>
+    {
+        Delta.CreateTable(path, PolarsSchema.From<Row>(), partitionBy: ["S"]);
+        Write(path, [new Row(2, "a"), new Row(1, "a")]);
+        Write(path, [new Row(3, "a")]);
+        Delta.Optimize(path, zOrderColumns: ["ID"]);
+        Assert.Equal("[\"ID\"]", Parameter(CommitInfo(path, 3), "zOrderBy"));
+        Assert.Equal([new Row(1, "a"), new Row(2, "a"), new Row(3, "a")], Rows<Row>(path));
+        Assert.StartsWith("'s' is a partition column", Refusal(() => Delta.Optimize(path, zOrderColumns: ["s"])));
+        Assert.StartsWith("The table has no column 'nope' to Z-order by (its columns: Id, S)", Refusal(() => Delta.Optimize(path, zOrderColumns: ["nope"])));
+
+        string clustered = path + "_clustered";
+        try
+        {
+            Delta.CreateTable(clustered, PolarsSchema.From<Row>(), clusterBy: ["Id"]);
+            Assert.Equal("OPTIMIZE command for Delta table with clustering doesn't support partition predicates. Please remove the predicates: (Id = 1).",
+                Refusal(() => Delta.Optimize(clustered, partitionFilters: new() { ["Id"] = "1" })));
+        }
+        finally
+        {
+            if (Directory.Exists(clustered)) Directory.Delete(clustered, true);
+        }
+    });
+
+    [Fact]
+    public void A_row_index_offset_past_the_engines_is_refused_before_reading() => InDirectory("rowindex", path =>
+    {
+        Write(path, [new Row(1, "a")]);
+        var refused = Assert.ThrowsAny<ArgumentOutOfRangeException>(() => LazyFrame.ScanDelta(path, rowIndexName: "i", rowIndexOffset: 3_000_000_000u).Dispose());
+        Assert.Contains("The row index offset 3000000000 is above 2147483647", refused.Message);
+    });
+
+    [Fact]
+    public void An_unreadable_type_change_record_reads_each_file_in_its_own_types() => InDirectory("typechanges", path =>
+    {
+        Write(path, [new Row(1, "a")]);
+        var fs = new LocalFileSystem(path);
+        Snapshot snapshot = Snapshot.Load(fs);
+        StructType schema = new([.. snapshot.Schema.Fields.Select(f => f.Name != "Id" ? f : new StructField
+        {
+            Name = f.Name, Type = f.Type, Nullable = f.Nullable, JsonMetadataKeys = f.JsonMetadataKeys,
+            Metadata = new Dictionary<string, string>(f.Metadata) { [SchemaEvolution.TypeChangesKey] = "{not json" },
+        })]);
+        MetadataAction m = snapshot.Metadata;
+        Transaction.Start(fs, snapshot, "CHANGE COLUMN").SetMetadata(new MetadataAction
+        {
+            Id = m.Id, SchemaString = schema.ToJson(), PartitionColumns = m.PartitionColumns, Configuration = m.Configuration, CreatedTime = m.CreatedTime,
+        }).Commit();
+        Assert.Equal([new Row(1, "a")], Rows<Row>(path));
+    });
+
     // ---- REPLACE TABLE ----
+
+    [Fact]
+    public void Replace_writes_a_checkpoint_when_one_is_due() => InDirectory("replacecheckpoint", path =>
+    {
+        Delta.CreateTable(path, PolarsSchema.From<Row>(), properties: new() { ["delta.checkpointInterval"] = "2" });
+        Write(path, [new Row(1, "a")]);
+        Delta.ReplaceTable(path, PolarsSchema.From<Replaced>(), properties: new() { ["delta.checkpointInterval"] = "2" });
+        Assert.True(File.Exists(Path.Combine(path, "_delta_log", "00000000000000000002.checkpoint.parquet")));
+    });
+
+    [Fact]
+    public void Dates_outside_years_1_to_9999_are_partition_values_too() => InDirectory("farDates", path =>
+    {
+        // Days since 1970 in the years 10183 and -2 (Spark writes a sign before such a year).
+        using DataFrame rows = DataFrame.From<IdOnly>([new(1), new(2)])
+            .WithColumns(When(Col("Id") == 1).Then(Lit(3_000_000)).Otherwise(Lit(-720_000)).Cast(DataType.Date).Alias("D"));
+        rows.WriteDelta(path, mode: DeltaSaveMode.Append, partitionBy: "D", mkdir: true);
+        Assert.Equal(["+10183-09-21", "-0002-09-16"], Latest(path).Files.Select(f => f.PartitionValues["D"]!).Order(StringComparer.Ordinal));
+        using DataFrame read = DataFrame.ReadDelta(path).Sort("Id").WithColumns(Col("D").Cast(DataType.Int32));
+        Assert.Equal([3_000_000, -720_000], read["D"].ToArray<int>());
+    });
 
     [Fact]
     public void Replace_gives_a_new_definition_removes_the_rows_and_keeps_history_and_what_Spark_keeps() => InDirectory("replace", path =>
@@ -403,8 +512,10 @@ public class DeltaTableOperationTests
         Assert.Equal($"Cannot clone into {taken}: the location is not empty.", Refusal(() => Delta.Clone(source, taken)));
         Assert.StartsWith("Cannot clone", Refusal(() => Delta.Clone(source, Path.Combine(source, "inner"))));
         Assert.StartsWith("Cannot clone", Refusal(() => Delta.Clone(source, "s3://bucket/clone")));
-        // Buckets of two providers: one read takes one provider's settings.
-        Assert.Contains("one provider", Assert.ThrowsAny<Exception>(() => Delta.Clone("s3://bucket/source", "gs://other/clone")).Message);
+        // Buckets of two providers: the clone reads the source's files with the target's settings.
+        Assert.Equal("Cannot clone s3://bucket/source into gs://other/clone: the source lies with Aws and the target with Gcp; "
+                     + "the clone reads the source's files with the target's settings, so both must lie with one provider.",
+            Refusal(() => Delta.Clone("s3://bucket/source", "gs://other/clone")));
         Assert.Throws<ArgumentException>(() => Delta.Clone(source, Path.Combine(root, "both"), version: 0, asOf: DateTimeOffset.UtcNow));
     });
 

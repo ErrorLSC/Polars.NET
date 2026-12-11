@@ -138,11 +138,12 @@ internal static class DeltaKernelCreate
         {
             Snapshot? existing = await DeltaKernelWrite.TryLoadAsync(store, async, cancellationToken).ConfigureAwait(false);
             if (existing is not null && replacing == Replacing.No)
-                throw new DeltaException($"Table already exists at {tablePath} (a Delta table).");
+                throw new DeltaException($"Table already exists at {tablePath} (a Delta table): replace it, or create it only when it does not exist.");
             if (existing is null && replacing == Replacing.Replace)
                 throw new DeltaTableNotFoundException($"No Delta table at {tablePath} to replace; use orCreate to create one.");
             // A catalog stages an empty location for a new table.
-            if (existing is not null && features is not null) throw new DeltaException($"Table already exists at {tablePath} (a Delta table).");
+            if (existing is not null && features is not null)
+                throw new DeltaException($"A table already exists at {tablePath}, the location the catalog staged for a new table.");
             // Replaced, the table keeps the properties Spark keeps (the given ones win); a catalog-managed table also
             // keeps its id, as Spark keeps it.
             bool catalogOwned = existing is not null && CatalogManaged.IsCatalogManaged(existing.Protocol);
@@ -165,9 +166,8 @@ internal static class DeltaKernelCreate
                 : f).ToList();
             StructType declaredSchema = DeclareExpressions(new StructType(fields), declared.Keys, generated ?? [], defaults ?? []);
 
-            var (metadata, tableSchema) = DeltaKernelWrite.NewTableMetadata(
+            var (metadata, tableSchema, protocol) = DeltaKernelWrite.NewTableMetadata(
                 declaredSchema, partitions, configuration, existing?.Metadata, catalogOwned ? existing!.Metadata.Id : null);
-            ProtocolAction protocol = DeltaKernelWrite.ProtocolFor(tableSchema, metadata.Configuration);
             if (declared.Count > 0) protocol = TableFeatures.WithFeatures(protocol, [TableFeatures.IdentityColumns]);
             if (generated is { Count: > 0 }) protocol = TableFeatures.WithFeatures(protocol, [TableFeatures.GeneratedColumns]);
             if (defaults is { Count: > 0 }) protocol = TableFeatures.WithFeatures(protocol, [TableFeatures.AllowColumnDefaults]);
@@ -215,7 +215,9 @@ internal static class DeltaKernelCreate
                 .WithParameter("clusterBy", JsonText.StringArray([.. clustered.Select(Clustering.LogicalName)]))
                 .WithParameter("properties", JsonText.Object(configuration ?? new Dictionary<string, string>()));
             if (clustered.Count > 0) transaction.Add(Clustering.DomainFor(clustered.Select(Clustering.PhysicalPath)));
-            return await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
+            long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
+            await DeltaKernelWrite.TryCheckpointAsync(store, tablePath, version, async).ConfigureAwait(false);
+            return version;
         }
         finally
         {

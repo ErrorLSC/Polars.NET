@@ -49,8 +49,8 @@ internal static class ConflictRetry
 }
 
 /// <summary>
-/// What the row-level operations (delete, update, later merge) share: the table they work on, finding the rows a
-/// predicate matches file by file, and collecting the actions they commit.
+/// What the operations that commit through Core share (delete, update, merge, optimize, ALTER, restore, vacuum): the
+/// table they work on, finding the rows a predicate matches file by file, and collecting the actions they commit.
 /// </summary>
 internal sealed class DmlTable : IDisposable
 {
@@ -261,7 +261,6 @@ internal sealed class DmlTable : IDisposable
     }
 }
 
-/// <summary>The actions a row-level operation commits, collected file by file.</summary>
 /// <summary>
 /// The rows of each candidate file an operation touches, keyed by the candidate's index, as native bitmaps; disposing
 /// it disposes them.
@@ -297,6 +296,7 @@ internal sealed class RowsByFile : Dictionary<int, RoaringBitmap64>, IDisposable
     }
 }
 
+/// <summary>The actions a row-level operation commits, collected file by file.</summary>
 internal sealed class DmlPlan(long now)
 {
     public long Now => now;

@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using Apache.Arrow;
 using Apache.Arrow.Types;
@@ -6,6 +7,7 @@ using Kaminari.Samidare.IR;
 using Kaminari.Samidare.Sql;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
+using Kaminari.Sazanami.Text;
 using Kaminari.Sazanami.Variants;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Polars.NET.Core.Arrow;
@@ -175,7 +177,8 @@ internal static class DeltaConstraintCheck
         PrimitiveType { Name: PrimitiveType.Timestamp } => new TimestampType(TimeUnit.Microsecond, "UTC"),
         PrimitiveType { Name: PrimitiveType.TimestampNtz } => new TimestampType(TimeUnit.Microsecond, (string?)null),
         DeltaDecimalType d => new Decimal128Type(d.Precision, d.Scale),
-        DeltaStructType s when s.Fields.Select(f => ArrowTypeOf(f.Type)).ToArray() is var fields && fields.All(f => f is not null) =>
+        DeltaStructType s when s.Fields.Select(f => ArrowTypeOf(f.Type)).ToArray() is var fields
+            && fields.Length > 0 && fields.All(f => f is not null) => // Arrow has no struct without fields
             new StructType([.. s.Fields.Select((f, i) => new Field(f.Name, fields[i], f.Nullable))]),
         DeltaArrayType a when ArrowTypeOf(a.ElementType) is { } element => new ListType(new Field("element", element, a.ContainsNull)),
         DeltaMapType m when ArrowTypeOf(m.KeyType) is { } key && ArrowTypeOf(m.ValueType) is { } value =>
@@ -198,7 +201,9 @@ internal static class DeltaConstraintCheck
             Int64Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
             DoubleArray a => JavaNumbers.Double(a.GetValue(i)!.Value),
             FloatArray a => JavaNumbers.Float(a.GetValue(i)!.Value),
-            Decimal128Array a => a.GetValue(i)!.Value.ToString("F" + ((Decimal128Type)a.Data.DataType).Scale, CultureInfo.InvariantCulture),
+            // From the unscaled value: a decimal(38) beyond .NET's decimal (28 digits) is printed too.
+            Decimal128Array a => DecimalText.Format(
+                BinaryPrimitives.ReadInt128LittleEndian(a.ValueBuffer.Span.Slice((a.Offset + i) * 16, 16)), ((Decimal128Type)a.Data.DataType).Scale, strip: false),
             Date32Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
             TimestampArray a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
             StringViewArray a => a.GetString(i),

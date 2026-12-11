@@ -28,7 +28,8 @@ internal sealed class DeltaGeneratedColumns
     /// <param name="declaring">The columns are being declared (a table created with them): a refusal says the
     /// expression is not valid rather than that this kernel cannot compute it.</param>
     /// <exception cref="DeltaProtocolException">A generation expression is not one this kernel can compute: an
-    /// expression the binder refuses, one reading itself or another generated column, or one whose type is not the column's.</exception>
+    /// expression the binder refuses, one reading itself or another generated column, or one whose type is not the column's
+    /// (with <paramref name="declaring"/>, a <see cref="DeltaException"/>: the declaration is refused, as Spark refuses it).</exception>
     public static DeltaGeneratedColumns Of(StructType schema, bool declaring = false)
     {
         IReadOnlyList<DeltaGeneratedColumn> generated = Constraints.GeneratedColumns(schema);
@@ -38,9 +39,9 @@ internal sealed class DeltaGeneratedColumns
         var bound = new List<(string, ScalarExpr, DeltaType)>(generated.Count);
         foreach (DeltaGeneratedColumn column in generated)
         {
-            string Refused(string why) => declaring
-                ? $"The generated column {column.Column} ({column.Expression}) is not valid: {why}"
-                : $"The generated column {column.Column} ({column.Expression}) cannot be computed by this kernel: {why}";
+            DeltaException Refused(string why) => declaring
+                ? new DeltaException($"The generated column {column.Column} ({column.Expression}) is not valid: {why}")
+                : new DeltaProtocolException($"The generated column {column.Column} ({column.Expression}) cannot be computed by this kernel: {why}");
             BoundSparkExpression value;
             try
             {
@@ -49,16 +50,16 @@ internal sealed class DeltaGeneratedColumns
             }
             catch (SqlException e)
             {
-                throw new DeltaProtocolException(Refused(e.Reason));
+                throw Refused(e.Reason);
             }
             if (value.Columns.Contains(column.Column, StringComparer.Ordinal))
-                throw new DeltaProtocolException(Refused("it reads the column itself."));
+                throw Refused("it reads the column itself.");
             if (value.Columns.FirstOrDefault(names.Contains) is { } other)
-                throw new DeltaProtocolException(Refused($"it reads the generated column {other}."));
+                throw Refused($"it reads the generated column {other}.");
             DeltaType type = schema.Field(column.Column)!.Type;
             LogicalType declared = DeltaConstraintCheck.LogicalTypeOf(type);
             if (!SameType(value.Type, declared))
-                throw new DeltaProtocolException(Refused($"its type {SqlFrontend.SparkTypeName(value.Type)} is not the column's, {SqlFrontend.SparkTypeName(declared)}."));
+                throw Refused($"its type {SqlFrontend.SparkTypeName(value.Type)} is not the column's, {SqlFrontend.SparkTypeName(declared)}.");
             bound.Add((column.Column, value.Expr, type));
         }
         return new DeltaGeneratedColumns([.. bound]);

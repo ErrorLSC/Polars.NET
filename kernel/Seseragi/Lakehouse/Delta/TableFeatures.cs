@@ -284,7 +284,23 @@ public static class TableFeatures
         List<string> writer = [.. WriterFeaturesOf(current).Where(f => f != feature).Distinct(StringComparer.Ordinal)];
         List<string> reader = [.. ReaderFeaturesOf(current).Where(f => f != feature).Distinct(StringComparer.Ordinal)];
         if (protect && !writer.Contains(CheckpointProtection)) writer.Add(CheckpointProtection);
+        return Lowest(writer, reader);
+    }
 
+    /// <summary>
+    /// The lowest protocol that puts in force exactly the features <paramref name="protocol"/> does, as Spark
+    /// normalizes one: the legacy versions when they imply exactly these features, else reader 1 (2 with column
+    /// mapping only, 3 with reader features) and writer 7 with the list.
+    /// </summary>
+    public static ProtocolAction Normalized(ProtocolAction protocol)
+    {
+        ArgumentNullException.ThrowIfNull(protocol);
+        return Lowest(
+            [.. WriterFeaturesOf(protocol).Distinct(StringComparer.Ordinal)], [.. ReaderFeaturesOf(protocol).Distinct(StringComparer.Ordinal)]);
+    }
+
+    private static ProtocolAction Lowest(List<string> writer, List<string> reader)
+    {
         bool legacyReader = reader.All(f => f == ColumnMapping);
         int readerVersion = reader.Count == 0 ? 1 : legacyReader ? 2 : 3;
         // A legacy writer version that implies exactly these features (and, with column mapping, writer 5 or 6).

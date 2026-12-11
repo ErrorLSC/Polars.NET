@@ -309,8 +309,9 @@ public class DeltaDeclarationTests
     [MemberData(nameof(BadDeclarations))]
     public void A_declaration_Spark_would_refuse_creates_no_table(DeltaGeneratedColumn[] generated, DeltaColumnDefault[] defaults, string refusal) => InTable("badcreate", path =>
     {
-        string message = Refusal(() => Delta.CreateTable(path, PolarsSchema.From<Generated>(), generatedColumns: generated, columnDefaults: defaults));
-        Assert.StartsWith(refusal, message);
+        var refused = Assert.ThrowsAny<DeltaException>(() => Delta.CreateTable(path, PolarsSchema.From<Generated>(), generatedColumns: generated, columnDefaults: defaults));
+        Assert.IsNotType<DeltaProtocolException>(refused); // the declaration is refused, not a table this kernel cannot honour
+        Assert.StartsWith(refusal, refused.Message);
         Assert.False(Directory.Exists(Path.Combine(path, "_delta_log")) && Directory.EnumerateFiles(Path.Combine(path, "_delta_log")).Any());
     });
 

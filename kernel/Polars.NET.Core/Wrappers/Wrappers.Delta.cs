@@ -410,7 +410,7 @@ public readonly partial struct PolarsWrapper
         // A query over this frame (LINQ) may scan it again at the same version, leaving out the files its filter rules
         // out: not when a given schema changes a column's type (the filter then reads values other than the
         // statistics describe).
-        if (Delta.DeltaScanOrigin.AllowsSkipping(nRows, rowIndexName) && !castsTypes)
+        if (Delta.DeltaScanOrigin.AllowsSkipping(nRows, rowIndexName, castsTypes))
         {
             // The given schema is the caller's, released after this call: the origin keeps its own copy (the
             // collector releases it with the origin).

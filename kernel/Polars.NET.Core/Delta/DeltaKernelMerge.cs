@@ -27,8 +27,8 @@ internal sealed record DeltaMergeResult(
 /// The public Delta API calls it.
 /// </summary>
 /// <remarks>
-/// As SQL MERGE: a source row whose key is null matches nothing; a target row matched by more than one source row
-/// that an update or delete clause takes is an error. Only files that can hold a matching key are read, unless a
+/// As SQL MERGE: a source row whose key is null matches nothing; a target row matched by more than one source row is
+/// an error, unless the merge only inserts or its one clause of matched rows is an unconditional delete. Only files that can hold a matching key are read, unless a
 /// not-matched-by-source clause needs the whole table. Updated and inserted rows go to new files; the rows they
 /// replace are marked in deletion vectors when the table has them on, else their files are rewritten.
 /// </remarks>
@@ -125,6 +125,7 @@ internal static class DeltaKernelMerge
                     .Where(f => snapshot.Schema.Field(f.Name) is not null || canEvolve && taken.Contains(f.Name))
                     .Select(f => taken.Contains(f.Name) ? f : new StructField { Name = f.Name, Type = snapshot.Schema.Field(f.Name)!.Type, Nullable = true })]);
                 StructType schema = Evolve(snapshot, written, keys, canEvolve, out MetadataAction? newMetadata);
+                bool evolved = newMetadata is not null;
                 Check(schema, clauses);
                 if (!canEvolve) CheckWholeRows(schema, sourceSchema, clauses);
 
@@ -182,7 +183,7 @@ internal static class DeltaKernelMerge
                            .WithMetric("numTargetDeletionVectorsAdded", plan.VectorsAdded);
                 return (transaction, new DeltaMergeResult(
                     null, sourceCount, counts.Inserted, counts.Updated, counts.Deleted, plan.CopiedRows,
-                    plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, plan.ChangeFiles.Count, newMetadata is not null));
+                    plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, plan.ChangeFiles.Count, evolved));
             }
         }
         finally
@@ -208,7 +209,8 @@ internal static class DeltaKernelMerge
         StructType table = snapshot.Schema;
         foreach (string key in keys)
         {
-            if (table.Field(key) is null) throw new DeltaException($"The merge key '{key}' is not a column of the table.");
+            if (table.Field(key) is null)
+                throw new DeltaException($"The merge key '{key}' is not a column of the table (its columns: {string.Join(", ", table.Fields.Select(f => f.Name))}).");
             if (source.Field(key) is null) throw new DeltaException($"The merge key '{key}' is not a column of the source.");
         }
         // Shared scalar columns that would not widen are taken in the table's type: the merge casts them. Nested
@@ -219,14 +221,7 @@ internal static class DeltaKernelMerge
                 && !(widening && SchemaEvolution.CanWiden(t.Type, f.Type))
                 ? new StructField { Name = f.Name, Type = t.Type, Nullable = true }
                 : f)]);
-        try
-        {
-            return SchemaEvolution.Merge(snapshot.Metadata, snapshot.Protocol, adjusted, canEvolve, out metadata, allowMissingColumns: true);
-        }
-        catch (DeltaException e) when (e.Message.Contains("Allow schema evolution", StringComparison.Ordinal))
-        {
-            throw new DeltaException(e.Message.Replace("the data has", "the source has", StringComparison.Ordinal), e);
-        }
+        return SchemaEvolution.Merge(snapshot.Metadata, snapshot.Protocol, adjusted, canEvolve, out metadata, allowMissingColumns: true, data: "source");
     }
 
     // ------------------------------------------------------------------
@@ -248,8 +243,11 @@ internal static class DeltaKernelMerge
         List<ExprHandle> exprs = [];
         foreach (string key in usable)
         {
-            exprs.Add(PolarsWrapper.Alias(PolarsWrapper.Min(PolarsWrapper.Col(key)), "lo:" + key));
-            exprs.Add(PolarsWrapper.Alias(PolarsWrapper.Max(PolarsWrapper.Col(key)), "hi:" + key));
+            // Over the key in the table's type, as the join takes it (a source key of another type is cast there).
+            using DataTypeHandle type = DeltaKernelScan.EngineType(snapshot.Schema.Field(key)!.Type);
+            ExprHandle Key() => PolarsWrapper.ExprCast(PolarsWrapper.Col(key), PolarsWrapper.DataTypeExprFromDataType(type), strict: true, wrapNumerical: false);
+            exprs.Add(PolarsWrapper.Alias(PolarsWrapper.Min(Key()), "lo:" + key));
+            exprs.Add(PolarsWrapper.Alias(PolarsWrapper.Max(Key()), "hi:" + key));
         }
         using JsonDocument row = DeltaKernelWrite.OneRow(sourceRows, [.. exprs]);
         List<Predicate> parts = [];

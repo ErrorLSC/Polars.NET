@@ -136,10 +136,10 @@ internal static class DeltaKernelWrite
             {
                 partitions = partitionBy ?? [];
                 MetadataAction metadata;
-                (metadata, schema) = NewTableMetadata(incoming, partitions, configuration);
+                ProtocolAction protocol;
+                (metadata, schema, protocol) = NewTableMetadata(incoming, partitions, configuration);
                 created = metadata;
                 List<StructField[]> clustered = Clustering.Resolve(schema, clusterBy ?? [], partitions, metadata.Configuration);
-                ProtocolAction protocol = ProtocolFor(schema, metadata.Configuration);
                 if (clustered.Count > 0) protocol = TableFeatures.WithFeatures(protocol, [Clustering.Feature]);
                 if (catalogFeatures is not null) protocol = TableFeatures.WithFeatures(protocol, catalogFeatures);
                 transaction = catalogFeatures is null
@@ -297,18 +297,23 @@ internal static class DeltaKernelWrite
 
     /// <summary>
     /// The lowest protocol for the schema and table properties: reader 1 / writer 2, writer 4 for the change data
-    /// feed, reader 3 / writer 7 with features listed once a type or property needs a table feature.
+    /// feed, reader 3 / writer 7 with features listed once a type or property needs a table feature. The protocol
+    /// properties (<c>delta.feature.*</c>, <c>delta.minReaderVersion</c>, <c>delta.minWriterVersion</c>) raise it, as
+    /// Spark's CREATE TABLE takes them, and are left out of <paramref name="kept"/>, the properties the table keeps.
     /// </summary>
-    internal static ProtocolAction ProtocolFor(StructType schema, IReadOnlyDictionary<string, string> configuration)
+    internal static ProtocolAction ProtocolFor(StructType schema, IReadOnlyDictionary<string, string> configuration, out Dictionary<string, string> kept) =>
+        AlterTable.WithProtocolProperties(TypesAndProperties(schema, configuration), configuration, out kept);
+
+    private static ProtocolAction TypesAndProperties(StructType schema, IReadOnlyDictionary<string, string> configuration)
     {
-        bool On(string key) => configuration.TryGetValue(key, out string? v) && string.Equals(v, "true", StringComparison.OrdinalIgnoreCase);
+        bool On(string key) => TableFeatures.IsTrue(configuration, key);
         bool ntz = AnyType(schema, t => t is PrimitiveType { Name: PrimitiveType.TimestampNtz });
         bool vectors = On(TableFeatures.EnableDeletionVectorsKey);
         bool changeFeed = On(ChangeFeed.EnableKey);
-        bool mapping = configuration.TryGetValue(TableFeatures.ColumnMappingModeKey, out string? mode) && mode is "name" or "id";
+        bool mapping = TableFeatures.ColumnMappingModeOf(configuration) != ColumnMappingMode.None;
         bool widening = On(SchemaEvolution.EnableTypeWideningKey);
         bool inCommitTimestamps = On(Kaminari.Seseragi.Lakehouse.Delta.Log.CommitTimeline.InCommitTimestampsKey);
-        bool v2Checkpoint = configuration.TryGetValue("delta.checkpointPolicy", out string? policy) && policy == "v2";
+        bool v2Checkpoint = configuration.TryGetValue(Checkpoints.PolicyKey, out string? policy) && policy == "v2";
         bool rowTracking = On(RowTracking.EnableKey);
         string[] compat = [.. IcebergCompat.RequiredFeatures(configuration)];
 
@@ -336,8 +341,9 @@ internal static class DeltaKernelWrite
     }
 
     /// <summary>
-    /// The metadata of a new table, and its schema as the table keeps it: partition columns checked, row tracking
-    /// columns named when it is on, ids and physical names given under column mapping.
+    /// The metadata of a new table, its schema as the table keeps it and its protocol (<see cref="ProtocolFor"/>):
+    /// partition columns checked, row tracking columns named when it is on, ids and physical names given under
+    /// column mapping.
     /// </summary>
     /// <param name="schema">The columns.</param>
     /// <param name="partitions">The partition columns.</param>
@@ -346,13 +352,14 @@ internal static class DeltaKernelWrite
     /// unchanged columns), and its constraints, carried in <paramref name="configuration"/>, are allowed; null for a
     /// new table, whose properties hold no constraint.</param>
     /// <param name="id">The table id; null for a new one.</param>
-    internal static (MetadataAction Metadata, StructType Schema) NewTableMetadata(
+    internal static (MetadataAction Metadata, StructType Schema, ProtocolAction Protocol) NewTableMetadata(
         StructType schema, string[] partitions, IReadOnlyDictionary<string, string>? configuration,
         MetadataAction? replaced = null, string? id = null)
     {
         if (replaced is null) RefuseConstraintProperties(configuration);
         // IcebergCompat brings what it needs and was not given (column mapping by name, row tracking for version 3).
         configuration = IcebergCompat.ForNewTable(configuration ?? new Dictionary<string, string>(), replaced?.Configuration);
+        ProtocolAction protocol = ProtocolFor(schema, configuration, out Dictionary<string, string> kept);
         foreach (string column in partitions)
         {
             StructField field = schema.Field(column) ?? throw new DeltaException($"The partition column '{column}' is not in the data.");
@@ -364,7 +371,7 @@ internal static class DeltaKernelWrite
             Id = id ?? Guid.NewGuid().ToString(),
             SchemaString = schema.ToJson(),
             PartitionColumns = partitions,
-            Configuration = WithRowTrackingNames(configuration ?? new Dictionary<string, string>()),
+            Configuration = WithRowTrackingNames(kept),
             CreatedTime = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
         };
         FilePrefixes.Validate(metadata.Configuration);
@@ -377,7 +384,7 @@ internal static class DeltaKernelWrite
                 : SchemaEvolution.Redefine(metadata, schema, partitions, replaced);
             schema = StructType.Parse(metadata.SchemaString);
         }
-        return (metadata, schema);
+        return (metadata, schema, protocol);
     }
 
     /// <summary>
@@ -1077,19 +1084,18 @@ internal static class DeltaKernelWrite
         switch (type)
         {
             case PrimitiveType { Name: PrimitiveType.Date }:
-                return DateOnly.FromDayNumber(DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber + v.GetInt32())
-                    .ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                return SparkDates.FormatDate(v.GetInt32());
             case PrimitiveType { Name: PrimitiveType.Timestamp } when !forStatistics:
                 // As Delta writes a partition instant since 3.3: UTC with its zone, all microseconds.
                 return SparkDates.FormatUtcPartition(v.GetInt64());
+            case PrimitiveType { Name: PrimitiveType.TimestampNtz } when !forStatistics:
+                return SparkDates.FormatNtzPartition(v.GetInt64());
             case PrimitiveType { Name: PrimitiveType.Timestamp or PrimitiveType.TimestampNtz } p:
             {
                 DateTime t = DateTime.UnixEpoch.AddTicks(v.GetInt64() * 10);
                 bool utc = p.Name == PrimitiveType.Timestamp;
-                // Statistics keep milliseconds (readers allow for the cut); partition values keep microseconds.
-                return forStatistics
-                    ? t.AddTicks(-(t.Ticks % TimeSpan.TicksPerMillisecond)).ToString(utc ? "yyyy-MM-dd'T'HH:mm:ss.fff'Z'" : "yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture)
-                    : t.ToString("yyyy-MM-dd HH:mm:ss.ffffff", CultureInfo.InvariantCulture);
+                // Statistics keep milliseconds (readers allow for the cut).
+                return t.AddTicks(-(t.Ticks % TimeSpan.TicksPerMillisecond)).ToString(utc ? "yyyy-MM-dd'T'HH:mm:ss.fff'Z'" : "yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture);
             }
             case PrimitiveType { Name: PrimitiveType.Boolean }:
                 return v.GetBoolean() ? "true" : "false";

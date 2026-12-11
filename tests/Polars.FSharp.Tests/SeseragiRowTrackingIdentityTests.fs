@@ -172,6 +172,7 @@ let ``GENERATED ALWAYS identity values are generated on append, overwrite and me
                     path, source.Lazy().CloneHandle(), [| "v" |],
                     ResizeArray [ new MergeClause(MergeClauseKind.NotMatchedInsert, (pl.lit true).CloneHandle()) ], false)
         Assert.Equal(1L, ins.InsertedRows)
+        Assert.False(ins.SchemaEvolved) // the identity's high water mark moved; the schema did not
         Assert.Equal<(string * Nullable<int64>) list>([ ("d", Nullable 25L); ("e", Nullable 30L) ], values path)
         Assert.Equal(Nullable 30L, mark path)
 

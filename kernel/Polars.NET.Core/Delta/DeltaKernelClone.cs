@@ -17,15 +17,15 @@ internal static class DeltaKernelClone
 
     /// <summary>Clones the source (at a version or a time, else its latest) into an empty location; returns 0.</summary>
     /// <param name="sourcePath">The source table: a local directory or a cloud URL.</param>
-    /// <param name="targetPath">Where the clone goes: nothing there yet; on the source's store (both local, or the same bucket).</param>
+    /// <param name="targetPath">Where the clone goes: nothing there yet; both local, or both in buckets of one provider.</param>
     /// <param name="version">The source version; null for the latest (or the one <paramref name="timestamp"/> picks).</param>
     /// <param name="timestamp">The source version current at this time; null for the latest.</param>
     /// <param name="properties">Table properties set on the clone, over the source's.</param>
     /// <param name="cloud">Cloud settings, for both tables.</param>
     /// <exception cref="DeltaTableNotFoundException">There is no source table.</exception>
     /// <exception cref="DeltaException">The source cannot be read or is catalog-managed, the target is not empty or lies
-    /// inside the source, one is local and the other in a bucket, or the clone cannot be committed.</exception>
-    /// <exception cref="Exceptions.PolarsException">The two are in buckets of different providers.</exception>
+    /// inside the source, one is local and the other in a bucket, the two are in buckets of different providers, or the
+    /// clone cannot be committed.</exception>
     public static long Clone(
         string sourcePath, string targetPath, long? version, DateTimeOffset? timestamp, IReadOnlyDictionary<string, string>? properties,
         CloudArgs? cloud = null) =>
@@ -41,8 +41,9 @@ internal static class DeltaKernelClone
         // A clone refers to the source's files: it reads them where they are, in its bucket or another of the provider.
         if (ManagedStores.IsUrl(sourceRoot) != ManagedStores.IsUrl(targetRoot))
             throw new DeltaException($"Cannot clone {sourcePath} into {targetPath}: a clone refers to the source's files, so both must be local, or both in buckets.");
-        if (ManagedStores.IsUrl(targetRoot))
-            ManagedStores.ForBucket(Store(targetRoot), (cloud ?? CloudArgs.Local).WithProviderFrom(sourceRoot));
+        if (CloudArgs.Local.WithProviderFrom(sourceRoot).Provider is var from && CloudArgs.Local.WithProviderFrom(targetRoot).Provider is var to && from != to)
+            throw new DeltaException($"Cannot clone {sourcePath} into {targetPath}: the source lies with {from} and the target with {to}; "
+                                     + "the clone reads the source's files with the target's settings, so both must lie with one provider.");
         if (sourceRoot == targetRoot || targetRoot.StartsWith(sourceRoot + "/", StringComparison.Ordinal))
             throw new DeltaException($"Cannot clone {sourcePath} into {targetPath}: the clone cannot be inside the source table.");
 
@@ -70,17 +71,16 @@ internal static class DeltaKernelClone
                     throw new DeltaException(AlterTable.ConstraintPropertyRefused(key));
                 configuration[key] = value;
             }
+            // The source's protocol, raised for what the properties turn on.
+            ProtocolAction needed = DeltaKernelWrite.ProtocolFor(snapshot.Schema, configuration, out Dictionary<string, string> kept);
+            ProtocolAction protocol = DeltaKernelCreate.AtLeast(snapshot.Protocol, needed);
             MetadataAction metadata = new()
             {
                 Id = Guid.NewGuid().ToString(), Name = snapshot.Metadata.Name, Description = snapshot.Metadata.Description,
                 FormatProvider = snapshot.Metadata.FormatProvider, FormatOptions = snapshot.Metadata.FormatOptions,
                 SchemaString = snapshot.Metadata.SchemaString, PartitionColumns = snapshot.Metadata.PartitionColumns,
-                Configuration = configuration, CreatedTime = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                Configuration = kept, CreatedTime = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             };
-            // The source's protocol, raised for what the properties turn on.
-            ProtocolAction needed = DeltaKernelWrite.ProtocolFor(snapshot.Schema, configuration);
-            ProtocolAction protocol = DeltaKernelCreate.AtLeast(snapshot.Protocol, needed);
-
             Transaction transaction = Transaction.Create(target, protocol, metadata, Operation)
                 .WithParameter("source", $"delta.`{sourceRoot}`")
                 .WithParameter("sourceVersion", snapshot.Version.ToString(System.Globalization.CultureInfo.InvariantCulture))
@@ -128,15 +128,6 @@ internal static class DeltaKernelClone
     /// <summary>A table location normalized: a URL without its trailing slash, a local directory made absolute.</summary>
     private static string Root(string path) =>
         ManagedStores.IsUrl(path) ? path.TrimEnd('/') : Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar);
-
-    /// <summary>The store a location is on: the scheme and authority of a URL; local paths all share one.</summary>
-    private static string Store(string root)
-    {
-        if (!ManagedStores.IsUrl(root)) return "";
-        int start = root.IndexOf("://", StringComparison.Ordinal) + 3;
-        int slash = root.IndexOf('/', start);
-        return slash < 0 ? root : root[..slash];
-    }
 }
 
 /// <summary>Converts a directory of Parquet files into a Delta table in place (see <see cref="ConvertToDelta"/>).</summary>

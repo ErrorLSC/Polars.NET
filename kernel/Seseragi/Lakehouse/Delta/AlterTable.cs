@@ -23,6 +23,7 @@ public static partial class AlterTable
     private const string ConstraintPrefix = Constraints.ConfigurationPrefix;
     private const string MinReaderVersionKey = "delta.minReaderVersion";
     private const string MinWriterVersionKey = "delta.minWriterVersion";
+    private const string IgnoreProtocolDefaultsKey = "delta.ignoreProtocolDefaults";
 
     /// <summary>The table properties Delta defines, by any case, to their canonical spelling.</summary>
     private static readonly FrozenDictionary<string, string> KnownKeys = ((string[])
@@ -96,6 +97,50 @@ public static partial class AlterTable
         Intervals.ValidateSet(recorded.GroupBy(p => p.Key).ToDictionary(g => g.Key, g => g.Last().Value));
         return await change.CommitAsync(fileSystem, recorded, now, async, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// A new table's protocol properties applied to <paramref name="protocol"/>, as Spark's CREATE TABLE takes them
+    /// (<c>Protocol.forNewTable</c>): <c>delta.feature.&lt;name&gt;=supported</c> lists the feature,
+    /// <c>delta.minReaderVersion</c> and <c>delta.minWriterVersion</c> raise the versions, and the result is the lowest
+    /// protocol that says so (<see cref="TableFeatures.Normalized"/>). None of them, nor
+    /// <c>delta.ignoreProtocolDefaults</c>, stays a table property: <paramref name="kept"/> holds the others.
+    /// Returns <paramref name="protocol"/> itself when there is none.
+    /// </summary>
+    /// <exception cref="DeltaException">A feature is unknown or not supported, or a value is not one its key takes.</exception>
+    public static ProtocolAction WithProtocolProperties(
+        ProtocolAction protocol, IReadOnlyDictionary<string, string> configuration, out Dictionary<string, string> kept)
+    {
+        ArgumentNullException.ThrowIfNull(protocol);
+        ArgumentNullException.ThrowIfNull(configuration);
+        kept = new Dictionary<string, string>(StringComparer.Ordinal);
+        List<string> features = [];
+        int? reader = null, writer = null;
+        bool any = false;
+        foreach (var (key, value) in configuration)
+        {
+            if (key.StartsWith(FeaturePrefix, StringComparison.OrdinalIgnoreCase)) features.Add(FeatureOf(key, value));
+            else if (key.Equals(MinReaderVersionKey, StringComparison.OrdinalIgnoreCase)) reader = Math.Max(reader ?? 0, Version(key, value, 1, TableFeatures.MaxReaderVersion));
+            else if (key.Equals(MinWriterVersionKey, StringComparison.OrdinalIgnoreCase)) writer = Math.Max(writer ?? 0, Version(key, value, 2, TableFeatures.MaxWriterVersion));
+            else if (!key.Equals(IgnoreProtocolDefaultsKey, StringComparison.OrdinalIgnoreCase))
+            {
+                kept[key] = value;
+                continue;
+            }
+            any = true;
+        }
+        return any ? TableFeatures.Normalized(TableFeatures.WithFeatures(TableFeatures.WithVersions(protocol, reader, writer), features)) : protocol;
+    }
+
+    /// <summary>The feature a <c>delta.feature.&lt;name&gt;</c> property adds; its value must be <c>supported</c>.</summary>
+    private static string FeatureOf(string key, string value) =>
+        value.Equals("supported", StringComparison.OrdinalIgnoreCase) || value.Equals("enabled", StringComparison.OrdinalIgnoreCase)
+            ? FeatureToAdd(key[FeaturePrefix.Length..])
+            : throw new DeltaException($"The property {key} takes 'supported', not '{value}'.");
+
+    private static int Version(string key, string value, int lowest, int highest) =>
+        int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int version) && version >= lowest && version <= highest
+            ? version
+            : throw new DeltaException($"The property {key} takes a version from {lowest} to {highest}, not '{value}'.");
 
     /// <summary>
     /// The feature a name given to add stands for. Refused: one this kernel does not know, and IcebergCompatV1, which it
@@ -249,10 +294,7 @@ public static partial class AlterTable
         {
             if (key.StartsWith(FeaturePrefix, StringComparison.OrdinalIgnoreCase))
             {
-                string name = key[FeaturePrefix.Length..];
-                if (!value.Equals("supported", StringComparison.OrdinalIgnoreCase) && !value.Equals("enabled", StringComparison.OrdinalIgnoreCase))
-                    throw new DeltaException($"The property {key} takes 'supported', not '{value}'.");
-                Features.Add(FeatureToAdd(name));
+                Features.Add(FeatureOf(key, value));
                 return key.ToLowerInvariant(); // as Spark records it
             }
             if (key.StartsWith(ConstraintPrefix, StringComparison.OrdinalIgnoreCase))
@@ -332,11 +374,6 @@ public static partial class AlterTable
 
             static string Name(ColumnMappingMode mode) => mode.ToString().ToLowerInvariant();
         }
-
-        private static int Version(string key, string value, int lowest, int highest) =>
-            int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int version) && version >= lowest && version <= highest
-                ? version
-                : throw new DeltaException($"The property {key} takes a version from {lowest} to {highest}, not '{value}'.");
 
         /// <summary>The protocol after the change: never lower than the table's.</summary>
         public ProtocolAction Protocol() =>

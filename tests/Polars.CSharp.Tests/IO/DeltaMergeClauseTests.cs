@@ -92,6 +92,21 @@ public class DeltaMergeClauseTests
         });
     }
 
+    private sealed record TextKey(string id, string s, string part);
+
+    [Fact]
+    public void A_source_key_of_another_type_is_matched_in_the_tables_type()
+    {
+        InTable(path =>
+        {
+            Table(path);
+            // Text keys for the table's long ids: the files are chosen by the keys' range in the table's type.
+            using DataFrame source = DataFrame.From<TextKey>([new("2", "B", "p"), new("9", "I", "q")]);
+            source.MergeDeltaOrdered(path, ["id"]).Execute();
+            Assert.Equal(["1:a:p", "2:B:p", "3:c:p", "4:d:q", "9:I:q"], Rows(path));
+        });
+    }
+
     [Fact]
     public void Whole_rows_pass_over_source_columns_the_table_lacks_unless_the_schema_may_evolve()
     {

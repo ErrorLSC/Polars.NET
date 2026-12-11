@@ -18,6 +18,9 @@ internal sealed class DeltaScanOrigin(long version, Func<ScalarExpr?, Action<int
     /// <summary>The scan again, without the files <paramref name="filter"/> rules out.</summary>
     public LazyFrameHandle Scan(ScalarExpr? filter, Action<int>? scannedFiles = null) => scan(filter, scannedFiles);
 
-    /// <summary>Whether the scan can be made again leaving files out, with the same rows: no row limit, no row numbers.</summary>
-    public static bool AllowsSkipping(ulong? nRows, string? rowIndexName) => nRows is null && rowIndexName is null;
+    /// <summary>
+    /// Whether the scan can be made again leaving files out, with the same rows: no row limit, no row numbers, no
+    /// column whose type the given schema changes.
+    /// </summary>
+    public static bool AllowsSkipping(ulong? nRows, string? rowIndexName, bool castsTypes) => nRows is null && rowIndexName is null && !castsTypes;
 }

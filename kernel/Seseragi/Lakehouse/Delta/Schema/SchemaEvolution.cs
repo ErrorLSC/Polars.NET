@@ -108,16 +108,17 @@ public static class SchemaEvolution
     /// <param name="changed">The metadata to commit, or null when the schema stays.</param>
     /// <param name="allowMissingColumns">Columns the data lacks are fine even when NOT NULL (a merge keeps the
     /// target's values for them).</param>
+    /// <param name="data">What the refusals call the incoming rows (<c>data</c>; a merge's <c>source</c>).</param>
     public static StructType Merge(
         MetadataAction metadata, ProtocolAction protocol, StructType incoming, bool evolve, out MetadataAction? changed,
-        bool allowMissingColumns = false)
+        bool allowMissingColumns = false, string data = "data")
     {
         StructType table = StructType.Parse(metadata.SchemaString);
         bool widening = WideningEnabled(metadata, protocol);
         ColumnMappingMode mapping = TableFeatures.ColumnMappingModeOf(metadata);
         int maxId = MaxColumnId(metadata, table);
 
-        var context = new MergeContext(evolve, widening, mapping, allowMissingColumns, maxId);
+        var context = new MergeContext(evolve, widening, mapping, allowMissingColumns, maxId, data);
         var merged = (StructType)MergeStruct(table, incoming, context, path: null);
         bool schemaChanged = context.Changed;
         maxId = context.MaxId;
@@ -128,8 +129,9 @@ public static class SchemaEvolution
     }
 
 
-    private sealed class MergeContext(bool evolve, bool widening, ColumnMappingMode mapping, bool allowMissing, int maxId)
+    private sealed class MergeContext(bool evolve, bool widening, ColumnMappingMode mapping, bool allowMissing, int maxId, string data)
     {
+        public string Data { get; } = data;
         public bool Evolve { get; } = evolve;
         public bool Widening { get; } = widening;
         public ColumnMappingMode Mapping { get; } = mapping;
@@ -153,7 +155,7 @@ public static class SchemaEvolution
             if (given is null)
             {
                 if (!field.Nullable && !context.AllowMissing)
-                    throw new DeltaException($"The data has no column '{name}', which the table declares NOT NULL.");
+                    throw new DeltaException($"The {context.Data} has no column '{name}', which the table declares NOT NULL.");
                 fields.Add(field); // filled with null
                 continue;
             }
@@ -165,7 +167,7 @@ public static class SchemaEvolution
         {
             string names = string.Join(", ", added.Select(f => path is null ? f.Name : $"{path}.{f.Name}"));
             if (!context.Evolve)
-                throw new DeltaException($"Schema mismatch: the data has columns the table does not: {names}. Allow schema evolution to add them.");
+                throw new DeltaException($"Schema mismatch: the {context.Data} has columns the table does not: {names}. Allow schema evolution to add them.");
             foreach (StructField field in added)
             {
                 var plain = new StructField { Name = field.Name, Type = Nullable(field.Type), Nullable = true };
@@ -196,7 +198,7 @@ public static class SchemaEvolution
             return WithTypeChange(field, field.Type, given, fieldPath: null).With(type: given);
         }
         throw new DeltaException(
-            $"The column '{name}' is {field.Type} in the table but {given} in the data" +
+            $"The column '{name}' is {field.Type} in the table but {given} in the {context.Data}" +
             (CanWiden(field.Type, given)
                 ? context.Evolve ? "; widening it needs type widening on the table (delta.enableTypeWidening)." : "; allow schema evolution to widen it."
                 : "."));
@@ -233,7 +235,7 @@ public static class SchemaEvolution
                 return ReferenceEquals(key, t.KeyType) && ReferenceEquals(value, t.ValueType) ? table : new MapType(key, value, t.ValueContainsNull);
             }
             case (StructType or ArrayType or MapType, _) or (_, StructType or ArrayType or MapType):
-                throw new DeltaException($"The column '{name}' is {table} in the table but {given} in the data.");
+                throw new DeltaException($"The column '{name}' is {table} in the table but {given} in the {context.Data}.");
             default:
                 return null;
         }
@@ -256,7 +258,7 @@ public static class SchemaEvolution
             return given;
         }
         throw new DeltaException(
-            $"'{name}' is {table} in the table but {given} in the data" +
+            $"'{name}' is {table} in the table but {given} in the {context.Data}" +
             (CanWiden(table, given)
                 ? context.Evolve ? "; widening it needs type widening on the table (delta.enableTypeWidening)." : "; allow schema evolution to widen it."
                 : "."));

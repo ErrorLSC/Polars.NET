@@ -74,7 +74,7 @@ public enum ObjectStoreBackend
 }
 
 /// <summary>
-/// A table on an object store (or a local path). S3 locations are served by the managed clients
+/// A table on an object store (or a local path). S3, Azure and GCS locations are served by the managed clients
 /// (<see cref="CloudStorage"/>) when they implement the given settings; anything else goes through the native store
 /// the engine itself uses, with the same credentials and retry settings. The native store has blocking calls only:
 /// through it, asynchronous calls complete on the calling thread too.

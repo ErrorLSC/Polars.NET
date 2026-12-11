@@ -23,7 +23,8 @@ internal static class DeltaKernelHistory
         string tablePath, long? version, DateTimeOffset? timestamp, bool ignoreMissingFiles, bool protocolDowngradeAllowed, CloudArgs? cloud,
         bool async, CancellationToken cancellationToken)
     {
-        if (version.HasValue == timestamp.HasValue) throw new ArgumentException("Give a version or a time to restore to, not both.");
+        if (version.HasValue && timestamp.HasValue) throw new ArgumentException("Give a version or a time to restore to, not both.");
+        if (!version.HasValue && !timestamp.HasValue) throw new ArgumentException("Give the version or the time to restore to.");
         DmlTable table = await DmlTable.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
         try
         {
