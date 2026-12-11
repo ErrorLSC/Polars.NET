@@ -175,6 +175,9 @@ public sealed class CsvWriter : IDisposable, IAsyncDisposable, IRowEncoder<CsvCe
         return new(batch, _rows.Schema, false, (data, field, pins) => CsvCell.For(data, field, pins, syntax));
     }
 
+    /// <summary>The writer of the rows (a dataset's files write through it).</summary>
+    internal RowWriter<CsvCell> Rows => _rows;
+
     /// <summary>
     /// Rows [<paramref name="start"/>, +<paramref name="count"/>) of the batch <paramref name="cells"/> read, encoded on
     /// this thread into the piece being filled (the caller's batch is free once this returns): the piece is written once

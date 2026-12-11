@@ -114,7 +114,7 @@ the stores files are written to (`IWritableFileStore`: local files here, cloud f
 or not at all (locally a hidden temporary file renamed into place; create-only commits atomic against other writers).
 `Datasets/` holds what datasets of every format share: their options and files (`DatasetOptions`, `DatasetFile`,
 `HivePartitioning`, `DatasetSchemaMode`), path expansion, stores, partitions and schemas united by name, files opened at
-the version first read (`DatasetFiles`), partition values (`Partitions`: Hive paths or given values as a typed table of
+the version first read and their columns assembled (`DatasetFiles`), partition values (`Partitions`: Hive paths or given values as a typed table of
 one row per file), the columns, filter split and batch conversion around each file's reader (`DatasetShape`), footers
 kept between reads (`KeptFooters`) and how far readers read ahead (`DatasetLimits`); for writing, the options and
 results (`DatasetWriteOptions`), the sink every format's dataset writer writes through (`DatasetSink`: rows split by
@@ -186,7 +186,7 @@ streaming. See [Excel/README.md](Excel/README.md), and its folders' READMEs.
 | `IO/Writing/BatchWriters.cs` | `IBatchWriter`, what the CSV, JSON and Arrow IPC writers share: their one-call writes (`WriteAll`: a failure gives the output up) and the sink their typed writers hand batches to. |
 | `IO/RandomAccessSource.cs`, `IO/NativeCopy.cs` | A seekable stream read at offsets by several readers (`RandomAccessSource`: a file handle, bytes in memory, or any stream under a gate) and a read-only stream over a range of a source (`RandomAccessStream`); a stream that cannot seek copied into native memory (`NativeCopy`). |
 | `Ipc/` | Arrow IPC: files and stream-format data read, streams read forward, writing, typed rows, datasets. See [Ipc/README.md](Ipc/README.md). |
-| `Datasets/` | What datasets of every format share (see "Datasets and stores" above): `DatasetOptions`, `DatasetFiles`, `Partitions`, `DatasetShape`, `KeptFooters`, `DatasetLimits`; for writing `DatasetWriter`, `DatasetRowWriter`, `DatasetWriting`, `DatasetSink`. |
+| `Datasets/` | What datasets of every format share (see "Datasets and stores" above): `DatasetOptions`, `DatasetFiles`, `Partitions`, `DatasetShape`, `KeptFooters`, `DatasetLimits`; typed rows read through `DatasetRowReader`; for writing `DatasetWriter`, `DatasetRowWriter`, `DatasetWriting`, `DatasetSink`, `TextFileFormat` (the CSV and JSON files of a dataset). |
 | `Parquet/` | Parquet: files and metadata read, reading, writing, typed rows, datasets, encryption. See [Parquet/README.md](Parquet/README.md). |
 | `TypedRows.cs` | Typed rows read (every format's `XReader<T>` and dataset reader of `T`): the `where` predicate translated by Samidare and pushed into the read, the rest evaluated on the rows by the client policy; batches turned into rows in parallel (`OrderedParallel`), `ReadList` copying the batches' rows once into an exact-size list. |
 | `BatchOwnership.cs` | Who owns the batches given to a writer (Parquet's and Arrow IPC's): the caller, or the writer, which then encodes several side by side and disposes them. |

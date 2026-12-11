@@ -379,6 +379,9 @@ public sealed class JsonWriter : IDisposable, IAsyncDisposable, IRowEncoder<Json
     /// </summary>
     public void Abort() => _rows.Abort();
 
+    /// <summary>The writer of the rows (a dataset's files write through it).</summary>
+    internal RowWriter<JsonCell> Rows => _rows;
+
     /// <summary>
     /// Rows [<paramref name="start"/>, +<paramref name="count"/>) of the batch <paramref name="cells"/> read, encoded on
     /// this thread into the piece being filled (the caller's batch is free once this returns): the piece is written once
