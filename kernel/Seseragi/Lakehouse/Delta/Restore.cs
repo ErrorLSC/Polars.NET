@@ -54,8 +54,8 @@ public static class Restore
         long clock = (now ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds();
 
         // Files to bring back must still exist: a vacuum may have deleted them.
-        var missing = new List<string>();
-        var restored = new List<AddAction>();
+        List<string> missing = [];
+        List<AddAction> restored = [];
         foreach (AddAction file in target.Files.Where(f => !currentKeys.Contains(Key(f))))
         {
             string? gone = !await fileSystem.ExistsAsync(file.DecodedPath, async, cancellationToken).ConfigureAwait(false) ? file.DecodedPath

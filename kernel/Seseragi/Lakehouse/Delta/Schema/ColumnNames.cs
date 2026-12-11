@@ -12,7 +12,7 @@ public static class ColumnNames
     public static IReadOnlyList<string> Split(string name)
     {
         ArgumentNullException.ThrowIfNull(name);
-        var parts = new List<string>();
+        List<string> parts = [];
         var current = new StringBuilder();
         bool quoted = false;
         for (int i = 0; i < name.Length; i++)

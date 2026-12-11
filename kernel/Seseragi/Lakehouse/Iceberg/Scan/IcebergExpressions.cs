@@ -77,7 +77,7 @@ internal static class IcebergExpressions
                 return null;
             case ScalarExpr.InList list when !list.nullsEqual && list.source is InListSource.Literals literals && Column(list.expr, schema) is { } column:
             {
-                var values = new List<Value>();
+                List<Value> values = [];
                 foreach (LiteralValue literal in literals.Item)
                 {
                     if (Literal(literal, column.Type, ordered: false) is not { } value) return null;

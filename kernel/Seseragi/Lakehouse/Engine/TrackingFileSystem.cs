@@ -78,7 +78,7 @@ public sealed class TrackingFileSystem(IWritableFileSystem inner) : IWritableFil
     public async ValueTask<IReadOnlyList<string>> RollbackAsync(bool async, CancellationToken cancellationToken)
     {
         if (_committed || _commitOutcomeUnknown) return [];
-        var deleted = new List<string>();
+        List<string> deleted = [];
         foreach (string path in _created)
         {
             try

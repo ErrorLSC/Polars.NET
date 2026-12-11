@@ -245,14 +245,14 @@ internal static class DeltaKernelMerge
         }).ToArray();
         if (usable.Length == 0 || PolarsWrapper.DataFrameHeight(sourceRows) == 0) return null;
 
-        var exprs = new List<ExprHandle>();
+        List<ExprHandle> exprs = [];
         foreach (string key in usable)
         {
             exprs.Add(PolarsWrapper.Alias(PolarsWrapper.Min(PolarsWrapper.Col(key)), "lo:" + key));
             exprs.Add(PolarsWrapper.Alias(PolarsWrapper.Max(PolarsWrapper.Col(key)), "hi:" + key));
         }
         using JsonDocument row = DeltaKernelWrite.OneRow(sourceRows, [.. exprs]);
-        var parts = new List<Predicate>();
+        List<Predicate> parts = [];
         foreach (string key in usable)
         {
             JsonElement lo = row.RootElement.GetProperty("lo:" + key), hi = row.RootElement.GetProperty("hi:" + key);
@@ -292,7 +292,7 @@ internal static class DeltaKernelMerge
         LazyFrameHandle target = DmlTable.Concat(frames) ?? EmptyTarget(tableSchema, table.RowIdColumns);
         target = PolarsWrapper.LazyWithColumns(target, [PolarsWrapper.Alias(PolarsWrapper.Lit(true), InTarget)]);
 
-        var columns = new List<ExprHandle>();
+        List<ExprHandle> columns = [];
         foreach (StructField field in sourceSchema.Fields)
         {
             // A source column written takes the type it is written as (a value that does not fit fails); others are only read.
@@ -517,9 +517,9 @@ internal static class DeltaKernelMerge
         long matchedDeleted = touchedRows - matchedUpdated - bySourceUpdated - bySourceDeleted;
         long updated = matchedUpdated + bySourceUpdated;
 
-        var written = new List<LazyFrameHandle>();
-        var changes = new List<LazyFrameHandle>();
-        var marked = new List<(AddAction File, RoaringBitmap64 Rows)>();
+        List<LazyFrameHandle> written = [];
+        List<LazyFrameHandle> changes = [];
+        List<(AddAction File, RoaringBitmap64 Rows)> marked = [];
         try
         {
             // Updated and inserted rows: the values their clause gives (an update's assignments or the source row over
@@ -645,7 +645,7 @@ internal static class DeltaKernelMerge
     /// </summary>
     private static List<IdentityColumn> IdentityToGenerate(StructType tableSchema, StructType sourceSchema, IReadOnlyList<MergeClause> clauses)
     {
-        var generate = new List<IdentityColumn>();
+        List<IdentityColumn> generate = [];
         foreach (IdentityColumn column in IdentityColumns.Of(tableSchema))
         {
             bool generated = false;

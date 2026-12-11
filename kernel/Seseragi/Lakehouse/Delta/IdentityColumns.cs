@@ -53,7 +53,7 @@ public static class IdentityColumns
     public static IReadOnlyList<IdentityColumn> Of(StructType schema)
     {
         ArgumentNullException.ThrowIfNull(schema);
-        var result = new List<IdentityColumn>();
+        List<IdentityColumn> result = [];
         foreach (StructField field in schema.Fields)
         {
             if (!field.Metadata.Keys.Any(k => k.StartsWith("delta.identity.", StringComparison.Ordinal))) continue;

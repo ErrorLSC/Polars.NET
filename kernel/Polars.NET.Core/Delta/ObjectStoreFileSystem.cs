@@ -167,7 +167,7 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
     private static List<FileEntry> Parse(byte[] bytes, string directory)
     {
         string prefix = directory.Length == 0 ? "" : directory.TrimEnd('/') + "/";
-        var entries = new List<FileEntry>();
+        List<FileEntry> entries = [];
         foreach (string line in Encoding.UTF8.GetString(bytes).Split('\n', StringSplitOptions.RemoveEmptyEntries))
         {
             string[] parts = line.Split('\t');

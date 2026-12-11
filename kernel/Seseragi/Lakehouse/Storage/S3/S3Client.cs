@@ -410,7 +410,7 @@ internal sealed class S3Client : ObjectStoreClient
     /// <summary>The objects of a ListObjectsV2 page and the token of the next page, if any.</summary>
     internal static (List<ObjectInfo> Objects, string? NextToken) ParseListing(Stream xml)
     {
-        var objects = new List<ObjectInfo>();
+        List<ObjectInfo> objects = [];
         bool truncated = false;
         string? next = null;
         using var reader = XmlReader.Create(xml, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, IgnoreWhitespace = true });

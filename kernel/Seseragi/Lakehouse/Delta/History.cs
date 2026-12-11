@@ -25,7 +25,7 @@ public static class History
         ArgumentNullException.ThrowIfNull(fileSystem);
         if (limit < 0) throw new ArgumentOutOfRangeException(nameof(limit), "The limit cannot be negative.");
         CommitTimeline timeline = await CommitTimeline.LoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false);
-        var entries = new List<HistoryEntry>();
+        List<HistoryEntry> entries = [];
         for (long version = timeline.LatestVersion; version >= timeline.EarliestVersion; version--)
         {
             if (limit > 0 && entries.Count == limit) break;

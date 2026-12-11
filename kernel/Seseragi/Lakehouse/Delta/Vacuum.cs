@@ -72,7 +72,7 @@ public static class Vacuum
                 Reference(referenced, Uri.UnescapeDataString(removed.Path), removed.DeletionVector);
         }
 
-        var victims = new List<(string Path, long Size)>();
+        List<(string Path, long Size)> victims = [];
         if (mode == VacuumMode.Full)
         {
             foreach (FileEntry entry in await fileSystem.ListAllAsync("", async, cancellationToken).ConfigureAwait(false))

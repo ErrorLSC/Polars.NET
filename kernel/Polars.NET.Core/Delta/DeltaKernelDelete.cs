@@ -123,9 +123,9 @@ internal static class DeltaKernelDelete
     {
         Snapshot snapshot = table.Snapshot;
         bool useVectors = table.DeletionVectorsEnabled;
-        var marked = new List<(AddAction File, RoaringBitmap64 Rows)>();
-        var keptFrames = new List<LazyFrameHandle>();    // live rows of rewritten files
-        var deletedFrames = new List<LazyFrameHandle>();
+        List<(AddAction File, RoaringBitmap64 Rows)> marked = [];
+        List<LazyFrameHandle> keptFrames = [];    // live rows of rewritten files
+        List<LazyFrameHandle> deletedFrames = [];
         try
         {
             foreach (var (index, rows) in hits.OrderBy(h => h.Key))

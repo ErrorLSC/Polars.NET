@@ -819,7 +819,7 @@ public static class FileStatistics
     /// <summary>The leaves under the columns (struct fields at any depth, arrays and maps as leaves), in schema order, where <paramref name="keep"/> holds.</summary>
     private static List<StructField[]> Leaves(IReadOnlyList<StructField> fields, Func<string, bool> keep)
     {
-        var result = new List<StructField[]>();
+        List<StructField[]> result = [];
         void Walk(StructField field, List<StructField> path)
         {
             path.Add(field);
@@ -868,7 +868,7 @@ public static class FileStatistics
         if (configuration is not null && configuration.TryGetValue(StatsColumnsKey, out string? named))
         {
             // Set, even empty (Spark: an empty list collects no column statistics, only the row count).
-            var names = new List<string>();
+            List<string> names = [];
             foreach (IReadOnlyList<string> parts in StatsColumns(named)) names.Add(string.Join('.', parts));
             leaves = Leaves(dataFields, path => names.Any(n =>
                 path.Equals(n, StringComparison.OrdinalIgnoreCase) || path.StartsWith(n + ".", StringComparison.OrdinalIgnoreCase)));
@@ -892,7 +892,7 @@ public static class FileStatistics
     public static List<IReadOnlyList<string>> StatsColumns(string property)
     {
         ArgumentNullException.ThrowIfNull(property);
-        var entries = new List<IReadOnlyList<string>>();
+        List<IReadOnlyList<string>> entries = [];
         foreach (string entry in property.Split(','))
         {
             if (entry.Trim().Length > 0) entries.Add(ColumnNames.Split(entry.Trim()));

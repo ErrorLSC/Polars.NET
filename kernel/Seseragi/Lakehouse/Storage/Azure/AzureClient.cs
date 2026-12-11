@@ -356,7 +356,7 @@ internal sealed class AzureClient : ObjectStoreClient
     /// <summary>The files of a List Blobs page (directories left out) and the marker of the next page, if any.</summary>
     internal static (List<ObjectInfo> Blobs, string? NextMarker) ParseListing(Stream xml)
     {
-        var blobs = new List<ObjectInfo>();
+        List<ObjectInfo> blobs = [];
         string? next = null;
         using var reader = XmlReader.Create(xml, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, IgnoreWhitespace = true });
         reader.MoveToContent();

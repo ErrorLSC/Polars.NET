@@ -563,7 +563,7 @@ public readonly partial struct PolarsWrapper
             properties = new Dictionary<string, string>(StringComparer.Ordinal);
             for (int i = 0; i < propertyKeys.Length; i++) properties[propertyKeys[i]] = propertyValues[i];
         }
-        var identity = new List<Delta.KernelIdentityColumn>();
+        List<Delta.KernelIdentityColumn> identity = [];
         for (int i = 0; i < (identityColumns?.Length ?? 0); i++)
         {
             identity.Add(new Delta.KernelIdentityColumn(

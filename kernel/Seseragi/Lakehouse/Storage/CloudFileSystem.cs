@@ -107,7 +107,7 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
     {
         string prefix = DirectoryPrefix(Key(directory));
         string entryPrefix = EntryPrefix(directory);
-        var entries = new List<FileEntry>();
+        List<FileEntry> entries = [];
         foreach (ObjectInfo info in await _client.ListAsync(prefix, delimited: false, startAfter: null, async, cancellationToken).ConfigureAwait(false))
         {
             if (!info.Key.StartsWith(prefix, StringComparison.Ordinal) || info.Key.EndsWith('/')) continue;

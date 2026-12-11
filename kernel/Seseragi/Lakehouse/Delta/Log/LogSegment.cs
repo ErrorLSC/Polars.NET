@@ -83,7 +83,7 @@ internal sealed class LogSegment
     /// <inheritdoc cref="ListLog"/>
     internal static async ValueTask<List<LogFile>> ListLogAsync(IFileSystem fileSystem, string? startFrom, bool async, CancellationToken cancellationToken)
     {
-        var files = new List<LogFile>();
+        List<LogFile> files = [];
         foreach (FileEntry entry in await fileSystem.ListAsync(LogFile.LogDirectory, startFrom, async, cancellationToken).ConfigureAwait(false))
         {
             if (LogFile.TryParse(entry, out LogFile file)) files.Add(file);
@@ -134,7 +134,7 @@ internal sealed class LogSegment
         }
 
         // Complete checkpoints, newest first.
-        var complete = new List<(long Version, List<LogFile> Files)>();
+        List<(long Version, List<LogFile> Files)> complete = [];
         if (useCheckpoints)
         {
             foreach (var (v, candidates) in checkpoints.Reverse())
@@ -169,7 +169,7 @@ internal sealed class LogSegment
         }
         if (requireCheckpoint && checkpointVersion < 0) return null;
 
-        var needed = new List<LogFile>();
+        List<LogFile> needed = [];
         for (long v = checkpointVersion + 1; v <= target; v++)
         {
             if (!commits.TryGetValue(v, out LogFile commit))

@@ -45,7 +45,7 @@ public static class Clustering
         try
         {
             using JsonDocument doc = JsonDocument.Parse(domain.Configuration);
-            var columns = new List<string[]>();
+            List<string[]> columns = [];
             foreach (JsonElement path in doc.RootElement.GetProperty("clusteringColumns").EnumerateArray())
                 columns.Add([.. path.EnumerateArray().Select(p => p.GetString() ?? throw new FormatException())]);
             return columns;
@@ -121,7 +121,7 @@ public static class Clustering
         if (names.Count > MaxColumns)
             throw new DeltaException($"CLUSTER BY supports up to {MaxColumns} clustering columns, but {names.Count} are given.");
 
-        var result = new List<StructField[]>();
+        List<StructField[]> result = [];
         foreach (string name in names)
         {
             IReadOnlyList<string> parts = ColumnNames.Split(name);

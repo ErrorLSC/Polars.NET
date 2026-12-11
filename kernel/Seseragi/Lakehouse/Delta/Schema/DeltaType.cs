@@ -265,7 +265,7 @@ public sealed class StructType : DeltaType
         {
             case "struct":
             {
-                var fields = new List<StructField>();
+                List<StructField> fields = [];
                 foreach (JsonElement f in Prop(e, "fields").EnumerateArray())
                 {
                     fields.Add(new StructField

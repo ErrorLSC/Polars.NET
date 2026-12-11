@@ -150,7 +150,7 @@ public static class LogCleanup
     /// </summary>
     private static async ValueTask<List<string>> CleanSidecarsAsync(IWritableFileSystem fileSystem, IEnumerable<LogFile> remaining, DateTimeOffset cutoff, bool async, CancellationToken cancellationToken)
     {
-        var deleted = new List<string>();
+        List<string> deleted = [];
         var referenced = new HashSet<string>(StringComparer.Ordinal);
         foreach (LogFile checkpoint in remaining)
         {

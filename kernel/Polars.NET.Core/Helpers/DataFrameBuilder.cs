@@ -235,7 +235,7 @@ public static class DataFrameBuilder
     {
         ArgumentNullException.ThrowIfNull(columns);
 
-        var handles = new List<SeriesHandle>();
+        List<SeriesHandle> handles = [];
         foreach (var (name, data) in columns)
         {
             var handle = SeriesFactory.Create(name, data);

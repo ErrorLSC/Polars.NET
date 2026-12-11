@@ -222,7 +222,7 @@ public static class DeltaKernelScan
         string[] widened = WidenedColumns(snapshot);
         string? variants = VariantTable(snapshot, tableRoot);
 
-        var frames = new List<LazyFrameHandle>();
+        List<LazyFrameHandle> frames = [];
         try
         {
             foreach (ChangeFile change in changes)
@@ -404,7 +404,7 @@ public static class DeltaKernelScan
         // Files that share their partition values (and, after a date column was widened, their physical type for
         // it) are scanned together; a file with a deletion vector on its own.
         var groups = new Dictionary<string, (List<AddAction> Files, IReadOnlyDictionary<string, DeltaType> AsDate)>(StringComparer.Ordinal);
-        var withVectors = new List<AddAction>();
+        List<AddAction> withVectors = [];
         (string RowId, string CommitVersion)? tracking = options is { WantsRowTracking: true } ? RowTrackingColumns(snapshot) : null;
         foreach (AddAction file in files)
         {
@@ -421,7 +421,7 @@ public static class DeltaKernelScan
             group.Files.Add(file);
         }
 
-        var frames = new List<LazyFrameHandle>();
+        List<LazyFrameHandle> frames = [];
         try
         {
             // A table with variant columns is read by the managed reader: its files as one dataset, partition values
@@ -448,7 +448,7 @@ public static class DeltaKernelScan
                 using SchemaHandle logical = LogicalSchema(schema);
                 using DataFrameHandle empty = PolarsWrapper.DataFrameFromSchema(logical, 0);
                 LazyFrameHandle none = PolarsWrapper.DataFrameToLazy(empty);
-                var extra = new List<ExprHandle>();
+                List<ExprHandle> extra = [];
                 if (pathColumn is not null)
                 {
                     using DataTypeHandle text = PolarsWrapper.NewPrimitiveType((int)PlDataType.String);
@@ -562,7 +562,7 @@ public static class DeltaKernelScan
     /// <summary>The field's type widening history (<c>delta.typeChanges</c>).</summary>
     private static List<(string From, string To, string? FieldPath)> TypeChanges(StructField field)
     {
-        var result = new List<(string, string, string?)>();
+        List<(string, string, string?)> result = [];
         if (!field.Metadata.TryGetValue("delta.typeChanges", out string? json)) return result;
         using var doc = System.Text.Json.JsonDocument.Parse(json);
         if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Array) return result;
@@ -968,7 +968,7 @@ public static class DeltaKernelScan
     {
         Dictionary<string, string?>? partitionValues =
             partitionColumns.Count > 0 ? snapshot.LogicalPartitionValues(loggedPartitionValues ?? EmptyValues) : null;
-        var exprs = new List<ExprHandle>();
+        List<ExprHandle> exprs = [];
         try
         {
             foreach (StructField field in snapshot.Schema.Fields)

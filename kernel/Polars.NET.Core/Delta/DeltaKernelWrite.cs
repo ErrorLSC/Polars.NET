@@ -329,7 +329,7 @@ internal static class DeltaKernelWrite
 
         // A feature no legacy version implies: table features, listed from 1/2 up as an ALTER would list them
         // (writer-only features keep reader 1, column mapping alone reader 2).
-        var features = new List<string>();
+        List<string> features = [];
         if (changeFeed) features.Add(TableFeatures.ChangeDataFeed);
         if (ntz) features.Add(TableFeatures.TimestampNtz);
         if (vectors) features.Add(TableFeatures.DeletionVectors);
@@ -430,7 +430,7 @@ internal static class DeltaKernelWrite
     /// <summary>The Delta schema of a lazy frame's columns, from its plan (nothing is computed).</summary>
     internal static StructType SchemaOf(LazyFrameHandle lf)
     {
-        var fields = new List<StructField>();
+        List<StructField> fields = [];
         foreach (var (name, type) in PolarsSchemaExtractor.GetFields(lf))
         {
             using (type)
@@ -476,7 +476,7 @@ internal static class DeltaKernelWrite
             }
             case PlDataType.Struct:
             {
-                var fields = new List<StructField>();
+                List<StructField> fields = [];
                 ulong count = PolarsWrapper.GetStructLen(type);
                 for (ulong i = 0; i < count; i++)
                 {
@@ -498,7 +498,7 @@ internal static class DeltaKernelWrite
     /// </summary>
     internal static void EnsureNotNull(DataFrameHandle df, StructType schema)
     {
-        var checks = new List<(string Path, Func<ExprHandle> Violation)>();
+        List<(string Path, Func<ExprHandle> Violation)> checks = [];
         foreach (StructField field in schema.Fields)
             Collect(field, [field.Name], parentsPresent: null);
         if (checks.Count == 0 || PolarsWrapper.DataFrameHeight(df) == 0) return;
@@ -732,18 +732,18 @@ internal static class DeltaKernelWrite
         [
             .. partitions.Select((p, i) => icebergFiles ? PolarsWrapper.Alias(PolarsWrapper.Col(p), keyColumns[i]) : PolarsWrapper.Col(p)),
             // A bucket column is a sink key like the partition columns: it splits files and is left out of them.
-            .. bucketColumn is null ? Array.Empty<ExprHandle>() : [PolarsWrapper.Col(bucketColumn)],
+            .. bucketColumn is null ? (ExprHandle[])[] : [PolarsWrapper.Col(bucketColumn)],
             .. dataFields.Select(f => PolarsWrapper.Alias(DeltaKernelScan.Renamed(PolarsWrapper.Col(f.Name), f.Type, toPhysical: true), f.PhysicalName)),
             .. partitionFields.Select(f => PolarsWrapper.Alias(DeltaKernelScan.Renamed(PolarsWrapper.Col(f.Name), f.Type, toPhysical: true), f.PhysicalName)),
             .. materialized is var (rowId, commitVersion)
                 ? [PolarsWrapper.Alias(PolarsWrapper.Col(DeltaKernelScan.RowIdColumn), rowId),
                    PolarsWrapper.Alias(PolarsWrapper.Col(DeltaKernelScan.RowCommitVersionColumn), commitVersion)]
-                : Array.Empty<ExprHandle>(),
-            .. changeData ? [PolarsWrapper.Col(DeltaKernelScan.ChangeTypeColumn)] : Array.Empty<ExprHandle>(),
+                : (ExprHandle[])[],
+            .. changeData ? [PolarsWrapper.Col(DeltaKernelScan.ChangeTypeColumn)] : (ExprHandle[])[],
         ];
         using LazyFrameHandle shaped = PolarsWrapper.LazySelect(rows, columns); // consumed by the sink
 
-        var written = new List<(string Relative, Dictionary<string, string?> Values)>();
+        List<(string Relative, Dictionary<string, string?> Values)> written = [];
         string suffix = CodecSuffix(options.Compression);
         string[] notNullPartitions = [.. partitions.Where(p => !schema.Field(p)!.Nullable)];
         string[] sinkKeys = bucketColumn is null ? keyColumns : [.. keyColumns, bucketColumn];
@@ -1008,9 +1008,9 @@ internal static class DeltaKernelWrite
     /// <summary>The <c>stats</c> JSON of a data file: row count, and per column minimum, maximum and null count.</summary>
     internal static string Statistics(DataFrameHandle group, StructField[] fields)
     {
-        var exprs = new List<ExprHandle>();
-        var withBounds = new List<StructField>();
-        var leaves = new List<StructField>();
+        List<ExprHandle> exprs = [];
+        List<StructField> withBounds = [];
+        List<StructField> leaves = [];
         foreach (StructField field in fields)
         {
             if (field.Type is StructType or ArrayType or MapType) continue; // statistics of top-level leaves only

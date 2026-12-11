@@ -112,7 +112,7 @@ public static class SchemaEvolution
     /// </summary>
     private static DeltaType MergeStruct(StructType table, StructType incoming, MergeContext context, string? path, bool topLevel)
     {
-        var fields = new List<StructField>();
+        List<StructField> fields = [];
         foreach (StructField field in table.Fields)
         {
             string name = path is null ? field.Name : $"{path}.{field.Name}";
@@ -148,7 +148,7 @@ public static class SchemaEvolution
         _ = topLevel;
         // Widenings inside the field's arrays and maps (not inside its structs, whose fields keep their own
         // history) are recorded on the field, with the path to the element, key or value (as Spark records them).
-        var contained = new List<(string Path, DeltaType From, DeltaType To)>();
+        List<(string Path, DeltaType From, DeltaType To)> contained = [];
         DeltaType? nested = MergeNested(field.Type, given, context, name, contained, relative: null);
         if (nested is not null)
         {

@@ -50,7 +50,7 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
         if (!dir.Exists) return [];
 
         string prefix = directory.Length == 0 ? "" : directory.TrimEnd('/') + "/";
-        var result = new List<FileEntry>();
+        List<FileEntry> result = [];
         foreach (FileInfo file in dir.EnumerateFiles())
         {
             if (startFrom is not null && string.CompareOrdinal(file.Name, startFrom) < 0) continue;
@@ -192,7 +192,7 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     {
         var dir = new DirectoryInfo(Resolve(directory));
         if (!dir.Exists) return [];
-        var result = new List<FileEntry>();
+        List<FileEntry> result = [];
         foreach (FileInfo file in dir.EnumerateFiles("*", SearchOption.AllDirectories))
         {
             try
@@ -214,7 +214,7 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     {
         var dir = new DirectoryInfo(Resolve(directory));
         if (!dir.Exists) return [];
-        var result = new List<string>();
+        List<string> result = [];
         foreach (DirectoryInfo sub in dir.EnumerateDirectories("*", SearchOption.AllDirectories))
             result.Add(Path.GetRelativePath(Root, sub.FullName).Replace(Path.DirectorySeparatorChar, '/'));
         result.Sort(StringComparer.Ordinal);

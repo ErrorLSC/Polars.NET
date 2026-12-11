@@ -139,7 +139,7 @@ public static class RowTracking
     public static (List<DeltaAction> Actions, bool Assigned) AssignFresh(IEnumerable<DeltaAction> actions, ref long? highWaterMark, long version)
     {
         ArgumentNullException.ThrowIfNull(actions);
-        var result = new List<DeltaAction>();
+        List<DeltaAction> result = [];
         bool assigned = false;
         foreach (DeltaAction action in actions)
         {

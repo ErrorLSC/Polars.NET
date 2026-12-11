@@ -451,7 +451,7 @@ internal sealed class GcsClient : ObjectStoreClient
     {
         using var document = JsonDocument.Parse(json);
         JsonElement root = document.RootElement;
-        var objects = new List<ObjectInfo>();
+        List<ObjectInfo> objects = [];
         if (root.TryGetProperty("items", out JsonElement items) && items.ValueKind == JsonValueKind.Array)
             foreach (JsonElement item in items.EnumerateArray()) objects.Add(ReadObject(item));
         string? next = root.TryGetProperty("nextPageToken", out JsonElement token) && token.ValueKind == JsonValueKind.String

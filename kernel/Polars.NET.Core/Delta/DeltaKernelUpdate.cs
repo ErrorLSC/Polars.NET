@@ -143,10 +143,10 @@ internal static class DeltaKernelUpdate
     {
         Snapshot snapshot = table.Snapshot;
         bool useVectors = table.DeletionVectorsEnabled;
-        var marked = new List<(AddAction File, RoaringBitmap64 Rows)>();
-        var written = new List<LazyFrameHandle>();   // rows of new data files
-        var preimages = new List<LazyFrameHandle>();
-        var postimages = new List<LazyFrameHandle>();
+        List<(AddAction File, RoaringBitmap64 Rows)> marked = [];
+        List<LazyFrameHandle> written = [];   // rows of new data files
+        List<LazyFrameHandle> preimages = [];
+        List<LazyFrameHandle> postimages = [];
         try
         {
             foreach (var (index, rows) in hits.OrderBy(h => h.Key))

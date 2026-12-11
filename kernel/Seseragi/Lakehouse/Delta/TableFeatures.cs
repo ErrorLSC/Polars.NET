@@ -149,7 +149,7 @@ public static class TableFeatures
     {
         ArgumentNullException.ThrowIfNull(protocol);
         if (protocol.MinWriterVersion >= 7) return protocol.WriterFeatures ?? [];
-        var implied = new List<string>();
+        List<string> implied = [];
         if (protocol.MinWriterVersion >= 2) implied.AddRange([AppendOnly, Invariants]);
         if (protocol.MinWriterVersion >= 3) implied.Add(CheckConstraints);
         if (protocol.MinWriterVersion >= 4) implied.AddRange([ChangeDataFeed, GeneratedColumns]);
@@ -229,11 +229,11 @@ public static class TableFeatures
         ArgumentNullException.ThrowIfNull(features);
         var writerNow = WriterFeaturesOf(current).ToList();
         var readerNow = ReaderFeaturesOf(current).ToList();
-        var newWriter = new List<string>();
-        var newReader = new List<string>();
+        List<string> newWriter = [];
+        List<string> newReader = [];
         // Features that need another one bring it in first (row tracking keeps its high water mark in a domain,
         // clustering its columns).
-        IEnumerable<string> withDependencies = features.SelectMany(f => f is RowTracking.Feature or Clustering.Feature ? new[] { DomainMetadata, f } : [f]);
+        IEnumerable<string> withDependencies = features.SelectMany(f => f is RowTracking.Feature or Clustering.Feature ? (string[])[DomainMetadata, f] : [f]);
         foreach (string feature in withDependencies.Distinct(StringComparer.Ordinal))
         {
             if (!writerNow.Contains(feature, StringComparer.Ordinal)) newWriter.Add(feature);
