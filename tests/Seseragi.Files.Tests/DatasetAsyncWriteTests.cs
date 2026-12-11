@@ -108,6 +108,37 @@ public sealed class DatasetAsyncWriteTests : IDisposable
         Assert.True(!store.Calls.Any(c => c.OnPool), string.Join(", ", store.Calls.Select(c => $"{c.Name}{(c.OnPool ? " on the pool" : "")}")));
     }
 
+    [Fact]
+    public void A_blocking_write_reaches_its_store_off_the_pool()
+    {
+        // Blocking over a store whose work completes on a thread of its own: the caller waits for that thread alone
+        // (a hop to the pool would show as a store call from it, and hang on a starved pool).
+        using var store = new OffPoolStore(new LocalFileStore());
+        string path = Path.Combine(_root, "b");
+        Exception? failure = null;
+        var caller = new Thread(() =>
+        {
+            try
+            {
+                using ParquetDatasetWriter writer = ParquetDatasetWriter.Create(path, TheSchema,
+                    Options(new ParquetDatasetWriteOptions { ExistingData = ExistingData.ReplacePartitions }, store));
+                using (RecordBatch batch = Batch(0, 4000)) writer.Write(batch);
+                writer.Complete();
+            }
+            catch (Exception e)
+            {
+                failure = e;
+            }
+        });
+        caller.Start();
+        store.Start();
+        Assert.True(caller.Join(TimeSpan.FromMinutes(1)), "the write did not end");
+        if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+        Assert.Contains(store.Calls, c => c.Name == "ListAsync");
+        Assert.Contains(store.Calls, c => c.Name == "OpenWrite");
+        Assert.True(!store.Calls.Any(c => c.OnPool), string.Join(", ", store.Calls.Select(c => $"{c.Name}{(c.OnPool ? " on the pool" : "")}")));
+    }
+
     /// <summary>A Parquet dataset write of 1000-row files, some of them published.</summary>
     private async Task<ParquetDatasetWriter> PublishedSomeAsync(string path)
     {

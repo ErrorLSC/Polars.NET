@@ -58,6 +58,23 @@ public abstract class CloudDatasetWriteContract
         _ => [.. IpcDatasetWriter.Write(path, TheSchema, batches, (IpcDatasetWriteOptions)options).Files],
     };
 
+    private static async IAsyncEnumerable<RecordBatch> Async(IEnumerable<RecordBatch> batches)
+    {
+        foreach (RecordBatch batch in batches)
+        {
+            await Task.Yield();
+            yield return batch;
+        }
+    }
+
+    private static async Task<List<DatasetWrittenFile>> WriteAsync(string path, IEnumerable<RecordBatch> batches, DatasetWriteOptions options) => options switch
+    {
+        ParquetDatasetWriteOptions parquet => [.. (await ParquetDatasetWriter.WriteAsync(path, TheSchema, Async(batches), parquet)).Files],
+        JsonDatasetWriteOptions json => [.. (await JsonDatasetWriter.WriteAsync(path, TheSchema, Async(batches), json)).Files],
+        AvroDatasetWriteOptions avro => [.. (await AvroDatasetWriter.WriteAsync(path, TheSchema, Async(batches), avro)).Files],
+        _ => [.. (await IpcDatasetWriter.WriteAsync(path, TheSchema, Async(batches), (IpcDatasetWriteOptions)options)).Files],
+    };
+
     /// <summary>(id, k) of every row read back from <paramref name="path"/> (k from the partitions when partitioned), sorted.</summary>
     private static List<string> Read(string format, string path, IFileStore store, bool partitioned)
     {
@@ -184,6 +201,64 @@ public abstract class CloudDatasetWriteContract
         var error = Assert.Throws<InvalidOperationException>(() => Write($"{root}/f", [Batch(0, 250)], options));
         Assert.Equal("no name", error.Message);
         Assert.Empty(await List(store, $"{root}/f/"));
+    }
+
+    /// <summary>
+    /// An asynchronous write (rows encoded on the caller's thread, the store's work awaited): partitioned files, a large
+    /// file going up in parts, a partition replaced; the same rows read back as a blocking write gives.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Formats))]
+    public async Task AnAsyncWrite_IsWrittenAndReadBack(string format)
+    {
+        string root = NewRoot();
+        FileSystemStore store = CloudFileStore.Open(Bucket, Keys);
+        List<DatasetWrittenFile> files = await WriteAsync($"{root}/w", [Batch(0, 20_000), Batch(20_000, 7), Batch(20_007, 13_000)],
+            Options(format, store) with { PartitionBy = ["k"], MaxRowsPerFile = 3000 });
+        Assert.Equal(files.Select(f => f.Path).Order(StringComparer.Ordinal), await List(store, $"{root}/w/"));
+        Assert.Equal(Expected(0, 33_007), Read(format, $"{root}/w/", store, partitioned: true));
+        DatasetWriteOptions big = format == "parquet"
+            ? new ParquetDatasetWriteOptions { Store = store, Writer = new ParquetWriteOptions { Compression = NoCompression.Instance, StoreArrowSchema = false } }
+            : Options(format, store);
+        DatasetWrittenFile file = Assert.Single(await WriteAsync($"{root}/big", [.. Enumerable.Range(0, 8).Select(b => Batch(b * 100_000L, 100_000))], big));
+        Assert.True(file.Bytes > 25L << 20, $"{file.Bytes} bytes");
+        Assert.Equal(file.Bytes, (await store.StatAsync(file.Path))!.Value.Size);
+        Assert.Equal(Expected(0, 800_000), Read(format, $"{root}/big/", store, partitioned: false));
+        var fresh = new RecordBatch(TheSchema, [.. Enumerable.Range(0, 3).Select(c => Batch(1000, 1).Column(c))], 1);
+        await WriteAsync($"{root}/w", [fresh], Options(format, store) with { PartitionBy = ["k"], ExistingData = ExistingData.ReplacePartitions });
+        List<string> rows = Read(format, $"{root}/w/", store, partitioned: true);
+        Assert.Contains("1000|a b", rows);
+        Assert.DoesNotContain("0|a b", rows);
+    }
+
+    /// <summary>An asynchronous abort of a write that published files deletes them; so does a cancellation between batches.</summary>
+    [Fact]
+    public async Task AnAsyncAbortOrCancellation_DeletesWhatWasPublished()
+    {
+        string root = NewRoot();
+        FileSystemStore store = CloudFileStore.Open(Bucket, Keys);
+        foreach (bool cancel in (bool[])[false, true])
+        {
+            string path = $"{root}/{(cancel ? "c" : "a")}";
+            await using ParquetDatasetWriter writer = await ParquetDatasetWriter.CreateAsync(path, TheSchema,
+                new ParquetDatasetWriteOptions { Store = store, MaxRowsPerFile = 1000 });
+            await writer.WriteAsync(Batch(0, 5000));
+            await writer.WriteAsync(Batch(5000, 5000));
+            for (var waited = System.Diagnostics.Stopwatch.StartNew(); (await List(store, $"{path}/")).Count == 0 && waited.Elapsed < TimeSpan.FromSeconds(20);)
+                await Task.Delay(50);
+            Assert.NotEmpty(await List(store, $"{path}/"));
+            if (cancel)
+            {
+                using var cancelled = new CancellationTokenSource();
+                cancelled.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => writer.WriteAsync(Batch(10_000, 10), cancelled.Token));
+            }
+            else
+            {
+                await writer.AbortAsync();
+            }
+            Assert.Empty(await List(store, $"{path}/"));
+        }
     }
 
     /// <summary>The engine's Avro scan on the store: a Hive-partitioned dataset written there, scanned with the file path and a filter.</summary>
