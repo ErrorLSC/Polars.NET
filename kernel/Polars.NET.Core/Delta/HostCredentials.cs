@@ -19,6 +19,7 @@ internal static class HostCredentials
     public const string Key = "polars_net_credential_source";
 
     private static readonly ConcurrentDictionary<ulong, RenewableCredentials> Sources = new();
+    private static readonly object RegisterLock = new();
     private static long _lastId;
     private static bool _registered;
 
@@ -26,7 +27,7 @@ internal static class HostCredentials
     public static unsafe ulong Register(RenewableCredentials source)
     {
         ArgumentNullException.ThrowIfNull(source);
-        lock (Sources)
+        lock (RegisterLock)
         {
             // Before any id is handed out, so no store can ask before the callback is there.
             if (!_registered)

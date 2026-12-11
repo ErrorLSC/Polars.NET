@@ -90,6 +90,7 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
     private readonly CloudArgs _cloud;
     // Native stores opened for absolute URIs outside the table, by the directory of the file.
     private readonly Dictionary<string, ObjectStoreFileSystem> _outside = new(StringComparer.Ordinal);
+    private readonly object _outsideLock = new();
 
     /// <summary>The backend <see cref="BackendVariable"/> selects.</summary>
     public static ObjectStoreBackend ConfiguredBackend =>
@@ -133,6 +134,12 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
             cloud.Keys,
             cloud.Values,
             (nuint)(cloud.Keys?.Length ?? 0)));
+
+        static RetrySettings Retry(CloudArgs cloud) => new(
+            (int)Math.Min(cloud.Retries, int.MaxValue),
+            TimeSpan.FromMilliseconds(cloud.RetryTimeoutMs),
+            TimeSpan.FromMilliseconds(cloud.RetryInitBackoffMs),
+            TimeSpan.FromMilliseconds(cloud.RetryMaxBackoffMs));
     }
 
     /// <summary>The implementation serving this location: <c>managed</c> or <c>native</c>.</summary>
@@ -146,35 +153,33 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
         return options;
     }
 
-    private static RetrySettings Retry(CloudArgs cloud) => new(
-        (int)Math.Min(cloud.Retries, int.MaxValue),
-        TimeSpan.FromMilliseconds(cloud.RetryTimeoutMs),
-        TimeSpan.FromMilliseconds(cloud.RetryInitBackoffMs),
-        TimeSpan.FromMilliseconds(cloud.RetryMaxBackoffMs));
-
     /// <inheritdoc/>
     public ValueTask<IReadOnlyList<FileEntry>> ListAsync(string directory, string? startFrom, bool async, CancellationToken cancellationToken)
     {
         if (_managed is not null) return _managed.ListAsync(directory, startFrom, async, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         NativeBindings.pl_storage_list(_handle!, directory, startFrom, out FfiBuffer raw);
-        byte[] bytes = NativeBuffer.TakeToArray(raw);
+        using NativeBuffer bytes = NativeBuffer.Take(raw);
         ErrorHelper.CheckVoid();
-        return ValueTask.FromResult<IReadOnlyList<FileEntry>>(Parse(bytes, directory));
+        return ValueTask.FromResult<IReadOnlyList<FileEntry>>(Parse(bytes.GetSpan(), directory));
     }
 
     /// <summary>Entries from the native listing text: <c>path TAB size TAB milliseconds</c> per line, paths relative to <paramref name="directory"/>.</summary>
-    private static List<FileEntry> Parse(byte[] bytes, string directory)
+    private static List<FileEntry> Parse(ReadOnlySpan<byte> bytes, string directory)
     {
         string prefix = directory.Length == 0 ? "" : directory.TrimEnd('/') + "/";
         List<FileEntry> entries = [];
-        foreach (string line in Encoding.UTF8.GetString(bytes).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        while (!bytes.IsEmpty)
         {
-            string[] parts = line.Split('\t');
+            int end = bytes.IndexOf((byte)'\n');
+            ReadOnlySpan<byte> line = end < 0 ? bytes : bytes[..end];
+            bytes = end < 0 ? [] : bytes[(end + 1)..];
+            if (line.IsEmpty) continue;
+            int tab = line.IndexOf((byte)'\t'), second = tab + 1 + line[(tab + 1)..].IndexOf((byte)'\t');
             entries.Add(new FileEntry(
-                prefix + parts[0],
-                long.Parse(parts[1], CultureInfo.InvariantCulture),
-                DateTimeOffset.FromUnixTimeMilliseconds(long.Parse(parts[2], CultureInfo.InvariantCulture))));
+                prefix + Encoding.UTF8.GetString(line[..tab]),
+                long.Parse(line[(tab + 1)..second], CultureInfo.InvariantCulture),
+                DateTimeOffset.FromUnixTimeMilliseconds(long.Parse(line[(second + 1)..], CultureInfo.InvariantCulture))));
         }
         entries.Sort(static (a, b) => string.CompareOrdinal(a.Path, b.Path));
         // Listing from an offset fetches the file named exactly the offset on its own; Azure's offset listing
@@ -192,9 +197,9 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
         if (_managed is not null) return _managed.ListAllAsync(directory, async, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
         NativeBindings.pl_storage_list_all(_handle!, directory, out FfiBuffer raw);
-        byte[] bytes = NativeBuffer.TakeToArray(raw);
+        using NativeBuffer bytes = NativeBuffer.Take(raw);
         ErrorHelper.CheckVoid();
-        return ValueTask.FromResult<IReadOnlyList<FileEntry>>(Parse(bytes, directory));
+        return ValueTask.FromResult<IReadOnlyList<FileEntry>>(Parse(bytes.GetSpan(), directory));
     }
 
     /// <inheritdoc/>
@@ -203,7 +208,7 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
         ArgumentNullException.ThrowIfNull(into);
         if (_managed is not null) return _managed.TryReadAllAsync(path, into, async, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        return ValueTask.FromResult(Read(path, 0, -1, (bytes, writer) =>
+        return ValueTask.FromResult(Read(path, 0, -1, static (bytes, writer) =>
         {
             writer.Write(bytes);
             return bytes.Length;
@@ -242,7 +247,7 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
         int slash = path.LastIndexOf('/');
         string directory = path[..slash];
         path = Uri.UnescapeDataString(path[(slash + 1)..]);
-        lock (_outside)
+        lock (_outsideLock)
         {
             if (!_outside.TryGetValue(directory, out ObjectStoreFileSystem? store))
                 _outside[directory] = store = new ObjectStoreFileSystem(directory, _cloud, ObjectStoreBackend.Native);

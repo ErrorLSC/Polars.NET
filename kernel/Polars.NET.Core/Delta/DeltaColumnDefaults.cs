@@ -35,7 +35,7 @@ internal sealed class DeltaColumnDefaults
         if (defaults.Count == 0) return new DeltaColumnDefaults([]);
         // The table's columns, so that a default reading one is refused as such.
         (string, LogicalType)[] columns = DeltaConstraintCheck.Columns(schema);
-        var bound = new List<(string, ScalarExpr, DeltaType)>(defaults.Count);
+        List<(string, ScalarExpr, DeltaType)> bound = [];
         foreach (DeltaColumnDefault column in defaults)
         {
             DeltaType type = schema.Field(column.Column)!.Type;
@@ -86,22 +86,22 @@ internal sealed class DeltaColumnDefaults
         {
             throw new DeltaException(Refused($"its value cannot be stored in the column: {(e is PolarsException { InnerException: { } inner } ? inner : e).Message}"), e);
         }
-    }
 
-    /// <summary>Whether Spark stores a value of the type in a column of the other (its ANSI store assignment).</summary>
-    private static bool CanStoreAssign(LogicalType from, LogicalType to)
-    {
-        if (from.Display == to.Display) return true;
-        Kind source = KindOf(from), target = KindOf(to);
-        return (source, target) switch
+        // Whether Spark stores a value of the type in a column of the other (its ANSI store assignment).
+        static bool CanStoreAssign(LogicalType from, LogicalType to)
         {
-            (Kind.Null, _) => true,
-            (Kind.Numeric, Kind.Numeric) => true,
-            (Kind.Datetime, Kind.Datetime) => true,
-            (not Kind.Other, Kind.Text) => true,
-            (Kind.Text, not Kind.Other) => true,
-            _ => false,
-        };
+            if (from.Display == to.Display) return true;
+            Kind source = KindOf(from), target = KindOf(to);
+            return (source, target) switch
+            {
+                (Kind.Null, _) => true,
+                (Kind.Numeric, Kind.Numeric) => true,
+                (Kind.Datetime, Kind.Datetime) => true,
+                (not Kind.Other, Kind.Text) => true,
+                (Kind.Text, not Kind.Other) => true,
+                _ => false,
+            };
+        }
     }
 
     private enum Kind { Null, Numeric, Text, Boolean, Datetime, Binary, Other }

@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Globalization;
 using Kaminari.Sazanami.Text;
 using Kaminari.Sazanami.Bitmaps;
@@ -220,9 +221,7 @@ public static class DeltaKernelScan
         IFileSystem fileSystem, string tableRoot, Snapshot snapshot, List<ChangeFile> changes, CloudArgs cloud)
     {
         StructType schema = snapshot.Schema;
-        var partitionColumns = new HashSet<string>(snapshot.PartitionColumns, StringComparer.Ordinal);
-        string[] widened = WidenedColumns(snapshot);
-        string? variants = VariantTable(snapshot, tableRoot);
+        (HashSet<string> partitionColumns, string[] widened, string? variants) = FileScanContext.Of(snapshot, tableRoot);
 
         List<LazyFrameHandle> frames = [];
         try
@@ -400,9 +399,8 @@ public static class DeltaKernelScan
         scannedFiles?.Invoke(files.Count);
         ScannedFilesForTests.Value?.Invoke(files.Count);
 
-        var partitionColumns = new HashSet<string>(snapshot.PartitionColumns, StringComparer.Ordinal);
-        string[] widened = WidenedColumns(snapshot);
-        string? variants = VariantTable(snapshot, tableRoot);
+        var context = FileScanContext.Of(snapshot, tableRoot);
+        (HashSet<string> partitionColumns, string[] widened, string? variants) = context;
 
         // Files that share their partition values (and, after a date column was widened, their physical type for
         // it) are scanned together; a file with a deletion vector on its own.
@@ -444,7 +442,7 @@ public static class DeltaKernelScan
 
             foreach (AddAction file in withVectors)
                 frames.Add(ScanFile(fileSystem, tableRoot, snapshot, file, cloud, options: options,
-                    rowTracking: tracking, rowIdAs: options?.RowIdColumn, rowCommitVersionAs: options?.RowCommitVersionColumn));
+                    rowTracking: tracking, rowIdAs: options?.RowIdColumn, rowCommitVersionAs: options?.RowCommitVersionColumn, context: context));
 
             if (frames.Count == 0)
             {
@@ -474,6 +472,20 @@ public static class DeltaKernelScan
         {
             foreach (LazyFrameHandle frame in frames) frame.Dispose();
         }
+
+        static string PartitionKey(Snapshot snapshot, AddAction file)
+        {
+            if (snapshot.PartitionColumns.Count == 0) return "";
+            var sb = new System.Text.StringBuilder();
+            foreach (var (name, value) in snapshot.PartitionValuesOf(file))
+            {
+                // Length-prefixed so that no two different sets of values share a key.
+                sb.Append(name.Length).Append(':').Append(name);
+                if (value is null) sb.Append("=N;");
+                else sb.Append("=V").Append(value.Length).Append(':').Append(value).Append(';');
+            }
+            return sb.ToString();
+        }
     }
 
     /// <summary>
@@ -489,9 +501,10 @@ public static class DeltaKernelScan
     internal static LazyFrameHandle ScanFile(
         IFileSystem fileSystem, string tableRoot, Snapshot snapshot, AddAction file, CloudArgs cloud,
         RoaringBitmap64? dropRows = null, RoaringBitmap64? onlyRows = null, bool withRowIndex = false, KernelScanOptions? options = null,
-        (string RowId, string CommitVersion)? rowTracking = null, string? rowIdAs = RowIdColumn, string? rowCommitVersionAs = RowCommitVersionColumn)
+        (string RowId, string CommitVersion)? rowTracking = null, string? rowIdAs = RowIdColumn, string? rowCommitVersionAs = RowCommitVersionColumn,
+        FileScanContext? context = null)
     {
-        var partitionColumns = new HashSet<string>(snapshot.PartitionColumns, StringComparer.Ordinal);
+        (HashSet<string> partitionColumns, string[] widened, string? variants) = context ?? FileScanContext.Of(snapshot, tableRoot);
         using DeletionVector? vector = file.DeletionVector is null ? null : DeletionVector.Read(fileSystem, file.DeletionVector);
         using RoaringBitmap64? merged = vector is not null && dropRows is { IsEmpty: false } ? vector.Rows.Union(dropRows) : null;
         RoaringBitmap64? dead = merged ?? (dropRows is { IsEmpty: false } ? dropRows : vector?.Rows);
@@ -504,8 +517,7 @@ public static class DeltaKernelScan
                 + $"('{RowTracking.EnableKey}' = 'true')) backfills it.");
 
         string path = Combine(tableRoot, file.DecodedPath);
-        string? variants = VariantTable(snapshot, tableRoot);
-        IReadOnlyDictionary<string, DeltaType> oldTypes = OldTypes(path, cloud, WidenedColumns(snapshot), snapshot.Schema, variants);
+        IReadOnlyDictionary<string, DeltaType> oldTypes = OldTypes(path, cloud, widened, snapshot.Schema, variants);
         string[] materialized = rowTracking is var (idName, versionName) ? [idName, versionName] : [];
         using SchemaHandle fileSchema = PhysicalFileSchema(snapshot.Schema, partitionColumns, oldTypes: oldTypes, int64Columns: materialized);
         LazyFrameHandle lf = ScanFiles([path], cloud, fileSchema, needIndex ? RowIndexColumn : null, options, variants);
@@ -541,13 +553,23 @@ public static class DeltaKernelScan
             : throw new DeltaException(
                 $"Row ids and row commit versions need row tracking, which the table does not have on; turn it on with the table property {RowTracking.EnableKey}.");
 
-    private static readonly IReadOnlyDictionary<string, DeltaType> NoOldTypes = new Dictionary<string, DeltaType>();
+    private static readonly FrozenDictionary<string, DeltaType> NoOldTypes = FrozenDictionary<string, DeltaType>.Empty;
 
     /// <summary>
     /// The physical names of the data columns with a widened type at any depth (type widening). The engine casts
     /// only some types up while scanning (not decimals, not dates to timestamps, not inside lists), so for these
     /// the scan reads each file's own types and casts them to the table's.
     /// </summary>
+    /// <summary>
+    /// What every file scan of one snapshot needs from its schema, worked out once: the partition columns, the
+    /// widened columns (<see cref="WidenedColumns"/>), and the table root when the managed reader reads it (variants).
+    /// </summary>
+    internal sealed record FileScanContext(HashSet<string> PartitionColumns, string[] Widened, string? Variants)
+    {
+        public static FileScanContext Of(Snapshot snapshot, string tableRoot) =>
+            new(new HashSet<string>(snapshot.PartitionColumns, StringComparer.Ordinal), WidenedColumns(snapshot), VariantTable(snapshot, tableRoot));
+    }
+
     private static string[] WidenedColumns(Snapshot snapshot) =>
         [.. snapshot.Schema.Fields
             .Where(f => !snapshot.PartitionColumns.Contains(f.Name) && Widened(f)) // partition values are text
@@ -605,7 +627,7 @@ public static class DeltaKernelScan
                         fileFields[name] = type;
                     }
                     bool changed = false;
-                    var fields = new List<StructField>(s.Fields.Count);
+                    List<StructField> fields = [];
                     foreach (StructField f in s.Fields)
                     {
                         // A field the file lacks (added later) is read as null in the table's type.
@@ -929,33 +951,19 @@ public static class DeltaKernelScan
         return ManagedStores.IsUrl(root)
             ? root.TrimEnd('/') + "/" + relative
             : Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
-    }
 
-    /// <summary>The local path of a (decoded) <c>file:</c> URI, its host dropped.</summary>
-    private static string LocalPathOf(string uri)
-    {
-        string rest = uri["file:".Length..];
-        if (rest.StartsWith("//", StringComparison.Ordinal))
+        // The local path of a (decoded) file: URI, its host dropped.
+        static string LocalPathOf(string uri)
         {
-            int slash = rest.IndexOf('/', 2);
-            rest = slash < 0 ? "/" : rest[slash..];
+            string rest = uri["file:".Length..];
+            if (rest.StartsWith("//", StringComparison.Ordinal))
+            {
+                int slash = rest.IndexOf('/', 2);
+                rest = slash < 0 ? "/" : rest[slash..];
+            }
+            // file:/C:/dir on Windows.
+            return rest.Length > 2 && rest[0] == '/' && rest[2] == ':' ? rest[1..] : rest;
         }
-        // file:/C:/dir on Windows.
-        return rest.Length > 2 && rest[0] == '/' && rest[2] == ':' ? rest[1..] : rest;
-    }
-
-    private static string PartitionKey(Snapshot snapshot, AddAction file)
-    {
-        if (snapshot.PartitionColumns.Count == 0) return "";
-        var sb = new System.Text.StringBuilder();
-        foreach (var (name, value) in snapshot.PartitionValuesOf(file))
-        {
-            // Length-prefixed so that no two different sets of values share a key.
-            sb.Append(name.Length).Append(':').Append(name);
-            if (value is null) sb.Append("=N;");
-            else sb.Append("=V").Append(value.Length).Append(':').Append(value).Append(';');
-        }
-        return sb.ToString();
     }
 
     /// <summary>
@@ -967,7 +975,7 @@ public static class DeltaKernelScan
         HashSet<string> partitionColumns, IReadOnlyDictionary<string, DeltaType>? oldTypes = null, Action<List<ExprHandle>>? extra = null)
     {
         Dictionary<string, string?>? partitionValues =
-            partitionColumns.Count > 0 ? snapshot.LogicalPartitionValues(loggedPartitionValues ?? EmptyValues) : null;
+            partitionColumns.Count > 0 ? snapshot.LogicalPartitionValues(loggedPartitionValues!) : null; // logged for every file of a partitioned table
         List<ExprHandle> exprs = [];
         try
         {
@@ -1002,8 +1010,6 @@ public static class DeltaKernelScan
             foreach (ExprHandle expr in exprs) expr.Dispose();
         }
     }
-
-    private static readonly IReadOnlyDictionary<string, string?> EmptyValues = new Dictionary<string, string?>();
 
     /// <summary>Keeps, or drops, the rows of a frame at the given positions. The frame must carry the row index column.</summary>
     private static LazyFrameHandle FilterRows(LazyFrameHandle lf, RoaringBitmap64 rows, bool keep)
@@ -1049,29 +1055,19 @@ public static class DeltaKernelScan
     }
 
     /// <summary>A partition value as a literal; the log keeps it as text. The caller casts it to the column type.</summary>
-    private static ExprHandle PartitionLiteral(StructField field, string? value)
-    {
-        if (value is null) return PolarsWrapper.LitNull();
+    private static ExprHandle PartitionLiteral(StructField field, string? value) =>
         // An empty string stands for null except in a string column, where writers differ; follow the protocol: null.
-        if (value.Length == 0) return PolarsWrapper.LitNull();
-
-        if (field.Type is PrimitiveType primitive)
+        string.IsNullOrEmpty(value) ? PolarsWrapper.LitNull() : (field.Type as PrimitiveType)?.Name switch
         {
-            switch (primitive.Name)
-            {
-                // Days or microseconds: the caller's cast makes them a date or a timestamp, in any year.
-                case PrimitiveType.Date when TryTemporalPartition(primitive.Name, value, out long days):
-                    return PolarsWrapper.Lit((int)days);
-                case PrimitiveType.Timestamp or PrimitiveType.TimestampNtz when TryTemporalPartition(primitive.Name, value, out long micros):
-                    return PolarsWrapper.Lit(micros);
-                case PrimitiveType.Boolean when bool.TryParse(value, out bool flag):
-                    return PolarsWrapper.Lit(flag);
-                case PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz or PrimitiveType.Boolean:
-                    throw new DeltaException($"The partition value '{value}' of column '{field.Name}' is not a valid {primitive.Name}.");
-            }
-        }
-        return PolarsWrapper.Lit(value);
-    }
+            // Days or microseconds: the caller's cast makes them a date or a timestamp, in any year.
+            PrimitiveType.Date when TryTemporalPartition(PrimitiveType.Date, value, out long days) => PolarsWrapper.Lit((int)days),
+            PrimitiveType.Timestamp or PrimitiveType.TimestampNtz when TryTemporalPartition(((PrimitiveType)field.Type).Name, value, out long micros) =>
+                PolarsWrapper.Lit(micros),
+            PrimitiveType.Boolean when bool.TryParse(value, out bool flag) => PolarsWrapper.Lit(flag),
+            PrimitiveType.Date or PrimitiveType.Timestamp or PrimitiveType.TimestampNtz or PrimitiveType.Boolean =>
+                throw new DeltaException($"The partition value '{value}' of column '{field.Name}' is not a valid {((PrimitiveType)field.Type).Name}."),
+            _ => PolarsWrapper.Lit(value),
+        };
 
     /// <summary>
     /// A date or timestamp partition value as Spark's cast reads it (an instant without a zone in the session time zone,

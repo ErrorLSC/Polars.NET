@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using Kaminari.Sazanami.Arrow.Interop;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
@@ -135,6 +136,26 @@ internal static class DeltaKernelOptimize
             .WithParameter("clusterBy", "[]")
             .WithParameter("auto", false);
         return new Pending(transaction, plan, partitions.Sum(p => p.Count));
+
+        // Bins of one partition's files to compact into one file each: files below half the target size, or with a
+        // deletion vector, packed in size order up to 1.2 times the target. A bin worth no rewrite (a single file
+        // without a deletion vector) is dropped.
+        static IEnumerable<List<AddAction>> CompactionBins(List<AddAction> files, long target) =>
+            Pack(files.Where(f => f.Size < target / 2 || f.DeletionVector is not null), target)
+                .Where(bin => bin.Count > 1 || bin.Any(f => f.DeletionVector is not null));
+
+        // The Z-order columns by the table's names (given in any case, as Spark resolves them); checked.
+        static string[]? ZOrderColumns(Snapshot snapshot, string[]? zOrderColumns) => zOrderColumns is null ? null : [.. zOrderColumns.Select(column =>
+        {
+            StructField field = snapshot.Schema.Fields.FirstOrDefault(f => string.Equals(f.Name, column, StringComparison.OrdinalIgnoreCase))
+                ?? throw new DeltaException(
+                    $"The table has no column '{column}' to Z-order by (its columns: {string.Join(", ", snapshot.Schema.Fields.Select(f => f.Name))}).");
+            if (snapshot.PartitionColumns.Contains(field.Name))
+                throw new DeltaException($"'{column}' is a partition column: every row of a partition has the same value, so Z-ordering by it does nothing.");
+            if (field.Type is not (PrimitiveType or DecimalType) || field.Type is PrimitiveType { Name: PrimitiveType.Binary or PrimitiveType.Variant })
+                throw new DeltaException($"The column '{column}' of type {field.Type} cannot be Z-ordered by.");
+            return field.Name;
+        })];
     }
 
     /// <summary>Commits an optimize's plan with Spark's metrics, then a checkpoint when due.</summary>
@@ -162,32 +183,9 @@ internal static class DeltaKernelOptimize
                        .WithMetric("p75FileSize", Percentile(0.75));
         }
 
-        long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
-        await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, version, async).ConfigureAwait(false);
+        long version = await DeltaKernelWrite.CommitAsync(transaction, table.FileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
         return new DeltaOptimizeResult(version, plan.Removes.Count, plan.Adds.Count, removedBytes, addedBytes, vectorsRemoved);
     }
-
-    /// <summary>The Z-order columns by the table's names (given in any case, as Spark resolves them); checked.</summary>
-    private static string[]? ZOrderColumns(Snapshot snapshot, string[]? zOrderColumns) => zOrderColumns is null ? null : [.. zOrderColumns.Select(column =>
-    {
-        StructField field = snapshot.Schema.Fields.FirstOrDefault(f => string.Equals(f.Name, column, StringComparison.OrdinalIgnoreCase))
-            ?? throw new DeltaException(
-                $"The table has no column '{column}' to Z-order by (its columns: {string.Join(", ", snapshot.Schema.Fields.Select(f => f.Name))}).");
-        if (snapshot.PartitionColumns.Contains(field.Name))
-            throw new DeltaException($"'{column}' is a partition column: every row of a partition has the same value, so Z-ordering by it does nothing.");
-        if (field.Type is not (PrimitiveType or DecimalType) || field.Type is PrimitiveType { Name: PrimitiveType.Binary or PrimitiveType.Variant })
-            throw new DeltaException($"The column '{column}' of type {field.Type} cannot be Z-ordered by.");
-        return field.Name;
-    })];
-
-    /// <summary>
-    /// Bins of one partition's files to compact into one file each: files below half the target size, or with a
-    /// deletion vector, packed in size order up to 1.2 times the target. A bin worth no rewrite (a single file
-    /// without a deletion vector) is dropped.
-    /// </summary>
-    private static IEnumerable<List<AddAction>> CompactionBins(List<AddAction> files, long target) =>
-        Pack(files.Where(f => f.Size < target / 2 || f.DeletionVector is not null), target)
-            .Where(bin => bin.Count > 1 || bin.Any(f => f.DeletionVector is not null));
 
     /// <summary>Files of one partition packed in size order into bins of up to 1.2 times the target size.</summary>
     private static IEnumerable<List<AddAction>> Pack(IEnumerable<AddAction> files, long target)
@@ -304,7 +302,7 @@ internal static class DeltaKernelOptimize
     /// Spark resolves them); empty when none. Refuses other columns as Spark does.
     /// </summary>
     private static List<(string Column, string? Value)> PartitionFilters(Snapshot snapshot, IReadOnlyDictionary<string, string?>? filters) =>
-        [.. (filters ?? new Dictionary<string, string?>()).Select(f => (
+        [.. (filters ?? FrozenDictionary<string, string?>.Empty).Select(f => (
             snapshot.PartitionColumns.FirstOrDefault(c => string.Equals(c, f.Key, StringComparison.OrdinalIgnoreCase))
                 ?? throw new DeltaException(
                     $"Predicate references non-partition column '{f.Key}'. Only the partition columns may be referenced: [{string.Join(", ", snapshot.PartitionColumns)}]"),
@@ -394,7 +392,7 @@ internal static class DeltaKernelOptimize
         DataChange = false,
         Stats = add.Stats,
         // The file's own tags (the IcebergCompat version) stay beside the clustering ones.
-        Tags = tags is null ? add.Tags : add.Tags is null ? tags : new Dictionary<string, string?>(add.Tags.Concat(tags), StringComparer.Ordinal),
+        Tags = tags is null ? add.Tags : add.Tags is null ? tags : new Dictionary<string, string?>([.. add.Tags, .. tags], StringComparer.Ordinal),
         ClusteringProvider = clusteringProvider ?? add.ClusteringProvider,
     };
 

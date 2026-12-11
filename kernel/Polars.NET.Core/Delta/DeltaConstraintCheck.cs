@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Buffers.Binary;
 using System.Globalization;
 using Apache.Arrow;
@@ -38,7 +39,7 @@ internal static class DeltaConstraintCheck
     /// <exception cref="DeltaProtocolException">A constraint is not an expression this kernel can enforce.</exception>
     public static LazyFrameHandle Apply(LazyFrameHandle rows, DeltaStructType schema, IReadOnlyDictionary<string, string>? configuration)
     {
-        IReadOnlyList<DeltaConstraint> constraints = Constraints.Of(schema, configuration ?? new Dictionary<string, string>());
+        IReadOnlyList<DeltaConstraint> constraints = Constraints.Of(schema, configuration ?? FrozenDictionary<string, string>.Empty);
         if (constraints.Count == 0) return rows;
         (string, LogicalType)[] columns = Columns(schema);
         ExprHandle? passes = null;
@@ -160,22 +161,22 @@ internal static class DeltaConstraintCheck
         ]);
         using DataTypeHandle boolean = NativeDataTypeResolver.GetDataTypeHandle(typeof(bool));
         return PolarsWrapper.Map(payload, batch => Passes(batch, constraint, paths), boolean);
-    }
 
-    /// <summary>True for every row of a batch, or the violation of its first violating row (relayed to the caller).</summary>
-    private static IArrowArray Passes(IArrowArray batch, DeltaConstraint constraint, string[] paths)
-    {
-        var payload = (StructArray)batch;
-        var violated = (BooleanArray)payload.Fields[0];
-        for (int i = 0; i < violated.Length; i++)
+        // True for every row of a batch, or the violation of its first violating row (relayed to the caller).
+        static IArrowArray Passes(IArrowArray batch, DeltaConstraint constraint, string[] paths)
         {
-            if (violated.GetValue(i) == true)
+            var payload = (StructArray)batch;
+            var violated = (BooleanArray)payload.Fields[0];
+            for (int i = 0; i < violated.Length; i++)
             {
-                KeyValuePair<string, string>[] values = [.. paths.Select((path, f) => KeyValuePair.Create(path, SparkText(payload.Fields[f + 1], i)))];
-                throw ManagedErrorRelay.Capture(new DeltaConstraintViolationException(constraint.Name, constraint.Expression, values));
+                if (violated.GetValue(i) == true)
+                {
+                    KeyValuePair<string, string>[] values = [.. paths.Select((path, f) => KeyValuePair.Create(path, SparkText(payload.Fields[f + 1], i)))];
+                    throw ManagedErrorRelay.Capture(new DeltaConstraintViolationException(constraint.Name, constraint.Expression, values));
+                }
             }
+            return ConstantArrays.Of(new ArrowScalar(BooleanType.Default, true), violated.Length);
         }
-        return ConstantArrays.Of(new ArrowScalar(BooleanType.Default, true), violated.Length);
     }
 
     /// <summary>The columns an expression reads, a struct's field by its path (<c>st.x</c>).</summary>

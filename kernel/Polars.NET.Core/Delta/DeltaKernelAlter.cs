@@ -255,8 +255,7 @@ internal static partial class DeltaKernelAlter
             {
                 Transaction? transaction = await EngineWork.RunAsync(Rewrite, async, cancellationToken).ConfigureAwait(false);
                 if (transaction is null) return null;
-                long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
-                await DeltaKernelWrite.TryCheckpointAsync(dml.FileSystem, tablePath, version, async).ConfigureAwait(false);
+                long version = await DeltaKernelWrite.CommitAsync(transaction, dml.FileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
                 return version;
             }
             finally

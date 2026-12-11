@@ -2,6 +2,7 @@ using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Exceptions;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
 
 namespace Polars.NET.Core.Delta;
@@ -71,8 +72,8 @@ internal static class DeltaKernelHistory
     /// objects can be flattened into one row.</param>
     public static string ToJson(IEnumerable<HistoryEntry> entries, bool renameCollisions = false)
     {
-        using var stream = new MemoryStream();
-        using (var json = new Utf8JsonWriter(stream, Kaminari.Seseragi.Lakehouse.Delta.Actions.ActionWriter.JsonOptions))
+        using var buffer = new NativeBufferWriter(1024);
+        using (var json = new Utf8JsonWriter(buffer, Kaminari.Seseragi.Lakehouse.Delta.Actions.ActionWriter.JsonOptions))
         {
             json.WriteStartArray();
             foreach (HistoryEntry entry in entries)
@@ -107,6 +108,6 @@ internal static class DeltaKernelHistory
             }
             json.WriteEndArray();
         }
-        return System.Text.Encoding.UTF8.GetString(stream.ToArray());
+        return System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 }

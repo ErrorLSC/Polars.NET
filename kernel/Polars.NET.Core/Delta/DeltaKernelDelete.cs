@@ -70,8 +70,7 @@ internal static class DeltaKernelDelete
             (Transaction transaction, DmlPlan plan, long deleted)? planned = await EngineWork.RunAsync(Prepare, async, cancellationToken).ConfigureAwait(false);
             if (planned is not var (transaction, plan, deleted)) return new DeltaDeleteResult(null, 0, 0, 0, 0, 0, 0);
 
-            long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
-            await DeltaKernelWrite.TryCheckpointAsync(table.FileSystem, tablePath, version, async).ConfigureAwait(false);
+            long version = await DeltaKernelWrite.CommitAsync(transaction, table.FileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
             return new DeltaDeleteResult(
                 version, deleted, plan.Removes.Count, plan.Adds.Count, plan.VectorsAdded, plan.Rewritten, plan.ChangeFiles.Count);
 

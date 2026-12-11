@@ -1,5 +1,5 @@
 using Kaminari.Sazanami.Arrow.Builders;
-using System.Buffers;
+using Kaminari.Sazanami.Buffers;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
@@ -62,13 +62,13 @@ internal static class VariantColumns
 
         // Variants (structs of their value and metadata binaries) as JSON strings. A null variant is a null struct
         // (the binaries under it hold placeholders) and stays null.
-        static StringViewArray Json(StructArray variants)
+        static IArrowArray Json(StructArray variants)
         {
             var type = (ArrowStructType)variants.Data.DataType;
             IArrowArray value = variants.Fields[type.GetFieldIndex("value")];
             IArrowArray metadata = variants.Fields[type.GetFieldIndex("metadata")];
-            var builder = new StringViewArray.Builder();
-            var text = new ArrayBufferWriter<byte>();
+            using var builder = new NativeBinaryViewBuilder(StringViewType.Default);
+            using var text = new NativeBufferWriter(256);
             for (int i = 0; i < variants.Length; i++)
             {
                 if (variants.IsNull(i))
@@ -80,9 +80,8 @@ internal static class VariantColumns
                 VariantJson.Write(BinaryValues.Of(metadata, i), BinaryValues.Of(value, i), text);
                 builder.Append(text.WrittenSpan);
             }
-            return builder.Build(PooledArrowAllocator.Instance);
+            return builder.ExportArray();
         }
-
 
         // A struct's children are slices of the struct's rows: converted one by one, the struct rebuilt around them.
         static StructArray Struct(StructArray structs, DeltaStructType type)

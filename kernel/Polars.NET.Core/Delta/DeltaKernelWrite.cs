@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -217,8 +218,7 @@ internal static class DeltaKernelWrite
                 transaction.ReadPredicate(null).ReadFiles(existing.Files);
                 foreach (AddAction old in existing.Files) transaction.Add(old.ToRemove(now));
             }
-            long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
-            await TryCheckpointAsync(fileSystem, tablePath, version, async).ConfigureAwait(false);
+            long version = await CommitAsync(transaction, fileSystem, tablePath, async, cancellationToken).ConfigureAwait(false);
             return version;
         }
         finally
@@ -232,6 +232,15 @@ internal static class DeltaKernelWrite
                 fileSystem.Dispose();
             }
         }
+    }
+
+    /// <summary>Commits, then writes a checkpoint when one is due (<see cref="TryCheckpointAsync"/>); returns the version.</summary>
+    internal static async ValueTask<long> CommitAsync(
+        Transaction transaction, IWritableFileSystem fileSystem, string tablePath, bool async, CancellationToken cancellationToken)
+    {
+        long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
+        await TryCheckpointAsync(fileSystem, tablePath, version, async).ConfigureAwait(false);
+        return version;
     }
 
     /// <summary>
@@ -344,7 +353,7 @@ internal static class DeltaKernelWrite
     {
         if (replaced is null) RefuseConstraintProperties(configuration);
         // IcebergCompat brings what it needs and was not given (column mapping by name, row tracking for version 3).
-        configuration = IcebergCompat.ForNewTable(configuration ?? new Dictionary<string, string>(), replaced?.Configuration);
+        configuration = IcebergCompat.ForNewTable(configuration ?? FrozenDictionary<string, string>.Empty, replaced?.Configuration);
         ProtocolAction protocol = ProtocolFor(schema, configuration, out Dictionary<string, string> kept);
         CheckPartitionColumns(schema, partitions);
         var metadata = new MetadataAction
@@ -634,7 +643,7 @@ internal static class DeltaKernelWrite
             fileSystem, rows, schema, partitions, changeData: false, options, approxBytesPerFile, prefixLength, materialized,
             bucketColumn, tableProperties, cancellationToken);
 
-        var adds = new List<AddAction>(files.Count);
+        List<AddAction> adds = [];
         try
         {
             StructField[] dataFields = [.. schema.Fields.Where(f => !partitions.Contains(f.Name))];
@@ -1106,30 +1115,20 @@ internal static class DeltaKernelWrite
     }
 
     /// <summary>A value as the log writes it, from the JSON of its <see cref="Comparable"/> form.</summary>
-    private static string? FormatValue(JsonElement v, DeltaType type, bool forStatistics)
+    private static string? FormatValue(JsonElement v, DeltaType type, bool forStatistics) => type switch
     {
-        switch (type)
-        {
-            case PrimitiveType { Name: PrimitiveType.Date }:
-                return SparkDates.FormatDate(v.GetInt32());
-            case PrimitiveType { Name: PrimitiveType.Timestamp } when !forStatistics:
-                // As Delta writes a partition instant since 3.3: UTC with its zone, all microseconds.
-                return SparkDates.FormatUtcPartition(v.GetInt64());
-            case PrimitiveType { Name: PrimitiveType.TimestampNtz } when !forStatistics:
-                return SparkDates.FormatNtzPartition(v.GetInt64());
-            case PrimitiveType { Name: PrimitiveType.Timestamp or PrimitiveType.TimestampNtz } p:
-            {
-                DateTime t = DateTime.UnixEpoch.AddTicks(v.GetInt64() * 10);
-                bool utc = p.Name == PrimitiveType.Timestamp;
-                // Statistics keep milliseconds (readers allow for the cut).
-                return t.AddTicks(-(t.Ticks % TimeSpan.TicksPerMillisecond)).ToString(utc ? "yyyy-MM-dd'T'HH:mm:ss.fff'Z'" : "yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture);
-            }
-            case PrimitiveType { Name: PrimitiveType.Boolean }:
-                return v.GetBoolean() ? "true" : "false";
-            default:
-                return v.ValueKind == JsonValueKind.String ? v.GetString() : v.GetRawText();
-        }
-    }
+        PrimitiveType { Name: PrimitiveType.Date } => SparkDates.FormatDate(v.GetInt32()),
+        // As Delta writes a partition instant since 3.3: UTC with its zone, all microseconds.
+        PrimitiveType { Name: PrimitiveType.Timestamp } when !forStatistics => SparkDates.FormatUtcPartition(v.GetInt64()),
+        PrimitiveType { Name: PrimitiveType.TimestampNtz } when !forStatistics => SparkDates.FormatNtzPartition(v.GetInt64()),
+        // Statistics keep milliseconds (readers allow for the cut).
+        PrimitiveType { Name: PrimitiveType.Timestamp or PrimitiveType.TimestampNtz } p => StatisticsTime(DateTime.UnixEpoch.AddTicks(v.GetInt64() * 10), p.Name == PrimitiveType.Timestamp),
+        PrimitiveType { Name: PrimitiveType.Boolean } => v.GetBoolean() ? "true" : "false",
+        _ => v.ValueKind == JsonValueKind.String ? v.GetString() : v.GetRawText(),
+    };
+
+    private static string StatisticsTime(DateTime t, bool utc) =>
+        t.AddTicks(-(t.Ticks % TimeSpan.TicksPerMillisecond)).ToString(utc ? "yyyy-MM-dd'T'HH:mm:ss.fff'Z'" : "yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture);
 
     internal static JsonDocument OneRow(DataFrameHandle df, ExprHandle[] exprs)
     {

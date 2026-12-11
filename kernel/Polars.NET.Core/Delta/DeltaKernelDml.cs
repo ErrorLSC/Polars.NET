@@ -153,7 +153,10 @@ internal sealed class DmlTable : IDisposable
     /// carry their ids and commit versions (<see cref="RowIdColumns"/>).
     /// </summary>
     public LazyFrameHandle ScanFile(AddAction file, RoaringBitmap64? dropRows = null, RoaringBitmap64? onlyRows = null, bool withRowIndex = false) =>
-        DeltaKernelScan.ScanFile(FileSystem, Root, Snapshot, file, EngineCloud, dropRows, onlyRows, withRowIndex, rowTracking: MaterializedRowColumns);
+        DeltaKernelScan.ScanFile(FileSystem, Root, Snapshot, file, EngineCloud, dropRows, onlyRows, withRowIndex, rowTracking: MaterializedRowColumns,
+            context: _scanContext ??= DeltaKernelScan.FileScanContext.Of(Snapshot, Root));
+
+    private DeltaKernelScan.FileScanContext? _scanContext;
 
     /// <summary>Rows that are changed: under row tracking their commit version is cleared (the commit's version applies).</summary>
     public LazyFrameHandle Changed(LazyFrameHandle rows) => MaterializedRowColumns is null
@@ -270,7 +273,7 @@ internal sealed class RowsByFile : Dictionary<int, RoaringBitmap64>, IDisposable
     /// <summary>Adds the rows of (file, row) pairs, grouped by file (a row that came more than once counted once).</summary>
     private void Collect(ReadOnlySpan<int> files, ReadOnlySpan<long> rows)
     {
-        var builders = new Dictionary<int, RoaringBitmap64.Builder>();
+        Dictionary<int, RoaringBitmap64.Builder> builders = [];
         try
         {
             for (int k = 0; k < files.Length; k++)
@@ -359,7 +362,7 @@ internal sealed class DmlPlan(long now)
     public void MarkDeleted(DmlTable table, List<(AddAction File, RoaringBitmap64 Rows)> files)
     {
         if (files.Count == 0) return;
-        var vectors = new List<DeletionVector>(files.Count);
+        List<DeletionVector> vectors = [];
         IReadOnlyList<DeletionVectorDescriptor> descriptors;
         try
         {

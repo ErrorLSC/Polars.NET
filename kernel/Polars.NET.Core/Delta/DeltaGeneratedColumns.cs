@@ -36,7 +36,7 @@ internal sealed class DeltaGeneratedColumns
         if (generated.Count == 0) return new DeltaGeneratedColumns([]);
         (string, LogicalType)[] columns = DeltaConstraintCheck.Columns(schema);
         var names = generated.Select(g => g.Column).ToHashSet(StringComparer.Ordinal);
-        var bound = new List<(string, ScalarExpr, DeltaType)>(generated.Count);
+        List<(string, ScalarExpr, DeltaType)> bound = [];
         foreach (DeltaGeneratedColumn column in generated)
         {
             DeltaException Refused(string why) => declaring

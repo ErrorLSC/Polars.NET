@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
@@ -207,11 +208,9 @@ internal static class DeltaKernelCreate
             transaction
                 .WithParameter("partitionBy", JsonText.StringArray(partitions))
                 .WithParameter("clusterBy", JsonText.StringArray([.. clustered.Select(Clustering.LogicalName)]))
-                .WithParameter("properties", JsonText.Object(configuration ?? new Dictionary<string, string>()));
+                .WithParameter("properties", JsonText.Object(configuration ?? FrozenDictionary<string, string>.Empty));
             if (clustered.Count > 0) transaction.Add(Clustering.DomainFor(clustered.Select(Clustering.PhysicalPath)));
-            long version = await transaction.CommitAsync(null, async, cancellationToken).ConfigureAwait(false);
-            await DeltaKernelWrite.TryCheckpointAsync(store, tablePath, version, async).ConfigureAwait(false);
-            return version;
+            return await DeltaKernelWrite.CommitAsync(transaction, store, tablePath, async, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -235,7 +234,7 @@ internal static class DeltaKernelCreate
                 ? p.Key.StartsWith("delta.", StringComparison.Ordinal) || p.Key == CatalogTableIdKey
                 : keptKeys.Contains(p.Key, StringComparer.Ordinal))
             .ToDictionary(StringComparer.Ordinal);
-        foreach (var (key, value) in given ?? new Dictionary<string, string>()) configuration[key] = value;
+        foreach (var (key, value) in given ?? FrozenDictionary<string, string>.Empty) configuration[key] = value;
         return configuration;
     }
 

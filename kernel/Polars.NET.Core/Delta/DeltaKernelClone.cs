@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -65,7 +66,7 @@ internal static class DeltaKernelClone
             var configuration = snapshot.Metadata.Configuration
                 .Where(p => p.Key is not (Kaminari.Seseragi.Lakehouse.Delta.Log.CommitTimeline.EnablementVersionKey or Kaminari.Seseragi.Lakehouse.Delta.Log.CommitTimeline.EnablementTimestampKey))
                 .ToDictionary(StringComparer.Ordinal);
-            foreach (var (key, value) in properties ?? new Dictionary<string, string>())
+            foreach (var (key, value) in properties ?? FrozenDictionary<string, string>.Empty)
             {
                 if (key.StartsWith(Constraints.ConfigurationPrefix, StringComparison.OrdinalIgnoreCase))
                     throw new DeltaException(AlterTable.ConstraintPropertyRefused(key));

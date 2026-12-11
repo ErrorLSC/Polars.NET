@@ -605,8 +605,7 @@ public readonly partial struct PolarsWrapper
     {
         if (columns.Length != values.Length)
             throw new ArgumentException("Each updated column needs one value.", nameof(values));
-        var assignments = new List<(string Column, ExprHandle Value)>(columns.Length);
-        for (int i = 0; i < columns.Length; i++) assignments.Add((columns[i], values[i]));
+        List<(string Column, ExprHandle Value)> assignments = [.. columns.Zip(values)];
         await Delta.DeltaKernelUpdate.UpdateAsync(path, predicate, assignments, null, new Delta.CloudArgs(cloudProvider, cloudRetries, cloudRetryTimeoutMs,
             cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues).WithProviderFrom(path), async, cancellationToken).ConfigureAwait(false);
     }
