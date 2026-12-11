@@ -94,13 +94,13 @@ internal sealed partial class CheckpointStatistics
                 Leaf leaf = leaves[i];
                 string? text = add.PartitionValues is { } values && values.TryGetValue(leaf.Path[0], out string? v) ? v : null;
                 NativeColumnBuilder builder = partitions.Children[i];
-                if (string.IsNullOrEmpty(text) || !AppendPartitionText(builder, text, leaf)) builder.AppendNull();
+                if (string.IsNullOrEmpty(text) || !AppendPartitionText(builder, text, leaf, statistics._zone)) builder.AppendNull();
             }
             partitions.EndStruct();
         }
 
         /// <summary>A partition value typed (as the log's partition text writes it); false when it does not read as the column's type.</summary>
-        private static bool AppendPartitionText(NativeColumnBuilder builder, string text, Leaf leaf)
+        private static bool AppendPartitionText(NativeColumnBuilder builder, string text, Leaf leaf, TimeZoneInfo zone)
         {
             ValueKind kind = leaf.Kind;
             switch (kind)
@@ -126,12 +126,15 @@ internal sealed partial class CheckpointStatistics
                 case ValueKind.Binary:
                     return false; // the protocol's escaped byte text; readers take the partitionValues map
                 default:
-                    return AppendText(builder, text, kind, leaf.Type as DecimalType, partition: true);
+                    return AppendText(builder, text, kind, leaf.Type as DecimalType, partition: true, zone);
             }
         }
 
-        /// <summary>Text as the column's value (as the log and partition paths write it): strings, decimals, dates, timestamps; false when it does not read.</summary>
-        private static bool AppendText(NativeColumnBuilder builder, ReadOnlySpan<char> text, ValueKind kind, DecimalType? decimalType, bool partition)
+        /// <summary>
+        /// Text as the column's value (as the log and partition paths write it): strings, decimals, dates, timestamps (an
+        /// instant without a zone read in <paramref name="zone"/>); false when it does not read.
+        /// </summary>
+        private static bool AppendText(NativeColumnBuilder builder, ReadOnlySpan<char> text, ValueKind kind, DecimalType? decimalType, bool partition, TimeZoneInfo zone)
         {
             switch (kind)
             {
@@ -150,7 +153,9 @@ internal sealed partial class CheckpointStatistics
                     return true;
                 case ValueKind.Timestamp or ValueKind.WallTimestamp:
                     long micros;
-                    if (!(kind == ValueKind.Timestamp ? SparkDates.TryParseTimestamp(text, out micros) : SparkDates.TryParseTimestampNtz(text, allowZone: partition, out micros)))
+                    if (!(kind == ValueKind.Timestamp
+                            ? SparkDates.TryParseTimestamp(text, zone, historicOffsets: false, out micros)
+                            : SparkDates.TryParseTimestampNtz(text, allowZone: partition, out micros)))
                         return false;
                     ((NativeFixedWidthBuilder<long>)builder).Append(micros);
                     return true;
@@ -492,7 +497,7 @@ internal sealed partial class CheckpointStatistics
             if (utf8.Length > 256) return false; // longer than any date, timestamp or 38-digit decimal
             Span<char> text = stackalloc char[256];
             int length = Encoding.UTF8.GetChars(utf8, text);
-            return AppendText(builder, text[..length], leaf.Kind, leaf.Decimal, partition: false);
+            return AppendText(builder, text[..length], leaf.Kind, leaf.Decimal, partition: false, statistics._zone);
         }
 
         /// <summary>

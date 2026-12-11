@@ -241,9 +241,14 @@ type Delta =
     /// <summary>
     /// The session time zone (Spark's spark.sql.session.timeZone): the zone the SQL expressions of check constraints,
     /// column invariants, generated columns and column defaults read instants in, as Spark reads them in its
-    /// session's zone (CAST(ts AS DATE), hour(ts), current_date()). An IANA name such as America/Los_Angeles; UTC by
-    /// default. Set it to the zone of the Spark sessions that write the same tables, so both compute the same values.
-    /// Process-wide: each write reads it once, when it starts. Fails on a name that is not an IANA time zone this
+    /// session's zone (CAST(ts AS DATE), hour(ts), current_date()); and the zone timestamp partition values and
+    /// statistics written without one are read in (delta-spark before 3.3 and Spark's CONVERT TO DELTA write them in
+    /// the writer's session time zone, which the log does not record; scans, file skipping, checkpoints, ConvertToDelta
+    /// and UniForm read them as Spark reads them in its session's zone). An IANA name such as America/Los_Angeles; UTC
+    /// by default. Set it to the zone of the Spark sessions that write the same tables, so both compute and read the
+    /// same values. Process-wide: each write reads it once, when it starts. Before 1973 a region zone's offsets (local
+    /// mean time) are known here to the minute only: file skipping keeps such files, a scan reads them with that
+    /// offset, and ConvertToDelta and UniForm refuse such a value. Fails on a name that is not an IANA time zone this
     /// machine knows.
     /// </summary>
     static member SessionTimeZone

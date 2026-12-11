@@ -128,4 +128,37 @@ public class CheckpointStreamingTests
         Assert.Contains("maxValues:{ts:1704099600000000us}", stats);
         Assert.DoesNotContain("minValues:{ts:", stats);
     }
+
+    [Fact]
+    public void Timestamps_without_a_zone_are_typed_in_the_session_time_zone()
+    {
+        // As a writer in Shanghai wrote them (no zone): 08:00 there is 00:00 UTC; a value with its zone keeps it; one
+        // before 1973 there is none (its offset then not known to the second).
+        var memory = new MemoryFileSystem();
+        var metadata = new MetadataAction
+        {
+            Id = "t",
+            SchemaString = """{"type":"struct","fields":[{"name":"m","type":"timestamp","nullable":true,"metadata":{}},{"name":"p","type":"timestamp","nullable":true,"metadata":{}}]}""",
+            PartitionColumns = ["p"],
+        };
+        Transaction transaction = Transaction.Create(memory, new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 2 }, metadata);
+        (string Path, string Partition)[] files = [("a", "2024-01-01 08:00:00"), ("b", "2024-01-01T00:00:00.000000Z"), ("c", "1950-01-01 08:00:00")];
+        foreach (var (path, partition) in files)
+        {
+            transaction.Add(new AddAction
+            {
+                Path = path + ".parquet", Size = 1, PartitionValues = new Dictionary<string, string?> { ["p"] = partition },
+                Stats = """{"numRecords":1,"minValues":{"m":"2024-01-01T08:00:00.000"},"maxValues":{"m":"2024-01-01T00:00:00.000Z"},"nullCount":{"m":0}}""",
+            });
+        }
+        transaction.Commit();
+
+        var written = new MemoryStream();
+        Checkpoints.WriteParquet(written, Snapshot.Load(memory), [], TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai"));
+        byte[] file = written.ToArray();
+        Assert.Equal(["{p:1704067200000000us}", "{p:1704067200000000us}", "{}"],
+            CheckpointRead.Column(file, "add", "partitionValues_parsed").Where(v => v is not null));
+        Assert.All(CheckpointRead.Column(file, "add", "stats_parsed").Where(v => v is not null),
+            stats => Assert.Contains("minValues:{m:1704067200000000us},maxValues:{m:1704067200000000us}", stats));
+    }
 }

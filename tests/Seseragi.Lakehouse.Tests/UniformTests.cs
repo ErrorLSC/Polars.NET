@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
@@ -123,5 +124,30 @@ public class UniformTests
         int days = new DateOnly(2024, 1, 2).DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
         Assert.Equal([(1, (long)days), (2, micros), (3, micros)],
             lower.Select(static b => (b.Id, b.Value.Length == 4 ? (long)BinaryPrimitives.ReadInt32LittleEndian(b.Value) : BinaryPrimitives.ReadInt64LittleEndian(b.Value))));
+    }
+
+    [Fact]
+    public void Timestamps_without_a_zone_are_read_in_the_session_time_zone()
+    {
+        // Partition values and statistics as a writer in Shanghai wrote them (no zone): 08:00 there is 00:00 UTC, as every
+        // other reader of the log reads them. A value before 1973 there is refused, not guessed to the minute.
+        var metadata = new MetadataAction
+        {
+            Id = "t",
+            SchemaString = $$"""{"type":"struct","fields":[{{Column(1, "ts", "timestamp")}},{{Column(2, "w", "timestamp_ntz")}},{{Column(3, "m", "timestamp")}}]}""",
+            PartitionColumns = ["ts", "w"],
+        };
+        Transform identity = new(TransformKind.Identity, 0, "identity");
+        var spec = new PartitionSpec(0, [new PartitionField([1], 1000, "ts", identity), new PartitionField([2], 1001, "w", identity)]);
+        var files = new UniformFiles("file:///tmp/t", metadata, spec, TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai"));
+        long midnight = new DateTimeOffset(2024, 1, 1, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds() * 1000;
+        Assert.Equal([midnight, midnight + 8 * 3_600_000_000L],
+            files.Partition(new Dictionary<string, string?> { ["col-1"] = "2024-01-01 08:00:00", ["col-2"] = "2024-01-01 08:00:00" }));
+        Assert.Equal([midnight, midnight + 8 * 3_600_000_000L],
+            files.Partition(new Dictionary<string, string?> { ["col-1"] = "2024-01-01T00:00:00.000000Z", ["col-2"] = "2024-01-01 08:00:00" }));
+        var (_, lower, _) = files.Metrics("""{"numRecords":1,"minValues":{"col-3":"2024-01-01T08:00:00.000"}}""");
+        Assert.Equal(midnight, BinaryPrimitives.ReadInt64LittleEndian(Assert.Single(lower).Value));
+        DeltaException refused = Assert.Throws<DeltaException>(() => files.Partition(new Dictionary<string, string?> { ["col-1"] = "1950-01-01 08:00:00", ["col-2"] = null }));
+        Assert.Contains("before 1973", refused.Message);
     }
 }

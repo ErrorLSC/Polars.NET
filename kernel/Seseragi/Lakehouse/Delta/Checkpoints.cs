@@ -141,12 +141,13 @@ public static class Checkpoints
     /// <summary>
     /// Writes the classic checkpoint of the snapshot to a stream, its rows built straight into native Arrow batches of
     /// <see cref="CheckpointBatches.BatchRows"/> rows, each encoded before the next is built; returns the number of
-    /// actions. Statistics as JSON text and, by default, typed (stats_parsed, partitionValues_parsed), as Spark writes them.
+    /// actions. Statistics as JSON text and, by default, typed (stats_parsed, partitionValues_parsed), as Spark writes them;
+    /// timestamps written without a zone read in <paramref name="zone"/> (the session time zone when not given).
     /// </summary>
-    internal static int WriteParquet(Stream stream, Snapshot snapshot, IReadOnlyList<RemoveAction> tombstones)
+    internal static int WriteParquet(Stream stream, Snapshot snapshot, IReadOnlyList<RemoveAction> tombstones, TimeZoneInfo? zone = null)
     {
         bool json = CheckpointStatistics.WritesJson(snapshot.Metadata);
-        CheckpointStatistics? typed = CheckpointStatistics.For(snapshot.Metadata, snapshot.Protocol);
+        CheckpointStatistics? typed = CheckpointStatistics.For(snapshot.Metadata, snapshot.Protocol, zone);
         Apache.Arrow.Schema schema = ParquetNodeArrow.ArrowSchema(Schema(json, typed));
         using var batches = new CheckpointBatches(schema, json, typed);
         using ParquetWriter writer = ParquetWriter.Create(stream, schema, FileOptions);

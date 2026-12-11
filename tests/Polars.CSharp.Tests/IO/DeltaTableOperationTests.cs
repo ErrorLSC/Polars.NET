@@ -540,12 +540,13 @@ public class DeltaTableOperationTests
     [Fact]
     public void Convert_writes_dates_and_timestamps_of_directories_as_Spark_writes_them() => InDirectory("converttemporal", path =>
     {
-        // Read as Spark's cast reads them (unpadded, an offset), written as it writes them (the session time zone UTC).
+        // Read as Spark's cast reads them (unpadded, an offset); a date written as Spark's CONVERT writes it, an instant
+        // as Delta writes a partition instant since 3.3 (UTC, with its zone).
         Parquet(Path.Combine(path, "D=2024-1-5", "T=2024-01-01 08%3A00%3A00%2B08%3A00", "f.parquet"), [new IdOnly(1)]);
         Delta.ConvertToDelta(path, partitionBy: PolarsSchema.From([("D", DataType.Date), ("T", DataType.Datetime(TimeUnit.Microseconds, "UTC"))]), collectStatistics: false);
         IReadOnlyDictionary<string, string?> values = Assert.Single(Latest(path).Files).PartitionValues;
         Assert.Equal("2024-01-05", values["D"]);
-        Assert.Equal("2024-01-01 00:00:00", values["T"]);
+        Assert.Equal("2024-01-01T00:00:00.000000Z", values["T"]);
     });
 
     private sealed record Moment(int Id, DateOnly D, DateTime W);

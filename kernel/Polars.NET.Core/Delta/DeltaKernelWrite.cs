@@ -13,6 +13,7 @@ using Polars.NET.Core.Exceptions;
 using Polars.NET.Core.Helpers;
 using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Sazanami.Text;
 
 namespace Polars.NET.Core.Delta;
 
@@ -1102,6 +1103,9 @@ internal static class DeltaKernelWrite
             case PrimitiveType { Name: PrimitiveType.Date }:
                 return DateOnly.FromDayNumber(DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber + v.GetInt32())
                     .ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            case PrimitiveType { Name: PrimitiveType.Timestamp } when !forStatistics:
+                // As Delta writes a partition instant since 3.3: UTC with its zone, all microseconds.
+                return SparkDates.FormatUtcPartition(v.GetInt64());
             case PrimitiveType { Name: PrimitiveType.Timestamp or PrimitiveType.TimestampNtz } p:
             {
                 DateTime t = DateTime.UnixEpoch.AddTicks(v.GetInt64() * 10);
@@ -1109,7 +1113,7 @@ internal static class DeltaKernelWrite
                 // Statistics keep milliseconds (readers allow for the cut); partition values keep microseconds.
                 return forStatistics
                     ? t.AddTicks(-(t.Ticks % TimeSpan.TicksPerMillisecond)).ToString(utc ? "yyyy-MM-dd'T'HH:mm:ss.fff'Z'" : "yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture)
-                    : t.ToString(utc ? "yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'" : "yyyy-MM-dd HH:mm:ss.ffffff", CultureInfo.InvariantCulture);
+                    : t.ToString("yyyy-MM-dd HH:mm:ss.ffffff", CultureInfo.InvariantCulture);
             }
             case PrimitiveType { Name: PrimitiveType.Boolean }:
                 return v.GetBoolean() ? "true" : "false";

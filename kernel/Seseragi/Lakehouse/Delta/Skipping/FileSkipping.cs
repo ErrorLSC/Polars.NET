@@ -41,14 +41,20 @@ internal sealed class FileSkipping
     private readonly PruneNode _root;
     private readonly Leaf[] _leaves;
     private readonly StatsPaths _paths;
+    private readonly TimeZoneInfo _zone;
 
-    private FileSkipping(PruneNode root, Leaf[] leaves, StatsPaths paths) => (_root, _leaves, _paths) = (root, leaves, paths);
+    private FileSkipping(PruneNode root, Leaf[] leaves, StatsPaths paths, TimeZoneInfo zone) =>
+        (_root, _leaves, _paths, _zone) = (root, leaves, paths, zone);
 
     /// <summary>The filter compiled for the table; null when the statistics can rule no file out.</summary>
     /// <param name="schema">The table's schema.</param>
     /// <param name="partitionColumns">The partition columns, by logical name.</param>
     /// <param name="filter">The rows a query keeps.</param>
-    public static FileSkipping? Create(StructType schema, IReadOnlyList<string> partitionColumns, ScalarExpr filter)
+    /// <param name="zone">
+    /// The zone timestamps written without one are read in (the session time zone, <see cref="DeltaSession.Zone"/>, when
+    /// not given).
+    /// </param>
+    public static FileSkipping? Create(StructType schema, IReadOnlyList<string> partitionColumns, ScalarExpr filter, TimeZoneInfo? zone = null)
     {
         ArgumentNullException.ThrowIfNull(schema);
         ArgumentNullException.ThrowIfNull(partitionColumns);
@@ -66,7 +72,7 @@ internal sealed class FileSkipping
         // Only the leaves the filter tests are looked for in a file's statistics (partition values are elsewhere).
         int[] tested = [.. compiler.Leaves.Select(static d => d.Leaf).Distinct().Where(l => !leaves[l].IsPartition).Order()];
         Leaf[] tableLeaves = [.. leaves];
-        return new FileSkipping(root, tableLeaves, new StatsPaths(tableLeaves, tested));
+        return new FileSkipping(root, tableLeaves, new StatsPaths(tableLeaves, tested), zone ?? DeltaSession.Zone);
     }
 
     /// <summary>Whether <paramref name="file"/> may hold a row the filter keeps.</summary>
@@ -254,6 +260,7 @@ internal sealed class FileSkipping
 
         private readonly Leaf[] _leaves = skipping._leaves;
         private readonly StatsPaths _paths = skipping._paths;
+        private readonly TimeZoneInfo _zone = skipping._zone;
         private readonly Value[] _values = new Value[3 * skipping._paths.Count];
         private NativeArray<byte>? _transcoded;    // a string's statistics as UTF-8
         private AddAction? _file;
@@ -291,7 +298,7 @@ internal sealed class FileSkipping
                     statistics = new LeafStatistics(null, null, 1, 1, 0);
                     return true;
                 }
-                if (FromText(partition, column) is not { } value) return false;
+                if (FromText(partition, column, _zone) is not { } value) return false;
                 statistics = new LeafStatistics(value, value, 0, 1, 0);
                 return true;
             }
@@ -301,8 +308,8 @@ internal sealed class FileSkipping
             if (!_readable || number < 0 || _records is not long count || count < 0) return false;
             ReadOnlySpan<byte> text = Text;
             long? nulls = Integer(text, _values[3 * number + Nulls]) is long k && k >= 0 && k <= count ? k : null;
-            byte[]? min = FromStat(text, _values[3 * number + Min], column);
-            byte[]? max = FromStat(text, _values[3 * number + Max], column);
+            byte[]? min = FromStat(text, _values[3 * number + Min], column, _zone);
+            byte[]? max = FromStat(text, _values[3 * number + Max], column, _zone);
             switch (column.Kind)
             {
                 case Kind.Timestamp when max is not null:
@@ -453,7 +460,7 @@ internal sealed class FileSkipping
             JsonNumbers.TryExactDouble(raw, out value) || (Utf8Parser.TryParse(raw, out value, out int used) && used == raw.Length);
 
         /// <summary>A statistics value (a JSON number, or text for dates, timestamps, strings and decimals) as stored bytes; null when unusable.</summary>
-        private static byte[]? FromStat(ReadOnlySpan<byte> text, Value value, Leaf column)
+        private static byte[]? FromStat(ReadOnlySpan<byte> text, Value value, Leaf column, TimeZoneInfo zone)
         {
             ReadOnlySpan<byte> raw = text.Slice(value.Start, value.Length);
             switch (value.Type)
@@ -469,7 +476,7 @@ internal sealed class FileSkipping
                     };
                 // Integers and floats as text are not trusted; booleans have no statistics.
                 case JsonTokenType.String when column.Kind is Kind.String or Kind.Date or Kind.Timestamp or Kind.Decimal:
-                    if (!value.Escaped) return column.Kind switch { Kind.String => raw.ToArray(), Kind.Decimal => DecimalBytes(raw, column), _ => Temporal(raw, column) };
+                    if (!value.Escaped) return column.Kind switch { Kind.String => raw.ToArray(), Kind.Decimal => DecimalBytes(raw, column), _ => Temporal(raw, column, zone) };
                     byte[] unescaped = new byte[raw.Length];
                     int length;
                     try
@@ -484,7 +491,7 @@ internal sealed class FileSkipping
                     {
                         Kind.String => unescaped[..length],
                         Kind.Decimal => DecimalBytes(unescaped.AsSpan(0, length), column),
-                        _ => Temporal(unescaped.AsSpan(0, length), column),
+                        _ => Temporal(unescaped.AsSpan(0, length), column, zone),
                     };
                 default:
                     return null;
@@ -493,7 +500,7 @@ internal sealed class FileSkipping
     }
 
     /// <summary>A value as the log writes partition values (text) as stored bytes; null when unusable.</summary>
-    private static byte[]? FromText(string text, Leaf column) => column.Kind switch
+    private static byte[]? FromText(string text, Leaf column, TimeZoneInfo zone) => column.Kind switch
     {
         Kind.Integer when long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long l) => IntegerBytes(l, column.Storage),
         Kind.Float when float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out float f) && float.IsFinite(f) => LittleEndianBytes.Single(f),
@@ -501,29 +508,32 @@ internal sealed class FileSkipping
         Kind.Decimal => DecimalBytes(text, column),
         Kind.String => Encoding.UTF8.GetBytes(text),
         Kind.Boolean when bool.TryParse(text, out bool b) => [b ? (byte)1 : (byte)0],
-        Kind.Date or Kind.Timestamp => Temporal(text, column),
+        Kind.Date or Kind.Timestamp => Temporal(text, column, zone),
         _ => null,
     };
 
     /// <summary>
     /// A date or timestamp as Spark reads it (its cast for a partition value, its JSON reader for statistics: a wall
-    /// time's zone left out of a partition value, refused in statistics) as stored bytes; null when Spark reads none.
+    /// time's zone left out of a partition value, refused in statistics; an instant without a zone read in
+    /// <paramref name="zone"/>) as stored bytes; null when Spark reads none.
     /// </summary>
-    private static byte[]? Temporal(ReadOnlySpan<char> text, Leaf column)
+    private static byte[]? Temporal(ReadOnlySpan<char> text, Leaf column, TimeZoneInfo zone)
     {
         if (column.Kind == Kind.Date) return SparkDates.TryParseDate(text, out int days) ? LittleEndianBytes.Int32(days) : null;
         long micros;
-        bool read = column.Wall ? SparkDates.TryParseTimestampNtz(text, allowZone: column.IsPartition, out micros) : SparkDates.TryParseTimestamp(text, out micros);
+        bool read = column.Wall
+            ? SparkDates.TryParseTimestampNtz(text, allowZone: column.IsPartition, out micros)
+            : SparkDates.TryParseTimestamp(text, zone, historicOffsets: false, out micros);
         return read ? LittleEndianBytes.Int64(micros) : null;
     }
 
     /// <summary>A date or timestamp of the statistics, from its UTF-8 (decoded on the stack).</summary>
     [SkipLocalsInit] // per bound: decoded before it is read
-    private static byte[]? Temporal(ReadOnlySpan<byte> utf8, Leaf column)
+    private static byte[]? Temporal(ReadOnlySpan<byte> utf8, Leaf column, TimeZoneInfo zone)
     {
-        if (utf8.Length > 128) return Temporal(Encoding.UTF8.GetString(utf8), column);
+        if (utf8.Length > 128) return Temporal(Encoding.UTF8.GetString(utf8), column, zone);
         Span<char> text = stackalloc char[128];
-        return Temporal(text[..Encoding.UTF8.GetChars(utf8, text)], column);
+        return Temporal(text[..Encoding.UTF8.GetChars(utf8, text)], column, zone);
     }
 
     private static byte[]? IntegerBytes(long value, int width)

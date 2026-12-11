@@ -17,13 +17,17 @@ namespace Kaminari.Seseragi.Lakehouse.Delta.Uniform;
 /// Hadoop writes it, its partition values parsed from the log's text, its row count and metrics from its statistics,
 /// its first row id its Delta base row id; a deletion vector as a position delete file of Iceberg's deletion vector
 /// kind that points into the Delta vector file (Delta's vector bytes are Iceberg's <c>deletion-vector-v1</c> blob).
+/// A timestamp written without a zone is read in the session time zone (<see cref="DeltaSession.Zone"/>, read when this
+/// is made), as every other reader of the log reads it (Delta's converter reads it in the JVM's time zone).
 /// </summary>
 /// <param name="location">The table's location, as its catalog gives it.</param>
 /// <param name="metadata">The table's metadata (its schema and partition columns).</param>
 /// <param name="spec">The table's Iceberg partition spec.</param>
-internal sealed class UniformFiles(string location, MetadataAction metadata, PartitionSpec spec)
+/// <param name="zone">The zone timestamps written without one are read in (the session time zone when not given).</param>
+internal sealed class UniformFiles(string location, MetadataAction metadata, PartitionSpec spec, TimeZoneInfo? zone = null)
 {
     private readonly StructType _delta = StructType.Parse(metadata.SchemaString);
+    private readonly TimeZoneInfo _zone = zone ?? DeltaSession.Zone;
     /// <summary>A data file's location in Iceberg metadata.</summary>
     public string PathOf(string logPath) => HadoopPaths.Resolve(location, logPath);
 
@@ -75,12 +79,12 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
         {
             StructField column = _delta.Fields.First(f => f.FieldId == spec.Fields[i].SourceId);
             string? text = values.TryGetValue(column.PhysicalName, out string? v) ? v : values.GetValueOrDefault(column.Name);
-            partition[i] = text is null or "__HIVE_DEFAULT_PARTITION__" ? null : PartitionValue(text, column);
+            partition[i] = text is null or "__HIVE_DEFAULT_PARTITION__" ? null : PartitionValue(text, column, _zone);
         }
         return partition;
     }
 
-    private static object PartitionValue(string text, StructField column)
+    private static object PartitionValue(string text, StructField column, TimeZoneInfo zone)
     {
         try
         {
@@ -97,12 +101,13 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
                     DeltaPrimitive.Float => float.Parse(text, CultureInfo.InvariantCulture),
                     DeltaPrimitive.Double => double.Parse(text, CultureInfo.InvariantCulture),
                     DeltaPrimitive.Binary => Encoding.UTF8.GetBytes(text),
-                    DeltaPrimitive.TimestampNtz => Micros(DateTime.Parse(text.Replace(' ', 'T'), CultureInfo.InvariantCulture,
-                        DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal)),
-                    // ISO instants (as IcebergCompat writes them); other text is read as UTC (Delta's converter reads it
-                    // in the JVM's time zone).
-                    DeltaPrimitive.Timestamp => Micros(DateTime.Parse(text, CultureInfo.InvariantCulture,
-                        DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal)),
+                    // As Spark's cast reads them (a wall time's zone left out, an instant without one in the session time zone).
+                    DeltaPrimitive.TimestampNtz => SparkDates.TryParseTimestampNtz(text, allowZone: true, out long wall)
+                        ? wall : throw new FormatException("not a timestamp without time zone"),
+                    DeltaPrimitive.Timestamp => SparkDates.TryParseTimestamp(text, zone, historicOffsets: false, out long micros) ? micros
+                        : throw new FormatException(SparkDates.TryParseTimestamp(text, zone, historicOffsets: true, out _)
+                            ? $"a time before {SparkDates.FirstRegionYear} in a region time zone (its own or the session time zone {zone.Id}), whose offset then this machine cannot give to the second"
+                            : "not a timestamp"),
                     _ => throw new FormatException($"no Iceberg partition value of type {p.Name}"),
                 },
                 _ => throw new FormatException("no Iceberg partition value of a nested type"),
@@ -128,8 +133,8 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
         using JsonDocument doc = JsonDocument.Parse(statsJson);
         JsonElement root = doc.RootElement;
         if (root.TryGetProperty("nullCount", out JsonElement nc)) NullCounts(nc, _delta, nulls);
-        if (root.TryGetProperty("minValues", out JsonElement min)) Bounds(min, _delta, lower, upper: false);
-        if (root.TryGetProperty("maxValues", out JsonElement max)) Bounds(max, _delta, upper, upper: true);
+        if (root.TryGetProperty("minValues", out JsonElement min)) Bounds(min, _delta, lower, upper: false, _zone);
+        if (root.TryGetProperty("maxValues", out JsonElement max)) Bounds(max, _delta, upper, upper: true, _zone);
         return ([.. nulls], [.. lower], [.. upper]);
     }
 
@@ -144,7 +149,7 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
         }
     }
 
-    private static void Bounds(JsonElement stats, StructType type, List<(int, byte[])> into, bool upper)
+    private static void Bounds(JsonElement stats, StructType type, List<(int, byte[])> into, bool upper, TimeZoneInfo zone)
     {
         if (stats.ValueKind != JsonValueKind.Object) return;
         foreach (StructField field in type.Fields)
@@ -152,15 +157,15 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
             if (!stats.TryGetProperty(field.PhysicalName, out JsonElement v) || v.ValueKind == JsonValueKind.Null) continue;
             if (field.Type is StructType nested)
             {
-                Bounds(v, nested, into, upper);
+                Bounds(v, nested, into, upper, zone);
                 continue;
             }
-            if (field.FieldId is int id && Bound(v, field.Type, upper) is { } bytes) into.Add((id, bytes));
+            if (field.FieldId is int id && Bound(v, field.Type, upper, zone) is { } bytes) into.Add((id, bytes));
         }
     }
 
     /// <summary>A statistic as an Iceberg single value (binary, the spec's Appendix D); null when Iceberg takes none.</summary>
-    private static byte[]? Bound(JsonElement v, DeltaType type, bool upper)
+    private static byte[]? Bound(JsonElement v, DeltaType type, bool upper, TimeZoneInfo zone)
     {
         try
         {
@@ -177,7 +182,7 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
                     DeltaPrimitive.Double when v.ValueKind == JsonValueKind.Number && v.GetDouble() is var x && !double.IsNaN(x) => LittleEndianBytes.Double(x),
                     // As Delta's converter reads statistics: Spark's JSON reader (a wall time with a zone is none).
                     DeltaPrimitive.Date when v.ValueKind == JsonValueKind.String && SparkDates.TryParseDate(v.GetString(), out int days) => LittleEndianBytes.Int32(days),
-                    DeltaPrimitive.Timestamp when v.ValueKind == JsonValueKind.String && SparkDates.TryParseTimestamp(v.GetString(), out long micros) =>
+                    DeltaPrimitive.Timestamp when v.ValueKind == JsonValueKind.String && SparkDates.TryParseTimestamp(v.GetString(), zone, historicOffsets: false, out long micros) =>
                         LittleEndianBytes.Int64(micros + (upper ? 999 : 0)),
                     DeltaPrimitive.TimestampNtz when v.ValueKind == JsonValueKind.String && SparkDates.TryParseTimestampNtz(v.GetString(), allowZone: false, out long wall) =>
                         LittleEndianBytes.Int64(wall + (upper ? 999 : 0)),
@@ -216,6 +221,4 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
     }
 
     private static int Days(DateOnly date) => date.DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
-
-    private static long Micros(DateTime utc) => (utc.Ticks - DateTime.UnixEpoch.Ticks) / 10;
 }

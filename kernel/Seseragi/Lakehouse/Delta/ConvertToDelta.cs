@@ -28,7 +28,9 @@ public static class ConvertToDelta
     /// schema is the union of the files' columns (the first file's order, others' new columns after it); a column
     /// whose type differs between files is refused, as Spark refuses it. Partitioned data lies in Hive directories
     /// (<c>key=value</c>, the value percent-encoded, <c>__HIVE_DEFAULT_PARTITION__</c> for null), whose keys are
-    /// <paramref name="partitionSchema"/>'s columns; those come last in the table's schema.
+    /// <paramref name="partitionSchema"/>'s columns; those come last in the table's schema. A timestamp value without
+    /// a zone is read in the session time zone (<see cref="DeltaSession.TimeZone"/>), as Spark reads it, and logged as
+    /// a UTC instant.
     /// </summary>
     /// <param name="fileSystem">The directory's storage.</param>
     /// <param name="partitionSchema">The partition columns and their types; null or empty for none.</param>
@@ -45,6 +47,7 @@ public static class ConvertToDelta
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         IReadOnlyList<StructField> partitions = partitionSchema?.Fields ?? [];
+        TimeZoneInfo zone = DeltaSession.Zone;
         if ((await Log.LogSegment.ListCommitsAsync(fileSystem, async, cancellationToken).ConfigureAwait(false)).Count > 0) return null;
 
         FileEntry[] files = [.. (await fileSystem.ListAllAsync("", async, cancellationToken).ConfigureAwait(false)).Where(f => !Hidden(f.Path)).OrderBy(f => f.Path, StringComparer.Ordinal)];
@@ -96,7 +99,7 @@ public static class ConvertToDelta
         {
             transaction.Add(new AddAction
             {
-                Path = EncodedPath(files[i].Path), PartitionValues = PartitionValues(files[i].Path, partitions), Size = files[i].Size,
+                Path = EncodedPath(files[i].Path), PartitionValues = PartitionValues(files[i].Path, partitions, zone), Size = files[i].Size,
                 ModificationTime = files[i].LastModified.ToUnixTimeMilliseconds(), DataChange = true,
                 Stats = indexed is null ? null : FileStatistics.FromParquet(footers[i], indexed),
             });
@@ -229,7 +232,7 @@ public static class ConvertToDelta
     }
 
     /// <summary>The partition values of a file from its Hive directories, as the log writes them.</summary>
-    private static Dictionary<string, string?> PartitionValues(string path, IReadOnlyList<StructField> partitions)
+    private static Dictionary<string, string?> PartitionValues(string path, IReadOnlyList<StructField> partitions, TimeZoneInfo zone)
     {
         string[] directories = path.Split('/')[..^1];
         if (directories.Length != partitions.Count)
@@ -247,8 +250,10 @@ public static class ConvertToDelta
             string? value = raw.Length == 0 || raw == NullPartition ? null : Uri.UnescapeDataString(raw);
             if (value is not null)
             {
-                value = Normalized(value, column.Type)
-                    ?? throw new DeltaException($"The partition value '{value}' of {path} is not a valid {column.Type} (the partition column {column.Name}).");
+                value = Normalized(value, column.Type, zone) ?? throw new DeltaException(
+                    column.Type is PrimitiveType { Name: PrimitiveType.Timestamp } && SparkDates.TryParseTimestamp(value, zone, historicOffsets: true, out _)
+                        ? $"The partition value '{value}' of {path} (the partition column {column.Name}) is a time before {SparkDates.FirstRegionYear} in a region time zone (its own or the session time zone {zone.Id}), whose offset then this machine cannot give to the second. Rename the directory to give the value with an offset (such as +08:00), or convert with a session time zone of a fixed offset."
+                        : $"The partition value '{value}' of {path} is not a valid {column.Type} (the partition column {column.Name}).");
             }
             values[column.Name] = value;
         }
@@ -256,14 +261,16 @@ public static class ConvertToDelta
     }
 
     /// <summary>
-    /// Partition text as the log keeps it, as Spark's CONVERT writes it: a date or timestamp read as Spark's cast reads
-    /// it and written as it writes it (the session time zone UTC), other values as given; null when the text is not a
-    /// value of the type.
+    /// Partition text as the log keeps it: a date or timestamp read as Spark's cast reads it (an instant without a zone
+    /// in <paramref name="zone"/>) and written as Spark's CONVERT writes a date and a wall time, an instant as a UTC
+    /// instant (as Delta writes partition values since 3.3; Spark's CONVERT writes it in its session time zone, without
+    /// the zone), other values as given; null when the text is not a value of the type.
     /// </summary>
-    private static string? Normalized(string value, DeltaType type) => type switch
+    private static string? Normalized(string value, DeltaType type, TimeZoneInfo zone) => type switch
     {
         PrimitiveType { Name: PrimitiveType.Date } => SparkDates.TryParseDate(value, out int days) ? SparkDates.FormatDate(days) : null,
-        PrimitiveType { Name: PrimitiveType.Timestamp } => SparkDates.TryParseTimestamp(value, out long micros) ? SparkDates.FormatTimestamp(micros) : null,
+        PrimitiveType { Name: PrimitiveType.Timestamp } =>
+            SparkDates.TryParseTimestamp(value, zone, historicOffsets: false, out long micros) ? SparkDates.FormatUtcPartition(micros) : null,
         PrimitiveType { Name: PrimitiveType.TimestampNtz } => SparkDates.TryParseTimestampNtz(value, allowZone: true, out long wall) ? SparkDates.FormatTimestamp(wall) : null,
         _ => Fits(value, type) ? value : null,
     };

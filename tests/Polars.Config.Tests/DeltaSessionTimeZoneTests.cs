@@ -1,5 +1,6 @@
 using Polars.CSharp;
 using Polars.NET.Core.Exceptions;
+using static Polars.CSharp.Polars;
 
 namespace Polars.Config.Tests;
 
@@ -54,6 +55,70 @@ public sealed class DeltaSessionTimeZoneTests
         {
             GeneratedDate(path);
             Assert.StartsWith("1 rows in ", Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(() => Delta.AddConstraint(path, "evening", "hour(Ts) = 20")).Message);
+        });
+    }
+
+    private sealed record Stamp(int Id, DateTimeOffset T);
+
+    private static readonly DateTimeOffset Midnight = new(2024, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+    private static Expr Utc(DateTimeOffset instant) => Lit(instant.UtcDateTime).Dt.ReplaceTimeZone("UTC");
+
+    private static long Count(string path, Expr filter)
+    {
+        using DataFrame found = LazyFrame.ScanDelta(path).Filter(filter).Collect();
+        return found.Height;
+    }
+
+    [Fact]
+    public void Timestamp_partitions_without_a_zone_are_read_in_the_session_zone()
+    {
+        // A log a writer in Shanghai wrote (delta-spark before 3.3): 08:00 there, without the zone. Rows and file
+        // skipping read it in the session time zone, both alike, so a filter finds the row.
+        InZone("Asia/Shanghai", path =>
+        {
+            using (DataFrame df = DataFrame.From([new Stamp(1, Midnight)]))
+                df.WriteDelta(path, partitionBy: Selectors.ByName("T"), mkdir: true);
+            string commit = Path.Combine(path, "_delta_log", $"{0:D20}.json");
+            string log = File.ReadAllText(commit);
+            Assert.Contains("\"T\":\"2024-01-01T00:00:00.000000Z\"", log); // as Delta writes it since 3.3
+            File.WriteAllText(commit, log.Replace("2024-01-01T00:00:00.000000Z", "2024-01-01 08:00:00"));
+
+            Assert.Equal(Midnight, DataFrame.ReadDelta(path).AsEnumerable<Stamp>().Single().T);
+            Assert.Equal(1, Count(path, Col("T") == Utc(Midnight)));
+            Assert.Equal(0, Count(path, Col("T") == Utc(Midnight.AddHours(8))));
+
+            Delta.SessionTimeZone = "UTC";
+            Assert.Equal(Midnight.AddHours(8), DataFrame.ReadDelta(path).AsEnumerable<Stamp>().Single().T);
+            Assert.Equal(1, Count(path, Col("T") == Utc(Midnight.AddHours(8))));
+            Assert.Equal(0, Count(path, Col("T") == Utc(Midnight)));
+        });
+    }
+
+    private sealed record IdOnly(int Id);
+
+    [Fact]
+    public void Convert_reads_timestamp_directories_in_the_session_zone()
+    {
+        // Spark's CONVERT reads a directory's timestamp in its session time zone; the log keeps the UTC instant.
+        InZone("Asia/Shanghai", path =>
+        {
+            Directory.CreateDirectory(Path.Combine(path, "T=2024-01-01 08%3A00%3A00"));
+            using (DataFrame df = DataFrame.From([new IdOnly(1)]))
+                df.WriteParquet(Path.Combine(path, "T=2024-01-01 08%3A00%3A00", "f.parquet"));
+            Delta.ConvertToDelta(path, partitionBy: PolarsSchema.From([("T", DataType.Datetime(TimeUnit.Microseconds, "UTC"))]), collectStatistics: false);
+            Assert.Contains("\"T\":\"2024-01-01T00:00:00.000000Z\"", File.ReadAllText(Path.Combine(path, "_delta_log", $"{0:D20}.json")));
+        });
+        InZone("Asia/Shanghai", path =>
+        {
+            // Before 1973 a region zone's offset is not known here to the second: refused, not guessed.
+            Directory.CreateDirectory(Path.Combine(path, "T=1950-01-01 08%3A00%3A00"));
+            using (DataFrame df = DataFrame.From([new IdOnly(1)]))
+                df.WriteParquet(Path.Combine(path, "T=1950-01-01 08%3A00%3A00", "f.parquet"));
+            var refused = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(() =>
+                Delta.ConvertToDelta(path, partitionBy: PolarsSchema.From([("T", DataType.Datetime(TimeUnit.Microseconds, "UTC"))]), collectStatistics: false));
+            Assert.Contains("before 1973", refused.Message);
+            Assert.Contains("Asia/Shanghai", refused.Message);
         });
     }
 

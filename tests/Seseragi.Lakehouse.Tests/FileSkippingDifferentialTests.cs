@@ -66,8 +66,12 @@ public class FileSkippingDifferentialTests
         _ => throw new ArgumentException(column),
     };
 
-    /// <summary>A file of rows and its add action, with statistics as Spark writes them (or, with <paramref name="arrowNaN"/>, minimum and maximum ignoring NaN as Arrow writers do).</summary>
-    private static (Dictionary<string, object?>[] Rows, AddAction File) MakeFile(Random random, bool nans, bool arrowNaN)
+    /// <summary>
+    /// A file of rows and its add action, with statistics as Spark writes them (or, with <paramref name="arrowNaN"/>,
+    /// minimum and maximum ignoring NaN as Arrow writers do); with <paramref name="zone"/>, timestamps as wall times
+    /// there without the zone, as Delta writers before 3.3 wrote them in their session time zone.
+    /// </summary>
+    private static (Dictionary<string, object?>[] Rows, AddAction File) MakeFile(Random random, bool nans, bool arrowNaN, TimeZoneInfo? zone = null)
     {
         int count = random.Next(0, 6);
         // One value per partition column for the whole file, null now and then.
@@ -77,12 +81,12 @@ public class FileSkippingDifferentialTests
         {
             rows[r] = s_columns.ToDictionary(c => c, c => parts.TryGetValue(c, out object? p) ? p : Value(random, c, nans));
         }
-        string? stats = random.Next(10) == 0 ? null : Stats(rows, random, arrowNaN);
+        string? stats = random.Next(10) == 0 ? null : Stats(rows, random, arrowNaN, zone);
         var file = new AddAction
         {
             Path = "f.parquet",
             Stats = stats,
-            PartitionValues = parts.ToDictionary(p => p.Key, p => PartitionText(p.Value)),
+            PartitionValues = parts.ToDictionary(p => p.Key, p => PartitionText(p.Value, zone)),
         };
         return (rows, file);
     }
@@ -95,8 +99,9 @@ public class FileSkippingDifferentialTests
     }
 
     /// <summary>A partition value as the log writes it.</summary>
-    private static string? PartitionText(object? value) => value switch
+    private static string? PartitionText(object? value, TimeZoneInfo? zone) => value switch
     {
+        DateTimeOffset t when zone is not null => TimeZoneInfo.ConvertTime(t, zone).ToString("yyyy-MM-dd HH:mm:ss.ffffff", CultureInfo.InvariantCulture),
         null => null,
         bool b => b ? "true" : "false",
         DateOnly d => d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
@@ -105,7 +110,7 @@ public class FileSkippingDifferentialTests
         _ => (string)value,
     };
 
-    private static string Stats(Dictionary<string, object?>[] rows, Random random, bool arrowNaN)
+    private static string Stats(Dictionary<string, object?>[] rows, Random random, bool arrowNaN, TimeZoneInfo? zone)
     {
         var buffer = new MemoryStream();
         using (var w = new Utf8JsonWriter(buffer))
@@ -134,7 +139,7 @@ public class FileSkippingDifferentialTests
                     {
                         bool max = kind == "maxValues";
                         if (column == "d" && arrowNaN) values = [.. values.Where(v => !double.IsNaN((double)v!))];
-                        if (values.Length > 0) WriteBound(w, name, column, max ? values.Max(Comparer)! : values.Min(Comparer)!);
+                        if (values.Length > 0) WriteBound(w, name, column, max ? values.Max(Comparer)! : values.Min(Comparer)!, zone);
                     }
                     if (nestedOpen)
                     {
@@ -149,7 +154,7 @@ public class FileSkippingDifferentialTests
         return Encoding.UTF8.GetString(buffer.ToArray());
     }
 
-    private static void WriteBound(Utf8JsonWriter w, string name, string column, object value)
+    private static void WriteBound(Utf8JsonWriter w, string name, string column, object value, TimeZoneInfo? zone)
     {
         switch (value)
         {
@@ -163,7 +168,9 @@ public class FileSkippingDifferentialTests
             case DateTimeOffset ts:
                 // Cut to milliseconds, as Spark writes timestamps in statistics.
                 var cut = new DateTimeOffset(ts.UtcTicks - ts.UtcTicks % TimeSpan.TicksPerMillisecond, TimeSpan.Zero);
-                w.WriteString(name, cut.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture));
+                w.WriteString(name, zone is null
+                    ? cut.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture)
+                    : TimeZoneInfo.ConvertTime(cut, zone).ToString("yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture));
                 break;
             default: throw new ArgumentException(column);
         }
@@ -232,28 +239,44 @@ public class FileSkippingDifferentialTests
     };
 
     [Theory]
-    [InlineData(1, false, false)]
-    [InlineData(2, true, false)]
-    [InlineData(3, true, true)]
-    public void AFileWithAMatchingRow_IsNeverLeftOut(int seed, bool nans, bool arrowNaN)
+    [InlineData(1, false, false, null)]
+    [InlineData(2, true, false, null)]
+    [InlineData(3, true, true, null)]
+    [InlineData(4, false, false, "Asia/Shanghai")] // timestamps without a zone, read in the session time zone
+    public void AFileWithAMatchingRow_IsNeverLeftOut(int seed, bool nans, bool arrowNaN, string? sessionZone)
     {
         var random = new Random(seed);
+        TimeZoneInfo? zone = sessionZone is null ? null : TimeZoneInfo.FindSystemTimeZoneById(sessionZone);
         int checks = 0, skipped = 0;
         for (int round = 0; round < 3000; round++)
         {
             P predicate = RandomPredicate(random, random.Next(4), withDoubles: true);
             var filter = new FileFilter(s_schema, s_partitions, predicate);
+            FileSkipping? inZone = zone is null ? null : FileSkipping.Create(s_schema, s_partitions, FileFilter.ToFilter(predicate, s_schema), zone);
             for (int f = 0; f < 4; f++)
             {
-                var (rows, file) = MakeFile(random, nans, arrowNaN);
+                var (rows, file) = MakeFile(random, nans, arrowNaN, zone);
                 bool matches = rows.Any(r => Eval(predicate, r) == true);
-                bool kept = filter.MightMatch(file);
+                bool kept = zone is null ? filter.MightMatch(file) : inZone?.MightMatch(file) ?? true;
                 Assert.True(kept || !matches, $"{predicate} left out a file with a matching row; stats {file.Stats}, partition {file.PartitionValues["part"]}");
                 checks++;
                 if (!kept) skipped++;
             }
         }
         Assert.True(skipped > checks / 10, $"only {skipped} of {checks} files left out");
+    }
+
+    [Fact]
+    public void A_value_whose_offset_has_seconds_is_never_ruled_out()
+    {
+        // 1900-01-01 00:00 in Shanghai is local mean time, +08:05:43: Spark reads it as -2209017943 s (the oracle's
+        // value); .NET knows +08:05. Skipping refuses the value rather than rule the file out by 43 seconds.
+        if (!OperatingSystem.IsLinux()) return;
+        var file = new AddAction { Path = "f.parquet", PartitionValues = new Dictionary<string, string?> { ["part"] = "a", ["pts"] = "1900-01-01 00:00:00" } };
+        DateTime spark = DateTime.UnixEpoch.AddSeconds(-2_209_017_943);
+        FileSkipping? skipping = FileSkipping.Create(s_schema, s_partitions,
+            FileFilter.ToFilter(P.Eq(new ColumnPath("pts"), spark), s_schema), TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai"));
+        Assert.True(skipping?.MightMatch(file) ?? true);
     }
 
     [Theory]

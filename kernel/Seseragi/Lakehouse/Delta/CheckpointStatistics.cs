@@ -30,23 +30,31 @@ internal sealed partial class CheckpointStatistics
     private readonly string[][] _nullCounts;
     private readonly bool _tightBounds;
     private readonly Leaf[] _partitions;
+    private readonly TimeZoneInfo _zone;
 
     /// <summary>A typed column: its path of physical names, its Delta type and its Parquet leaf.</summary>
     private sealed record Leaf(string[] Path, DeltaType Type, ParquetLeaf Node, ValueKind Kind);
 
-    private CheckpointStatistics(Leaf[] bounds, string[][] nullCounts, bool tightBounds, Leaf[] partitions)
+    private CheckpointStatistics(Leaf[] bounds, string[][] nullCounts, bool tightBounds, Leaf[] partitions, TimeZoneInfo zone)
     {
         _bounds = bounds;
         _nullCounts = nullCounts;
         _tightBounds = tightBounds;
         _partitions = partitions;
+        _zone = zone;
     }
 
     /// <summary>Whether the checkpoint has the text <c>stats</c> column.</summary>
     public static bool WritesJson(MetadataAction metadata) => IsOn(metadata, WriteJsonKey);
 
     /// <summary>The typed columns of a table, or null when the table writes none (<see cref="WriteStructKey"/> false).</summary>
-    public static CheckpointStatistics? For(MetadataAction metadata, ProtocolAction protocol)
+    /// <param name="metadata">The table's metadata.</param>
+    /// <param name="protocol">The table's protocol.</param>
+    /// <param name="zone">
+    /// The zone timestamps written without one are read in (the session time zone, <see cref="DeltaSession.Zone"/>, when
+    /// not given).
+    /// </param>
+    public static CheckpointStatistics? For(MetadataAction metadata, ProtocolAction protocol, TimeZoneInfo? zone = null)
     {
         ArgumentNullException.ThrowIfNull(metadata);
         ArgumentNullException.ThrowIfNull(protocol);
@@ -63,7 +71,7 @@ internal sealed partial class CheckpointStatistics
         Leaf[] partitions = [.. metadata.PartitionColumns
             .Select(name => schema.Field(name) ?? throw new DeltaProtocolException($"The partition column '{name}' is not in the schema."))
             .Select(f => LeafOf([f], f.Type))];
-        return new CheckpointStatistics(bounds, nullCounts, tightBounds, partitions);
+        return new CheckpointStatistics(bounds, nullCounts, tightBounds, partitions, zone ?? DeltaSession.Zone);
     }
 
     /// <summary>The <c>partitionValues_parsed</c> node; null for a table without partition columns.</summary>

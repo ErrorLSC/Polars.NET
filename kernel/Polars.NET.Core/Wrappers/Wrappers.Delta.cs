@@ -248,12 +248,13 @@ public readonly partial struct PolarsWrapper
         await Delta.DeltaKernelAlter.DropColumnDefaultAsync(path, column, Delta.CloudArgs.ForLocation(path, cloudKeys, cloudValues), async, cancellationToken).ConfigureAwait(false);
     /// <summary>
     /// The session time zone of the Delta kernel: the zone the SQL expressions of check constraints, generated
-    /// columns and column defaults read instants in (an IANA name; UTC by default). Process-wide.
+    /// columns and column defaults read instants in, and timestamp partition values and statistics written without a
+    /// zone are read in (an IANA name; UTC by default). Process-wide.
     /// </summary>
     public static string DeltaSessionTimeZone
     {
-        get => Delta.DeltaSession.TimeZone;
-        set => Delta.DeltaSession.TimeZone = value;
+        get => Kaminari.Seseragi.Lakehouse.Delta.DeltaSession.TimeZone;
+        set => Kaminari.Seseragi.Lakehouse.Delta.DeltaSession.TimeZone = value;
     }
     /// <summary>Generated columns from parallel arrays of columns and expressions.</summary>
     internal static List<Kaminari.Seseragi.Lakehouse.Delta.DeltaGeneratedColumn> GeneratedColumns(string[]? columns, string[]? expressions)

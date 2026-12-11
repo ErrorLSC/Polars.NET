@@ -1072,9 +1072,10 @@ public static class DeltaKernelScan
     }
 
     /// <summary>
-    /// A date or timestamp partition value as Spark's cast reads it (the session time zone UTC; a wall time's zone left
-    /// out), as file skipping reads it: a DateOnly or a DateTime (UTC); false when Spark reads none or it lies outside
-    /// .NET's years.
+    /// A date or timestamp partition value as Spark's cast reads it (an instant without a zone in the session time zone,
+    /// <see cref="DeltaSession.Zone"/>; a wall time's zone left out), as file skipping reads it: a DateOnly or a DateTime
+    /// (UTC); false when Spark reads none or it lies outside .NET's years. A region zone's offsets before 1973 are .NET's
+    /// (skipping, which cannot be sure of them, keeps such files).
     /// </summary>
     private static bool TryTemporalPartition(string type, string value, out object? typed)
     {
@@ -1086,7 +1087,9 @@ public static class DeltaKernelScan
             return true;
         }
         long micros;
-        bool read = type == PrimitiveType.Timestamp ? SparkDates.TryParseTimestamp(value, out micros) : SparkDates.TryParseTimestampNtz(value, allowZone: true, out micros);
+        bool read = type == PrimitiveType.Timestamp
+            ? SparkDates.TryParseTimestamp(value, DeltaSession.Zone, historicOffsets: true, out micros)
+            : SparkDates.TryParseTimestampNtz(value, allowZone: true, out micros);
         if (!read || micros < MinMicros || micros > MaxMicros) return false;
         typed = DateTime.UnixEpoch.AddTicks(micros * TimeSpan.TicksPerMicrosecond);
         return true;
