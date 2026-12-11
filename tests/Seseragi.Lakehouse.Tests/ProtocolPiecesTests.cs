@@ -221,4 +221,19 @@ public class LocalFileSystemTests
         Assert.Equal(ColumnMappingMode.Name, TableFeatures.ColumnMappingModeOf(new Dictionary<string, string> { [TableFeatures.ColumnMappingModeKey] = "Name" }));
         Assert.Contains("none, name or id", Assert.Throws<DeltaProtocolException>(() => TableFeatures.ColumnMappingModeOf(new Dictionary<string, string> { [TableFeatures.ColumnMappingModeKey] = "x" })).Message);
     }
+
+    [Theory]
+    [InlineData("""{"metaData":{"id":"t","schemaString":"{}","partitionColumns":["a",null]}}""", "The list 'partitionColumns' holds a null.")]
+    [InlineData("""{"protocol":{"minReaderVersion":1,"minWriterVersion":2,"writerFeatures":[null]}}""", "The list 'writerFeatures' holds a null.")]
+    [InlineData("""{"protocol":{"minReaderVersion":4294967297,"minWriterVersion":2}}""", "The field 'minReaderVersion' of a 'protocol' action is 4294967297")]
+    [InlineData("""{"add":{"path":"a","size":1,"modificationTime":1,"dataChange":true,"deletionVector":{"storageType":"u","pathOrInlineDv":"x","sizeInBytes":-1,"cardinality":1}}}""", "The field 'sizeInBytes' of a 'deletionVector' action is -1")]
+    public void Odd_values_in_actions_are_refused_naming_the_field(string line, string refusal) =>
+        Assert.Contains(refusal, Assert.Throws<DeltaException>(() => ActionParser.ParseCommit(Encoding.UTF8.GetBytes(line))).Message);
+
+    [Fact]
+    public void A_column_invariant_that_is_not_an_object_is_a_protocol_refusal()
+    {
+        StructType schema = StructType.Parse("""{"type":"struct","fields":[{"name":"x","type":"integer","nullable":true,"metadata":{"delta.invariants":"[1]"}}]}""");
+        Assert.Contains("column invariant of 'x'", Assert.Throws<DeltaProtocolException>(() => Constraints.Of(schema, new Dictionary<string, string>())).Message);
+    }
 }
