@@ -207,21 +207,11 @@ internal static class UniformSchema
             return Encoding.UTF8.GetBytes(Unquote(s));
         }
 
-        static DateTime Instant(string s) =>
-            DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTimeOffset offset) && HasZone(s)
-                ? offset.UtcDateTime
-                : Local(s); // a timestamp without a zone is read as UTC, as Delta's converter reads it
+        // An offset or Z converts to UTC; a timestamp without a zone is read as UTC, as Delta's converter reads it.
+        static DateTime Instant(string s) => Local(s);
 
         static DateTime Local(string s) => DateTime.Parse(s, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal);
 
-        // A zone (Z or an offset) after the time of day, which follows the date after a T or a space.
-        static bool HasZone(string s)
-        {
-            int time = s.IndexOfAny(['T', 't', ' ']);
-            if (time < 0) return false;
-            ReadOnlySpan<char> clock = s.AsSpan(time + 1).TrimEnd();
-            return clock is [.., 'Z' or 'z'] || clock.IndexOfAny('+', '-') >= 0;
-        }
     }
 
     /// <summary>Spark SQL's escapes in a quoted string (<c>\n</c>, <c>\t</c>, <c>\'</c>, <c>\uXXXX</c>, …), as Delta's converter reads them.</summary>
