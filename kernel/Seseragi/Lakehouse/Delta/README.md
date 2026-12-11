@@ -71,7 +71,7 @@ The root namespace holds the entry points; the log's pieces live in the folders 
 | `ChangeFeed.cs` | `ChangeFeed`, `ChangeRange`, `ChangeFile`: the files of row-level changes between versions or times (CDC files, or added and removed files and changed deletion vectors), the snapshot whose schema reads them. |
 | `IcebergCompat.cs` | The writer side of UniForm (IcebergCompat V2 and V3): the checks every commit passes, a new table's properties, nested element/key/value ids, row-tracking field ids. The conversion itself is in `Uniform/`. |
 | `ConvertToDelta.cs` | `CONVERT TO DELTA` in place: Parquet files listed, schema from their footers, partition values from Hive directories, version 0 with footer statistics. |
-| `Vacuum.cs` | `Vacuum`, `VacuumMode`, `VacuumResult`: unreferenced data and deletion-vector files past the retention deleted (Lite from tombstones, Full from a listing), VACUUM START / END commits. |
+| `Vacuum.cs` | `Vacuum`, `VacuumMode`, `VacuumResult`: unreferenced data and deletion-vector files past the retention deleted (Lite from the commits made before the retention since the last vacuum, Full from a listing that passes over hidden names and UniForm's Iceberg metadata), VACUUM START / END commits, `_last_vacuum_info`. |
 | `Restore.cs` | `Restore`, `RestoreResult`: `RESTORE` as a new commit (files added back and removed, metadata brought back, identity high-water marks and checkpoint protection kept). |
 | `FilePrefixes.cs` | `delta.randomizeFilePrefixes` / `delta.randomPrefixLength`: random prefixes for data and deletion-vector files. |
 | `FileTypes.cs` | Footer checks for REORG: a file holding a column in an older type, or data of a dropped column. |

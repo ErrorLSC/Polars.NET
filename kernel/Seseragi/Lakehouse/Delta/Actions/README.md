@@ -22,8 +22,9 @@ Parquet checkpoint's rows into actions, the writer of commit lines, file statist
 | `ActionParser.cs` | The log's JSON read token by token into actions, only the fields an action has; partition maps shared between adds that hold the same values. |
 | `CheckpointActions.cs` | Actions from a Parquet checkpoint's Arrow batches: columns resolved per batch, partition maps and statistics bytes shared. |
 | `ParsedStatsText.cs` | A checkpoint's `add.stats_parsed` struct turned into the statistics JSON delta-spark writes (for checkpoints that hold only the struct). |
+| `ActionValues.cs` | What the JSON and checkpoint readers share: their refusal of a missing field, numbers narrowed to 32 bits (refused when they do not fit), maps without null values. |
 | `ActionWriter.cs` | Actions written as commit lines, to a buffer or a stream. |
 | `JsonText.cs` | Small JSON texts kept inside the log's strings (operation parameters, field metadata). |
 | `FileStats.cs` | A view of `add.stats` (`numRecords`, `tightBounds`, min, max and null count by column path); `WithLooseBounds` for a file that gains a deletion vector. |
-| `DeletionVectorDescriptor.cs` | Where a deletion vector is (inline, a UUID-relative file, an absolute path): its unique id, file path, inline bytes; the Z85 codec of inline vectors and UUIDs. |
+| `DeletionVectorDescriptor.cs` | Where a deletion vector is (inline, a UUID-relative file, an absolute path): its unique id, file path, inline bytes (Z85 text, decoded by Sazanami's `Z85`). |
 | `DeletionVector.cs` | A deletion vector as a `RoaringBitmap64`: read from its descriptor (checksum and cardinality checked), built, unioned, serialized, written to a file or inline. |
