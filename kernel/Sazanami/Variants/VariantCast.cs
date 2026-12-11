@@ -351,7 +351,7 @@ internal static class VariantCast
                 result = (int)(Math.DivRem(micros, MicrosPerDay, out long rest) - (rest < 0 ? 1 : 0));
                 return true;
             case VariantKind.String:
-                return SparkDates.TryParseDate(Trimmed(v), out result);
+                return SparkDates.TryParseDate(Text(v), out result);
             default:
                 return false;
         }
@@ -374,7 +374,7 @@ internal static class VariantCast
                 result = v.GetDate() * MicrosPerDay;
                 return true;
             case VariantKind.String:
-                return SparkDates.TryParseTimestamp(Trimmed(v), local, out result);
+                return local ? SparkDates.TryParseTimestampNtz(Text(v), allowZone: true, out result) : SparkDates.TryParseTimestamp(Text(v), out result);
             case VariantKind.Int8 or VariantKind.Int16 or VariantKind.Int32 or VariantKind.Int64 when !local:
                 long seconds = v.GetInt64();
                 if (seconds > long.MaxValue / MicrosPerSecond || seconds < long.MinValue / MicrosPerSecond) return false;
@@ -398,6 +398,9 @@ internal static class VariantCast
     // ---- helpers -----------------------------------------------------------------------------------------------------
 
     private static string Trimmed(in VariantValue v) => Encoding.UTF8.GetString(v.GetBytes()).Trim();
+
+    // SparkDates trims as Spark does (whitespace and control characters only).
+    private static string Text(in VariantValue v) => Encoding.UTF8.GetString(v.GetBytes());
 
     private static void Write(IBufferWriter<byte> output, ReadOnlySpan<byte> bytes)
     {

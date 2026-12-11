@@ -30,6 +30,8 @@
     <None Include="TestData\temporal\*.tsv" CopyToOutputDirectory="PreserveNewest" />
     <!-- Spark 4.1's parse_json bytes, for the JSON to variant tests (gen_parse_json.py) -->
     <None Include="TestData\variants\*.jsonl" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Spark 4.2's casts of date and timestamp text, for the SparkDates tests (gen_spark_dates.py) -->
+    <None Include="TestData\spark_dates\*.jsonl" CopyToOutputDirectory="PreserveNewest" />
     <!-- liblzo2's lzo1x_1 / lzo1x_999 blocks of known inputs, for the LZO tests (gen_lzo_vectors.py) -->
     <None Include="TestData\lzo\*.raw;TestData\lzo\*.lzo" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

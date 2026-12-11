@@ -23,7 +23,6 @@ formatting numbers and dates as Java prints them, of your own.
 | Variant values shredded into a layout of typed columns | `VariantShredder.Shred` |
 | A double or float as Java's `Double.toString` / `Float.toString` prints it | `JavaNumbers` (`Double`, `Float`) |
 | Dates, times and timestamps as Java's ISO formats print them, any year | `JavaTime` (`Date`, `DateTime`, `DateTimeNanos`, `Time`) |
-| Date and timestamp text as Spark's casts read it | `SparkDates` (`TryParseDate`, `TryParseTimestamp`) |
 
 `VariantCast` holds the conversions `VariantGet.As` makes, as Spark's `try_variant_get` makes them.
 

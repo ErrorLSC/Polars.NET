@@ -156,13 +156,7 @@ internal static partial class IsoTemporal
         if (text.Length != 10 || text[4] != '-' || text[7] != '-'
             || !Digits(text[..4], out int year) || !Digits(text.Slice(5, 2), out int month) || !Digits(text.Slice(8, 2), out int day)) return false;
         if (month is < 1 or > 12 || day < 1 || day > DateTime.DaysInMonth(Math.Max(year, 1), month) || year == 0) return false;
-        // Howard Hinnant's days_from_civil.
-        long y = month <= 2 ? year - 1 : year;
-        long era = (y >= 0 ? y : y - 399) / 400;
-        long yoe = y - era * 400;
-        long doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
-        long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        days = era * 146_097 + doe - 719_468;
+        days = DaysFromCivil(year, month, day);
         return true;
     }
 

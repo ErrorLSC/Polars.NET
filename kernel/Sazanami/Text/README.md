@@ -20,6 +20,7 @@ a decoder or a record splitter of your own.
 | `double` / `float` as text, as the engine writes it | `FloatText` (layouts) over `ShortestDouble` (the shortest round-trip digits) |
 | Decimals as plain text and back | `DecimalText` |
 | Eight ASCII digits at once | `AsciiDigits` |
+| Date and timestamp text as Spark's casts read it (variant casts; Delta's partition values and statistics) | `SparkDates` (`TryParseDate`, `TryParseTimestamp`, `TryParseTimestampNtz`) |
 | ISO 8601 dates, times, timestamps and durations (JSON) | `IsoTemporal` (read exactly to the nanosecond, and written as the engine writes them; .NET's TimeSpan text read too) |
 | Pieces of temporal text for other layouts (CSV): a clock, a fixed number of digits, an offset as `±HHMM` | `IsoTemporal` (`FormatClock`, `FormatDigits`, `FormatOffset(compact: true)`) |
 | A timestamp of a unit split into whole seconds and the rest, seconds into days and the second of the day, a Date64 into days (all floored) | `IsoTemporal` (`FloorSeconds`, `FloorDays`, `DaysOfMillis`) |
@@ -86,6 +87,9 @@ sequential reader reads it:
 
 ## Temporal values
 
+* **`SparkDates`** is Spark's cast grammar, not ISO's: unpadded fields, a zone only after the seconds, Java's zone
+  ids (short ids, regions through the system's time zones). It refuses a time without a date and a region zone before
+  1973 (where .NET's offsets lose Java's seconds); its tests compare it with Spark's casts of a generated corpus.
 * **`IsoTemporal`** reads ISO 8601 text exactly, leaving a unit coarser than the text to the caller, and writes it as
   the engine writes JSON: durations as ISO 8601 seconds (`PT1.5S`, zero `P0D`). The CSV writer builds its own layouts
   from the same pieces. Writers split a timestamp before formatting it with `FloorSeconds` (a constant divisor per
