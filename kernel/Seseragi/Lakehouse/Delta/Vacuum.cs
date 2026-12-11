@@ -107,9 +107,10 @@ public static class Vacuum
                         $"version {timeline.EarliestVersion}, and no vacuum recorded how far it read the log since then. Please run VACUUM FULL.");
                 long start = Math.Min(snapshot.Version, lastVacuumed + 1 ?? timeline.EarliestVersion);
                 HashSet<string> seen = new(StringComparer.Ordinal);
+                // Each commit where the timeline has it: a catalog's ratified commits not yet published are read too.
                 for (long version = start; version <= end; version++)
                 {
-                    if (await ActionParser.ParseFileAsync(fileSystem, LogFile.CommitPath(version), async, cancellationToken).ConfigureAwait(false) is not { } actions) continue;
+                    if (await ActionParser.ParseFileAsync(fileSystem, timeline.PathOf(version), async, cancellationToken).ConfigureAwait(false) is not { } actions) continue;
                     foreach (DeltaAction action in actions)
                     {
                         (string Path, long Size, DeletionVectorDescriptor? Vector)? removed = action switch

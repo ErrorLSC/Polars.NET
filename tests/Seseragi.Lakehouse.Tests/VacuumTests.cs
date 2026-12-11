@@ -173,4 +173,35 @@ public class VacuumTests
     [InlineData("data/metadata/f.parquet", "", true, true)]
     public void HiddenFiles_AsSparkJudgesEveryName(string path, string partitionColumn, bool icebergMetadata, bool hidden) =>
         Assert.Equal(hidden, Vacuum.IsHidden(path, partitionColumn.Length == 0 ? [] : [partitionColumn], icebergMetadata));
+
+    [Fact]
+    public void Full_DeletesTheFileOfARemoveWithoutATime_AsSparkReadsItAsTimeZero()
+    {
+        var fs = new MemoryFileSystem();
+        var metadata = new MetadataAction { Id = "t", SchemaString = """{"type":"struct","fields":[{"name":"id","type":"long","nullable":true,"metadata":{}}]}""" };
+        Transaction.Create(fs, new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 2 }, metadata).Commit();
+        Transaction.Start(fs, Snapshot.Load(fs), "WRITE").Add(new AddAction { Path = "a.parquet", Size = 10 }).Commit();
+        Transaction.Start(fs, Snapshot.Load(fs), "DELETE").Add(new RemoveAction { Path = "a.parquet" }).Commit();
+        fs.PutBytes("a.parquet", [1, 2, 3]);
+
+        Assert.Equal(["a.parquet"], Vacuum.Run(fs, Snapshot.Load(fs), mode: VacuumMode.Full, now: Now).Files);
+    }
+
+    [Fact]
+    public void Lite_DeletesTheChangeDataFilesOfCommitsBeforeTheRetention()
+    {
+        var fs = new MemoryFileSystem();
+        var metadata = new MetadataAction { Id = "t", SchemaString = """{"type":"struct","fields":[{"name":"id","type":"long","nullable":true,"metadata":{}}]}""" };
+        Transaction.Create(fs, new ProtocolAction { MinReaderVersion = 1, MinWriterVersion = 2 }, metadata).Commit();
+        Transaction.Start(fs, Snapshot.Load(fs), "WRITE").Add(new AddAction { Path = "a.parquet", Size = 10 })
+            .Add(new CdcAction { Path = "_change_data/cdc-old.parquet", Size = 7 }).Commit();
+        Transaction.Start(fs, Snapshot.Load(fs), "WRITE").Add(new CdcAction { Path = "_change_data/cdc-new.parquet", Size = 8 }).Commit();
+        CommittedAt(fs, 20, 10, 1);
+        fs.PutBytes("_change_data/cdc-old.parquet", [1]);
+        fs.PutBytes("_change_data/cdc-new.parquet", [1]);
+
+        VacuumResult result = Vacuum.Run(fs, Snapshot.Load(fs), now: Now);
+        Assert.Equal(["_change_data/cdc-old.parquet"], result.Files);
+        Assert.Equal(7, result.Bytes);
+    }
 }

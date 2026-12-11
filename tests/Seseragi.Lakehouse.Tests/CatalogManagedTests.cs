@@ -338,4 +338,18 @@ public class CatalogManagedTests
                 ? throw new IOException("publish failed")
                 : base.TryCreateAsync(path, content, async, cancellationToken);
     }
+
+    [Fact]
+    public void LiteVacuum_ReadsRatifiedCommitsNotYetPublished()
+    {
+        var (store, catalog) = NewTable();
+        catalog.RatifyStaged(1, string.Join("\n", CommitInfoLine(1001), Lines.Add("a.parquet")));
+        catalog.RatifyStaged(2, string.Join("\n", CommitInfoLine(1002), Lines.Remove("a.parquet")));
+        store.PutBytes("a.parquet", [1, 2, 3]);
+        var fs = new CatalogManagedFileSystem(store, catalog);
+
+        VacuumResult result = Vacuum.Run(fs, Snapshot.Load(fs), now: DateTimeOffset.FromUnixTimeMilliseconds(1002).AddDays(30));
+        Assert.Equal(["a.parquet"], result.Files);
+        Assert.Null(store.ReadAll("a.parquet"));
+    }
 }
