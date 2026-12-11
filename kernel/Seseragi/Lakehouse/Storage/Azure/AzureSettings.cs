@@ -233,7 +233,7 @@ internal sealed record AzureSettings(string ServiceUrl, string Account, AzureAut
     internal static AzureAuth? SasAuth(string sas, out string? reason)
     {
         string decoded = Uri.UnescapeDataString(sas);
-        var pairs = new List<KeyValuePair<string, string>>();
+        List<KeyValuePair<string, string>> pairs = [];
         foreach (string part in decoded.TrimStart('?').Split('&'))
         {
             if (string.IsNullOrWhiteSpace(part)) continue;

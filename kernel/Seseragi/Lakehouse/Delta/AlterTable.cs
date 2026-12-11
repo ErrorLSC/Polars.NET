@@ -86,7 +86,7 @@ public static partial class AlterTable
         ArgumentNullException.ThrowIfNull(table);
         ArgumentNullException.ThrowIfNull(properties);
         var change = new Change(table);
-        var recorded = new List<KeyValuePair<string, string>>();
+        List<KeyValuePair<string, string>> recorded = [];
         foreach (var (key, value) in properties)
         {
             ArgumentNullException.ThrowIfNull(value, nameof(properties));
@@ -134,7 +134,7 @@ public static partial class AlterTable
         ArgumentNullException.ThrowIfNull(table);
         ArgumentNullException.ThrowIfNull(features);
         var change = new Change(table);
-        var recorded = new List<KeyValuePair<string, string>>();
+        List<KeyValuePair<string, string>> recorded = [];
         foreach (string name in features)
         {
             string feature = FeatureToAdd(name);
@@ -193,7 +193,7 @@ public static partial class AlterTable
         if (table.Protocol.MinReaderVersion < 3) properties.Add(new(MinReaderVersionKey, "3"));
 
         var change = new Change(table);
-        var recorded = new List<KeyValuePair<string, string>>();
+        List<KeyValuePair<string, string>> recorded = [];
         foreach (var (key, value) in properties) recorded.Add(new(change.Apply(key, value, refuseUnknown: true), value));
         // As on CREATE: the atomic conversion property, the table's own value kept.
         change.SetIfAbsent(IcebergCompat.AtomicConversionKey, "true");
