@@ -1,13 +1,15 @@
+using System.Buffers;
 using System.Globalization;
 using System.Numerics;
 using System.Text;
+using Kaminari.Sazanami.Buffers;
 
 namespace Kaminari.Sazanami.Text;
 
 /// <summary>
 /// Decimals as plain text and back: an unscaled value and a scale as Java's <c>BigDecimal.toPlainString</c> writes them
 /// (every digit, no exponent), optionally without the fraction's trailing zeros (as after <c>stripTrailingZeros</c>, the
-/// text of Hive's and ORC's decimals); exact decimal text to a Decimal128 unscaled value.
+/// text of Hive's and ORC's decimals); exact decimal text (UTF-8 or UTF-16) to a Decimal128 unscaled value.
 /// </summary>
 internal static class DecimalText
 {
@@ -77,6 +79,17 @@ internal static class DecimalText
         if (strip) fraction = fraction.TrimEnd('0');
         string text = fraction.Length == 0 ? whole : $"{whole}.{fraction}";
         return unscaled.Sign < 0 ? "-" + text : text;
+    }
+
+    /// <inheritdoc cref="TryParse(ReadOnlySpan{byte}, int, int, out Int128)"/>
+    [System.Runtime.CompilerServices.SkipLocalsInit] // every byte read is written by the transcoding first
+    public static bool TryParse(ReadOnlySpan<char> text, int precision, int scale, out Int128 unscaled)
+    {
+        unscaled = 0;
+        // Decimal text is ASCII: other text is no decimal.
+        using NativeArray<byte>? large = text.Length > 128 ? new NativeArray<byte>(text.Length) : null;
+        Span<byte> ascii = large is null ? stackalloc byte[128] : large.Span;
+        return Ascii.FromUtf16(text, ascii, out int length) == OperationStatus.Done && TryParse(ascii[..length], precision, scale, out unscaled);
     }
 
     /// <summary>

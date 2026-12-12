@@ -83,7 +83,9 @@ sequential reader reads it:
 * **`ShortestDouble`** gives the shortest digits that read back as the value (Schubfach); **`FloatText`** lays them out
   as the engine's writers do (default, scientific, decimal, or rounded to a number of decimals).
 * **`DecimalText`** writes an unscaled value and a scale as plain text (as Java's `toPlainString`, optionally without
-  trailing zeros) and reads exact decimal text back to a Decimal128 unscaled value.
+  trailing zeros) and reads exact decimal text back to a Decimal128 unscaled value: UTF-8 or UTF-16, an exponent
+  allowed, refused when finer than the scale or beyond the precision (no rounding, no cutting, no spaces). Read
+  decimal text with it rather than by hand.
 
 ## Temporal values
 

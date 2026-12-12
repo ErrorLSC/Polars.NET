@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using Kaminari.Sazanami.Json;
+using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Lakehouse.Catalog.Http;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
@@ -186,7 +187,7 @@ internal static class PlannedTasks
                 (PrimitiveKind.TimestampTz, JsonTokenType.String) => Since(text!, zoned: true) / 1000,
                 (PrimitiveKind.TimestampNs, JsonTokenType.String) => Since(text!, zoned: false),
                 (PrimitiveKind.TimestampTzNs, JsonTokenType.String) => Since(text!, zoned: true),
-                (PrimitiveKind.Decimal, JsonTokenType.String) => Decimal(text!, type.Scale),
+                (PrimitiveKind.Decimal, JsonTokenType.String) => Decimal(JsonFields.Utf8(s, slot, path), type),
                 (PrimitiveKind.Uuid, JsonTokenType.String) => Convert.FromHexString(text!.Replace("-", "", StringComparison.Ordinal)),
                 (PrimitiveKind.Binary or PrimitiveKind.Fixed, JsonTokenType.String) => Convert.FromHexString(text!),
                 _ => throw Invalid($"{path} has the partition value {Encoding(s, slot)}, not a value of {type}"),
@@ -216,19 +217,11 @@ internal static class PlannedTasks
         return (at - DateTimeOffset.UnixEpoch).Ticks / TimeSpan.TicksPerSecond * 1_000_000_000L + nanos;
     }
 
-    /// <summary>A decimal's text (<c>-12.34</c>) unscaled at <paramref name="scale"/>.</summary>
-    private static IcebergDecimal Decimal(string text, int scale)
-    {
-        string t = text.Trim();
-        bool negative = t.StartsWith('-');
-        if (negative || t.StartsWith('+')) t = t[1..];
-        int dot = t.IndexOf('.', StringComparison.Ordinal);
-        string digits = dot < 0 ? t : t[..dot], fraction = dot < 0 ? "" : t[(dot + 1)..];
-        if (fraction.Length > scale || digits.Length + fraction.Length == 0 || !(digits + fraction).All(char.IsAsciiDigit))
-            throw new FormatException($"'{text}' is not a decimal of scale {scale}");
-        Int128 unscaled = Int128.Parse(digits + fraction.PadRight(scale, '0'), CultureInfo.InvariantCulture);
-        return new IcebergDecimal(negative ? -unscaled : unscaled, scale);
-    }
+    /// <summary>A decimal's text (<c>-12.34</c>) unscaled at the type's scale: exactly, within its precision (<see cref="DecimalText"/>).</summary>
+    private static IcebergDecimal Decimal(ReadOnlySpan<byte> text, IcebergPrimitive type) =>
+        DecimalText.TryParse(text, type.Precision, type.Scale, out Int128 unscaled)
+            ? new IcebergDecimal(unscaled, type.Scale)
+            : throw new FormatException("it has more digits after the point than the scale, or more in all than the precision, or is no decimal");
 
     private static string Encoding(ReadOnlySpan<byte> s, JsonSlot slot) => System.Text.Encoding.UTF8.GetString(JsonFields.Text(s, slot));
 

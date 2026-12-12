@@ -105,6 +105,24 @@ public sealed class IcebergOrcWriteTests
     private sealed record AllTypes(long id, bool? b, int? i, float? f, double? d, decimal? dec, string s, byte[] bin, DateOnly? day, DateTime? naive,
         DateTimeOffset? instant, TimeOnly? t, Inner inner, List<int?> nums, Dictionary<string, long?> tags);
 
+    [Theory]
+    [InlineData("12.5", 1250)]
+    [InlineData("-12.5", -1250)]
+    [InlineData("12", 1200)]
+    [InlineData("1.25e1", 1250)] // an exponent read, not taken for digits
+    [InlineData("12.500", 1250)]
+    public void OrcDecimalStatistics_AreReadExactly(string text, long unscaled) =>
+        Assert.Equal(unscaled, OrcDataFiles.Unscaled(text, new IcebergPrimitive(PrimitiveKind.Decimal, Precision: 10, Scale: 2)));
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("12.345")]
+    [InlineData("123456789.5")]
+    [InlineData("1x")]
+    public void OrcDecimalStatistics_NotOfTheType_AreRefused(string text) =>
+        Assert.Contains("is not a value of decimal(10, 2)",
+            Assert.Throws<IcebergException>(() => OrcDataFiles.Unscaled(text, new IcebergPrimitive(PrimitiveKind.Decimal, Precision: 10, Scale: 2))).Message);
+
     [Fact]
     public void EveryTypeWrittenToOrcDataFiles_ReadsBackAsWritten()
     {

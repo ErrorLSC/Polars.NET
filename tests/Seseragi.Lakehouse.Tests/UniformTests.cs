@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Uniform;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 
 namespace Seseragi.Lakehouse.Tests;
@@ -133,6 +134,31 @@ public class UniformTests
         int days = new DateOnly(2024, 1, 2).DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
         Assert.Equal([(1, (long)days), (2, micros), (3, micros)],
             lower.Select(static b => (b.Id, b.Value.Length == 4 ? (long)BinaryPrimitives.ReadInt32LittleEndian(b.Value) : BinaryPrimitives.ReadInt64LittleEndian(b.Value))));
+    }
+
+    [Fact]
+    public void Decimals_are_read_exactly()
+    {
+        // Partition text and statistics at the column's scale, within its precision; finer text is no value (a
+        // partition value refused, a statistic no bound), never cut.
+        var metadata = new MetadataAction
+        {
+            Id = "t",
+            SchemaString = $$"""{"type":"struct","fields":[{{Column(1, "price", "decimal(10,2)")}}]}""",
+            PartitionColumns = ["price"],
+        };
+        var spec = new PartitionSpec(0, [new PartitionField([1], 1000, "price", new Transform(TransformKind.Identity, 0, "identity"))]);
+        var files = new UniformFiles("file:///tmp/t", metadata, spec);
+        Assert.Equal([new IcebergDecimal(1250, 2)], files.Partition(new Dictionary<string, string?> { ["col-1"] = "12.5" }));
+        Assert.Equal([new IcebergDecimal(-1250, 2)], files.Partition(new Dictionary<string, string?> { ["col-1"] = " -12.500 " }));
+        Assert.Equal([null], files.Partition(new Dictionary<string, string?> { ["col-1"] = "__HIVE_DEFAULT_PARTITION__" }));
+        Assert.Contains("'12.345' is not a decimal(10,2)",
+            Assert.Throws<DeltaException>(() => files.Partition(new Dictionary<string, string?> { ["col-1"] = "12.345" })).Message);
+        Assert.Throws<DeltaException>(() => files.Partition(new Dictionary<string, string?> { ["col-1"] = "123456789.5" }));
+
+        var (_, lower, upper) = files.Metrics("""{"numRecords":2,"minValues":{"col-1":1.239},"maxValues":{"col-1":1.5E+1}}""");
+        Assert.Empty(lower);
+        Assert.Equal("05DC", Convert.ToHexString(Assert.Single(upper).Value)); // 1500
     }
 
     [Fact]

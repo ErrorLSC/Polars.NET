@@ -193,7 +193,7 @@ internal static class UniformSchema
 
         // At the column's scale, all its digits (past .NET's decimal too); more fraction digits are rounded.
         static string Decimal(string s, DecimalType d) =>
-            DecimalText.TryParse(Encoding.UTF8.GetBytes(s), d.Precision, d.Scale, out Int128 unscaled)
+            DecimalText.TryParse(s, d.Precision, d.Scale, out Int128 unscaled)
                 ? DecimalText.Format(unscaled, d.Scale, strip: false)
                 : decimal.Parse(s, NumberStyles.Float, CultureInfo.InvariantCulture).ToString("F" + d.Scale.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
 

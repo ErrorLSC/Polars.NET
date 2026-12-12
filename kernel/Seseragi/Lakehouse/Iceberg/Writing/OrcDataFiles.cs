@@ -3,6 +3,7 @@ using Kaminari.Seseragi.Files.Orc;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Sazanami.Kernels;
+using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
@@ -101,7 +102,7 @@ internal static class OrcDataFiles
         PrimitiveKind.Float when range is var (min, max) => (LittleEndianBytes.Single((float)min), LittleEndianBytes.Single((float)max)),
         PrimitiveKind.Double when range is var (min, max) => (LittleEndianBytes.Double(min), LittleEndianBytes.Double(max)),
         PrimitiveKind.Decimal when s is { DecimalMin: string min, DecimalMax: string max } =>
-            (TwosComplement.MinimalBigEndian(Unscaled(min, type.Scale)), TwosComplement.MinimalBigEndian(Unscaled(max, type.Scale))),
+            (TwosComplement.MinimalBigEndian(Unscaled(min, type)), TwosComplement.MinimalBigEndian(Unscaled(max, type))),
         // A string ORC cut by its statistics' length keeps no bound on that side (lowerBound / upperBound instead).
         PrimitiveKind.String => (s.StringMin, s.StringMax),
         _ => (null, null),
@@ -112,20 +113,8 @@ internal static class OrcDataFiles
 
     private static long MaxNanos(OrcColumnStatistics s) => s.TimestampMaxNanos is int n and not 0 ? n - 1 : 999_999;
 
-
-    /// <summary>A decimal as ORC's statistics write it (plain text, trailing zeros of the fraction left out) as an unscaled value of <paramref name="scale"/>.</summary>
-    internal static Int128 Unscaled(string text, int scale)
-    {
-        ReadOnlySpan<char> t = text.AsSpan().Trim();
-        bool negative = t is ['-', ..];
-        if (t is ['-' or '+', ..]) t = t[1..];
-        int dot = t.IndexOf('.');
-        ReadOnlySpan<char> whole = dot < 0 ? t : t[..dot], fraction = dot < 0 ? [] : t[(dot + 1)..];
-        if (fraction.Length > scale) throw new IcebergException($"The ORC decimal statistic {text} has more digits after the point than the scale {scale}.");
-        Int128 value = 0;
-        foreach (char c in whole) value = value * 10 + (c - '0');
-        foreach (char c in fraction) value = value * 10 + (c - '0');
-        for (int i = fraction.Length; i < scale; i++) value *= 10;
-        return negative ? -value : value;
-    }
+    /// <summary>A decimal as ORC's statistics write it (plain text, trailing zeros of the fraction left out) as an unscaled value of the type's scale.</summary>
+    internal static Int128 Unscaled(string text, IcebergPrimitive type) =>
+        DecimalText.TryParse(text, type.Precision, type.Scale, out Int128 unscaled) ? unscaled : throw new IcebergException(
+            $"The ORC decimal statistic {text} is not a value of {type}: it has more digits after the point than the scale, or more in all than the precision.");
 }

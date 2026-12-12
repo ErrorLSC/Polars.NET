@@ -19,7 +19,24 @@ public class DecimalTextTests
             bool ok = DecimalText.TryParse(Encoding.ASCII.GetBytes(text), precision, scale, out Int128 value);
             BigInteger? expected = Reference(text, precision, scale);
             Assert.True(ok == expected is not null && (!ok || (BigInteger)value == expected), $"'{text}' at ({precision}, {scale}): {ok} {value}, expected {expected?.ToString() ?? "refused"}");
+            // UTF-16 text reads as its UTF-8 does.
+            Assert.Equal(ok, DecimalText.TryParse(text.AsSpan(), precision, scale, out Int128 fromChars));
+            Assert.Equal(value, fromChars);
         }
+    }
+
+    [Fact]
+    public void Utf16_text_is_read_as_ASCII_only()
+    {
+        Assert.True(DecimalText.TryParse("-12.5", 10, 2, out Int128 value));
+        Assert.Equal(-1250, value);
+        Assert.False(DecimalText.TryParse("１2.5", 10, 2, out _)); // a full-width digit
+        Assert.False(DecimalText.TryParse("12.5\u00A0", 10, 2, out _));
+        Assert.False(DecimalText.TryParse(" 12.5", 10, 2, out _));
+        // Past the stack's 128 characters, in native memory.
+        Assert.True(DecimalText.TryParse(new string('0', 300) + "12.50" + new string('0', 300), 10, 2, out Int128 padded));
+        Assert.Equal(1250, padded);
+        Assert.False(DecimalText.TryParse(new string('0', 300) + "１", 10, 2, out _));
     }
 
     [Theory]

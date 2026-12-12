@@ -91,7 +91,7 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
         {
             return column.Type switch
             {
-                DecimalType d => Decimal(text, d.Scale),
+                DecimalType d => Decimal(text.AsSpan().Trim(), d),
                 DeltaPrimitive p => p.Name switch
                 {
                     DeltaPrimitive.String => text,
@@ -174,7 +174,7 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
             object? value = type switch
             {
                 DecimalType d when v.ValueKind is JsonValueKind.Number or JsonValueKind.String =>
-                    Decimal(v.ValueKind == JsonValueKind.String ? v.GetString()! : v.GetRawText(), d.Scale),
+                    Decimal(v.ValueKind == JsonValueKind.String ? v.GetString()! : v.GetRawText(), d),
                 DeltaPrimitive p => p.Name switch
                 {
                     DeltaPrimitive.String when v.ValueKind == JsonValueKind.String => v.GetString()!,
@@ -200,28 +200,11 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
         }
     }
 
-    /// <summary>A decimal's text as its unscaled value at <paramref name="scale"/> (up to 38 digits; digits past the scale are cut).</summary>
-    private static IcebergDecimal Decimal(string text, int scale)
-    {
-        string t = text.Trim();
-        int exponent = 0;
-        int e = t.IndexOfAny(['e', 'E']);
-        if (e >= 0)
-        {
-            exponent = int.Parse(t.AsSpan(e + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
-            t = t[..e];
-        }
-        bool negative = t.StartsWith('-');
-        if (negative || t.StartsWith('+')) t = t[1..];
-        int dot = t.IndexOf('.');
-        string digits = dot < 0 ? t : t[..dot] + t[(dot + 1)..];
-        int fraction = (dot < 0 ? 0 : t.Length - dot - 1) - exponent; // digits after the point
-        if (digits.Length == 0 || !digits.All(char.IsAsciiDigit)) throw new FormatException($"'{text}' is not a decimal");
-        if (fraction > scale) digits = digits[..Math.Max(0, digits.Length - (fraction - scale))];
-        else digits += new string('0', scale - fraction);
-        Int128 unscaled = digits.Length == 0 ? Int128.Zero : Int128.Parse(digits, NumberStyles.None, CultureInfo.InvariantCulture);
-        return new IcebergDecimal(negative ? -unscaled : unscaled, scale);
-    }
+    /// <summary>A decimal's text as its unscaled value at the type's scale: exactly, within its precision (<see cref="DecimalText"/>).</summary>
+    private static IcebergDecimal Decimal(ReadOnlySpan<char> text, DecimalType type) =>
+        DecimalText.TryParse(text, type.Precision, type.Scale, out Int128 unscaled)
+            ? new IcebergDecimal(unscaled, type.Scale)
+            : throw new FormatException($"'{text}' is not a {type}: it has more digits after the point than the scale, or more in all than the precision");
 
     private static int Days(DateOnly date) => date.DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
 }

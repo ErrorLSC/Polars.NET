@@ -96,6 +96,30 @@ public class IcebergRestPlanningTests
 
     private const string Plan = "/v1/namespaces/c/tables/t/plan", FetchTasks = "/v1/namespaces/c/tables/t/tasks";
 
+    [Theory]
+    [InlineData("\"123.45\"", 12345)]
+    [InlineData("\"-1.5\"", -150)]
+    [InlineData("\"1.25e1\"", 1250)]
+    [InlineData("\"1.500\"", 150)]
+    public void PlannedDecimals_AreReadExactly(string json, long unscaled)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(json);
+        Assert.Equal(new IcebergDecimal(unscaled, 2),
+            PlannedTasks.Value(bytes, JsonFields.Root(bytes), new IcebergPrimitive(PrimitiveKind.Decimal, Precision: 5, Scale: 2), "partition"));
+    }
+
+    [Theory]
+    [InlineData("\"1234.5\"")]   // six digits at scale 2: beyond the precision 5
+    [InlineData("\"1.234\"")]
+    [InlineData("\" 1.5\"")]
+    [InlineData("\"\"")]
+    public void PlannedDecimals_NotOfTheType_AreRefused(string json)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(json);
+        Assert.Contains("not a value of decimal(5, 2)", Assert.Throws<IcebergException>(() =>
+            PlannedTasks.Value(bytes, JsonFields.Root(bytes), new IcebergPrimitive(PrimitiveKind.Decimal, Precision: 5, Scale: 2), "partition")).Message);
+    }
+
     [Fact]
     public void A_completed_plan_brings_its_tasks_and_those_of_its_plan_tasks_each_fetch_naming_the_next()
     {
