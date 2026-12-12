@@ -1,6 +1,4 @@
 using System.Buffers;
-using System.Buffers.Binary;
-using System.IO.Hashing;
 using Kaminari.Sazanami.Bitmaps;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Encodings;
@@ -15,8 +13,6 @@ namespace Kaminari.Seseragi.Lakehouse.Delta.Actions;
 /// </summary>
 public sealed class DeletionVector(RoaringBitmap64 rows) : IDisposable
 {
-    private const int Magic = 1681511377;
-
     /// <summary>The deleted row positions.</summary>
     public RoaringBitmap64 Rows { get; } = rows ?? throw new ArgumentNullException(nameof(rows));
 
@@ -81,17 +77,17 @@ public sealed class DeletionVector(RoaringBitmap64 rows) : IDisposable
         using var buffer = new NativeBufferWriter(size + 8);
         Memory<byte> memory = buffer.GetMemory(size + 8)[..(size + 8)];
         int read = await fileSystem.ReadRangeAsync(path, offset, memory, null, async, cancellationToken).ConfigureAwait(false) is { } done ? done.Count : -1;
-        Span<byte> block = memory.Span;
-        if (read < size + 8 || BinaryPrimitives.ReadInt32BigEndian(block) != size)
+        if (read < size + 8)
             throw NotConformant(path, read < 0
                 ? "the file does not exist (a vacuum with a retention shorter than the versions read deletes it; and see below)"
-                : read < size + 8 ? "the file is shorter than its descriptor says" : "the size field does not match");
-
-        ReadOnlySpan<byte> data = block.Slice(4, size);
-        uint expected = BinaryPrimitives.ReadUInt32BigEndian(block[(4 + size)..]);
-        if (Crc32.HashToUInt32(data) != expected)
-            throw new DeltaException($"The deletion vector in {path} at offset {offset} fails its checksum.");
-        return Decode(data); // copies into the bitmap: the block goes back to the pool here
+                : "the file is shorter than its descriptor says");
+        // Copied into the bitmap: the block goes back to the pool here.
+        return DeletionVectorBlocks.TryReadBlock(memory.Span, out DeletionVectorDamage damage, out string? detail) ?? throw damage switch
+        {
+            DeletionVectorDamage.Length => NotConformant(path, "the size field does not match"),
+            DeletionVectorDamage.Checksum => new DeltaException($"The deletion vector in {path} at offset {offset} fails its checksum."),
+            _ => Damaged(damage, detail),
+        };
     }
 
     private static DeltaException NotConformant(string path, string detail) => new(
@@ -100,20 +96,12 @@ public sealed class DeletionVector(RoaringBitmap64 rows) : IDisposable
         "Run optimize on the table with the version that wrote it, so that no file carries a deletion vector, then read it again.");
 
     /// <summary>Decodes a serialized deletion vector: the magic number, then a portable 64-bit roaring bitmap.</summary>
-    internal static RoaringBitmap64 Decode(ReadOnlySpan<byte> data)
-    {
-        if (data.Length < 4 || BinaryPrimitives.ReadInt32LittleEndian(data) != Magic)
-            throw new DeltaException(
-                "The deletion vector does not start with the magic number of the protocol; it was not written in the Delta format.");
-        try
-        {
-            return RoaringBitmap64.Deserialize(data[4..]);
-        }
-        catch (InvalidDataException e)
-        {
-            throw new DeltaException($"The deletion vector cannot be decoded: {e.Message}", e);
-        }
-    }
+    internal static RoaringBitmap64 Decode(ReadOnlySpan<byte> data) =>
+        DeletionVectorBlocks.TryReadPayload(data, out DeletionVectorDamage damage, out string? detail) ?? throw Damaged(damage, detail);
+
+    private static DeltaException Damaged(DeletionVectorDamage damage, string? detail) => damage == DeletionVectorDamage.Magic
+        ? new("The deletion vector does not start with the magic number of the protocol; it was not written in the Delta format.")
+        : new($"The deletion vector cannot be decoded: {detail}");
 
     // ------------------------------------------------------------------
     // Writing
@@ -127,7 +115,7 @@ public sealed class DeletionVector(RoaringBitmap64 rows) : IDisposable
     public DeletionVector Union(DeletionVector? other) => new(other is null ? Rows.Clone() : Rows.Union(other.Rows));
 
     /// <summary>The number of bytes <see cref="Serialize"/> writes.</summary>
-    public int SerializedSize => checked(4 + (int)Rows.SerializedSize);
+    public int SerializedSize => DeletionVectorBlocks.PayloadSize(Rows);
 
     /// <summary>
     /// Writes the vector as the protocol serializes it: the magic number, then a 64-bit roaring bitmap array in the
@@ -136,9 +124,7 @@ public sealed class DeletionVector(RoaringBitmap64 rows) : IDisposable
     public void Serialize(IBufferWriter<byte> output)
     {
         ArgumentNullException.ThrowIfNull(output);
-        BinaryPrimitives.WriteInt32LittleEndian(output.GetSpan(4), Magic);
-        output.Advance(4);
-        Rows.Serialize(output);
+        DeletionVectorBlocks.WritePayload(output, Rows);
     }
 
     /// <summary>A descriptor holding this vector inline (storage type <c>i</c>); meant for small vectors.</summary>
@@ -186,13 +172,8 @@ public sealed class DeletionVector(RoaringBitmap64 rows) : IDisposable
         for (int i = 0; i < vectors.Count; i++)
         {
             DeletionVector vector = vectors[i];
-            int offset = file.WrittenCount, size = vector.SerializedSize;
-            placed[i] = (offset, size, vector.Cardinality);
-            BinaryPrimitives.WriteInt32BigEndian(file.GetSpan(4), size);
-            file.Advance(4);
-            vector.Serialize(file);
-            BinaryPrimitives.WriteUInt32BigEndian(file.GetSpan(4), Crc32.HashToUInt32(file.WrittenSpan.Slice(offset + 4, size)));
-            file.Advance(4);
+            int offset = file.WrittenCount;
+            placed[i] = (offset, DeletionVectorBlocks.WriteBlock(file, vector.Rows), vector.Cardinality);
         }
 
         Guid id = Guid.NewGuid();

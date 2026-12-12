@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.Buffers.Binary;
-using System.IO.Hashing;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using Kaminari.Sazanami.Bitmaps;
@@ -15,7 +14,7 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 /// (<c>PFA1</c>, the blobs from offset 4, the footer: <c>PFA1</c>, its JSON, the JSON's length (4 bytes, little-endian),
 /// flags 0 (uncompressed), <c>PFA1</c>), one <c>deletion-vector-v1</c> blob per data file: the length of what follows
 /// but the checksum (4 bytes, big-endian), the magic <c>D1 D3 39 64</c>, the rows as a portable 64-bit Roaring bitmap,
-/// the CRC-32 of magic and bitmap (big-endian) — the serialization Delta's deletion vectors share. The footer names each
+/// the CRC-32 of magic and bitmap (big-endian) — the block Delta's deletion vectors share (<see cref="DeletionVectorBlocks"/>). The footer names each
 /// blob's field (<c>_pos</c>, 2147483645), its snapshot and sequence number as -1 (inherited), its offset and length,
 /// and its <c>referenced-data-file</c> and <c>cardinality</c>. Each vector is a delete file of its own in the manifests
 /// (format <c>PUFFIN</c>, the rows deleted as its record count, the blob's offset and size, the data file it references,
@@ -28,9 +27,6 @@ internal static class DeletionVectorFiles
 
     /// <summary>The magic of a Puffin file (at its start and around its footer).</summary>
     private static ReadOnlySpan<byte> PuffinMagic => "PFA1"u8;
-
-    /// <summary>The magic number of a <c>deletion-vector-v1</c> blob.</summary>
-    private static ReadOnlySpan<byte> VectorMagic => [0xD1, 0xD3, 0x39, 0x64];
 
     /// <summary>What the footer names as the writer.</summary>
     private static readonly string CreatedBy = $"Seseragi {typeof(DeletionVectorFiles).Assembly.GetName().Version?.ToString(3) ?? "0.0.0"}";
@@ -56,13 +52,8 @@ internal static class DeletionVectorFiles
         {
             RoaringBitmap64 rows = vectors[i].Rows;
             if (rows.IsEmpty) throw new IcebergException($"The deletion vector of '{vectors[i].DataFile.FilePath}' deletes no row.");
-            int offset = file.WrittenCount, length = checked(4 + (int)rows.SerializedSize);
-            BinaryPrimitives.WriteInt32BigEndian(file.GetSpan(4), length);
-            file.Advance(4);
-            file.Write(VectorMagic);
-            rows.Serialize(file);
-            BinaryPrimitives.WriteUInt32BigEndian(file.GetSpan(4), Crc32.HashToUInt32(file.WrittenSpan.Slice(offset + 4, length)));
-            file.Advance(4);
+            int offset = file.WrittenCount;
+            DeletionVectorBlocks.WriteBlock(file, rows);
             placed[i] = (offset, file.WrittenCount - offset);
         }
         file.Write(PuffinMagic);

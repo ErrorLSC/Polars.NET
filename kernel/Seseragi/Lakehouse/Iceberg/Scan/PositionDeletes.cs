@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.IO.Hashing;
 using Apache.Arrow;
 using Kaminari.Sazanami.Bitmaps;
 using Kaminari.Sazanami.Buffers;
@@ -24,9 +23,6 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 internal sealed class PositionDeletes(IFileStore? store, Func<string, string> resolve)
 {
     private readonly IFileStore _store = store ?? new LocalFileStore();
-
-    /// <summary>The magic number of a deletion vector blob.</summary>
-    private static ReadOnlySpan<byte> Magic => [0xD1, 0xD3, 0x39, 0x64];
 
     // Per position delete file read: the positions it deletes by data file path.
     private readonly Dictionary<string, Dictionary<string, List<long>>> _files = new(StringComparer.Ordinal);
@@ -177,21 +173,14 @@ internal sealed class PositionDeletes(IFileStore? store, Func<string, string> re
             throw new IcebergException($"{where} cannot be read: {e.Message}", e);
         }
         if (read < size) throw new IcebergException($"{where}: the Puffin file ends before the vector does.");
-        // The length of the magic and the vector (big-endian), the magic, the vector, the CRC-32 of magic and vector (big-endian).
-        int length = BinaryPrimitives.ReadInt32BigEndian(blob);
-        if (length != size - 8) throw new IcebergException($"{where}: the blob's length field ({length}) does not match its size ({size} bytes).");
-        ReadOnlySpan<byte> body = blob.Slice(4, length);
-        if (!body[..4].SequenceEqual(Magic)) throw new IcebergException($"{where} does not start with the magic number of deletion-vector-v1.");
-        if (Crc32.HashToUInt32(body) != BinaryPrimitives.ReadUInt32BigEndian(blob[(4 + length)..]))
-            throw new IcebergException($"{where} fails its checksum.");
-        try
+        return DeletionVectorBlocks.TryReadBlock(blob, out DeletionVectorDamage damage, out string? detail) ?? throw damage switch
         {
-            return RoaringBitmap64.Deserialize(body[4..]);
-        }
-        catch (Exception e) when (e is FormatException or InvalidDataException or ArgumentException)
-        {
-            throw new IcebergException($"{where} is not a valid Roaring bitmap: {e.Message}", e);
-        }
+            DeletionVectorDamage.Length => new IcebergException(
+                $"{where}: the blob's length field ({BinaryPrimitives.ReadInt32BigEndian(blob)}) does not match its size ({size} bytes)."),
+            DeletionVectorDamage.Magic => new IcebergException($"{where} does not start with the magic number of deletion-vector-v1."),
+            DeletionVectorDamage.Checksum => new IcebergException($"{where} fails its checksum."),
+            _ => new IcebergException($"{where} is not a valid Roaring bitmap: {detail}"),
+        };
     }
 
     /// <summary>Opens a delete file at its size from the manifest.</summary>
