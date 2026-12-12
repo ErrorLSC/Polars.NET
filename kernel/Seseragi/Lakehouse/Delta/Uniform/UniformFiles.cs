@@ -2,12 +2,13 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Kaminari.Sazanami.Text;
+using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using DeltaPrimitive = Kaminari.Seseragi.Lakehouse.Delta.Schema.PrimitiveType;
-using Kaminari.Sazanami.Kernels;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta.Uniform;
 
@@ -79,7 +80,7 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
         {
             StructField column = _delta.Fields.First(f => f.FieldId == spec.Fields[i].SourceId);
             string? text = values.TryGetValue(column.PhysicalName, out string? v) ? v : values.GetValueOrDefault(column.Name);
-            partition[i] = text is null or "__HIVE_DEFAULT_PARTITION__" ? null : PartitionValue(text, column, _zone);
+            partition[i] = text is null or HivePaths.NullValue ? null : PartitionValue(text, column, _zone);
         }
         return partition;
     }
@@ -169,27 +170,29 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
     {
         try
         {
-            return type switch
+            // The statistic as the partition value of its type would be, then encoded as one.
+            object? value = type switch
             {
                 DecimalType d when v.ValueKind is JsonValueKind.Number or JsonValueKind.String =>
-                    TwosComplement.MinimalBigEndian(((IcebergDecimal)Decimal(v.ValueKind == JsonValueKind.String ? v.GetString()! : v.GetRawText(), d.Scale)).Unscaled),
+                    Decimal(v.ValueKind == JsonValueKind.String ? v.GetString()! : v.GetRawText(), d.Scale),
                 DeltaPrimitive p => p.Name switch
                 {
-                    DeltaPrimitive.String when v.ValueKind == JsonValueKind.String => Encoding.UTF8.GetBytes(v.GetString()!),
-                    DeltaPrimitive.Integer or DeltaPrimitive.Short or DeltaPrimitive.Byte when v.TryGetInt32(out int i) => LittleEndianBytes.Int32(i),
-                    DeltaPrimitive.Long when v.TryGetInt64(out long l) => LittleEndianBytes.Int64(l),
-                    DeltaPrimitive.Float when v.ValueKind == JsonValueKind.Number && v.GetSingle() is var f && !float.IsNaN(f) => LittleEndianBytes.Single(f),
-                    DeltaPrimitive.Double when v.ValueKind == JsonValueKind.Number && v.GetDouble() is var x && !double.IsNaN(x) => LittleEndianBytes.Double(x),
+                    DeltaPrimitive.String when v.ValueKind == JsonValueKind.String => v.GetString()!,
+                    DeltaPrimitive.Integer or DeltaPrimitive.Short or DeltaPrimitive.Byte when v.TryGetInt32(out int i) => i,
+                    DeltaPrimitive.Long when v.TryGetInt64(out long l) => l,
+                    DeltaPrimitive.Float when v.ValueKind == JsonValueKind.Number && v.GetSingle() is var f && !float.IsNaN(f) => f,
+                    DeltaPrimitive.Double when v.ValueKind == JsonValueKind.Number && v.GetDouble() is var x && !double.IsNaN(x) => x,
                     // As Delta's converter reads statistics: Spark's JSON reader (a wall time with a zone is none).
-                    DeltaPrimitive.Date when v.ValueKind == JsonValueKind.String && SparkDates.TryParseDate(v.GetString(), out int days) => LittleEndianBytes.Int32(days),
+                    DeltaPrimitive.Date when v.ValueKind == JsonValueKind.String && SparkDates.TryParseDate(v.GetString(), out int days) => days,
                     DeltaPrimitive.Timestamp when v.ValueKind == JsonValueKind.String && SparkDates.TryParseTimestamp(v.GetString(), zone, historicOffsets: false, out long micros) =>
-                        LittleEndianBytes.Int64(micros + (upper ? 999 : 0)),
+                        micros + (upper ? 999 : 0),
                     DeltaPrimitive.TimestampNtz when v.ValueKind == JsonValueKind.String && SparkDates.TryParseTimestampNtz(v.GetString(), allowZone: false, out long wall) =>
-                        LittleEndianBytes.Int64(wall + (upper ? 999 : 0)),
+                        wall + (upper ? 999 : 0),
                     _ => null,
                 },
                 _ => null,
             };
+            return value is null ? null : PartitionSummaries.SingleValue(value);
         }
         catch (Exception e) when (e is FormatException or OverflowException or InvalidOperationException)
         {

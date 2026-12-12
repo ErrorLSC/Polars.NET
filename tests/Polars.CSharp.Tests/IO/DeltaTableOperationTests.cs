@@ -636,6 +636,16 @@ public class DeltaTableOperationTests
     });
 
     [Fact]
+    public void Convert_reads_escaped_bytes_of_directories_as_UTF8() => InDirectory("convertutf8", path =>
+    {
+        Parquet(Path.Combine(path, "S=%C3%A9", "f.parquet"), [new IdOnly(1)]);
+        Parquet(Path.Combine(path, "S=%41+b", "f.parquet"), [new IdOnly(2)]);
+        Delta.ConvertToDelta(path, partitionBy: PolarsSchema.From([("S", DataType.String)]), collectStatistics: false);
+
+        Assert.Equal([new Row(1, "é"), new Row(2, "A+b")], Rows<Row>(path).OrderBy(r => r.Id));
+    });
+
+    [Fact]
     public void Convert_lists_as_Spark_lists_and_indexes_the_first_32_columns() => InDirectory("convertspark", root =>
     {
         // A directory whose name starts with _ is a partition directory when it holds a =; other hidden names are passed over.
@@ -715,6 +725,11 @@ public class DeltaTableOperationTests
             Delta.ConvertToDelta(parts, partitionBy: PolarsSchema.From([("P", DataType.Int32)]));
         }));
         Assert.False(Directory.Exists(Path.Combine(parts, "_delta_log")) && Directory.EnumerateFiles(Path.Combine(parts, "_delta_log")).Any());
+
+        string latin1 = Path.Combine(root, "latin1");
+        Parquet(Path.Combine(latin1, "S=caf%E9", "a.parquet"), [new IdOnly(1)]);
+        Assert.StartsWith("The directory 'S=caf%E9' of S=caf%E9/a.parquet escapes bytes that are not UTF-8 text",
+            Refusal(() => Delta.ConvertToDelta(latin1, partitionBy: PolarsSchema.From([("S", DataType.String)]))));
     });
 
     [Fact]

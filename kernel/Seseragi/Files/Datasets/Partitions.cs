@@ -16,8 +16,6 @@ namespace Kaminari.Seseragi.Files;
 /// </summary>
 internal sealed class Partitions
 {
-    private const string NullMarker = "__HIVE_DEFAULT_PARTITION__";
-    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     private Partitions(Field[] fields, IArrowArray[] columns)
     {
@@ -160,40 +158,9 @@ internal sealed class Partitions
             if (equals < 0 || segment.IndexOf('=', equals + 1) >= 0) continue;
             string value = segment[(equals + 1)..];
             if (value.Contains('*')) continue;
-            if (Decode(value) is { } decoded) keys.Add((segment[..equals], decoded));
+            if (HivePaths.Unescape(value) is { } decoded) keys.Add((segment[..equals], decoded));
         }
         return keys;
-    }
-
-    /// <summary>Percent-decoding (a '+' stays); null when the bytes are not UTF-8 or a '%' is not followed by two hex digits.</summary>
-    private static string? Decode(string value)
-    {
-        if (!value.Contains('%')) return value;
-        var bytes = new List<byte>(value.Length);
-        Span<byte> utf8 = stackalloc byte[4];
-        for (int i = 0; i < value.Length; i++)
-        {
-            if (value[i] == '%' && i + 2 < value.Length && byte.TryParse(value.AsSpan(i + 1, 2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out byte b))
-            {
-                bytes.Add(b);
-                i += 2;
-            }
-            else
-            {
-                int chars = char.IsHighSurrogate(value[i]) && i + 1 < value.Length ? 2 : 1;
-                int n = Encoding.UTF8.GetBytes(value.AsSpan(i, chars), utf8);
-                i += chars - 1;
-                foreach (byte x in utf8[..n]) bytes.Add(x);
-            }
-        }
-        try
-        {
-            return StrictUtf8.GetString([.. bytes]);
-        }
-        catch (DecoderFallbackException)
-        {
-            return null;
-        }
     }
 
     private static bool Temporal(IArrowType type) => type is Date32Type or Date64Type or TimestampType or Time32Type or Time64Type or DurationType;
@@ -204,7 +171,7 @@ internal sealed class Partitions
         HashSet<TextKind> kinds = [];
         foreach (string? value in values)
         {
-            if (string.IsNullOrEmpty(value) || value == NullMarker) continue;
+            if (string.IsNullOrEmpty(value) || value == HivePaths.NullValue) continue;
             kinds.Add(TextValues.Infer(value, parseDates));
         }
         return TextValues.Finish(kinds) switch
@@ -244,7 +211,7 @@ internal sealed class Partitions
         for (int i = 0; i < values.Count; i++)
         {
             object? value = values[i];
-            if (value is NullMarker || value is null || value is "" && type is not (StringType or StringViewType))
+            if (value is HivePaths.NullValue || value is null || value is "" && type is not (StringType or StringViewType))
             {
                 nulls++;
                 strings.Add(null);

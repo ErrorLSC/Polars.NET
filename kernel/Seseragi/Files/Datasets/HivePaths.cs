@@ -1,9 +1,12 @@
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Unicode;
 using Apache.Arrow;
 using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.TypeSystem;
+using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Text;
 using Kaminari.Sazanami.Arrow.Compute;
 
@@ -44,6 +47,35 @@ internal static class HivePaths
 
     private static readonly System.Buffers.SearchValues<char> Escaped = System.Buffers.SearchValues.Create(
         "\u0001\u0002\u0003\u0004\u0005\u0006\u0007\u0008\u0009\u000A\u000B\u000C\u000D\u000E\u000F\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001A\u001B\u001C\u001D\u001E\u001F\u0000\u007F\"#%'*/:=?\\{[]^");
+
+    /// <summary>
+    /// Unescapes a partition directory's key or value: each <c>%XX</c> a byte, the bytes UTF-8 (as Arrow and dataframe
+    /// engines read them; a '+' stays, as does a '%' without two hex digits after it); null when the bytes are not
+    /// UTF-8. Spark reads a <c>%XX</c> as the character of that code: the two agree on all that Hive and Spark escape
+    /// (ASCII).
+    /// </summary>
+    [SkipLocalsInit]
+    public static string? Unescape(string value)
+    {
+        if (!value.Contains('%')) return value;
+        // The text's UTF-8, decoded in place (each %XX shrinks to its byte): every byte is written before it is read.
+        int count = Encoding.UTF8.GetByteCount(value);
+        using NativeArray<byte>? large = count > 256 ? new NativeArray<byte>(count) : null;
+        Span<byte> bytes = large is null ? stackalloc byte[256] : large.Span;
+        bytes = bytes[..Encoding.UTF8.GetBytes(value, bytes)];
+        int length = 0;
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            if (bytes[i] == (byte)'%' && i + 2 < bytes.Length
+                && byte.TryParse(bytes.Slice(i + 1, 2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out byte b))
+            {
+                bytes[length++] = b;
+                i += 2;
+            }
+            else bytes[length++] = bytes[i];
+        }
+        return Utf8.IsValid(bytes[..length]) ? Encoding.UTF8.GetString(bytes[..length]) : null;
+    }
 
     /// <summary>The directories of a partition: <c>key=value/</c> for each key, in order (values unescaped; null: <see cref="NullValue"/>).</summary>
     public static string Directory(IReadOnlyList<string> keys, IReadOnlyList<string?> values)

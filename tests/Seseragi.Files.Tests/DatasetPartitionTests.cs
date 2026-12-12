@@ -120,6 +120,29 @@ public sealed class DatasetPartitionTests : IDisposable
         Assert.Equal("a%3Db=x y é%25%3A%5C%3F%23%27%2A%22%7B%5B%5D%5E%09/n=1/", HivePaths.Directory(["a=b", "n"], ["x y é%:\\?#'*\"{[]^\t", "1"]));
     }
 
+    [Theory]
+    [InlineData("a%2Fb", "a/b")]
+    [InlineData("x%3Dy%25", "x=y%")]
+    [InlineData("a+b", "a+b")]
+    [InlineData("%zz", "%zz")]
+    [InlineData("a%4", "a%4")]
+    [InlineData("%", "%")]
+    [InlineData("%4é", "%4é")]
+    [InlineData("é%41", "éA")]
+    [InlineData("%C3%A9", "é")]
+    [InlineData("%c3%a9", "é")]
+    [InlineData("%FF", null)]
+    [InlineData("%C3", null)]
+    public void Directories_are_unescaped_as_UTF8(string text, string? expected) => Assert.Equal(expected, HivePaths.Unescape(text));
+
+    [Fact]
+    public void Long_directories_are_unescaped()
+    {
+        string value = string.Concat(Enumerable.Repeat("é/x=", 100));
+        Assert.Equal(value, HivePaths.Unescape(HivePaths.Escape(value)));
+        Assert.Null(HivePaths.Unescape(HivePaths.Escape(value) + "%FF"));
+    }
+
     private static readonly Schema TheSchema = new(
     [
         new Field("id", Int64Type.Default, false),

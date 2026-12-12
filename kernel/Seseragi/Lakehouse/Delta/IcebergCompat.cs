@@ -3,6 +3,7 @@ using System.Text.Json;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -49,10 +50,10 @@ public static class IcebergCompat
     public const string NestedIdsKey = "delta.columnMapping.nested.ids";
 
     /// <summary>The Parquet field id of the materialized row id column under compat version 3: Iceberg's <c>_row_id</c>.</summary>
-    public const int RowIdFieldId = 2147483540;
+    public const int RowIdFieldId = RowLineage.RowIdFieldId;
 
     /// <summary>The Parquet field id of the materialized row commit version column under compat version 3: Iceberg's <c>_last_updated_sequence_number</c>.</summary>
-    public const int RowCommitVersionFieldId = 2147483539;
+    public const int RowCommitVersionFieldId = RowLineage.LastUpdatedFieldId;
 
     private static readonly (int Version, string Key, string Feature)[] Versions =
         [(1, EnableV1Key, V1Feature), (2, EnableV2Key, V2Feature), (3, EnableV3Key, V3Feature)];

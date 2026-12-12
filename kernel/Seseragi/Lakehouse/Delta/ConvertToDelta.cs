@@ -1,5 +1,6 @@
 using System.Globalization;
 using Kaminari.Sazanami.Text;
+using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
@@ -18,8 +19,6 @@ public static class ConvertToDelta
 {
     /// <summary>The operation name, as Spark records it.</summary>
     public const string Operation = "CONVERT";
-
-    private const string NullPartition = "__HIVE_DEFAULT_PARTITION__";
 
     /// <summary>
     /// Converts the directory; returns 0, or null when it holds a Delta table already (nothing is done, as in Spark).
@@ -242,12 +241,12 @@ public static class ConvertToDelta
         for (int i = 0; i < directories.Length; i++)
         {
             int eq = directories[i].IndexOf('=', StringComparison.Ordinal);
-            string key = eq < 0 ? "" : Uri.UnescapeDataString(directories[i][..eq]);
+            string key = eq < 0 ? "" : Unescaped(directories[i][..eq], directories[i], path);
             StructField? column = partitions.FirstOrDefault(p => string.Equals(p.Name, key, StringComparison.OrdinalIgnoreCase));
             if (column is null || values.ContainsKey(column.Name))
                 throw new DeltaException($"The directory '{directories[i]}' of {path} names no partition column (expected key=value with one of: {string.Join(", ", partitions.Select(p => p.Name))}).");
             string raw = directories[i][(eq + 1)..];
-            string? value = raw.Length == 0 || raw == NullPartition ? null : Uri.UnescapeDataString(raw);
+            string? value = raw.Length == 0 || raw == HivePaths.NullValue ? null : Unescaped(raw, directories[i], path);
             if (value is not null)
             {
                 value = Normalized(value, column.Type, zone) ?? throw new DeltaException(
@@ -259,6 +258,10 @@ public static class ConvertToDelta
         }
         return values;
     }
+
+    /// <summary>A directory's key or value unescaped as Hive directories are (<see cref="HivePaths.Unescape"/>).</summary>
+    private static string Unescaped(string text, string directory, string path) => HivePaths.Unescape(text) ?? throw new DeltaException(
+        $"The directory '{directory}' of {path} escapes bytes that are not UTF-8 text (a '%' and two hex digits per byte). Rename the directory to give its key and value as UTF-8.");
 
     /// <summary>
     /// Partition text as the log keeps it: a date or timestamp read as Spark's cast reads it (an instant without a zone

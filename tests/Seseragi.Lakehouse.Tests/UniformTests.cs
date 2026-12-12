@@ -62,26 +62,27 @@ public class UniformTests
         {
             Id = "t",
             SchemaString = $$"""{"type":"struct","fields":[{{Column(1, "i", "integer")}},{{Column(2, "l", "long")}},{{Column(3, "d", "double")}},{{
-                Column(4, "ts", "timestamp")}},{{Column(5, "day", "date")}},{{Column(6, "s", "string")}},{{Column(7, "price", "decimal(10,2)")}}]}""",
+                Column(4, "ts", "timestamp")}},{{Column(5, "day", "date")}},{{Column(6, "s", "string")}},{{Column(7, "price", "decimal(10,2)")}},{{
+                Column(8, "f", "float")}},{{Column(9, "b", "boolean")}}]}""",
         };
         var files = new UniformFiles("file:///tmp/t", metadata, new PartitionSpec(0, []));
         var (nulls, lower, upper) = files.Metrics("""
             {"numRecords":3,
-             "minValues":{"col-1":-2,"col-2":-5000000000,"col-3":"NaN","col-4":"2024-01-02T03:04:05.123Z","col-5":"2024-01-02","col-6":"ab","col-7":-1.5},
-             "maxValues":{"col-1":7,"col-2":6000000000,"col-3":2.5,"col-4":"2024-01-02T03:04:05.124Z","col-5":"2024-01-03","col-6":"b","col-7":12.25},
-             "nullCount":{"col-1":0,"col-2":1,"col-3":0,"col-4":0,"col-5":0,"col-6":2,"col-7":0}}
+             "minValues":{"col-1":-2,"col-2":-5000000000,"col-3":"NaN","col-4":"2024-01-02T03:04:05.123Z","col-5":"2024-01-02","col-6":"ab","col-7":-1.5,"col-8":-0.5,"col-9":false},
+             "maxValues":{"col-1":7,"col-2":6000000000,"col-3":2.5,"col-4":"2024-01-02T03:04:05.124Z","col-5":"2024-01-03","col-6":"b","col-7":12.25,"col-8":1.5,"col-9":true},
+             "nullCount":{"col-1":0,"col-2":1,"col-3":0,"col-4":0,"col-5":0,"col-6":2,"col-7":0,"col-8":0,"col-9":1}}
             """);
-        Assert.Equal([(1, 0L), (2, 1L), (3, 0L), (4, 0L), (5, 0L), (6, 2L), (7, 0L)], nulls);
+        Assert.Equal([(1, 0L), (2, 1L), (3, 0L), (4, 0L), (5, 0L), (6, 2L), (7, 0L), (8, 0L), (9, 1L)], nulls);
         long micros = new DateTimeOffset(2024, 1, 2, 3, 4, 5, 123, TimeSpan.Zero).ToUnixTimeMilliseconds() * 1000;
         int days = new DateOnly(2024, 1, 2).DayNumber - DateOnly.FromDateTime(DateTime.UnixEpoch).DayNumber;
         // The spec's single-value binaries: little-endian numbers, days, microseconds; UTF-8; big-endian two's complement unscaled decimals.
-        // No NaN bound; a timestamp's upper bound the last microsecond of its millisecond.
+        // No NaN bound, nor a boolean one (as Delta's converter); a timestamp's upper bound the last microsecond of its millisecond.
         Assert.Equal(
-            [(1, Le4(-2)), (2, Le8(-5_000_000_000L)), (4, Le8(micros)), (5, Le4(days)), (6, "6162"), (7, "FF6A")],
+            [(1, Le4(-2)), (2, Le8(-5_000_000_000L)), (4, Le8(micros)), (5, Le4(days)), (6, "6162"), (7, "FF6A"), (8, Le4(BitConverter.SingleToInt32Bits(-0.5f)))],
             lower.Select(static b => (b.Id, Convert.ToHexString(b.Value))));
         Assert.Equal(
             [(1, Le4(7)), (2, Le8(6_000_000_000L)), (3, Le8(BitConverter.DoubleToInt64Bits(2.5))), (4, Le8(micros + 1000 + 999)), (5, Le4(days + 1)),
-             (6, "62"), (7, "04C9")],
+             (6, "62"), (7, "04C9"), (8, Le4(BitConverter.SingleToInt32Bits(1.5f)))],
             upper.Select(static b => (b.Id, Convert.ToHexString(b.Value))));
 
         static string Le4(int v)
