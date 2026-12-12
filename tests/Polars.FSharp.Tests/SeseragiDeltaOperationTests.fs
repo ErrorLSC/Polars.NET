@@ -421,9 +421,9 @@ let ``Merge keys: null keys match nothing, and a target row matched twice is an 
         use all = (new LazyFrame(DeltaKernelScan.Scan path)).Collect()
         Assert.Equal(3L, all.Height)
 
-        use twice = products [ 2; 2 ] [ 21.0; 22.0 ] [ "a"; "a" ]
+        use twice = products [ 1; 1 ] [ 21.0; 22.0 ] [ "a"; "a" ]
         let e = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> merge path twice [ "id" ] [] false |> ignore)
-        Assert.Contains("more than one source row", e.Message)
+        Assert.Contains("matched a target row (id=1) with 2 source rows, more than one source row", e.Message)
         // A merge key the table or the source lacks.
         let missing = Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(fun () -> merge path twice [ "nope" ] [] false |> ignore)
         Assert.Contains("The merge key 'nope' is not a column of the table", missing.Message)
