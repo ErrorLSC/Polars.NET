@@ -37,7 +37,8 @@ public enum AzureSignIn
 /// Real Azure storage accounts for smoke tests: SESERAGI_AZURE_BLOB_ACCOUNT / _BLOB_KEY / _ADLS_ACCOUNT / _ADLS_KEY /
 /// _CONTAINER / _TENANT_ID / _CLIENT_ID / _CLIENT_SECRET (and, for the VM test, _SUBSCRIPTION_ID / _RESOURCE_GROUP),
 /// else the lines of <c>.secrets/AZURE</c> (or <c>.secrets/Azure</c>) in that order. Never the AZURE_* variables or <c>az login</c>: the credential chain tests need
-/// the machine clean. The values are never written to any output.
+/// the machine clean. The values are never written to any output. SESERAGI_AZURE=off turns every Azure test (and the
+/// sweep's Azure part) off while the settings stay where they are (an account no longer paid for).
 /// </summary>
 public static class RealAzure
 {
@@ -179,6 +180,7 @@ public static class RealAzure
 
     private static Settings? Load()
     {
+        if (Environment.GetEnvironmentVariable("SESERAGI_AZURE") == "off") return null;
         static string? Env(string name) => Environment.GetEnvironmentVariable("SESERAGI_AZURE_" + name) is { Length: > 0 } v ? v.Trim() : null;
         string?[] values =
         [
