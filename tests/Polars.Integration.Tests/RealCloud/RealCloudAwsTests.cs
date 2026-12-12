@@ -292,6 +292,20 @@ public sealed class RealCloudAwsTests
     [AwsFact]
     public void WithoutARegion_TheBucketsRegionIsFound() => RunContract(withRegion: false);
 
+    /// <summary>
+    /// Opened asynchronously without a region, the store asks for the bucket's region asynchronously (G1-A1). Run alone,
+    /// the region is not known yet in the process (BucketRegions keeps it once found), so the request is made here.
+    /// </summary>
+    [AwsFact]
+    public async Task WithoutARegion_AnAsynchronousOpen_FindsTheBucketsRegion()
+    {
+        using ObjectStoreFileSystem fs = await ObjectStoreFileSystem.OpenAsync(RealAws.NewUrl("async_open"), RealAws.Args(withRegion: false));
+        Assert.Equal(Backend, fs.Implementation);
+        await fs.OverwriteAsync("a.bin", "abc"u8.ToArray(), async: true, default);
+        using FileTail tail = (await fs.ReadTailAsync("a.bin", 3, async: true, default))!;
+        Assert.Equal("abc"u8.ToArray(), tail.Span.ToArray());
+    }
+
     [AwsFact]
     public void PutIfAbsent_HasOneWinner_AndCommitsConflict() =>
         KernelObjectStoreCheck.PutIfAbsentHolds(RealAws.NewUrl("race"), RealAws.Args());
