@@ -133,7 +133,7 @@ internal sealed class PartitionKeys
                 Held.Bool => ((BooleanArray)a).GetValue(row),
                 Held.String => Encoding.UTF8.GetString(ArrowBytes.Of(a, row)),
                 Held.Binary => ArrowBytes.Of(a, row).ToArray(),
-                Held.Decimal => new IcebergDecimal(Unscaled((Decimal128Array)a, row), _keys[k].Result.Scale),
+                Held.Decimal => new IcebergDecimal(ArrowBytes.Unscaled((Decimal128Array)a, row), _keys[k].Result.Scale),
                 _ => null,
             };
         }
@@ -261,7 +261,7 @@ internal sealed class PartitionKeys
             }
             case Held.Bool: ((NativeBooleanBuilder)b).Append(((BooleanArray)source).GetValue(i)!.Value); break;
             case Held.String or Held.Binary: ((NativeBinaryBuilder)b).Append(ArrowBytes.Of(source, i)); break;
-            case Held.Decimal: ((NativeFixedWidthBuilder<Int128>)b).Append(Unscaled((Decimal128Array)source, i)); break;
+            case Held.Decimal: ((NativeFixedWidthBuilder<Int128>)b).Append(ArrowBytes.Unscaled((Decimal128Array)source, i)); break;
         }
     }
 
@@ -283,7 +283,7 @@ internal sealed class PartitionKeys
             }
             case PrimitiveKind.Decimal:
             {
-                Int128 v = Unscaled((Decimal128Array)source, i);
+                Int128 v = ArrowBytes.Unscaled((Decimal128Array)source, i);
                 ((NativeFixedWidthBuilder<Int128>)b).Append(v - (((v % width) + width) % width));
                 break;
             }
@@ -333,9 +333,6 @@ internal sealed class PartitionKeys
         _ => throw new IcebergException($"The source column{(field is null ? "" : $" of partition field '{field}'")} came as {a.Data.DataType.Name}, not "
                                         + "as the integers, dates, times or timestamps its transform takes."),
     };
-
-    internal static Int128 Unscaled(Decimal128Array a, int i) =>
-        MemoryMarshal.Cast<byte, Int128>(a.ValueBuffer.Span)[a.Offset + i];
 
     /// <summary>The column at a path of struct field indices (a null struct makes its fields null).</summary>
     private static IArrowArray Source(RecordBatch chunk, int[] path)

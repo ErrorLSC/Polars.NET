@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using Apache.Arrow;
 
@@ -18,6 +19,11 @@ internal static unsafe class ArrowBytes
             ? new ReadOnlySpan<byte>(view + 4, length)
             : new ReadOnlySpan<byte>((byte*)buffers[*(int*)(view + 8)] + *(int*)(view + 12), length);
     }
+
+    /// <summary>The unscaled value of decimal <paramref name="row"/> (its slot's, whatever a null holds), its offset taken.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Int128 Unscaled(Decimal128Array decimals, int row) =>
+        BinaryPrimitives.ReadInt128LittleEndian(decimals.ValueBuffer.Span.Slice((decimals.Offset + row) * 16, 16));
 
     /// <summary>The bytes of value <paramref name="i"/> (empty for a null).</summary>
     /// <exception cref="NotSupportedException">The array is not a string or binary array.</exception>

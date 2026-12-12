@@ -464,8 +464,7 @@ public static class VariantShredding
             default: builder.Uuid(new Guid(((FixedSizeBinaryArray)typed).GetBytes(row), bigEndian: true)); break;
         }
 
-        static Int128 Unscaled(IArrowArray decimals, int row) =>
-            BinaryPrimitives.ReadInt128LittleEndian(((Decimal128Array)decimals).ValueBuffer.Span.Slice((decimals.Offset + row) * 16, 16));
+        static Int128 Unscaled(IArrowArray decimals, int row) => Kaminari.Sazanami.Arrow.Compute.ArrowBytes.Unscaled((Decimal128Array)decimals, row);
 
         static int Scale(IArrowArray decimals) => ((Decimal128Type)decimals.Data.DataType).Scale;
     }

@@ -453,7 +453,7 @@ internal static class ManifestReader
             StringArray a => a.GetString(row),
             BinaryArray a => a.GetBytes(row).ToArray(),
             // Decimal arrays are fixed-size binary arrays in Apache.Arrow: before those.
-            Decimal128Array a => new IcebergDecimal(BinaryPrimitives.ReadInt128LittleEndian(a.ValueBuffer.Span.Slice((a.Offset + row) * 16, 16)),
+            Decimal128Array a => new IcebergDecimal(Kaminari.Sazanami.Arrow.Compute.ArrowBytes.Unscaled(a, row),
                 ((Decimal128Type)a.Data.DataType).Scale),
             Decimal64Array a => new IcebergDecimal(BinaryPrimitives.ReadInt64LittleEndian(a.ValueBuffer.Span.Slice((a.Offset + row) * 8, 8)),
                 ((Decimal64Type)a.Data.DataType).Scale),

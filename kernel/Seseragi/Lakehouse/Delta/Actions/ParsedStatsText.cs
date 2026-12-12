@@ -187,7 +187,7 @@ internal sealed class ParsedStatsText(IReadOnlySet<string> instantLeaves) : IDis
 
     /// <summary>The decimal as JSON number text with all its scale digits (<c>-1.50</c>), as Spark writes a BigDecimal.</summary>
     private static int DecimalText(Decimal128Array array, int i, Span<byte> text) =>
-        Kaminari.Sazanami.Text.DecimalText.Format(BinaryPrimitives.ReadInt128LittleEndian(array.ValueBuffer.Span.Slice((array.Offset + i) * 16, 16)),
+        Kaminari.Sazanami.Text.DecimalText.Format(Kaminari.Sazanami.Arrow.Compute.ArrowBytes.Unscaled(array, i),
             ((Decimal128Type)array.Data.DataType).Scale, strip: false, text);
 
     /// <summary>A timestamp cut to milliseconds as Spark writes it; 0 when it is outside years 1 to 9999.</summary>

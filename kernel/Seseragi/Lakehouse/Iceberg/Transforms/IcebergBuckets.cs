@@ -65,7 +65,7 @@ internal static class IcebergBuckets
         PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs => HashNanos(PartitionKeys.Integer(values, i)),
         PrimitiveKind.Uuid when values.Data.DataType is StringType or LargeStringType or StringViewType => HashUuidText(ArrowBytes.Of(values, i)),
         PrimitiveKind.String or PrimitiveKind.Binary or PrimitiveKind.Fixed or PrimitiveKind.Uuid => Hash(ArrowBytes.Of(values, i)),
-        PrimitiveKind.Decimal => HashDecimal(PartitionKeys.Unscaled((Decimal128Array)values, i)),
+        PrimitiveKind.Decimal => HashDecimal(ArrowBytes.Unscaled((Decimal128Array)values, i)),
         _ => throw new IcebergException($"No bucket is computed for values of type {type}."),
     };
 

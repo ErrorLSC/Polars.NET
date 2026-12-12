@@ -257,7 +257,7 @@ internal static class DeltaConstraintCheck
             FloatArray a => JavaNumbers.Float(a.GetValue(i)!.Value),
             // From the unscaled value: a decimal(38) beyond .NET's decimal (28 digits) is printed too.
             Decimal128Array a => DecimalText.Format(
-                BinaryPrimitives.ReadInt128LittleEndian(a.ValueBuffer.Span.Slice((a.Offset + i) * 16, 16)), ((Decimal128Type)a.Data.DataType).Scale, strip: false),
+                Kaminari.Sazanami.Arrow.Compute.ArrowBytes.Unscaled(a, i), ((Decimal128Type)a.Data.DataType).Scale, strip: false),
             Date32Array a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
             TimestampArray a => a.GetValue(i)!.Value.ToString(CultureInfo.InvariantCulture),
             StringViewArray a => a.GetString(i),
