@@ -10,25 +10,26 @@ Unlike Python Polars (which distributes platform-specific self-contained wheels 
 
 ### Required Package References
 In any project using Polars.NET, you **must reference both**:
-1. **The Managed API Library**: `Polars.CSharp` or `Polars.FSharp` (and optionally `Polars.NET.ML`). The LINQ provider comes with them.
+1. **The Managed API Library**: `Polars.NET` (C#) or `Polars.FSharp` (and optionally `Polars.NET.ML`). The LINQ provider comes with them.
 2. **The Native Runtime Package** matching your execution environment (OS and CPU Architecture):
 
 ```xml
 <ItemGroup>
   <!-- 1. Managed API Library -->
-  <PackageReference Include="Polars.CSharp" Version="1.0.0" />
+  <PackageReference Include="Polars.NET" Version="1.2.0" />
 
   <!-- 2. Target Platform Native Binary (Pick according to your deployment OS/Arch) -->
   <!-- Windows x64 (a CPU with AVX2): -->
-  <PackageReference Include="Polars.NET.Native.win-x64" Version="1.0.0" Condition="$([MSBuild]::IsOSPlatform('Windows'))" />
+  <PackageReference Include="Polars.NET.Native.win-x64" Version="1.2.0" Condition="$([MSBuild]::IsOSPlatform('Windows'))" />
   <!-- Linux x64 (glibc 2.28 or later: Ubuntu 20.04+, Debian 10+, RHEL 8+; a CPU with AVX2): -->
-  <PackageReference Include="Polars.NET.Native.linux-x64" Version="1.0.0" Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
+  <PackageReference Include="Polars.NET.Native.linux-x64" Version="1.2.0" Condition="$([MSBuild]::IsOSPlatform('Linux'))" />
   <!-- Linux ARM64 (glibc 2.28 or later): -->
-  <!-- <PackageReference Include="Polars.NET.Native.linux-arm64" Version="1.0.0" /> -->
+  <!-- <PackageReference Include="Polars.NET.Native.linux-arm64" Version="1.2.0" /> -->
   <!-- Alpine Linux (musl): -->
-  <!-- <PackageReference Include="Polars.NET.Native.linux-musl-x64" Version="1.0.0" /> -->
+  <!-- <PackageReference Include="Polars.NET.Native.linux-musl-x64" Version="1.2.0" /> -->
+  <!-- <PackageReference Include="Polars.NET.Native.linux-musl-arm64" Version="1.2.0" /> -->
   <!-- macOS Apple Silicon (M1/M2/M3/M4): -->
-  <PackageReference Include="Polars.NET.Native.osx-arm64" Version="1.0.0" Condition="$([MSBuild]::IsOSPlatform('OSX'))" />
+  <PackageReference Include="Polars.NET.Native.osx-arm64" Version="1.2.0" Condition="$([MSBuild]::IsOSPlatform('OSX'))" />
 </ItemGroup>
 ```
 

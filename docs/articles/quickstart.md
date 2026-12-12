@@ -11,22 +11,23 @@ Unlike Python's wheel distribution, .NET projects require the managed package **
 ::: code-group
 
 ```bash [C# (.NET CLI)]
-# Core managed package
+# C# API package
 dotnet add package Polars.NET
 
-# Required: Native runtime package matching your deployment environment
-dotnet add package Polars.NET.runtime.linux-x64
-# Or: Polars.NET.runtime.win-x64 / Polars.NET.runtime.osx-arm64
+# Required: the native runtime package matching your deployment environment
+dotnet add package Polars.NET.Native.linux-x64
+# Or: Polars.NET.Native.win-x64 / Polars.NET.Native.osx-arm64 / Polars.NET.Native.linux-arm64
+#     Polars.NET.Native.linux-musl-x64 / Polars.NET.Native.linux-musl-arm64
 ```
 
 ```bash [F# (.NET CLI)]
-# Managed packages (includes functional extensions and pipeline helpers)
-dotnet add package Polars.NET
+# F# API package (pipeline functions, query expressions)
 dotnet add package Polars.FSharp
 
-# Required: Native runtime package
-dotnet add package Polars.NET.runtime.linux-x64
-# Or: Polars.NET.runtime.win-x64 / Polars.NET.runtime.osx-arm64
+# Required: the native runtime package
+dotnet add package Polars.NET.Native.linux-x64
+# Or: Polars.NET.Native.win-x64 / Polars.NET.Native.osx-arm64 / Polars.NET.Native.linux-arm64
+#     Polars.NET.Native.linux-musl-x64 / Polars.NET.Native.linux-musl-arm64
 ```
 
 :::

@@ -1,11 +1,13 @@
-#r "../tests/Polars.FSharp.Tests/bin/Debug/net10.0/Apache.Arrow.dll"
-#r "../tests/Polars.FSharp.Tests/bin/Debug/net10.0/Apache.Arrow.Adbc.dll"
-#r "../tests/Polars.FSharp.Tests/bin/Debug/net10.0/Kaminari.Sazanami.dll"
-#r "../tests/Polars.FSharp.Tests/bin/Debug/net10.0/Kaminari.Samidare.dll"
-#r "../tests/Polars.FSharp.Tests/bin/Debug/net10.0/Polars.NET.Core.dll"
-#r "../tests/Polars.CSharp.Tests/bin/Debug/net10.0/Polars.NET.Linq.dll"
-#r "../tests/Polars.FSharp.Tests/bin/Debug/net10.0/Polars.FSharp.dll"
-
+// The assemblies build_docs.sh step 1 builds (api/Polars.FSharp, Debug): its output folder holds the dependencies and
+// the native library too.
+#r "../api/Polars.FSharp/bin/Debug/net8.0/Apache.Arrow.dll"
+#r "../api/Polars.FSharp/bin/Debug/net8.0/Apache.Arrow.Adbc.dll"
+#r "../api/Polars.FSharp/bin/Debug/net8.0/Kaminari.Sazanami.dll"
+#r "../api/Polars.FSharp/bin/Debug/net8.0/Kaminari.Samidare.dll"
+#r "../api/Polars.FSharp/bin/Debug/net8.0/Kaminari.Seseragi.Files.dll"
+#r "../api/Polars.FSharp/bin/Debug/net8.0/Kaminari.Seseragi.Lakehouse.dll"
+#r "../api/Polars.FSharp/bin/Debug/net8.0/Polars.NET.Core.dll"
+#r "../api/Polars.FSharp/bin/Debug/net8.0/Polars.FSharp.dll"
 open System
 open System.IO
 open System.Text.RegularExpressions
@@ -308,7 +310,7 @@ try
 
     let deltaHistory =
         Delta.History deltaTempDir
-        |> DataFrame.select [ pl.col "timestamp"; pl.col "operation"; pl.col "mode"; pl.col "clientVersion" ]
+        |> DataFrame.select [ pl.col "timestamp"; pl.col "operation"; pl.col "mode"; pl.col "engineInfo" ]
 
     writeSnippet "delta_history" "Delta Lake ACID Transaction History (.History())" (deltaHistory.ToHtml())
 

@@ -526,6 +526,11 @@ let ignoredMethodNames =
         StringComparer.Ordinal
     )
 
+// Compiler-generated members are never API: closures and the debug bindings a Debug build emits for literal
+// patterns (`<lit>__debug@1717-25`), whose `<` VitePress reads as an unclosed HTML tag.
+let isIgnoredMethodName (name: string) =
+    ignoredMethodNames.Contains name || name.StartsWith '<' || name.Contains '@'
+
 let isAutoOpenModule (t: Type) =
     FSharpType.IsModule t && t.IsDefined(typeof<AutoOpenAttribute>, false)
 
@@ -669,7 +674,7 @@ for kvp in pagesByTypeName do
                 SourceModule = None
             })
         for m in t.GetMethods(BindingFlags.Public ||| BindingFlags.Static ||| BindingFlags.DeclaredOnly) do
-            if not (m.Name.StartsWith("get_") || m.Name.StartsWith("set_")) && not (ignoredMethodNames.Contains m.Name) then
+            if not (m.Name.StartsWith("get_") || m.Name.StartsWith("set_")) && not (isIgnoredMethodName m.Name) then
                 let doc = lookupMethodDoc m
                 page.ModuleFunctions.Add({
                     Name = m.Name
@@ -718,7 +723,7 @@ for kvp in pagesByTypeName do
         // Class / Struct methods
         for m in t.GetMethods(BindingFlags.Public ||| BindingFlags.Instance ||| BindingFlags.Static ||| BindingFlags.DeclaredOnly) do
             if not (m.Name.StartsWith("get_") || m.Name.StartsWith("set_"))
-               && not (ignoredMethodNames.Contains m.Name)
+               && not (isIgnoredMethodName m.Name)
                && not (isEditorHidden m) then
                 let doc = lookupMethodDoc m
                 let unified = {
@@ -739,7 +744,7 @@ for kvp in pagesByTypeName do
         match page.CompanionModule with
         | Some cm ->
             for m in cm.GetMethods(BindingFlags.Public ||| BindingFlags.Static ||| BindingFlags.DeclaredOnly) do
-                if not (m.Name.StartsWith("get_") || m.Name.StartsWith("set_")) then
+                if not (m.Name.StartsWith("get_") || m.Name.StartsWith("set_")) && not (isIgnoredMethodName m.Name) then
                     let doc = lookupMethodDoc m
                     page.ModuleFunctions.Add({
                         Name = m.Name
@@ -780,7 +785,7 @@ for t in exportedTypes do
                                 Doc = doc
                                 SourceModule = Some t.Name
                             })
-                    elif not (memberRaw.StartsWith("set_")) && not (ignoredMethodNames.Contains memberRaw) && not (isEditorHidden m) then
+                    elif not (memberRaw.StartsWith("set_")) && not (isIgnoredMethodName memberRaw) && not (isEditorHidden m) then
                         let allPars = m.GetParameters()
                         let effectivePars = if isStaticExt || allPars.Length = 0 then allPars else allPars.[1..]
                         let unified = {
@@ -801,7 +806,7 @@ for t in exportedTypes do
             let pars = m.GetParameters()
             if m.IsDefined(typeof<ExtensionAttribute>, false) && pars.Length > 0 then
                 let hostType = pars.[0].ParameterType
-                if pagesByTypeName.ContainsKey hostType.Name && not (ignoredMethodNames.Contains m.Name) then
+                if pagesByTypeName.ContainsKey hostType.Name && not (isIgnoredMethodName m.Name) then
                     let targetPage = pagesByTypeName.[hostType.Name]
                     let doc = lookupMethodDoc m
                     targetPage.InstanceMethods.Add({
