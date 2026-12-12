@@ -1,3 +1,5 @@
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Kaminari.Seseragi.Lakehouse.Storage;
 using Polars.NET.Core;
 using Polars.NET.Core.Iceberg;
@@ -77,5 +79,30 @@ public sealed class StorageOpenModeTests
                 await Assert.ThrowsAsync<LookupFailed>(async () => await fileSystem.ReadRangeAsync(path, 0, new byte[4], null, async, default));
             }, fail: true));
         }
+    }
+
+    /// <summary>A table at s3://table/t whose data go to s3://table/data: its files are rooted at the bucket, not the table.</summary>
+    private static TableLocations DataBesideTheTable() => TableLocations.Of(MetadataParser.Parse("""
+        {"format-version": 2, "table-uuid": "6d5f1f0e-3f5a-4a52-9f0a-1d2c3b4a5e6f", "location": "s3://table/t",
+         "last-sequence-number": 0, "last-updated-ms": 1795000000000, "last-column-id": 1, "current-schema-id": 0,
+         "schemas": [{"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "id", "required": false, "type": "long"}]}],
+         "default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}], "last-partition-id": 999,
+         "default-sort-order-id": 0, "sort-orders": [{"order-id": 0, "fields": []}],
+         "properties": {"write.data.path": "s3://table/data"}, "snapshots": [], "snapshot-log": [], "metadata-log": []}
+        """u8));
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_tables_files_rooted_elsewhere_are_opened_in_the_mode_of_the_call(bool async)
+    {
+        TableLocations locations = DataBesideTheTable();
+        Assert.Equal("s3://table", locations.Root);
+        Assert.Equal([("table", async)], await Asked(async () =>
+        {
+            var local = new Kaminari.Seseragi.Lakehouse.Engine.LocalFileSystem(Path.GetTempPath());
+            using var files = new IcebergTableFiles(local, Path.GetTempPath(), Keys, "s3://table/t");
+            await Assert.ThrowsAsync<LookupFailed>(async () => await files.FilesAsync(locations, async, default));
+        }, fail: true));
     }
 }
