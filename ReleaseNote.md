@@ -370,11 +370,15 @@ Every scan Polars.NET runs itself (CSV, NDJSON, Excel, Avro, Delta tables with v
 
 ### New
 
-* The engine's optimizer pushes the columns, the leading rows (also of an offset slice: offset + length) and the filters into the reader, on every engine path (in memory, `Collect(Engine.Streaming)`, sinks, `CollectAll`), and streams the batches the reader produces.
-* Filters reach the managed readers (CSV, NDJSON, the Parquet reader of Delta variant tables, buffered .NET sources) as the query compiler's IR: rows they reject are skipped (CSV decodes the other columns only for the rows kept; Parquet prunes row groups and pages), Hive partitions they rule out are not read, and a filter the reader applies exactly leaves the engine's plan. Filters with casts, and filters on a row index, stay the engine's.
-* Errors of a scan reach the caller as the reader's own exception (`CsvValueException`, `JsonValueException`, ...), whatever engine runs the query.
-* Your own sources get the request through `ArrowStreamInterop.ScanStream(Func<StreamScanRequest, IEnumerable<RecordBatch>>, schema)` (Polars.NET.Core; the `strict` parameter is gone: every layout is converted). `Polars.NET.Core.IO.Plugins` (`ScanResolver`, `ScanReaderBuilder`, `SourceReader`, `IoPluginBridge.Scan`) lets a source take the filters too.
-* Scan → sink peak memory: CSV 4M rows to Parquet 199 → 137 MB, NDJSON 134 → 94 MB, at the same speed; filtered scans 1.4–2× faster.
+* `SinkCsv`, `SinkIpc`, `SinkNdJson`, the partitioned sinks and `Collect(Engine.Streaming)` over a .NET source failed with `not yet implemented: AnonymousScan`.
+* `SinkParquet` over a .NET source no longer prints a Rust panic to stderr and no longer falls back to an eager write that held the whole table in memory (#38).
+* Sinks, `SinkBatches` / `SinkTo` and `CollectBatchesAsync(engine: Engine.Streaming)` write the source batch by batch to a temporary Arrow IPC file and stream from it, so memory stays bounded by a batch. On 40M rows, `SinkParquet` peaks at about 215 MB of anonymous memory, where it used to hold the whole table (about 1 GB). A source used twice in one query (a self-join, `CollectAll`) is read once, so a single-use `IDataReader` works too.
+* `Collect(Engine.Streaming)` reads the source into memory first, then runs the rest of the query on the streaming engine.
+* `SinkBatches` / `SinkTo` run on the streaming engine and hand batches over as they are produced. They used to collect the whole frame first: `Engine.Auto` is the in-memory engine in this Polars version.
+* `SinkBatches` / `SinkTo` hand over logical Arrow types (`Decimal128`, dictionaries) instead of the engine's physical arrays. `decimal` columns used to fail with `Data type is not yet supported in import` on the streaming path.
+* `CollectBatchesAsync` / `RowsAsync` (and LINQ async enumeration) no longer end silently when the engine fails mid-stream: the error is thrown.
+* `CollectBatchesAsync` starts the query off the caller's thread.
+* `ScanRecordBatches` took batches in standard Arrow layouts as the engine's own physical layouts: `Utf8` strings came out empty and `Time32` values wrong. Every column now goes through the engine's Arrow import.
 
 ### Behaviour changes
 
@@ -418,30 +422,8 @@ Every scan Polars.NET runs itself (CSV, NDJSON, Excel, Avro, Delta tables with v
 ### Fixed
 
 * `ScanParquet(byte[])` passed `rechunk` as `cache` and `cache` as `rechunk`.
-* `ScanParquet(byte[])` and `ScanNdjson(byte[])` refuse an empty buffer with `ArgumentException`, as the IPC scans did (CSV: see its section, empty input follows `raiseIfEmpty`).
-
----
-
-## Schemas given as variables
-
-### Fixed
-
-* An optional schema parameter (`IntoSchema?`: `schema`, `dtypeOverride`, `schemaOverrides`, …) given a variable that is null (a `PolarsSchema`, `DataFrame`, `LazyFrame`, dictionary, array, list, Arrow schema or `Type` holding null) means no schema, as passing `null` itself does. It threw `ArgumentNullException`.
-
----
-
-## Delta Lake and Iceberg: asynchronous operations
-
-### New
-
-* Every operation that changes a Delta or Iceberg table has an asynchronous form returning a `Task` with a `CancellationToken` (C#: `…Async(…, CancellationToken cancellationToken = default)`; F#: `…Async(…, ?cancellationToken)`): Delta's writes and sinks, deletes, updates, merges (`ExecuteAsync` on `DeltaMergeBuilder`, `IcebergMergeBuilder` and the typed merges' builder), the table operations (create, replace, columns, constraints, defaults, clustering, properties, features, optimize, purge, vacuum, restore, clone, convert) and Unity Catalog's; Iceberg's writes, deletes, updates, merges and `CreateTable`, and every operation of `IcebergRestCatalog` (namespaces and tables included). The reads of a table's log or metadata have one too: `Delta.DetailAsync`, `Delta.HistoryAsync`, `Delta.ReadChangeDataFeedAsync`, `LazyFrame.ScanDeltaAsync`, `UnityCatalog.ScanCatalogTableAsync`, `Iceberg.DetailAsync`, `Iceberg.SnapshotsAsync`, `LazyFrame.ScanIcebergAsync`, `IcebergRestCatalog.ScanTableAsync` (they make the frame; running it is the engine's). The blocking forms stay.
-* An asynchronous operation awaits the log or metadata reads, the catalog's answers, the uploads and the commit (truly asynchronous I/O, the object store clients and catalog clients included), and runs the engine's part (the queries that compute the rows and stream them into files, the deletion vectors and position delete files written in between) on a thread of its own: the caller's thread is free while it runs. A blocking operation does everything on the calling thread, as before, and never touches the thread pool.
-* A cancellation is honoured until the commit is sent: the engine stops at its next batch, the files written are deleted, and the table is left as it was. A commit sent is not cancelled, nor what follows it (a checkpoint, a catalog registration, the cleanup of a failed attempt).
-* Not covered: the engine's reads of data files when a frame runs, the eager reads (`ReadDelta`, `ReadIceberg`, `ReadTable`), and stores reached through the engine's object store rather than the managed clients, which stay blocking. A scan made asynchronously reads the schema of an Iceberg table's first data file blocking.
-
-### Behaviour changes
-
-* A Delta write that fails, or is cancelled, while its files are written now deletes the files it had finished; only the files still open were given up before.
+* `ScanParquet(byte[])` and `ScanNdjson(byte[])` refuse an empty buffer with `ArgumentException`, as the CSV and IPC scans did.
+* `DataFrame.FromArrow` and `Series.FromArrow` crashed the process (access violation) when the engine refused the data, e.g. a decimal of more than 38 digits: the Arrow array was released twice. The engine now takes the array as the Arrow C data interface specifies, and the call throws. The Arrow schema and the C structs are also freed after a successful import (they leaked).
 
 ---
 
