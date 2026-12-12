@@ -710,6 +710,26 @@ public class DeltaTableOperationTests
 
     private sealed record Labeled(int Id, string? S);
 
+    [Fact]
+    public void Float_partition_values_are_written_as_Spark_writes_them() => InDirectory("floatparts", path =>
+    {
+        // Java's Double.toString / Float.toString, as Spark writes them: a float's own shortest digits, not its double's.
+        Floating[] rows =
+        [
+            new(1, 0.1f, 1e16), new(2, 1e7f, 1e7), new(3, 1e-4f, 1e-4), new(4, -0.0f, -0.0),
+            new(5, float.MaxValue, 0.1), new(6, float.NaN, double.PositiveInfinity), new(7, 1.5f, 12345678.0),
+        ];
+        using (DataFrame df = DataFrame.From(rows)) df.WriteDelta(path, partitionBy: Selectors.ByName("F", "D"), mkdir: true);
+        string[] expected = ["0.1|1.0E16", "1.0E7|1.0E7", "1.0E-4|1.0E-4", "-0.0|-0.0", "3.4028235E38|0.1", "NaN|Infinity", "1.5|1.2345678E7"];
+        Assert.Equal(expected.Order(StringComparer.Ordinal),
+            Latest(path).Files.Select(f => $"{f.PartitionValues["F"]}|{f.PartitionValues["D"]}").Order(StringComparer.Ordinal));
+        // Directory names follow the text.
+        Assert.Contains(Latest(path).Files, f => f.Path.StartsWith("F=0.1/D=1.0E16/", StringComparison.Ordinal));
+        Assert.Equal(rows, Rows<Floating>(path));
+    });
+
+    private sealed record Floating(int Id, float F, double D);
+
     // Adds a variant column V (no file holds it) and the variantType feature to version 0's log: the managed scan reads the table.
     private static void AddVariantColumn(string path)
     {

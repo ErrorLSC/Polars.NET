@@ -15,6 +15,7 @@ using Polars.NET.Core.Helpers;
 using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Text;
+using Kaminari.Sazanami.Variants;
 using Polars.NET.Core.Storage;
 
 namespace Polars.NET.Core.Delta;
@@ -1131,6 +1132,9 @@ internal static class DeltaKernelWrite
         // Statistics keep milliseconds (readers allow for the cut).
         PrimitiveType { Name: PrimitiveType.Timestamp or PrimitiveType.TimestampNtz } p => StatisticsTime(DateTime.UnixEpoch.AddTicks(v.GetInt64() * 10), p.Name == PrimitiveType.Timestamp),
         PrimitiveType { Name: PrimitiveType.Boolean } => v.GetBoolean() ? "true" : "false",
+        // A partition's float as Spark writes it (Java's toString: 1.0E16, 1.0E-4), a float's own digits, not its double's.
+        PrimitiveType { Name: PrimitiveType.Float } when !forStatistics => JavaNumbers.Float(v.GetSingle()),
+        PrimitiveType { Name: PrimitiveType.Double } when !forStatistics => JavaNumbers.Double(v.GetDouble()),
         _ => v.ValueKind == JsonValueKind.String ? v.GetString() : v.GetRawText(),
     };
 
