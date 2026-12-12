@@ -8,6 +8,7 @@ using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Sazanami.Text;
+using Kaminari.Sazanami.Variants;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 
@@ -25,7 +26,6 @@ internal sealed class PartitionKeys
     // Java's canonical NaNs (Float.NaN, Double.NaN): positive quiet NaNs. .NET's float.NaN and double.NaN have the sign bit set.
     private const int FloatNaN = 0x7FC00000;
     private const long DoubleNaN = 0x7FF8000000000000L;
-    private static readonly DateOnly Epoch = new(1970, 1, 1);
 
     /// <summary>How a field's key column holds its values.</summary>
     private enum Held : byte { Null, Int, Long, FloatBits, DoubleBits, Bool, String, Binary, Decimal }
@@ -289,14 +289,9 @@ internal sealed class PartitionKeys
             }
             case PrimitiveKind.String:
             {
-                // The first `width` code points: their bytes end before the width-th lead byte after the first.
+                // The first `width` code points.
                 ReadOnlySpan<byte> s = ArrowBytes.Of(source, i);
-                int points = 0, end = 0;
-                for (; end < s.Length; end++)
-                {
-                    if ((s[end] & 0xC0) != 0x80 && points++ == width) break;
-                }
-                ((NativeBinaryBuilder)b).Append(s[..end]);
+                ((NativeBinaryBuilder)b).Append(s[..Utf8Text.CodePointEnd(s, width)]);
                 break;
             }
             case PrimitiveKind.Binary:
@@ -319,8 +314,8 @@ internal sealed class PartitionKeys
         long days = type.Kind == PrimitiveKind.Date ? value : Floor(value, perHour * 24);
         if (kind == TransformKind.Hour) return checked((int)Floor(value, perHour));
         if (kind == TransformKind.Day) return checked((int)days);
-        DateOnly date = Epoch.AddDays(checked((int)days));
-        return kind == TransformKind.Year ? date.Year - 1970 : (date.Year - 1970) * 12 + date.Month - 1;
+        (long year, int month, _) = IsoTemporal.CivilFromDays(days); // any year
+        return checked((int)(kind == TransformKind.Year ? year - 1970 : (year - 1970) * 12 + month - 1));
 
         static long Floor(long value, long unit) => Math.DivRem(value, unit, out long r) - (r < 0 ? 1 : 0);
     }
@@ -376,19 +371,19 @@ internal sealed class PartitionKeys
         {
             TransformKind.Year => (1970 + (int)value).ToString(CultureInfo.InvariantCulture),
             TransformKind.Month => $"{1970 + Math.Floor((int)value / 12.0):0000}-{(((int)value % 12) + 12) % 12 + 1:00}",
-            TransformKind.Day => Epoch.AddDays((int)value).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            TransformKind.Day => JavaTime.Date((int)value),
             TransformKind.Hour => HourText((int)value),
             TransformKind.Bucket => ((int)value).ToString(CultureInfo.InvariantCulture),
             _ => key.Result.Kind switch
             {
-                PrimitiveKind.Date => Epoch.AddDays((int)value).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                PrimitiveKind.Timestamp => Timestamp((long)value, zoned: false),
-                PrimitiveKind.TimestampTz => Timestamp((long)value, zoned: true),
-                PrimitiveKind.TimestampNs => TimestampNanos((long)value, zoned: false),
-                PrimitiveKind.TimestampTzNs => TimestampNanos((long)value, zoned: true),
+                PrimitiveKind.Date => JavaTime.Date((int)value),
+                PrimitiveKind.Timestamp => JavaTime.DateTime((long)value, 'T'),
+                PrimitiveKind.TimestampTz => JavaTime.DateTime((long)value, 'T') + "+00:00",
+                PrimitiveKind.TimestampNs => JavaTime.DateTimeNanos((long)value, 'T'),
+                PrimitiveKind.TimestampTzNs => JavaTime.DateTimeNanos((long)value, 'T') + "+00:00",
                 PrimitiveKind.Time => TimeText((long)value),
-                PrimitiveKind.Float => JavaFloat((float)value),
-                PrimitiveKind.Double => JavaFloat((double)value),
+                PrimitiveKind.Float => JavaNumbers.Float((float)value),
+                PrimitiveKind.Double => JavaNumbers.Double((double)value),
                 PrimitiveKind.Boolean => (bool)value ? "true" : "false",
                 PrimitiveKind.Uuid => new Guid((byte[])value, bigEndian: true).ToString("D", CultureInfo.InvariantCulture), // as Java's UUID.toString()
                 PrimitiveKind.Binary or PrimitiveKind.Fixed => Convert.ToBase64String((byte[])value),
@@ -397,31 +392,11 @@ internal sealed class PartitionKeys
             },
         };
 
+        // The day (any year, as LocalDate prints it) and the hour of the day.
         static string HourText(int hours)
         {
-            DateTime at = DateTime.UnixEpoch.AddHours(hours);
-            return at.ToString("yyyy-MM-dd-HH", CultureInfo.InvariantCulture);
-        }
-
-        static string Timestamp(long micros, bool zoned)
-        {
-            DateTime at = DateTime.UnixEpoch.AddTicks(micros * 10);
-            string fraction = (micros % 1_000_000 + 1_000_000) % 1_000_000 is long f and > 0 ? "." + f.ToString("000000", CultureInfo.InvariantCulture).TrimEnd('0') : "";
-            return at.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) + fraction + (zoned ? "+00:00" : "");
-        }
-
-        // Nanoseconds as Iceberg's Java library writes them: the fraction's trailing zeros cut (none when whole seconds).
-        static string TimestampNanos(long nanos, bool zoned)
-        {
-            long seconds = Math.DivRem(nanos, 1_000_000_000L, out long fraction);
-            if (fraction < 0)
-            {
-                seconds--;
-                fraction += 1_000_000_000L;
-            }
-            DateTime at = DateTime.UnixEpoch.AddSeconds(seconds);
-            string text = fraction > 0 ? "." + fraction.ToString("000000000", CultureInfo.InvariantCulture).TrimEnd('0') : "";
-            return at.ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) + text + (zoned ? "+00:00" : "");
+            int day = Math.DivRem(hours, 24, out int hour) - (hour < 0 ? 1 : 0);
+            return $"{JavaTime.Date(day)}-{(hour + 24) % 24:00}";
         }
 
         // As Java's LocalTime.toString: HH:mm, then :ss unless zero, then the fraction in groups of three digits.
@@ -432,15 +407,6 @@ internal sealed class PartitionKeys
             if (seconds % 60 == 0 && fraction == 0) return text;
             text += $":{seconds % 60:00}";
             return fraction == 0 ? text : fraction % 1000 == 0 ? $"{text}.{fraction / 1000:000}" : $"{text}.{fraction:000000}";
-        }
-
-        static string JavaFloat(double v)
-        {
-            if (double.IsNaN(v)) return "NaN";
-            if (double.IsInfinity(v)) return v > 0 ? "Infinity" : "-Infinity";
-            if (v == 0) return double.IsNegative(v) ? "-0.0" : "0.0";
-            string r = v.ToString("R", CultureInfo.InvariantCulture);
-            return r.Contains('.') || r.Contains('E') ? r : r + ".0";
         }
     }
 

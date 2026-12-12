@@ -941,7 +941,6 @@ internal sealed unsafe class FixedBytesConversion(FixedSizeBinaryType target, bo
         using var builder = new NativeFixedSizeBinaryBuilder(target);
         builder.Reserve(source.Length);
         Span<byte> bytes = stackalloc byte[16];
-        Span<char> chars = stackalloc char[36];
         for (int i = 0; i < source.Length; i++)
         {
             if (values.IsNull(i))
@@ -960,8 +959,7 @@ internal sealed unsafe class FixedBytesConversion(FixedSizeBinaryType target, bo
             {
                 builder.Append(value);
             }
-            else if (value.Length == 36 && System.Text.Encoding.UTF8.GetChars(value, chars) == 36 && Guid.TryParseExact(chars, "D", out Guid parsed)
-                     && parsed.TryWriteBytes(bytes, bigEndian: true, out _))
+            else if (Identifiers.UuidText.TryParse(value, bytes))
             {
                 builder.Append(bytes);
             }

@@ -147,12 +147,23 @@ internal static class TwosComplement
     /// </summary>
     public static byte[] MinimalBigEndian(Int128 value)
     {
-        Span<byte> full = stackalloc byte[16];
-        BinaryPrimitives.WriteInt128BigEndian(full, value);
+        Span<byte> bytes = stackalloc byte[16];
+        return bytes[..WriteMinimalBigEndian(value, bytes)].ToArray();
+    }
+
+    /// <summary>
+    /// <paramref name="value"/> in the fewest big-endian two's complement bytes that hold it (at least one), at the start
+    /// of <paramref name="destination"/> (16 bytes or more); returns how many.
+    /// </summary>
+    public static int WriteMinimalBigEndian(Int128 value, Span<byte> destination)
+    {
+        BinaryPrimitives.WriteInt128BigEndian(destination, value);
         int start = 0;
         // A leading byte goes when it only extends the sign of the next one.
-        while (start < 15 && full[start] == ((sbyte)full[start + 1] < 0 ? 0xFF : 0x00)) start++;
-        return full[start..].ToArray();
+        while (start < 15 && destination[start] == ((sbyte)destination[start + 1] < 0 ? 0xFF : 0x00)) start++;
+        int length = 16 - start;
+        destination.Slice(start, length).CopyTo(destination);
+        return length;
     }
 
     // Whether big-endian bytes narrow to their last `bytes`: those ahead are sign extension of the first one kept.

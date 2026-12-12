@@ -141,13 +141,13 @@ internal static class JavaTime
     }
 
     /// <summary>
-    /// Microseconds since the epoch as <c>yyyy-MM-dd HH:mm:ss</c> and, when not zero, the fraction of the second
-    /// without trailing zeros.
+    /// Microseconds since the epoch as <c>yyyy-MM-dd HH:mm:ss</c> (or with <paramref name="separator"/> <c>T</c>, as
+    /// Java's <c>ISO_LOCAL_DATE_TIME</c>) and, when not zero, the fraction of the second without trailing zeros.
     /// </summary>
-    public static int DateTime(long micros, Span<byte> destination) => DateTime(micros, 1_000_000, 6, destination);
+    public static int DateTime(long micros, Span<byte> destination, byte separator = (byte)' ') => DateTime(micros, 1_000_000, 6, destination, separator);
 
-    /// <summary>Nanoseconds since the epoch as <see cref="DateTime(long, Span{byte})"/> writes microseconds, up to nine fraction digits.</summary>
-    public static int DateTimeNanos(long nanos, Span<byte> destination) => DateTime(nanos, 1_000_000_000, 9, destination);
+    /// <summary>Nanoseconds since the epoch as <see cref="DateTime(long, Span{byte}, byte)"/> writes microseconds, up to nine fraction digits.</summary>
+    public static int DateTimeNanos(long nanos, Span<byte> destination, byte separator = (byte)' ') => DateTime(nanos, 1_000_000_000, 9, destination, separator);
 
     /// <summary>
     /// Microseconds since midnight as <c>HH:mm:ss</c> and, when not zero, the fraction of the second without trailing
@@ -164,11 +164,19 @@ internal static class JavaTime
     /// <inheritdoc cref="Date(long, Span{byte})"/>
     public static string Date(long days) => Text(days, static (v, d) => Date(v, d));
 
-    /// <inheritdoc cref="DateTime(long, Span{byte})"/>
-    public static string DateTime(long micros) => Text(micros, static (v, d) => DateTime(v, d));
+    /// <inheritdoc cref="DateTime(long, Span{byte}, byte)"/>
+    public static string DateTime(long micros, char separator = ' ')
+    {
+        Span<byte> text = stackalloc byte[MaxBytes];
+        return Encoding.UTF8.GetString(text[..DateTime(micros, 1_000_000, 6, text, (byte)separator)]);
+    }
 
-    /// <inheritdoc cref="DateTimeNanos(long, Span{byte})"/>
-    public static string DateTimeNanos(long nanos) => Text(nanos, static (v, d) => DateTimeNanos(v, d));
+    /// <inheritdoc cref="DateTimeNanos(long, Span{byte}, byte)"/>
+    public static string DateTimeNanos(long nanos, char separator = ' ')
+    {
+        Span<byte> text = stackalloc byte[MaxBytes];
+        return Encoding.UTF8.GetString(text[..DateTime(nanos, 1_000_000_000, 9, text, (byte)separator)]);
+    }
 
     /// <inheritdoc cref="Time(long, Span{byte})"/>
     public static string Time(long micros) => Text(micros, static (v, d) => Time(v, d));
@@ -182,7 +190,7 @@ internal static class JavaTime
     }
 
     // Units since the epoch (perSecond of them a second) as a date and a time of day.
-    private static int DateTime(long units, long perSecond, int digits, Span<byte> destination)
+    private static int DateTime(long units, long perSecond, int digits, Span<byte> destination, byte separator)
     {
         long perDay = SecondsPerDay * perSecond;
         long days = Math.DivRem(units, perDay, out long ofDay);
@@ -192,7 +200,7 @@ internal static class JavaTime
             ofDay += perDay;
         }
         int at = Date(days, destination);
-        destination[at++] = (byte)' ';
+        destination[at++] = separator;
         return at + TimeOfDay(ofDay, perSecond, digits, destination[at..]);
     }
 

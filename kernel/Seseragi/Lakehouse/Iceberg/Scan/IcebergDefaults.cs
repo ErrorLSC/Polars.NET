@@ -6,6 +6,7 @@ using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Sazanami.Text;
+using Kaminari.Sazanami.Variants;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 
@@ -91,22 +92,11 @@ internal static class IcebergDefaults
         (long micros, IcebergPrimitive { Kind: PrimitiveKind.Time }) => TimeSpan.FromTicks(micros * 10),
         (long micros, IcebergPrimitive { Kind: PrimitiveKind.Timestamp }) => DateTime.UnixEpoch.AddTicks(micros * 10),
         (long micros, IcebergPrimitive { Kind: PrimitiveKind.TimestampTz }) => new DateTimeOffset(DateTime.UnixEpoch.AddTicks(micros * 10), TimeSpan.Zero),
-        (long nanos, IcebergPrimitive { Kind: PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs } p) => NanosText(nanos, p.Kind == PrimitiveKind.TimestampTzNs),
+        (long nanos, IcebergPrimitive { Kind: PrimitiveKind.TimestampNs }) => JavaTime.DateTimeNanos(nanos, 'T'),
+        (long nanos, IcebergPrimitive { Kind: PrimitiveKind.TimestampTzNs }) => JavaTime.DateTimeNanos(nanos, 'T') + "+00:00",
         (IcebergDecimal d, _) => DecimalText(d.Unscaled, d.Scale),
         _ => value,
     };
-
-    private static string NanosText(long nanos, bool zoned)
-    {
-        long seconds = Math.DivRem(nanos, 1_000_000_000, out long fraction);
-        if (fraction < 0)
-        {
-            seconds--;
-            fraction += 1_000_000_000;
-        }
-        string text = DateTime.UnixEpoch.AddSeconds(seconds).ToString("yyyy-MM-dd'T'HH:mm:ss", CultureInfo.InvariantCulture) + "." + fraction.ToString("D9", CultureInfo.InvariantCulture);
-        return zoned ? text + "+00:00" : text;
-    }
 
     // Plain text; a negative scale as Java's BigDecimal.toString writes it (an exponent).
     private static string DecimalText(Int128 unscaled, int scale) => scale >= 0

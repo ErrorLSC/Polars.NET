@@ -1,3 +1,6 @@
+using Apache.Arrow;
+using Apache.Arrow.Types;
+using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
@@ -255,6 +258,58 @@ public sealed class IcebergRulesTests
         Assert.Contains("commit.retry.num-retries is 'four', which is not a whole number",
             Assert.Throws<IcebergException>(() => RetryPolicy.Of(new Dictionary<string, string> { ["commit.retry.num-retries"] = "four" })).Message);
         Assert.Equal(7, RetryPolicy.Of(new Dictionary<string, string> { ["commit.retry.num-retries"] = "+7" }).Retries);
+    }
+
+    [Fact]
+    public void Partition_directories_name_values_as_Javas_library_prints_them()
+    {
+        IcebergPrimitive[] types =
+        [
+            IcebergPrimitive.Float, IcebergPrimitive.Double, IcebergPrimitive.Timestamp, IcebergPrimitive.TimestampTz, IcebergPrimitive.TimestampNs,
+            IcebergPrimitive.Date, IcebergPrimitive.Timestamp, IcebergPrimitive.Timestamp,
+        ];
+        string[] transforms = ["identity", "identity", "identity", "identity", "identity", "identity", "day", "hour"];
+        var schema = new IcebergSchema(0, new IcebergStruct([.. types.Select((t, i) => new IcebergField(i + 1, $"c{i}", false, t))]), []);
+        var spec = new PartitionSpec(0, [.. transforms.Select((t, i) => new PartitionField([i + 1], 1000 + i, $"p{i}", MetadataParser.ParseTransform(t)))]);
+        var keys = new PartitionKeys(spec, schema);
+        string Path(params object?[] values) => keys.PathOf(values).Replace("%3A", ":").Replace("%2B", "+");
+
+        // Floats and doubles as Float.toString and Double.toString print them (the shortest digits, Java's layout).
+        Assert.Equal("p0=0.1/p1=1.0E20/p2=1970-01-01T00:00:00/p3=1970-01-01T00:00:00+00:00/p4=1970-01-01T00:00:00/p5=1970-01-01/p6=1970-01-01/p7=1970-01-01-00",
+            Path(0.1f, 1e20, 0L, 0L, 0L, 0, 0, 0));
+        Assert.Equal("p0=1.0E10/p1=1.0E-5/p2=1970-01-01T00:00:00.1/p3=1969-12-31T23:59:59.999999+00:00/p4=1970-01-01T00:00:00.000000001/p5=1969-12-31/p6=1969-12-31/p7=1969-12-31-23",
+            Path(1e10f, 1e-5, 100_000L, -1L, 1L, -1, -1, -1));
+        Assert.Equal("p0=-0.0/p1=1.0E7/p2=1970-01-01T00:00:00.000001/p3=null/p4=1969-12-31T23:59:59.9/p5=null/p6=null/p7=null",
+            Path(-0.0f, 1e7, 1L, null, -100_000_000L, null, null, null));
+        Assert.Equal("p0=NaN/p1=0.001", Path(float.NaN, 0.001, 0L, 0L, 0L, 0, 0, 0)[..15]);
+    }
+
+    [Fact]
+    public void Truncated_strings_keep_whole_characters_and_years_count_past_9999()
+    {
+        var schema = new IcebergSchema(0, new IcebergStruct([new(1, "s", false, IcebergPrimitive.String), new(2, "d", false, IcebergPrimitive.Date)]), []);
+        var spec = new PartitionSpec(0,
+        [
+            new PartitionField([1], 1000, "s_trunc", MetadataParser.ParseTransform("truncate[2]")), new PartitionField([2], 1001, "d_year", MetadataParser.ParseTransform("year")),
+            new PartitionField([2], 1002, "d_month", MetadataParser.ParseTransform("month")),
+        ]);
+        var keys = new PartitionKeys(spec, schema);
+        // "a€b" (€ is 3 bytes): two characters are "a€"; "é" alone (2 bytes) and "" stay whole.
+        using StringArray s = new StringArray.Builder().Append("a€b").Append("é").Append("").Build(PooledArrowAllocator.Instance);
+        using Date32Array d = new Date32Array.Builder().Append(new DateTime(1969, 12, 31)).Append(new DateTime(1970, 2, 1)).Append(new DateTime(2000, 1, 1)).Build(PooledArrowAllocator.Instance);
+        using var batch = new RecordBatch(new Schema.Builder().Field(new Field("s", StringType.Default, false)).Field(new Field("d", Date32Type.Default, false)).Build(), [s, d], 3);
+        IArrowArray[] computed = keys.Compute(batch);
+        try
+        {
+            Assert.Equal(["a€", -1, -1], keys.Values(computed, 0));
+            Assert.Equal(["é", 0, 1], keys.Values(computed, 1));
+            Assert.Equal(["", 30, 360], keys.Values(computed, 2));
+        }
+        finally
+        {
+            foreach (IArrowArray a in computed) a.Dispose();
+        }
+        Assert.Equal("s_trunc=a/d_year=10000/d_month=10000-01", keys.PathOf(["a", 10000 - 1970, (10000 - 1970) * 12]));
     }
 
     [Fact]

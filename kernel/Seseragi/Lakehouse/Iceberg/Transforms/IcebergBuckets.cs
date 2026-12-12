@@ -3,6 +3,7 @@ using Apache.Arrow.Types;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Arrow.Compute;
 using Kaminari.Sazanami.Hashing;
+using Kaminari.Sazanami.Kernels;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
@@ -71,22 +72,16 @@ internal static class IcebergBuckets
     // A uuid given as text hashes as its 16 bytes (big-endian, as the spec stores a uuid).
     private static int HashUuidText(ReadOnlySpan<byte> utf8)
     {
-        Span<char> text = stackalloc char[36];
         Span<byte> bytes = stackalloc byte[16];
-        if (utf8.Length != 36 || System.Text.Encoding.ASCII.GetChars(utf8, text) != 36 || !Guid.TryParseExact(text, "D", out Guid uuid))
-            throw new IcebergException($"'{System.Text.Encoding.UTF8.GetString(utf8)}' is not a uuid: a uuid column takes 16 bytes or text of 8-4-4-4-12 hexadecimal digits.");
-        uuid.TryWriteBytes(bytes, bigEndian: true, out _);
-        return Hash(bytes);
+        return Kaminari.Sazanami.Identifiers.UuidText.TryParse(utf8, bytes) ? Hash(bytes)
+            : throw new IcebergException($"'{System.Text.Encoding.UTF8.GetString(utf8)}' is not a uuid: a uuid column takes 16 bytes or text of 8-4-4-4-12 hexadecimal digits.");
     }
 
     /// <summary>The hash of a decimal by its unscaled value.</summary>
     public static int HashDecimal(Int128 unscaled)
     {
-        Span<byte> full = stackalloc byte[16];
-        System.Buffers.Binary.BinaryPrimitives.WriteInt128BigEndian(full, unscaled);
-        // The fewest bytes that keep the sign: drop leading bytes that only extend it.
-        int start = 0;
-        while (start < 15 && (full[start] == 0x00 && (full[start + 1] & 0x80) == 0 || full[start] == 0xFF && (full[start + 1] & 0x80) != 0)) start++;
-        return Hash(full[start..]);
+        // By the fewest bytes that keep the sign (Java's BigDecimal.unscaledValue().toByteArray()).
+        Span<byte> bytes = stackalloc byte[16];
+        return Hash(bytes[..TwosComplement.WriteMinimalBigEndian(unscaled, bytes)]);
     }
 }
