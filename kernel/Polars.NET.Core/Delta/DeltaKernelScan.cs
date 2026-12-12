@@ -1,5 +1,4 @@
 using System.Collections.Frozen;
-using System.Globalization;
 using Kaminari.Sazanami.Text;
 using Kaminari.Sazanami.Bitmaps;
 using Kaminari.Sazanami.Buffers;

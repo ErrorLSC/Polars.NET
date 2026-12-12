@@ -117,7 +117,7 @@ internal sealed class FileSkipping
     /// <param name="Scale">The scale of a decimal.</param>
     /// <param name="Storage">The stored width of an integer or decimal: 4, 8, or the bytes of a fixed-length decimal.</param>
     /// <param name="Type">The column's type (what its partition values are read as).</param>
-    /// <param name="Wall">A timestamp without a time zone (a zone is left out of its partition values, refused in its statistics).</param>
+    /// <param name="Wall">A timestamp without a time zone (a zone is refused in its statistics).</param>
     private sealed record Leaf(string[] Physical, Kind Kind, bool IsPartition, bool Float32Stats, int Scale, int Storage, DeltaType Type, bool Wall = false);
 
     /// <summary>Adds the field's leaves under <paramref name="parent"/>; a struct's fields under it, those with no testable leaf left out.</summary>
@@ -522,16 +522,16 @@ internal sealed class FileSkipping
     }
 
     /// <summary>
-    /// A date or timestamp as Spark reads it (its cast for a partition value, its JSON reader for statistics: a wall
-    /// time's zone left out of a partition value, refused in statistics; an instant without a zone read in
-    /// <paramref name="zone"/>) as stored bytes; null when Spark reads none.
+    /// A date or timestamp of the statistics as Spark's JSON reader reads it (a wall time's zone refused; an instant
+    /// without a zone read in <paramref name="zone"/>) as stored bytes; null when Spark reads none. Partition values are
+    /// read by <see cref="PartitionText"/>.
     /// </summary>
     private static byte[]? Temporal(ReadOnlySpan<char> text, Leaf column, TimeZoneInfo zone)
     {
         if (column.Kind == Kind.Date) return SparkDates.TryParseDate(text, out int days) ? LittleEndianBytes.Int32(days) : null;
         long micros;
         bool read = column.Wall
-            ? SparkDates.TryParseTimestampNtz(text, allowZone: column.IsPartition, out micros)
+            ? SparkDates.TryParseTimestampNtz(text, allowZone: false, out micros)
             : SparkDates.TryParseTimestamp(text, zone, historicOffsets: false, out micros);
         return read ? LittleEndianBytes.Int64(micros) : null;
     }
