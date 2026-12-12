@@ -41,19 +41,19 @@ public sealed record CloudArgs(
         new CloudArgs(Keys: keys, Values: values).WithProviderFrom(location);
 
     /// <summary>These settings, with the provider taken from the location's URL scheme when none is set.</summary>
+    /// <exception cref="PolarsException">The location's scheme is one the engine's object store does not read (<c>gcs://</c>).</exception>
     public CloudArgs WithProviderFrom(string location)
     {
         ArgumentNullException.ThrowIfNull(location);
+        if (CloudSchemes.MisspelledScheme(location) is { } why) throw new PolarsException(why + ".");
         if (Provider != PlCloudProvider.None) return this;
-        int colon = location.IndexOf("://", StringComparison.Ordinal);
-        string scheme = colon > 0 ? location[..colon].ToLowerInvariant() : "";
-        PlCloudProvider provider = scheme switch
+        PlCloudProvider provider = CloudSchemes.KindOf(location) switch
         {
-            "s3" or "s3a" => PlCloudProvider.Aws,
-            "az" or "azure" or "abfs" or "abfss" or "adl" => PlCloudProvider.Azure,
-            "gs" or "gcs" => PlCloudProvider.Gcp,
-            "http" or "https" => PlCloudProvider.Http,
-            "hf" => PlCloudProvider.HuggingFace,
+            CloudKind.S3 => PlCloudProvider.Aws,
+            CloudKind.Azure => PlCloudProvider.Azure,
+            CloudKind.Gcs => PlCloudProvider.Gcp,
+            CloudKind.Http => PlCloudProvider.Http,
+            CloudKind.HuggingFace => PlCloudProvider.HuggingFace,
             _ => PlCloudProvider.None,
         };
         return this with { Provider = provider };
@@ -105,8 +105,11 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
     /// <param name="tableUrl">The table location: a cloud URL or a local path.</param>
     /// <param name="cloud">Cloud settings; null for none.</param>
     /// <param name="backend">The implementation to use; null for <see cref="ConfiguredBackend"/>.</param>
+    /// <exception cref="PolarsException">The location's scheme is one the engine's object store does not read (<c>gcs://</c>).</exception>
     public ObjectStoreFileSystem(string tableUrl, CloudArgs? cloud = null, ObjectStoreBackend? backend = null)
     {
+        ArgumentNullException.ThrowIfNull(tableUrl);
+        if (CloudSchemes.MisspelledScheme(tableUrl) is { } why) throw new PolarsException(why + ".");
         cloud ??= CloudArgs.Local;
         _root = tableUrl.TrimEnd('/');
         _cloud = cloud;

@@ -10,13 +10,6 @@ namespace Kaminari.Seseragi.Lakehouse.Storage;
 /// <summary>Opens tables on object stores with the managed clients.</summary>
 public static class CloudStorage
 {
-    private static readonly IReadOnlySet<string> S3Schemes = new HashSet<string>(StringComparer.Ordinal) { "s3", "s3a" };
-
-    private static readonly IReadOnlySet<string> GcsSchemes = new HashSet<string>(StringComparer.Ordinal) { "gs" };
-
-    private static readonly IReadOnlySet<string> AzureSchemes =
-        new HashSet<string>(StringComparer.Ordinal) { "az", "azure", "adl", "abfs", "abfss" };
-
     /// <summary>
     /// A file system rooted at <paramref name="url"/>, or null with the reason when the managed clients cannot serve
     /// the location with these settings (a scheme or a setting they do not implement); the caller then uses another
@@ -43,19 +36,19 @@ public static class CloudStorage
         RenewableCredentials? renewable = null)
     {
         ArgumentNullException.ThrowIfNull(url);
-        int schemeEnd = url.IndexOf("://", StringComparison.Ordinal);
-        string scheme = schemeEnd < 0 ? "" : url[..schemeEnd].ToLowerInvariant();
-        string rest = schemeEnd < 0 ? "" : url[(schemeEnd + 3)..].TrimEnd('/');
+        string scheme = CloudSchemes.SchemeOf(url);
+        CloudKind kind = CloudSchemes.KindOfScheme(scheme);
+        string rest = scheme.Length == 0 ? "" : url[(scheme.Length + 3)..].TrimEnd('/');
         int slash = rest.IndexOf('/');
         string authority = slash < 0 ? rest : rest[..slash];
         string prefix = slash < 0 ? "" : rest[(slash + 1)..];
-        if (authority.Length == 0 && (S3Schemes.Contains(scheme) || AzureSchemes.Contains(scheme) || GcsSchemes.Contains(scheme)))
+        if (authority.Length == 0 && kind is CloudKind.S3 or CloudKind.Azure or CloudKind.Gcs)
         {
             reason = $"'{url}' names no bucket or container";
             return null;
         }
 
-        if (S3Schemes.Contains(scheme))
+        if (kind == CloudKind.S3)
         {
             S3Client? Open(string bucket, out string? why) =>
                 S3Settings.Resolve(bucket, options, environment, awsConfigFile, out why, regionLookup, awsCredentialsFile, retry) is { } settings
@@ -63,11 +56,11 @@ public static class CloudStorage
                     : null;
 
             if (Open(authority, out reason) is not { } client) return null;
-            return new CloudFileSystem(url, authority, prefix, client, S3Schemes, other =>
+            return new CloudFileSystem(url, authority, prefix, client, CloudSchemes.SchemesOf(kind), other =>
                 Open(other, out string? why) ?? throw new StorageException($"Cannot open bucket '{other}': {why}."));
         }
 
-        if (AzureSchemes.Contains(scheme))
+        if (kind == CloudKind.Azure)
         {
             AzureClient? Open(string location, out string? why)
             {
@@ -79,21 +72,21 @@ public static class CloudStorage
             }
 
             if (Open(authority, out reason) is not { } client) return null;
-            return new CloudFileSystem(url, authority, prefix, client, AzureSchemes, other =>
+            return new CloudFileSystem(url, authority, prefix, client, CloudSchemes.SchemesOf(kind), other =>
                 Open(other, out string? why) ?? throw new StorageException($"Cannot open container '{other}': {why}."));
         }
 
-        if (GcsSchemes.Contains(scheme))
+        if (kind == CloudKind.Gcs)
         {
             // One settings for every bucket: the credentials do not depend on it.
             if (GcsSettings.Resolve(options, environment, ReadFile, GcloudCredentials(environment), out reason, retry) is not { } settings)
                 return null;
             if (renewable is not null) settings = settings with { Token = renewable.ForGcs() };
-            return new CloudFileSystem(url, authority, prefix, new GcsClient(settings, authority, retry), GcsSchemes,
+            return new CloudFileSystem(url, authority, prefix, new GcsClient(settings, authority, retry), CloudSchemes.SchemesOf(kind),
                 other => new GcsClient(settings, other, retry));
         }
 
-        reason = $"the scheme of '{url}' is not served by a managed client";
+        reason = CloudSchemes.MisspelledScheme(url) ?? $"the scheme of '{url}' is not served by a managed client";
         return null;
     }
 

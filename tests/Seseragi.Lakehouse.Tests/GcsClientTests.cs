@@ -206,12 +206,18 @@ public class GcsClientTests
     }
 
     [Fact]
-    public void OnlyGsLocations_AreServed()
+    public void OnlyGsLocations_AreServed_AsTheEngineReadsThem()
     {
         var keys = new Dictionary<string, string> { ["service_account_key"] = Key() };
         Assert.NotNull(CloudStorage.TryOpen("gs://bucket/t", keys, RetrySettings.Default, new Dictionary<string, string>(), null, out _));
         Assert.Null(CloudStorage.TryOpen("gcs://bucket/t", keys, RetrySettings.Default, new Dictionary<string, string>(), null, out string? reason));
-        Assert.Contains("scheme", reason);
+        Assert.Equal("'gcs://bucket/t' names Google Cloud Storage as gcs://, which the engine's object store does not read: write it as gs://bucket/t", reason);
+        // A location without a bucket or container is refused before any settings are looked at, for each provider.
+        foreach (string url in (string[])["gs:///t", "s3:///t", "az:///t"])
+        {
+            Assert.Null(CloudStorage.TryOpen(url, keys, RetrySettings.Default, new Dictionary<string, string>(), null, out reason));
+            Assert.Equal($"'{url}' names no bucket or container", reason);
+        }
     }
 
     [Fact]

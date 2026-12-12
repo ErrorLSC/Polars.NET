@@ -10,6 +10,7 @@ their storage here.
 |---|---|
 | A table's storage (local or object store, catalog-managed when a catalog scope is active) | `TableStorage.Open` |
 | Cloud settings (provider from the URL scheme, keys and values, retries) | `CloudArgs` |
+| The store a URL scheme names (one table with the managed clients; `gcs://` refused with the `gs://` spelling) | `CloudSchemes` (`Kaminari.Seseragi.Lakehouse.Storage`) |
 | The kernel's file system on an object store | `ObjectStoreFileSystem` |
 | The store for a list of file URLs (one per bucket), for the managed readers | `ManagedStores.Open`, `ManagedStorage.Open` |
 | Whether a location is a URL; a file's location from a table root and a metadata path | `StoragePaths.IsUrl`, `StoragePaths.Combine` |
