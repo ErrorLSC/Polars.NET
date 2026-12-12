@@ -78,7 +78,7 @@ internal static class PlannedTasks
         if (values.Length != spec.Fields.Count) throw Invalid($"{path} has {values.Length} partition values, and its spec {specId} {spec.Fields.Count} fields");
         var partition = new object?[values.Length];
         for (int i = 0; i < values.Length; i++)
-            partition[i] = Value(s, values[i], ManifestWriter.ResultType(spec.Fields[i], SchemaOf(metadata, spec.Fields[i].SourceIds[0])), path);
+            partition[i] = Value(s, values[i], ManifestWriter.ResultType(spec.Fields[i], metadata), path);
         return new ContentFile
         {
             Status = EntryStatus.Added,
@@ -106,11 +106,6 @@ internal static class PlannedTasks
             FirstRowId = CatalogJson.Long(s, f[19]),
         };
     }
-
-    /// <summary>A schema of the table holding the field (a dropped column is in an older one).</summary>
-    private static IcebergSchema SchemaOf(TableMetadata metadata, int fieldId) =>
-        metadata.CurrentSchema.FindField(fieldId) is not null ? metadata.CurrentSchema
-            : metadata.Schemas.FirstOrDefault(schema => schema.FindField(fieldId) is not null) ?? metadata.CurrentSchema;
 
     /// <summary>A count map (<c>{"keys": [field ids], "values": [counts]}</c>).</summary>
     private static (int Id, long Value)[] Counts(ReadOnlySpan<byte> s, JsonSlot obj, string path)

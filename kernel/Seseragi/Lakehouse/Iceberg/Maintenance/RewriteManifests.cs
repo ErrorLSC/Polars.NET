@@ -129,7 +129,7 @@ internal static class RewriteManifests
         List<ManifestEntry> entries = [];
         foreach (ManifestFile manifest in chosen)
         {
-            foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, async, cancellationToken).ConfigureAwait(false))
+            foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, m, async, cancellationToken).ConfigureAwait(false))
             {
                 if (f.Status == EntryStatus.Deleted) continue;
                 entries.Add(new ManifestEntry(EntryStatus.Existing, f.SnapshotId ?? manifest.AddedSnapshotId ?? snapshotId, f.DataSequenceNumber, f.FileSequenceNumber,
@@ -166,10 +166,10 @@ internal static class RewriteManifests
         {
             string location = locations.MetadataFile($"optimized-m-{Guid.NewGuid()}.avro");
             written.Add(locations.Relative(location));
-            long length = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), schema, spec, chunk, content, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
+            long length = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), m, spec, chunk, content, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
             List<ContentFile> held = [.. chunk.Select(static e => e.File)];
             made.Add(new ManifestFile(location, length, spec.SpecId, content, 0, held.Min(static f => f.DataSequenceNumber), snapshotId,
-                0, held.Count, 0, 0, held.Sum(static f => f.RecordCount), 0, PartitionSummaries.Of(spec, schema, held), null));
+                0, held.Count, 0, 0, held.Sum(static f => f.RecordCount), 0, PartitionSummaries.Of(ManifestWriter.PartitionType(spec, m), held), null));
         }
         return made;
     }

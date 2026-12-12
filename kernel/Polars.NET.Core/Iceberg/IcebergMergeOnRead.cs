@@ -194,7 +194,6 @@ internal static class IcebergMergeOnRead
         if (m.FormatVersion >= 3) return WriteVectors(t, locations, store, candidates, positions, merged);
         PositionDeleteFormat format = IcebergWriteSettings.DeleteFormat(m.Properties, $"The table at {t.Location}");
         string writeId = Guid.NewGuid().ToString(), extension = format.Extension;
-        Dictionary<int, PartitionKeys> keys = [];
         List<ContentFile> written = [];
         try
         {
@@ -232,8 +231,7 @@ internal static class IcebergMergeOnRead
 
         ContentFile Write(int specId, object?[] partition, IReadOnlyList<DeletedRows> rows)
         {
-            if (!keys.TryGetValue(specId, out PartitionKeys? partitionKeys)) keys[specId] = partitionKeys = new PartitionKeys(m.Spec(specId), m.CurrentSchema);
-            string? partitionPath = partition.Length == 0 ? null : partitionKeys.PathOf(partition);
+            string? partitionPath = partition.Length == 0 ? null : PartitionKeys.PathOf(m.Spec(specId), m, partition);
             string at = locations.DataFile(partitionPath, $"00000-0-{writeId}-{written.Count + 1:D5}-deletes{extension}");
             return PositionDeleteFiles.Write(store, locations.Relative(at), at, format, rows, specId, partition);
         }

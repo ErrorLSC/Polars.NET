@@ -169,13 +169,13 @@ internal static class ExpireSnapshots
         HashSet<string> candidates = new(StringComparer.Ordinal);
         foreach (ManifestFile manifest in goneManifests.Values)
         {
-            foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(reader, manifest, async, cancellationToken).ConfigureAwait(false)) candidates.Add(f.FilePath);
+            foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(reader, manifest, null, async, cancellationToken).ConfigureAwait(false)) candidates.Add(f.FilePath);
         }
         if (candidates.Count > 0)
         {
             foreach (ManifestFile manifest in kept)
             {
-                foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(reader, manifest, async, cancellationToken).ConfigureAwait(false))
+                foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(reader, manifest, null, async, cancellationToken).ConfigureAwait(false))
                 {
                     if (f.Status != EntryStatus.Deleted) candidates.Remove(f.FilePath);
                 }

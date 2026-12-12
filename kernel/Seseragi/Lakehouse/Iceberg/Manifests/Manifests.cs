@@ -6,6 +6,7 @@ using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 
@@ -132,16 +133,24 @@ internal static class ManifestReader
     /// The entries of <paramref name="manifest"/>, deleted ones included (scans leave them out), their sequence numbers
     /// inherited where the entries leave them null.
     /// </summary>
+    /// <param name="fileSystem">The table's files.</param>
+    /// <param name="manifest">The manifest.</param>
+    /// <param name="metadata">
+    /// The table: partition values are read as the types it binds the manifest's spec to (Java binds a table's specs to
+    /// its current schema: an int source widened to long reads its old int values as longs, a float's as doubles), so
+    /// that files written before and after a widening are of one partition. Null: as the manifest holds them.
+    /// </param>
     /// <exception cref="IcebergException">The file is missing or not a manifest.</exception>
-    public static IReadOnlyList<ContentFile> ReadEntries(IFileSystem fileSystem, ManifestFile manifest) =>
-        DualMode.Sync(ReadEntriesAsync(fileSystem, manifest, async: false, default));
+    public static IReadOnlyList<ContentFile> ReadEntries(IFileSystem fileSystem, ManifestFile manifest, TableMetadata? metadata = null) =>
+        DualMode.Sync(ReadEntriesAsync(fileSystem, manifest, metadata, async: false, default));
 
     /// <inheritdoc cref="ReadEntries"/>
-    public static async ValueTask<IReadOnlyList<ContentFile>> ReadEntriesAsync(IFileSystem fileSystem, ManifestFile manifest, bool async,
+    public static async ValueTask<IReadOnlyList<ContentFile>> ReadEntriesAsync(IFileSystem fileSystem, ManifestFile manifest, TableMetadata? metadata, bool async,
         CancellationToken cancellationToken) =>
-        DecodeEntries(await FileAsync(fileSystem, manifest.Path, "manifest", async, cancellationToken).ConfigureAwait(false), manifest);
+        DecodeEntries(await FileAsync(fileSystem, manifest.Path, "manifest", async, cancellationToken).ConfigureAwait(false), manifest,
+            metadata is null ? null : Writing.ManifestWriter.PartitionType(metadata.Spec(manifest.SpecId), metadata));
 
-    private static List<ContentFile> DecodeEntries(FileBytes bytes, ManifestFile manifest)
+    private static List<ContentFile> DecodeEntries(FileBytes bytes, ManifestFile manifest, IcebergStruct? partitionType)
     {
         List<ContentFile> files = [];
         long inheritedRows = 0; // the rows of the data files before, whose first row ids are inherited
@@ -189,7 +198,7 @@ internal static class ManifestReader
                         FilePath = String(filePath, r) ?? throw Missing(path, 100),
                         FileFormat = String(format, r) ?? "PARQUET",
                         SpecId = manifest.SpecId,
-                        Partition = [.. partitionValues.Select(p => PartitionValue(p, r))],
+                        Partition = PartitionTuple(partitionValues, r, partitionType),
                         RecordCount = recordCount,
                         FileSizeInBytes = Long(size, r) ?? 0,
                         ColumnSizes = LongMap(columnSizes, r),
@@ -337,6 +346,24 @@ internal static class ManifestReader
         for (int i = start; i < end; i++)
             result[i - start] = new FieldSummary(Bool(containsNull, i) ?? true, Bool(containsNan, i), Bytes(lower, i), Bytes(upper, i));
         return result;
+    }
+
+    /// <summary>A row's partition tuple, each value of its field's type in <paramref name="type"/> (null: as read).</summary>
+    private static object?[] PartitionTuple(IReadOnlyList<IArrowArray> values, int row, IcebergStruct? type)
+    {
+        var tuple = new object?[values.Count];
+        for (int i = 0; i < tuple.Length; i++)
+        {
+            object? value = PartitionValue(values[i], row);
+            // Widened as Java's Avro reader promotes them (a decimal's unscaled value and scale stay as they are).
+            tuple[i] = (value, type is not null && i < type.Fields.Count ? type.Fields[i].Type : null) switch
+            {
+                (int v, IcebergPrimitive { Kind: PrimitiveKind.Long }) => (long)v,
+                (float v, IcebergPrimitive { Kind: PrimitiveKind.Double }) => (double)v,
+                _ => value,
+            };
+        }
+        return tuple;
     }
 
     /// <summary>A partition value as <see cref="ContentFile.Partition"/> holds it.</summary>

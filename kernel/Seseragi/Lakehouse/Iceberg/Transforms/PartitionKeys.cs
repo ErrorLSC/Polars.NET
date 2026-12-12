@@ -35,18 +35,30 @@ internal sealed class PartitionKeys
     private readonly Key[] _keys;
 
     /// <summary>
-    /// A partition tuple (values as the manifests hold them) as a key: equal for tuples the spec counts as one partition
-    /// (floats and doubles by their bits).
+    /// A partition tuple (values as the manifests read them, of the types the table binds them to) as a key: equal for
+    /// tuples the spec counts as one partition (floats and doubles by their bits, NaN by one, as Java's
+    /// <c>floatToIntBits</c>). Each value's text is length-prefixed: no string value makes two tuples one key.
     /// </summary>
-    public static string TupleKey(object?[] values) => string.Join("\u0001", values.Select(static v => v switch
+    public static string TupleKey(object?[] values)
     {
-        null => "\u0000",
-        byte[] b => "b" + Convert.ToHexString(b),
-        float f => "f" + BitConverter.SingleToInt32Bits(f).ToString(CultureInfo.InvariantCulture),
-        double d => "d" + BitConverter.DoubleToInt64Bits(d).ToString(CultureInfo.InvariantCulture),
-        IFormattable x => x.GetType().Name + x.ToString(null, CultureInfo.InvariantCulture),
-        _ => v.GetType().Name + v,
-    }));
+        var key = new StringBuilder();
+        foreach (object? v in values)
+        {
+            string text = v switch
+            {
+                null => "",
+                byte[] b => "b" + Convert.ToHexString(b),
+                float f => "f" + BitConverter.SingleToInt32Bits(float.IsNaN(f) ? float.NaN : f).ToString(CultureInfo.InvariantCulture),
+                double d => "d" + BitConverter.DoubleToInt64Bits(double.IsNaN(d) ? double.NaN : d).ToString(CultureInfo.InvariantCulture),
+                IFormattable x => x.GetType().Name + x.ToString(null, CultureInfo.InvariantCulture),
+                _ => v.GetType().Name + v,
+            };
+            if (v is null) key.Append('-');
+            else key.Append(text.Length.ToString(CultureInfo.InvariantCulture));
+            key.Append(':').Append(text);
+        }
+        return key.ToString();
+    }
 
     /// <param name="spec">The spec.</param>
     /// <param name="schema">The table's schema; the rows' columns are its columns, in its order.</param>
@@ -128,13 +140,27 @@ internal sealed class PartitionKeys
     /// it: <c>name=value</c> per field, the names and values URL-encoded, values in their human form (dates
     /// <c>2026-01-02</c>, hours <c>2026-01-02-05</c>, months <c>2026-01</c>, binaries in base64, nulls <c>null</c>).
     /// </summary>
-    public string PathOf(object?[] values)
+    public string PathOf(object?[] values) => PathOf(_keys, values);
+
+    /// <summary>
+    /// <see cref="PathOf(object?[])"/> of a tuple of <paramref name="spec"/> as the manifests read it: of the types the
+    /// table binds the spec to (<see cref="Writing.ManifestWriter.PartitionType(PartitionSpec, TableMetadata)"/>), for
+    /// files of a spec whose source columns the current schema may have dropped.
+    /// </summary>
+    public static string PathOf(PartitionSpec spec, TableMetadata metadata, object?[] values) =>
+        PathOf([.. spec.Fields.Select(f =>
+        {
+            IcebergPrimitive result = Writing.ManifestWriter.ResultType(f, metadata);
+            return new Key(f, [], result, result, Held.Null); // only the field and its result type name the directory
+        })], values);
+
+    private static string PathOf(Key[] keys, object?[] values)
     {
         var path = new StringBuilder();
-        for (int k = 0; k < _keys.Length; k++)
+        for (int k = 0; k < keys.Length; k++)
         {
             if (k > 0) path.Append('/');
-            path.Append(UrlEncode(_keys[k].Field.Name)).Append('=').Append(UrlEncode(Human(_keys[k], values[k])));
+            path.Append(UrlEncode(keys[k].Field.Name)).Append('=').Append(UrlEncode(Human(keys[k], values[k])));
         }
         return path.ToString();
     }

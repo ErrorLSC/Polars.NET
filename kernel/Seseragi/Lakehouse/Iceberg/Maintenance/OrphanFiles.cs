@@ -72,7 +72,7 @@ internal static class OrphanFiles
             {
                 if (!manifests.Add(manifest.Path)) continue;
                 reached.Add(manifest.Path);
-                foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(reader, manifest, async, cancellationToken).ConfigureAwait(false)) reached.Add(f.FilePath);
+                foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(reader, manifest, null, async, cancellationToken).ConfigureAwait(false)) reached.Add(f.FilePath);
             }
         }
 

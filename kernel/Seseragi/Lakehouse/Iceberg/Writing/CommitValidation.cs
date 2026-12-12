@@ -42,7 +42,7 @@ internal static class CommitValidation
                 foreach (ManifestFile manifest in await ManifestReader.ReadListAsync(files, locations.Relative(list), async, cancellationToken).ConfigureAwait(false))
                 {
                     if (manifest.Content != ManifestContent.Data || manifest.AddedSnapshotId != id || manifest.DeletedFiles == 0) continue;
-                    foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, async, cancellationToken).ConfigureAwait(false))
+                    foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, now, async, cancellationToken).ConfigureAwait(false))
                         if (f.Status == EntryStatus.Deleted && f.SnapshotId == id && mustExist.Contains(f.FilePath))
                             throw new IcebergCommitConflictException($"Another writer removed the data file {f.FilePath} of the table {name}, whose rows "
                                                                      + "this change deletes by position.");
@@ -52,7 +52,7 @@ internal static class CommitValidation
         foreach (ManifestFile manifest in manifests)
         {
             if (manifest.AddedSnapshotId is long by && !newer.Contains(by)) continue;
-            foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, async, cancellationToken).ConfigureAwait(false))
+            foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, now, async, cancellationToken).ConfigureAwait(false))
             {
                 if (f.Status == EntryStatus.Deleted || f.SnapshotId is not long id || !newer.Contains(id)) continue;
                 if (f.Content == FileContent.Data && change.ConflictsWith?.Invoke(f) == true)

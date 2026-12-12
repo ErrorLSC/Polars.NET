@@ -10,12 +10,14 @@ namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 internal static class PartitionSummaries
 {
     /// <summary>A manifest's summary of each partition field over its files: nulls, NaN (floats), and the bounds of the values.</summary>
-    public static IReadOnlyList<FieldSummary> Of(PartitionSpec spec, IcebergSchema schema, IReadOnlyList<ContentFile> files)
+    /// <param name="partition">The partition tuple the manifest is written with (<see cref="ManifestWriter.PartitionType(PartitionSpec, TableMetadata)"/>).</param>
+    /// <param name="files">The files.</param>
+    public static IReadOnlyList<FieldSummary> Of(IcebergStruct partition, IReadOnlyList<ContentFile> files)
     {
-        var summaries = new FieldSummary[spec.Fields.Count];
+        var summaries = new FieldSummary[partition.Fields.Count];
         for (int i = 0; i < summaries.Length; i++)
         {
-            IcebergPrimitive type = ManifestWriter.ResultType(spec.Fields[i], schema);
+            var type = (IcebergPrimitive)partition.Fields[i].Type;
             bool nulls = false, nan = false;
             byte[]? lower = null, upper = null;
             foreach (ContentFile file in files)

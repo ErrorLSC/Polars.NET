@@ -178,7 +178,7 @@ internal static class CherryPick
     private static async ValueTask<SnapshotChange> ChangeAsync(IWritableFileSystem files, TableLocations locations, TableMetadata m, Snapshot picked, Pick pick,
         string name, bool async, CancellationToken cancellationToken)
     {
-        (List<ContentFile> added, List<ContentFile> removed) = await OwnDataFilesAsync(files, locations, picked, async, cancellationToken).ConfigureAwait(false);
+        (List<ContentFile> added, List<ContentFile> removed) = await OwnDataFilesAsync(files, locations, m, picked, async, cancellationToken).ConfigureAwait(false);
         HashSet<string> removedPaths = new(removed.Select(static f => f.FilePath), StringComparer.Ordinal);
         HashSet<string> replaced = pick.ReplacesPartitions ? [.. added.Select(Key)] : [];
         long id = picked.SnapshotId;
@@ -217,7 +217,7 @@ internal static class CherryPick
         foreach (Snapshot s in Ancestors(m, m.CurrentSnapshot))
         {
             if (s.SnapshotId == picked.ParentSnapshotId) return;
-            (List<ContentFile> added, _) = await OwnDataFilesAsync(files, locations, s, async, cancellationToken).ConfigureAwait(false);
+            (List<ContentFile> added, _) = await OwnDataFilesAsync(files, locations, m, s, async, cancellationToken).ConfigureAwait(false);
             if (added.FirstOrDefault(f => replaced.Contains($"{f.SpecId}\u0002{PartitionKeys.TupleKey(f.Partition)}")) is { } changed)
                 throw new IcebergException($"The snapshot {picked.SnapshotId} overwrites partitions of the table {name} that main's snapshot {s.SnapshotId} "
                                            + $"added files to since ({changed.FilePath}): publishing it would drop their rows. Write the overwrite again on "
@@ -226,7 +226,7 @@ internal static class CherryPick
     }
 
     /// <summary>The data files <paramref name="s"/> itself added and removed (its own manifests' entries of its id).</summary>
-    private static async ValueTask<(List<ContentFile> Added, List<ContentFile> Removed)> OwnDataFilesAsync(IFileSystem files, TableLocations locations, Snapshot s,
+    private static async ValueTask<(List<ContentFile> Added, List<ContentFile> Removed)> OwnDataFilesAsync(IFileSystem files, TableLocations locations, TableMetadata m, Snapshot s,
         bool async, CancellationToken cancellationToken)
     {
         List<ContentFile> added = [], removed = [];
@@ -234,7 +234,7 @@ internal static class CherryPick
         foreach (ManifestFile manifest in await ManifestReader.ReadListAsync(files, locations.Relative(list), async, cancellationToken).ConfigureAwait(false))
         {
             if (manifest.Content != ManifestContent.Data || manifest.AddedSnapshotId != s.SnapshotId || manifest is { AddedFiles: 0, DeletedFiles: 0 }) continue;
-            foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, async, cancellationToken)
+            foreach (ContentFile f in await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, m, async, cancellationToken)
                          .ConfigureAwait(false))
             {
                 if (f.SnapshotId != s.SnapshotId) continue;

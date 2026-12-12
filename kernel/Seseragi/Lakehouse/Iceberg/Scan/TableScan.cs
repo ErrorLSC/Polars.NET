@@ -8,6 +8,7 @@ using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 
@@ -56,8 +57,8 @@ internal static class RemotePlanners
 /// <summary>
 /// A table's rows at a snapshot: the schema they are read in and the data files with their deletes. Planning follows
 /// the spec's "Scan Planning": deleted entries left out; a deletion vector applies to the data file it references at
-/// a data sequence number no lower; a position delete file to data files of its partition (and the file it references,
-/// if any) at a data sequence number no higher, unless a deletion vector applies; an equality delete file to data
+/// a data sequence number no lower; a position delete file to the data file it references, or else to data files of its
+/// partition, at a data sequence number no higher, unless a deletion vector applies; an equality delete file to data
 /// files of its partition (or every one, when its spec is unpartitioned) at a strictly lower data sequence number.
 /// The snapshot's manifest list is read when the scan is planned, the manifests themselves when tasks are asked for
 /// (each once: their entries are kept), only those a filter's partition values may match.
@@ -201,7 +202,7 @@ internal sealed class TableScan
         {
             if (_entries.TryGetValue(manifest.Path, out ContentFile[]? known)) return known;
         }
-        ContentFile[] entries = [.. await ManifestReader.ReadEntriesAsync(_fileSystem, manifest, async, cancellationToken).ConfigureAwait(false)];
+        ContentFile[] entries = [.. await ManifestReader.ReadEntriesAsync(_fileSystem, manifest, Metadata, async, cancellationToken).ConfigureAwait(false)];
         lock (_lock) return _entries.TryAdd(manifest.Path, entries) ? entries : _entries[manifest.Path];
     }
 
@@ -252,51 +253,55 @@ internal sealed class TableScan
     internal static ScanTask[] Assign(TableMetadata metadata, List<ContentFile> data, List<ContentFile> deletes)
     {
         if (deletes.Count == 0) return [.. data.Select(d => new ScanTask(d, [], null, []))];
-        Dictionary<string, List<ContentFile>> vectors = new(StringComparer.Ordinal);
-        List<ContentFile> positions = [], equalities = [];
-        foreach (ContentFile d in deletes)
+        // Indexed as Java's DeleteFileIndex: deletion vectors and the position delete files that reference a data file
+        // by its path; the other position and equality delete files by spec and partition tuple (values read as the types
+        // the table binds them to: one partition before and after a widening); equality deletes of an unpartitioned
+        // spec apply to every data file. The indexes hold positions in deletes: a task lists its deletes in that order.
+        Dictionary<string, List<int>> vectors = new(StringComparer.Ordinal), referencing = new(StringComparer.Ordinal);
+        Dictionary<(int, string), List<int>> positions = [], equalities = [];
+        List<int> everywhere = [];
+        for (int i = 0; i < deletes.Count; i++)
         {
-            if (d.Content == FileContent.EqualityDeletes) equalities.Add(d);
-            else if (d.FileFormat.Equals("PUFFIN", StringComparison.OrdinalIgnoreCase))
-                (vectors.TryGetValue(d.ReferencedDataFile ?? "", out var list) ? list : vectors[d.ReferencedDataFile ?? ""] = []).Add(d);
-            else positions.Add(d);
+            ContentFile d = deletes[i];
+            if (d.Content == FileContent.EqualityDeletes)
+            {
+                if (metadata.Spec(d.SpecId).IsUnpartitioned) everywhere.Add(i);
+                else Add(equalities, (d.SpecId, PartitionKeys.TupleKey(d.Partition)), i);
+            }
+            else if (d.FileFormat.Equals("PUFFIN", StringComparison.OrdinalIgnoreCase)) Add(vectors, d.ReferencedDataFile ?? "", i);
+            else if (d.ReferencedDataFile is { } referenced) Add(referencing, referenced, i);
+            else Add(positions, (d.SpecId, PartitionKeys.TupleKey(d.Partition)), i);
         }
         var tasks = new ScanTask[data.Count];
         for (int i = 0; i < data.Count; i++)
         {
             ContentFile file = data[i];
-            ContentFile? vector = vectors.TryGetValue(file.FilePath, out var candidates)
-                ? candidates.Where(v => file.DataSequenceNumber <= v.DataSequenceNumber && SamePartition(file, v)).MaxBy(v => v.DataSequenceNumber)
-                : null;
-            ContentFile[] pos = vector is not null ? [] : [.. positions.Where(p => file.DataSequenceNumber <= p.DataSequenceNumber && SamePartition(file, p)
-                && (p.ReferencedDataFile is null || p.ReferencedDataFile == file.FilePath))];
-            ContentFile[] eq = [.. equalities.Where(e => file.DataSequenceNumber < e.DataSequenceNumber
-                && (metadata.Spec(e.SpecId).IsUnpartitioned || SamePartition(file, e)))];
+            (int, string) partition = (file.SpecId, PartitionKeys.TupleKey(file.Partition));
+            long sequence = file.DataSequenceNumber;
+            ContentFile? vector = Of(vectors, file.FilePath).Select(v => deletes[v]).Where(v => sequence <= v.DataSequenceNumber).MaxBy(static v => v.DataSequenceNumber);
+            ContentFile[] pos = vector is not null ? [] : [.. Merged(Of(referencing, file.FilePath), Of(positions, partition)).Where(p => sequence <= p.DataSequenceNumber)];
+            ContentFile[] eq = [.. Merged(everywhere, Of(equalities, partition)).Where(e => sequence < e.DataSequenceNumber)];
             tasks[i] = new ScanTask(file, pos, vector, eq);
         }
         return tasks;
-    }
 
-    /// <summary>Whether two files are of one partition: the same spec and equal values (floats by their bits, as Java's floatToIntBits).</summary>
-    private static bool SamePartition(ContentFile a, ContentFile b)
-    {
-        if (a.SpecId != b.SpecId || a.Partition.Length != b.Partition.Length) return false;
-        for (int i = 0; i < a.Partition.Length; i++)
+        static void Add<TKey>(Dictionary<TKey, List<int>> index, TKey key, int delete) where TKey : notnull
         {
-            if (!PartitionValueEquals(a.Partition[i], b.Partition[i])) return false;
+            if (index.TryGetValue(key, out List<int>? list)) list.Add(delete);
+            else index[key] = [delete];
         }
-        return true;
-    }
 
-    private static bool PartitionValueEquals(object? x, object? y) => (x, y) switch
-    {
-        (null, null) => true,
-        (null, _) or (_, null) => false,
-        (byte[] a, byte[] b) => a.AsSpan().SequenceEqual(b),
-        (float a, float b) => BitConverter.SingleToInt32Bits(float.IsNaN(a) ? float.NaN : a) == BitConverter.SingleToInt32Bits(float.IsNaN(b) ? float.NaN : b),
-        (double a, double b) => BitConverter.DoubleToInt64Bits(double.IsNaN(a) ? double.NaN : a) == BitConverter.DoubleToInt64Bits(double.IsNaN(b) ? double.NaN : b),
-        _ => x.Equals(y),
-    };
+        static List<int> Of<TKey>(Dictionary<TKey, List<int>> index, TKey key) where TKey : notnull =>
+            index.TryGetValue(key, out List<int>? list) ? list : [];
+
+        // The deletes of two ascending position lists, in order.
+        IEnumerable<ContentFile> Merged(List<int> a, List<int> b)
+        {
+            int x = 0, y = 0;
+            while (x < a.Count || y < b.Count)
+                yield return deletes[y == b.Count || (x < a.Count && a[x] < b[y]) ? a[x++] : b[y++]];
+        }
+    }
 
     // ------------------------------------------------------------------ reading
 

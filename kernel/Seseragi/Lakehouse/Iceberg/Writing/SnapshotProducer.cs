@@ -98,7 +98,8 @@ internal static class SnapshotProducer
     {
         TableMetadata m = target.Metadata;
         // The schema the files were written by: the table's, or the one the change's schema change makes current with it.
-        IcebergSchema schema = (change.SchemaChange?.WithSchema(m) ?? m).CurrentSchema;
+        TableMetadata written = change.SchemaChange?.WithSchema(m) ?? m;
+        IcebergSchema schema = written.CurrentSchema;
         IReadOnlyList<ContentFile> added = change.Added;
         long snapshotId = NewSnapshotId(m);
         string commitId = Guid.NewGuid().ToString();
@@ -115,11 +116,11 @@ internal static class SnapshotProducer
                 List<ContentFile> data = [.. bySpec];
                 string location = locations.MetadataFile($"{commitId}-m{ours.Count}.avro");
                 ours.Add(locations.Relative(location));
-                long manifestLength = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), schema, spec,
+                long manifestLength = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), written, spec,
                     [.. data.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, change.AddedDataSequenceNumber, null, f, change.KeepsFirstRowIds))], ManifestContent.Data, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
                 // Its sequence numbers are the snapshot's, set at each attempt (its files' data sequence number the change's, when it gives one).
                 addedManifests.Add(new ManifestFile(location, manifestLength, spec.SpecId, ManifestContent.Data, 0, 0, snapshotId,
-                    data.Count, 0, 0, data.Sum(static f => f.RecordCount), 0, 0, PartitionSummaries.Of(spec, schema, data), null));
+                    data.Count, 0, 0, data.Sum(static f => f.RecordCount), 0, 0, PartitionSummaries.Of(ManifestWriter.PartitionType(spec, written), data), null));
             }
             // The commit's manifests of the delete files added: one per partition spec (a delete file takes its data file's).
             List<ManifestFile> addedDeleteManifests = [];
@@ -129,10 +130,10 @@ internal static class SnapshotProducer
                 List<ContentFile> deletes = [.. bySpec];
                 string location = locations.MetadataFile($"{commitId}-m{ours.Count}.avro");
                 ours.Add(locations.Relative(location));
-                long manifestLength = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), schema, deleteSpec,
+                long manifestLength = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), written, deleteSpec,
                     [.. deletes.Select(f => new ManifestEntry(EntryStatus.Added, snapshotId, null, null, f))], ManifestContent.Deletes, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
                 addedDeleteManifests.Add(new ManifestFile(location, manifestLength, deleteSpec.SpecId, ManifestContent.Deletes, 0, 0, snapshotId,
-                    deletes.Count, 0, 0, deletes.Sum(static f => f.RecordCount), 0, 0, PartitionSummaries.Of(deleteSpec, schema, deletes), null));
+                    deletes.Count, 0, 0, deletes.Sum(static f => f.RecordCount), 0, 0, PartitionSummaries.Of(ManifestWriter.PartitionType(deleteSpec, written), deletes), null));
             }
             RetryPolicy retry = RetryPolicy.Of(m.Properties);
             for (int attempt = 1; ; attempt++)
@@ -176,7 +177,7 @@ internal static class SnapshotProducer
                         kept++;
                         continue;
                     }
-                    IReadOnlyList<ContentFile> entries = await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, async, cancellationToken).ConfigureAwait(false);
+                    IReadOnlyList<ContentFile> entries = await ManifestReader.ReadEntriesAsync(files, manifest with { Path = locations.Relative(manifest.Path) }, now, async, cancellationToken).ConfigureAwait(false);
                     List<ContentFile> live = [.. entries.Where(static e => e.Status != EntryStatus.Deleted)];
                     List<ContentFile> gone = [.. live.Where(removes)];
                     if (gone.Count == 0)
@@ -261,11 +262,11 @@ internal static class SnapshotProducer
             existing.Add(f);
         }
         PartitionSpec spec = m.Spec(manifest.SpecId);
-        long length = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), m.CurrentSchema, spec, entries, manifest.Content, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
+        long length = await ManifestWriter.WriteManifestAsync(files, locations.Relative(location), m, spec, entries, manifest.Content, m.FormatVersion, async, cancellationToken).ConfigureAwait(false);
         return new ManifestFile(location, length, manifest.SpecId, manifest.Content, sequence,
             existing.Count == 0 ? sequence : existing.Min(static f => f.DataSequenceNumber), snapshotId,
             0, existing.Count, gone.Count, 0, existing.Sum(static f => f.RecordCount), gone.Sum(static f => f.RecordCount),
-            PartitionSummaries.Of(spec, m.CurrentSchema, live), null);
+            PartitionSummaries.Of(ManifestWriter.PartitionType(spec, m), live), null);
     }
 
     /// <summary>

@@ -220,4 +220,115 @@ public class IcebergSchemaEvolutionTests
             IcebergChange.AddColumn("z", DataType.Int64)));
         Assert.Contains("has a column 'z' already", e.Message);
     }
+
+    private sealed record Keyed(long id, int k, float f);
+
+    /// <summary>
+    /// The rows of <paramref name="ids"/> with their partition sources: k 1 or 12, f 0.1 or 2.5, d = k as decimal(10, 2);
+    /// <paramref name="widened"/> of the type after its promotion (k long, f double, d decimal(12, 2)).
+    /// </summary>
+    private static DataFrame KeyedRows(string widened, params long[] ids)
+    {
+        using DataFrame rows = DataFrame.From<Keyed>([.. ids.Select(static id => new Keyed(id, id % 4 < 2 ? 1 : 12, id % 4 < 2 ? 0.1f : 2.5f))]);
+        return rows.WithColumns(
+            widened == "k" ? Col("k").Cast(DataType.Int64) : Col("k"),
+            widened == "f" ? Col("f").Cast(DataType.Float64) : Col("f"),
+            Col("k").Cast(DataType.Decimal(widened == "d" ? 12 : 10, 2)).Alias("d"));
+    }
+
+    private static long[] Ids(string table)
+    {
+        using DataFrame read = DataFrame.ReadIceberg(table);
+        using DataFrame sorted = read.Sort(Col("id"));
+        return sorted.Column("id").ToArray<long>();
+    }
+
+    /// <summary>
+    /// A partition source widened (int to long, float to double, a decimal's precision): the old files' partition values
+    /// are of the old type in their manifests, the new files' of the new one, and both are one partition, as Java reads
+    /// them (by the spec over the current schema): deletes of old rows apply, a partition overwrite replaces old and new
+    /// files, and manifest and data file rewrites carry the old entries.
+    /// </summary>
+    [Theory]
+    [InlineData("k", "identity", "2", "merge-on-read")]
+    [InlineData("k", "identity", "3", "merge-on-read")]
+    [InlineData("k", "identity", "2", "copy-on-write")]
+    [InlineData("k", "truncate", "2", "merge-on-read")]
+    [InlineData("k", "truncate", "3", "copy-on-write")]
+    [InlineData("f", "identity", "2", "merge-on-read")]
+    [InlineData("f", "identity", "3", "merge-on-read")]
+    [InlineData("f", "identity", "2", "copy-on-write")]
+    [InlineData("d", "identity", "2", "merge-on-read")]
+    [InlineData("d", "identity", "3", "copy-on-write")]
+    public void A_widened_partition_source_keeps_old_and_new_files_in_one_partition(string column, string transform, string formatVersion, string mode)
+    {
+        using var dir = new TempDirectory("iceberg-evolution-");
+        string table = Path.Combine(dir.Path, "t");
+        IcebergPartitionField by = transform == "truncate" ? IcebergPartitionField.Truncate(column, 10) : IcebergPartitionField.Identity(column);
+        using (DataFrame rows = KeyedRows("", 1, 2, 4, 5))
+            rows.WriteIceberg(table, partitionBy: [by], properties: new Dictionary<string, string>
+            {
+                ["format-version"] = formatVersion, ["write.delete.mode"] = mode, ["write.update.mode"] = mode, ["write.merge.mode"] = mode,
+            });
+        DataType wider = column switch { "k" => DataType.Int64, "f" => DataType.Float64, _ => DataType.Decimal(12, 2) };
+        Iceberg.AlterTable(table, [IcebergChange.ChangeColumnType(column, wider)]);
+
+        Iceberg.Delete(table, Col("id") == 1); // a row of an old file (partition a: k 1; b: k 12)
+        Assert.Equal([2L, 4, 5], Ids(table));
+        using (DataFrame rows = KeyedRows(column, 8, 10)) rows.WriteIceberg(table); // new files: 8 in a, 10 in b
+        Assert.Equal([2L, 4, 5, 8, 10], Ids(table));
+        using (DataFrame rows = KeyedRows(column, 12)) rows.WriteIceberg(table, IcebergSaveMode.OverwritePartitions); // 12 replaces a's 4, 5 and 8
+        Assert.Equal([2L, 10, 12], Ids(table));
+        Iceberg.RewriteManifests(table);
+        Assert.Equal([2L, 10, 12], Ids(table));
+        Iceberg.Delete(table, Col("id") == 2);
+        Iceberg.RewriteDataFiles(table);
+        Assert.Equal([10L, 12], Ids(table));
+    }
+
+    /// <summary>
+    /// A column only an older spec partitions by is dropped (as Java lets it be): the old spec's files are read, deleted
+    /// from, and their manifests written again by the type the column had (the last schema that has it).
+    /// </summary>
+    [Theory]
+    [InlineData("2", "merge-on-read")]
+    [InlineData("3", "merge-on-read")]
+    [InlineData("2", "copy-on-write")]
+    public void A_column_an_older_spec_partitions_by_is_dropped_and_its_files_stay_usable(string formatVersion, string mode)
+    {
+        using var dir = new TempDirectory("iceberg-evolution-");
+        string table = Table(dir, new() { ["format-version"] = formatVersion, ["write.delete.mode"] = mode, ["write.update.mode"] = mode });
+        Iceberg.AlterTable(table, [IcebergChange.DropPartitionField("part"), IcebergChange.DropColumn("part")]);
+        Assert.Equal(["{\"id\":1,\"n\":10}", "{\"id\":2,\"n\":20}"], Rows(table));
+
+        Iceberg.Delete(table, Col("id") == 1); // a row of a file of the old spec
+        using (DataFrame more = DataFrame.FromColumns(new { id = new long[] { 3 }, n = new[] { 30 } })) more.WriteIceberg(table);
+        Iceberg.RewriteManifests(table);
+        Assert.Equal(["{\"id\":2,\"n\":20}", "{\"id\":3,\"n\":30}"], Rows(table));
+        Iceberg.RewriteDataFiles(table);
+        Iceberg.Update(table, Col("id") == 2, new Dictionary<string, Expr> { ["n"] = Lit(21) });
+        Assert.Equal(["{\"id\":2,\"n\":21}", "{\"id\":3,\"n\":30}"], Rows(table));
+    }
+
+    /// <summary>
+    /// A partition source widened and then dropped: its old spec's values are of the type it had last (long), both in
+    /// the manifests written before the drop and in those written again after it.
+    /// </summary>
+    [Fact]
+    public void A_partition_source_widened_then_dropped_keeps_its_last_type()
+    {
+        using var dir = new TempDirectory("iceberg-evolution-");
+        string table = Path.Combine(dir.Path, "t");
+        using (DataFrame rows = KeyedRows("", 1, 2))
+            rows.WriteIceberg(table, partitionBy: [IcebergPartitionField.Identity("k")], properties: new Dictionary<string, string> { ["write.delete.mode"] = "copy-on-write" });
+        Iceberg.AlterTable(table, [IcebergChange.ChangeColumnType("k", DataType.Int64)]);
+        using (DataFrame rows = KeyedRows("k", 4, 6)) rows.WriteIceberg(table);
+        Iceberg.AlterTable(table, [IcebergChange.DropPartitionField("k"), IcebergChange.DropColumn("k")]);
+
+        Iceberg.Delete(table, Col("id") == 1 | Col("id") == 6); // an int file and a long one
+        Assert.Equal([2L, 4], Ids(table));
+        Iceberg.RewriteManifests(table);
+        Iceberg.Delete(table, Col("id") == 4);
+        Assert.Equal([2L], Ids(table));
+    }
 }

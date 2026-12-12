@@ -4,6 +4,8 @@ using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 
 namespace Seseragi.Lakehouse.Tests.Iceberg;
 
@@ -151,6 +153,50 @@ public sealed class IcebergRulesTests
         Assert.Equal(["e"], TableScan.Assign(TwoSpecs, [data], [otherNaN, negativeZero]).Single().EqualityDeletes.Select(d => d.FilePath));
         ContentFile zero = Content("b", FileContent.Data, 2, [0.0f], 5);
         Assert.Empty(TableScan.Assign(TwoSpecs, [zero], [negativeZero]).Single().EqualityDeletes); // -0.0 is not 0.0 by bits
+    }
+
+    [Fact]
+    public void A_widened_sources_old_partition_values_read_as_the_new_type_and_match_deletes_written_after()
+    {
+        // Spec 1 is identity(a), spec 2 identity(x); after the widening a is long and x double (as Java binds the specs).
+        TableMetadata widened = TwoSpecs with
+        {
+            Schemas = [.. TwoSpecs.Schemas, new IcebergSchema(1, new IcebergStruct([new(1, "a", false, IcebergPrimitive.Long), new(2, "x", false, IcebergPrimitive.Double)]), [])],
+            CurrentSchemaId = 1,
+        };
+        using var dir = new TempDirectory("iceberg-widened-");
+        var fs = new LocalFileSystem(dir.Path);
+        ContentFile oldA = Content("a", FileContent.Data, 1, [5], 5), oldX = Content("b", FileContent.Data, 2, [0.1f], 5);
+        ManifestWriter.WriteManifest(fs, "m1.avro", TwoSpecs, TwoSpecs.Spec(1), [new ManifestEntry(EntryStatus.Added, 1, null, null, oldA)]);
+        ManifestWriter.WriteManifest(fs, "m2.avro", TwoSpecs, TwoSpecs.Spec(2), [new ManifestEntry(EntryStatus.Added, 1, null, null, oldX)]);
+
+        Assert.Equal([5], Assert.Single(ManifestReader.ReadEntries(fs, ManifestReader.Inline("m1.avro", 1))).Partition); // as the manifest holds it
+        ContentFile a = Assert.Single(ManifestReader.ReadEntries(fs, ManifestReader.Inline("m1.avro", 1), widened)) with { DataSequenceNumber = 5 };
+        ContentFile x = Assert.Single(ManifestReader.ReadEntries(fs, ManifestReader.Inline("m2.avro", 2), widened)) with { DataSequenceNumber = 5 };
+        Assert.Equal([5L], a.Partition);
+        Assert.Equal([(double)0.1f], x.Partition);
+
+        // Deletes written after the widening hold the new type: they apply to the old files.
+        List<ContentFile> deletes =
+        [
+            Content("e-a", FileContent.EqualityDeletes, 1, [5L], 6), Content("p-a", FileContent.PositionDeletes, 1, [5L], 6),
+            Content("e-x", FileContent.EqualityDeletes, 2, [(double)0.1f], 6), Content("e-x-other", FileContent.EqualityDeletes, 2, [0.1], 6),
+        ];
+        ScanTask[] tasks = TableScan.Assign(widened, [a, x], deletes);
+        Assert.Equal(["e-a"], tasks[0].EqualityDeletes.Select(d => d.FilePath));
+        Assert.Equal(["p-a"], tasks[0].PositionDeletes.Select(d => d.FilePath));
+        Assert.Equal(["e-x"], tasks[1].EqualityDeletes.Select(d => d.FilePath)); // 0.1 as a double is another value
+    }
+
+    [Fact]
+    public void Partition_tuples_whose_texts_join_alike_are_other_keys()
+    {
+        Assert.NotEqual(PartitionKeys.TupleKey(["a\u0001Stringb"]), PartitionKeys.TupleKey(["a", "b"]));
+        Assert.NotEqual(PartitionKeys.TupleKey(["a:Stringb"]), PartitionKeys.TupleKey(["a", "b"]));
+        Assert.NotEqual(PartitionKeys.TupleKey([null, "x"]), PartitionKeys.TupleKey(["", "x"]));
+        Assert.NotEqual(PartitionKeys.TupleKey([5]), PartitionKeys.TupleKey([5L])); // values are of the table's types: no mixing
+        Assert.Equal(PartitionKeys.TupleKey([float.NaN]), PartitionKeys.TupleKey([BitConverter.Int32BitsToSingle(unchecked((int)0xFFC00001))]));
+        Assert.Equal(PartitionKeys.TupleKey([double.NaN]), PartitionKeys.TupleKey([BitConverter.Int64BitsToDouble(unchecked((long)0xFFF8000000000001))]));
     }
 
     [Fact]
