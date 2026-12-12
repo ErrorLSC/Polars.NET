@@ -28,6 +28,7 @@ The root namespace holds the entry points; the log's pieces live in the folders 
 | A directory of Parquet files made a table | `ConvertToDelta.Convert` |
 | A data file's `stats` JSON from its Parquet footer | `FileStatistics` |
 | A table whose commits a catalog ratifies (catalogManaged) | `CatalogManaged`, `ICatalogCommitter`, `CatalogManagedFileSystem` |
+| The files a write created deleted again when its commit did not land (kept when the commit's fate is unknown) | `TrackingFileSystem` around the write's storage |
 | What went wrong | `DeltaException` and its subtypes (below), `DeltaCommitConflictException`, `CatalogCommitRejectedException`, `CatalogCommitOutcomeUnknownException` |
 
 ## Rules
@@ -48,6 +49,7 @@ The root namespace holds the entry points; the log's pieces live in the folders 
 | File | What it holds |
 |---|---|
 | `Transaction.cs` | `Transaction`: a set of actions committed as the next version, or not at all (checks, row tracking, in-commit timestamps, UniForm, conflict detection and retries, catalog commits); `DeltaCommitConflictException`, `DeltaIsolationLevel`. |
+| `TrackingFileSystem.cs` | `TrackingFileSystem`: the storage of one write, remembering the files it creates so that a failed or refused commit deletes them again; a commit file (`LogFile.IsCommitPath`) marks the write committed, or its fate unknown. |
 | `Snapshot.cs` | `Snapshot`: a table at one version (protocol, metadata, files, app transactions, domains, tombstones), by version or time; file skipping by predicate or IR filter; logical partition values. `TableHead` (internal): protocol and metadata only. |
 | `Checkpoints.cs` | Writes checkpoints (classic Parquet, or V2 under the v2 policy) and `_last_checkpoint`; when one is due; tombstone retention; the classic checkpoint schema. |
 | `CheckpointBatches.cs` | A classic checkpoint's rows appended action by action into native Arrow builders. |

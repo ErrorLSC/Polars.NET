@@ -1,9 +1,10 @@
 using System.Buffers;
-using Kaminari.Seseragi.Lakehouse.Delta;
-using Kaminari.Seseragi.Files.IO;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Seseragi.Files.IO;
+using Kaminari.Seseragi.Lakehouse.Delta.Log;
+using Kaminari.Seseragi.Lakehouse.Engine;
 
-namespace Kaminari.Seseragi.Lakehouse.Engine;
+namespace Kaminari.Seseragi.Lakehouse.Delta;
 
 /// <summary>
 /// Wraps the storage of one write operation and remembers the files it creates (data, change data, deletion
@@ -115,10 +116,10 @@ public sealed class TrackingFileSystem(IWritableFileSystem inner) : IWritableFil
     public async ValueTask<bool> TryCreateAsync(string path, ReadOnlyMemory<byte> content, bool async, CancellationToken cancellationToken)
     {
         // Under a catalog, writing a commit file publishes a commit the catalog already ratified (see Catalog).
-        if (!IsCommit(path) || Catalog is not null)
+        if (!LogFile.IsCommitPath(path) || Catalog is not null)
         {
             bool created = await Inner.TryCreateAsync(path, content, async, cancellationToken).ConfigureAwait(false);
-            if (created && !path.StartsWith("_delta_log/", StringComparison.Ordinal))
+            if (created && !path.StartsWith(LogPrefix, StringComparison.Ordinal))
             {
                 lock (_created) _created.Add(path);
             }
@@ -137,9 +138,7 @@ public sealed class TrackingFileSystem(IWritableFileSystem inner) : IWritableFil
         }
     }
 
-    private static bool IsCommit(string path) =>
-        path.StartsWith("_delta_log/", StringComparison.Ordinal) && path.EndsWith(".json", StringComparison.Ordinal)
-        && path.Length == "_delta_log/".Length + 25 && path.AsSpan("_delta_log/".Length, 20).IndexOfAnyExceptInRange('0', '9') < 0;
+    private const string LogPrefix = LogFile.LogDirectory + "/";
 
     /// <inheritdoc/>
     /// <remarks>
@@ -150,9 +149,9 @@ public sealed class TrackingFileSystem(IWritableFileSystem inner) : IWritableFil
     public FileWriteStream OpenWrite(string path, bool createOnly)
     {
         FileWriteStream inner = Inner.OpenWrite(path, createOnly);
-        if (IsCommit(path) && Catalog is null)
+        if (LogFile.IsCommitPath(path) && Catalog is null)
             return new ObservedWriteStream(inner, landed => _committed |= landed, () => _commitOutcomeUnknown = true);
-        if (path.StartsWith("_delta_log/", StringComparison.Ordinal)) return inner;
+        if (path.StartsWith(LogPrefix, StringComparison.Ordinal)) return inner;
         return new ObservedWriteStream(inner, landed =>
         {
             if (landed)

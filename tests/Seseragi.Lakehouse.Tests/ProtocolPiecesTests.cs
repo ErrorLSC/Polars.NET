@@ -42,6 +42,19 @@ public class LogFileTests
     [Fact]
     public void CommitPath_PadsTo20Digits() =>
         Assert.Equal("_delta_log/00000000000000000042.json", LogFile.CommitPath(42));
+
+    [Theory]
+    [InlineData("_delta_log/00000000000000000007.json", true)]
+    [InlineData("_delta_log/0000000000000000007.json", false)]
+    [InlineData("_delta_log/000000000000000000007.json", false)]
+    [InlineData("_delta_log/0000000000000000000x.json", false)]
+    [InlineData("_delta_log/00000000000000000007.crc", false)]
+    [InlineData("_delta_log/00000000000000000007.checkpoint.parquet", false)]
+    [InlineData("_delta_logx00000000000000000007.json", false)]
+    [InlineData("t/_delta_log/0000000000000007.json", false)]
+    [InlineData("00000000000000000007.json", false)]
+    public void A_commit_path_is_the_log_directory_twenty_digits_and_json(string path, bool commit) =>
+        Assert.Equal(commit, LogFile.IsCommitPath(path));
 }
 
 public class ActionParserTests

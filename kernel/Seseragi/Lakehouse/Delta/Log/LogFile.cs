@@ -40,6 +40,11 @@ public readonly record struct LogFile(
     /// <summary>The table-relative path of the commit file of a version.</summary>
     public static string CommitPath(long version) => $"{LogDirectory}/{version:D20}.json";
 
+    /// <summary>Whether a table-relative path is a commit file (<c>_delta_log/</c>, twenty digits, <c>.json</c>).</summary>
+    public static bool IsCommitPath(string path) =>
+        path.Length == LogDirectory.Length + 26 && path.StartsWith(LogDirectory, StringComparison.Ordinal) && path[LogDirectory.Length] == '/'
+        && path.EndsWith(".json", StringComparison.Ordinal) && path.AsSpan(LogDirectory.Length + 1, 20).IndexOfAnyExceptInRange('0', '9') < 0;
+
     /// <summary>Reads a log file name. Returns false for names the protocol does not define; those are to be ignored.</summary>
     public static bool TryParse(FileEntry entry, out LogFile file)
     {

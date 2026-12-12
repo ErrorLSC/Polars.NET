@@ -107,7 +107,7 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
         if (!string.IsNullOrEmpty(startFrom) && await _client.HeadAsync(prefix + startFrom, async, cancellationToken).ConfigureAwait(false) is { } exact)
             Add(exact);
 
-        return Sorted(names.Values);
+        return Sorted([.. names.Values]);
     }
 
     /// <inheritdoc/>
@@ -125,11 +125,11 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
         return Sorted(entries);
     }
 
-    private static List<FileEntry> Sorted(IEnumerable<FileEntry> entries)
+    // In place: a vacuum lists every file of a table.
+    private static List<FileEntry> Sorted(List<FileEntry> entries)
     {
-        var list = entries.ToList();
-        list.Sort(static (a, b) => string.CompareOrdinal(a.Path, b.Path));
-        return list;
+        entries.Sort(static (a, b) => string.CompareOrdinal(a.Path, b.Path));
+        return entries;
     }
 
     /// <inheritdoc/>
