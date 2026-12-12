@@ -2,6 +2,7 @@ using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
+using Kaminari.Seseragi.Lakehouse.Storage;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Maintenance;
 
@@ -134,7 +135,7 @@ internal static class OrphanFiles
         {
             string l = location.Trim();
             int sep = l.IndexOf("://", StringComparison.Ordinal);
-            if (sep < 0 || l.StartsWith("file:", StringComparison.Ordinal)) return ("", "", PathTables.Plain(l));
+            if (sep < 0 || StorageLocations.IsFileUri(l)) return ("", "", StorageLocations.Comparable(l));
             string scheme = l[..sep].ToLowerInvariant() switch
             {
                 "s3a" or "s3n" => "s3",

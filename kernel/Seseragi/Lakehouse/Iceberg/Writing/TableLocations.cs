@@ -1,6 +1,7 @@
 using System.Text;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
+using Kaminari.Seseragi.Lakehouse.Storage;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
@@ -21,9 +22,9 @@ internal sealed class TableLocations
     {
         (Table, Data, Metadata, _objectStore, _partitionPaths) = (table, data, metadata, objectStore, partitionPaths);
         // Outside the table's location, a hash alone would mix the files of tables: its namespace and name follow it.
-        if (objectStore && !Under(Plain(data), Plain(table)))
+        if (objectStore && !Under(StorageLocations.Comparable(data), StorageLocations.Comparable(table)))
         {
-            string[] parts = Plain(table).Split('/', StringSplitOptions.RemoveEmptyEntries);
+            string[] parts = StorageLocations.Comparable(table).Split('/', StringSplitOptions.RemoveEmptyEntries);
             _context = parts.Length >= 2 ? $"{parts[^2]}/{parts[^1]}" : parts.LastOrDefault();
         }
         Root = CommonRoot(table, [data, metadata]);
@@ -92,7 +93,7 @@ internal sealed class TableLocations
             return location.Contains("://", StringComparison.Ordinal) && !location.StartsWith("file:", StringComparison.Ordinal) ? location.Trim()
                 : throw new IcebergException($"The file '{location}' is not in a bucket, where this table's files are written.");
         }
-        string plain = Plain(location), root = Plain(Root);
+        string plain = StorageLocations.Comparable(location), root = StorageLocations.Comparable(Root);
         return Under(plain, root) ? plain[(root == "/" ? 1 : root.Length + 1)..]
             : throw new IcebergException($"The file '{location}' lies outside {Root}, where this table's files are written.");
     }
@@ -103,13 +104,6 @@ internal sealed class TableLocations
         int hash = IcebergBuckets.Hash(Encoding.UTF8.GetBytes(name));
         string bits = Convert.ToString(hash | int.MinValue, 2)[12..];
         return $"{bits[..4]}/{bits[4..8]}/{bits[8..12]}/{bits[12..]}";
-    }
-
-    /// <summary>A location without the <c>file:</c> scheme of a local one (Spark's and Java's form of a local path).</summary>
-    private static string Plain(string location)
-    {
-        string l = location.Trim().TrimEnd('/');
-        return l.StartsWith("file:", StringComparison.Ordinal) ? "/" + l["file:".Length..].TrimStart('/') : l;
     }
 
     private static bool Under(string path, string directory) => directory == "/"
@@ -123,8 +117,8 @@ internal sealed class TableLocations
     /// <exception cref="IcebergException">Local directories and buckets are mixed.</exception>
     private static string CommonRoot(string table, string[] others)
     {
-        string root = Plain(table);
-        foreach (string other in others.Select(Plain))
+        string root = StorageLocations.Comparable(table);
+        foreach (string other in others.Select(StorageLocations.Comparable))
         {
             while (root.Length > 0 && other != root && !Under(other, root))
             {
@@ -133,7 +127,7 @@ internal sealed class TableLocations
             }
         }
         // A bucket at least (scheme://bucket), or a local directory; files in several buckets are named by URL.
-        bool InBucket(string location) => Plain(location).Contains("://", StringComparison.Ordinal);
+        bool InBucket(string location) => StorageLocations.Comparable(location).Contains("://", StringComparison.Ordinal);
         if (others.Any(o => InBucket(o) != InBucket(table)))
             throw new IcebergException($"The table at {table} writes its files to {string.Join(" and ", others)}: local directories and buckets cannot be mixed.");
         if (InBucket(table))

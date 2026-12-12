@@ -3,6 +3,7 @@ using Kaminari.Sazanami.Buffers;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Seseragi.Lakehouse.Storage;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
@@ -121,7 +122,7 @@ internal static class PathTables
     }
 
     /// <summary>Whether a metadata location names the directory a table was opened at (<c>file:</c> forms of a local path alike).</summary>
-    internal static bool SameLocation(string metadataLocation, string opened) => Plain(metadataLocation) == Plain(opened);
+    internal static bool SameLocation(string metadataLocation, string opened) => StorageLocations.Comparable(metadataLocation) == StorageLocations.Comparable(opened);
 
     /// <summary>
     /// A file's location relative to <paramref name="directory"/> (<c>file:</c> forms of a local path alike), as a store
@@ -129,15 +130,7 @@ internal static class PathTables
     /// </summary>
     internal static string? Relative(string file, string directory)
     {
-        string f = Plain(file), d = Plain(directory);
+        string f = StorageLocations.Comparable(file), d = StorageLocations.Comparable(directory);
         return f.Length > d.Length + 1 && f.StartsWith(d, StringComparison.Ordinal) && f[d.Length] == '/' ? f[(d.Length + 1)..] : null;
-    }
-
-    /// <summary>A location without the <c>file:</c> scheme of a local one (Spark's and Java's form of a local path) and a trailing slash.</summary>
-    internal static string Plain(string location)
-    {
-        string l = location.Trim().TrimEnd('/');
-        if (l.StartsWith("file:", StringComparison.Ordinal)) l = "/" + l["file:".Length..].TrimStart('/');
-        return l;
     }
 }

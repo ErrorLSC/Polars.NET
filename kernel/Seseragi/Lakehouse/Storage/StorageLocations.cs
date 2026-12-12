@@ -30,6 +30,18 @@ internal static class StorageLocations
     }
 
     /// <summary>
+    /// A location as locations compare: a <c>file:</c> URI as its local path (<see cref="LocalPathOf"/>), without a
+    /// trailing slash (the root stays <c>/</c>); any other location as it is, trimmed.
+    /// </summary>
+    public static string Comparable(string location)
+    {
+        string l = location.Trim();
+        if (IsFileUri(l)) l = LocalPathOf(l);
+        string trimmed = l.TrimEnd('/');
+        return trimmed.Length == 0 && l.Length > 0 ? "/" : trimmed;
+    }
+
+    /// <summary>
     /// A plain relative path as a Delta log writes it: each segment percent-encoded (UTF-8), but <c>=</c> (a partition
     /// directory's, which Spark writes so).
     /// </summary>

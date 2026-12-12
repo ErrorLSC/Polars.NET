@@ -30,6 +30,22 @@ public class StorageLocationsTests
         Assert.Equal(encoded, StorageLocations.EncodeAbsolute(plain));
 
     [Theory]
+    [InlineData("file:/t/", "/t")]
+    [InlineData("file:///t", "/t")]
+    [InlineData("file://host/t/x", "/t/x")]
+    [InlineData("FILE:/t", "/t")]
+    [InlineData("file:/C:/data/", "C:/data")]
+    [InlineData("file:///", "/")]
+    [InlineData(" s3://b/t/ ", "s3://b/t")]
+    [InlineData("/t//", "/t")]
+    public void Locations_compare_as_their_local_paths(string location, string comparable)
+    {
+        Assert.Equal(comparable, StorageLocations.Comparable(location));
+        // Iceberg's path tables place a file under its table by them.
+        if (comparable != "/") Assert.Equal("data/a", Kaminari.Seseragi.Lakehouse.Iceberg.Writing.PathTables.Relative(location.Trim().TrimEnd('/') + "/data/a", comparable));
+    }
+
+    [Theory]
     [InlineData("file:/tmp/a%41 #b", "/tmp/a%41 #b")]
     [InlineData("file:///tmp/a%41 #b", "/tmp/a%41 #b")]
     [InlineData("file://host/tmp/x", "/tmp/x")]
