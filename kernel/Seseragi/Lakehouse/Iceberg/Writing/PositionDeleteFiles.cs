@@ -163,9 +163,8 @@ internal static class PositionDeleteFiles
         DeletedRows[] ordered = [.. rows.Where(static r => r.Count > 0).OrderBy(static r => r.DataFile, StringComparer.Ordinal)];
         if (ordered.Length == 0) throw new ArgumentException("A position delete file deletes at least one row.", nameof(rows));
         long count = ordered.Sum(static r => (long)r.Count);
-        using var json = new NativeBufferWriter(512);
-        using (var w = new Utf8JsonWriter(json)) MetadataJson.WriteSchema(w, Schema);
-        string schemaJson = Encoding.UTF8.GetString(json.WrittenSpan);
+        byte[] schemaBytes = MetadataJson.SchemaJson(Schema);
+        string schemaJson = Encoding.UTF8.GetString(schemaBytes);
 
         FileWriteStream stream = files.OpenWrite(relative, createOnly: true);
         stream.SyncOnCommit = false;
@@ -195,7 +194,7 @@ internal static class PositionDeleteFiles
                     Compression = format.AvroCompression,
                     Metadata = new Dictionary<string, byte[]>(StringComparer.Ordinal)
                     {
-                        ["iceberg.schema"] = Encoding.UTF8.GetBytes(schemaJson),
+                        ["iceberg.schema"] = schemaBytes,
                         ["delete-type"] = "position"u8.ToArray(),
                     },
                     LeaveOpen = true,

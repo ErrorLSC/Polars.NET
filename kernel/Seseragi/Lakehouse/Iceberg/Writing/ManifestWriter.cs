@@ -164,12 +164,12 @@ internal static class ManifestWriter
         IcebergStruct entry = Entry(partition, formatVersion);
         Dictionary<string, byte[]> header = new(StringComparer.Ordinal)
         {
-            ["schema"] = Json(w => MetadataJson.WriteSchema(w, schema)),
+            ["schema"] = MetadataJson.SchemaJson(schema),
             ["partition-spec"] = Json(w => MetadataJson.WriteSpecFields(w, spec.Fields)),
             ["partition-spec-id"] = Ascii(spec.SpecId),
             ["format-version"] = Ascii(Version(formatVersion)),
             ["content"] = content == ManifestContent.Data ? "data"u8.ToArray() : "deletes"u8.ToArray(),
-            ["iceberg.schema"] = Json(w => MetadataJson.WriteSchema(w, new IcebergSchema(0, entry, []))),
+            ["iceberg.schema"] = MetadataJson.SchemaJson(new IcebergSchema(0, entry, [])),
         };
         return await WriteAsync(fileSystem, path, entry, "manifest_entry", header, root => AppendEntries(root, partition, entries, formatVersion), entries.Count, async, cancellationToken).ConfigureAwait(false);
     }
@@ -193,7 +193,7 @@ internal static class ManifestWriter
             ["snapshot-id"] = Ascii(snapshotId),
             ["sequence-number"] = Ascii(sequenceNumber),
             ["format-version"] = Ascii(Version(formatVersion)),
-            ["iceberg.schema"] = Json(w => MetadataJson.WriteSchema(w, new IcebergSchema(0, type, []))),
+            ["iceberg.schema"] = MetadataJson.SchemaJson(new IcebergSchema(0, type, [])),
         };
         if (parentSnapshotId is long parent) header["parent-snapshot-id"] = Ascii(parent);
         if (formatVersion >= 3)
@@ -209,7 +209,7 @@ internal static class ManifestWriter
     private static async ValueTask<long> WriteAsync(IWritableFileSystem fileSystem, string path, IcebergStruct type, string recordName, Dictionary<string, byte[]> header, Action<NativeStructBuilder> fill, int rows, bool async, CancellationToken cancellationToken)
     {
         Schema arrow = ArrowSchema(type);
-        AvroRecordSchema avro = (AvroRecordSchema)ToAvro(type, recordName, new Dictionary<string, AvroSchema>(StringComparer.Ordinal));
+        AvroRecordSchema avro = IcebergAvroSchema.Of(type, recordName);
         using var root = (NativeStructBuilder)NativeColumnBuilder.Create(new StructType(arrow.FieldsList));
         fill(root);
         using RecordBatch batch = root.ExportBatch(arrow);
@@ -455,60 +455,10 @@ internal static class ManifestWriter
         _ => throw new IcebergException($"No manifest holds values of type {type}."),
     };
 
-    /// <summary>
-    /// The Avro schema of an Iceberg type as Java's <c>AvroSchemaUtil</c> converts it: structs as records named
-    /// <c>r</c> and the id of their field (the root by <paramref name="name"/>), optional fields as <c>["null", T]</c>
-    /// with a null default, maps of non-string keys as arrays of <c>k&lt;key&gt;_v&lt;value&gt;</c> records, decimals as
-    /// <c>decimal_P_S</c> fixeds; a named type that comes again is the same schema.
-    /// </summary>
-    internal static AvroSchema ToAvro(IcebergType type, string name, Dictionary<string, AvroSchema> named)
-    {
-        return type switch
-        {
-            IcebergStruct s => S.Record(name, [.. s.Fields.Select(f => f.Required
-                ? AvroField.Required(f.Name, ToAvro(f.Type, $"r{f.Id}", named), f.Id, doc: f.Doc)
-                : AvroField.Optional(f.Name, ToAvro(f.Type, $"r{f.Id}", named), f.Id, f.Doc))]),
-            IcebergList l => S.Array(Nullable(ToAvro(l.Element, $"r{l.ElementId}", named), l.ElementRequired), l.ElementId),
-            IcebergMap { Key: IcebergPrimitive { Kind: PrimitiveKind.String } } m =>
-                S.Map(Nullable(ToAvro(m.Value, $"r{m.ValueId}", named), m.ValueRequired), m.KeyId, m.ValueId),
-            IcebergMap m => S.ArrayMap($"k{m.KeyId}_v{m.ValueId}", ToAvro(m.Key, $"r{m.KeyId}", named),
-                Nullable(ToAvro(m.Value, $"r{m.ValueId}", named), m.ValueRequired), m.KeyId, m.ValueId),
-            IcebergPrimitive p => p.Kind switch
-            {
-                PrimitiveKind.Boolean => S.Boolean,
-                PrimitiveKind.Int => S.Int,
-                PrimitiveKind.Long => S.Long,
-                PrimitiveKind.Float => S.Float,
-                PrimitiveKind.Double => S.Double,
-                PrimitiveKind.Date => S.Date,
-                PrimitiveKind.Time => S.TimeMicros,
-                PrimitiveKind.Timestamp => S.TimestampMicros(adjustToUtc: false),
-                PrimitiveKind.TimestampTz => S.TimestampMicros(adjustToUtc: true),
-                PrimitiveKind.TimestampNs => S.TimestampNanos(adjustToUtc: false),
-                PrimitiveKind.TimestampTzNs => S.TimestampNanos(adjustToUtc: true),
-                PrimitiveKind.String => S.String,
-                PrimitiveKind.Binary => S.Bytes,
-                PrimitiveKind.Uuid => Named("uuid_fixed", () => S.UuidFixed("uuid_fixed")),
-                PrimitiveKind.Fixed => Named($"fixed_{p.Length}", () => S.Fixed($"fixed_{p.Length}", p.Length)),
-                PrimitiveKind.Decimal => Named($"decimal_{p.Precision}_{p.Scale}", () => S.DecimalFixed($"decimal_{p.Precision}_{p.Scale}", p.Precision, p.Scale)),
-                _ => throw new IcebergException($"No manifest holds values of type {p}."),
-            },
-            _ => throw new IcebergException($"No manifest holds values of type {type}."),
-        };
-
-        AvroSchema Named(string typeName, Func<AvroSchema> make)
-        {
-            if (!named.TryGetValue(typeName, out AvroSchema? schema)) named[typeName] = schema = make();
-            return schema;
-        }
-    }
-
-    private static AvroSchema Nullable(AvroSchema schema, bool required) => required ? schema : S.Nullable(schema);
-
     private static byte[] Json(Action<Utf8JsonWriter> write)
     {
         using var buffer = new NativeBufferWriter(1024);
-        using (var w = new Utf8JsonWriter(buffer, new JsonWriterOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }))
+        using (var w = new Utf8JsonWriter(buffer, MetadataJson.Options))
             write(w);
         return buffer.WrittenSpan.ToArray();
     }

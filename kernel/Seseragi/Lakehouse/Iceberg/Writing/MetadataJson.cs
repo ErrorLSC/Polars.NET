@@ -51,8 +51,16 @@ internal static class MetadataJson
     /// <summary>The previous metadata files a table's log keeps when its properties do not say (<c>write.metadata.previous-versions-max</c>).</summary>
     public const int DefaultPreviousVersionsMax = 100;
 
-    /// <summary>Text as it is (UTF-8, not escaped to <c>\uXXXX</c>), as Java writes it.</summary>
-    private static readonly JsonWriterOptions Options = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    /// <summary>Text as it is (UTF-8, not escaped to <c>\uXXXX</c>), as Java writes it: every JSON this kernel writes for a table.</summary>
+    internal static readonly JsonWriterOptions Options = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    /// <summary>A schema's JSON as Java's <c>SchemaParser</c> writes it (<see cref="Options"/>): a file header's <c>iceberg.schema</c>.</summary>
+    public static byte[] SchemaJson(IcebergSchema schema)
+    {
+        using var json = new NativeBufferWriter(1024);
+        using (var w = new Utf8JsonWriter(json, Options)) WriteSchema(w, schema);
+        return json.WrittenSpan.ToArray();
+    }
 
     /// <summary>The first metadata file of a new table.</summary>
     public static NativeBufferWriter Create(NewTableMetadata table) => Document(w =>

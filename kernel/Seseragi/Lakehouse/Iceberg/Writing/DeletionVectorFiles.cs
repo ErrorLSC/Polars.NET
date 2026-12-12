@@ -31,7 +31,6 @@ internal static class DeletionVectorFiles
     /// <summary>What the footer names as the writer.</summary>
     private static readonly string CreatedBy = $"Seseragi {typeof(DeletionVectorFiles).Assembly.GetName().Version?.ToString(3) ?? "0.0.0"}";
 
-    private static readonly JsonWriterOptions Json = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     /// <summary>A data file's deletion vector to write: the data file (as the manifests list it) and the rows deleted.</summary>
     public readonly record struct Vector(ContentFile DataFile, RoaringBitmap64 Rows);
@@ -58,7 +57,7 @@ internal static class DeletionVectorFiles
         }
         file.Write(PuffinMagic);
         int footer = file.WrittenCount;
-        using (var w = new Utf8JsonWriter(file, Json))
+        using (var w = new Utf8JsonWriter(file, MetadataJson.Options))
         {
             w.WriteStartObject();
             w.WriteStartArray("blobs");

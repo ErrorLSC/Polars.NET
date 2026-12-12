@@ -18,10 +18,14 @@ internal static class IcebergAvroSchema
 {
     /// <summary>The Avro schema of data files of <paramref name="schema"/>.</summary>
     /// <exception cref="IcebergException">A type this writer does not write to Avro data files.</exception>
-    public static AvroRecordSchema Of(IcebergSchema schema)
+    public static AvroRecordSchema Of(IcebergSchema schema) => Of(schema.Struct, "table");
+
+    /// <summary>The Avro schema of records of <paramref name="type"/>, the root record named <paramref name="name"/> (a manifest's <c>manifest_entry</c>).</summary>
+    /// <exception cref="IcebergException">A type this writer does not write to Avro files.</exception>
+    public static AvroRecordSchema Of(IcebergStruct type, string name)
     {
         Dictionary<string, AvroSchema> named = new(StringComparer.Ordinal); // one instance per name: the JSON writes it once
-        return AvroSchema.Record("table", [.. schema.Fields.Select(f => Field(f, named))]);
+        return AvroSchema.Record(name, [.. type.Fields.Select(f => Field(f, named))]);
     }
 
     private static AvroField Field(IcebergField field, Dictionary<string, AvroSchema> named)

@@ -132,13 +132,11 @@ internal static class IcebergWriteSettings
     internal static AvroFileFormat AvroFormat(IcebergSchema schema, IReadOnlyDictionary<string, string> p)
     {
         IAvroCompression compression = AvroCompression(p);
-        using var json = new NativeBufferWriter(1024);
-        using (var w = new System.Text.Json.Utf8JsonWriter(json)) MetadataJson.WriteSchema(w, schema);
         return new AvroFileFormat(new AvroWriteOptions
         {
             WriterSchema = IcebergAvroSchema.Of(schema),
             Compression = compression,
-            Metadata = new Dictionary<string, byte[]>(StringComparer.Ordinal) { ["iceberg.schema"] = json.WrittenSpan.ToArray() },
+            Metadata = new Dictionary<string, byte[]>(StringComparer.Ordinal) { ["iceberg.schema"] = MetadataJson.SchemaJson(schema) },
         });
     }
 

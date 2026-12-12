@@ -32,6 +32,23 @@ public sealed class IcebergAvroWriteTests
         return [.. scan.Tasks.Select(t => t.File)];
     }
 
+    private sealed record Named(long 番号, string note);
+
+    [Fact]
+    public void An_Avro_data_files_schema_header_keeps_its_text_as_Java_writes_it()
+    {
+        // Java's SchemaParser (Jackson) writes non-ASCII names as UTF-8, not as \uXXXX escapes.
+        using var dir = new TempDirectory("iceberg-avro-write-");
+        string table = Path.Combine(dir.Path, "t");
+        using (DataFrame rows = DataFrame.From<Named>([new(1, "x")]))
+            rows.WriteIceberg(table, properties: new Dictionary<string, string> { ["write.format.default"] = "avro" });
+        using var reader = AvroReader.Open(Assert.Single(DataFiles(table)).FilePath.Replace("file:", ""));
+        string json = System.Text.Encoding.UTF8.GetString(reader.Metadata["iceberg.schema"]);
+        Assert.Contains("\"name\":\"番号\"", json);
+        Assert.DoesNotContain("\\u", json);
+        Assert.Equal("番号", MetadataParser.ParseSchema(reader.Metadata["iceberg.schema"]).Fields[0].Name);
+    }
+
     [Fact]
     public void ATableOfAvroDataFiles_IsWrittenAndRewrittenInAvro()
     {
