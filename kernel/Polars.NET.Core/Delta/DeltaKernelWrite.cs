@@ -813,35 +813,41 @@ internal static class DeltaKernelWrite
     /// The data's schema with its column and field names spelled as the table spells them, at any depth (Spark's
     /// normalizeColumnNames: names match without regard to case); names the table lacks stay as they are.
     /// </summary>
+    /// <param name="data">The data's schema.</param>
+    /// <param name="table">The table's schema.</param>
+    /// <param name="holder">What has the data, as the refusal names it.</param>
     /// <exception cref="DeltaException">Two columns or fields of one struct differ only in case.</exception>
-    internal static StructType WithTableNames(StructType data, StructType table) => (StructType)Named(data, table, null);
-
-    private static DeltaType Named(DeltaType data, DeltaType table, string? path)
+    internal static StructType WithTableNames(StructType data, StructType table, string holder = "The data")
     {
-        switch (data, table)
-        {
-            case (StructType fields, StructType tableFields):
-                if (fields.Fields.GroupBy(f => f.Name, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1) is { } twins)
-                    throw new DeltaException(
-                        $"The data has the columns {string.Join(" and ", twins.Select(f => Shown(f.Name)))}, which differ only in case: Delta matches "
-                        + "column names without regard to case; rename one of them.");
-                return new StructType([.. fields.Fields.Select(f => ByName(tableFields, f.Name) is { } t
-                    ? new StructField { Name = t.Name, Type = Named(f.Type, t.Type, Path(t.Name)), Nullable = f.Nullable, Metadata = f.Metadata, JsonMetadataKeys = f.JsonMetadataKeys }
-                    : f)]);
-            case (ArrayType array, ArrayType tableArray):
-                return new ArrayType(Named(array.ElementType, tableArray.ElementType, path), array.ContainsNull);
-            case (MapType map, MapType tableMap):
-                return new MapType(Named(map.KeyType, tableMap.KeyType, path), Named(map.ValueType, tableMap.ValueType, path), map.ValueContainsNull);
-            default:
-                return data;
-        }
+        return (StructType)Named(data, table, null);
 
-        string Path(string name) => path is null ? name : $"{path}.{name}";
-        string Shown(string name) => $"'{Path(name)}'";
+        DeltaType Named(DeltaType data, DeltaType table, string? path)
+        {
+            switch (data, table)
+            {
+                case (StructType fields, StructType tableFields):
+                    if (fields.Fields.GroupBy(f => f.Name, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1) is { } twins)
+                        throw new DeltaException(
+                            $"{holder} has the columns {string.Join(" and ", twins.Select(f => Shown(f.Name)))}, which differ only in case: Delta matches "
+                            + "column names without regard to case; rename one of them.");
+                    return new StructType([.. fields.Fields.Select(f => ByName(tableFields, f.Name) is { } t
+                        ? new StructField { Name = t.Name, Type = Named(f.Type, t.Type, Path(t.Name)), Nullable = f.Nullable, Metadata = f.Metadata, JsonMetadataKeys = f.JsonMetadataKeys }
+                        : f)]);
+                case (ArrayType array, ArrayType tableArray):
+                    return new ArrayType(Named(array.ElementType, tableArray.ElementType, path), array.ContainsNull);
+                case (MapType map, MapType tableMap):
+                    return new MapType(Named(map.KeyType, tableMap.KeyType, path), Named(map.ValueType, tableMap.ValueType, path), map.ValueContainsNull);
+                default:
+                    return data;
+            }
+
+            string Path(string name) => path is null ? name : $"{path}.{name}";
+            string Shown(string name) => $"'{Path(name)}'";
+        }
     }
 
     /// <summary>A struct's field by name: as spelled, else in any case.</summary>
-    private static StructField? ByName(StructType type, string name) =>
+    internal static StructField? ByName(StructType type, string name) =>
         type.Field(name) ?? type.Fields.FirstOrDefault(f => string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase));
 
     private static DeltaType Shaped(DeltaType data, DeltaType table) => (data, table) switch

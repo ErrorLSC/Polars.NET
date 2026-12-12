@@ -31,6 +31,10 @@ internal sealed record DeltaMergeResult(
 /// an error, unless the merge only inserts or its one clause of matched rows is an unconditional delete. Only files that can hold a matching key are read, unless a
 /// not-matched-by-source clause needs the whole table. Updated and inserted rows go to new files; the rows they
 /// replace are marked in deletion vectors when the table has them on, else their files are rewritten.
+/// Names match the table's without regard to case, as Spark's: the source's columns and struct fields, the keys, the
+/// columns assignments set and those conditions and values read are taken as the table spells them; a column or field
+/// the table lacks keeps the source's spelling (schema evolution adds it so). Source columns that differ only in case
+/// are refused.
 /// </remarks>
 internal static class DeltaKernelMerge
 {
@@ -108,9 +112,12 @@ internal static class DeltaKernelMerge
             {
                 Snapshot snapshot = table.Snapshot;
 
+                source = TableSpelled(source, snapshot.Schema);
                 using DataFrameHandle sourceRows = PolarsWrapper.LazyCollect(source, PlEngine.Auto);
                 source = null!;
                 StructType sourceSchema = DeltaKernelWrite.WithTableMaps(DeltaKernelWrite.SchemaOf(sourceRows), snapshot.Schema);
+                keys = [.. keys.Select(k => DeltaKernelWrite.ByName(snapshot.Schema, k)?.Name ?? k)];
+                clauses = [.. clauses.Select(c => TableSpelled(c, snapshot.Schema, sourceSchema))];
                 // The source columns a clause takes (every one for a clause of whole rows, else those its assignments name: as
                 // Spark's MERGE WITH SCHEMA EVOLUTION) are checked against the table and, with evolution, evolve it; source
                 // columns the table lacks are only read without evolution (Spark passes them over too), and the table's
@@ -143,7 +150,8 @@ internal static class DeltaKernelMerge
                 // collects only which target rows change and how; the second runs the join again and streams the new
                 // rows (and change data) into files, so changed rows are never held whole.
                 Dictionary<string, MergeStructs.Shape> sourceShapes = Shapes(sourceRows);
-                LazyFrameHandle joined = Join(table, candidates, sourceRows, snapshot.Schema, sourceSchema, schema, sourceShapes, keys);
+                LazyFrameHandle joined = WithReadSpellings(
+                    Join(table, candidates, sourceRows, snapshot.Schema, sourceSchema, schema, sourceShapes, keys), snapshot.Schema, sourceSchema, clauses);
                 // Only a source whose keys repeat can match a target row more than once.
                 if (CardinalityChecked(clauses) && KeysRepeat(sourceRows, keys)) CheckCardinality(PolarsWrapper.LazyClone(joined), keys);
                 (ExprHandle clause, ExprHandle action) = ClauseOf(clauses);
@@ -191,6 +199,89 @@ internal static class DeltaKernelMerge
             foreach (MergeClause clause in owned) clause.Dispose();
             if (opened is not null) await opened.CloseAsync(async).ConfigureAwait(false);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Names
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// The source (consumed) with its column and struct field names spelled as the table spells them, at any depth
+    /// (Spark matches them without regard to case); names the table lacks stay as they are.
+    /// </summary>
+    /// <exception cref="DeltaException">Two source columns, or fields of one struct, differ only in case.</exception>
+    private static LazyFrameHandle TableSpelled(LazyFrameHandle source, StructType table)
+    {
+        StructType given = DeltaKernelWrite.SchemaOf(source);
+        StructType named = DeltaKernelWrite.WithTableNames(given, table, "The merge's source");
+        if (!Renamed(given, named)) return source;
+        return PolarsWrapper.LazySelect(source, [.. given.Fields.Select((f, i) =>
+            PolarsWrapper.Alias(Spelled(PolarsWrapper.Col(f.Name), f.Type, named.Fields[i].Type), named.Fields[i].Name))]);
+
+        // A value (consumed) with its struct fields renamed, at any depth: struct fields, list elements, map keys and values.
+        static ExprHandle Spelled(ExprHandle value, DeltaType given, DeltaType named)
+        {
+            if (!Renamed(given, named)) return value;
+            switch (given, named)
+            {
+                case (StructType g, StructType n):
+                {
+                    ExprHandle[] fields = [.. g.Fields.Select((f, i) => PolarsWrapper.Alias(
+                        Spelled(PolarsWrapper.StructFieldByName(PolarsWrapper.CloneExpr(value), [f.Name]), f.Type, n.Fields[i].Type), n.Fields[i].Name))];
+                    // Rebuilt field by field, so a null struct is put back explicitly.
+                    return PolarsWrapper.IfElse(PolarsWrapper.IsNull(value), PolarsWrapper.LitNull(), PolarsWrapper.AsStruct(fields));
+                }
+                case (ArrayType g, ArrayType n):
+                    return PolarsWrapper.ListEval(value, Spelled(PolarsWrapper.Col(""), g.ElementType, n.ElementType));
+                case (MapType g, MapType n):
+                {
+                    ExprHandle key = PolarsWrapper.Alias(Spelled(PolarsWrapper.StructFieldByName(PolarsWrapper.Col(""), ["key"]), g.KeyType, n.KeyType), "key");
+                    ExprHandle item = PolarsWrapper.Alias(Spelled(PolarsWrapper.StructFieldByName(PolarsWrapper.Col(""), ["value"]), g.ValueType, n.ValueType), "value");
+                    return PolarsWrapper.ListToMap(PolarsWrapper.ListEval(PolarsWrapper.MapEntries(value), PolarsWrapper.AsStruct([key, item])));
+                }
+                default:
+                    return value;
+            }
+        }
+
+        // Whether a name differs, at any depth.
+        static bool Renamed(DeltaType given, DeltaType named) => (given, named) switch
+        {
+            (StructType g, StructType n) => g.Fields.Zip(n.Fields).Any(static p => p.First.Name != p.Second.Name || Renamed(p.First.Type, p.Second.Type)),
+            (ArrayType g, ArrayType n) => Renamed(g.ElementType, n.ElementType),
+            (MapType g, MapType n) => Renamed(g.KeyType, n.KeyType) || Renamed(g.ValueType, n.ValueType),
+            _ => false,
+        };
+    }
+
+    /// <summary>
+    /// A clause whose assignments set the table's column of their name in any case, else the source's column of it
+    /// (one evolution adds, in the source's spelling: Spark's); it shares the clause's expressions.
+    /// </summary>
+    private static MergeClause TableSpelled(MergeClause clause, StructType table, StructType source) => clause.Set is { } set
+        ? clause with { Set = [.. set.Select(a => a with { Column = (DeltaKernelWrite.ByName(table, a.Column) ?? DeltaKernelWrite.ByName(source, a.Column))?.Name ?? a.Column })] }
+        : clause;
+
+    /// <summary>
+    /// The joined rows (consumed) with the columns the clauses read under another case also under the name they read
+    /// them by: a source column (name + <see cref="SourceSuffix"/>) as the source spells it, a target column as the
+    /// table does.
+    /// </summary>
+    private static LazyFrameHandle WithReadSpellings(LazyFrameHandle joined, StructType table, StructType source, IReadOnlyList<MergeClause> clauses)
+    {
+        Dictionary<string, string> spellings = new(StringComparer.Ordinal);
+        foreach (string read in clauses.SelectMany(Reads).SelectMany(PolarsWrapper.RootNames))
+        {
+            string? column = read.EndsWith(SourceSuffix, StringComparison.Ordinal)
+                ? DeltaKernelWrite.ByName(source, read[..^SourceSuffix.Length]) is { } field ? field.Name + SourceSuffix : null
+                : DeltaKernelWrite.ByName(table, read)?.Name;
+            if (column is not null && column != read) spellings.TryAdd(read, column);
+        }
+        return spellings.Count == 0
+            ? joined
+            : PolarsWrapper.LazyWithColumns(joined, [.. spellings.Select(static p => PolarsWrapper.Alias(PolarsWrapper.Col(p.Value), p.Key))]);
+
+        static IEnumerable<ExprHandle> Reads(MergeClause clause) => [clause.Condition, .. clause.Set?.Select(static a => a.Value) ?? []];
     }
 
     // ------------------------------------------------------------------

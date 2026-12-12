@@ -2,7 +2,8 @@
 
 What MERGE means independently of the table format: the clauses a merge takes, the source columns schema evolution
 takes, and how struct values are fitted to a table's struct types. The Delta merge (`Delta/DeltaKernelMerge.cs`) and
-the Iceberg merge (`Iceberg/IcebergMerge.cs`) both build on it.
+the Iceberg merge (`Iceberg/IcebergMerge.cs`) both build on it. Names are compared as given (ordinal): the Delta merge spells
+the source's names as the table's before it calls in.
 
 ## Files
 

@@ -1,5 +1,7 @@
 using System.Text.Json;
 using Kaminari.Seseragi.Lakehouse.Delta;
+using Kaminari.Seseragi.Lakehouse.Delta.Schema;
+using Kaminari.Seseragi.Lakehouse.Engine;
 using static Polars.CSharp.Polars;
 
 namespace Polars.CSharp.Tests;
@@ -332,6 +334,114 @@ public class DeltaMergeClauseTests
             using DataFrame changes = Delta.ReadChangeDataFeed(path, version, version).Sort("_change_type").Collect();
             Assert.Equal(["update_postimage", "update_preimage"], changes["_change_type"].ToArray<string>());
             Assert.Equal(["Z", "d"], changes["s"].ToArray<string>());
+        });
+    }
+
+    // ---- Names in any case (Spark: spark.sql.caseSensitive=false; probed with Spark 4.2 / Delta 4.4) ----
+
+    private sealed record Item(long id, Part v);
+    private sealed record Part(int a, string b);
+    private sealed record ShoutedItem(long ID, ShoutedPart V);
+    private sealed record ShoutedPart(int A, string B);
+    private sealed record Grown(long ID, GrownPart V, int NewCol);
+    private sealed record GrownPart(int A, string B, string C);
+    private sealed record GrownItem(long id, GrownItemPart v, int? NewCol);
+    private sealed record GrownItemPart(int a, string b, string C);
+    private sealed record Upper(long ID, string S, string OP, int NewCol);
+    private sealed record FieldsOnly(long id, ShoutedPart v);
+    private sealed record Bag(long id, Part[] parts);
+    private sealed record ShoutedBag(long id, ShoutedPart[] parts);
+    private sealed record SourceTwins(long id, long ID, string s);
+
+    private static List<T> Items<T>(string path)
+    {
+        using DataFrame read = DataFrame.ReadDelta(path).Sort("id");
+        return [.. read.AsEnumerable<T>()];
+    }
+
+    private static StructType Schema(string path) => Snapshot.Load(new LocalFileSystem(path)).Schema;
+
+    [Fact]
+    public void Source_columns_and_struct_fields_match_the_tables_in_any_case()
+    {
+        InTable(path =>
+        {
+            Delta.CreateTable(path, PolarsSchema.From<Item>());
+            using (DataFrame rows = DataFrame.From<Item>([new(1, new(1, "p")), new(2, new(2, "q"))]))
+                rows.WriteDelta(path, mode: DeltaSaveMode.Append);
+
+            // Whole rows: the source's names take the table's spelling at any depth, the key's too.
+            using (DataFrame source = DataFrame.From<ShoutedItem>([new(2, new(22, "Q2")), new(3, new(3, "r")), new(4, null)]))
+                source.MergeDeltaOrdered(path, ["ID"]).WhenMatchedUpdate().WhenNotMatchedInsert().Execute();
+            Assert.Equal(["id", "v"], Schema(path).Fields.Select(f => f.Name));
+            Assert.Equal([new Item(1, new(1, "p")), new Item(2, new(22, "Q2")), new Item(3, new(3, "r")), new Item(4, null)], Items<Item>(path));
+            // Only struct fields in another case.
+            using (DataFrame source = DataFrame.From<FieldsOnly>([new(1, new(11, "P1"))]))
+                source.MergeDeltaOrdered(path, ["id"]).WhenMatchedUpdate().Execute();
+            Assert.Equal(new Item(1, new(11, "P1")), Items<Item>(path)[0]);
+
+            // With evolution: a new column and a new struct field keep the source's spelling; the others are not added twice.
+            using (DataFrame source = DataFrame.From<Grown>([new(2, new(23, "Q3", "n"), 7)]))
+                source.MergeDeltaOrdered(path, ["ID"], canEvolve: true).WhenMatchedUpdate().WhenNotMatchedInsert().Execute();
+            Assert.Equal(["id", "v", "NewCol"], Schema(path).Fields.Select(f => f.Name));
+            Assert.Equal(["a", "b", "C"], ((StructType)Schema(path).Field("v").Type).Fields.Select(f => f.Name));
+            Assert.Equal(
+                [new GrownItem(1, new(11, "P1", null), null), new GrownItem(2, new(23, "Q3", "n"), 7), new GrownItem(3, new(3, "r", null), null),
+                    new GrownItem(4, null, null)],
+                Items<GrownItem>(path));
+        });
+    }
+
+    [Fact]
+    public void Struct_fields_inside_lists_match_the_tables_in_any_case()
+    {
+        InTable(path =>
+        {
+            Delta.CreateTable(path, PolarsSchema.From<Bag>());
+            using (DataFrame rows = DataFrame.From<Bag>([new(1, [new(1, "p")])]))
+                rows.WriteDelta(path, mode: DeltaSaveMode.Append);
+            using (DataFrame source = DataFrame.From<ShoutedBag>([new(1, [new(2, "q"), new(3, "r")]), new(2, [])]))
+                source.MergeDeltaOrdered(path, ["id"]).WhenMatchedUpdate().WhenNotMatchedInsert().Execute();
+            List<Bag> bags = Items<Bag>(path);
+            Assert.Equal([new Part(2, "q"), new Part(3, "r")], bags[0].parts);
+            Assert.Empty(bags[1].parts);
+        });
+    }
+
+    [Fact]
+    public void Keys_assignments_and_conditions_name_columns_in_any_case()
+    {
+        InTable(path =>
+        {
+            Table(path);
+            // Conditions and values read either spelling, of the source or the target; an assignment sets the table's
+            // column of that name, or (with evolution) adds the source's column in the source's spelling.
+            using (DataFrame source = DataFrame.From<Upper>([new(2, "B", "u", 5), new(3, "C", "x", 6), new(9, "I", "i", 9)]))
+            {
+                source.MergeDeltaOrdered(path, ["Id"], canEvolve: true)
+                    .WhenMatchedUpdate(m => (m.Source("op") == "u") & (m.Target("PART") == "p"),
+                        s => s.Set("S", m => ConcatString("", false, m.Source("S"), m.Source("s"), m.Target("S"))).Set("newcol", m => m.Source("NewCol")))
+                    .WhenNotMatchedInsert(m => m.Source("OP") == "i", s => s.Set("ID", m => m.Source("id")).Set("Part", Lit("z")))
+                    .Execute();
+            }
+            Assert.Equal(["id", "s", "part", "NewCol"], Schema(path).Fields.Select(f => f.Name));
+            Assert.Equal(["1:a:p", "2:BBb:p", "3:c:p", "4:d:q", "9::z"], Rows(path));
+            using DataFrame updated = DataFrame.ReadDelta(path).Filter(Col("id") == 2L);
+            Assert.Equal([5], updated["NewCol"].ToArray<int>());
+        });
+    }
+
+    [Fact]
+    public void A_source_with_columns_that_differ_only_in_case_is_refused()
+    {
+        InTable(path =>
+        {
+            Table(path);
+            using DataFrame source = DataFrame.From<SourceTwins>([new(2, 2, "B")]);
+            Assert.Equal("The merge's source has the columns 'id' and 'ID', which differ only in case: Delta matches column names without regard to "
+                         + "case; rename one of them.",
+                Assert.Throws<DeltaException>(() => source.MergeDeltaOrdered(path, ["id"]).Execute()).Message);
+            Assert.Equal(["1:a:p", "2:b:p", "3:c:p", "4:d:q"], Rows(path));
         });
     }
 }
