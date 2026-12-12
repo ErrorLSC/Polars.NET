@@ -51,22 +51,16 @@ internal static class IcebergCopyOnWrite
             PolarsWrapper.Alias(PolarsWrapper.Sum(EngineExprs.Int64(PolarsWrapper.FillNull(PolarsWrapper.CloneExpr(predicate), PolarsWrapper.Lit(false)))), "matched"),
         ], null, maintainOrder: false);
         using DataFrameHandle df = PolarsWrapper.LazyCollect(counted, PlEngine.Auto);
-        string[] paths = Strings(df, PlannedScans.FileColumn);
-        long[] live = DmlTable.Int64Column(df, "live"), matched = DmlTable.Int64Column(df, "matched");
+        using IArrowArray paths = EngineExprs.ArrowColumn(df, PlannedScans.FileColumn);
+        using var liveColumn = (Int64Array)EngineExprs.ArrowColumn(df, "live");
+        using var matchedColumn = (Int64Array)EngineExprs.ArrowColumn(df, "matched");
+        ReadOnlySpan<long> live = liveColumn.Values, matched = matchedColumn.Values;
         for (int i = 0; i < paths.Length; i++)
         {
             if (matched[i] == 0) continue;
-            (matched[i] == live[i] ? whole : partial).Add(candidates.Files[paths[i]].File);
+            (matched[i] == live[i] ? whole : partial).Add(candidates.Files[Encoding.UTF8.GetString(ArrowBytes.Of(paths, i))].File);
         }
         return new Found(whole, partial, candidates.Pushed, candidates.KeptPushed);
-    }
-
-    private static string[] Strings(DataFrameHandle df, string name)
-    {
-        using SeriesHandle column = PolarsWrapper.DataFrameGetColumn(df, name);
-        using SeriesHandle chunked = PolarsWrapper.SeriesRechunk(column);
-        using IArrowArray array = PolarsWrapper.SeriesToArrow(chunked);
-        return [.. Enumerable.Range(0, array.Length).Select(i => Encoding.UTF8.GetString(ArrowBytes.Of(array, i)))];
     }
 
     /// <summary>

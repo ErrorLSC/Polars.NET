@@ -1132,11 +1132,16 @@ public class SparkInteropTests
                     PolarsWrapper.Col(DeltaKernelScan.RowIdColumn),
                     PolarsWrapper.Col(DeltaKernelScan.RowCommitVersionColumn),
                 ]), PlEngine.Auto);
-            long[] ids = DmlTable.Int64Column(df, "id"), rowIds = DmlTable.Int64Column(df, DeltaKernelScan.RowIdColumn),
-                versions = DmlTable.Int64Column(df, DeltaKernelScan.RowCommitVersionColumn);
+            long[] ids = Longs(df, "id"), rowIds = Longs(df, DeltaKernelScan.RowIdColumn), versions = Longs(df, DeltaKernelScan.RowCommitVersionColumn);
             for (int i = 0; i < ids.Length; i++) result.Add((ids[i], rowIds[i], versions[i]));
         }
         return [.. result.OrderBy(r => r.Item1).ThenBy(r => r.Item2)];
+
+        static long[] Longs(DataFrameHandle df, string name)
+        {
+            using var column = (Apache.Arrow.Int64Array)Polars.NET.Core.Helpers.EngineExprs.ArrowColumn(df, name);
+            return column.Values.ToArray();
+        }
     }
 
     /// <summary>Spark's _metadata.row_id and row_commit_version equal the kernel's, and the ids are unique.</summary>

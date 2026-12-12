@@ -386,9 +386,7 @@ internal static class IcebergMerge
     {
         LazyFrameHandle matched = PolarsWrapper.LazySelect(PolarsWrapper.LazyFilter(joined, MergeJoin.Matched()), [PolarsWrapper.Col(PlannedScans.FileColumn)]);
         using DataFrameHandle df = PolarsWrapper.LazyCollect(matched, PlEngine.Auto);
-        using SeriesHandle column = PolarsWrapper.DataFrameGetColumn(df, PlannedScans.FileColumn);
-        using SeriesHandle chunked = PolarsWrapper.SeriesRechunk(column);
-        using IArrowArray array = PolarsWrapper.SeriesToArrow(chunked);
+        using IArrowArray array = EngineExprs.ArrowColumn(df, PlannedScans.FileColumn);
         HashSet<string> files = new(StringComparer.Ordinal);
         for (int i = 0; i < array.Length; i++) files.Add(Encoding.UTF8.GetString(ArrowBytes.Of(array, i)));
         return files;

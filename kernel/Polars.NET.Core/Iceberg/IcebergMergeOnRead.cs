@@ -152,13 +152,9 @@ internal static class IcebergMergeOnRead
     {
         LazyFrameHandle selected = PolarsWrapper.LazySelect(rows, [PolarsWrapper.Col(PlannedScans.FileColumn), PolarsWrapper.Col(PlannedScans.PositionColumn)]);
         using DataFrameHandle df = PolarsWrapper.LazyCollect(selected, PlEngine.Auto);
-        using SeriesHandle pathColumn = PolarsWrapper.DataFrameGetColumn(df, PlannedScans.FileColumn);
-        using SeriesHandle pathChunk = PolarsWrapper.SeriesRechunk(pathColumn);
-        using IArrowArray paths = PolarsWrapper.SeriesToArrow(pathChunk);
-        using SeriesHandle posColumn = PolarsWrapper.DataFrameGetColumn(df, PlannedScans.PositionColumn);
-        using SeriesHandle posChunk = PolarsWrapper.SeriesRechunk(posColumn);
-        using IArrowArray posArray = PolarsWrapper.SeriesToArrow(posChunk);
-        ReadOnlySpan<long> pos = ((Int64Array)posArray).Values;
+        using IArrowArray paths = EngineExprs.ArrowColumn(df, PlannedScans.FileColumn);
+        using var positions = (Int64Array)EngineExprs.ArrowColumn(df, PlannedScans.PositionColumn);
+        ReadOnlySpan<long> pos = positions.Values;
         Dictionary<string, DeletedRows> byFile = new(StringComparer.Ordinal);
         try
         {

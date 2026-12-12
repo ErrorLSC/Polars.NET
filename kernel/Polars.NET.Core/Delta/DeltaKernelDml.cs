@@ -203,17 +203,10 @@ internal sealed class DmlTable
 
     /// <summary>A boolean expression: whether the row (by <see cref="DeltaKernelScan.RowIndexColumn"/>) is one of <paramref name="rows"/>.</summary>
     public static ExprHandle RowIsListed(RoaringBitmap64 rows) => DeltaKernelScan.RowIsListed(rows);
+
     /// <summary>Adds the change type column.</summary>
     public static LazyFrameHandle WithChangeType(LazyFrameHandle lf, string changeType) =>
         PolarsWrapper.LazyWithColumns(lf, [PolarsWrapper.Alias(PolarsWrapper.Lit(changeType), DeltaKernelScan.ChangeTypeColumn)]);
-
-    internal static long[] Int64Column(DataFrameHandle df, string name)
-    {
-        using SeriesHandle column = PolarsWrapper.DataFrameGetColumn(df, name);
-        using SeriesHandle chunked = PolarsWrapper.SeriesRechunk(column);
-        var array = (Int64Array)PolarsWrapper.SeriesToArrow(chunked);
-        using (array) return array.Values.ToArray();
-    }
 }
 
 /// <summary>
@@ -235,11 +228,8 @@ internal sealed class RowsByFile : Dictionary<int, RoaringBitmap64>, IDisposable
         if (PolarsWrapper.DataFrameHeight(df) == 0) return result;
         try
         {
-            using SeriesHandle fileColumn = PolarsWrapper.DataFrameGetColumn(df, DmlTable.FileColumn);
-            using SeriesHandle rowColumn = PolarsWrapper.DataFrameGetColumn(df, DeltaKernelScan.RowIndexColumn);
-            using SeriesHandle fileChunk = PolarsWrapper.SeriesRechunk(fileColumn), rowChunk = PolarsWrapper.SeriesRechunk(rowColumn);
-            using var files = (Int32Array)PolarsWrapper.SeriesToArrow(fileChunk);
-            using var rows = (Int64Array)PolarsWrapper.SeriesToArrow(rowChunk);
+            using var files = (Int32Array)EngineExprs.ArrowColumn(df, DmlTable.FileColumn);
+            using var rows = (Int64Array)EngineExprs.ArrowColumn(df, DeltaKernelScan.RowIndexColumn);
             result.Collect(files.Values, rows.Values); // read in place, while the arrays live
             return result;
         }

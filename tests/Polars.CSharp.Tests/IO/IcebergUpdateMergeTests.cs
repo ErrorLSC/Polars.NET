@@ -48,6 +48,18 @@ public class IcebergUpdateMergeTests
         return table;
     }
 
+    [Fact]
+    public void A_copy_on_write_delete_rewrites_no_file_its_predicate_matches_no_row_of()
+    {
+        using var dir = new TempDirectory("iceberg-delete-");
+        string table = Table(dir, new() { ["write.delete.mode"] = "copy-on-write" });
+        int snapshots = Metadata(table).Snapshots.Count;
+        // x = 5 lies within the bounds of partition a's file (1.5 to 7), whose rows are read: none matches.
+        Iceberg.Delete(table, Col("x") == 5.0);
+        Assert.Equal(snapshots, Metadata(table).Snapshots.Count);
+        Assert.Equal(["1:a:1.5", "2:a:null", "3:a:7", "4:b:-1"], Rows(table));
+    }
+
     [Theory]
     [InlineData("copy-on-write")]
     [InlineData("merge-on-read")]

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Apache.Arrow;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Wrappers;
 
@@ -32,6 +33,17 @@ internal static class EngineExprs
         using DataFrameHandle result = PolarsWrapper.LazyCollect(lf, PlEngine.Auto);
         using NativeBuffer buffer = Json.ManagedJson.WriteJsonNativeMemory(result, PlJsonFormat.JsonLines);
         return JsonDocument.Parse(buffer.Memory.ToArray()); // the document keeps its memory; the buffer does not outlive this call
+    }
+
+    /// <summary>
+    /// The column <paramref name="name"/> of <paramref name="df"/> as one Arrow array, read in place (exported from the
+    /// engine's memory, no managed copy) until it is disposed.
+    /// </summary>
+    public static IArrowArray ArrowColumn(DataFrameHandle df, string name)
+    {
+        using SeriesHandle column = PolarsWrapper.DataFrameGetColumn(df, name);
+        using SeriesHandle chunked = PolarsWrapper.SeriesRechunk(column);
+        return PolarsWrapper.SeriesToArrow(chunked);
     }
 
     /// <summary>Concatenates frames (taking them), in order unless <paramref name="maintainOrder"/> is false; null for none.</summary>
