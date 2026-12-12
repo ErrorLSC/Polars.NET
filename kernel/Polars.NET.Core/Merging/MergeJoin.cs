@@ -104,7 +104,9 @@ internal static class MergeJoin
                 foreach (MergeAssignment a in set)
                 {
                     if (!tableColumns.Contains(a.Column, StringComparer.Ordinal))
-                        throw error($"{table} has no column '{a.Column}' to set (its columns: {string.Join(", ", tableColumns)}).");
+                        throw error(CaseTwin(a.Column, tableColumns) is { } twin
+                            ? $"{table} has no column '{a.Column}' to set: its column '{twin}' differs only in case, and names match exactly; set '{twin}'."
+                            : $"{table} has no column '{a.Column}' to set (its columns: {string.Join(", ", tableColumns)}).");
                 }
                 if (set.GroupBy(static a => a.Column, StringComparer.Ordinal).FirstOrDefault(static g => g.Count() > 1) is { } twice)
                     throw error($"A merge clause sets the column '{twice.Key}' twice.");
@@ -120,6 +122,13 @@ internal static class MergeJoin
             }
         }
     }
+
+    /// <summary>
+    /// The one of <paramref name="names"/> that differs from <paramref name="name"/> only in case (for a refusal where names
+    /// match exactly); null when none does.
+    /// </summary>
+    public static string? CaseTwin(string name, IEnumerable<string> names) =>
+        names.FirstOrDefault(n => n != name && string.Equals(n, name, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// The first target row (told apart by <paramref name="fileColumn"/> and <paramref name="positionColumn"/>) that more

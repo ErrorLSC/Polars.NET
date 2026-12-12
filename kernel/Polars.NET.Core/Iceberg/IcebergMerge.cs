@@ -203,11 +203,23 @@ internal static class IcebergMerge
         if (!canEvolve && MergeEvolution.TakesWholeRows(clauses)
             && schema.Fields.Where(f => !sourceColumns.Contains(f.Name) && f.Type is not IcebergPrimitive { Kind: PrimitiveKind.Unknown }).Select(static f => f.Name).ToArray()
                 is { Length: > 0 } lacking)
-            throw new IcebergException(MergeEvolution.Lacking(lacking));
+        {
+            // Names match exactly (as Iceberg's Java API matches them): a source column in another case is named.
+            string[] twins = [.. lacking.Select(c => MergeJoin.CaseTwin(c, sourceColumns) is { } twin ? $"'{twin}' for '{c}'" : null).OfType<string>()];
+            throw new IcebergException(MergeEvolution.Lacking(lacking) + (twins.Length == 0
+                ? ""
+                : $" The source has {string.Join(", ", twins)}, which differ only in case: names match exactly; rename them to the table's."));
+        }
         foreach (string key in keys)
         {
-            if (!table.Contains(key)) throw new IcebergException($"The merge key '{key}' is not a column of the table at {location}.");
-            if (!sourceColumns.Contains(key)) throw new IcebergException($"The merge key '{key}' is not a column of the source.");
+            if (!table.Contains(key))
+                throw new IcebergException($"The merge key '{key}' is not a column of the table at {location}" + (MergeJoin.CaseTwin(key, table) is { } twin
+                    ? $": its column '{twin}' differs only in case, and names match exactly; key the merge by '{twin}'."
+                    : "."));
+            if (!sourceColumns.Contains(key))
+                throw new IcebergException($"The merge key '{key}' is not a column of the source" + (MergeJoin.CaseTwin(key, sourceColumns) is { } twin
+                    ? $": its column '{twin}' differs only in case, and names match exactly; rename it to '{key}'."
+                    : "."));
             // Equal variants or geometries may be stored apart (an object's fields in another order, another WKB byte order):
             // their bytes do not tell rows apart, so they key nothing.
             if (schema.Fields.First(f => f.Name == key).Type is IcebergPrimitive { Kind: PrimitiveKind.Variant or PrimitiveKind.Geometry or PrimitiveKind.Geography or PrimitiveKind.Unknown } p)

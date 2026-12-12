@@ -399,4 +399,29 @@ public class IcebergUpdateMergeTests
             _ => m.WhenNotMatchedBySourceDelete(c => c.Source("x") > 1.0),
         };
     }
+
+    private sealed record ShoutedKey(long ID, string part, double? x);
+
+    private sealed record ShoutedX(long id, string part, double? X);
+
+    [Fact]
+    public void Names_match_exactly_and_a_refusal_names_the_column_in_another_case()
+    {
+        using var dir = new TempDirectory("iceberg-merge-");
+        string table = Table(dir);
+        using DataFrame shoutedKey = DataFrame.From<ShoutedKey>([new(2, "a", 20)]);
+        using DataFrame shoutedX = DataFrame.From<ShoutedX>([new(2, "a", 20)]);
+
+        // Names match exactly, as Iceberg's Java API matches them (Spark's SQL resolves them in any case first).
+        Assert.Equal($"The merge key 'ID' is not a column of the table at {table}: its column 'id' differs only in case, and names match exactly; "
+                     + "key the merge by 'id'.",
+            Assert.Throws<IcebergException>(() => shoutedKey.MergeIceberg(table, ["ID"]).WhenMatchedUpdate(set: s => s.Set("x", Lit(1.0))).Execute()).Message);
+        Assert.Equal("The merge key 'id' is not a column of the source: its column 'ID' differs only in case, and names match exactly; rename it to 'id'.",
+            Assert.Throws<IcebergException>(() => shoutedKey.MergeIceberg(table, ["id"]).WhenMatchedUpdate(set: s => s.Set("x", Lit(1.0))).Execute()).Message);
+        Assert.EndsWith(" The source has 'X' for 'x', which differ only in case: names match exactly; rename them to the table's.",
+            Assert.Throws<IcebergException>(() => shoutedX.MergeIceberg(table, ["id"]).WhenMatchedUpdate().Execute()).Message);
+        Assert.Equal($"The table at {table} has no column 'X' to set: its column 'x' differs only in case, and names match exactly; set 'x'.",
+            Assert.Throws<IcebergException>(() => shoutedX.MergeIceberg(table, ["id"]).WhenMatchedUpdate(set: s => s.Set("X", Lit(1.0))).Execute()).Message);
+        Assert.Equal(["1:a:1.5", "2:a:null", "3:a:7", "4:b:-1"], Rows(table));
+    }
 }
