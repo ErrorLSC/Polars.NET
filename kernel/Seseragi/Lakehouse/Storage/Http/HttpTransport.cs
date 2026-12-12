@@ -65,25 +65,8 @@ internal static class HttpTransport
     /// <param name="build">Makes the request.</param>
     /// <param name="retry">Retry settings.</param>
     /// <param name="alsoRetry">Further answers to retry.</param>
-    /// <param name="metadata">Whether the request goes to an instance metadata service (connecting is limited to one second).</param>
     /// <param name="http">Connection options (proxy, certificate checks); null for the defaults.</param>
-    public static StoreResponse Send(
-        Func<HttpRequestMessage> build, RetrySettings retry, Func<HttpStatusCode, bool>? alsoRetry = null, bool metadata = false,
-        HttpOptions? http = null)
-    {
-        var (store, metadataClient) = ClientsFor(http ?? HttpOptions.Default);
-        try
-        {
-            using HttpAnswer answer = new HttpSender(metadata ? metadataClient : store, retry).Send(build, alsoRetry);
-            return StoreResponse.From(answer);
-        }
-        catch (HttpRetriesExhaustedException e)
-        {
-            throw new StorageException(e.Message, inner: e.InnerException);
-        }
-    }
-
-    /// <inheritdoc cref="Send"/>
+    /// <param name="cancellationToken">Cancels the request.</param>
     public static async Task<StoreResponse> SendAsync(
         Func<HttpRequestMessage> build, RetrySettings retry, Func<HttpStatusCode, bool>? alsoRetry = null, HttpOptions? http = null,
         CancellationToken cancellationToken = default)
@@ -131,8 +114,9 @@ internal static class HttpTransport
     }
 
     /// <summary>
-    /// <see cref="Send"/>, one implementation for both modes (<paramref name="async"/> false: done on the calling thread,
-    /// complete when it returns).
+    /// Sends a request with retries (see the overload above), one implementation for both modes (<paramref name="async"/>
+    /// false: done on the calling thread, complete when it returns); <paramref name="metadata"/>: to an instance metadata
+    /// service (connecting is limited to one second).
     /// </summary>
     public static async ValueTask<StoreResponse> SendAsync(
         Func<HttpRequestMessage> build, RetrySettings retry, Func<HttpStatusCode, bool>? alsoRetry, bool metadata, HttpOptions? http,
