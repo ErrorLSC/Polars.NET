@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Numerics;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using Kaminari.Sazanami.Text;
+using Kaminari.Sazanami.Variants;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 
@@ -112,70 +114,33 @@ internal static class DefaultValues
         _ => null,
     };
 
-    /// <summary>A float or double as Java prints it (<c>Float.toString</c>, <c>Double.toString</c>): the shortest digits that read back as it,
-    /// plainly from 10^-3 up to below 10^7, else as <c>d.dddE±n</c>; never NaN or an infinity (Java's library writes them as text it cannot read back).</summary>
-    private static string JavaNumber(double value, string column, bool single = false)
-    {
-        if (!double.IsFinite(value))
-            throw new ArgumentException($"The default value {value.ToString(CultureInfo.InvariantCulture)} of the column '{column}' is not a finite number: "
-                                        + "Iceberg's Java library writes NaN and infinities as text it cannot read back, so no default is one of them.");
-        // The shortest round-trip digits and the exponent of the first one.
-        string r = single ? ((float)value).ToString("R", CultureInfo.InvariantCulture) : value.ToString("R", CultureInfo.InvariantCulture);
-        bool negative = r.StartsWith('-');
-        if (negative) r = r[1..];
-        int e = r.IndexOfAny(['E', 'e']);
-        int exponent = e < 0 ? 0 : int.Parse(r[(e + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
-        string mantissa = e < 0 ? r : r[..e];
-        int point = mantissa.IndexOf('.');
-        string digits = point < 0 ? mantissa : mantissa.Remove(point, 1);
-        int intDigits = (point < 0 ? mantissa.Length : point) + exponent; // digits before the point in plain form
-        int lead = digits.Length - digits.TrimStart('0').Length;
-        digits = digits.Trim('0');
-        intDigits -= lead;
-        string sign = negative ? "-" : "";
-        if (digits.Length == 0) return sign + "0.0";
-        double magnitude = Math.Abs(value);
-        if (magnitude >= 1e-3 && magnitude < 1e7)
-        {
-            string whole = intDigits <= 0 ? "0" : digits.PadRight(intDigits, '0')[..intDigits];
-            string fraction = intDigits >= digits.Length ? "0" : intDigits < 0 ? new string('0', -intDigits) + digits : digits[intDigits..];
-            return $"{sign}{whole}.{fraction}";
-        }
-        string rest = digits.Length > 1 ? digits[1..] : "0";
-        return $"{sign}{digits[0]}.{rest}E{(intDigits - 1).ToString(CultureInfo.InvariantCulture)}";
-    }
+    /// <summary>A float or double as Java prints it (<c>Float.toString</c>, <c>Double.toString</c>: <see cref="JavaNumbers"/>); never NaN or an
+    /// infinity (Java's library writes them as text it cannot read back).</summary>
+    private static string JavaNumber(double value, string column, bool single = false) => double.IsFinite(value)
+        ? single ? JavaNumbers.Float((float)value) : JavaNumbers.Double(value)
+        : throw new ArgumentException($"The default value {value.ToString(CultureInfo.InvariantCulture)} of the column '{column}' is not a finite number: "
+                                      + "Iceberg's Java library writes NaN and infinities as text it cannot read back, so no default is one of them.");
 
     private static string JavaNumber(float value, string column) => JavaNumber(value, column, single: true);
 
-    /// <summary>A decimal at the column's scale (fewer digits after the point padded; more refused unless zeros), within its precision.</summary>
+    /// <summary>
+    /// A decimal at the column's scale (fewer digits after the point padded; more refused unless zeros), within its
+    /// precision, as plain text (<see cref="DecimalText"/>).
+    /// </summary>
     private static string Decimal(object value, IcebergPrimitive type, string column)
     {
-        BigInteger unscaled;
-        if (value is decimal m)
+        string text = value switch
         {
-            int[] bits = decimal.GetBits(m);
-            int scale = (bits[3] >> 16) & 0xFF;
-            BigInteger raw = new BigInteger((uint)bits[0]) | (new BigInteger((uint)bits[1]) << 32) | (new BigInteger((uint)bits[2]) << 64);
-            if ((bits[3] & int.MinValue) != 0) raw = -raw;
-            if (scale <= type.Scale) unscaled = raw * BigInteger.Pow(10, type.Scale - scale);
-            else
-            {
-                BigInteger divisor = BigInteger.Pow(10, scale - type.Scale);
-                unscaled = BigInteger.DivRem(raw, divisor, out BigInteger remainder);
-                if (!remainder.IsZero)
-                    throw new ArgumentException($"The default value {m.ToString(CultureInfo.InvariantCulture)} of the column '{column}' of type {type} has more "
-                                                + $"digits after the point than its scale ({type.Scale}): round it first.");
-            }
-        }
-        else if (Integer(value) is { } i) unscaled = i * BigInteger.Pow(10, type.Scale);
-        else throw Wrong(value, type, column, "a decimal or an integer");
-        string digits = BigInteger.Abs(unscaled).ToString(CultureInfo.InvariantCulture);
-        if (digits.Length > type.Precision && !(unscaled.IsZero))
-            throw new ArgumentException($"The default value {Show(value)} of the column '{column}' of type {type} has more digits than its precision ({type.Precision}).");
-        string sign = unscaled.Sign < 0 ? "-" : "";
-        if (type.Scale == 0) return sign + digits;
-        digits = digits.PadLeft(type.Scale + 1, '0');
-        return $"{sign}{digits[..^type.Scale]}.{digits[^type.Scale..]}";
+            // A decimal's scale is at most 28: a column of a larger one holds every decimal's digits.
+            decimal m when type.Scale < 28 && decimal.Round(m, type.Scale) != m => throw new ArgumentException(
+                $"The default value {m.ToString(CultureInfo.InvariantCulture)} of the column '{column}' of type {type} has more "
+                + $"digits after the point than its scale ({type.Scale}): round it first."),
+            decimal m => m.ToString(CultureInfo.InvariantCulture),
+            _ => Integer(value)?.ToString(CultureInfo.InvariantCulture) ?? throw Wrong(value, type, column, "a decimal or an integer"),
+        };
+        return DecimalText.TryParse(text, type.Precision, type.Scale, out Int128 unscaled)
+            ? DecimalText.Format(unscaled, type.Scale, strip: false)
+            : throw new ArgumentException($"The default value {Show(value)} of the column '{column}' of type {type} has more digits than its precision ({type.Precision}).");
     }
 
     private static TimeSpan? Time(object value) => value switch
