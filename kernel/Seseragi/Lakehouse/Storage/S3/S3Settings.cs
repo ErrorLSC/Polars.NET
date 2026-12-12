@@ -61,6 +61,30 @@ internal sealed record S3Settings(
         "container_authorization_token_file", "metadata_endpoint", "imdsv1_fallback",
     ]);
 
+    /// <summary>Finds a bucket's region (null: unknown), asynchronously or (false) on the calling thread.</summary>
+    internal delegate ValueTask<string?> RegionLookup(string bucket, HttpOptions http, bool async, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// <see cref="Resolve"/> with the bucket's region looked up in the caller's mode when nothing names one. Resolving
+    /// is pure but for that lookup: a first pass tells whether one is needed (and with which connection options), a
+    /// second takes the region found.
+    /// </summary>
+    internal static async ValueTask<(S3Settings? Settings, string? Reason)> ResolveAsync(
+        string bucket, IReadOnlyDictionary<string, string> options, IReadOnlyDictionary<string, string> environment, string? awsConfigFile,
+        RegionLookup? lookupRegion, string? awsCredentialsFile, RetrySettings? retry, bool async, CancellationToken cancellationToken)
+    {
+        HttpOptions? lookupWith = null;
+        S3Settings? settings = Resolve(bucket, options, environment, awsConfigFile, out string? reason, (_, http) =>
+        {
+            lookupWith = http;
+            return null;
+        }, awsCredentialsFile, retry);
+        if (settings is null && lookupWith is not null && lookupRegion is not null
+            && await lookupRegion(bucket, lookupWith, async, cancellationToken).ConfigureAwait(false) is { } region)
+            settings = Resolve(bucket, options, environment, awsConfigFile, out reason, (_, _) => region, awsCredentialsFile, retry);
+        return (settings, reason);
+    }
+
     /// <summary>The canonical S3 key of a configuration key, or null when object_store would ignore it.</summary>
     internal static string? Canonical(string key) => Aliases.GetValueOrDefault(key);
 

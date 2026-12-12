@@ -9,9 +9,7 @@ namespace Kaminari.Seseragi.Files.IO;
 /// <param name="open">Makes the store of a bucket (given as <c>scheme://authority</c>) and what to dispose with it.</param>
 public sealed class RoutingFileStore(Func<string, (IWritableFileStore Store, IDisposable? Owner)> open) : IWritableFileStore, IDisposable
 {
-    private readonly object _lock = new();
-    private readonly Dictionary<string, (IWritableFileStore Store, IDisposable? Owner)> _stores = new(StringComparer.Ordinal);
-    private bool _disposed;
+    private readonly OpenedOnce<(IWritableFileStore Store, IDisposable? Owner)> _stores = new(open, static made => made.Owner?.Dispose());
 
     /// <summary>The scheme and authority of a URL (<c>s3://bucket</c> of <c>s3://bucket/dir/x.parquet</c>).</summary>
     /// <exception cref="ArgumentException">The path is not a URL.</exception>
@@ -24,30 +22,7 @@ public sealed class RoutingFileStore(Func<string, (IWritableFileStore Store, IDi
     }
 
     /// <summary>The store of <paramref name="path"/>'s bucket, made when first asked for.</summary>
-    private IWritableFileStore StoreOf(string path)
-    {
-        string bucket = BucketOf(path);
-        lock (_lock)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_stores.TryGetValue(bucket, out var known)) return known.Store;
-        }
-        // Made outside the lock: making a store may ask where its bucket is (an S3 region lookup), which holds up no
-        // other bucket's files. Two first paths of one bucket may both make it: the first kept is used, the other's
-        // owner disposed.
-        (IWritableFileStore Store, IDisposable? Owner) made = open(bucket);
-        IWritableFileStore? kept = null;
-        lock (_lock)
-        {
-            if (!_disposed)
-            {
-                if (!_stores.TryGetValue(bucket, out var existing)) _stores[bucket] = existing = made;
-                kept = existing.Store;
-            }
-        }
-        if (!ReferenceEquals(kept, made.Store)) made.Owner?.Dispose();
-        return kept ?? throw new ObjectDisposedException(nameof(RoutingFileStore));
-    }
+    private IWritableFileStore StoreOf(string path) => _stores.Get(BucketOf(path)).Store;
 
     /// <inheritdoc/>
     public bool CanList => true;
@@ -72,28 +47,5 @@ public sealed class RoutingFileStore(Func<string, (IWritableFileStore Store, IDi
     public ValueTask<bool> DeleteAsync(string path, CancellationToken cancellationToken = default) => StoreOf(path).DeleteAsync(path, cancellationToken);
 
     /// <summary>Disposes what the stores opened came with.</summary>
-    public void Dispose()
-    {
-        (IWritableFileStore Store, IDisposable? Owner)[] opened;
-        lock (_lock)
-        {
-            if (_disposed) return;
-            _disposed = true;
-            opened = [.. _stores.Values];
-            _stores.Clear();
-        }
-        List<Exception> errors = [];
-        foreach (var (_, owner) in opened)
-        {
-            try
-            {
-                owner?.Dispose();
-            }
-            catch (Exception e)
-            {
-                errors.Add(e);
-            }
-        }
-        if (errors.Count > 0) throw new AggregateException(errors);
-    }
+    public void Dispose() => _stores.Dispose();
 }

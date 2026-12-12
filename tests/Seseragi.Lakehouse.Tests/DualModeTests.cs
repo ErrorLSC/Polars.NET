@@ -20,7 +20,7 @@ public class DualModeTests
         new(store.BucketUrl, "us-east-1", new StaticCredential<AwsCredential>(new("AKID", "secret", null)), Fast);
 
     private static CloudFileSystem Root(FakeS3 store, int partSize = 1000) =>
-        new("s3://bucket/t", "bucket", "t", S3(store), new HashSet<string> { "s3" }, _ => throw new NotSupportedException())
+        new("s3://bucket/t", "bucket", "t", S3(store), new HashSet<string> { "s3" }, (_, _, _) => throw new NotSupportedException())
         {
             UploadPartSize = partSize,
         };

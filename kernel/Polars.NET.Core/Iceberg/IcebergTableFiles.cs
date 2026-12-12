@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
@@ -14,8 +15,11 @@ namespace Polars.NET.Core.Iceberg;
 /// </summary>
 internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, CloudArgs cloud, string location) : IDisposable
 {
-    private readonly object _lock = new();
-    private readonly Dictionary<string, IWritableFileSystem> _others = new(StringComparer.Ordinal);
+    // The stores rooted elsewhere by their root, and under RoutingKey (no root) the one of files in several buckets.
+    private const string RoutingKey = "\0";
+    private readonly OpenedOnce<IWritableFileSystem> _others = new(other => other == RoutingKey
+        ? new RoutingFileSystem(bucket => TableStorage.Open(bucket, ManagedStores.ForBucket(bucket, cloud)).Store)
+        : TableStorage.Open(StoragePaths.Combine("", other), cloud).Store);
 
     public IWritableFileSystem Store => store;
 
@@ -35,21 +39,7 @@ internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, 
     public IWritableFileSystem Files(TableLocations locations)
     {
         if (locations.SpansBuckets) return Routing();
-        if (PathTables.SameLocation(locations.Root, root)) return store;
-        lock (_lock)
-        {
-            if (_others.TryGetValue(locations.Root, out IWritableFileSystem? known)) return known;
-        }
-        // Opened outside the lock: opening may ask where the bucket is (an S3 region lookup), which holds up no other
-        // file's storage. Two first writes there may both open it: the first kept is used, the other disposed.
-        IWritableFileSystem opened = TableStorage.Open(StoragePaths.Combine("", locations.Root), cloud).Store;
-        IWritableFileSystem? other;
-        lock (_lock)
-        {
-            if (!_others.TryGetValue(locations.Root, out other)) _others[locations.Root] = other = opened;
-        }
-        if (!ReferenceEquals(other, opened)) (opened as IDisposable)?.Dispose();
-        return other;
+        return PathTables.SameLocation(locations.Root, root) ? store : _others.Get(locations.Root);
     }
 
     /// <summary>
@@ -73,22 +63,17 @@ internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, 
         return locations.SpansBuckets || PathTables.Relative(location, locations.Root) is not { } relative ? null : (Files(locations), relative);
     }
 
-    private RoutingFileSystem Routing()
-    {
-        lock (_lock)
-        {
-            if (!_others.TryGetValue("", out IWritableFileSystem? routing))
-                _others[""] = routing = new RoutingFileSystem(bucket => TableStorage.Open(bucket, ManagedStores.ForBucket(bucket, cloud)).Store);
-            return (RoutingFileSystem)routing;
-        }
-    }
+    private IWritableFileSystem Routing() => _others.Get(RoutingKey);
 
     public void Dispose()
     {
-        lock (_lock)
+        try
         {
-            foreach (IWritableFileSystem other in _others.Values) (other as IDisposable)?.Dispose();
+            _others.Dispose();
         }
-        (store as IDisposable)?.Dispose();
+        finally
+        {
+            (store as IDisposable)?.Dispose();
+        }
     }
 }

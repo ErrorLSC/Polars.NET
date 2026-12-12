@@ -204,6 +204,28 @@ public class S3ClientTests
         S3Settings.Resolve("bucket", options, environment ?? NoEnvironment, configFile, out _);
 
     [Fact]
+    public async Task A_bucket_named_without_a_region_has_it_looked_up_in_the_callers_mode()
+    {
+        var keys = new Dictionary<string, string> { ["aws_access_key_id"] = "id", ["aws_secret_access_key"] = "s" };
+        List<(string Bucket, bool Async)> asked = [];
+        S3Settings.RegionLookup lookup = (bucket, _, async, _) =>
+        {
+            asked.Add((bucket, async));
+            return ValueTask.FromResult<string?>(bucket == "found" ? "eu-west-3" : null);
+        };
+        var (found, _) = await S3Settings.ResolveAsync("found", keys, NoEnvironment, null, lookup, null, null, async: true, default);
+        Assert.Equal("eu-west-3", found!.Region);
+        Assert.Equal("https://s3.eu-west-3.amazonaws.com/found", found.BucketEndpoint);
+        var (lost, reason) = await S3Settings.ResolveAsync("lost", keys, NoEnvironment, null, lookup, null, null, async: false, default);
+        Assert.Null(lost);
+        Assert.Contains("could not be looked up", reason);
+        // A region or an endpoint named: nothing is asked.
+        Assert.NotNull((await S3Settings.ResolveAsync("named", new Dictionary<string, string>(keys) { ["aws_region"] = "us-west-2" }, NoEnvironment, null, lookup, null, null, true, default)).Settings);
+        Assert.NotNull((await S3Settings.ResolveAsync("named", new Dictionary<string, string>(keys) { ["aws_endpoint"] = "http://minio:9000" }, NoEnvironment, null, lookup, null, null, true, default)).Settings);
+        Assert.Equal([("found", true), ("lost", false)], asked);
+    }
+
+    [Fact]
     public void Settings_FollowTheKeyNamesAndPrecedence()
     {
         var keys = new Dictionary<string, string> { ["AWS_ACCESS_KEY_ID"] = "id", ["Secret_Access_Key"] = "secret" };

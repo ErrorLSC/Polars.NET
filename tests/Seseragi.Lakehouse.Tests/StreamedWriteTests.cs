@@ -25,7 +25,7 @@ public class StreamedWriteTests
     private static CloudFileSystem Root(ObjectStoreClient client, string scheme, int partSize = Part, int concurrency = 8, int maxParts = 10_000)
     {
         HashSet<string> schemes = [scheme];
-        return new CloudFileSystem($"{scheme}://bucket/t", "bucket", "t", client, schemes, _ => throw new NotSupportedException())
+        return new CloudFileSystem($"{scheme}://bucket/t", "bucket", "t", client, schemes, (_, _, _) => throw new NotSupportedException())
         {
             UploadPartSize = partSize, UploadConcurrency = concurrency, MaxUploadParts = maxParts,
         };
@@ -178,7 +178,7 @@ public class StreamedWriteTests
         HashSet<string> schemes = ["s3"];
         var fs = new CloudFileSystem("s3://bucket/t", "bucket", "t",
             new S3Client(store.BucketUrl, "us-east-1", new StaticCredential<AwsCredential>(new("AKID", "secret", null)), Fast), schemes,
-            _ => throw new NotSupportedException()) { UploadPartSize = 300_000 };
+            (_, _, _) => throw new NotSupportedException()) { UploadPartSize = 300_000 };
         byte[] content = Bytes(700_001, 21);
         using (FileWriteStream stream = fs.OpenWrite("f", createOnly: false))
         {

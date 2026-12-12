@@ -59,11 +59,11 @@ public class RoutingFileSystemTests
         using var fastOpened = new ManualResetEventSlim();
         bool slowSawFast = false;
         HashSet<string> schemes = ["s3"];
-        var fs = new CloudFileSystem("s3://bucket/t", "bucket", "t", client, schemes, bucket =>
+        var fs = new CloudFileSystem("s3://bucket/t", "bucket", "t", client, schemes, (bucket, _, _) =>
         {
             if (bucket == "slow") slowSawFast = fastOpened.Wait(TimeSpan.FromSeconds(10));
             else fastOpened.Set();
-            return client;
+            return ValueTask.FromResult<ObjectStoreClient>(client);
         });
         var slow = new Thread(() => fs.TryReadAll("s3://slow/f.txt", new ArrayBufferWriter<byte>()));
         slow.Start();
@@ -72,5 +72,23 @@ public class RoutingFileSystemTests
         Assert.False(fs.TryReadAll("s3://fast/f.txt", new ArrayBufferWriter<byte>()));
         slow.Join();
         Assert.True(slowSawFast);
+    }
+
+    [Fact]
+    public async Task Another_bucket_is_opened_in_the_mode_of_the_read()
+    {
+        using var store = new FakeS3();
+        var client = new S3Client(store.BucketUrl, "us-east-1", new StaticCredential<AwsCredential>(new("AKID", "secret", null)),
+            new RetrySettings(0, TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(5)));
+        List<(string Bucket, bool Async)> opened = [];
+        var fs = new CloudFileSystem("s3://bucket/t", "bucket", "t", client, new HashSet<string> { "s3" }, (bucket, async, _) =>
+        {
+            lock (opened) opened.Add((bucket, async));
+            return ValueTask.FromResult<ObjectStoreClient>(client);
+        });
+        Assert.False(await fs.TryReadAllAsync("s3://a/f.txt", new ArrayBufferWriter<byte>(), async: true, default));
+        Assert.False(fs.TryReadAll("s3://b/f.txt", new ArrayBufferWriter<byte>()));
+        Assert.False(await fs.TryReadAllAsync("s3://a/g.txt", new ArrayBufferWriter<byte>(), async: true, default)); // opened once
+        Assert.Equal([("a", true), ("b", false)], opened);
     }
 }

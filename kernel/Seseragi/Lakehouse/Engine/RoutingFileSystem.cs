@@ -13,32 +13,14 @@ namespace Kaminari.Seseragi.Lakehouse.Engine;
 /// <param name="open">Makes the file system of a bucket (given as <c>scheme://authority</c>).</param>
 public sealed class RoutingFileSystem(Func<string, IWritableFileSystem> open) : IWritableFileSystem, IDisposable
 {
-    private readonly object _lock = new();
-    private readonly Dictionary<string, IWritableFileSystem> _systems = new(StringComparer.Ordinal);
-    private bool _disposed;
+    private readonly OpenedOnce<IWritableFileSystem> _systems = new(open);
 
     /// <summary>The file system of <paramref name="path"/>'s bucket and the path relative to it.</summary>
     private (IWritableFileSystem System, string Bucket, string Key) Route(string path)
     {
         string bucket = RoutingFileStore.BucketOf(path);
         string key = path.Length > bucket.Length ? path[(bucket.Length + 1)..] : "";
-        lock (_lock)
-        {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_systems.TryGetValue(bucket, out IWritableFileSystem? known)) return (known, bucket, key);
-        }
-        // Opened outside the lock: opening may ask the store where the bucket is (an S3 region lookup), which holds up
-        // no other bucket's files. Two first paths of one bucket may both open it: the first kept is used, the other
-        // disposed.
-        IWritableFileSystem opened = open(bucket);
-        IWritableFileSystem? kept;
-        lock (_lock)
-        {
-            if (_disposed) kept = null;
-            else if (!_systems.TryGetValue(bucket, out kept)) _systems[bucket] = kept = opened;
-        }
-        if (!ReferenceEquals(kept, opened)) (opened as IDisposable)?.Dispose();
-        return (kept ?? throw new ObjectDisposedException(nameof(RoutingFileSystem)), bucket, key);
+        return (_systems.Get(bucket), bucket, key);
     }
 
     private static IReadOnlyList<FileEntry> Named(string bucket, IReadOnlyList<FileEntry> entries) =>
@@ -123,28 +105,5 @@ public sealed class RoutingFileSystem(Func<string, IWritableFileSystem> open) : 
     }
 
     /// <summary>Disposes the buckets' file systems.</summary>
-    public void Dispose()
-    {
-        IWritableFileSystem[] opened;
-        lock (_lock)
-        {
-            if (_disposed) return;
-            _disposed = true;
-            opened = [.. _systems.Values];
-            _systems.Clear();
-        }
-        List<Exception> errors = [];
-        foreach (IWritableFileSystem system in opened)
-        {
-            try
-            {
-                (system as IDisposable)?.Dispose();
-            }
-            catch (Exception e)
-            {
-                errors.Add(e);
-            }
-        }
-        if (errors.Count > 0) throw new AggregateException(errors);
-    }
+    public void Dispose() => _systems.Dispose();
 }

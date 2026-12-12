@@ -16,19 +16,24 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
     private readonly string _prefix; // the root's key, without a trailing slash; empty at the bucket's top
     private readonly ObjectStoreClient _client;
     private readonly IReadOnlySet<string> _schemes;
-    private readonly Func<string, ObjectStoreClient> _openBucket;
-    private readonly Dictionary<string, ObjectStoreClient> _others = new(StringComparer.Ordinal);
+    private readonly OpenedOnce<ObjectStoreClient> _others; // the clients of the other buckets files are read in
 
+    /// <param name="rootUrl">The root location.</param>
+    /// <param name="bucket">The root's bucket (or container).</param>
+    /// <param name="prefix">The root's key in it.</param>
+    /// <param name="client">The client of the root's bucket.</param>
+    /// <param name="schemes">The schemes of the store, by which other buckets' URLs are read.</param>
+    /// <param name="openBucket">Opens the client of another bucket, asynchronously or (false) on the calling thread.</param>
     internal CloudFileSystem(
         string rootUrl, string bucket, string prefix, ObjectStoreClient client, IReadOnlySet<string> schemes,
-        Func<string, ObjectStoreClient> openBucket)
+        Func<string, bool, CancellationToken, ValueTask<ObjectStoreClient>> openBucket)
     {
         _rootUrl = rootUrl.TrimEnd('/');
         _bucket = bucket;
         _prefix = prefix.Trim('/');
         _client = client;
         _schemes = schemes;
-        _openBucket = openBucket;
+        _others = new(openBucket);
     }
 
     /// <summary>The root location.</summary>
@@ -49,31 +54,25 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
         return relative.Length == 0 ? _prefix : _prefix + "/" + relative;
     }
 
-    /// <summary>The client and key of a path: relative to the root, or an absolute URL (plain, nothing decoded).</summary>
-    private (ObjectStoreClient Client, string Key) Resolve(string path)
+    /// <summary>
+    /// The client and key of a path: relative to the root, or an absolute URL (plain, nothing decoded). Another bucket's
+    /// client is opened in the mode of the read (S3 may ask where the bucket is).
+    /// </summary>
+    private ValueTask<(ObjectStoreClient Client, string Key)> ResolveAsync(string path, bool async, CancellationToken cancellationToken)
     {
         if (StorageLocations.IsFileUri(path)) throw new NotSupportedException($"The file system of '{_rootUrl}' cannot read '{path}'.");
-        if (!UrlParts.TryParse(path, out UrlParts url)) return (_client, Key(path));
+        if (!UrlParts.TryParse(path, out UrlParts url)) return new((_client, Key(path)));
         if (path.StartsWith(_rootUrl + "/", StringComparison.Ordinal))
-            return (_client, Key(path[(_rootUrl.Length + 1)..]));
+            return new((_client, Key(path[(_rootUrl.Length + 1)..])));
 
         if (!_schemes.Contains(url.LowerScheme))
             throw new NotSupportedException($"The file system of '{_rootUrl}' cannot read '{path}'.");
         string bucket = url.Authority.ToString();
         string key = url.Key.ToString();
-        if (bucket == _bucket) return (_client, key);
-        lock (_others)
-        {
-            if (_others.TryGetValue(bucket, out ObjectStoreClient? known)) return (known, key);
-        }
-        // Opened outside the lock: opening may ask the store where the bucket is (an S3 region lookup), which holds up
-        // no other bucket's reads. Two first reads of one bucket may both open it: the first kept is used.
-        ObjectStoreClient opened = _openBucket(bucket);
-        lock (_others)
-        {
-            if (!_others.TryGetValue(bucket, out ObjectStoreClient? other)) _others[bucket] = other = opened;
-            return (other, key);
-        }
+        return bucket == _bucket ? new((_client, key)) : Other(bucket, key);
+
+        async ValueTask<(ObjectStoreClient, string)> Other(string bucket, string key) =>
+            (await _others.GetAsync(bucket, async, cancellationToken).ConfigureAwait(false), key);
     }
 
     private static string DirectoryPrefix(string key) => key.Length == 0 ? "" : key + "/";
@@ -134,11 +133,11 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
     }
 
     /// <inheritdoc/>
-    public ValueTask<bool> TryReadAllAsync(string path, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken)
+    public async ValueTask<bool> TryReadAllAsync(string path, IBufferWriter<byte> into, bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(into);
-        var (client, key) = Resolve(path);
-        return client.GetAsync(key, into, async, cancellationToken);
+        var (client, key) = await ResolveAsync(path, async, cancellationToken).ConfigureAwait(false);
+        return await client.GetAsync(key, into, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -150,7 +149,7 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
         CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        var (client, key) = Resolve(path);
+        var (client, key) = await ResolveAsync(path, async, cancellationToken).ConfigureAwait(false);
         try
         {
             return await client.ReadRangeAsync(key, offset, destination, version, async, cancellationToken).ConfigureAwait(false) is { } read
@@ -170,7 +169,7 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
     public async ValueTask<FileTail?> ReadTailAsync(string path, int length, bool async, CancellationToken cancellationToken)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
-        var (client, key) = Resolve(path);
+        var (client, key) = await ResolveAsync(path, async, cancellationToken).ConfigureAwait(false);
         return await client.GetTailAsync(key, length, async, cancellationToken).ConfigureAwait(false) is { } tail
             ? new FileTail(tail.Tail, tail.Size, tail.Version)
             : null;
