@@ -38,10 +38,18 @@ internal sealed class IcebergTableFiles(IWritableFileSystem store, string root, 
         if (PathTables.SameLocation(locations.Root, root)) return store;
         lock (_lock)
         {
-            if (!_others.TryGetValue(locations.Root, out IWritableFileSystem? other))
-                _others[locations.Root] = other = TableStorage.Open(StoragePaths.Combine("", locations.Root), cloud).Store;
-            return other;
+            if (_others.TryGetValue(locations.Root, out IWritableFileSystem? known)) return known;
         }
+        // Opened outside the lock: opening may ask where the bucket is (an S3 region lookup), which holds up no other
+        // file's storage. Two first writes there may both open it: the first kept is used, the other disposed.
+        IWritableFileSystem opened = TableStorage.Open(StoragePaths.Combine("", locations.Root), cloud).Store;
+        IWritableFileSystem? other;
+        lock (_lock)
+        {
+            if (!_others.TryGetValue(locations.Root, out other)) _others[locations.Root] = other = opened;
+        }
+        if (!ReferenceEquals(other, opened)) (opened as IDisposable)?.Dispose();
+        return other;
     }
 
     /// <summary>

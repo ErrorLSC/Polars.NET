@@ -56,4 +56,26 @@ public sealed class RoutingFileStoreTests
     [InlineData("abfss://c@acct.dfs.core.windows.net/t/x", "abfss://c@acct.dfs.core.windows.net")]
     [InlineData("gs://b", "gs://b")]
     public void A_urls_bucket_is_its_scheme_and_authority(string path, string bucket) => Assert.Equal(bucket, RoutingFileStore.BucketOf(path));
+
+    [Fact]
+    public async Task A_bucket_being_made_holds_up_no_other_bucket()
+    {
+        using var fastMade = new ManualResetEventSlim();
+        bool slowSawFast = false;
+        var routing = new RoutingFileStore(bucket =>
+        {
+            // The slow bucket's store is made (an S3 region lookup, say) until the fast one is made beside it.
+            if (bucket == "s3://slow") slowSawFast = fastMade.Wait(TimeSpan.FromSeconds(10));
+            else fastMade.Set();
+            return (new MemoryFileStore(), null);
+        });
+        var slow = new Thread(() => routing.StatAsync("s3://slow/f.bin").AsTask().GetAwaiter().GetResult());
+        slow.Start();
+        while (slow.ThreadState == ThreadState.Unstarted) Thread.Yield();
+        Thread.Sleep(50); // the slow store is being made
+        Assert.Null(await routing.StatAsync("s3://fast/f.bin"));
+        slow.Join();
+        Assert.True(slowSawFast);
+        routing.Dispose();
+    }
 }

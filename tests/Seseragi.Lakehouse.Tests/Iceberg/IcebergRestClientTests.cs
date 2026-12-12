@@ -596,10 +596,12 @@ public class IcebergRestClientTests
     [Fact]
     public void A_refused_token_tells_the_oauth_error()
     {
-        var (client, _) = Make(Tokens(_ => (HttpStatusCode.Unauthorized, """{"error": "invalid_client", "error_description": "Bad secret"}""")),
+        var (client, server) = Make(Tokens(_ => (HttpStatusCode.Unauthorized, """{"error": "invalid_client", "error_description": "Bad secret"}""")),
             auth: OAuth(new Clock()));
 
         var e = Assert.Throws<CatalogAuthorizationException>(() => client.ListNamespaces());
+        // The token endpoint's 401 is no refusal of a catalog request: nothing is sent again for a fresh token.
+        Assert.Single(server.Requests, r => r.PathAndQuery == "/v1/oauth/tokens");
 
         Assert.Equal(
             "The catalog's OAuth2 token endpoint (http://rest.test/v1/oauth/tokens) gave no token for the client credentials: "

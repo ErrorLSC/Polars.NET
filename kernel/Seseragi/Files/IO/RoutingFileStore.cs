@@ -32,9 +32,23 @@ public sealed class RoutingFileStore(Func<string, (IWritableFileStore Store, IDi
         lock (_lock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_stores.TryGetValue(bucket, out var store)) _stores[bucket] = store = open(bucket);
-            return store.Store;
+            if (_stores.TryGetValue(bucket, out var known)) return known.Store;
         }
+        // Made outside the lock: making a store may ask where its bucket is (an S3 region lookup), which holds up no
+        // other bucket's files. Two first paths of one bucket may both make it: the first kept is used, the other's
+        // owner disposed.
+        (IWritableFileStore Store, IDisposable? Owner) made = open(bucket);
+        IWritableFileStore? kept = null;
+        lock (_lock)
+        {
+            if (!_disposed)
+            {
+                if (!_stores.TryGetValue(bucket, out var existing)) _stores[bucket] = existing = made;
+                kept = existing.Store;
+            }
+        }
+        if (!ReferenceEquals(kept, made.Store)) made.Owner?.Dispose();
+        return kept ?? throw new ObjectDisposedException(nameof(RoutingFileStore));
     }
 
     /// <inheritdoc/>
