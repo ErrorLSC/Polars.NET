@@ -446,24 +446,31 @@ internal sealed class GcsClient : ObjectStoreClient
         Span<JsonSlot> f = stackalloc JsonSlot[ObjectFieldCount];
         var reader = JsonTokenReader.Value(json);
         if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) throw new FormatException("The listing page is not a JSON object.");
-        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        // Every read must find a token: a page cut short (between items too) would lose objects.
+        while (Next(ref reader) != JsonTokenType.EndObject)
         {
             int field = JsonFields.IndexOfName(in reader, PageFields);
-            reader.Read();
+            Next(ref reader);
             if (field == 0 && reader.TokenType == JsonTokenType.StartArray)
             {
-                while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+                while (Next(ref reader) != JsonTokenType.EndArray)
                 {
                     if (reader.TokenType != JsonTokenType.StartObject) throw new FormatException("A listed item is not a JSON object.");
                     f.Clear();
                     JsonFields.Collect(ref reader, ObjectFields, f);
+                    if (reader.TokenType != JsonTokenType.EndObject) throw CutShort();
                     objects.Add(Object(json, f));
                 }
             }
             else if (field == 1 && reader.TokenType == JsonTokenType.String) next = reader.GetString();
             else reader.Skip();
         }
+        if (json[reader.BytesConsumed..].IndexOfAnyExcept(" \t\r\n"u8) >= 0) throw new FormatException("The listing page is followed by more than whitespace.");
         return (objects, string.IsNullOrEmpty(next) ? null : next);
+
+        static JsonTokenType Next(ref JsonTokenReader reader) => reader.Read() ? reader.TokenType : throw CutShort();
+
+        static FormatException CutShort() => new("The listing page ends before its JSON does: it was cut short.");
     }
 
     // An object resource of a JSON answer.

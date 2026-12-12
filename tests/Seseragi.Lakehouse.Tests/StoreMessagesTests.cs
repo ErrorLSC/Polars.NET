@@ -69,6 +69,11 @@ public class StoreMessagesTests
     [InlineData("azure", "<EnumerationResults><Blobs><Blob><Properties><Content-Length>1</Content-Length></Properties></Blob></Blobs></EnumerationResults>")]
     [InlineData("gcs", """{"items": [{"size": "1"}]}""")]
     [InlineData("gcs", "[")]
+    // Cut short: after an item, inside the array, after the array.
+    [InlineData("gcs", """{"items": [{"name": "t/a", "size": "1"}""")]
+    [InlineData("gcs", """{"items": [{"name": "t/a", "size": "1"}, {"name": """)]
+    [InlineData("gcs", """{"items": [{"name": "t/a", "size": "1"}]""")]
+    [InlineData("gcs", """{"items": [{"name": "t/a", "size": "1"}]} trailing""")]
     public void A_listing_answer_that_cannot_be_read_is_a_storage_error(string store, string answer)
     {
         using var server = new FakeHttpServer(_ => (200, answer));
