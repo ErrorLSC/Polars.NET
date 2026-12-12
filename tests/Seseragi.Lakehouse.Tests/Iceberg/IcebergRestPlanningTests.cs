@@ -120,6 +120,38 @@ public class IcebergRestPlanningTests
             PlannedTasks.Value(bytes, JsonFields.Root(bytes), new IcebergPrimitive(PrimitiveKind.Decimal, Precision: 5, Scale: 2), "partition")).Message);
     }
 
+    private static object PlannedValue(string json, IcebergPrimitive type)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(json);
+        return PlannedTasks.Value(bytes, JsonFields.Root(bytes), type, "partition")!;
+    }
+
+    [Fact]
+    public void PlannedTemporals_AreReadAsJavasSingleValueParserReadsThem()
+    {
+        Assert.Equal(17486, PlannedValue("\"2017-11-16\"", IcebergPrimitive.Date));
+        Assert.Equal(81068123456L, PlannedValue("\"22:31:08.123456\"", IcebergPrimitive.Time));
+        Assert.Equal(1510871468000001L, PlannedValue("\"2017-11-16T22:31:08.000001\"", IcebergPrimitive.Timestamp)); // the wall clock as UTC, whatever the machine's zone
+        Assert.Equal(1510871468000001L - 3_600_000_000, PlannedValue("\"2017-11-16T22:31:08.000001+01:00\"", IcebergPrimitive.TimestampTz));
+        Assert.Equal(1510871468000001L, PlannedValue("\"2017-11-16T22:31:08.000001Z\"", IcebergPrimitive.TimestampTz));
+        Assert.Equal(1510871468000001234L, PlannedValue("\"2017-11-16T22:31:08.000001234\"", IcebergPrimitive.TimestampNs));
+        Assert.Equal(1510871468000001234L, PlannedValue("\"2017-11-16T22:31:08.000001234+00:00\"", IcebergPrimitive.TimestampTzNs));
+    }
+
+    [Theory]
+    [InlineData("\"2017-11-16T22:31:08\"", "timestamptz")]          // a timestamptz takes an offset (never the machine's zone)
+    [InlineData("\"2017-11-16T22:31:08+01:00\"", "timestamp")]      // a timestamp takes none
+    [InlineData("\"2017-11-16 22:31:08\"", "timestamp")]
+    [InlineData("\"2017-11-16\"", "timestamp")]
+    [InlineData("\"16.11.2017\"", "date")]
+    [InlineData("\"Nov 16, 2017\"", "date")]
+    [InlineData("\"10:31 PM\"", "time")]
+    public void PlannedTemporals_NotOfTheirTypesForm_AreRefused(string json, string type)
+    {
+        IcebergPrimitive t = type switch { "timestamptz" => IcebergPrimitive.TimestampTz, "timestamp" => IcebergPrimitive.Timestamp, "date" => IcebergPrimitive.Date, _ => IcebergPrimitive.Time };
+        Assert.Contains($"not a value of {type}", Assert.Throws<IcebergException>(() => PlannedValue(json, t)).Message);
+    }
+
     [Fact]
     public void A_completed_plan_brings_its_tasks_and_those_of_its_plan_tasks_each_fetch_naming_the_next()
     {
