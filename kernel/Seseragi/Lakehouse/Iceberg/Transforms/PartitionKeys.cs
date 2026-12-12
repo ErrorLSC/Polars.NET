@@ -69,7 +69,9 @@ internal sealed class PartitionKeys
         {
             int[] path = PathOf(schema.Struct, f.SourceIds[0])
                          ?? throw new IcebergException($"The source of partition field '{f.Name}' is not a column of the table (nor a field of one of its structs).");
-            var source = (IcebergPrimitive)schema.FindField(f.SourceIds[0])!.Type;
+            var source = schema.FindField(f.SourceIds[0])!.Type as IcebergPrimitive
+                         ?? throw new IcebergException($"The source of partition field '{f.Name}' ({f.Transform.Text}) is a {Kind(schema.FindField(f.SourceIds[0])!.Type)}: "
+                                                       + "a partition source is a primitive column.");
             IcebergPrimitive result = Writing.ManifestWriter.ResultType(f, schema);
             Held held = f.Transform.Kind == TransformKind.Void ? Held.Null : result.Kind switch
             {
@@ -207,7 +209,7 @@ internal sealed class PartitionKeys
                     Truncate(builder, key, source, i, t.Parameter);
                     break;
                 default:
-                    ((NativeFixedWidthBuilder<int>)builder).Append(Temporal(t.Kind, key.Source, source, i));
+                    ((NativeFixedWidthBuilder<int>)builder).Append(Temporal(t.Kind, key.Source, source, i, key.Field.Name));
                     break;
             }
         }
@@ -240,8 +242,8 @@ internal sealed class PartitionKeys
     {
         switch (key.Held)
         {
-            case Held.Int: ((NativeFixedWidthBuilder<int>)b).Append((int)Integer(source, i)); break;
-            case Held.Long: ((NativeFixedWidthBuilder<long>)b).Append(Integer(source, i)); break;
+            case Held.Int: ((NativeFixedWidthBuilder<int>)b).Append((int)Integer(source, i, key.Field.Name)); break;
+            case Held.Long: ((NativeFixedWidthBuilder<long>)b).Append(Integer(source, i, key.Field.Name)); break;
             case Held.FloatBits:
             {
                 float f = ((FloatArray)source).GetValue(i)!.Value;
@@ -266,13 +268,13 @@ internal sealed class PartitionKeys
         {
             case PrimitiveKind.Int:
             {
-                int v = (int)Integer(source, i);
+                int v = (int)Integer(source, i, key.Field.Name);
                 ((NativeFixedWidthBuilder<int>)b).Append(v - (((v % width) + width) % width));
                 break;
             }
             case PrimitiveKind.Long:
             {
-                long v = Integer(source, i);
+                long v = Integer(source, i, key.Field.Name);
                 ((NativeFixedWidthBuilder<long>)b).Append(v - (((v % width) + width) % width));
                 break;
             }
@@ -301,14 +303,15 @@ internal sealed class PartitionKeys
                 break;
             }
             default:
-                throw new IcebergException($"The partition field '{key.Field.Name}' truncates a column of type {key.Source}.");
+                throw new IcebergException($"The partition field '{key.Field.Name}' ({key.Field.Transform.Text}) cannot truncate its source column of type "
+                                           + $"{key.Source}: truncate takes int, long, decimal, string and binary columns.");
         }
     }
 
     /// <summary>The year, month, day or hour of a date or timestamp (microseconds or nanoseconds) since the epoch, floored.</summary>
-    private static int Temporal(TransformKind kind, IcebergPrimitive type, IArrowArray source, int i)
+    private static int Temporal(TransformKind kind, IcebergPrimitive type, IArrowArray source, int i, string field)
     {
-        long value = Integer(source, i);
+        long value = Integer(source, i, field);
         long perHour = type.Kind is PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs ? NanosPerHour : MicrosPerHour;
         long days = type.Kind == PrimitiveKind.Date ? value : Floor(value, perHour * 24);
         if (kind == TransformKind.Hour) return checked((int)Floor(value, perHour));
@@ -319,8 +322,8 @@ internal sealed class PartitionKeys
         static long Floor(long value, long unit) => Math.DivRem(value, unit, out long r) - (r < 0 ? 1 : 0);
     }
 
-    /// <summary>An integer, date (days), time (microseconds) or timestamp (in its column's unit: the table's) value of the rows.</summary>
-    internal static long Integer(IArrowArray a, int i) => a switch
+    /// <summary>An integer, date (days), time (microseconds) or timestamp (in its column's unit: the table's) value of the source of partition field <paramref name="field"/> (null: a column bucketed elsewhere).</summary>
+    internal static long Integer(IArrowArray a, int i, string? field = null) => a switch
     {
         Int32Array x => x.GetValue(i)!.Value,
         Int64Array x => x.GetValue(i)!.Value,
@@ -329,7 +332,8 @@ internal sealed class PartitionKeys
         Time64Array x => ((Time64Type)x.Data.DataType).Unit == TimeUnit.Nanosecond ? x.Values[i] / 1000 : x.Values[i], // in microseconds
         Int16Array x => x.GetValue(i)!.Value,
         Int8Array x => x.GetValue(i)!.Value,
-        _ => throw new IcebergException($"A partition source column came as {a.Data.DataType.Name}, not as integers."),
+        _ => throw new IcebergException($"The source column{(field is null ? "" : $" of partition field '{field}'")} came as {a.Data.DataType.Name}, not "
+                                        + "as the integers, dates, times or timestamps its transform takes."),
     };
 
     internal static Int128 Unscaled(Decimal128Array a, int i) =>
@@ -450,4 +454,6 @@ internal sealed class PartitionKeys
         }
         return text.ToString();
     }
+
+    private static string Kind(IcebergType type) => type switch { IcebergStruct => "struct", IcebergList => "list", IcebergMap => "map", _ => type.ToString() };
 }

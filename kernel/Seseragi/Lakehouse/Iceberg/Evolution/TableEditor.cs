@@ -189,9 +189,16 @@ internal static partial class TableEditor
                 throw Error($"The column '{path}' cannot change from {from} to {type}: Iceberg widens int to long, float to double, and a "
                             + "decimal's precision (its scale kept); other changes need a new column.");
             // A float's default widened to double keeps its value (Java's library converts the literal).
-            SetField(steps, from.Kind == PrimitiveKind.Float && type.Kind == PrimitiveKind.Double
-                ? field with { Type = type, InitialDefault = DefaultValues.FloatToDouble(field.InitialDefault, path), WriteDefault = DefaultValues.FloatToDouble(field.WriteDefault, path) }
-                : field with { Type = type });
+            try
+            {
+                SetField(steps, from.Kind == PrimitiveKind.Float && type.Kind == PrimitiveKind.Double
+                    ? field with { Type = type, InitialDefault = DefaultValues.FloatToDouble(field.InitialDefault, path), WriteDefault = DefaultValues.FloatToDouble(field.WriteDefault, path) }
+                    : field with { Type = type });
+            }
+            catch (ArgumentException e) // a default in the metadata that is not a float (another writer's)
+            {
+                throw Error(e.Message);
+            }
         }
 
         /// <summary>Refuses a change of a field inside a map's key, as Java refuses it ("Cannot alter map keys"): rows' keys would change.</summary>

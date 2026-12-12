@@ -179,7 +179,8 @@ internal static class ManifestReader
                 IArrowArray? snapshot = Index(schema.FieldsList, 1) is int si ? batch.Column(si) : null;
                 IArrowArray? seq = Index(schema.FieldsList, 3) is int qi ? batch.Column(qi) : null;
                 IArrowArray? fileSeq = Index(schema.FieldsList, 4) is int fi ? batch.Column(fi) : null;
-                var dataFile = (StructArray)batch.Column(Index(schema.FieldsList, 2) ?? throw Missing(path, 2));
+                var dataFile = batch.Column(Index(schema.FieldsList, 2) ?? throw Missing(path, 2)) as StructArray
+                               ?? throw new IcebergException($"The manifest '{path}' is not valid: its data_file (field 2) is not a record.");
                 var dataType = (StructType)dataFile.Data.DataType;
                 IReadOnlyList<IArrowArray> children = dataFile.Fields; // aligned with the parent's rows
                 IArrowArray? Child(int id) => Index(dataType.Fields, id) is int i ? children[i] : null;
@@ -243,7 +244,7 @@ internal static class ManifestReader
     public static async ValueTask<int?> HeaderSpecIdAsync(IFileSystem fileSystem, string path, bool async, CancellationToken cancellationToken)
     {
         using FileBytes bytes = await FileAsync(fileSystem, path, "manifest", async, cancellationToken).ConfigureAwait(false);
-        using var reader = AvroReader.Open(bytes.Memory);
+        using AvroReader reader = Open(bytes, path, "manifest");
         return reader.Metadata.TryGetValue("partition-spec-id", out byte[]? id)
             && int.TryParse(System.Text.Encoding.UTF8.GetString(id), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int specId)
             ? specId : null;
@@ -254,23 +255,53 @@ internal static class ManifestReader
         await fileSystem.ReadFileAsync(path, async, cancellationToken).ConfigureAwait(false)
         ?? throw new IcebergException($"The {what} '{path}' does not exist.");
 
-    /// <summary>The batches of a manifest (list) read whole; disposes <paramref name="bytes"/> once read.</summary>
+    /// <summary>The Avro reader of a manifest (list); a file that is not valid Avro is an <see cref="IcebergException"/>.</summary>
+    private static AvroReader Open(FileBytes bytes, string path, string what)
+    {
+        try
+        {
+            return AvroReader.Open(bytes.Memory);
+        }
+        catch (Exception e) when (e is FormatException or InvalidDataException or NotSupportedException)
+        {
+            throw NotAvro(path, what, e);
+        }
+    }
+
+    private static IcebergException NotAvro(string path, string what, Exception e) => new($"The {what} '{path}' is not valid Avro: {e.Message}", e);
+
+    /// <summary>
+    /// The batches of a manifest (list) read whole; disposes <paramref name="bytes"/> once read. A block that is not
+    /// valid Avro is an <see cref="IcebergException"/> too.
+    /// </summary>
     private static IEnumerable<RecordBatch> Batches(FileBytes bytes, string path, string what)
     {
         AvroReader reader;
         try
         {
-            reader = AvroReader.Open(bytes.Memory);
+            reader = Open(bytes, path, what);
         }
-        catch (Exception e) when (e is FormatException or InvalidDataException)
+        catch
         {
             bytes.Dispose();
-            throw new IcebergException($"The {what} '{path}' is not valid Avro: {e.Message}", e);
+            throw;
         }
         using (bytes)
         using (reader)
+        using (IEnumerator<RecordBatch> batches = reader.ReadBatches().GetEnumerator())
         {
-            foreach (RecordBatch batch in reader.ReadBatches()) yield return batch;
+            while (true)
+            {
+                try
+                {
+                    if (!batches.MoveNext()) yield break;
+                }
+                catch (Exception e) when (e is FormatException or InvalidDataException or NotSupportedException)
+                {
+                    throw NotAvro(path, what, e);
+                }
+                yield return batches.Current;
+            }
         }
     }
 
@@ -350,8 +381,8 @@ internal static class ManifestReader
 
     private static FieldSummary[]? Summaries(IArrowArray? array, int row)
     {
-        if (array is not ListArray list || list.IsNull(row)) return null;
-        var items = (StructArray)list.Values;
+        // Summaries are a hint: a list of other items tells nothing.
+        if (array is not ListArray { Values: StructArray items } list || list.IsNull(row)) return null;
         var type = (StructType)items.Data.DataType;
         IReadOnlyList<IArrowArray> fields = items.Fields;
         IArrowArray? F(int id) => Index(type.Fields, id) is int i ? fields[i] : null;

@@ -29,7 +29,7 @@ internal static class RewriteManifests
     /// <param name="async">Whether to run asynchronously.</param>
     /// <param name="cancellationToken">Cancels the rewrite until its commit is sent (the manifests written are then deleted).</param>
     /// <returns>The snapshot committed; null when there was nothing to rewrite.</returns>
-    /// <exception cref="IcebergException">The table is not of format version 2, or other writers committed first every time.</exception>
+    /// <exception cref="IcebergException">The table is of format version 1, or other writers committed first every time.</exception>
     public static async ValueTask<Snapshot?> RunAsync(ICommitTarget target, IWritableFileSystem files, bool async, CancellationToken cancellationToken)
     {
         RetryPolicy retry = RetryPolicy.Of(target.Metadata.Properties);
@@ -42,7 +42,10 @@ internal static class RewriteManifests
                 // The plan, on the table as it is now: the manifests replaced and those written in their place.
                 TableMetadata m = target.Metadata;
                 if (m.FormatVersion is not (2 or 3))
-                    throw new IcebergException($"The table {target.Name} is of format version {m.FormatVersion}; rewriting manifests writes version 2 and 3 tables only.");
+                    throw new IcebergException($"The table {target.Name} is of format version {m.FormatVersion}; rewriting manifests writes version 2 and 3 "
+                                               + "tables only (Java's rewrites version 1 too). Upgrade it in place first (set its property format-version to "
+                                               + "2 or 3, as Spark's ALTER TABLE ... SET TBLPROPERTIES ('format-version'='2') does: it rewrites no data, and "
+                                               + "cannot be undone).");
                 if (m.CurrentSnapshot is not { ManifestList: { } listPath }) return null;
                 TableLocations locations = TableLocations.Of(m);
                 IReadOnlyList<ManifestFile> current = await ManifestReader.ReadListAsync(files, locations.Relative(listPath), async, cancellationToken).ConfigureAwait(false);

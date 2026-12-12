@@ -183,6 +183,15 @@ public sealed class IcebergEvolutionTests
     }
 
     [Fact]
+    public void A_float_default_that_is_no_float_refuses_the_widening_by_name()
+    {
+        // Another writer's metadata: the float column's initial default is no float.
+        IcebergStruct columns = new([.. Columns.Fields, new(13, "f", false, IcebergPrimitive.Float, InitialDefault: "\"abc\"")]);
+        TableMetadata m = Table([new IcebergSchema(0, columns, [])]) with { LastColumnId = 13 };
+        Assert.Contains("The default of the float column 'f' (\"abc\") is not a float.", Refused(m, new TableEdit.ChangeColumnType("f", IcebergPrimitive.Double)));
+    }
+
+    [Fact]
     public void Nothing_inside_a_map_key_changes()
     {
         // k map<struct<a int (14), b int (15)>, int> (13; key 16, value 17), as Java refuses ("Cannot alter map keys").

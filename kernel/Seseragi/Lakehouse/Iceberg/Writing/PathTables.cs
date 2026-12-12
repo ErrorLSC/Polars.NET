@@ -77,7 +77,7 @@ internal static class PathTables
     /// <param name="fileSystem">The table's storage.</param>
     /// <param name="location">Where the table was opened (its location in the metadata must be this one).</param>
     /// <returns>Null when there is no table; the caller disposes the table.</returns>
-    /// <exception cref="IcebergException">The table is not of format version 2, its current metadata file is not a
+    /// <exception cref="IcebergException">The table is not of format version 2 or 3, its current metadata file is not a
     /// path table's (<c>vN.metadata.json</c>), or its metadata names another location.</exception>
     public static PathTable? Load(IFileSystem fileSystem, string location) =>
         DualMode.Sync(LoadAsync(fileSystem, location, async: false, default));

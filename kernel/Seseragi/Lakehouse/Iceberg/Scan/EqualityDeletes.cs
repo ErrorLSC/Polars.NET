@@ -167,7 +167,6 @@ internal sealed class EqualityDeletes(TableScan scan, IFileStore? store, Func<st
         _byFiles.Clear();
     }
 
-    /// <summary>A data file's rows left out by key: those whose keys any of its delete key sets holds.</summary>
     /// <summary>An array, kept in <paramref name="made"/> when <paramref name="owned"/> (to be disposed).</summary>
     private static IArrowArray Made(IArrowArray array, bool owned, List<IArrowArray> made)
     {
@@ -175,6 +174,7 @@ internal sealed class EqualityDeletes(TableScan scan, IFileStore? store, Func<st
         return array;
     }
 
+    /// <summary>A data file's rows left out by key: those whose keys any of its delete key sets holds.</summary>
     private sealed class EqualityExclusion(string[][] keys, (int[] Columns, int[] Roots, string[][] Paths, KeyGroups Keys)[] sets) : RowExclusion(keys)
     {
         private readonly object _lock = new(); // KeyGroups probes are not thread-safe; files are read side by side

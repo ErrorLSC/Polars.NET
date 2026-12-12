@@ -43,6 +43,8 @@ internal static class SnapshotSummary
         {
             if (deletes.Any(PositionFile))
                 summary["added-position-delete-files"] = Text(deletes.Count(PositionFile));
+            if (deletes.Any(static f => f.Content == FileContent.EqualityDeletes))
+                summary["added-equality-delete-files"] = Text(deletes.Count(static f => f.Content == FileContent.EqualityDeletes));
             summary["added-delete-files"] = Text(deletes.Count);
             if (deletes.Any(DeletionVectorFiles.IsVector)) summary["added-dvs"] = Text(deletes.Count(DeletionVectorFiles.IsVector));
         }
@@ -59,6 +61,7 @@ internal static class SnapshotSummary
         if (removed.Count + removedDeletes.Count > 0) summary["removed-files-size"] = Text(removedBytes);
         if (positions > 0) summary["added-position-deletes"] = Text(positions);
         if (removedPositions > 0) summary["removed-position-deletes"] = Text(removedPositions);
+        if (equalities > 0) summary["added-equality-deletes"] = Text(equalities);
         if (removedEqualities > 0) summary["removed-equality-deletes"] = Text(removedEqualities);
         summary["changed-partition-count"] = Text(files.Concat(removed).Concat(deletes).Concat(removedDeletes)
             .Select(static f => $"{f.SpecId}\u0002{string.Join("\u0001", f.Partition.Select(Key))}").Distinct().Count());

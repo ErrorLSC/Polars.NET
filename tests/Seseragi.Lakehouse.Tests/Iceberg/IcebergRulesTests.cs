@@ -204,6 +204,41 @@ public sealed class IcebergRulesTests
     }
 
     [Fact]
+    public void A_manifest_that_is_not_valid_Avro_is_an_Iceberg_error_wherever_it_breaks()
+    {
+        using var dir = new TempDirectory("iceberg-broken-");
+        var fs = new LocalFileSystem(dir.Path);
+        ManifestWriter.WriteManifest(fs, "m.avro", TwoSpecs, TwoSpecs.Spec(1),
+            [.. Enumerable.Range(0, 50).Select(i => new ManifestEntry(EntryStatus.Added, 1, null, null, Content($"f{i}", FileContent.Data, 1, [i], 5)))]);
+        byte[] whole = File.ReadAllBytes(Path.Combine(dir.Path, "m.avro"));
+        File.WriteAllBytes(Path.Combine(dir.Path, "cut.avro"), whole[..^40]); // its header whole, its block cut
+        File.WriteAllBytes(Path.Combine(dir.Path, "junk.avro"), "not avro at all"u8.ToArray());
+
+        Assert.Equal(50, ManifestReader.ReadEntries(fs, ManifestReader.Inline("m.avro", 1)).Count);
+        Assert.StartsWith("The manifest 'cut.avro' is not valid Avro: ", Assert.Throws<IcebergException>(() => ManifestReader.ReadEntries(fs, ManifestReader.Inline("cut.avro", 1))).Message);
+        Assert.StartsWith("The manifest 'junk.avro' is not valid Avro: ", Assert.Throws<IcebergException>(() => ManifestReader.ReadEntries(fs, ManifestReader.Inline("junk.avro", 1))).Message);
+        Assert.StartsWith("The manifest 'junk.avro' is not valid Avro: ", Assert.Throws<IcebergException>(() => ManifestReader.HeaderSpecId(fs, "junk.avro")).Message);
+    }
+
+    [Fact]
+    public void A_partition_source_that_is_a_struct_is_refused_by_name()
+    {
+        var schema = new IcebergSchema(0, new IcebergStruct([new(1, "s", false, new IcebergStruct([new(2, "x", false, IcebergPrimitive.Int)]))]), []);
+        var spec = new PartitionSpec(0, [new PartitionField([1], 1000, "s", MetadataParser.ParseTransform("identity"))]);
+        Assert.Equal("The source of partition field 's' (identity) is a struct: a partition source is a primitive column.",
+            Assert.Throws<IcebergException>(() => new PartitionKeys(spec, schema)).Message);
+    }
+
+    [Fact]
+    public void Equality_delete_files_added_are_counted_in_the_summary_as_Java_counts_them()
+    {
+        ContentFile deletes = Content("e", FileContent.EqualityDeletes, 1, [1], 6) with { RecordCount = 7 };
+        Dictionary<string, string> summary = SnapshotSummary.Of(null, new SnapshotChange { AddedDeletes = [deletes] }, [], [], 1, 0, 0);
+        Assert.Equal(("1", "7", "1"), (summary["added-equality-delete-files"], summary["added-equality-deletes"], summary["added-delete-files"]));
+        Assert.False(summary.ContainsKey("added-position-delete-files"));
+    }
+
+    [Fact]
     public void Partition_tuples_whose_texts_join_alike_are_other_keys()
     {
         Assert.NotEqual(PartitionKeys.TupleKey(["a\u0001Stringb"]), PartitionKeys.TupleKey(["a", "b"]));
