@@ -1,6 +1,6 @@
 [package]
 name = "native_shim"
-version = "1.3.0"
+version = "1.2.0"
 edition = "2024"
 license = "MIT"
 
@@ -45,13 +45,13 @@ ethnum = "1.5"
 crate-type = ["cdylib"]
 
 # Debug
-[profile.dev]       
-strip = true 
-opt-level = 0        
-panic = "unwind"      
+[profile.dev]
+strip = true
+opt-level = 0
+panic = "unwind"
 lto = false
-codegen-units = 16 
-debug-assertions = false 
+codegen-units = 16
+debug-assertions = false
 overflow-checks = false
 
 # Release:
@@ -60,7 +60,7 @@ strip = true        #  Strip symbols
 opt-level = 3       # Max :3
 lto = "fat"          # Link time optimize
 codegen-units = 1   # set 1 for better binary layout
-panic = "unwind"     
+panic = "unwind"
 
 # Local Release builds (dotnet -c Release): thin LTO, parallel codegen, incremental — a few minutes instead of ~10. Released
 # binaries come from CI's `cargo build --release` (fat LTO); performance measurements use it too (-p:RustProfile=release).
