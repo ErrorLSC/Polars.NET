@@ -331,18 +331,19 @@ internal static class DeltaKernelMerge
         })];
         if (usable.Length == 0 || PolarsWrapper.DataFrameHeight(sourceRows) == 0) return null;
 
-        using JsonDocument row = MergeJoin.KeyBounds(sourceRows, usable, k => DeltaKernelScan.EngineType(snapshot.Schema.Field(k)!.Type));
+        using EngineRow row = MergeJoin.KeyBounds(sourceRows, usable, k => DeltaKernelScan.EngineType(snapshot.Schema.Field(k)!.Type));
         List<Predicate> parts = [];
-        foreach (string key in usable)
+        for (int k = 0; k < usable.Length; k++)
         {
-            JsonElement lo = row.RootElement.GetProperty("lo:" + key), hi = row.RootElement.GetProperty("hi:" + key);
-            if (lo.ValueKind == JsonValueKind.Null || hi.ValueKind == JsonValueKind.Null) continue; // only null keys here: they match nothing
+            string key = usable[k];
+            int lo = 2 * k, hi = lo + 1;
+            if (row.IsNull(lo) || row.IsNull(hi)) continue; // only null keys here: they match nothing
             var type = (PrimitiveType)snapshot.Schema.Field(key)!.Type;
-            object Value(JsonElement v) => type.Name switch
+            object Value(int v) => type.Name switch
             {
-                PrimitiveType.String => v.GetString()!,
-                PrimitiveType.Date => DateOnly.ParseExact(v.GetString()!, "yyyy-MM-dd", CultureInfo.InvariantCulture),
-                _ => v.GetInt64(),
+                PrimitiveType.String => row.String(v)!,
+                PrimitiveType.Date => DateOnly.ParseExact(row.String(v)!, "yyyy-MM-dd", CultureInfo.InvariantCulture),
+                _ => row.Int64(v),
             };
             var column = new ColumnPath(key);
             parts.Add(Predicate.Ge(column, Value(lo)));

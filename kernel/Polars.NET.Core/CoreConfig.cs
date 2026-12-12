@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Wrappers;
 using Kaminari.Sazanami.Concurrency;
@@ -223,109 +224,101 @@ internal static class CoreConfig
     /// <exception cref="ArgumentException">Thrown when the config string is invalid or corrupted.</exception>
     public static void Load(string cfg, ConfigExtension? extension = null)
     {
-        JsonDocument doc;
+        (string Name, string? Value)[] environment, direct;
         try
         {
-            doc = JsonDocument.Parse(cfg);
+            (environment, direct) = JsonFields.ReadText(cfg, static json =>
+            {
+                Span<JsonSlot> f = stackalloc JsonSlot[2];
+                JsonFields.Object(json, ConfigSections, f, "The config");
+                return (Settings(json, f[0]), Settings(json, f[1]));
+            });
         }
-        catch (JsonException ex)
+        catch (Exception ex) when (ex is JsonSyntaxException or FormatException)
         {
             throw new ArgumentException("Invalid Config string (did you mean to use `LoadFromFile`?)", ex);
         }
 
-        using (doc)
+        foreach (var (key, value) in environment) PolarsWrapper.SetEnvVar(key, value);
+
+        SyncPrefetchFromEnvironment();
+        extension?.AfterEnvironmentRestored();
+
+        foreach (var (name, strValue) in direct)
         {
-            var root = doc.RootElement;
-
-            if (root.TryGetProperty("environment", out var envProp) && envProp.ValueKind == JsonValueKind.Object)
+            string key = name.ToLowerInvariant();
+            bool isNull = strValue is null;
+            switch (key)
             {
-                foreach (var prop in envProp.EnumerateObject())
-                {
-                    string key = prop.Name;
+                case "prefetch_buffer_size":
+                    DefaultPrefetchBufferSize = isNull ? 2 : (int.TryParse(strValue, out int pbSize) ? pbSize : 2);
+                    break;
 
-                    if (prop.Value.ValueKind == JsonValueKind.Null)
+                case "decimal_separator":
+
+                    if (isNull) DecimalSeparator = null;
+                    else if (!string.IsNullOrEmpty(strValue)) DecimalSeparator = strValue[0];
+                    break;
+
+                case "trim_decimal_zeros":
+                    if (isNull || string.IsNullOrEmpty(strValue))
                     {
-                        PolarsWrapper.SetEnvVar(key, null);
+                        TrimDecimalZeros = null;
                     }
                     else
                     {
-                        string? val = prop.Value.GetString();
-                        PolarsWrapper.SetEnvVar(key, val);
+                        string cleanVal = strValue.Trim().ToLowerInvariant();
+
+                        if (cleanVal is "1" or "true")
+                        {
+                            TrimDecimalZeros = true;
+                        }
+                        else if (cleanVal is "0" or "false")
+                        {
+                            TrimDecimalZeros = false;
+                        }
+                        else
+                        {
+                            TrimDecimalZeros = null;
+                        }
                     }
-                }
-            }
+                    break;
 
-            SyncPrefetchFromEnvironment();
-            extension?.AfterEnvironmentRestored();
+                case "thousands_separator":
+                    if (isNull) ThousandsSeparator = null;
+                    else if (!string.IsNullOrEmpty(strValue)) ThousandsSeparator = strValue[0];
+                    break;
 
-            if (root.TryGetProperty("direct", out var directProp) && directProp.ValueKind == JsonValueKind.Object)
-            {
-                foreach (var prop in directProp.EnumerateObject())
-                {
-                    string key = prop.Name.ToLowerInvariant();
-                    bool isNull = prop.Value.ValueKind == JsonValueKind.Null;
-                    string? strValue = isNull ? null : prop.Value.GetString();
+                case "float_precision":
+                    if (isNull) FloatPrecision = null;
+                    else if (int.TryParse(strValue, out int precision)) FloatPrecision = precision;
+                    break;
 
-                    switch (key)
-                    {
-                        case "prefetch_buffer_size":
-                            DefaultPrefetchBufferSize = isNull ? 2 : (int.TryParse(strValue, out int pbSize) ? pbSize : 2);
-                            break;
+                case "float_format":
+                    if (isNull) FloatFormat = null;
+                    else if (Enum.TryParse<PlFloatFormat>(strValue, out var fFormat)) FloatFormat = fFormat;
+                    break;
 
-                        case "decimal_separator":
-
-                            if (isNull) DecimalSeparator = null;
-                            else if (!string.IsNullOrEmpty(strValue)) DecimalSeparator = strValue[0];
-                            break;
-
-                        case "trim_decimal_zeros":
-                            if (isNull || string.IsNullOrEmpty(strValue))
-                            {
-                                TrimDecimalZeros = null;
-                            }
-                            else
-                            {
-                                string cleanVal = strValue.Trim().ToLowerInvariant();
-
-                                if (cleanVal is "1" or "true")
-                                {
-                                    TrimDecimalZeros = true;
-                                }
-                                else if (cleanVal is "0" or "false")
-                                {
-                                    TrimDecimalZeros = false;
-                                }
-                                else
-                                {
-                                    TrimDecimalZeros = null;
-                                }
-                            }
-                            break;
-
-                        case "thousands_separator":
-                            if (isNull) ThousandsSeparator = null;
-                            else if (!string.IsNullOrEmpty(strValue)) ThousandsSeparator = strValue[0];
-                            break;
-
-                        case "float_precision":
-                            if (isNull) FloatPrecision = null;
-                            else if (int.TryParse(strValue, out int precision)) FloatPrecision = precision;
-                            break;
-
-                        case "float_format":
-                            if (isNull) FloatFormat = null;
-                            else if (Enum.TryParse<PlFloatFormat>(strValue, out var fFormat)) FloatFormat = fFormat;
-                            break;
-
-                        default:
-                            extension?.ApplyDirect(key, strValue);
-                            break;
-                    }
-                }
+                default:
+                    extension?.ApplyDirect(key, strValue);
+                    break;
             }
         }
 
         PolarsWrapper.ReloadEnvVarAll();
+    }
+
+    private static readonly byte[][] ConfigSections = JsonFields.Names("environment", "direct");
+
+    /// <summary>A section's settings in order: each name and its string value (null for JSON null); none when the section is no object.</summary>
+    /// <exception cref="FormatException">A value is neither a string nor null.</exception>
+    private static (string Name, string? Value)[] Settings(ReadOnlySpan<byte> json, JsonSlot section)
+    {
+        if (section.Type != JsonTokenType.StartObject) return [];
+        (string Name, JsonSlot Value)[] members = JsonFields.Members(json, section, "A config section");
+        var settings = new (string, string?)[members.Length];
+        for (int i = 0; i < members.Length; i++) settings[i] = (members[i].Name, JsonFields.String(json, members[i].Value, $"The setting '{members[i].Name}'"));
+        return settings;
     }
     /// <summary>
     /// Loads a configuration state from a JSON file, updates states, and triggers a backend reload.

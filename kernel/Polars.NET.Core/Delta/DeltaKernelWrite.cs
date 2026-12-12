@@ -505,8 +505,8 @@ internal static class DeltaKernelWrite
         if (checks.Count == 0 || PolarsWrapper.DataFrameHeight(df) == 0) return;
 
         ExprHandle[] exprs = [.. checks.Select((c, i) => PolarsWrapper.Alias(PolarsWrapper.Any(c.Violation(), ignoreNulls: true), $"c{i}"))];
-        using JsonDocument row = EngineExprs.OneRow(df, exprs);
-        string[] violated = [.. checks.Where((_, i) => row.RootElement.GetProperty($"c{i}").ValueKind == JsonValueKind.True).Select(c => c.Path)];
+        using EngineRow row = EngineExprs.OneRow(df, exprs);
+        string[] violated = [.. checks.Where((_, i) => row.IsTrue(i)).Select(c => c.Path)];
         if (violated.Length > 0)
             throw new DeltaNotNullViolationException(violated);
 
@@ -1003,17 +1003,17 @@ internal static class DeltaKernelWrite
             .. partitions.Select(p => PolarsWrapper.Alias(PolarsWrapper.First(Comparable(ColumnOf(p), schema.Field(p)!.Type), ignoreNulls: false), p)),
             .. floating.Select(p => PolarsWrapper.Alias(PolarsWrapper.First(NonFinite(ColumnOf(p)), ignoreNulls: false), NonFiniteKey(p))),
         ];
-        using JsonDocument row = EngineExprs.OneRow(group, exprs);
-        foreach (string p in partitions)
+        using EngineRow row = EngineExprs.OneRow(group, exprs);
+        for (int i = 0; i < partitions.Length; i++)
         {
-            JsonElement v = row.RootElement.GetProperty(p);
-            values[p] = v.ValueKind == JsonValueKind.Null ? null : FormatValue(v, schema.Field(p)!.Type, forStatistics: false);
+            string p = partitions[i];
+            values[p] = row.IsNull(i) ? null : FormatValue(row, i, schema.Field(p)!.Type, forStatistics: false);
             if (values[p] is { Length: 0 }) values[p] = null; // an empty string partition is null, as Spark writes it
         }
         // NaN and the infinities, which JSON has no number for (the engine writes them as null), as Spark writes them.
-        foreach (string p in floating)
+        for (int i = 0; i < floating.Length; i++)
         {
-            if (row.RootElement.GetProperty(NonFiniteKey(p)).GetString() is { } text) values[p] = text;
+            if (row.String(partitions.Length + i) is { } text) values[floating[i]] = text;
         }
         return values;
 
@@ -1033,17 +1033,18 @@ internal static class DeltaKernelWrite
     /// <summary>The <c>stats</c> JSON of a data file: row count, and per column minimum, maximum and null count.</summary>
     internal static string Statistics(DataFrameHandle group, StructField[] fields)
     {
+        // Each leaf's null count, then the smallest and largest value of each with bounds: values read by position.
         List<ExprHandle> exprs = [];
-        List<StructField> withBounds = [];
-        List<StructField> leaves = [];
+        List<(StructField Field, int Lo)> withBounds = [];
+        List<(StructField Field, int Nulls)> leaves = [];
         foreach (StructField field in fields)
         {
             if (field.Type is StructType or ArrayType or MapType) continue; // statistics of top-level leaves only
-            leaves.Add(field);
+            leaves.Add((field, exprs.Count));
             exprs.Add(PolarsWrapper.Alias(PolarsWrapper.NullCount(PolarsWrapper.Col(field.Name)), "n:" + field.Name));
             if (field.Type is DecimalType || field.Type is PrimitiveType { Name: not (PrimitiveType.Boolean or PrimitiveType.Binary) })
             {
-                withBounds.Add(field);
+                withBounds.Add((field, exprs.Count));
                 exprs.Add(PolarsWrapper.Alias(PolarsWrapper.Min(Comparable(field.Name, field.Type)), "lo:" + field.Name));
                 exprs.Add(PolarsWrapper.Alias(PolarsWrapper.Max(Comparable(field.Name, field.Type)), "hi:" + field.Name));
             }
@@ -1057,12 +1058,11 @@ internal static class DeltaKernelWrite
             json.WriteNumber("numRecords", rows);
             if (exprs.Count > 0)
             {
-                using JsonDocument row = EngineExprs.OneRow(group, [.. exprs]);
-                JsonElement r = row.RootElement;
-                WriteBounds(json, "minValues", withBounds, f => r.GetProperty("lo:" + f.Name), isMax: false);
-                WriteBounds(json, "maxValues", withBounds, f => r.GetProperty("hi:" + f.Name), isMax: true);
+                using EngineRow row = EngineExprs.OneRow(group, [.. exprs]);
+                WriteBounds(json, "minValues", withBounds, row, isMax: false);
+                WriteBounds(json, "maxValues", withBounds, row, isMax: true);
                 json.WriteStartObject("nullCount");
-                foreach (StructField f in leaves) json.WriteNumber(f.PhysicalName, r.GetProperty("n:" + f.Name).GetInt64());
+                foreach (var (f, nulls) in leaves) json.WriteNumber(f.PhysicalName, row.Int64(nulls));
                 json.WriteEndObject();
             }
             json.WriteEndObject();
@@ -1070,16 +1070,16 @@ internal static class DeltaKernelWrite
         return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 
-    private static void WriteBounds(Utf8JsonWriter json, string section, List<StructField> fields, Func<StructField, JsonElement> value, bool isMax)
+    private static void WriteBounds(Utf8JsonWriter json, string section, List<(StructField Field, int Lo)> fields, EngineRow row, bool isMax)
     {
         json.WriteStartObject(section);
-        foreach (StructField field in fields)
+        foreach (var (field, lo) in fields)
         {
-            JsonElement v = value(field);
-            if (v.ValueKind == JsonValueKind.Null) continue;
+            int v = isMax ? lo + 1 : lo;
+            if (row.IsNull(v)) continue;
             if (field.Type is PrimitiveType { Name: PrimitiveType.String })
             {
-                string s = v.GetString()!;
+                string s = row.String(v)!;
                 // A cut minimum is still a lower bound; a cut maximum would not be an upper bound, so it is left out.
                 if (s.Length > StringStatsLength)
                 {
@@ -1090,10 +1090,10 @@ internal static class DeltaKernelWrite
                 json.WriteString(field.PhysicalName, s);
                 continue;
             }
-            if (v.ValueKind == JsonValueKind.Number && field.Type is PrimitiveType { Name: PrimitiveType.Float or PrimitiveType.Double }
-                && !double.IsFinite(v.GetDouble()))
+            if (row.IsNumber(v) && field.Type is PrimitiveType { Name: PrimitiveType.Float or PrimitiveType.Double }
+                && !double.IsFinite(row.Double(v)))
                 continue;
-            string? text = FormatValue(v, field.Type, forStatistics: true);
+            string? text = FormatValue(row, v, field.Type, forStatistics: true);
             if (text is null) continue;
             json.WritePropertyName(field.PhysicalName);
             if (field.Type is DecimalType || field.Type is PrimitiveType { Name: PrimitiveType.Byte or PrimitiveType.Short or PrimitiveType.Integer or PrimitiveType.Long or PrimitiveType.Float or PrimitiveType.Double })
@@ -1119,20 +1119,20 @@ internal static class DeltaKernelWrite
         return PolarsWrapper.ExprCast(col, PolarsWrapper.DataTypeExprFromDataType(t), strict: true, wrapNumerical: false);
     }
 
-    /// <summary>A value as the log writes it, from the JSON of its <see cref="Comparable"/> form.</summary>
-    private static string? FormatValue(JsonElement v, DeltaType type, bool forStatistics) => type switch
+    /// <summary>A value (value <paramref name="i"/> of the row) as the log writes it, from the JSON of its <see cref="Comparable"/> form.</summary>
+    private static string? FormatValue(EngineRow row, int i, DeltaType type, bool forStatistics) => type switch
     {
-        PrimitiveType { Name: PrimitiveType.Date } => SparkDates.FormatDate(v.GetInt32()),
+        PrimitiveType { Name: PrimitiveType.Date } => SparkDates.FormatDate(row.Int32(i)),
         // As Delta writes a partition instant since 3.3: UTC with its zone, all microseconds.
-        PrimitiveType { Name: PrimitiveType.Timestamp } when !forStatistics => SparkDates.FormatUtcPartition(v.GetInt64()),
-        PrimitiveType { Name: PrimitiveType.TimestampNtz } when !forStatistics => SparkDates.FormatNtzPartition(v.GetInt64()),
+        PrimitiveType { Name: PrimitiveType.Timestamp } when !forStatistics => SparkDates.FormatUtcPartition(row.Int64(i)),
+        PrimitiveType { Name: PrimitiveType.TimestampNtz } when !forStatistics => SparkDates.FormatNtzPartition(row.Int64(i)),
         // Statistics keep milliseconds (readers allow for the cut).
-        PrimitiveType { Name: PrimitiveType.Timestamp or PrimitiveType.TimestampNtz } p => StatisticsTime(DateTime.UnixEpoch.AddTicks(v.GetInt64() * 10), p.Name == PrimitiveType.Timestamp),
-        PrimitiveType { Name: PrimitiveType.Boolean } => v.GetBoolean() ? "true" : "false",
+        PrimitiveType { Name: PrimitiveType.Timestamp or PrimitiveType.TimestampNtz } p => StatisticsTime(DateTime.UnixEpoch.AddTicks(row.Int64(i) * 10), p.Name == PrimitiveType.Timestamp),
+        PrimitiveType { Name: PrimitiveType.Boolean } => row.Boolean(i) ? "true" : "false",
         // A partition's float as Spark writes it (Java's toString: 1.0E16, 1.0E-4), a float's own digits, not its double's.
-        PrimitiveType { Name: PrimitiveType.Float } when !forStatistics => JavaNumbers.Float(v.GetSingle()),
-        PrimitiveType { Name: PrimitiveType.Double } when !forStatistics => JavaNumbers.Double(v.GetDouble()),
-        _ => v.ValueKind == JsonValueKind.String ? v.GetString() : v.GetRawText(),
+        PrimitiveType { Name: PrimitiveType.Float } when !forStatistics => JavaNumbers.Float(row.Single(i)),
+        PrimitiveType { Name: PrimitiveType.Double } when !forStatistics => JavaNumbers.Double(row.Double(i)),
+        _ => row.IsString(i) ? row.String(i) : row.Json(i),
     };
 
     private static string StatisticsTime(DateTime t, bool utc) =>

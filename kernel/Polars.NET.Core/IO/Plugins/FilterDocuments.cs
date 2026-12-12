@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Numerics;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Apache.Arrow.Types;
 using Kaminari.Samidare.IR;
 using Microsoft.FSharp.Collections;
@@ -21,11 +22,14 @@ internal static class FilterDocuments
     {
         try
         {
-            using JsonDocument json = JsonDocument.Parse(document);
-            ScalarExpr? exact = Node(json.RootElement);
-            return (exact, exact ?? Implied(json.RootElement));
+            return JsonFields.ReadText(document, static json =>
+            {
+                JsonSlot root = JsonFields.Root(json);
+                ScalarExpr? exact = Node(json, root);
+                return (exact, exact ?? Implied(json, root));
+            });
         }
-        catch (Exception e) when (e is JsonException or FormatException or OverflowException or InvalidOperationException
+        catch (Exception e) when (e is JsonSyntaxException or FormatException or OverflowException or InvalidOperationException
                                        or KeyNotFoundException or ArgumentException)
         {
             // A document this translator does not read is a filter it cannot use: the engine applies it.
@@ -33,13 +37,23 @@ internal static class FilterDocuments
         }
     }
 
+    // The members of a node read, at these indices.
+    private static readonly byte[][] NodeNames = JsonFields.Names("col", "lit", "op", "args", "closed", "dtype", "values", "nulls_equal");
+    private const int ColField = 0, LitField = 1, OpField = 2, ArgsField = 3, ClosedField = 4, DtypeField = 5, ValuesField = 6, NullsEqualField = 7;
+    private static readonly byte[][] LiteralNames = JsonFields.Names("dtype", "value");
+    private static readonly byte[][] SeriesNames = JsonFields.Names("dtype", "values");
+
     /// <summary>The conjuncts of the <c>and</c>s that translate (true wherever the node is true), or null.</summary>
-    private static ScalarExpr? Implied(JsonElement node)
+    private static ScalarExpr? Implied(ReadOnlySpan<byte> json, JsonSlot node)
     {
-        if (Node(node) is { } exact) return exact;
-        if (Op(node) != "and") return null;
-        JsonElement args = node.GetProperty("args");
-        ScalarExpr? left = Implied(args[0]), right = Implied(args[1]);
+        if (Node(json, node) is { } exact) return exact;
+        if (node.Type != JsonTokenType.StartObject) return null;
+        Span<JsonSlot> f = stackalloc JsonSlot[NodeNames.Length];
+        JsonFields.Collect(json, node, NodeNames, f, "A filter node");
+        if (!f[OpField].IsPresent || JsonFields.String(json, f[OpField], "op") != "and") return null;
+        JsonSlot[] args = JsonFields.Items(json, Required(f[ArgsField], "args"), "args");
+        if (args.Length < 2) return null;
+        ScalarExpr? left = Implied(json, args[0]), right = Implied(json, args[1]);
         return (left, right) switch
         {
             ({ } l, { } r) => ScalarExpr.NewBinary(BinaryOp.And, l, r),
@@ -49,21 +63,20 @@ internal static class FilterDocuments
         };
     }
 
-    private static string? Op(JsonElement node) =>
-        node.ValueKind == JsonValueKind.Object && node.TryGetProperty("op", out JsonElement op) ? op.GetString() : null;
-
-    private static ScalarExpr? Node(JsonElement node)
+    private static ScalarExpr? Node(ReadOnlySpan<byte> json, JsonSlot node)
     {
-        if (node.ValueKind != JsonValueKind.Object) return null;
-        if (node.TryGetProperty("col", out JsonElement column)) return ScalarExpr.NewColumn(column.GetString()!);
-        if (node.TryGetProperty("lit", out JsonElement literal)) return Literal(literal) is { } value ? ScalarExpr.NewLiteral(value) : null;
-        if (!node.TryGetProperty("op", out JsonElement opElement)) return null;
-        string op = opElement.GetString()!;
-        JsonElement args = node.GetProperty("args");
-        var operands = new ScalarExpr[args.GetArrayLength()];
+        if (node.Type != JsonTokenType.StartObject) return null;
+        Span<JsonSlot> f = stackalloc JsonSlot[NodeNames.Length];
+        JsonFields.Collect(json, node, NodeNames, f, "A filter node");
+        if (f[ColField].IsPresent) return ScalarExpr.NewColumn(JsonFields.String(json, f[ColField], "col")!);
+        if (f[LitField].IsPresent) return Literal(json, f[LitField]) is { } value ? ScalarExpr.NewLiteral(value) : null;
+        if (!f[OpField].IsPresent) return null;
+        string op = JsonFields.String(json, f[OpField], "op")!;
+        JsonSlot[] args = JsonFields.Items(json, Required(f[ArgsField], "args"), "args");
+        var operands = new ScalarExpr[args.Length];
         for (int i = 0; i < operands.Length; i++)
         {
-            if (Node(args[i]) is not { } operand) return null;
+            if (Node(json, args[i]) is not { } operand) return null;
             operands[i] = operand;
         }
         return (op, operands.Length) switch
@@ -81,13 +94,15 @@ internal static class FilterDocuments
             ("not", 1) => ScalarExpr.NewUnary(UnaryOp.Not, operands[0]),
             ("is_null", 1) => ScalarExpr.NewUnary(UnaryOp.IsNull, operands[0]),
             ("is_not_null", 1) => ScalarExpr.NewUnary(UnaryOp.IsNotNull, operands[0]),
-            ("is_between", 3) => Between(node.GetProperty("closed").GetString()),
-            ("is_in", 1) => In(node),
+            ("is_between", 3) => Between(JsonFields.String(json, Required(f[ClosedField], "closed"), "closed")),
+            ("is_in", 1) => In(json, f[ValuesField], f[NullsEqualField], operands[0]),
             ("starts_with", 2) => Binary(BinaryOp.StartsWith),
             ("ends_with", 2) => Binary(BinaryOp.EndsWith),
             ("contains_literal", 2) => ScalarExpr.NewFunction(ScalarFunction.StrContains,
                 ListModule.OfArray([operands[0], operands[1], ScalarExpr.NewLiteral(LiteralValue.NewBool(true))]), LogicalTypes.Boolean),
-            ("cast", 1) => DataType(node.GetProperty("dtype").GetString()!) is { } target ? ScalarExpr.NewCast(operands[0], target, false) : null,
+            ("cast", 1) => DataType(JsonFields.String(json, Required(f[DtypeField], "dtype"), "dtype")!) is { } target
+                ? ScalarExpr.NewCast(operands[0], target, false)
+                : null,
             _ => null,
         };
 
@@ -108,47 +123,53 @@ internal static class FilterDocuments
                 ScalarExpr.NewBinary(lower, operands[0], operands[1]),
                 ScalarExpr.NewBinary(upper, operands[0], operands[2]));
         }
-
-        ScalarExpr? In(JsonElement inNode)
-        {
-            JsonElement values = inNode.GetProperty("values");
-            string dtype = values.GetProperty("dtype").GetString()!;
-            JsonElement items = values.GetProperty("values");
-            var literals = new LiteralValue[items.GetArrayLength()];
-            for (int i = 0; i < literals.Length; i++)
-            {
-                if (Value(dtype, items[i]) is not { } value) return null;
-                literals[i] = value;
-            }
-            bool nullsEqual = inNode.GetProperty("nulls_equal").GetBoolean();
-            return ScalarExpr.NewInList(operands[0], InListSource.NewLiterals(ListModule.OfArray(literals)), false, nullsEqual);
-        }
     }
 
+    /// <summary>An <c>is_in</c> node: its operand in its literal values (a series: dtype and values).</summary>
+    private static ScalarExpr? In(ReadOnlySpan<byte> json, JsonSlot series, JsonSlot nullsEqual, ScalarExpr operand)
+    {
+        Span<JsonSlot> f = stackalloc JsonSlot[2];
+        JsonFields.Collect(json, Required(series, "values"), SeriesNames, f, "values");
+        string dtype = JsonFields.String(json, Required(f[0], "dtype"), "dtype") ?? throw new FormatException("The dtype is null.");
+        JsonSlot[] items = JsonFields.Items(json, Required(f[1], "values"), "values");
+        var literals = new LiteralValue[items.Length];
+        for (int i = 0; i < literals.Length; i++)
+        {
+            if (Value(dtype, json, items[i]) is not { } value) return null;
+            literals[i] = value;
+        }
+        bool equal = JsonFields.Boolean(Required(nullsEqual, "nulls_equal"), "nulls_equal") ?? throw new FormatException("nulls_equal is null.");
+        return ScalarExpr.NewInList(operand, InListSource.NewLiterals(ListModule.OfArray(literals)), false, equal);
+    }
+
+    private static JsonSlot Required(JsonSlot slot, string name) => slot.IsPresent ? slot : throw new KeyNotFoundException($"The node has no '{name}'.");
+
     /// <summary>A literal node's value, or null when the IR cannot hold it exactly.</summary>
-    private static LiteralValue? Literal(JsonElement literal) =>
-        literal.ValueKind == JsonValueKind.Object
-        && literal.TryGetProperty("dtype", out JsonElement dtype)
-        && literal.TryGetProperty("value", out JsonElement value)
-            ? Value(dtype.GetString()!, value)
-            : null;
+    private static LiteralValue? Literal(ReadOnlySpan<byte> json, JsonSlot literal)
+    {
+        if (literal.Type != JsonTokenType.StartObject) return null;
+        Span<JsonSlot> f = stackalloc JsonSlot[2];
+        JsonFields.Collect(json, literal, LiteralNames, f, "lit");
+        if (!f[0].IsPresent || !f[1].IsPresent) return null;
+        return Value(JsonFields.String(json, f[0], "dtype") ?? throw new FormatException("The dtype is null."), json, f[1]);
+    }
 
     /// <summary>A value of the given dtype; a null value is a typed null. Null when the IR cannot hold it exactly.</summary>
-    private static LiteralValue? Value(string dtype, JsonElement value)
+    private static LiteralValue? Value(string dtype, ReadOnlySpan<byte> json, JsonSlot value)
     {
         if (dtype == "null") return LiteralValue.NewNull(LogicalType.Unknown);
         // "Any other value of v is null" (the contract), and so is a JSON null.
         bool isNull = dtype switch
         {
-            "bool" => value.ValueKind is not (JsonValueKind.True or JsonValueKind.False),
-            "date" => value.ValueKind != JsonValueKind.Number,
-            _ => value.ValueKind != JsonValueKind.String,
+            "bool" => value.Type is not (JsonTokenType.True or JsonTokenType.False),
+            "date" => value.Type != JsonTokenType.Number,
+            _ => value.Type != JsonTokenType.String,
         };
         if (isNull) return DataType(dtype) is { } type ? LiteralValue.NewNull(type) : null;
-        string text = dtype is "bool" or "date" ? "" : value.GetString()!;
+        string text = dtype is "bool" or "date" ? "" : JsonFields.String(json, value, "A value")!;
         return dtype switch
         {
-            "bool" => LiteralValue.NewBool(value.GetBoolean()),
+            "bool" => LiteralValue.NewBool(value.Type == JsonTokenType.True),
             "str" => LiteralValue.NewString(text),
             "i8" => LiteralValue.NewInt8(sbyte.Parse(text, CultureInfo.InvariantCulture)),
             "i16" => LiteralValue.NewInt16(short.Parse(text, CultureInfo.InvariantCulture)),
@@ -160,7 +181,7 @@ internal static class FilterDocuments
             "u64" => LiteralValue.NewUInt64(ulong.Parse(text, CultureInfo.InvariantCulture)),
             "f32" => LiteralValue.NewFloat32((float)Float(text)),
             "f64" => LiteralValue.NewFloat64(Float(text)),
-            "date" => LiteralValue.NewDate(DateOnly.FromDayNumber(checked(IsoTemporal.UnixEpochDayNumber + value.GetInt32()))),
+            "date" => LiteralValue.NewDate(DateOnly.FromDayNumber(checked(IsoTemporal.UnixEpochDayNumber + JsonFields.Int32(json, value, "A date")!.Value))),
             "time" => Ticks(text, 1) is { } ticks ? LiteralValue.NewTimeOnly(new TimeOnly(ticks)) : null,
             _ when Temporal(dtype) is (var kind, var unit, var zone) => (kind, Ticks(text, unit)) switch
             {

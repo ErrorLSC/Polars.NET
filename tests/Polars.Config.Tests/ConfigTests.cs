@@ -96,6 +96,47 @@ public class ConfigTests
             Pl.Config.RestoreDefaults();
         }
     }
+    [Theory]
+    [Trait("Config", "SaveLoad")]
+    [InlineData("not json")]
+    [InlineData("""{"direct":{"float_precision":"5"}} x""")]       // text after the document
+    [InlineData("""{"direct":{"float_precision":5}}""")]           // a setting that is neither a string nor null
+    [InlineData("""{"environment":{"POLARS_VERBOSE":true}}""")]
+    [InlineData("""[{"direct":{}}]""")]                            // not an object
+    public void Load_refuses_text_that_is_not_a_saved_config_and_changes_nothing(string payload)
+    {
+        Pl.Config.RestoreDefaults();
+        try
+        {
+            Assert.Throws<ArgumentException>(() => Pl.Config.Load(payload));
+            Assert.DoesNotContain("float_precision", Pl.Config.Status(ifSet: true).Keys); // nothing applied before the refusal
+            Assert.Null(Pl.Config["POLARS_VERBOSE"]);
+        }
+        finally
+        {
+            Pl.Config.RestoreDefaults();
+        }
+    }
+
+    [Fact]
+    [Trait("Config", "SaveLoad")]
+    public void Load_takes_the_last_of_a_setting_given_twice_and_null_unsets()
+    {
+        Pl.Config.RestoreDefaults();
+        try
+        {
+            Pl.Config.Load("""{"environment":{"POLARS_VERBOSE":"1"},"direct":{"float_precision":"3","FLOAT_PRECISION":"4","thousands_separator":null}}""");
+            Assert.Equal("4", Pl.Config.Status(ifSet: true)["float_precision"]);
+            Assert.Equal("1", Pl.Config["POLARS_VERBOSE"]);
+            Pl.Config.Load("""{"environment":{"POLARS_VERBOSE":null}}""");
+            Assert.Null(Pl.Config["POLARS_VERBOSE"]);
+        }
+        finally
+        {
+            Pl.Config.RestoreDefaults();
+        }
+    }
+
     [Fact]
     [Trait("Config", "SaveLoad")]
     public void Test_Config_SaveLoad()

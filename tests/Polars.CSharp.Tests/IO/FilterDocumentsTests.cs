@@ -167,8 +167,31 @@ public class FilterDocumentsTests
     [InlineData("""{"op":"eq","args":[{"col":"a"}]}""")]
     [InlineData("""{"op":"frobnicate","args":[{"col":"a"},{"col":"b"}]}""")]
     [InlineData("""{"op":"eq","args":[{"col":"a"},{"lit":{"dtype":"i8","value":"300"}}]}""")]
+    [InlineData("""{"op":"gt","args":[{"col":"a"},{"col":"b"}]} x""")]                  // text after the document
+    [InlineData("""{"op":"and","args":[{"col":"a"}]}""")]                                // an "and" of one: was an IndexOutOfRangeException
+    [InlineData("""{"op":"eq","args":[{"col":"a"},{"lit":{"dtype":null,"value":"1"}}]}""")] // a null dtype: was a NullReferenceException
+    [InlineData("""{"op":"eq","args":[{"col":"a"},{"lit":{"dtype":5,"value":"1"}}]}""")]
+    [InlineData("""{"op":"is_in","args":[{"col":"a"}],"values":{"dtype":"i32","values":["1"]},"nulls_equal":null}""")]
+    [InlineData("""{"op":"is_in","args":[{"col":"a"}],"values":{"dtype":"i32","values":"1"},"nulls_equal":true}""")]
+    [InlineData("""{"op":"is_between","args":[{"col":"a"},{"col":"b"},{"col":"c"}]}""")]
+    [InlineData("""{"op":"eq","args":{"col":"a"}}""")]
     public void Documents_It_Cannot_Read_Have_No_Translation(string document)
     {
         Assert.Equal((null, null), FilterDocuments.Translate(document));
+    }
+
+    [Fact]
+    public void A_Name_Given_Twice_Takes_Its_Last_Value_And_Escaped_Names_Are_Names()
+    {
+        var (exact, _) = FilterDocuments.Translate("""{"op":"lt","\u006fp":"gt","args":[{"col":"x","col":"a"},{"lit":{"dtype":"i64","value":"1","value":"5"}}]}""");
+        Assert.Equal(Bin(BinaryOp.Gt, Col("a"), Lit(LiteralValue.NewInt64(5))), exact);
+    }
+
+    [Fact]
+    public void An_And_Of_More_Than_Two_Implies_Its_First_Two()
+    {
+        var (exact, implied) = FilterDocuments.Translate(Op("and", Op("gt", A, I64(1)), Op("lt", A, I64(9)), Unknown));
+        Assert.Null(exact);
+        Assert.Equal(Bin(BinaryOp.And, Bin(BinaryOp.Gt, Col("a"), Lit(LiteralValue.NewInt64(1))), Bin(BinaryOp.Lt, Col("a"), Lit(LiteralValue.NewInt64(9)))), implied);
     }
 }

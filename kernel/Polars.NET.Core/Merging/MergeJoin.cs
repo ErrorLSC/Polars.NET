@@ -146,16 +146,17 @@ internal static class MergeJoin
         LazyFrameHandle repeated = PolarsWrapper.LazySlice(PolarsWrapper.LazyFilter(counted, PolarsWrapper.Gt(PolarsWrapper.Col("n"), PolarsWrapper.Lit(1))), 0, 1);
         using DataFrameHandle first = PolarsWrapper.LazyCollect(repeated, PlEngine.Auto);
         if (PolarsWrapper.DataFrameHeight(first) == 0) return null;
-        using JsonDocument row = EngineExprs.OneRow(first, [.. keys.Select(PolarsWrapper.Col), PolarsWrapper.Col("n")]);
-        return (string.Join(", ", keys.Select(k => $"{k}={row.RootElement.GetProperty(k)}")), row.RootElement.GetProperty("n").ToString());
+        using EngineRow row = EngineExprs.OneRow(first, [.. keys.Select(PolarsWrapper.Col), PolarsWrapper.Col("n")]);
+        return (string.Join(", ", keys.Select((k, i) => $"{k}={row.Shown(i)}")), row.Shown(keys.Length));
     }
 
     /// <summary>
     /// The smallest and largest value of each key over the source, in the table's type (<paramref name="engineType"/>
     /// gives it: a source key of another type is cast to it strictly, as the join takes it), as one row whose fields are
-    /// <c>lo:key</c> and <c>hi:key</c> (null where the source has no value of the key).
+    /// <c>lo:key</c> and <c>hi:key</c> (null where the source has no value of the key): key <c>k</c>'s at
+    /// <c>2k</c> and <c>2k + 1</c>.
     /// </summary>
-    public static JsonDocument KeyBounds(DataFrameHandle source, IReadOnlyList<string> keys, Func<string, DataTypeHandle> engineType)
+    public static EngineRow KeyBounds(DataFrameHandle source, IReadOnlyList<string> keys, Func<string, DataTypeHandle> engineType)
     {
         List<ExprHandle> bounds = [];
         foreach (string key in keys)

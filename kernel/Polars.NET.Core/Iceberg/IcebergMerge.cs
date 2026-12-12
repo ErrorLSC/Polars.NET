@@ -240,13 +240,14 @@ internal static class IcebergMerge
             Kind: PrimitiveKind.Int or PrimitiveKind.Long or PrimitiveKind.String,
         })];
         if (usable.Length == 0 || PolarsWrapper.DataFrameHeight(source) == 0) return null;
-        using JsonDocument row = MergeJoin.KeyBounds(source, usable, k => IcebergWriteColumns.EngineType(schema.Fields.First(f => f.Name == k).Type, k));
+        using EngineRow row = MergeJoin.KeyBounds(source, usable, k => IcebergWriteColumns.EngineType(schema.Fields.First(f => f.Name == k).Type, k));
         ExprHandle? filter = null;
-        foreach (string key in usable)
+        for (int k = 0; k < usable.Length; k++)
         {
-            JsonElement lo = row.RootElement.GetProperty("lo:" + key), hi = row.RootElement.GetProperty("hi:" + key);
-            if (lo.ValueKind == JsonValueKind.Null || hi.ValueKind == JsonValueKind.Null) continue; // null keys only: they match nothing
-            ExprHandle Value(JsonElement v) => v.ValueKind == JsonValueKind.String ? PolarsWrapper.Lit(v.GetString()!) : PolarsWrapper.Lit(v.GetInt64());
+            string key = usable[k];
+            int lo = 2 * k, hi = lo + 1;
+            if (row.IsNull(lo) || row.IsNull(hi)) continue; // null keys only: they match nothing
+            ExprHandle Value(int v) => row.IsString(v) ? PolarsWrapper.Lit(row.String(v)!) : PolarsWrapper.Lit(row.Int64(v));
             ExprHandle range = PolarsWrapper.And(PolarsWrapper.GtEq(PolarsWrapper.Col(key), Value(lo)), PolarsWrapper.LtEq(PolarsWrapper.Col(key), Value(hi)));
             filter = filter is null ? range : PolarsWrapper.And(filter, range);
         }

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Polars.NET.Core.Exceptions;
@@ -84,31 +85,41 @@ internal static class DeltaKernelHistory
                 json.WriteNumber("timestamp", entry.Timestamp.ToUnixTimeMilliseconds());
                 if (entry.CommitInfo is not null)
                 {
-                    using JsonDocument info = JsonDocument.Parse(entry.CommitInfo.Json);
-                    var topLevel = new HashSet<string>(StringComparer.Ordinal) { "version", "timestamp" };
-                    foreach (JsonProperty property in info.RootElement.EnumerateObject()) topLevel.Add(property.Name);
-                    foreach (JsonProperty property in info.RootElement.EnumerateObject())
+                    JsonFields.ReadText(entry.CommitInfo.Json, (Writer: json, Rename: renameCollisions), static (info, s) =>
                     {
-                        if (property.NameEquals("version") || property.NameEquals("timestamp")) continue;
-                        bool nested = property.NameEquals("operationParameters") || property.NameEquals("operationMetrics");
-                        if (!renameCollisions || !nested || property.Value.ValueKind != JsonValueKind.Object)
-                        {
-                            property.WriteTo(json);
-                            continue;
-                        }
-                        json.WriteStartObject(property.Name);
-                        foreach (JsonProperty field in property.Value.EnumerateObject())
-                        {
-                            json.WritePropertyName(topLevel.Contains(field.Name) ? property.Name + "." + field.Name : field.Name);
-                            field.Value.WriteTo(json);
-                        }
-                        json.WriteEndObject();
-                    }
+                        WriteInfo(s.Writer, info, s.Rename);
+                        return 0;
+                    });
                 }
                 json.WriteEndObject();
             }
             json.WriteEndArray();
         }
         return System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan);
+
+        // The commit info's fields but version and timestamp, values as written.
+        static void WriteInfo(Utf8JsonWriter json, ReadOnlySpan<byte> info, bool renameCollisions)
+        {
+            (string Name, JsonSlot Value)[] members = JsonFields.Members(info, JsonFields.Root(info), "The commit info");
+            var topLevel = new HashSet<string>(StringComparer.Ordinal) { "version", "timestamp" };
+            foreach (var (name, _) in members) topLevel.Add(name);
+            foreach (var (name, value) in members)
+            {
+                if (name is "version" or "timestamp") continue;
+                json.WritePropertyName(name);
+                if (!renameCollisions || name is not ("operationParameters" or "operationMetrics") || value.Type != JsonTokenType.StartObject)
+                {
+                    JsonFields.WriteRaw(json, info, value);
+                    continue;
+                }
+                json.WriteStartObject();
+                foreach (var (field, fieldValue) in JsonFields.Members(info, value, name))
+                {
+                    json.WritePropertyName(topLevel.Contains(field) ? name + "." + field : field);
+                    JsonFields.WriteRaw(json, info, fieldValue);
+                }
+                json.WriteEndObject();
+            }
+        }
     }
 }
