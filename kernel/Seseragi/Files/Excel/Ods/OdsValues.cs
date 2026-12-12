@@ -1,5 +1,6 @@
 using System.Buffers.Text;
 using Kaminari.Sazanami.Text;
+using Kaminari.Sazanami.Text.Xml;
 
 namespace Kaminari.Seseragi.Files.Excel.Ods;
 
@@ -21,7 +22,7 @@ internal static class OdsValues
     {
         micros = 0;
         hasTime = false;
-        s = Xml.XmlText.Trim(s);
+        s = XmlText.Trim(s);
         if (s.Length < 10 || s[4] != '-' || s[7] != '-') return false;
         if (!Digits(s[..4], out int year) || !Digits(s.Slice(5, 2), out int month) || !Digits(s.Slice(8, 2), out int day)) return false;
         if (year < 1 || month is < 1 or > 12 || day < 1 || day > DateTime.DaysInMonth(year, month)) return false;
@@ -63,7 +64,7 @@ internal static class OdsValues
     public static bool TryParseDuration(ReadOnlySpan<byte> s, out long micros)
     {
         micros = 0;
-        s = Xml.XmlText.Trim(s);
+        s = XmlText.Trim(s);
         bool negative = !s.IsEmpty && s[0] == '-';
         if (negative) s = s[1..];
         if (s.IsEmpty || s[0] != 'P') return false;

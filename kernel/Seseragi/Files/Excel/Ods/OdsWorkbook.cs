@@ -3,6 +3,7 @@ using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Files.Excel.Packaging;
 using Kaminari.Seseragi.Files.Excel.Reading;
+using Kaminari.Sazanami.Text.Xml;
 using Kaminari.Seseragi.Files.Excel.Xml;
 
 namespace Kaminari.Seseragi.Files.Excel.Ods;
@@ -71,12 +72,12 @@ internal sealed class OdsWorkbook : WorkbookSource
         }
         if (!package.HasPart("META-INF/manifest.xml")) return null;
         using var manifest = package.ReadPart("META-INF/manifest.xml");
-        var x = new XmlSpanScanner(manifest.Span);
+        var x = new XmlSpanScanner<ExcelXml>(manifest.Span);
         while (x.Read())
         {
             if (x.Token == XmlToken.StartElement && x.Is("file-entry"u8) && x.TryGetAttribute("full-path"u8, out var path)
                 && path.SequenceEqual("/"u8) && x.TryGetAttribute("media-type"u8, out var type))
-                return XmlText.DecodeString(type, false);
+                return XmlText.DecodeString<ExcelXml>(type);
         }
         return null;
     }
@@ -97,12 +98,12 @@ internal sealed class OdsWorkbook : WorkbookSource
         try
         {
             // Complete markup only: up to the last '<' (the root tag must end before it).
-            var x = new XmlSpanScanner(head[..last]);
+            var x = new XmlSpanScanner<ExcelXml>(head[..last]);
             while (x.Read())
             {
                 if (x.Token != XmlToken.StartElement) continue;
                 if (!x.Is("document"u8)) return false;
-                mediaType = x.TryGetAttribute("mimetype"u8, out var m) ? XmlText.DecodeString(m, false) : null;
+                mediaType = x.TryGetAttribute("mimetype"u8, out var m) ? XmlText.DecodeString<ExcelXml>(m) : null;
                 return true;
             }
         }
@@ -118,7 +119,7 @@ internal sealed class OdsWorkbook : WorkbookSource
         if (package.HasPart("META-INF/manifest.xml"))
         {
             using var manifest = package.ReadPart("META-INF/manifest.xml");
-            var x = new XmlSpanScanner(manifest.Span);
+            var x = new XmlSpanScanner<ExcelXml>(manifest.Span);
             while (x.Read())
             {
                 if (x.Token == XmlToken.StartElement && x.Is("encryption-data"u8))
@@ -130,7 +131,7 @@ internal sealed class OdsWorkbook : WorkbookSource
         if (package.HasPart("styles.xml"))
         {
             using var part = package.ReadPart("styles.xml");
-            var x = new XmlSpanScanner(part.Span);
+            var x = new XmlSpanScanner<ExcelXml>(part.Span);
             while (x.Read()) styles.Observe(ref x);
         }
         var workbook = new OdsWorkbook(package, null, styles);
@@ -278,7 +279,7 @@ internal sealed class OdsWorkbook : WorkbookSource
         private (string, string?, long)? Scan(ReadOnlySpan<byte> markup, out int consume)
         {
             consume = markup.Length;
-            var x = new XmlSpanScanner(markup);
+            var x = new XmlSpanScanner<ExcelXml>(markup);
             while (x.Read())
             {
                 if (x.Token == XmlToken.StartElement)
@@ -293,8 +294,8 @@ internal sealed class OdsWorkbook : WorkbookSource
                     {
                         if (_spreadsheet >= 0 && _depth == _spreadsheet + 1 && x.Is("table"u8))
                         {
-                            string name = x.TryGetAttribute("name"u8, out var n) ? XmlText.DecodeString(n, false) : $"Sheet{Found + 1}";
-                            string? style = x.TryGetAttribute("style-name"u8, out var s) ? XmlText.DecodeString(s, false) : null;
+                            string name = x.TryGetAttribute("name"u8, out var n) ? XmlText.DecodeString<ExcelXml>(n) : $"Sheet{Found + 1}";
+                            string? style = x.TryGetAttribute("style-name"u8, out var s) ? XmlText.DecodeString<ExcelXml>(s) : null;
                             consume = x.TokenStart;
                             _atSheet = true;
                             return (name, style, _consumed + x.TokenStart);

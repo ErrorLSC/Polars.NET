@@ -1,4 +1,5 @@
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Text.Xml;
 
 namespace Kaminari.Seseragi.Files.Excel.Reading;
 
@@ -65,8 +66,8 @@ internal sealed class ChunkReader(Stream stream, bool xml = true, int initialSiz
         if (!_bomChecked && _end - _start >= 3)
         {
             _bomChecked = true;
-            int start = Xml.XmlText.Utf8Start(_buffer.Span[_start.._end]);
-            if (start < 0) throw Xml.XmlText.Utf16Part();
+            int start = XmlText.Utf8Start(_buffer.Span[_start.._end]);
+            if (start < 0) throw Xml.ExcelXml.Utf16Part();
             _start += start;
         }
         return true;

@@ -1,6 +1,7 @@
 using System.Text;
 using Kaminari.Seseragi.Files.Excel.Packaging;
 using Kaminari.Seseragi.Files.Excel.Reading;
+using Kaminari.Sazanami.Text.Xml;
 using Kaminari.Seseragi.Files.Excel.Xml;
 
 namespace Kaminari.Seseragi.Files.Excel.Xlsx;
@@ -15,13 +16,13 @@ internal sealed class XlsxWorkbook : OpcWorkbook
     {
         using (var workbook = package.ReadPart(workbookPart))
         {
-            var x = new XmlSpanScanner(workbook.Span);
+            var x = new XmlSpanScanner<ExcelXml>(workbook.Span);
             while (x.Read())
             {
                 if (x.Token != XmlToken.StartElement) continue;
                 if (x.Is("workbookPr"u8))
                 {
-                    Date1904 = x.TryGetAttribute("date1904"u8, out var d) && XmlText.ParseBoolean(d);
+                    Date1904 = x.TryGetAttribute("date1904"u8, out var d) && ExcelXml.ParseBoolean(d);
                 }
                 else if (x.Is("sheet"u8))
                 {
@@ -31,7 +32,7 @@ internal sealed class XlsxWorkbook : OpcWorkbook
                     var visibility = state.SequenceEqual("hidden"u8) ? ExcelSheetVisibility.Hidden
                         : state.SequenceEqual("veryHidden"u8) ? ExcelSheetVisibility.VeryHidden
                         : ExcelSheetVisibility.Visible;
-                    AddSheet(XmlText.DecodeString(name), visibility, XmlText.DecodeString(rid, false));
+                    AddSheet(ExcelXml.DecodeString(name), visibility, XmlText.DecodeString<ExcelXml>(rid));
                 }
             }
         }
@@ -46,7 +47,7 @@ internal sealed class XlsxWorkbook : OpcWorkbook
         {
             Dictionary<int, ExcelValueKind> custom = [];
             List<ExcelValueKind> kinds = [];
-            var x = new XmlSpanScanner(styles);
+            var x = new XmlSpanScanner<ExcelXml>(styles);
             bool inCellXfs = false, inNumFmts = false;
             while (x.Read())
             {
@@ -59,9 +60,9 @@ internal sealed class XlsxWorkbook : OpcWorkbook
                 }
                 else if (inNumFmts && x.Is("numFmt"u8))
                 {
-                    if (x.TryGetAttribute("numFmtId"u8, out var id) && XmlText.TryParseInt(id, out int fmtId)
+                    if (x.TryGetAttribute("numFmtId"u8, out var id) && ExcelXml.TryParseInt(id, out int fmtId)
                         && x.TryGetAttribute("formatCode"u8, out var code))
-                        custom[fmtId] = ExcelNumberFormat.Classify(XmlText.DecodeString(code, false));
+                        custom[fmtId] = ExcelNumberFormat.Classify(XmlText.DecodeString<ExcelXml>(code));
                 }
                 else if (x.Is("cellXfs"u8))
                 {
@@ -69,7 +70,7 @@ internal sealed class XlsxWorkbook : OpcWorkbook
                 }
                 else if (inCellXfs && x.Is("xf"u8))
                 {
-                    int fmtId = x.TryGetAttribute("numFmtId"u8, out var id) && XmlText.TryParseInt(id, out int v) ? v : 0;
+                    int fmtId = x.TryGetAttribute("numFmtId"u8, out var id) && ExcelXml.TryParseInt(id, out int v) ? v : 0;
                     kinds.Add(custom.TryGetValue(fmtId, out var kind) ? kind : ExcelNumberFormat.BuiltIn(fmtId));
                     x.SkipElement();
                 }
@@ -99,16 +100,16 @@ internal sealed class XlsxWorkbook : OpcWorkbook
     protected override ExcelTableInfo? ReadTable(string part, string sheet)
     {
         using var bytes = Package.ReadPart(part);
-        var x = new XmlSpanScanner(bytes.Span);
+        var x = new XmlSpanScanner<ExcelXml>(bytes.Span);
         while (x.Read())
         {
             if (x.Token != XmlToken.StartElement || !x.Is("table"u8)) continue;
             var nameAttr = x.TryGetAttribute("displayName"u8, out var dn) ? dn
                 : x.TryGetAttribute("name"u8, out var n) ? n : default;
             if (nameAttr.IsEmpty || !x.TryGetAttribute("ref"u8, out var range)) return null;
-            int header = x.TryGetAttribute("headerRowCount"u8, out var h) && XmlText.TryParseInt(h, out int hv) ? hv : 1;
-            int totals = x.TryGetAttribute("totalsRowCount"u8, out var t) && XmlText.TryParseInt(t, out int tv) ? tv : 0;
-            return new(XmlText.DecodeString(nameAttr, false), sheet, Encoding.UTF8.GetString(range), header, totals);
+            int header = x.TryGetAttribute("headerRowCount"u8, out var h) && ExcelXml.TryParseInt(h, out int hv) ? hv : 1;
+            int totals = x.TryGetAttribute("totalsRowCount"u8, out var t) && ExcelXml.TryParseInt(t, out int tv) ? tv : 0;
+            return new(XmlText.DecodeString<ExcelXml>(nameAttr), sheet, Encoding.UTF8.GetString(range), header, totals);
         }
         return null;
     }

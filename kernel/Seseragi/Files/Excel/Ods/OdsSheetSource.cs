@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.Excel.Reading;
+using Kaminari.Sazanami.Text.Xml;
 using Kaminari.Seseragi.Files.Excel.Xml;
 
 namespace Kaminari.Seseragi.Files.Excel.Ods;
@@ -141,7 +142,7 @@ internal sealed class OdsSheetSource : SheetSource
         // Whole markup only, also at the end: the table ends before the document's last tag.
         int end = buf.LastIndexOf((byte)'<');
         if (end <= 0) return Step.NeedMore;
-        var x = new XmlSpanScanner(buf[..end]);
+        var x = new XmlSpanScanner<ExcelXml>(buf[..end]);
         try
         {
             while (x.Read())
@@ -170,7 +171,7 @@ internal sealed class OdsSheetSource : SheetSource
     }
 
     // Each branch moves the depth itself: an element that is not empty opens one level.
-    private Step Start(ref XmlSpanScanner x, RowBuffer row)
+    private Step Start(ref XmlSpanScanner<ExcelXml> x, RowBuffer row)
     {
         bool empty = x.IsEmptyElement;
         if (_depth == 0)
@@ -200,7 +201,7 @@ internal sealed class OdsSheetSource : SheetSource
         else if (x.Is("table-row"u8))
         {
             _rowRepeat = Repeat(ref x, "number-rows-repeated"u8);
-            _rowStyle = x.TryGetAttribute("default-cell-style-name"u8, out var s) ? XmlText.DecodeString(s, false) : null;
+            _rowStyle = x.TryGetAttribute("default-cell-style-name"u8, out var s) ? XmlText.DecodeString<ExcelXml>(s) : null;
             row.Clear();
             _column = 0;
             if (empty)
@@ -217,7 +218,7 @@ internal sealed class OdsSheetSource : SheetSource
         {
             long repeat = Repeat(ref x, "number-columns-repeated"u8);
             if (x.TryGetAttribute("default-cell-style-name"u8, out var s))
-                _columnStyles.Add((_nextColumnDefinition, _nextColumnDefinition + repeat - 1, XmlText.DecodeString(s, false)));
+                _columnStyles.Add((_nextColumnDefinition, _nextColumnDefinition + repeat - 1, XmlText.DecodeString<ExcelXml>(s)));
             _nextColumnDefinition += repeat;
             Skip(empty);
         }
@@ -289,7 +290,7 @@ internal sealed class OdsSheetSource : SheetSource
         return Step.Row;
     }
 
-    private long Repeat(ref XmlSpanScanner x, ReadOnlySpan<byte> attribute)
+    private long Repeat(ref XmlSpanScanner<ExcelXml> x, ReadOnlySpan<byte> attribute)
     {
         if (!x.TryGetAttribute(attribute, out var raw)) return 1;
         if (!long.TryParse(XmlText.Trim(raw), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long n) || n < 1)
@@ -300,7 +301,7 @@ internal sealed class OdsSheetSource : SheetSource
     private string Address(long column) =>
         ExcelCellReference.Format((int)Math.Min(_nextRow, ExcelCellReference.MaxRows - 1), (int)Math.Min(column, ExcelCellReference.MaxColumns - 1));
 
-    private void StartCell(ref XmlSpanScanner x, RowBuffer row)
+    private void StartCell(ref XmlSpanScanner<ExcelXml> x, RowBuffer row)
     {
         _cellRepeat = Repeat(ref x, "number-columns-repeated"u8);
         _cellType = CellType.Empty;
@@ -336,7 +337,7 @@ internal sealed class OdsSheetSource : SheetSource
         }
         else if (type.SequenceEqual("float"u8) || type.SequenceEqual("percentage"u8) || type.SequenceEqual("currency"u8))
         {
-            if (!XmlText.TryParseDouble(value, out _cellNumber)) throw Bad("number", value);
+            if (!ExcelXml.TryParseDouble(value, out _cellNumber)) throw Bad("number", value);
             _cellType = CellType.Number;
         }
         else if (type.SequenceEqual("date"u8))
@@ -357,7 +358,7 @@ internal sealed class OdsSheetSource : SheetSource
         else if (type.SequenceEqual("boolean"u8))
         {
             _cellType = CellType.Boolean;
-            _cellNumber = XmlText.ParseBoolean(boolean) ? 1 : 0;
+            _cellNumber = ExcelXml.ParseBoolean(boolean) ? 1 : 0;
         }
         else if (type.SequenceEqual("string"u8))
         {
@@ -387,7 +388,7 @@ internal sealed class OdsSheetSource : SheetSource
     {
         Span<byte> last = _lastStyle;
         if (style.Length == _lastStyleLength && style.SequenceEqual(last[..style.Length])) return _lastStyleElapsed;
-        bool elapsed = _styles.IsElapsed(XmlText.DecodeString(style, false));
+        bool elapsed = _styles.IsElapsed(XmlText.DecodeString<ExcelXml>(style));
         if (style.Length <= last.Length)
         {
             style.CopyTo(last);
@@ -411,7 +412,7 @@ internal sealed class OdsSheetSource : SheetSource
     }
 
     // An element inside a cell: paragraphs (when the cell's text is its value) and what they hold.
-    private void CellContent(ref XmlSpanScanner x, RowBuffer row)
+    private void CellContent(ref XmlSpanScanner<ExcelXml> x, RowBuffer row)
     {
         bool empty = x.IsEmptyElement;
         if (_paragraphDepth < 0)
@@ -431,7 +432,7 @@ internal sealed class OdsSheetSource : SheetSource
         }
         if (x.Is("s"u8))
         {
-            int count = x.TryGetAttribute("c"u8, out var c) && XmlText.TryParseInt(c, out int n) && n > 0 ? n : 1;
+            int count = x.TryGetAttribute("c"u8, out var c) && ExcelXml.TryParseInt(c, out int n) && n > 0 ? n : 1;
             Append(row, (byte)' ', count);
             Skip(empty);
         }

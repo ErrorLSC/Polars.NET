@@ -47,7 +47,7 @@ Each folder's README says what it holds, which type to use for what, and the rul
 |---|---|
 | [Encodings](Encodings/README.md) | Bit packing, varints, byte stream split, Protocol Buffers, dictionaries |
 | [Compression](Compression/README.md) | LZ4, Zstandard, Snappy, LZO and DEFLATE over spans |
-| [Text](Text/README.md) | Encodings into and out of UTF-8, CSV record starts, numbers and temporal values as text, value inference |
+| [Text](Text/README.md) | Encodings into and out of UTF-8, CSV record starts, numbers and temporal values as text, value inference, XML in memory |
 | [Json](Json/README.md) | A token reader over UTF-8 in a span, documents read by field name, top-level arrays cut for parallel reads |
 | [Variants](Variants/README.md) | The Parquet Variant encoding: read, built, rendered as JSON and parsed, shredded and put back, looked up by path |
 | [Geo](Geo/README.md) | Well-known binary geometries, their bounds, GeoArrow metadata and CRS |

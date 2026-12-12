@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Text.Xml;
 using Kaminari.Seseragi.Files.Excel.Xml;
 
 namespace Kaminari.Seseragi.Files.Excel.Ods;
@@ -21,7 +22,7 @@ internal sealed class OdsStyles
     public bool Date1904 { get; private set; }
 
     /// <summary>Takes in a start or end element of a styles or settings section.</summary>
-    public void Observe(ref XmlSpanScanner x)
+    public void Observe(ref XmlSpanScanner<ExcelXml> x)
     {
         if (x.Token == XmlToken.EndElement)
         {
@@ -35,24 +36,24 @@ internal sealed class OdsStyles
             if (!x.TryGetAttribute("name"u8, out var n) || !x.TryGetAttribute("family"u8, out var family)) return;
             if (family.SequenceEqual("table-cell"u8))
             {
-                string? data = x.TryGetAttribute("data-style-name"u8, out var d) ? XmlText.DecodeString(d, false) : null;
-                string? parent = x.TryGetAttribute("parent-style-name"u8, out var p) ? XmlText.DecodeString(p, false) : null;
-                _cellStyles[XmlText.DecodeString(n, false)] = (data, parent);
+                string? data = x.TryGetAttribute("data-style-name"u8, out var d) ? XmlText.DecodeString<ExcelXml>(d) : null;
+                string? parent = x.TryGetAttribute("parent-style-name"u8, out var p) ? XmlText.DecodeString<ExcelXml>(p) : null;
+                _cellStyles[XmlText.DecodeString<ExcelXml>(n)] = (data, parent);
             }
             else if (family.SequenceEqual("table"u8) && !x.IsEmptyElement)
             {
-                _tableStyle = XmlText.DecodeString(n, false);
+                _tableStyle = XmlText.DecodeString<ExcelXml>(n);
             }
         }
         else if (name.SequenceEqual("table-properties"u8))
         {
-            if (_tableStyle is not null && x.TryGetAttribute("display"u8, out var display) && !XmlText.ParseBoolean(display))
+            if (_tableStyle is not null && x.TryGetAttribute("display"u8, out var display) && !ExcelXml.ParseBoolean(display))
                 _hiddenTables.Add(_tableStyle);
         }
         else if (name.SequenceEqual("time-style"u8))
         {
-            if (x.TryGetAttribute("name"u8, out var n) && x.TryGetAttribute("truncate-on-overflow"u8, out var t) && !XmlText.ParseBoolean(t))
-                _elapsedDataStyles.Add(XmlText.DecodeString(n, false));
+            if (x.TryGetAttribute("name"u8, out var n) && x.TryGetAttribute("truncate-on-overflow"u8, out var t) && !ExcelXml.ParseBoolean(t))
+                _elapsedDataStyles.Add(XmlText.DecodeString<ExcelXml>(n));
         }
         else if (name.SequenceEqual("null-date"u8))
         {

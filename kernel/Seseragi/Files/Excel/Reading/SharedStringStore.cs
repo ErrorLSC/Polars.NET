@@ -1,4 +1,5 @@
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Text.Xml;
 
 namespace Kaminari.Seseragi.Files.Excel.Reading;
 
@@ -47,7 +48,7 @@ internal sealed class SharedStringStore : ISharedStrings, IXmlTextTarget, IDispo
     {
         if (raw.IsEmpty) return 0;
         int at = Length;
-        int n = Xml.XmlText.Decode(raw, cdata, Reserve(raw.Length));
+        int n = XmlText.Decode<Xml.ExcelXml>(raw, cdata, Reserve(raw.Length));
         Truncate(at + n);
         return n;
     }

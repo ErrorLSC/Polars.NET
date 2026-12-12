@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Text.Xml;
 using Kaminari.Seseragi.Files.Excel.Xml;
 
 namespace Kaminari.Seseragi.Files.Excel.Packaging;
@@ -66,7 +67,7 @@ internal sealed class OpcPackage : IDisposable
         if (start < 0)
         {
             part.Dispose();
-            throw XmlText.Utf16Part();
+            throw ExcelXml.Utf16Part();
         }
         return part.From(start);
     }
@@ -167,15 +168,15 @@ internal sealed class OpcPackage : IDisposable
         if (!HasPart(relsName)) return [];
         using var bytes = ReadPart(relsName);
         List<OpcRelationship> list = [];
-        var x = new XmlSpanScanner(bytes.Span);
+        var x = new XmlSpanScanner<ExcelXml>(bytes.Span);
         while (x.Read())
         {
             if (x.Token != XmlToken.StartElement || !x.Is("Relationship"u8)) continue;
             if (x.TryGetAttribute("TargetMode"u8, out var mode) && mode.SequenceEqual("External"u8)) continue;
             if (!x.TryGetAttribute("Id"u8, out var id) || !x.TryGetAttribute("Type"u8, out var type)
                 || !x.TryGetAttribute("Target"u8, out var target)) continue;
-            list.Add(new(XmlText.DecodeString(id, false), XmlText.DecodeString(type, false),
-                Resolve(dir, Uri.UnescapeDataString(XmlText.DecodeString(target, false)))));
+            list.Add(new(XmlText.DecodeString<ExcelXml>(id), XmlText.DecodeString<ExcelXml>(type),
+                Resolve(dir, Uri.UnescapeDataString(XmlText.DecodeString<ExcelXml>(target)))));
         }
         return list;
     }

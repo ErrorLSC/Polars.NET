@@ -1,4 +1,5 @@
 using Kaminari.Seseragi.Files.Excel.Reading;
+using Kaminari.Sazanami.Text.Xml;
 using Kaminari.Seseragi.Files.Excel.Xml;
 
 namespace Kaminari.Seseragi.Files.Excel.Xlsx;
@@ -78,10 +79,10 @@ internal sealed class XlsxSharedStrings
     private void AddString(ReadOnlySpan<byte> si)
     {
         int start = _store.Length;
-        var x = new XmlSpanScanner(si);
+        var x = new XmlSpanScanner<ExcelXml>(si);
         ReadRuns(ref x, _store, default);
         // Escapes may span text tokens split by CDATA; decode over the whole string.
-        if (_store.Length > start) _store.Truncate(start + XmlText.DecodeEscapes(_store.Since(start)));
+        if (_store.Length > start) _store.Truncate(start + ExcelXml.DecodeEscapes(_store.Since(start)));
         _store.EndString();
     }
 
@@ -90,7 +91,7 @@ internal sealed class XlsxSharedStrings
     /// outside phonetic runs (<c>&lt;rPh&gt;</c>), entities decoded, up to the end tag <paramref name="end"/> (or the
     /// end of the input when empty). False when the input ends first.
     /// </summary>
-    internal static bool ReadRuns<T>(ref XmlSpanScanner x, T target, ReadOnlySpan<byte> end) where T : IXmlTextTarget
+    internal static bool ReadRuns<T>(ref XmlSpanScanner<ExcelXml> x, T target, ReadOnlySpan<byte> end) where T : IXmlTextTarget
     {
         int phonetic = 0;
         bool inText = false;

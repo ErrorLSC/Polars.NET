@@ -29,6 +29,7 @@ a decoder or a record splitter of your own.
 | UTC offsets of a time zone at any instant; the instant a wall-clock time stands for | `TimeZoneOffsets` (`For`, `OffsetAt`, `TryUtcOf`) |
 | The kind of value a CSV field holds | `ValueInference` (the CSV reader's rules) / `TextValues` (CSV fields and Hive partition values) |
 | A glob over '/'-separated paths | `GlobPattern` |
+| XML in memory without `System.Xml` (workbook parts, object stores' answers): tokens, attributes, entities decoded | [`Xml`](Xml/README.md) (`XmlSpanScanner<TRefusal>`, `XmlText`) |
 | Sizes in bytes as people write them (`512MiB`, `1.5GB`) | `ByteSizes` (`TryParseSpark`: as Spark reads a setting, `128mb` = 128 MiB) |
 
 ## Encodings

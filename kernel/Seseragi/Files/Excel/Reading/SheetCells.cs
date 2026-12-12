@@ -1,4 +1,5 @@
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Text.Xml;
 
 namespace Kaminari.Seseragi.Files.Excel.Reading;
 
@@ -162,7 +163,7 @@ internal sealed class RowBuffer : IDisposable, IXmlTextTarget
     public int AppendXmlText(ReadOnlySpan<byte> raw, bool cdata)
     {
         if (raw.IsEmpty) return 0;
-        int n = Xml.XmlText.Decode(raw, cdata, ReserveText(raw.Length));
+        int n = XmlText.Decode<Xml.ExcelXml>(raw, cdata, ReserveText(raw.Length));
         CommitText(n);
         return n;
     }

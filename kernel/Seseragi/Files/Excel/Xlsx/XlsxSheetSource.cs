@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Text;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.Excel.Reading;
+using Kaminari.Sazanami.Text.Xml;
 using Kaminari.Seseragi.Files.Excel.Xml;
 
 namespace Kaminari.Seseragi.Files.Excel.Xlsx;
@@ -83,7 +84,7 @@ internal sealed class XlsxSheetSource : SheetSource
 
         void ReadDimension(ReadOnlySpan<byte> head)
         {
-            var x = new XmlSpanScanner(head);
+            var x = new XmlSpanScanner<ExcelXml>(head);
             while (x.Read())
             {
                 if (x.Token != XmlToken.StartElement || !x.Is("dimension"u8)) continue;
@@ -152,7 +153,7 @@ internal sealed class XlsxSheetSource : SheetSource
             if (rest[gt - 1] == (byte)'/')
             {
                 // <row r="…"/>: no cells.
-                var x = new XmlSpanScanner(rest[..(gt + 1)]);
+                var x = new XmlSpanScanner<ExcelXml>(rest[..(gt + 1)]);
                 x.Read();
                 RowNumber(ref x);
                 _reader.Consume(lt + gt + 1);
@@ -173,12 +174,12 @@ internal sealed class XlsxSheetSource : SheetSource
         }
     }
 
-    private int RowNumber(ref XmlSpanScanner x)
+    private int RowNumber(ref XmlSpanScanner<ExcelXml> x)
     {
         int row = _nextRow;
         if (x.TryGetAttribute("r"u8, out var r))
         {
-            if (!XmlText.TryParseInt(r, out int n) || n < 1 || n > ExcelCellReference.MaxRows)
+            if (!ExcelXml.TryParseInt(r, out int n) || n < 1 || n > ExcelCellReference.MaxRows)
                 throw new ExcelFormatException($"Invalid row number '{Utf8Text.Shown(r)}'.");
             row = n - 1;
         }
@@ -190,7 +191,7 @@ internal sealed class XlsxSheetSource : SheetSource
     {
         row.Clear();
         row.SharedStrings = _sharedStrings;
-        var x = new XmlSpanScanner(xml);
+        var x = new XmlSpanScanner<ExcelXml>(xml);
         x.Read(); // <row>
         row.Row = RowNumber(ref x);
         int nextColumn = 0;
@@ -216,7 +217,7 @@ internal sealed class XlsxSheetSource : SheetSource
                             throw new ExcelFormatException($"Invalid cell reference '{Utf8Text.Shown(a.Value)}'.");
                         break;
                     case (byte)'s':
-                        if (XmlText.TryParseInt(a.Value, out int style) && (uint)style < (uint)_styles.Length) kind = _styles[style];
+                        if (ExcelXml.TryParseInt(a.Value, out int style) && (uint)style < (uint)_styles.Length) kind = _styles[style];
                         break;
                     case (byte)'t':
                         type = a.Value;
@@ -230,7 +231,7 @@ internal sealed class XlsxSheetSource : SheetSource
     }
 
     // Text without characters (a formula's "", an empty shared string) is an empty cell, as calamine reads it.
-    private static void ParseCell(ref XmlSpanScanner x, RowBuffer row, int column, ExcelValueKind kind, ReadOnlySpan<byte> type,
+    private static void ParseCell(ref XmlSpanScanner<ExcelXml> x, RowBuffer row, int column, ExcelValueKind kind, ReadOnlySpan<byte> type,
         SharedStringStore? sharedStrings)
     {
         ReadOnlySpan<byte> value = default;
@@ -272,7 +273,7 @@ internal sealed class XlsxSheetSource : SheetSource
         switch (type.Length == 1 ? type[0] : type.SequenceEqual("str"u8) ? (byte)'f' : type.SequenceEqual("inlineStr"u8) ? (byte)'i' : (byte)'?')
         {
             case (byte)'n':
-                if (!hasValue || value.IsEmpty || !XmlText.TryParseNumber(value, out double number))
+                if (!hasValue || value.IsEmpty || !ExcelXml.TryParseNumber(value, out double number))
                 {
                     if (hasValue && !value.IsEmpty) throw new ExcelFormatException($"Invalid number '{Utf8Text.Shown(value)}' in cell {ExcelCellReference.Format(row.Row, column)}.");
                     row.RemoveLast();
@@ -284,7 +285,7 @@ internal sealed class XlsxSheetSource : SheetSource
                 return;
             case (byte)'s':
                 if (!hasValue) row.RemoveLast();
-                else if (!XmlText.TryParseInt(value, out int index))
+                else if (!ExcelXml.TryParseInt(value, out int index))
                     throw new ExcelFormatException($"Invalid shared string index '{Utf8Text.Shown(value)}' in cell {ExcelCellReference.Format(row.Row, column)}.");
                 else if (RowBuffer.IsEmptyString((uint)index, sharedStrings)) row.RemoveLast();
                 else
@@ -301,7 +302,7 @@ internal sealed class XlsxSheetSource : SheetSource
                     return;
                 }
                 int n = row.AppendXmlText(value, valueCData);
-                n = XmlText.DecodeEscapes(row.TextRange(textStart, n));
+                n = ExcelXml.DecodeEscapes(row.TextRange(textStart, n));
                 row.TruncateText(textStart + n);
                 if (n == 0)
                 {
@@ -329,7 +330,7 @@ internal sealed class XlsxSheetSource : SheetSource
                     row.RemoveLast();
                     return;
                 }
-                if (!XmlText.TryParseBoolean(value, out bool boolean))
+                if (!ExcelXml.TryParseBoolean(value, out bool boolean))
                     throw new ExcelFormatException($"Invalid boolean '{Utf8Text.Shown(value)}' in cell {ExcelCellReference.Format(row.Row, column)}.");
                 cell.Type = CellType.Boolean;
                 cell.Number = boolean ? 1 : 0;
@@ -353,12 +354,12 @@ internal sealed class XlsxSheetSource : SheetSource
     }
 
     // <is>: text of its <t> elements outside <rPh>, appended to the row text; returns the decoded length.
-    private static int ReadInline(ref XmlSpanScanner x, RowBuffer row)
+    private static int ReadInline(ref XmlSpanScanner<ExcelXml> x, RowBuffer row)
     {
         int start = row.TextLength;
         if (x.IsEmptyElement) return 0;
         if (!XlsxSharedStrings.ReadRuns(ref x, row, "is"u8)) throw new ExcelFormatException("An inline string is not closed.");
-        int n = XmlText.DecodeEscapes(row.TextRange(start, row.TextLength - start));
+        int n = ExcelXml.DecodeEscapes(row.TextRange(start, row.TextLength - start));
         row.TruncateText(start + n);
         return n;
     }

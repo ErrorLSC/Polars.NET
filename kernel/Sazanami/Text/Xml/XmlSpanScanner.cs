@@ -1,6 +1,6 @@
-namespace Kaminari.Seseragi.Files.Excel.Xml;
+namespace Kaminari.Sazanami.Text.Xml;
 
-/// <summary>Token kinds of <see cref="XmlSpanScanner"/>.</summary>
+/// <summary>Token kinds of <see cref="XmlSpanScanner{TRefusal}"/>.</summary>
 internal enum XmlToken : byte
 {
     None,
@@ -11,13 +11,29 @@ internal enum XmlToken : byte
 }
 
 /// <summary>
+/// What malformed XML is refused with: each reader throws its own exception (a workbook's, a store answer's), chosen
+/// by the scanner's type argument, so nothing is caught and thrown again.
+/// </summary>
+internal interface IXmlRefusal
+{
+    /// <summary>The exception for malformed XML, <paramref name="message"/> naming what is wrong.</summary>
+    static abstract Exception Malformed(string message);
+}
+
+/// <summary>Malformed XML refused with a plain <see cref="FormatException"/>.</summary>
+internal readonly struct XmlFormatRefusal : IXmlRefusal
+{
+    public static Exception Malformed(string message) => new FormatException(message);
+}
+
+/// <summary>
 /// A forward-only, allocation-free XML tokenizer over complete UTF-8 text in memory. Element and attribute names
 /// come without their namespace prefix (OOXML parts may be written with any prefix, and strict OOXML uses other
 /// namespace URIs, so matching by local name covers both). Comments, processing instructions and a DOCTYPE are
 /// skipped; entities are never expanded by the scanner (see <see cref="XmlText"/>); CDATA sections are text tokens
-/// with <see cref="IsCData"/> set.
+/// with <see cref="IsCData"/> set. Malformed markup is refused with <typeparamref name="TRefusal"/>'s exception.
 /// </summary>
-internal ref struct XmlSpanScanner(ReadOnlySpan<byte> input)
+internal ref struct XmlSpanScanner<TRefusal>(ReadOnlySpan<byte> input) where TRefusal : struct, IXmlRefusal
 {
     private readonly ReadOnlySpan<byte> _input = input;
     private int _nameStart, _nameLength, _attrStart, _attrLength, _textStart, _textLength;
@@ -208,7 +224,7 @@ internal ref struct XmlSpanScanner(ReadOnlySpan<byte> input)
         return k < 0 ? s.Length : limit + k;
     }
 
-    private static ExcelFormatException Malformed(string what) => new($"Malformed XML: {what}.");
+    private static Exception Malformed(string what) => TRefusal.Malformed($"Malformed XML: {what}.");
 }
 
 /// <summary>
