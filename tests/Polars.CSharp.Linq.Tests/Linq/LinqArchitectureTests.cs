@@ -82,9 +82,10 @@ public partial class LinqArchitectureTests
     // Seseragi.Files.IO too: the file store contracts and the write stream every store's uploads share (FileWriteStream),
     // which moved there from the lakehouse when the dataset writers came; nothing else of the file formats.
     // Sazanami.Concurrency too: DualMode, by which each storage call runs blocking or asynchronously from one implementation.
+    // Sazanami.Text too: the UTF-8 text kernels answers are read with (a body's first line cut at a character).
     [GeneratedRegex(
-        @"^\s*using\s+(?!System\b|Kaminari\.Seseragi\.Lakehouse\.(Storage|Engine)\b|Kaminari\.Sazanami\.(Network|Buffers|Concurrency)\b|Kaminari\.Seseragi\.Files\.IO\b)[\w.]+\s*;"
-        + @"|\bKaminari\.Samidare\b|\bKaminari\.Sazanami\.(?!Network\b|Buffers\b|Concurrency\b)\w+"
+        @"^\s*using\s+(?!System\b|Kaminari\.Seseragi\.Lakehouse\.(Storage|Engine)\b|Kaminari\.Sazanami\.(Network|Buffers|Concurrency|Text)\b|Kaminari\.Seseragi\.Files\.IO\b)[\w.]+\s*;"
+        + @"|\bKaminari\.Samidare\b|\bKaminari\.Sazanami\.(?!Network\b|Buffers\b|Concurrency\b|Text\b)\w+"
         + @"|\bKaminari\.Seseragi\.Lakehouse\.(?!Storage\b|Engine\b)\w+"
         + @"|\bKaminari\.Seseragi\.Files\.(?!IO\b)\w+")]
     private static partial Regex ForbiddenInStorage();
@@ -100,7 +101,7 @@ public partial class LinqArchitectureTests
             .Select(x => $"{Path.GetRelativePath(root, x.path)}:{x.number}: {x.line.Trim()}")
             .ToList();
 
-        Assert.True(violations.Count == 0, "Storage may use only System.*, Lakehouse.Engine, Sazanami.Network, Sazanami.Buffers, Sazanami.Concurrency and Seseragi.Files.IO:\n" + string.Join('\n', violations));
+        Assert.True(violations.Count == 0, "Storage may use only System.*, Lakehouse.Engine, Sazanami.Network, Sazanami.Buffers, Sazanami.Concurrency, Sazanami.Text and Seseragi.Files.IO:\n" + string.Join('\n', violations));
     }
 
     // The product's own names are no mention of the backend: its settings' environment variables (POLARS_NET_…).

@@ -20,7 +20,7 @@ public enum CloudKind
 }
 
 /// <summary>
-/// The URL schemes of object stores the engine reads (its object store's: Polars' <c>CloudScheme</c> also names
+/// The URL schemes of object stores the engine reads (its object store's: the engine's own scheme table also names
 /// <c>gcs</c>, which the object store refuses), one table for the managed clients and for the engine's cloud settings.
 /// </summary>
 public static class CloudSchemes

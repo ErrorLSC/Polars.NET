@@ -9,7 +9,7 @@ namespace Kaminari.Seseragi.Lakehouse.Delta;
 /// A file's partition value as the log keeps it (text) read as its column's type: the one reading of the log's
 /// <c>partitionValues</c> that every reader of a Delta table shares (scans, file skipping, checkpoints, UniForm,
 /// CONVERT). Text with exactly one meaning reads; text whose value would be a guess is refused, as the
-/// delta-kernel-rs readers (DuckDB, delta-rs, Polars) and Trino refuse it (Spark's cast reads some of it, and its
+/// delta-kernel-rs readers (DuckDB, delta-rs, the engine) and Trino refuse it (Spark's cast reads some of it, and its
 /// filters then fail on it):
 /// <list type="bullet">
 /// <item>null, or an empty string, is null for every type, a string's too (the protocol's rule);</item>
