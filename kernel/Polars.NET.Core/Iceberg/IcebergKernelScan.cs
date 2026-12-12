@@ -52,7 +52,7 @@ public static class IcebergKernelScan
     /// <param name="async">Whether the table's metadata and manifest list are read, and its scan planned, asynchronously
     /// (the schema of its first data file is read in place).</param>
     /// <param name="cancellationToken">Cancels the reads that make the frame; the frame's runs are not.</param>
-    public static ValueTask<LazyFrameHandle> ScanAsync(
+    public static async ValueTask<LazyFrameHandle> ScanAsync(
         string location, long? snapshotId, string? reference, DateTimeOffset? asOf, string? includePathColumn, CloudArgs? cloud, bool async,
         CancellationToken cancellationToken, bool includeRowLineage = false)
     {
@@ -62,9 +62,11 @@ public static class IcebergKernelScan
         (string root, string? metadataFile) = Split(location.Trim());
         // The table's storage (its metadata and manifests, read while the frame is made and as its runs plan): kept by
         // the scan, released with it.
-        IFileSystem fileSystem = StoragePaths.IsUrl(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
-        return ScanAsync(fileSystem, metadataFile, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, location, async, cancellationToken,
-            owner: fileSystem as IDisposable, hooks: includeRowLineage ? new ScanHooks(RowLineage: true) : null);
+        IFileSystem fileSystem = StoragePaths.IsUrl(root)
+            ? await ObjectStoreFileSystem.OpenCoreAsync(root, cloud, null, async, cancellationToken).ConfigureAwait(false)
+            : new LocalFileSystem(root);
+        return await ScanAsync(fileSystem, metadataFile, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, location, async, cancellationToken,
+            owner: fileSystem as IDisposable, hooks: includeRowLineage ? new ScanHooks(RowLineage: true) : null).ConfigureAwait(false);
 
         string Resolve(string path) => StoragePaths.Combine(root, path);
     }

@@ -46,7 +46,7 @@ internal static partial class DeltaKernelAlter
     /// <exception cref="DeltaTableNotFoundException">There is no table at the path.</exception>
     public static async ValueTask<TableDetail> DetailAsync(string tablePath, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
-        var (fileSystem, _) = TableStorage.Open(tablePath, cloud);
+        var (fileSystem, _) = await TableStorage.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
         try
         {
             Snapshot table = await DeltaKernelWrite.TryLoadAsync(fileSystem, async, cancellationToken).ConfigureAwait(false)

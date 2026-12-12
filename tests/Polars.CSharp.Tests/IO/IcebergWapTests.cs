@@ -472,7 +472,7 @@ public class IcebergWapTests
     {
         using var dir = new TempDirectory("iceberg-wap-");
         string table = Table(dir);
-        using IcebergTableFiles t = IcebergKernelWrite.Open(table, null);
+        using IcebergTableFiles t = Kaminari.Sazanami.Concurrency.DualMode.Sync(IcebergKernelWrite.OpenAsync(table, null, async: false, default));
         using PathTable loaded = PathTables.Load(t.Store, t.Root)!;
         using var target = new Racing(t, loaded, () => Append(table, 9, "z", wapId: "same"));
         using DataFrame three = DataFrame.From<Row>([new(3, "a")]);
@@ -486,7 +486,7 @@ public class IcebergWapTests
     /// <summary>Publishes <paramref name="wapId"/>, its first commit beaten by <paramref name="meanwhile"/>; how often the table was read again.</summary>
     private static async Task<int> RacedPublishAsync(string table, string wapId, Action meanwhile)
     {
-        using IcebergTableFiles t = IcebergKernelWrite.Open(table, null);
+        using IcebergTableFiles t = Kaminari.Sazanami.Concurrency.DualMode.Sync(IcebergKernelWrite.OpenAsync(table, null, async: false, default));
         using PathTable loaded = PathTables.Load(t.Store, t.Root)!;
         using var target = new Racing(t, loaded, meanwhile);
         await IcebergMaintenance.CherryPickAsync(t, target, null, wapId, async: true, default);

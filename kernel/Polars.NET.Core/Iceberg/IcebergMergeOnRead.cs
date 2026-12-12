@@ -51,7 +51,7 @@ internal static class IcebergMergeOnRead
             TableMetadata m = target.Metadata;
             if (Kaminari.Seseragi.Lakehouse.Iceberg.Writing.SnapshotProducer.Head(m, branch, target.Name) is not { } snapshot) return null;
             TableLocations locations = TableLocations.Of(m);
-            IWritableFileSystem store = t.Files(locations);
+            IWritableFileSystem store = await t.FilesAsync(locations, async, cancellationToken).ConfigureAwait(false);
             IsolationLevel isolation = Isolation.Of(m.Properties, "delete");
             List<ContentFile> written = [];
             Dictionary<string, DeletedRows> positions = [];

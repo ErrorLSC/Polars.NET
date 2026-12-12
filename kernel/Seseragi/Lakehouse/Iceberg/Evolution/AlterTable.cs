@@ -18,13 +18,13 @@ internal static class AlterTable
     /// <param name="target">The table.</param>
     /// <param name="edits">The edits, in order (each sees what the ones before it made).</param>
     /// <param name="files">The storage of the table's files rooted where the locations place them, for the manifest list of
-    /// an empty snapshot; null when the edits make none.</param>
+    /// an empty snapshot (opened in the mode given); null when the edits make none.</param>
     /// <param name="async">Whether to run asynchronously.</param>
     /// <param name="cancellationToken">Cancels until the commit is sent.</param>
     /// <returns>The change committed; null when the edits change nothing (nothing is committed).</returns>
     /// <exception cref="IcebergException">An edit is not one the table takes, the table is not of format version 2 or 3, or other
     /// writers committed first every time.</exception>
-    public static async ValueTask<TableChange?> RunAsync(ICommitTarget target, IReadOnlyList<TableEdit> edits, Func<TableLocations, IWritableFileSystem>? files,
+    public static async ValueTask<TableChange?> RunAsync(ICommitTarget target, IReadOnlyList<TableEdit> edits, Func<TableLocations, bool, CancellationToken, ValueTask<IWritableFileSystem>>? files,
         bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(edits);
@@ -70,11 +70,11 @@ internal static class AlterTable
     /// <summary>
     /// An empty snapshot of <paramref name="m"/> (no parent, no manifest: Java's fast append of nothing), its manifest list written.
     /// </summary>
-    private static async ValueTask<(Snapshot, IWritableFileSystem, string)> EmptySnapshotAsync(TableMetadata m, Func<TableLocations, IWritableFileSystem> files,
+    private static async ValueTask<(Snapshot, IWritableFileSystem, string)> EmptySnapshotAsync(TableMetadata m, Func<TableLocations, bool, CancellationToken, ValueTask<IWritableFileSystem>> files,
         bool async, CancellationToken cancellationToken)
     {
         TableLocations locations = TableLocations.Of(m);
-        IWritableFileSystem store = files(locations);
+        IWritableFileSystem store = await files(locations, async, cancellationToken).ConfigureAwait(false);
         long id = SnapshotProducer.NewSnapshotId(m), sequence = m.LastSequenceNumber + 1;
         string list = locations.MetadataFile($"snap-{id}-1-{Guid.NewGuid()}.avro");
         long? firstRowId = RowIds.First(m);

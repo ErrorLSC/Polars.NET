@@ -175,7 +175,7 @@ public class IcebergBranchWriteTests
     /// </summary>
     private static async Task<int> RacedDeleteAsync(string table, Expr predicate, Action meanwhile)
     {
-        using IcebergTableFiles t = IcebergKernelWrite.Open(table, null);
+        using IcebergTableFiles t = Kaminari.Sazanami.Concurrency.DualMode.Sync(IcebergKernelWrite.OpenAsync(table, null, async: false, default));
         using PathTable loaded = PathTables.Load(t.Store, t.Root)!;
         using var target = new Racing(t, loaded, meanwhile);
         using Expr owned = predicate;

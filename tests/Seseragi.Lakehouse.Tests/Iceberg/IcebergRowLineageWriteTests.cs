@@ -213,7 +213,7 @@ public sealed class IcebergRowLineageWriteTests
         LocalFileSystem fs = Table(dir.Path, 3);
         using (PathTable t = PathTables.Load(fs, dir.Path)!)
         using (var target = new PathTarget(fs, t, dir.Path))
-            await AlterTable.RunAsync(target, [new TableEdit.CreateBranch("b1", null, new RefRetention())], _ => fs, async: true, default);
+            await AlterTable.RunAsync(target, [new TableEdit.CreateBranch("b1", null, new RefRetention())], (_, _, _) => ValueTask.FromResult<IWritableFileSystem>(fs), async: true, default);
         TableMetadata m = Metadata(fs);
         Snapshot empty = m.Snapshots.Single();
         Assert.Equal((0L, 0L, 0L), (empty.FirstRowId!.Value, empty.AddedRows!.Value, m.NextRowId!.Value));
@@ -316,7 +316,7 @@ public sealed class IcebergRowLineageWriteTests
         LocalFileSystem fs = Table(dir.Path, 2);
         using (PathTable t = PathTables.Load(fs, dir.Path)!)
         using (var target = new PathTarget(fs, t, dir.Path))
-            await AlterTable.RunAsync(target, [new TableEdit.UpgradeFormatVersion(3), new TableEdit.CreateBranch("b1", null, new RefRetention())], _ => fs,
+            await AlterTable.RunAsync(target, [new TableEdit.UpgradeFormatVersion(3), new TableEdit.CreateBranch("b1", null, new RefRetention())], (_, _, _) => ValueTask.FromResult<IWritableFileSystem>(fs),
                 async: false, default);
         TableMetadata m = Metadata(fs);
         Snapshot empty = m.Snapshots.Single();

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Globalization;
 using System.Text;
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Storage;
@@ -101,18 +102,44 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
             _ => ObjectStoreBackend.Auto,
         };
 
-    /// <summary>Opens the store behind a table location.</summary>
+    /// <summary>Opens the store behind a table location (blocking: see <see cref="OpenAsync(string, CloudArgs?, ObjectStoreBackend?, CancellationToken)"/>).</summary>
     /// <param name="tableUrl">The table location: a cloud URL or a local path.</param>
     /// <param name="cloud">Cloud settings; null for none.</param>
     /// <param name="backend">The implementation to use; null for <see cref="ConfiguredBackend"/>.</param>
     /// <exception cref="PolarsException">The location's scheme is one the engine's object store does not read (<c>gcs://</c>).</exception>
     public ObjectStoreFileSystem(string tableUrl, CloudArgs? cloud = null, ObjectStoreBackend? backend = null)
+        : this(DualMode.Sync(OpenPartsAsync(tableUrl, cloud, backend, async: false, default)))
+    {
+    }
+
+    private ObjectStoreFileSystem(Parts parts)
+    {
+        (_root, _cloud, _managed, _handle) = parts;
+    }
+
+    /// <summary>
+    /// Opens the store behind a table location without blocking: an S3 bucket named without a region or an endpoint has
+    /// its region asked for asynchronously. The native store opens on the calling thread (it has blocking calls only).
+    /// </summary>
+    /// <inheritdoc cref="ObjectStoreFileSystem(string, CloudArgs?, ObjectStoreBackend?)"/>
+    public static ValueTask<ObjectStoreFileSystem> OpenAsync(string tableUrl, CloudArgs? cloud = null, ObjectStoreBackend? backend = null,
+        CancellationToken cancellationToken = default) =>
+        OpenCoreAsync(tableUrl, cloud, backend, async: true, cancellationToken);
+
+    /// <summary>Opens the store behind a table location, asynchronously or (false) on the calling thread.</summary>
+    internal static async ValueTask<ObjectStoreFileSystem> OpenCoreAsync(string tableUrl, CloudArgs? cloud, ObjectStoreBackend? backend, bool async,
+        CancellationToken cancellationToken) =>
+        new(await OpenPartsAsync(tableUrl, cloud, backend, async, cancellationToken).ConfigureAwait(false));
+
+    private readonly record struct Parts(string Root, CloudArgs Cloud, CloudFileSystem? Managed, StorageHandle? Handle);
+
+    private static async ValueTask<Parts> OpenPartsAsync(string tableUrl, CloudArgs? cloud, ObjectStoreBackend? backend, bool async,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(tableUrl);
         if (CloudSchemes.MisspelledScheme(tableUrl) is { } why) throw new PolarsException(why + ".");
         cloud ??= CloudArgs.Local;
-        _root = tableUrl.TrimEnd('/');
-        _cloud = cloud;
+        string root = tableUrl.TrimEnd('/');
         backend ??= ConfiguredBackend;
 
         if (backend != ObjectStoreBackend.Native)
@@ -120,13 +147,13 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
             Dictionary<string, string> options = Options(cloud);
             RenewableCredentials? renewable = HostCredentials.Find(options);
             options.Remove(HostCredentials.Key);
-            _managed = CloudStorage.TryOpen(_root, options, Retry(cloud), out string? reason, renewable);
-            if (_managed is not null) return;
+            var (managed, reason) = await CloudStorage.TryOpenAsync(root, options, Retry(cloud), renewable, async, cancellationToken).ConfigureAwait(false);
+            if (managed is not null) return new Parts(root, cloud, managed, null);
             if (backend == ObjectStoreBackend.Managed)
-                throw new NotSupportedException($"The managed object store cannot open '{_root}': {reason}.");
+                throw new NotSupportedException($"The managed object store cannot open '{root}': {reason}.");
         }
 
-        _handle = ErrorHelper.Check(NativeBindings.pl_storage_open(
+        StorageHandle handle = ErrorHelper.Check(NativeBindings.pl_storage_open(
             tableUrl,
             cloud.Provider,
             cloud.Retries,
@@ -137,6 +164,7 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
             cloud.Keys,
             cloud.Values,
             (nuint)(cloud.Keys?.Length ?? 0)));
+        return new Parts(root, cloud, null, handle);
 
         static RetrySettings Retry(CloudArgs cloud) => new(
             (int)Math.Min(cloud.Retries, int.MaxValue),

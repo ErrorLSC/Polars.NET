@@ -50,8 +50,8 @@ internal static class DeltaKernelClone
         if (sourceRoot == targetRoot || targetRoot.StartsWith(sourceRoot + "/", StringComparison.Ordinal))
             throw new DeltaException($"Cannot clone {sourcePath} into {targetPath}: the clone cannot be inside the source table.");
 
-        var (source, _) = TableStorage.Open(sourcePath, cloud);
-        IWritableFileSystem target = TableStorage.Open(targetPath, cloud).Store;
+        var (source, _) = await TableStorage.OpenAsync(sourcePath, cloud, async, cancellationToken).ConfigureAwait(false);
+        IWritableFileSystem target = (await TableStorage.OpenAsync(targetPath, cloud, async, cancellationToken).ConfigureAwait(false)).Store;
         try
         {
             Snapshot latest = await DeltaKernelWrite.TryLoadAsync(source, async, cancellationToken).ConfigureAwait(false) ?? throw new DeltaTableNotFoundException($"No Delta table at {sourcePath}.");
@@ -148,7 +148,7 @@ internal static class DeltaKernelConvert
     public static async ValueTask<long?> ConvertAsync(string path, Kaminari.Seseragi.Lakehouse.Delta.Schema.StructType? partitionSchema, bool collectStatistics, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
-        IWritableFileSystem store = TableStorage.Open(path, cloud).Store;
+        IWritableFileSystem store = (await TableStorage.OpenAsync(path, cloud, async, cancellationToken).ConfigureAwait(false)).Store;
         try
         {
             long? version = await ConvertToDelta.ConvertAsync(store, partitionSchema, collectStatistics, null, async, cancellationToken).ConfigureAwait(false);

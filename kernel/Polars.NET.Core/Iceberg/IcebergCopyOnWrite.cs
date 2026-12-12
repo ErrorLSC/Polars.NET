@@ -95,7 +95,7 @@ internal static class IcebergCopyOnWrite
                 SnapshotOperation? operation = await EngineWork.RunAsync(Plan, async, cancellationToken).ConfigureAwait(false);
                 if (operation is null) return null;
                 TableLocations locations = TableLocations.Of(m);
-                return await operation.CommitAsync(target, t.Files(locations), locations, async, cancellationToken).ConfigureAwait(false);
+                return await operation.CommitAsync(target, (await t.FilesAsync(locations, async, cancellationToken).ConfigureAwait(false)), locations, async, cancellationToken).ConfigureAwait(false);
             }
             catch (IcebergCommitConflictException) when (attempt <= RetryPolicy.Of(m.Properties).Retries)
             {

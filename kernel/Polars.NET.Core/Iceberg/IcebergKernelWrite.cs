@@ -81,7 +81,7 @@ public static class IcebergKernelWrite
         SortOrder order = NewSortOrder(table, sortOrder, $"The table at {location} was not created: ");
         Dictionary<string, string> settings = NewProperties(properties);
 
-        using IcebergTableFiles t = Open(location, cloud);
+        using IcebergTableFiles t = await OpenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
         await PathTables.CreateAsync(t.Store, new NewTableMetadata(Guid.NewGuid().ToString(), t.Root, table, lastColumnId, spec, order, settings,
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), NewFormatVersion(properties)), location, async, cancellationToken).ConfigureAwait(false);
     }
@@ -143,7 +143,7 @@ public static class IcebergKernelWrite
             NewPartitionField[] partitioning = Partitioning(partitionColumns, partitionTransforms, partitionNames);
             string to = Branch(branch);
             CheckWapId(wapId);
-            using IcebergTableFiles t = Open(location, cloud);
+            using IcebergTableFiles t = await OpenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
             {
                 PathTable? table = await PathTables.LoadAsync(t.Store, t.Root, async, cancellationToken).ConfigureAwait(false);
                 try
@@ -225,7 +225,7 @@ public static class IcebergKernelWrite
         try
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(location);
-            using IcebergTableFiles t = Open(location, cloud);
+            using IcebergTableFiles t = await OpenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
             using PathTable table = await LoadAsync(t, location, async, cancellationToken).ConfigureAwait(false);
             using var target = new PathTarget(t.Store, table, t.Root);
             await IcebergRowLevel.DeleteAsync(t, target, predicate, async, cancellationToken, Branch(branch), StagedUnder(target, wapId)).ConfigureAwait(false);
@@ -267,7 +267,7 @@ public static class IcebergKernelWrite
         try
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(location);
-            using IcebergTableFiles t = Open(location, cloud);
+            using IcebergTableFiles t = await OpenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
             using PathTable table = await LoadAsync(t, location, async, cancellationToken).ConfigureAwait(false);
             using var target = new PathTarget(t.Store, table, t.Root);
             await IcebergUpdate.UpdateAsync(t, target, matches, set, async, cancellationToken, Branch(branch), StagedUnder(target, wapId)).ConfigureAwait(false);
@@ -307,7 +307,7 @@ public static class IcebergKernelWrite
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(location);
             ArgumentNullException.ThrowIfNull(keys);
-            using IcebergTableFiles t = Open(location, cloud);
+            using IcebergTableFiles t = await OpenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
             using PathTable table = await LoadAsync(t, location, async, cancellationToken).ConfigureAwait(false);
             using var target = new PathTarget(t.Store, table, t.Root);
             using DataFrameHandle rows = await CollectSourceAsync(source, async, cancellationToken).ConfigureAwait(false);
@@ -380,7 +380,7 @@ public static class IcebergKernelWrite
         try
         {
             TableLocations locations = TableLocations.Of(m);
-            IWritableFileSystem store = t.Files(locations);
+            IWritableFileSystem store = await t.FilesAsync(locations, async, cancellationToken).ConfigureAwait(false);
             if (mode is IcebergKernelWriteMode.Append or IcebergKernelWriteMode.ErrorIfExists or IcebergKernelWriteMode.Ignore)
             {
                 if (files.Count > 0)
@@ -584,7 +584,7 @@ public static class IcebergKernelWrite
     internal static async ValueTask DeleteDataFilesAsync(IcebergTableFiles t, TableMetadata m, IEnumerable<ContentFile> files, bool async)
     {
         TableLocations locations = TableLocations.Of(m);
-        IWritableFileSystem store = t.Files(locations);
+        IWritableFileSystem store = await t.FilesAsync(locations, async, default).ConfigureAwait(false);
         foreach (ContentFile file in files)
             await store.DeleteAsync(locations.Relative(file.FilePath), async, CancellationToken.None).ConfigureAwait(false);
     }
@@ -645,13 +645,13 @@ public static class IcebergKernelWrite
         return branch;
     }
 
-    internal static IcebergTableFiles Open(string location, CloudArgs? cloud)
+    internal static async ValueTask<IcebergTableFiles> OpenAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());
         if (metadataFile is not null)
             throw new IcebergException($"{location} is a metadata file; a table is written by its directory (the one above its metadata directory).");
         cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(root);
-        (IWritableFileSystem store, string opened) = TableStorage.Open(root, cloud);
+        (IWritableFileSystem store, string opened) = await TableStorage.OpenAsync(root, cloud, async, cancellationToken).ConfigureAwait(false);
         return new IcebergTableFiles(store, opened, cloud, location);
     }
 

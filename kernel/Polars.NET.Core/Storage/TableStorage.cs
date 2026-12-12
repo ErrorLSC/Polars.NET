@@ -1,3 +1,4 @@
+using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Engine;
 
@@ -10,14 +11,23 @@ internal static class TableStorage
     /// The table's storage, and the root its data file paths are relative to. Inside a <see cref="CatalogScope"/> for
     /// the table the storage brings the table's managing catalog along, through which the kernel reads and commits.
     /// </summary>
-    public static (IWritableFileSystem Store, string Root) Open(string tablePath, CloudArgs? cloud)
+    public static (IWritableFileSystem Store, string Root) Open(string tablePath, CloudArgs? cloud) =>
+        DualMode.Sync(OpenAsync(tablePath, cloud, async: false, default));
+
+    /// <inheritdoc cref="Open"/>
+    /// <remarks>
+    /// An object store is opened in the mode of the call (an S3 bucket's region, when it must be looked up, asked for
+    /// asynchronously or on the calling thread).
+    /// </remarks>
+    public static async ValueTask<(IWritableFileSystem Store, string Root)> OpenAsync(string tablePath, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken)
     {
         IWritableFileSystem store;
         string root, location = StoragePaths.TableLocation(tablePath);
         if (StoragePaths.IsUrl(location))
         {
             root = location.TrimEnd('/');
-            store = new ObjectStoreFileSystem(root, cloud);
+            store = await ObjectStoreFileSystem.OpenCoreAsync(root, cloud, null, async, cancellationToken).ConfigureAwait(false);
         }
         else
         {

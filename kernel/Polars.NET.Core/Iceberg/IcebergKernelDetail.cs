@@ -47,7 +47,9 @@ public static class IcebergKernelDetail
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(location);
         (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());
-        IFileSystem fileSystem = StoragePaths.IsUrl(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
+        IFileSystem fileSystem = StoragePaths.IsUrl(root)
+            ? await ObjectStoreFileSystem.OpenCoreAsync(root, cloud, null, async, cancellationToken).ConfigureAwait(false)
+            : new LocalFileSystem(root);
         try
         {
             (TableMetadata metadata, string path) = await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false);
@@ -108,7 +110,9 @@ public static class IcebergKernelDetail
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         cloud = (cloud ?? CloudArgs.Local).WithProviderFrom(location);
         (string root, string? metadataFile) = IcebergKernelScan.Split(location.Trim());
-        IFileSystem fileSystem = StoragePaths.IsUrl(root) ? new ObjectStoreFileSystem(root, cloud) : new LocalFileSystem(root);
+        IFileSystem fileSystem = StoragePaths.IsUrl(root)
+            ? await ObjectStoreFileSystem.OpenCoreAsync(root, cloud, null, async, cancellationToken).ConfigureAwait(false)
+            : new LocalFileSystem(root);
         try
         {
             return (await MetadataFiles.LoadAsync(fileSystem, metadataFile, async, cancellationToken).ConfigureAwait(false)).Metadata;

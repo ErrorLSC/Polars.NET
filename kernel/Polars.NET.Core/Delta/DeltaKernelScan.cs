@@ -129,7 +129,7 @@ public static class DeltaKernelScan
             throw new ArgumentException("Give a version or a time, not both.");
 
         // A local table is read with plain file calls; anything with a scheme goes through the object store.
-        var (fileSystem, root) = TableStorage.Open(tablePath, cloud);
+        var (fileSystem, root) = await TableStorage.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
 
         try
         {
@@ -173,7 +173,7 @@ public static class DeltaKernelScan
         string tablePath, long startVersion, long? endVersion, bool requireEnabled, CloudArgs? cloud, bool allowSchemaChanges, bool async,
         CancellationToken cancellationToken)
     {
-        var (fileSystem, root) = TableStorage.Open(tablePath, cloud);
+        var (fileSystem, root) = await TableStorage.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
         try
         {
             ChangeRange range = await ChangeFeed.ReadRangeAsync(fileSystem, startVersion, endVersion, requireEnabled, allowSchemaChanges, async,
@@ -201,7 +201,7 @@ public static class DeltaKernelScan
         string tablePath, DateTimeOffset start, DateTimeOffset? end, bool requireEnabled, CloudArgs? cloud, bool allowSchemaChanges, bool async,
         CancellationToken cancellationToken)
     {
-        var (fileSystem, root) = TableStorage.Open(tablePath, cloud);
+        var (fileSystem, root) = await TableStorage.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
         try
         {
             ChangeRange? range = await ChangeFeed.ReadRangeBetweenAsync(fileSystem, start, end, requireEnabled, allowSchemaChanges, async,

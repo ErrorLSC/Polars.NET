@@ -82,7 +82,7 @@ internal static class IcebergMerge
             Check(schema, keys, sourceColumns, clauses, canEvolve, t.Location);
             CheckTagged(schema, source);
             TableLocations locations = TableLocations.Of(m);
-            IWritableFileSystem store = t.Files(locations);
+            IWritableFileSystem store = await t.FilesAsync(locations, async, cancellationToken).ConfigureAwait(false);
             List<ContentFile> written = [];
             Dictionary<string, DeletedRows> touched = [];
             try

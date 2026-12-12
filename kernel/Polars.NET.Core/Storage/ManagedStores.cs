@@ -23,9 +23,11 @@ internal static class ManagedStores
         if (paths.Length == 0 || !StoragePaths.IsUrl(paths[0])) return null;
         if (paths.FirstOrDefault(p => !StoragePaths.IsUrl(p)) is { } local)
             throw new PolarsException($"The files of one read are local ({local}) and in a bucket ({paths[0]}): read them apart.");
-        var store = new RoutingFileStore(bucket =>
+        // A bucket's store opened in the mode of the read that first comes to it (an S3 region asked for asynchronously).
+        var store = new RoutingFileStore(async (bucket, async, cancellationToken) =>
         {
-            var fileSystem = new ObjectStoreFileSystem(bucket, ForBucket(bucket, cloud));
+            ObjectStoreFileSystem fileSystem = await ObjectStoreFileSystem.OpenCoreAsync(bucket, ForBucket(bucket, cloud), null, async, cancellationToken)
+                .ConfigureAwait(false);
             return (new FileSystemStore(fileSystem, bucket), fileSystem);
         });
         return store;

@@ -111,7 +111,7 @@ internal static class DeltaKernelCreate
     /// <inheritdoc cref="Version0"/>
     public static async ValueTask<CreatedTable> Version0Async(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
-        IWritableFileSystem store = TableStorage.Open(location, cloud).Store;
+        IWritableFileSystem store = (await TableStorage.OpenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false)).Store;
         try
         {
             IReadOnlyList<DeltaAction> actions = await ActionParser.ParseFileAsync(store, LogFile.CommitPath(0), async, cancellationToken).ConfigureAwait(false)
@@ -135,7 +135,7 @@ internal static class DeltaKernelCreate
         if (schema.Fields.Count == 0) throw new DeltaException("A table needs at least one column.");
         string[] partitions = partitionBy ?? [];
         identity ??= [];
-        IWritableFileSystem store = TableStorage.Open(tablePath, cloud).Store;
+        IWritableFileSystem store = (await TableStorage.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false)).Store;
         try
         {
             Snapshot? existing = await DeltaKernelWrite.TryLoadAsync(store, async, cancellationToken).ConfigureAwait(false);

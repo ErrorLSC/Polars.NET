@@ -200,7 +200,9 @@ public sealed class IcebergRestCatalogHandle : IDisposable
 
         cloud = Options(cloud, storage, location, vended => Bound(planning, Renewable(ns, table, loaded.Metadata.Location, chosenFor, loaded.Name, vended)));
 
-        IFileSystem fileSystem = StoragePaths.IsUrl(location) ? new ObjectStoreFileSystem(location, cloud) : new LocalFileSystem(location);
+        IFileSystem fileSystem = StoragePaths.IsUrl(location)
+            ? await ObjectStoreFileSystem.OpenCoreAsync(location, cloud, null, async, cancellationToken).ConfigureAwait(false)
+            : new LocalFileSystem(location);
         return await IcebergKernelScan.ScanAsync(fileSystem, loaded.MetadataLocation, snapshotId, reference, asOf, includePathColumn, Resolve, cloud, loaded.Name,
             async, cancellationToken, owner: fileSystem as IDisposable, loaded: loaded.Metadata, planner: planning?.Planner,
             hooks: includeRowLineage ? new IcebergKernelScan.ScanHooks(RowLineage: true) : null).ConfigureAwait(false);
@@ -302,7 +304,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
                 IcebergKernelWrite.CheckDefinition(loaded.Metadata, partitioning, properties, loaded.Name);
                 Kaminari.Seseragi.Lakehouse.Iceberg.Writing.SnapshotProducer.Head(loaded.Metadata, branch, loaded.Name); // refused before rows are written
                 if (wapId is not null) Kaminari.Seseragi.Lakehouse.Iceberg.Writing.Wap.CheckNew(loaded.Metadata, wapId, loaded.Name);
-                using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+                using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
                 using var target = new RestTarget(_client, ns, table, loaded);
                 owned = null;
                 await IcebergKernelWrite.CommitAsync(t, target, rows, mode, overwriteWhere, canEvolve, async, cancellationToken, branch, wapId).ConfigureAwait(false);
@@ -318,7 +320,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
             FormatVersionTypes.Check(draft.Struct, IcebergKernelWrite.NewFormatVersion(properties), $"{string.Join('.', ns)}.{table}");
             IcebergRestTable staged = await _client.CreateTableAsync(ns, table, draft, NewTables.Spec(draft, partitioning), new SortOrder(0, []),
                 IcebergKernelWrite.NewProperties(properties, keepFormatVersion: true), null, stage: true, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles files = Files(ns, table, staged, cloud);
+            using IcebergTableFiles files = await FilesAsync(ns, table, staged, cloud, async, cancellationToken).ConfigureAwait(false);
             owned = null;
             if (staged.MetadataLocation is not null)
             {
@@ -370,7 +372,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         try
         {
             IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
             using var target = new RestTarget(_client, ns, table, loaded);
             using DataFrameHandle rows = await IcebergKernelWrite.CollectSourceAsync(source, async, cancellationToken).ConfigureAwait(false);
             source = null!;
@@ -409,7 +411,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         try
         {
             IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
             using var target = new RestTarget(_client, ns, table, loaded);
             await IcebergUpdate.UpdateAsync(t, target, matches, set, async, cancellationToken, IcebergKernelWrite.Branch(branch),
                 IcebergKernelWrite.StagedUnder(target, wapId)).ConfigureAwait(false);
@@ -443,7 +445,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         try
         {
             IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
             using var target = new RestTarget(_client, ns, table, loaded);
             await IcebergRowLevel.DeleteAsync(t, target, predicate, async, cancellationToken, IcebergKernelWrite.Branch(branch),
                 IcebergKernelWrite.StagedUnder(target, wapId)).ConfigureAwait(false);
@@ -477,7 +479,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         try
         {
             IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
             using var target = new RestTarget(_client, ns, table, loaded);
             return await IcebergMaintenance.ExpireAsync(t, target, olderThan, retainLast, async, cancellationToken).ConfigureAwait(false);
         }
@@ -509,7 +511,9 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         IcebergTableFiles? files = null;
         try
         {
-            return await IcebergAlter.AlterAsync(target, changes, locations => (files ??= Files(ns, table, target.Current, null)).Files(locations), async, cancellationToken)
+            return await IcebergAlter.AlterAsync(target, changes,
+                    async (locations, a, ct) => await (files ??= await FilesAsync(ns, table, target.Current, null, a, ct).ConfigureAwait(false))
+                        .FilesAsync(locations, a, ct).ConfigureAwait(false), async, cancellationToken)
                 .ConfigureAwait(false);
         }
         finally
@@ -540,7 +544,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         try
         {
             IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
             using var target = new RestTarget(_client, ns, table, loaded);
             return await IcebergMaintenance.RewriteDataFilesAsync(t, target, where, zOrderBy, async, cancellationToken).ConfigureAwait(false);
         }
@@ -574,7 +578,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         try
         {
             IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
             using var target = new RestTarget(_client, ns, table, loaded);
             return await IcebergMaintenance.CherryPickAsync(t, target, snapshotId, wapId, async, cancellationToken).ConfigureAwait(false);
         }
@@ -601,7 +605,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         try
         {
             IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
             using var target = new RestTarget(_client, ns, table, loaded);
             return await IcebergMaintenance.RewriteManifestsAsync(t, target, async, cancellationToken).ConfigureAwait(false);
         }
@@ -631,7 +635,7 @@ public sealed class IcebergRestCatalogHandle : IDisposable
         try
         {
             IcebergRestTable loaded = await _client.LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
-            using IcebergTableFiles t = Files(ns, table, loaded, cloud);
+            using IcebergTableFiles t = await FilesAsync(ns, table, loaded, cloud, async, cancellationToken).ConfigureAwait(false);
             string metadataFile = loaded.MetadataLocation ?? throw new IcebergException($"The catalog sent {loaded.Name} without its metadata file.");
             return await IcebergMaintenance.OrphansAsync(t, loaded.Metadata, loaded.Name, metadataFile, age, remove, async, cancellationToken).ConfigureAwait(false);
         }
@@ -680,14 +684,15 @@ public sealed class IcebergRestCatalogHandle : IDisposable
     /// The storage of a table's files, with the settings and credentials the catalog sent with it (renewed through it);
     /// the scans of a table whose catalog plans them planned by it.
     /// </summary>
-    private IcebergTableFiles Files(string[] ns, string table, IcebergRestTable loaded, CloudArgs? cloud)
+    private async ValueTask<IcebergTableFiles> FilesAsync(string[] ns, string table, IcebergRestTable loaded, CloudArgs? cloud, bool async,
+        CancellationToken cancellationToken)
     {
         string location = StoragePaths.Combine("", loaded.Metadata.Location);
         string chosenFor = loaded.MetadataLocation ?? loaded.Metadata.Location;
         IcebergFileIO.Storage storage = IcebergFileIO.For(loaded.Config, loaded.StorageCredentials, chosenFor, loaded.Name);
         ServerPlanning? planning = loaded.PlansOnServer ? new ServerPlanning(_client, ns, table, loaded, chosenFor) : null;
         CloudArgs options = Options(cloud, storage, location, vended => Bound(planning, Renewable(ns, table, loaded.Metadata.Location, chosenFor, loaded.Name, vended)));
-        (IWritableFileSystem store, string root) = TableStorage.Open(location, options);
+        (IWritableFileSystem store, string root) = await TableStorage.OpenAsync(location, options, async, cancellationToken).ConfigureAwait(false);
         return new IcebergTableFiles(store, root, options, loaded.Name) { Planner = planning?.Planner };
     }
 

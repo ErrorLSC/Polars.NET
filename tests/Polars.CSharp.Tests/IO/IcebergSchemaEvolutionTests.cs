@@ -199,7 +199,7 @@ public class IcebergSchemaEvolutionTests
 
     private static async Task RacedAsync(string table, Action meanwhile, params IcebergChange[] changes)
     {
-        using IcebergTableFiles t = IcebergKernelWrite.Open(table, null);
+        using IcebergTableFiles t = Kaminari.Sazanami.Concurrency.DualMode.Sync(IcebergKernelWrite.OpenAsync(table, null, async: false, default));
         using PathTable loaded = PathTables.Load(t.Store, t.Root)!;
         using var target = new Racing(t, loaded, meanwhile);
         await IcebergAlter.AlterAsync(target, [.. changes.Select(static c => c.Alteration)], null, async: true, default);

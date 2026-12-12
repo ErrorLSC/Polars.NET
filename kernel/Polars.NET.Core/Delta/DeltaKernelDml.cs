@@ -79,7 +79,7 @@ internal sealed class DmlTable
     /// <exception cref="DeltaTableNotFoundException">There is no table at the path.</exception>
     public static async ValueTask<DmlTable> OpenAsync(string tablePath, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
-        var (store, root) = TableStorage.Open(tablePath, cloud);
+        var (store, root) = await TableStorage.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
         // Files the operation writes are deleted again if it fails before its commit lands (see TrackingFileSystem).
         var fileSystem = new TrackingFileSystem(store);
         try

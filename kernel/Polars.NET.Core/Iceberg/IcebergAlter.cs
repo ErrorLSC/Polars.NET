@@ -250,16 +250,16 @@ internal static class IcebergAlter
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         ArgumentNullException.ThrowIfNull(changes);
-        using IcebergTableFiles t = IcebergKernelWrite.Open(location, cloud);
+        using IcebergTableFiles t = await IcebergKernelWrite.OpenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
         using PathTable table = await PathTables.LoadAsync(t.Store, t.Root, anyFormatVersion: true, async, cancellationToken).ConfigureAwait(false)
                                 ?? throw new IcebergTableNotFoundException($"No Iceberg table is at {location}.");
         using var target = new PathTarget(t.Store, table, t.Root) { AnyFormatVersion = true };
-        return await AlterAsync(target, changes, t.Files, async, cancellationToken).ConfigureAwait(false);
+        return await AlterAsync(target, changes, t.FilesAsync, async, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Applies <paramref name="changes"/> to the table <paramref name="target"/> holds in one commit.</summary>
     /// <param name="files">The storage of the table's files (for the empty snapshot of a branch made on a table without one).</param>
-    internal static ValueTask<TableChange?> AlterAsync(ICommitTarget target, IReadOnlyList<IcebergAlteration> changes, Func<TableLocations, IWritableFileSystem>? files,
+    internal static ValueTask<TableChange?> AlterAsync(ICommitTarget target, IReadOnlyList<IcebergAlteration> changes, Func<TableLocations, bool, CancellationToken, ValueTask<IWritableFileSystem>>? files,
         bool async, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(changes);

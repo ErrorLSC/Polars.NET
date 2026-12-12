@@ -53,7 +53,7 @@ internal static class DeltaKernelHistory
     /// <inheritdoc cref="Read"/>
     public static async ValueTask<List<HistoryEntry>> ReadAsync(string tablePath, int limit, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
-        var (fileSystem, _) = TableStorage.Open(tablePath, cloud);
+        var (fileSystem, _) = await TableStorage.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false);
         try
         {
             return await History.ReadAsync(fileSystem, limit, async, cancellationToken).ConfigureAwait(false);

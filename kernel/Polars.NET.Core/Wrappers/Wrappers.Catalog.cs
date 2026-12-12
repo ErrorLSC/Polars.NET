@@ -829,7 +829,7 @@ public readonly partial struct PolarsWrapper
         string location = staged.Staging.Location;
         Delta.DeltaKernelCreate.CreatedTable created = await Delta.DeltaKernelCreate.Version0Async(location, staged.Cloud, async, CancellationToken.None)
             .ConfigureAwait(false);
-        Kaminari.Seseragi.Lakehouse.Engine.IWritableFileSystem store = Storage.TableStorage.Open(location, staged.Cloud).Store;
+        Kaminari.Seseragi.Lakehouse.Engine.IWritableFileSystem store = (await Storage.TableStorage.OpenAsync(location, staged.Cloud, async, default).ConfigureAwait(false)).Store;
         UniformConversion.Result? uniform = await UniformConversion.ConvertVersion0Async(store, location, async, CancellationToken.None).ConfigureAwait(false);
         try
         {

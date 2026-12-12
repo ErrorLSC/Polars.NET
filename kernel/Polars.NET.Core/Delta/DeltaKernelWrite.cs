@@ -108,7 +108,7 @@ internal static class DeltaKernelWrite
     {
         options ??= KernelWriteOptions.Default;
         using LazyFrameHandle owned = data; // consumed by the sink; disposed here when the write fails before it
-        IWritableFileSystem store = TableStorage.Open(tablePath, cloud).Store;
+        IWritableFileSystem store = (await TableStorage.OpenAsync(tablePath, cloud, async, cancellationToken).ConfigureAwait(false)).Store;
         // Data files are deleted again if the write fails before its commit lands.
         var fileSystem = new TrackingFileSystem(store);
         try

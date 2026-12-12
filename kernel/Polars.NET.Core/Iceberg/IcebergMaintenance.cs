@@ -50,7 +50,7 @@ internal static class IcebergMaintenance
         CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
-        using IcebergTableFiles t = IcebergKernelWrite.Open(location, cloud);
+        using IcebergTableFiles t = await IcebergKernelWrite.OpenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
         using PathTable table = await LoadAsync(t, location, async, cancellationToken).ConfigureAwait(false);
         using var target = new PathTarget(t.Store, table, t.Root) { AnyFormatVersion = true };
         return await ExpireAsync(t, target, olderThan, retainLast, async, cancellationToken).ConfigureAwait(false);
@@ -101,7 +101,7 @@ internal static class IcebergMaintenance
         CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
-        using IcebergTableFiles t = IcebergKernelWrite.Open(location, cloud);
+        using IcebergTableFiles t = await IcebergKernelWrite.OpenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
         using PathTable table = await LoadAsync(t, location, async, cancellationToken).ConfigureAwait(false);
         return await OrphansAsync(t, table.Metadata, $"at {location}", table.Location!, age, remove, async, cancellationToken).ConfigureAwait(false);
     }
@@ -134,7 +134,7 @@ internal static class IcebergMaintenance
         try
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(location);
-            using IcebergTableFiles t = IcebergKernelWrite.Open(location, cloud);
+            using IcebergTableFiles t = await IcebergKernelWrite.OpenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
             using PathTable table = await PathTables.LoadAsync(t.Store, t.Root, anyFormatVersion: false, async, cancellationToken).ConfigureAwait(false)
                                     ?? throw new IcebergTableNotFoundException($"No Iceberg table is at {location}.");
             using var target = new PathTarget(t.Store, table, t.Root);
@@ -177,7 +177,7 @@ internal static class IcebergMaintenance
                 SnapshotChange? change = await EngineWork.RunAsync(Plan, async, cancellationToken).ConfigureAwait(false);
                 if (change is null) return null;
                 TableLocations locations = TableLocations.Of(m);
-                return await SnapshotProducer.CommitAsync(target, t.Files(locations), locations, change, async, cancellationToken).ConfigureAwait(false);
+                return await SnapshotProducer.CommitAsync(target, (await t.FilesAsync(locations, async, cancellationToken).ConfigureAwait(false)), locations, change, async, cancellationToken).ConfigureAwait(false);
             }
             catch (IcebergCommitConflictException) when (attempt <= RetryPolicy.Of(m.Properties).Retries)
             {
@@ -243,7 +243,7 @@ internal static class IcebergMaintenance
     internal static async ValueTask<Snapshot?> ManifestsRewrittenAsync(string location, CloudArgs? cloud, bool async, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
-        using IcebergTableFiles t = IcebergKernelWrite.Open(location, cloud);
+        using IcebergTableFiles t = await IcebergKernelWrite.OpenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
         using PathTable table = await PathTables.LoadAsync(t.Store, t.Root, anyFormatVersion: false, async, cancellationToken).ConfigureAwait(false)
                                 ?? throw new IcebergTableNotFoundException($"No Iceberg table is at {location}.");
         using var target = new PathTarget(t.Store, table, t.Root);
@@ -277,7 +277,7 @@ internal static class IcebergMaintenance
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(location);
         if (wapId is not null) ArgumentException.ThrowIfNullOrWhiteSpace(wapId, nameof(wapId));
-        using IcebergTableFiles t = IcebergKernelWrite.Open(location, cloud);
+        using IcebergTableFiles t = await IcebergKernelWrite.OpenAsync(location, cloud, async, cancellationToken).ConfigureAwait(false);
         using PathTable table = await PathTables.LoadAsync(t.Store, t.Root, anyFormatVersion: true, async, cancellationToken).ConfigureAwait(false)
                                 ?? throw new IcebergTableNotFoundException($"No Iceberg table is at {location}.");
         using var target = new PathTarget(t.Store, table, t.Root) { AnyFormatVersion = true };
@@ -300,7 +300,7 @@ internal static class IcebergMaintenance
         bool async, CancellationToken cancellationToken)
     {
         long cutoff = DateTimeOffset.UtcNow.Subtract(age).ToUnixTimeMilliseconds();
-        IWritableFileSystem listing = PathTables.SameLocation(m.Location, t.Root) ? t.Store : TableStorage.Open(StoragePaths.Combine("", m.Location), t.Cloud).Store;
+        IWritableFileSystem listing = PathTables.SameLocation(m.Location, t.Root) ? t.Store : (await TableStorage.OpenAsync(StoragePaths.Combine("", m.Location), t.Cloud, async, cancellationToken).ConfigureAwait(false)).Store;
         try
         {
             List<string> orphans = await OrphanFiles.FindAsync(m, table, metadataFile, listing, t.Store, cutoff, async, cancellationToken).ConfigureAwait(false);
