@@ -10,5 +10,7 @@ public class IcebergException : Exception
     public IcebergException(string message, Exception? inner) : base(message, inner) { }
 }
 
-/// <summary>There is no Iceberg table at the location: no metadata file was found.</summary>
-public sealed class IcebergTableNotFoundException(string message) : IcebergException(message);
+/// <summary>There is no Iceberg table at the location (no metadata file was found), or the catalog has none of the name.</summary>
+/// <param name="message">What is missing.</param>
+/// <param name="inner">The failure that told it (a catalog's 404), or null.</param>
+public sealed class IcebergTableNotFoundException(string message, Exception? inner = null) : IcebergException(message, inner);

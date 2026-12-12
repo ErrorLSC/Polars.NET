@@ -53,7 +53,7 @@ internal sealed class BearerAuth(string token) : ICatalogAuth
 internal sealed class CatalogTransport
 {
     internal const string UserAgent = "Kaminari-Seseragi";
-    private const int MaxErrorBodyChars = 4096;
+    private const int MaxErrorBodyBytes = 4096;
 
     /// <summary>
     /// The client of catalogs not given one: one for all, so connections are pooled across them; connections are made
@@ -73,6 +73,7 @@ internal sealed class CatalogTransport
 
     private readonly ICatalogAuth? _auth;
     private readonly ErrorExplainer? _explain;
+    private readonly string? _unauthorized; // told after a 401
     private readonly HttpSender _retrying;
     private readonly HttpSender _once;
 
@@ -80,11 +81,13 @@ internal sealed class CatalogTransport
     /// <param name="httpClient">The client to send through (the caller keeps ownership); null for the shared one.</param>
     /// <param name="retry">How safe requests are retried; null for <see cref="RetrySettings.Default"/>.</param>
     /// <param name="explain">Tells what an error answer says, for the exception's message; null shows the body.</param>
-    public CatalogTransport(ICatalogAuth? auth, HttpClient? httpClient, RetrySettings? retry = null, ErrorExplainer? explain = null)
+    /// <param name="unauthorized">What to check after an answer 401 (the credentials given), told after the message; null for nothing.</param>
+    public CatalogTransport(ICatalogAuth? auth, HttpClient? httpClient, RetrySettings? retry = null, ErrorExplainer? explain = null, string? unauthorized = null)
     {
         HttpClient client = httpClient ?? SharedClient.Value;
         _auth = auth;
         _explain = explain;
+        _unauthorized = unauthorized;
         _retrying = new HttpSender(client, retry ?? RetrySettings.Default);
         _once = new HttpSender(client, Once);
     }
@@ -147,13 +150,18 @@ internal sealed class CatalogTransport
             if (answer.IsSuccess) return answer;
             using (answer)
             {
-                string text = Encoding.UTF8.GetString(answer.Body);
-                if (text.Length > MaxErrorBodyChars) text = text[..MaxErrorBodyChars] + "...";
+                // The body cut before it is decoded (an error page may be large), at a whole character.
+                ReadOnlySpan<byte> body = answer.Body;
+                int cut = Kaminari.Sazanami.Text.Utf8Text.CharacterEnd(body, MaxErrorBodyBytes);
+                string text = Encoding.UTF8.GetString(body[..cut]) + (cut < body.Length ? "..." : "");
                 string failed = $"{method} {Path(url)} failed with status {(int)response.StatusCode} ({response.ReasonPhrase})";
-                throw new CatalogException(
-                    _explain?.Invoke(answer.Body) is { } said ? $"{failed}: {said}" : $"{failed}, response body: {text}",
-                    response.StatusCode,
-                    text);
+                string? said = _explain?.Invoke(body);
+                string message = said is not null ? $"{failed}: {said}" : $"{failed}, response body: {text}";
+                if (response.StatusCode == HttpStatusCode.Unauthorized && _unauthorized is not null) message += ". " + _unauthorized;
+                throw new CatalogException(message, response.StatusCode, text)
+                {
+                    Said = said,
+                };
             }
         }
 

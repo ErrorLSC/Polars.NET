@@ -132,7 +132,18 @@ internal sealed class OAuth2ClientCredentials : ICatalogAuth
         {
             throw new CatalogAuthorizationException($"The catalog's OAuth2 token endpoint ({_tokenUrl}) gave no token for the client credentials: {e.Message}", e);
         }
-        using (answer) Take(answer.Body, asked);
+        using (answer)
+        {
+            try
+            {
+                Take(answer.Body, asked);
+            }
+            catch (CatalogException e) when (e is not CatalogAuthorizationException)
+            {
+                // Not JSON, or not an object: no token (a held one stays in use while it is good).
+                throw new CatalogAuthorizationException($"The catalog's OAuth2 token endpoint ({_tokenUrl}) answered no token: {e.Message}", e);
+            }
+        }
     }
 
     /// <summary>Takes the token of the endpoint's answer.</summary>

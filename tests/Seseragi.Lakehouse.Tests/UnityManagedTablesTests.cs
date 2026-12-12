@@ -69,6 +69,8 @@ public class UnityManagedTablesTests
     {
         var e = Assert.Throws<CatalogException>(() => Staging().TableProperties(new Dictionary<string, string> { ["delta.enableDeletionVectors"] = "false" }));
         Assert.Contains("'delta.enableDeletionVectors'='true'", e.Message);
+        // The same value in another case is no contradiction (as a commit checks it): the required spelling is kept.
+        Assert.Equal("true", Staging().TableProperties(new Dictionary<string, string> { ["delta.enableDeletionVectors"] = "TRUE" })["delta.enableDeletionVectors"]);
     }
 
     [Fact]

@@ -215,6 +215,30 @@ public class UnityCatalogClientTests
     }
 
     [Fact]
+    public void Errors_tell_the_catalogs_code_and_message_and_a_refused_token_what_to_check()
+    {
+        var (client, _) = Make(_ => (HttpStatusCode.NotFound, """{"error_code":"NOT_FOUND","message":"Table not found: main.default.missing","details":[]}"""));
+        Assert.EndsWith("failed with status 404 (Not Found): NOT_FOUND: Table not found: main.default.missing",
+            Assert.Throws<CatalogException>(() => client.GetTable("main", "default", "missing")).Message);
+
+        var (refused, _) = Make(_ => (HttpStatusCode.Unauthorized, """{"error_code":"UNAUTHENTICATED","message":"Invalid token"}"""));
+        Assert.EndsWith("UNAUTHENTICATED: Invalid token. The catalog refused the token given: check that it is valid, not expired, and of this workspace.",
+            Assert.Throws<CatalogException>(() => refused.GetTable("main", "default", "t")).Message);
+        var tokenless = new UnityCatalogClient("http://uc.test/", null, new HttpClient(new StubHandler(_ => (HttpStatusCode.Unauthorized, "{}"))));
+        Assert.EndsWith("The catalog asks for a token: give one (a Databricks personal access token, or the server's).",
+            Assert.Throws<CatalogException>(() => tokenless.GetTable("main", "default", "t")).Message);
+    }
+
+    [Fact]
+    public void Credentials_of_no_kind_read_name_the_table_and_the_kinds()
+    {
+        var (client, _) = Make(_ => (HttpStatusCode.OK, """{"expiration_time": 1, "url": "s3://b/t"}"""));
+        Assert.Equal("The catalog vended no credentials this client uses for writing table id-1: it takes aws_temp_credentials, "
+                     + "azure_user_delegation_sas or gcp_oauth_token (a table at a file: location needs none).",
+            Assert.Throws<CatalogException>(() => client.GetTableCredentials("id-1", write: true)).Message);
+    }
+
+    [Fact]
     public void InvalidJson_Throws()
     {
         var (client, _) = Make(_ => (HttpStatusCode.OK, "<html>"));

@@ -14,6 +14,9 @@ public class CatalogException : Exception
     /// <summary>The response body, truncated, when the service sent one.</summary>
     public string? ResponseBody { get; }
 
+    /// <summary>What the service said in its own error model (read from the whole body), when it answered with one.</summary>
+    internal string? Said { get; init; }
+
     /// <summary>Creates an exception with a message.</summary>
     public CatalogException(string message) : base(message) { }
 
@@ -35,7 +38,7 @@ public class CatalogException : Exception
     }
 
     /// <summary>This failure told in the words of the operation it failed (its response kept; this exception inside).</summary>
-    public CatalogException Explained(string message) => new(message, StatusCode, ResponseBody, this);
+    public CatalogException Explained(string message) => new(message, StatusCode, ResponseBody, this) { Said = Said };
 }
 
 /// <summary>

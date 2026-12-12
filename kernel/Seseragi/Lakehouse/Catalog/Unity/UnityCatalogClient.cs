@@ -29,7 +29,10 @@ public sealed partial class UnityCatalogClient : IDisposable
             throw new ArgumentException("The workspace URL is required.", nameof(workspaceUrl));
 
         _baseUrl = workspaceUrl.TrimEnd('/') + ApiRoot;
-        _transport = new CatalogTransport(string.IsNullOrEmpty(bearerToken) ? null : new BearerAuth(bearerToken), httpClient);
+        _transport = new CatalogTransport(string.IsNullOrEmpty(bearerToken) ? null : new BearerAuth(bearerToken), httpClient, explain: Explain,
+            unauthorized: string.IsNullOrEmpty(bearerToken)
+                ? "The catalog asks for a token: give one (a Databricks personal access token, or the server's)."
+                : "The catalog refused the token given: check that it is valid, not expired, and of this workspace.");
     }
 
     // ------------------------------------------------------------------
@@ -340,7 +343,7 @@ public sealed partial class UnityCatalogClient : IDisposable
             w.WriteString("operation", write ? "READ_WRITE" : "READ");
         });
         using HttpAnswer answer = await SendCore(HttpMethod.Post, "/temporary-table-credentials", body.WrittenMemory, async, ct).ConfigureAwait(false);
-        return Read(answer, ReadCredentials);
+        return Read(answer, (s, e) => ReadCredentials(s, e, $"{(write ? "writing" : "reading")} table {tableId}"));
     }
 
     internal async ValueTask<TableAccess> ResolveTableAccessCore(string catalogName, string schemaName, string tableName, bool write, bool async, CancellationToken ct)
@@ -479,7 +482,7 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     private static readonly byte[][] OauthNames = JsonFields.Names("oauth_token");
 
-    private static TemporaryCredentials ReadCredentials(ReadOnlySpan<byte> s, JsonSlot e)
+    private static TemporaryCredentials ReadCredentials(ReadOnlySpan<byte> s, JsonSlot e, string what)
     {
         Span<JsonSlot> f = stackalloc JsonSlot[CredentialNames.Length];
         CatalogJson.Fields(s, e, CredentialNames, f);
@@ -525,7 +528,8 @@ public sealed partial class UnityCatalogClient : IDisposable
         // Local storage needs no credentials, and the catalog vends none for it; anywhere else they must be there.
         if (CatalogJson.Str(s, f[4]) is string url && url.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
             return new TemporaryCredentials { Kind = CredentialKind.None, ExpiresAt = expiresAt };
-        throw new CatalogException("Unsupported or missing credentials in the catalog response.");
+        throw new CatalogException($"The catalog vended no credentials this client uses for {what}: it takes aws_temp_credentials, "
+                                   + "azure_user_delegation_sas or gcp_oauth_token (a table at a file: location needs none).");
     }
 
     // ------------------------------------------------------------------
@@ -542,4 +546,29 @@ public sealed partial class UnityCatalogClient : IDisposable
 
     private static string TablesQuery(string catalogName, string schemaName) =>
         $"/tables?catalog_name={Escape(catalogName)}&schema_name={Escape(schemaName)}";
+
+    private static readonly byte[][] ErrorNames = JsonFields.Names("error_code", "message");
+
+    /// <summary>A Unity Catalog error (<c>{"error_code": ..., "message": ...}</c>) as <c>CODE: message</c>; null for another body.</summary>
+    internal static string? Explain(ReadOnlySpan<byte> body)
+    {
+        JsonSlot root;
+        try
+        {
+            root = CatalogJson.Root(body);
+        }
+        catch (CatalogException)
+        {
+            return null;
+        }
+        Span<JsonSlot> f = stackalloc JsonSlot[ErrorNames.Length];
+        CatalogJson.Fields(body, root, ErrorNames, f);
+        return (CatalogJson.Str(body, f[0]), CatalogJson.Str(body, f[1])) switch
+        {
+            ({ } code, { } message) => $"{code}: {message}",
+            (null, { } message) => message,
+            ({ } code, null) => code,
+            _ => null,
+        };
+    }
 }

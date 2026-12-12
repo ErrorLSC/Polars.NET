@@ -136,6 +136,14 @@ public class IcebergRestClientTests
         // Without a warehouse, an Iceberg 404 for the configuration is still told as no catalog there.
         var (bare, _) = Make(_ => (HttpStatusCode.NotFound, """{"error": {"message": "x", "type": "NotFoundException", "code": 404}}"""));
         Assert.StartsWith("No Iceberg REST catalog answered at http://rest.test", Assert.Throws<CatalogException>(() => bare.ListNamespaces()).Message);
+        // An error longer than the body kept in the exception (a stack trace in it, say): still the catalog's.
+        string trace = new('x', 6000);
+        var (verbose, _) = Make(_ => (HttpStatusCode.NotFound,
+            $$$"""{"error": {"message": "Unable to find warehouse nosuch", "type": "NotFoundException", "code": 404, "stack": ["{{{trace}}}"]}}"""), warehouse: "nosuch");
+        var long404 = Assert.Throws<CatalogException>(() => verbose.ListNamespaces());
+        Assert.StartsWith("The catalog at http://rest.test has no warehouse 'nosuch'", long404.Message);
+        Assert.EndsWith("...", long404.ResponseBody);
+        Assert.Equal(4096 + 3, long404.ResponseBody!.Length);
     }
 
     [Fact]
@@ -339,7 +347,9 @@ public class IcebergRestClientTests
             ? (HttpStatusCode.Conflict, """{"error": {"message": "Table already exists: a.r", "type": "AlreadyExistsException", "code": 409}}""")
             : (HttpStatusCode.NotFound, missing)));
 
-        Assert.StartsWith("The catalog has no table a.t: DELETE", Assert.Throws<IcebergTableNotFoundException>(() => client.DropTable(["a"], "t", false)).Message);
+        var dropped = Assert.Throws<IcebergTableNotFoundException>(() => client.DropTable(["a"], "t", false));
+        Assert.StartsWith("The catalog has no table a.t: DELETE", dropped.Message);
+        Assert.Equal(HttpStatusCode.NotFound, Assert.IsType<CatalogException>(dropped.InnerException).StatusCode);
         Assert.StartsWith("The catalog has no table a.t (or no namespace b): POST",
             Assert.Throws<IcebergTableNotFoundException>(() => client.RenameTable(["a"], "t", ["b"], "u")).Message);
         var taken = Assert.Throws<CatalogException>(() => client.RegisterTable(["a"], "r", "/wh/r/metadata/v1.metadata.json"));
@@ -591,6 +601,27 @@ public class IcebergRestClientTests
         Assert.Throws<CatalogAuthorizationException>(() => client.LoadTable(["a"], "t"));
         Assert.Throws<CatalogAuthorizationException>(() => client.CommitTable(["a"], "t", static _ => { }, static _ => { }));
         Assert.Equal(sent, server.Requests.Count(r => r.PathAndQuery != "/v1/oauth/tokens")); // nothing reached the catalog
+    }
+
+    [Fact]
+    public void A_token_answer_that_is_not_JSON_is_an_authorization_failure_and_a_held_token_stays_in_use()
+    {
+        var clock = new Clock();
+        bool broken = false;
+        var (client, _) = Make(r => r.PathAndQuery switch
+        {
+            "/v1/oauth/tokens" => broken ? (HttpStatusCode.OK, "<html>maintenance</html>")
+                : (HttpStatusCode.OK, """{"access_token": "t", "token_type": "Bearer", "expires_in": 3600}"""),
+            "/v1/config" => (HttpStatusCode.OK, PlainConfig),
+            _ => (HttpStatusCode.OK, """{"namespaces": []}"""),
+        }, auth: OAuth(clock));
+        client.ListNamespaces();
+        broken = true;
+        clock.Now = clock.Now.AddSeconds(3400); // due for renewal, still good: the held token goes on
+        client.ListNamespaces();
+        clock.Now = clock.Now.AddSeconds(300); // expired
+        var e = Assert.Throws<CatalogAuthorizationException>(() => client.ListNamespaces());
+        Assert.StartsWith("The catalog's OAuth2 token endpoint (http://rest.test/v1/oauth/tokens) answered no token: ", e.Message);
     }
 
     [Fact]

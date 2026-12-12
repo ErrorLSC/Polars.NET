@@ -101,6 +101,7 @@ public class IcebergRestTableTests
         var e = Assert.Throws<IcebergTableNotFoundException>(() => client.LoadTable(["sales"], "missing"));
 
         Assert.StartsWith("The catalog has no table sales.missing: GET /v1/namespaces/sales/tables/missing failed with status 404", e.Message);
+        Assert.Equal(HttpStatusCode.NotFound, Assert.IsType<CatalogException>(e.InnerException).StatusCode); // the catalog's answer inside
     }
 
     [Fact]

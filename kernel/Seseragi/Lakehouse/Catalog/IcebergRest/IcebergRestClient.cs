@@ -322,7 +322,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         }
         catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
         {
-            throw new IcebergTableNotFoundException($"The catalog has no table {name}: {e.Message}");
+            throw new IcebergTableNotFoundException($"The catalog has no table {name}: {e.Message}", e);
         }
         using (answer)
         {
@@ -356,7 +356,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         }
         catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
         {
-            throw new IcebergTableNotFoundException($"The catalog has no table {string.Join('.', ns)}.{table}: {e.Message}");
+            throw new IcebergTableNotFoundException($"The catalog has no table {string.Join('.', ns)}.{table}: {e.Message}", e);
         }
         using (answer)
         {
@@ -387,7 +387,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         }
         catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
         {
-            throw new IcebergTableNotFoundException($"The catalog has no table {string.Join('.', ns)}.{table}: {e.Message}");
+            throw new IcebergTableNotFoundException($"The catalog has no table {string.Join('.', ns)}.{table}: {e.Message}", e);
         }
     }
 
@@ -415,7 +415,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         }
         catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
         {
-            throw new IcebergTableNotFoundException($"The catalog has no table {string.Join('.', ns)}.{table} (or no namespace {string.Join('.', toNamespace)}): {e.Message}");
+            throw new IcebergTableNotFoundException($"The catalog has no table {string.Join('.', ns)}.{table} (or no namespace {string.Join('.', toNamespace)}): {e.Message}", e);
         }
 
         static void Identifier(Utf8JsonWriter w, string name, string[] levels, string table)
@@ -527,7 +527,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         }
         catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
         {
-            throw new IcebergTableNotFoundException($"The catalog has no table {name}: {e.Message}");
+            throw new IcebergTableNotFoundException($"The catalog has no table {name}: {e.Message}", e);
         }
         catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode is null or >= HttpStatusCode.InternalServerError)
         {
@@ -696,7 +696,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound && e is not CatalogAuthorizationException)
         {
             // An Iceberg error answer is a catalog's: with a warehouse asked for, that is what it does not know.
-            throw e.Explained(_warehouse is not null && e.ResponseBody is { } said && Explain(Encoding.UTF8.GetBytes(said)) is not null
+            throw e.Explained(_warehouse is not null && e.Said is not null
                 ? $"The catalog at {_uri} has no warehouse '{_warehouse}' (check its name; Apache Polaris names a warehouse after its "
                   + $"catalog): {e.Message}"
                 : $"No Iceberg REST catalog answered at {_uri} (its URL is the address before /v1, such as http://localhost:8181): {e.Message}");

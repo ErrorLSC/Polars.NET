@@ -57,7 +57,8 @@ public sealed record UnityStagingTable(
         foreach (var (key, value) in RequiredProperties)
         {
             if (value is null) continue;
-            if (properties is not null && properties.TryGetValue(key, out string? given) && given != value)
+            // As a commit checks them: case aside.
+            if (properties is not null && properties.TryGetValue(key, out string? given) && !string.Equals(given, value, StringComparison.OrdinalIgnoreCase))
                 throw new CatalogException(
                     $"The catalog requires the table property '{key}'='{value}', but '{key}'='{given}' was given. Leave it out.");
             result[key] = value;
