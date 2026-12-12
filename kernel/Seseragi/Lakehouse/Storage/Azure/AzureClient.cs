@@ -113,7 +113,23 @@ internal sealed class AzureClient : ObjectStoreClient
 
     private static string? ErrorCode(StoreResponse response) => response.Header("x-ms-error-code");
 
-    private static StorageException Failure(StoreResponse response, string what)
+    /// <summary>The settings that give Azure credentials, for messages.</summary>
+    private const string CredentialSettings =
+        "azure_storage_account_key, azure_storage_sas_token, a service principal (azure_client_id, azure_client_secret, azure_tenant_id), a workload or "
+        + "managed identity, or the Azure CLI (azure_use_azure_cli); a token's identity needs a Storage Blob Data role on the account";
+
+    /// <summary>What the requests' credentials come from, for messages.</summary>
+    private string CredentialOrigin => _auth switch
+    {
+        null => "none: the requests go unsigned (skip_signature)",
+        AzureAuth.SharedKey => "the account key",
+        AzureAuth.Sas => "the SAS token given",
+        AzureAuth.RenewedSas renewed => renewed.Pairs.Origin.Length == 0 ? "a SAS token" : renewed.Pairs.Origin,
+        AzureAuth.Bearer bearer => bearer.Token.Origin,
+        _ => "",
+    };
+
+    private StorageException Failure(StoreResponse response, string what)
     {
         string? code = ErrorCode(response), message = null;
         if (response.Body.Length > 0)
@@ -138,7 +154,8 @@ internal sealed class AzureClient : ObjectStoreClient
             }
         }
         string detail = code is null ? "" : $": {code}" + (message is null ? "" : $" ({message.Split('\n')[0].Trim()})");
-        return new StorageException($"Failed to {what}: HTTP {(int)response.Status}{detail}", response.Status, code);
+        return new StorageException($"Failed to {what} in {_origin}{_containerPath}: HTTP {(int)response.Status}{detail}"
+                                    + CredentialHint(response.Status, CredentialOrigin, CredentialSettings), response.Status, code);
     }
 
     // With a hierarchical namespace, directories are blobs too; they are not files.
@@ -261,7 +278,7 @@ internal sealed class AzureClient : ObjectStoreClient
             string id = NewBlockId(); // one id for every attempt: a retry rewrites the same block
             using StoreResponse response = await client.SendAsync(HttpMethod.Put, Path, [new("comp", "block"), new("blockid", id)], null, content,
                 async, cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccess) throw Failure(response, $"upload block {index} of '{Key}'");
+            if (!response.IsSuccess) throw client.Failure(response, $"upload block {index} of '{Key}'");
             return new UploadedPart(index, id);
         }
 
@@ -294,7 +311,7 @@ internal sealed class AzureClient : ObjectStoreClient
                 // Another writer committed the blob first, which discards every uncommitted block, ours included.
                 return false;
             }
-            throw Failure(response, $"commit the blocks of '{Key}'");
+            throw client.Failure(response, $"commit the blocks of '{Key}'");
         }
 
         /// <summary>The ids of the blob's committed blocks, or null when there is no blob.</summary>
@@ -303,15 +320,18 @@ internal sealed class AzureClient : ObjectStoreClient
             using StoreResponse response = await client.SendAsync(HttpMethod.Get, Path, [new("comp", "blocklist"), new("blocklisttype", "committed")],
                 null, null, async, cancellationToken).ConfigureAwait(false);
             if (response.Status == HttpStatusCode.NotFound) return null;
-            if (!response.IsSuccess) throw Failure(response, $"read the blocks of '{Key}'");
-            List<string> ids = [];
-            using var reader = XmlReader.Create(response.OpenBody(), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
-            while (!reader.EOF)
+            if (!response.IsSuccess) throw client.Failure(response, $"read the blocks of '{Key}'");
+            return Parsed(() =>
             {
-                if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Name") ids.Add(reader.ReadElementContentAsString());
-                else reader.Read();
-            }
-            return ids;
+                List<string> ids = [];
+                using var reader = XmlReader.Create(response.OpenBody(), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
+                while (!reader.EOF)
+                {
+                    if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Name") ids.Add(reader.ReadElementContentAsString());
+                    else reader.Read();
+                }
+                return ids;
+            }, $"reading the blocks of '{Key}' in {client._origin}{client._containerPath}");
         }
 
         /// <summary>Uncommitted blocks cannot be deleted; the service drops them after a week, or at the blob's next commit.</summary>
@@ -347,7 +367,7 @@ internal sealed class AzureClient : ObjectStoreClient
         using (StoreResponse response = await SendAsync(HttpMethod.Get, _containerPath, query, null, null, async, cancellationToken).ConfigureAwait(false))
         {
             if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");
-            (blobs, next) = ParseListing(response.OpenBody());
+            (blobs, next) = Parsed(() => ParseListing(response.OpenBody()), $"listing '{prefix}' in {_origin}{_containerPath}");
         }
         if (startAfter is not null) blobs.RemoveAll(info => string.CompareOrdinal(info.Key, startAfter) <= 0);
         return (blobs, next);

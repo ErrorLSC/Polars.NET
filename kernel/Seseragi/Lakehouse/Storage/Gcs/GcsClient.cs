@@ -110,7 +110,14 @@ internal sealed class GcsClient : ObjectStoreClient
     private static string? Generation(HttpResponseMessage response) =>
         response.Headers.TryGetValues("x-goog-generation", out var values) ? values.FirstOrDefault() : null;
 
-    private static StorageException Failure(StoreResponse response, string what)
+    /// <summary>The settings that give GCS credentials, for messages.</summary>
+    private const string CredentialSettings =
+        "google_service_account (a key file), google_service_account_key, google_application_credentials, gcloud's user, or the machine's service account";
+
+    /// <summary>What the requests' credentials come from, for messages.</summary>
+    private string CredentialOrigin => _token is null ? "none: the requests go unsigned (skip_signature)" : _token.Origin;
+
+    private StorageException Failure(StoreResponse response, string what)
     {
         string? reason = null, message = null;
         if (response.Body.Length > 0)
@@ -148,7 +155,8 @@ internal sealed class GcsClient : ObjectStoreClient
             }
         }
         string detail = reason is null && message is null ? "" : $": {reason ?? "error"}" + (message is null ? "" : $" ({message})");
-        return new StorageException($"Failed to {what}: HTTP {(int)response.Status}{detail}", response.Status, reason);
+        return new StorageException($"Failed to {what} in gs://{_bucket}: HTTP {(int)response.Status}{detail}"
+                                    + CredentialHint(response.Status, CredentialOrigin, CredentialSettings), response.Status, reason);
     }
 
     /// <inheritdoc/>
@@ -157,8 +165,11 @@ internal sealed class GcsClient : ObjectStoreClient
         using StoreResponse response = await SendAsync(HttpMethod.Get, ObjectPath(_bucket, key), null, null, async, cancellationToken).ConfigureAwait(false);
         if (response.Status == HttpStatusCode.NotFound) return null;
         if (!response.IsSuccess) throw Failure(response, $"read the properties of '{key}'");
-        using var document = JsonDocument.Parse(response.BodyMemory);
-        return ReadObject(document.RootElement);
+        return Parsed(() =>
+        {
+            using var document = JsonDocument.Parse(response.BodyMemory);
+            return ReadObject(document.RootElement);
+        }, $"reading the properties of '{key}' in gs://{_bucket}");
     }
 
     /// <inheritdoc/>
@@ -277,7 +288,7 @@ internal sealed class GcsClient : ObjectStoreClient
         {
             ArgumentOutOfRangeException.ThrowIfNegative(index);
             using StoreResponse response = await client.SendToAsync(HttpMethod.Put, Url(index), null, content, async, cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccess) throw Failure(response, $"upload part {index + 1} of '{Key}'");
+            if (!response.IsSuccess) throw client.Failure(response, $"upload part {index + 1} of '{Key}'");
             string etag = response.Header("ETag")
                 ?? throw new StorageException($"Failed to upload part {index + 1} of '{Key}': the answer has no ETag.", response.Status);
             return new UploadedPart(index, etag);
@@ -307,13 +318,13 @@ internal sealed class GcsClient : ObjectStoreClient
             using StoreResponse response = await client.SendToAsync(HttpMethod.Post, Url(), new() { ["Content-Type"] = "application/xml" },
                 System.Text.Encoding.UTF8.GetBytes(body.ToString()), async, cancellationToken).ConfigureAwait(false);
             if (response.IsSuccess) return true;
-            throw Failure(response, $"complete the upload of '{Key}'");
+            throw client.Failure(response, $"complete the upload of '{Key}'");
         }
 
         public override async ValueTask AbortAsync(bool async, CancellationToken cancellationToken)
         {
             using StoreResponse response = await client.SendToAsync(HttpMethod.Delete, Url(), null, null, async, cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw Failure(response, $"abort the upload of '{Key}'");
+            if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw client.Failure(response, $"abort the upload of '{Key}'");
         }
     }
 
@@ -380,7 +391,7 @@ internal sealed class GcsClient : ObjectStoreClient
                         break;
                     }
                     default:
-                        throw Failure(response, $"upload '{Key}'");
+                        throw client.Failure(response, $"upload '{Key}'");
                 }
             }
         }
@@ -412,7 +423,7 @@ internal sealed class GcsClient : ObjectStoreClient
         {
             // A cancelled session answers 499; one that finished or expired, 404 or 410.
             using StoreResponse response = await client.SendToAsync(HttpMethod.Delete, session, null, null, async, cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccess && (int)response.Status is not (499 or 404 or 410)) throw Failure(response, $"abort the upload of '{Key}'");
+            if (!response.IsSuccess && (int)response.Status is not (499 or 404 or 410)) throw client.Failure(response, $"abort the upload of '{Key}'");
         }
     }
 
@@ -440,7 +451,7 @@ internal sealed class GcsClient : ObjectStoreClient
                    .ConfigureAwait(false))
         {
             if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");
-            (objects, next) = ParseListing(response.BodyMemory);
+            (objects, next) = Parsed(() => ParseListing(response.BodyMemory), $"listing '{prefix}' in gs://{_bucket}");
         }
         if (startAfter is not null) objects.RemoveAll(info => string.CompareOrdinal(info.Key, startAfter) <= 0);
         return (objects, next);

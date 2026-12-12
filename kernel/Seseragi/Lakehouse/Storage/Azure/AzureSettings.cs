@@ -95,8 +95,7 @@ internal sealed record AzureSettings(string ServiceUrl, string Account, AzureAut
 
     /// <summary>
     /// The settings for a container, or null with the reason when they need something this client does not
-    /// implement (OAuth flows such as managed identity, workload identity, client secrets or the Azure CLI; Fabric;
-    /// proxies).
+    /// implement (Microsoft Fabric endpoints and tokens, https:// proxies, settings it does not serve).
     /// </summary>
     /// <param name="urlAccount">The account the location names (<c>container@account.dfs.core.windows.net</c>), which wins over the keys.</param>
     /// <param name="options">Explicit configuration keys.</param>
@@ -163,7 +162,7 @@ internal sealed record AzureSettings(string ServiceUrl, string Account, AzureAut
 
         if (string.IsNullOrEmpty(account))
         {
-            reason = "no storage account is named";
+            reason = "no storage account is named (azure_storage_account_name, or the location's container@account.dfs.core.windows.net)";
             return null;
         }
 

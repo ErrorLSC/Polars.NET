@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Net;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
@@ -24,6 +25,40 @@ internal sealed record ObjectTail(byte[] Tail, long Size, string? Version);
 /// </summary>
 internal abstract class ObjectStoreClient
 {
+    /// <summary>The start of an answer's body as text (its first line, 300 bytes at most), for messages; null when empty.</summary>
+    internal static string? BodyText(ReadOnlySpan<byte> body)
+    {
+        int line = body.IndexOfAny((byte)'\r', (byte)'\n');
+        ReadOnlySpan<byte> first = body[..(line < 0 ? body.Length : line)];
+        first = first[..Kaminari.Sazanami.Text.Utf8Text.CharacterEnd(first, 300)];
+        string text = System.Text.Encoding.UTF8.GetString(first).Trim();
+        return text.Length == 0 ? null : text;
+    }
+
+    /// <summary>What <paramref name="read"/> reads of a store's answer; an answer not of the form it reads is a <see cref="StorageException"/> naming it.</summary>
+    protected static T Parsed<T>(Func<T> read, string what)
+    {
+        try
+        {
+            return read();
+        }
+        catch (Exception e) when (e is System.Xml.XmlException or System.Text.Json.JsonException or FormatException or OverflowException
+                                      or KeyNotFoundException or InvalidOperationException)
+        {
+            throw new StorageException($"The store's answer to {what} cannot be read: {e.Message}", inner: e);
+        }
+    }
+
+    /// <summary>
+    /// For an answer 401 or 403: a sentence naming what the credentials came from (<paramref name="origin"/>; empty:
+    /// given as they are) and the settings that give them; else empty.
+    /// </summary>
+    protected static string CredentialHint(HttpStatusCode status, string origin, string settings) =>
+        status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden
+            ? $". The store refused the credentials ({(origin.Length == 0 ? "as given" : origin)}): check that they are valid and allowed this; "
+              + $"they come from {settings}"
+            : "";
+
     /// <summary>The object's size and time, or null when there is none.</summary>
     public abstract ValueTask<ObjectInfo?> HeadAsync(string key, bool async, CancellationToken cancellationToken);
 

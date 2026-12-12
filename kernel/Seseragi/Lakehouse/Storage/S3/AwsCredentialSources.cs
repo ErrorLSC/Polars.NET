@@ -148,8 +148,29 @@ internal static class AwsCredentialSources
         }
     }
 
-    private static StorageException Failure(StoreResponse response, string what) =>
-        new($"Failed to {what}: HTTP {(int)response.Status}.", response.Status);
+    /// <summary>A refused credential request: its status and what the service said (STS: the error's Code and Message; the metadata services: their text).</summary>
+    private static StorageException Failure(StoreResponse response, string what)
+    {
+        string? said = null;
+        try
+        {
+            string? code = null, message = null;
+            using var reader = XmlReader.Create(response.OpenBody(), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
+            while (!reader.EOF)
+            {
+                if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Code") code = reader.ReadElementContentAsString();
+                else if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Message") message = reader.ReadElementContentAsString();
+                else reader.Read();
+            }
+            if (code is not null) said = message is null ? code : $"{code} ({message})";
+        }
+        catch (XmlException)
+        {
+            // Not XML: the metadata services answer text.
+        }
+        said ??= ObjectStoreClient.BodyText(response.Body);
+        return new StorageException($"Failed to {what}: HTTP {(int)response.Status}" + (said is null ? "." : $": {said}"), response.Status);
+    }
 
     /// <summary>The credentials of an instance metadata or container credentials answer.</summary>
     internal static Temporary<AwsCredential> FromJson(ReadOnlyMemory<byte> body, string source)
@@ -200,7 +221,8 @@ internal static class AwsCredentialSources
         }
         if (keyId is null || secret is null || token is null || expiration is null)
             throw new StorageException("The STS answer holds no credentials.");
-        return new Temporary<AwsCredential>(new AwsCredential(keyId, secret, token),
-            DateTimeOffset.Parse(expiration, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal));
+        if (!DateTimeOffset.TryParse(expiration, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset expires))
+            throw new StorageException($"The STS answer's Expiration '{expiration}' is not a time.");
+        return new Temporary<AwsCredential>(new AwsCredential(keyId, secret, token), expires);
     }
 }

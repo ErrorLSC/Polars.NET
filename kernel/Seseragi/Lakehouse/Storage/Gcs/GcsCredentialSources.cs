@@ -85,8 +85,7 @@ internal static class GcsCredentialSources
                     new("refresh_token", refreshToken),
                 ]),
             }, retry, alsoRetry: null, metadata: false, http, async, ct).ConfigureAwait(false);
-            if (!response.IsSuccess)
-                throw new StorageException($"Failed to refresh the gcloud user's token: HTTP {(int)response.Status}.", response.Status);
+            if (!response.IsSuccess) throw Failure(response, "refresh the gcloud user's token");
             return Token(response.BodyMemory, "Google's token endpoint", clock);
         }, MinTtl, clock)
         {
@@ -107,5 +106,24 @@ internal static class GcsCredentialSources
         {
             throw new StorageException($"The answer of {source} is not a valid token.", inner: e);
         }
+    }
+
+    /// <summary>A refused token request: its status and the OAuth error (<c>error_description</c>, else <c>error</c>) or the answer's text.</summary>
+    private static StorageException Failure(StoreResponse response, string what)
+    {
+        string? said = null;
+        try
+        {
+            using var document = JsonDocument.Parse(response.BodyMemory);
+            JsonElement root = document.RootElement;
+            if (root.ValueKind == JsonValueKind.Object)
+                said = (root.TryGetProperty("error_description", out JsonElement d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null)
+                       ?? (root.TryGetProperty("error", out JsonElement e) && e.ValueKind == JsonValueKind.String ? e.GetString() : null);
+        }
+        catch (JsonException)
+        {
+            said = ObjectStoreClient.BodyText(response.Body);
+        }
+        return new StorageException($"Failed to {what}: HTTP {(int)response.Status}" + (said is null ? "." : $": {said}"), response.Status);
     }
 }

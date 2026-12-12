@@ -52,8 +52,9 @@ internal sealed record GcsSettings(string BaseUrl, CredentialSource<string>? Tok
     internal static string? Canonical(string key) => Aliases.GetValueOrDefault(key.ToLowerInvariant());
 
     /// <summary>
-    /// The settings, or null with the reason when they need something this client does not implement (the metadata
-    /// server, user credentials from gcloud, proxies, ...).
+    /// The settings, or null with the reason when they need something this client does not implement (credentials of
+    /// other kinds than service accounts and gcloud users, https:// proxies, settings it does not serve), or credentials
+    /// files it cannot read.
     /// </summary>
     /// <param name="options">Explicit configuration keys.</param>
     /// <param name="environment">Environment variables (the process environment in production).</param>

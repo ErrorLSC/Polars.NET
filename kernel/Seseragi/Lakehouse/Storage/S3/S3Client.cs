@@ -139,7 +139,14 @@ internal sealed class S3Client : ObjectStoreClient
         return all;
     }
 
-    private static StorageException Failure(StoreResponse response, string what)
+    /// <summary>The settings that give S3 credentials, for messages.</summary>
+    private const string CredentialSettings =
+        "aws_access_key_id and aws_secret_access_key (with aws_session_token), the AWS_* variables, ~/.aws, or a role (aws_role_arn, a web identity, the machine's)";
+
+    /// <summary>What the requests' credentials come from, for messages.</summary>
+    private string CredentialOrigin => _credential is null ? "none: the requests go unsigned (skip_signature)" : _credential.Origin;
+
+    private StorageException Failure(StoreResponse response, string what)
     {
         string? code = null, message = null;
         if (response.Body.Length > 0)
@@ -160,7 +167,8 @@ internal sealed class S3Client : ObjectStoreClient
             }
         }
         string detail = code is null ? "" : $": {code}" + (message is null ? "" : $" ({message})");
-        return new StorageException($"Failed to {what}: HTTP {(int)response.Status}{detail}", response.Status, code);
+        return new StorageException($"Failed to {what} in {_origin}{_basePath}: HTTP {(int)response.Status}{detail}"
+                                    + CredentialHint(response.Status, CredentialOrigin, CredentialSettings), response.Status, code);
     }
 
     /// <inheritdoc/>
@@ -309,7 +317,7 @@ internal sealed class S3Client : ObjectStoreClient
             ArgumentOutOfRangeException.ThrowIfNegative(index);
             using StoreResponse response = await client.SendAsync(HttpMethod.Put, Path, Query(index), With(client._headers.Read), content,
                 async, cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccess) throw Failure(response, $"upload part {index + 1} of '{Key}'");
+            if (!response.IsSuccess) throw client.Failure(response, $"upload part {index + 1} of '{Key}'");
             string etag = response.Header("ETag")
                 ?? throw new StorageException($"Failed to upload part {index + 1} of '{Key}': the answer has no ETag.", response.Status);
             return new UploadedPart(index, etag);
@@ -360,10 +368,10 @@ internal sealed class S3Client : ObjectStoreClient
             {
                 await AbortAsync(async, cancellationToken).ConfigureAwait(false);
                 throw new StorageException(
-                    $"The store does not support conditional writes (If-None-Match) of multipart uploads: {Failure(response, $"create '{Key}'").Message}",
+                    $"The store does not support conditional writes (If-None-Match) of multipart uploads: {client.Failure(response, $"create '{Key}'").Message}",
                     response.Status);
             }
-            throw Failure(response, $"complete the upload of '{Key}'");
+            throw client.Failure(response, $"complete the upload of '{Key}'");
         }
 
         /// <summary>Whether the store no longer knows the upload (completed or aborted).</summary>
@@ -373,13 +381,13 @@ internal sealed class S3Client : ObjectStoreClient
                 null, async, cancellationToken).ConfigureAwait(false);
             if (response.Status == HttpStatusCode.NotFound) return true;
             if (response.IsSuccess) return false;
-            throw Failure(response, $"read the state of the upload of '{Key}'");
+            throw client.Failure(response, $"read the state of the upload of '{Key}'");
         }
 
         public override async ValueTask AbortAsync(bool async, CancellationToken cancellationToken)
         {
             using StoreResponse response = await client.SendAsync(HttpMethod.Delete, Path, Query(), null, null, async, cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw Failure(response, $"abort the upload of '{Key}'");
+            if (!response.IsSuccess && response.Status != HttpStatusCode.NotFound) throw client.Failure(response, $"abort the upload of '{Key}'");
         }
     }
 
@@ -407,7 +415,7 @@ internal sealed class S3Client : ObjectStoreClient
         using StoreResponse response = await SendAsync(HttpMethod.Get, _basePath.Length == 0 ? "/" : _basePath, query, null, null, async, cancellationToken)
             .ConfigureAwait(false);
         if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");
-        return ParseListing(response.OpenBody(), prefix);
+        return Parsed(() => ParseListing(response.OpenBody(), prefix), $"listing '{prefix}' in {_origin}{_basePath}");
     }
 
     /// <summary>The objects of a ListObjectsV2 page (of the keys under <paramref name="prefix"/>) and the token of the next page, if any.</summary>

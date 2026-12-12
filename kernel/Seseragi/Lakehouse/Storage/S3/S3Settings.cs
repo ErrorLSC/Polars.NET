@@ -82,7 +82,7 @@ internal sealed record S3Settings(
 
     /// <summary>
     /// The settings for bucket <paramref name="bucket"/>, or null with the reason when they need something this
-    /// client does not implement (S3 Express, proxies, checksums, conditional puts other than ETags, ...).
+    /// client does not implement (S3 Express, https:// proxies, checksums, conditional puts other than ETags, ...).
     /// </summary>
     /// <param name="bucket">The bucket.</param>
     /// <param name="options">Explicit configuration keys.</param>
@@ -161,7 +161,7 @@ internal sealed record S3Settings(
                 region = lookupRegion?.Invoke(bucket, http);
                 if (region is null)
                 {
-                    reason = "no region is given and the bucket's region could not be looked up";
+                    reason = "no region is given (aws_region or AWS_REGION) and the bucket's region could not be looked up";
                     return null;
                 }
             }
@@ -226,7 +226,7 @@ internal sealed record S3Settings(
         bool hasKey = config.ContainsKey("access_key_id"), hasSecret = config.ContainsKey("secret_access_key");
         if (hasKey != hasSecret)
         {
-            reason = hasKey ? "an access key is given without its secret" : "a secret is given without its access key";
+            reason = hasKey ? "an access key is given without its secret (aws_secret_access_key)" : "a secret is given without its access key (aws_access_key_id)";
             return null;
         }
         if (IsTrue(Value("skip_signature") ?? "false")) return null;

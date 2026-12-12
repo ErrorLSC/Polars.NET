@@ -13,6 +13,9 @@ internal abstract class CredentialSource<T> where T : class
 
     /// <summary>The credentials, asynchronously or (<paramref name="async"/> false) on the calling thread.</summary>
     public ValueTask<T> GetAsync(bool async, CancellationToken cancellationToken) => async ? GetAsync(cancellationToken) : ValueTask.FromResult(Get());
+
+    /// <summary>What the credentials come from (a kind and an address, never a secret), for messages; empty when given as they are.</summary>
+    public string Origin { get; init; } = "";
 }
 
 /// <summary>Credentials that never change.</summary>
@@ -61,9 +64,6 @@ internal sealed class CachedCredential<T> : CredentialSource<T> where T : class
         : this((_, _) => ValueTask.FromResult(fetch()), minTtl, clock)
     {
     }
-
-    /// <summary>What the credentials come from (a kind and an address, never a secret), for messages and tests.</summary>
-    public string Origin { get; init; } = "";
 
     /// <inheritdoc/>
     public override T Get()
