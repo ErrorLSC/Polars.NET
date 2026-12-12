@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Text.RegularExpressions;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
@@ -14,71 +15,54 @@ internal sealed record S3Settings(
     string BucketEndpoint, string Region, CredentialSource<AwsCredential>? Credential, S3Headers? Headers = null, HttpOptions? Http = null,
     bool? UnsignedPayload = null)
 {
-    /// <summary>Canonical names by every spelling object_store accepts (after lower-casing).</summary>
-    private static readonly Dictionary<string, string> Aliases = BuildAliases();
+    /// <summary>Canonical names by every spelling object_store accepts (case ignored).</summary>
+    private static readonly FrozenDictionary<string, string> Aliases = ConfigValues.Aliases("aws_",
+        ("access_key_id", ["aws_access_key_id", "access_key_id"]),
+        ("secret_access_key", ["aws_secret_access_key", "secret_access_key"]),
+        ("default_region", ["aws_default_region", "default_region"]),
+        ("region", ["aws_region", "region"]),
+        ("bucket", ["aws_bucket", "aws_bucket_name", "bucket_name", "bucket"]),
+        ("endpoint", ["aws_endpoint_url", "aws_endpoint", "endpoint_url", "endpoint"]),
+        ("s3_endpoint", ["aws_endpoint_url_s3"]),
+        ("token", ["aws_session_token", "aws_token", "session_token", "token"]),
+        ("virtual_hosted_style_request", ["aws_virtual_hosted_style_request", "virtual_hosted_style_request"]),
+        ("s3_express", ["aws_s3_express", "s3_express"]),
+        ("imdsv1_fallback", ["aws_imdsv1_fallback", "imdsv1_fallback"]),
+        ("metadata_endpoint", ["aws_metadata_endpoint", "metadata_endpoint"]),
+        ("unsigned_payload", ["aws_unsigned_payload", "unsigned_payload"]),
+        ("checksum", ["aws_checksum_algorithm", "checksum_algorithm"]),
+        ("container_credentials_relative_uri", ["aws_container_credentials_relative_uri", "container_credentials_relative_uri"]),
+        ("container_credentials_full_uri", ["aws_container_credentials_full_uri", "container_credentials_full_uri"]),
+        ("container_authorization_token_file", ["aws_container_authorization_token_file", "container_authorization_token_file"]),
+        ("web_identity_token_file", ["aws_web_identity_token_file", "web_identity_token_file"]),
+        ("role_arn", ["aws_role_arn", "role_arn"]),
+        ("role_session_name", ["aws_role_session_name", "role_session_name"]),
+        ("sts_endpoint", ["aws_endpoint_url_sts", "endpoint_url_sts"]),
+        ("skip_signature", ["aws_skip_signature", "skip_signature"]),
+        ("copy_if_not_exists", ["aws_copy_if_not_exists", "copy_if_not_exists"]),
+        ("conditional_put", ["aws_conditional_put", "conditional_put"]),
+        ("disable_tagging", ["aws_disable_tagging", "disable_tagging"]),
+        ("request_payer", ["aws_request_payer", "request_payer"]),
+        ("allow_http", ["aws_allow_http"]),
+        ("sse", ["aws_server_side_encryption", "server_side_encryption"]),
+        ("sse_kms_key_id", ["aws_sse_kms_key_id", "sse_kms_key_id"]),
+        ("sse_bucket_key_enabled", ["aws_sse_bucket_key_enabled", "sse_bucket_key_enabled"]),
+        ("sse_customer_key", ["aws_sse_customer_key_base64", "sse_customer_key_base64"]));
 
-    // Keys that change nothing for the requests this client makes.
-    private static readonly HashSet<string> Ignored =
-    [
-.. ConfigValues.HarmlessClientKeys,         "bucket", "unsigned_payload", "copy_if_not_exists", "disable_tagging", // unsigned_payload: read below
-    ];
+    // Keys that change nothing for the requests this client makes (unsigned_payload: read below).
+    private static readonly FrozenSet<string> Ignored = FrozenSet.ToFrozenSet(
+        [.. ConfigValues.HarmlessClientKeys, "bucket", "unsigned_payload", "copy_if_not_exists", "disable_tagging"]);
 
     // Keys that choose and configure where credentials come from.
-    private static readonly HashSet<string> CredentialKeys =
+    private static readonly FrozenSet<string> CredentialKeys = FrozenSet.ToFrozenSet(
     [
         "access_key_id", "secret_access_key", "token", "skip_signature", "web_identity_token_file", "role_arn",
         "role_session_name", "sts_endpoint", "container_credentials_relative_uri", "container_credentials_full_uri",
         "container_authorization_token_file", "metadata_endpoint", "imdsv1_fallback",
-    ];
-
-    private static Dictionary<string, string> BuildAliases()
-    {
-        var map = new Dictionary<string, string>(StringComparer.Ordinal);
-        void Add(string canonical, params string[] names)
-        {
-            foreach (string name in names) map[name] = canonical;
-        }
-        Add("access_key_id", "aws_access_key_id", "access_key_id");
-        Add("secret_access_key", "aws_secret_access_key", "secret_access_key");
-        Add("default_region", "aws_default_region", "default_region");
-        Add("region", "aws_region", "region");
-        Add("bucket", "aws_bucket", "aws_bucket_name", "bucket_name", "bucket");
-        Add("endpoint", "aws_endpoint_url", "aws_endpoint", "endpoint_url", "endpoint");
-        Add("s3_endpoint", "aws_endpoint_url_s3");
-        Add("token", "aws_session_token", "aws_token", "session_token", "token");
-        Add("virtual_hosted_style_request", "aws_virtual_hosted_style_request", "virtual_hosted_style_request");
-        Add("s3_express", "aws_s3_express", "s3_express");
-        Add("imdsv1_fallback", "aws_imdsv1_fallback", "imdsv1_fallback");
-        Add("metadata_endpoint", "aws_metadata_endpoint", "metadata_endpoint");
-        Add("unsigned_payload", "aws_unsigned_payload", "unsigned_payload");
-        Add("checksum", "aws_checksum_algorithm", "checksum_algorithm");
-        Add("container_credentials_relative_uri", "aws_container_credentials_relative_uri", "container_credentials_relative_uri");
-        Add("container_credentials_full_uri", "aws_container_credentials_full_uri", "container_credentials_full_uri");
-        Add("container_authorization_token_file", "aws_container_authorization_token_file", "container_authorization_token_file");
-        Add("web_identity_token_file", "aws_web_identity_token_file", "web_identity_token_file");
-        Add("role_arn", "aws_role_arn", "role_arn");
-        Add("role_session_name", "aws_role_session_name", "role_session_name");
-        Add("sts_endpoint", "aws_endpoint_url_sts", "endpoint_url_sts");
-        Add("skip_signature", "aws_skip_signature", "skip_signature");
-        Add("copy_if_not_exists", "aws_copy_if_not_exists", "copy_if_not_exists");
-        Add("conditional_put", "aws_conditional_put", "conditional_put");
-        Add("disable_tagging", "aws_disable_tagging", "disable_tagging");
-        Add("request_payer", "aws_request_payer", "request_payer");
-        Add("allow_http", "aws_allow_http");
-        Add("sse", "aws_server_side_encryption", "server_side_encryption");
-        Add("sse_kms_key_id", "aws_sse_kms_key_id", "sse_kms_key_id");
-        Add("sse_bucket_key_enabled", "aws_sse_bucket_key_enabled", "sse_bucket_key_enabled");
-        Add("sse_customer_key", "aws_sse_customer_key_base64", "sse_customer_key_base64");
-        foreach (string client in ConfigValues.ClientKeys)
-        {
-            map.TryAdd(client, client);
-            map.TryAdd("aws_" + client, client);
-        }
-        return map;
-    }
+    ]);
 
     /// <summary>The canonical S3 key of a configuration key, or null when object_store would ignore it.</summary>
-    internal static string? Canonical(string key) => Aliases.GetValueOrDefault(key.ToLowerInvariant());
+    internal static string? Canonical(string key) => Aliases.GetValueOrDefault(key);
 
     /// <summary>
     /// The settings for bucket <paramref name="bucket"/>, or null with the reason when they need something this
@@ -102,34 +86,17 @@ internal sealed record S3Settings(
         // The environment first, then the engine's reading of ~/.aws/credentials (keys the environment lacks),
         // explicit keys over both.
         var fromEnvironment = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var (name, value) in environment)
-            if (name.StartsWith("AWS_", StringComparison.Ordinal) && Canonical(name) is { } key) fromEnvironment[key] = value;
+        ConfigValues.Add(fromEnvironment, environment, Aliases, "AWS_");
         var explicitKeys = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var (name, value) in options)
-            if (Canonical(name) is { } key) explicitKeys[key] = value;
+        ConfigValues.Add(explicitKeys, options, Aliases);
         var config = new Dictionary<string, string>(fromEnvironment, StringComparer.Ordinal);
         foreach (var (key, value) in CredentialsFile(awsCredentialsFile, fromEnvironment)) config[key] = value;
         foreach (var (key, value) in explicitKeys) config[key] = value;
 
-        foreach (var (key, value) in config)
+        if (ConfigValues.FirstUnserved(config, Served) is { } unserved)
         {
-            if (Ignored.Contains(key) || CredentialKeys.Contains(key) || key is "region" or "default_region" or "endpoint"
-                or "s3_endpoint" or "virtual_hosted_style_request")
-                continue;
-            if (key is "request_payer" or "sse" or "sse_kms_key_id" or "sse_bucket_key_enabled" or "sse_customer_key"
-                || HttpOptions.Keys.Contains(key))
-                continue;
-            bool harmless = key switch
-            {
-                "s3_express" => IsFalse(value),
-                "conditional_put" => value.Equals("etag", StringComparison.OrdinalIgnoreCase),
-                _ => false,
-            };
-            if (!harmless)
-            {
-                reason = $"the setting '{key}' is not supported by the managed S3 client";
-                return null;
-            }
+            reason = $"the setting '{unserved}' is not supported by the managed S3 client";
+            return null;
         }
         string[] flags = ["skip_signature", "imdsv1_fallback", "unsigned_payload"];
         foreach (string flag in flags)
@@ -187,6 +154,15 @@ internal sealed record S3Settings(
         // is over HTTPS).
         bool? unsigned = config.TryGetValue("unsigned_payload", out string? unsignedText) ? ConfigValues.Bool(unsignedText) : null;
         return new S3Settings(bucketEndpoint, region, credential, headers, http, unsigned);
+
+        static bool Served(string key, string value) => key switch
+        {
+            "region" or "default_region" or "endpoint" or "s3_endpoint" or "virtual_hosted_style_request" or "request_payer"
+                or "sse" or "sse_kms_key_id" or "sse_bucket_key_enabled" or "sse_customer_key" => true,
+            "s3_express" => IsFalse(value),
+            "conditional_put" => value.Equals("etag", StringComparison.OrdinalIgnoreCase),
+            _ => Ignored.Contains(key) || CredentialKeys.Contains(key) || HttpOptions.Keys.Contains(key),
+        };
     }
 
     /// <summary>

@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Text.Json;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
@@ -23,33 +24,18 @@ internal sealed record GcsSettings(string BaseUrl, CredentialSource<string>? Tok
     /// <summary>Where gcloud keeps application default credentials, below the home directory.</summary>
     internal static readonly string WellKnownCredentials = Path.Combine(".config", "gcloud", "application_default_credentials.json");
 
-    private static readonly Dictionary<string, string> Aliases = BuildAliases();
+    private static readonly FrozenSet<string> Ignored = FrozenSet.ToFrozenSet([.. ConfigValues.HarmlessClientKeys, "bucket"]);
 
-    private static readonly HashSet<string> Ignored = [.. ConfigValues.HarmlessClientKeys, "bucket"];
-
-    private static Dictionary<string, string> BuildAliases()
-    {
-        var map = new Dictionary<string, string>(StringComparer.Ordinal);
-        void Add(string canonical, params string[] names)
-        {
-            foreach (string name in names) map[name] = canonical;
-        }
-        Add("service_account", "google_service_account", "service_account", "google_service_account_path", "service_account_path");
-        Add("service_account_key", "google_service_account_key", "service_account_key");
-        Add("bucket", "google_bucket", "google_bucket_name", "bucket", "bucket_name");
-        Add("base_url", "google_base_url", "base_url");
-        Add("application_credentials", "google_application_credentials", "application_credentials");
-        Add("skip_signature", "google_skip_signature", "skip_signature");
-        foreach (string client in ConfigValues.ClientKeys)
-        {
-            map.TryAdd(client, client);
-            map.TryAdd("google_" + client, client);
-        }
-        return map;
-    }
+    private static readonly FrozenDictionary<string, string> Aliases = ConfigValues.Aliases("google_",
+        ("service_account", ["google_service_account", "service_account", "google_service_account_path", "service_account_path"]),
+        ("service_account_key", ["google_service_account_key", "service_account_key"]),
+        ("bucket", ["google_bucket", "google_bucket_name", "bucket", "bucket_name"]),
+        ("base_url", ["google_base_url", "base_url"]),
+        ("application_credentials", ["google_application_credentials", "application_credentials"]),
+        ("skip_signature", ["google_skip_signature", "skip_signature"]));
 
     /// <summary>The canonical key of a configuration key, or null when object_store would not know it.</summary>
-    internal static string? Canonical(string key) => Aliases.GetValueOrDefault(key.ToLowerInvariant());
+    internal static string? Canonical(string key) => Aliases.GetValueOrDefault(key);
 
     /// <summary>
     /// The settings, or null with the reason when they need something this client does not implement (credentials of
@@ -73,25 +59,13 @@ internal sealed record GcsSettings(string BaseUrl, CredentialSource<string>? Tok
 
         var config = new Dictionary<string, string>(StringComparer.Ordinal);
         if (environment.GetValueOrDefault("SERVICE_ACCOUNT") is { } path) config["service_account"] = path;
-        foreach (var (name, value) in environment)
-            if (name.StartsWith("GOOGLE_", StringComparison.Ordinal) && Canonical(name) is { } key) config[key] = value;
-        foreach (var (name, value) in options)
-            if (Canonical(name) is { } key) config[key] = value;
+        ConfigValues.Add(config, environment, Aliases, "GOOGLE_");
+        ConfigValues.Add(config, options, Aliases);
 
-        foreach (var (key, value) in config)
+        if (ConfigValues.FirstUnserved(config, Served) is { } unserved)
         {
-            bool served = key switch
-            {
-                "skip_signature" => ConfigValues.Bool(value) is not null,
-                _ when HttpOptions.Keys.Contains(key) => true,
-                "service_account" or "service_account_key" or "base_url" or "application_credentials" => true,
-                _ => Ignored.Contains(key),
-            };
-            if (!served)
-            {
-                reason = $"the setting '{key}' (with this value) is not supported by the managed GCS client";
-                return null;
-            }
+            reason = $"the setting '{unserved}' (with this value) is not supported by the managed GCS client";
+            return null;
         }
 
         ServiceAccountKey? account = null;
@@ -178,6 +152,14 @@ internal sealed record GcsSettings(string BaseUrl, CredentialSource<string>? Tok
         string baseUrl = config.GetValueOrDefault("base_url") ?? account?.BaseUrl ?? DefaultBaseUrl;
         reason = null;
         return new GcsSettings(baseUrl.TrimEnd('/'), token, skipSignature, http);
+
+        static bool Served(string key, string value) => key switch
+        {
+            "skip_signature" => ConfigValues.Bool(value) is not null,
+            _ when HttpOptions.Keys.Contains(key) => true,
+            "service_account" or "service_account_key" or "base_url" or "application_credentials" => true,
+            _ => Ignored.Contains(key),
+        };
     }
 
     /// <summary>The token source of gcloud user credentials (client id, client secret, refresh token).</summary>

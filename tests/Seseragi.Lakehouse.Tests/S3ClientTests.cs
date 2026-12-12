@@ -202,6 +202,8 @@ public class S3ClientTests
         Assert.Equal("us-west-2", Resolve(new(keys) { ["default_region"] = "eu-west-1" }, new() { ["AWS_DEFAULT_REGION"] = "us-west-2" })!.Region);
         Assert.Equal("ap-east-1", Resolve(new(keys) { ["default_region"] = "eu-west-1" }, configFile: "[default]\nregion = ap-east-1\n")!.Region);
         Assert.Equal("eu-west-1", Resolve(new(keys) { ["default_region"] = "eu-west-1" })!.Region);
+        // Variables count by their upper-case AWS_ prefix only (as the library reads the environment).
+        Assert.Equal("eu-west-1", Resolve(new(keys) { ["default_region"] = "eu-west-1" }, new() { ["aws_region"] = "us-west-2", ["REGION"] = "us-west-2" })!.Region);
 
         // Credentials from the environment, a session token, path style vs virtual-hosted, an endpoint.
         S3Settings fromEnv = Resolve(new() { ["region"] = "r" }, new() { ["AWS_ACCESS_KEY_ID"] = "e", ["AWS_SECRET_ACCESS_KEY"] = "s", ["AWS_SESSION_TOKEN"] = "t" })!;

@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
@@ -39,59 +40,42 @@ internal sealed record AzureSettings(string ServiceUrl, string Account, AzureAut
 
     private const string EmulatorUrlVariable = "AZURITE_BLOB_STORAGE_URL";
 
-    private static readonly Dictionary<string, string> Aliases = BuildAliases();
-
     // Keys that configure credentials (read where the credential is chosen), or change nothing for plain requests.
-    private static readonly HashSet<string> Ignored =
+    private static readonly FrozenSet<string> Ignored = FrozenSet.ToFrozenSet(
     [
         .. ConfigValues.HarmlessClientKeys,
         "container_name", "disable_tagging", "msi_endpoint", "object_id", "msi_resource_id", "authority_host",
         "client_id", "client_secret", "tenant_id", "federated_token_file", "use_azure_cli", "fabric_token_service_url",
         "fabric_workload_host", "fabric_session_token", "fabric_cluster_identifier",
-    ];
+    ]);
 
-    private static Dictionary<string, string> BuildAliases()
-    {
-        var map = new Dictionary<string, string>(StringComparer.Ordinal);
-        void Add(string canonical, params string[] names)
-        {
-            foreach (string name in names) map[name] = canonical;
-        }
-        Add("access_key", "azure_storage_account_key", "azure_storage_access_key", "azure_storage_master_key",
-            "master_key", "account_key", "access_key");
-        Add("account_name", "azure_storage_account_name", "account_name");
-        Add("client_id", "azure_storage_client_id", "azure_client_id", "client_id");
-        Add("client_secret", "azure_storage_client_secret", "azure_client_secret", "client_secret");
-        Add("tenant_id", "azure_storage_tenant_id", "azure_storage_authority_id", "azure_tenant_id",
-            "azure_authority_id", "tenant_id", "authority_id");
-        Add("authority_host", "azure_storage_authority_host", "azure_authority_host", "authority_host");
-        Add("sas_key", "azure_storage_sas_key", "azure_storage_sas_token", "sas_key", "sas_token");
-        Add("token", "azure_storage_token", "bearer_token", "token");
-        Add("use_emulator", "azure_storage_use_emulator", "use_emulator");
-        Add("endpoint", "azure_storage_endpoint", "azure_endpoint", "endpoint");
-        Add("msi_endpoint", "azure_msi_endpoint", "azure_identity_endpoint", "identity_endpoint", "msi_endpoint");
-        Add("object_id", "azure_object_id", "object_id");
-        Add("msi_resource_id", "azure_msi_resource_id", "msi_resource_id");
-        Add("federated_token_file", "azure_federated_token_file", "federated_token_file");
-        Add("use_fabric_endpoint", "azure_use_fabric_endpoint", "use_fabric_endpoint");
-        Add("use_azure_cli", "azure_use_azure_cli", "use_azure_cli");
-        Add("skip_signature", "azure_skip_signature", "skip_signature");
-        Add("container_name", "azure_container_name", "container_name");
-        Add("disable_tagging", "azure_disable_tagging", "disable_tagging");
-        Add("fabric_token_service_url", "azure_fabric_token_service_url", "fabric_token_service_url");
-        Add("fabric_workload_host", "azure_fabric_workload_host", "fabric_workload_host");
-        Add("fabric_session_token", "azure_fabric_session_token", "fabric_session_token");
-        Add("fabric_cluster_identifier", "azure_fabric_cluster_identifier", "fabric_cluster_identifier");
-        foreach (string client in ConfigValues.ClientKeys)
-        {
-            map.TryAdd(client, client);
-            map.TryAdd("azure_" + client, client);
-        }
-        return map;
-    }
+    private static readonly FrozenDictionary<string, string> Aliases = ConfigValues.Aliases("azure_",
+        ("access_key", ["azure_storage_account_key", "azure_storage_access_key", "azure_storage_master_key", "master_key", "account_key", "access_key"]),
+        ("account_name", ["azure_storage_account_name", "account_name"]),
+        ("client_id", ["azure_storage_client_id", "azure_client_id", "client_id"]),
+        ("client_secret", ["azure_storage_client_secret", "azure_client_secret", "client_secret"]),
+        ("tenant_id", ["azure_storage_tenant_id", "azure_storage_authority_id", "azure_tenant_id", "azure_authority_id", "tenant_id", "authority_id"]),
+        ("authority_host", ["azure_storage_authority_host", "azure_authority_host", "authority_host"]),
+        ("sas_key", ["azure_storage_sas_key", "azure_storage_sas_token", "sas_key", "sas_token"]),
+        ("token", ["azure_storage_token", "bearer_token", "token"]),
+        ("use_emulator", ["azure_storage_use_emulator", "use_emulator"]),
+        ("endpoint", ["azure_storage_endpoint", "azure_endpoint", "endpoint"]),
+        ("msi_endpoint", ["azure_msi_endpoint", "azure_identity_endpoint", "identity_endpoint", "msi_endpoint"]),
+        ("object_id", ["azure_object_id", "object_id"]),
+        ("msi_resource_id", ["azure_msi_resource_id", "msi_resource_id"]),
+        ("federated_token_file", ["azure_federated_token_file", "federated_token_file"]),
+        ("use_fabric_endpoint", ["azure_use_fabric_endpoint", "use_fabric_endpoint"]),
+        ("use_azure_cli", ["azure_use_azure_cli", "use_azure_cli"]),
+        ("skip_signature", ["azure_skip_signature", "skip_signature"]),
+        ("container_name", ["azure_container_name", "container_name"]),
+        ("disable_tagging", ["azure_disable_tagging", "disable_tagging"]),
+        ("fabric_token_service_url", ["azure_fabric_token_service_url", "fabric_token_service_url"]),
+        ("fabric_workload_host", ["azure_fabric_workload_host", "fabric_workload_host"]),
+        ("fabric_session_token", ["azure_fabric_session_token", "fabric_session_token"]),
+        ("fabric_cluster_identifier", ["azure_fabric_cluster_identifier", "fabric_cluster_identifier"]));
 
     /// <summary>The canonical Azure key of a configuration key, or null when object_store would not know it.</summary>
-    internal static string? Canonical(string key) => Aliases.GetValueOrDefault(key.ToLowerInvariant());
+    internal static string? Canonical(string key) => Aliases.GetValueOrDefault(key);
 
     /// <summary>
     /// The settings for a container, or null with the reason when they need something this client does not
@@ -107,27 +91,15 @@ internal sealed record AzureSettings(string ServiceUrl, string Account, AzureAut
         out string? reason, RetrySettings? retry = null)
     {
         var config = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var (name, value) in environment)
-            if (name.StartsWith("AZURE_", StringComparison.Ordinal) && Canonical(name) is { } key) config[key] = value;
+        ConfigValues.Add(config, environment, Aliases, "AZURE_");
         // App Service names its managed identity endpoint so (over AZURE_MSI_ENDPOINT, below explicit keys).
         if (environment.GetValueOrDefault("IDENTITY_ENDPOINT") is { } identityEndpoint) config["msi_endpoint"] = identityEndpoint;
-        foreach (var (name, value) in options)
-            if (Canonical(name) is { } key) config[key] = value;
+        ConfigValues.Add(config, options, Aliases);
 
-        foreach (var (key, value) in config)
+        if (ConfigValues.FirstUnserved(config, Served) is { } unserved)
         {
-            bool served = key switch
-            {
-                "use_emulator" or "skip_signature" or "use_fabric_endpoint" or "use_azure_cli" => ConfigValues.Bool(value) is not null,
-                _ when HttpOptions.Keys.Contains(key) => true,
-                "access_key" or "account_name" or "sas_key" or "token" or "endpoint" => true,
-                _ => Ignored.Contains(key),
-            };
-            if (!served)
-            {
-                reason = $"the setting '{key}' (with this value) is not supported by the managed Azure client";
-                return null;
-            }
+            reason = $"the setting '{unserved}' (with this value) is not supported by the managed Azure client";
+            return null;
         }
         if (ConfigValues.IsTrue(config.GetValueOrDefault("use_fabric_endpoint")))
         {
@@ -212,6 +184,14 @@ internal sealed record AzureSettings(string ServiceUrl, string Account, AzureAut
         string endpoint = config.GetValueOrDefault("endpoint") ?? $"https://{account}.blob.core.windows.net";
         reason = null;
         return new AzureSettings(endpoint.TrimEnd('/'), account, auth, http);
+
+        static bool Served(string key, string value) => key switch
+        {
+            "use_emulator" or "skip_signature" or "use_fabric_endpoint" or "use_azure_cli" => ConfigValues.Bool(value) is not null,
+            _ when HttpOptions.Keys.Contains(key) => true,
+            "access_key" or "account_name" or "sas_key" or "token" or "endpoint" => true,
+            _ => Ignored.Contains(key),
+        };
     }
 
     private static AzureAuth? KeyAuth(string key, out string? reason)
