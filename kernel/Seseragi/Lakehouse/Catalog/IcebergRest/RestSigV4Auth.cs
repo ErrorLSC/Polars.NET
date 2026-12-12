@@ -42,7 +42,7 @@ internal sealed class RestSigV4Auth(string region, string service, CredentialSou
         ArgumentException.ThrowIfNullOrWhiteSpace(region);
         ArgumentException.ThrowIfNullOrWhiteSpace(service);
         // A bucket and an endpoint the settings need and the signer does not use: no region lookup is made.
-        var options = new Dictionary<string, string>(StringComparer.Ordinal) { ["aws_region"] = region, ["aws_endpoint"] = "https://signing.invalid" };
+        var options = new Dictionary<string, string>(StringComparer.Ordinal) { [StorageOptionKeys.AwsRegion] = region, [StorageOptionKeys.AwsEndpoint] = "https://signing.invalid" };
         S3Settings settings = S3Settings.Resolve("iceberg-rest", options, environment, awsConfig, out string? reason, awsCredentialsFile: awsCredentials)
                               ?? throw new ArgumentException($"The AWS settings of this environment cannot sign catalog requests: {reason}.");
         return new RestSigV4Auth(region, service, settings.Credential

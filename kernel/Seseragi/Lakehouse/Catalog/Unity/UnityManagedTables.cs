@@ -205,7 +205,7 @@ public sealed partial class UnityCatalogClient
         {
             CatalogJson.Fields(s, item, StorageCredentialNames, credential);
             string prefix = CatalogJson.Str(s, credential[0]) ?? "";
-            if (location.StartsWith(prefix, StringComparison.Ordinal) && prefix.Length > bestLength)
+            if (CredentialPrefixes.Better(location, prefix, bestLength))
             {
                 (config, expires) = (credential[1], credential[2]);
                 bestLength = prefix.Length;

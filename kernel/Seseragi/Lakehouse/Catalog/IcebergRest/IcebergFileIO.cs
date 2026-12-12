@@ -16,7 +16,7 @@ internal static class IcebergFileIO
 {
     /// <summary>The object-store keys that are credentials (renewed when they expire); the others are settings.</summary>
     private static readonly FrozenSet<string> CredentialKeys = FrozenSet.ToFrozenSet<string>(
-        ["aws_access_key_id", "aws_secret_access_key", "aws_session_token", "azure_storage_sas_token", "google_oauth_token"],
+        [StorageOptionKeys.AwsAccessKeyId, StorageOptionKeys.AwsSecretAccessKey, StorageOptionKeys.AwsSessionToken, StorageOptionKeys.AzureSasToken, StorageOptionKeys.GoogleOAuthToken],
         StringComparer.Ordinal);
 
     private const string SasPrefix = "adls.sas-token.";
@@ -39,8 +39,7 @@ internal static class IcebergFileIO
         IcebergStorageCredential? best = null;
         foreach (IcebergStorageCredential credential in credentials)
         {
-            if (location.StartsWith(credential.Prefix, StringComparison.Ordinal) && (best is null || credential.Prefix.Length > best.Prefix.Length))
-                best = credential;
+            if (CredentialPrefixes.Better(location, credential.Prefix, best?.Prefix.Length ?? -1)) best = credential;
         }
         if (best is not null)
         {
@@ -54,21 +53,21 @@ internal static class IcebergFileIO
         {
             switch (key)
             {
-                case "s3.access-key-id" or "client.access-key-id": Set("aws_access_key_id", key, value); break;
-                case "s3.secret-access-key" or "client.secret-access-key": Set("aws_secret_access_key", key, value); break;
-                case "s3.session-token" or "client.session-token": Set("aws_session_token", key, value); break;
-                case "s3.region" or "client.region": Set("aws_region", key, value); break;
+                case "s3.access-key-id" or "client.access-key-id": Set(StorageOptionKeys.AwsAccessKeyId, key, value); break;
+                case "s3.secret-access-key" or "client.secret-access-key": Set(StorageOptionKeys.AwsSecretAccessKey, key, value); break;
+                case "s3.session-token" or "client.session-token": Set(StorageOptionKeys.AwsSessionToken, key, value); break;
+                case "s3.region" or "client.region": Set(StorageOptionKeys.AwsRegion, key, value); break;
                 case "s3.endpoint":
-                    options["aws_endpoint"] = value;
-                    if (value.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) options["aws_allow_http"] = "true";
+                    options[StorageOptionKeys.AwsEndpoint] = value;
+                    if (value.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) options[StorageOptionKeys.AwsAllowHttp] = "true";
                     break;
-                case "s3.path-style-access" when Bool(value) is { } pathStyle: options["aws_virtual_hosted_style_request"] = pathStyle ? "false" : "true"; break;
-                case "s3.force-virtual-addressing" when Bool(value) is { } virtualHosted: options["aws_virtual_hosted_style_request"] = virtualHosted ? "true" : "false"; break;
+                case "s3.path-style-access" when Bool(value) is { } pathStyle: options[StorageOptionKeys.AwsVirtualHostedStyle] = pathStyle ? "false" : "true"; break;
+                case "s3.force-virtual-addressing" when Bool(value) is { } virtualHosted: options[StorageOptionKeys.AwsVirtualHostedStyle] = virtualHosted ? "true" : "false"; break;
                 case "s3.session-token-expires-at-ms": expires = Earlier(expires, Millis(value)); break;
-                case "adls.sas-token": options.TryAdd("azure_storage_sas_token", value); break;
-                case "adls.account-name": options["azure_storage_account_name"] = value; break;
-                case "adls.account-key": options["azure_storage_account_key"] = value; break;
-                case "gcs.oauth2.token": options["google_oauth_token"] = value; break;
+                case "adls.sas-token": options.TryAdd(StorageOptionKeys.AzureSasToken, value); break;
+                case "adls.account-name": options[StorageOptionKeys.AzureAccountName] = value; break;
+                case "adls.account-key": options[StorageOptionKeys.AzureAccountKey] = value; break;
+                case "gcs.oauth2.token": options[StorageOptionKeys.GoogleOAuthToken] = value; break;
                 case "gcs.oauth2.token-expires-at": expires = Earlier(expires, Millis(value)); break;
                 case "gcs.project-id": break;
                 default:
@@ -77,8 +76,8 @@ internal static class IcebergFileIO
                     if (key.StartsWith(SasPrefix, StringComparison.Ordinal) && key[SasPrefix.Length..].Split('.')[0] is { Length: > 0 } of
                         && (account is null || of == account))
                     {
-                        options["azure_storage_sas_token"] = value;
-                        options.TryAdd("azure_storage_account_name", of);
+                        options[StorageOptionKeys.AzureSasToken] = value;
+                        options.TryAdd(StorageOptionKeys.AzureAccountName, of);
                     }
                     else if (key.StartsWith(SasExpiryPrefix, StringComparison.Ordinal) && key[SasExpiryPrefix.Length..].Split('.')[0] is { } expiresOf
                              && (account is null || expiresOf == account))

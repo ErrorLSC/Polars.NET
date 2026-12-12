@@ -194,14 +194,14 @@ public sealed class RenewableCredentials
     }
 
     internal CredentialSource<AwsCredential> ForS3() => new Projection<AwsCredential>(this, options =>
-        Value(options, "aws_access_key_id") is { } id && Value(options, "aws_secret_access_key") is { } secret
-            ? new AwsCredential(id, secret, Value(options, "aws_session_token"))
+        Value(options, StorageOptionKeys.AwsAccessKeyId) is { } id && Value(options, StorageOptionKeys.AwsSecretAccessKey) is { } secret
+            ? new AwsCredential(id, secret, Value(options, StorageOptionKeys.AwsSessionToken))
             : throw new StorageException("The renewed credentials are not AWS credentials, which the S3 store needs."));
 
     internal CredentialSource<IReadOnlyList<KeyValuePair<string, string>>> ForAzureSas() =>
         new Projection<IReadOnlyList<KeyValuePair<string, string>>>(this, options =>
         {
-            string sas = Value(options, "azure_storage_sas_token")
+            string sas = Value(options, StorageOptionKeys.AzureSasToken)
                 ?? throw new StorageException("The renewed credentials are not an Azure SAS token, which the Azure store needs.");
             return AzureSettings.SasAuth(sas, out string? reason) is AzureAuth.Sas parsed
                 ? parsed.Pairs
@@ -209,7 +209,7 @@ public sealed class RenewableCredentials
         });
 
     internal CredentialSource<string> ForGcs() => new Projection<string>(this, options =>
-        Value(options, "google_oauth_token")
+        Value(options, StorageOptionKeys.GoogleOAuthToken)
             ?? throw new StorageException("The renewed credentials are not a Google OAuth token, which the GCS store needs."));
 
     private static string? Value(IReadOnlyDictionary<string, string> options, string key) =>

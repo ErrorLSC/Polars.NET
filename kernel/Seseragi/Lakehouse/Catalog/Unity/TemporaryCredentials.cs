@@ -1,3 +1,5 @@
+using Kaminari.Seseragi.Lakehouse.Storage;
+
 namespace Kaminari.Seseragi.Lakehouse.Catalog.Unity;
 
 /// <summary>Which cloud the temporary credentials belong to.</summary>
@@ -46,15 +48,15 @@ public sealed class TemporaryCredentials
         switch (Kind)
         {
             case CredentialKind.Aws:
-                options["aws_access_key_id"] = AwsAccessKeyId!;
-                options["aws_secret_access_key"] = AwsSecretAccessKey!;
-                if (AwsSessionToken is not null) options["aws_session_token"] = AwsSessionToken;
+                options[StorageOptionKeys.AwsAccessKeyId] = AwsAccessKeyId!;
+                options[StorageOptionKeys.AwsSecretAccessKey] = AwsSecretAccessKey!;
+                if (AwsSessionToken is not null) options[StorageOptionKeys.AwsSessionToken] = AwsSessionToken;
                 break;
             case CredentialKind.Azure:
-                options["azure_storage_sas_token"] = AzureSasToken!;
+                options[StorageOptionKeys.AzureSasToken] = AzureSasToken!;
                 break;
             case CredentialKind.Gcp:
-                options["google_oauth_token"] = GcpOauthToken!;
+                options[StorageOptionKeys.GoogleOAuthToken] = GcpOauthToken!;
                 break;
         }
         return options;

@@ -18,7 +18,7 @@ internal sealed record GcsSettings(string BaseUrl, CredentialSource<string>? Tok
     internal const string DefaultBaseUrl = "https://storage.googleapis.com";
 
     /// <summary>A static OAuth token, as catalogs vend them (handled by the engine's native layer, not the library).</summary>
-    internal const string OAuthTokenKey = "google_oauth_token";
+    internal const string OAuthTokenKey = StorageOptionKeys.GoogleOAuthToken;
 
     /// <summary>Where gcloud keeps application default credentials, below the home directory.</summary>
     internal static readonly string WellKnownCredentials = Path.Combine(".config", "gcloud", "application_default_credentials.json");
