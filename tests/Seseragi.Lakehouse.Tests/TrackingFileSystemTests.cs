@@ -64,6 +64,39 @@ public class TrackingFileSystemTests
         Assert.NotNull(fs.ReadAll("maybe.parquet"));
     }
 
+    [Fact]
+    public async Task ACancelledRollback_ForgetsNoFile_AndCreatedIsACopy()
+    {
+        MemoryFileSystem fs = Table();
+        using var cancel = new CancellationTokenSource();
+        var tracking = new TrackingFileSystem(new CancelsAfterADelete(fs, cancel));
+        tracking.TryCreate("a.parquet", "x"u8.ToArray());
+        tracking.TryCreate("b.parquet", "x"u8.ToArray());
+        IReadOnlyList<string> created = tracking.Created;
+
+        // a is deleted, then the rollback is cancelled before b: b stays tracked.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tracking.RollbackAsync(async: true, cancel.Token).AsTask());
+        tracking.Track("c.parquet");
+        Assert.Equal(["a.parquet", "b.parquet"], created); // what it was when read, not the live list
+        Assert.Equal(["b.parquet", "c.parquet"], tracking.Created);
+        Assert.Null(fs.ReadAll("a.parquet"));
+        Assert.Equal(["b.parquet"], tracking.Rollback()); // c never appeared
+        Assert.Null(fs.ReadAll("b.parquet"));
+        Assert.Empty(tracking.Created);
+    }
+
+    /// <summary>A store that cancels the token once it deleted a file (and honours it before deleting).</summary>
+    private sealed class CancelsAfterADelete(MemoryFileSystem inner, CancellationTokenSource cancel) : ForwardingFileSystem(inner)
+    {
+        public override async ValueTask<bool> DeleteAsync(string path, bool async, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            bool deleted = await base.DeleteAsync(path, async, cancellationToken);
+            await cancel.CancelAsync();
+            return deleted;
+        }
+    }
+
     /// <summary>A store whose commit writes time out: the put may or may not have happened.</summary>
     private sealed class FailingCommits(MemoryFileSystem inner) : ForwardingFileSystem(inner)
     {

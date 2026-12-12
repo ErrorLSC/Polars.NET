@@ -65,12 +65,19 @@ public sealed class TrackingFileSystem(IWritableFileSystem inner) : IWritableFil
         lock (_created) _created.Add(path);
     }
 
-    /// <summary>The files created so far, outside the log.</summary>
-    public IReadOnlyList<string> Created => _created;
+    /// <summary>The files created so far, outside the log (a copy: writes go on while it is read).</summary>
+    public string[] Created
+    {
+        get
+        {
+            lock (_created) return [.. _created];
+        }
+    }
 
     /// <summary>
     /// Deletes the files this operation created, when its commit certainly did not land. Best effort: a file that
-    /// cannot be deleted is left. Returns the files deleted.
+    /// cannot be deleted is left. Returns the files deleted. Cancelled, the files not deleted yet stay tracked (a later
+    /// rollback deletes them).
     /// </summary>
     public IReadOnlyList<string> Rollback() => DualMode.Sync(RollbackAsync(async: false, default));
 
@@ -78,19 +85,29 @@ public sealed class TrackingFileSystem(IWritableFileSystem inner) : IWritableFil
     public async ValueTask<IReadOnlyList<string>> RollbackAsync(bool async, CancellationToken cancellationToken)
     {
         if (_committed || _commitOutcomeUnknown) return [];
+        string[] paths;
+        lock (_created)
+        {
+            paths = [.. _created];
+            _created.Clear();
+        }
         List<string> deleted = [];
-        foreach (string path in _created)
+        for (int i = 0; i < paths.Length; i++)
         {
             try
             {
-                if (await Inner.DeleteAsync(path, async, cancellationToken).ConfigureAwait(false)) deleted.Add(path);
+                if (await Inner.DeleteAsync(paths[i], async, cancellationToken).ConfigureAwait(false)) deleted.Add(paths[i]);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                lock (_created) _created.InsertRange(0, paths[i..]);
+                throw;
             }
             catch (Exception e) // best effort: the operation is failing already, its own exception goes on
             {
-                System.Diagnostics.Trace.TraceWarning($"Could not delete {path} after a failed write: {e.Message}");
+                System.Diagnostics.Trace.TraceWarning($"Could not delete {paths[i]} after a failed write: {e.Message}");
             }
         }
-        _created.Clear();
         return deleted;
     }
 
