@@ -94,7 +94,7 @@ internal sealed class FileMetaData
     }
 
     /// <summary>A <c>ColumnOrder</c> union: the id of its member (unknown members are kept by id).</summary>
-    private static ColumnOrder ReadColumnOrder(ref ThriftCompactReader r) => (ColumnOrder)UnionOfEmptyStructs.Read(ref r, "ColumnOrder");
+    internal static ColumnOrder ReadColumnOrder(ref ThriftCompactReader r) => (ColumnOrder)UnionOfEmptyStructs.Read(ref r, "ColumnOrder");
 
     public void Write(ThriftCompactWriter w)
     {

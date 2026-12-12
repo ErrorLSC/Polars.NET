@@ -69,16 +69,41 @@ internal readonly record struct FooterBounds(ColumnOrder[]? Orders, int LeafCoun
     public static FooterBounds Of(FileMetaData meta, ParquetSchemaTree tree) => new(meta.ColumnOrders, tree.Leaves.Length);
 
     /// <summary>Whether <c>min_value</c> / <c>max_value</c> may be used (the file gives this leaf an order that fits it).</summary>
-    public bool Typed(LeafDomain domain)
-    {
-        if (Orders is null || Orders.Length != LeafCount) return false;
-        ColumnOrder order = Orders[domain.Leaf];
-        return order == ColumnOrder.TypeDefinedOrder || order == ColumnOrder.Ieee754TotalOrder && domain.Kind == DomainKind.Floating;
-    }
+    public bool Typed(LeafDomain domain) => Typed(domain.Leaf, domain.Kind == DomainKind.Floating);
 
     /// <summary>Whether the deprecated signed <c>min</c> / <c>max</c> may be used (no column orders, a signed fixed-width type).</summary>
-    public bool Legacy(LeafDomain domain) =>
-        Orders is null && domain.Stored is StoredBounds.Int32 or StoredBounds.Int64 or StoredBounds.Float or StoredBounds.Double && !domain.Unsigned;
+    public bool Legacy(LeafDomain domain) => Legacy(domain.Stored, domain.Unsigned);
+
+    /// <inheritdoc cref="Typed(LeafDomain)"/>
+    public bool Typed(int leaf, BoundOrder order) => Typed(leaf, order.Stored is StoredBounds.Float or StoredBounds.Double or StoredBounds.Half);
+
+    /// <inheritdoc cref="Legacy(LeafDomain)"/>
+    public bool Legacy(BoundOrder order) => Legacy(order.Stored, order.Unsigned);
+
+    /// <summary>
+    /// The bounds of a chunk's statistics that may be used for <paramref name="leaf"/> (of <paramref name="order"/>):
+    /// <c>min_value</c> / <c>max_value</c>, the deprecated <c>min</c> / <c>max</c>, or none.
+    /// </summary>
+    public (byte[]? Min, byte[]? Max) Pick(Statistics? statistics, int leaf, BoundOrder? order) => statistics is null || order is not { } o ? default
+        : Typed(leaf, o) ? (statistics.MinValue, statistics.MaxValue)
+        : Legacy(o) ? (statistics.Min, statistics.Max)
+        : default;
+
+    /// <summary><see cref="Typed(int, BoundOrder)"/> by a file's column orders read elsewhere (in place from a footer's bytes).</summary>
+    public static bool Typed(ReadOnlySpan<ColumnOrder> orders, int leafCount, int leaf, BoundOrder order) =>
+        Typed(orders, leafCount, leaf, order.Stored is StoredBounds.Float or StoredBounds.Double or StoredBounds.Half);
+
+    private bool Typed(int leaf, bool floating) => Orders is not null && Typed(Orders, LeafCount, leaf, floating);
+
+    private static bool Typed(ReadOnlySpan<ColumnOrder> orders, int leafCount, int leaf, bool floating)
+    {
+        if (orders.Length != leafCount || (uint)leaf >= (uint)leafCount) return false;
+        ColumnOrder order = orders[leaf];
+        return order == ColumnOrder.TypeDefinedOrder || order == ColumnOrder.Ieee754TotalOrder && floating;
+    }
+
+    private bool Legacy(StoredBounds stored, bool unsigned) =>
+        Orders is null && stored is StoredBounds.Int32 or StoredBounds.Int64 or StoredBounds.Float or StoredBounds.Double && !unsigned;
 }
 
 /// <summary>The statistics of a row group's column chunks, by the rules of each leaf, and its Bloom filters when loaded.</summary>

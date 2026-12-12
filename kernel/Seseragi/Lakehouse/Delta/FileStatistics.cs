@@ -13,6 +13,7 @@ using Kaminari.Seseragi.Files.Parquet.Thrift;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Files.Parquet;
+using Kaminari.Seseragi.Files.Parquet.Pruning;
 using Kaminari.Sazanami.Text;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
@@ -101,6 +102,9 @@ public static class FileStatistics
     /// <summary>Per thread: the chunks of one row group, by leaf, while a footer's bytes are read.</summary>
     [ThreadStatic] private static Statistic[]? t_chunks;
 
+    /// <summary>Per thread: the column orders of the footer whose bytes are read.</summary>
+    [ThreadStatic] private static ColumnOrder[]? t_orders;
+
     /// <summary>This thread's statistics of <paramref name="count"/> leaves, cleared.</summary>
     private static LeafStatistics[] Rent(int count)
     {
@@ -112,24 +116,17 @@ public static class FileStatistics
     /// <summary>What a leaf's statistics are in one file: gathered row group by row group, then what is written.</summary>
     private struct LeafStatistics
     {
-        public Bound Min, Max;
+        public LeafBoundsFold Fold;                  // while gathering
+        public bool Missing;
+        public Bound Min, Max;                       // what is written
         public long NullCount;
-        public bool Missing, NullsUnknown, MinUnknown, MaxUnknown; // while gathering
-        public bool HasMin, HasMax, HasNullCount;                  // what is written
+        public bool HasMin, HasMax, HasNullCount;
     }
 
     private enum Part { Min, Max, Nulls }
 
-    /// <summary>The bytes of a bound: a whole array (a parsed footer's) or a range of a footer's Thrift bytes; none by default.</summary>
-    private readonly record struct Slice(byte[]? Array, int Start, int Length, bool Present)
-    {
-        public static Slice Of(byte[]? array) => array is null ? default : new(array, 0, array.Length, true);
-
-        public ReadOnlySpan<byte> In(ReadOnlySpan<byte> footer) => Array is { } array ? array : footer.Slice(Start, Length);
-    }
-
-    /// <summary>The statistics of one column chunk, as the footer has them.</summary>
-    private readonly record struct Statistic(Slice Min, Slice Max, long? NullCount);
+    /// <summary>The statistics of one column chunk, as the footer has them (the bounds that may be used).</summary>
+    private readonly record struct Statistic(BoundBytes Min, BoundBytes Max, long? NullCount);
 
     /// <summary>
     /// Where leaves are in one file's schema: each one's schema element (-1 where the file has none) and column chunk
@@ -145,6 +142,10 @@ public static class FileStatistics
 
         private byte[][][]? _utf8Paths;
         public required DeltaType[] Types { get; init; }
+        /// <summary>How each placed leaf's bounds are ordered (null: no bounds, or none the file's type orders).</summary>
+        public required BoundOrder?[] Orders { get; init; }
+        /// <summary>Whether some placed leaf has bounds (an order).</summary>
+        public required bool Bounded { get; init; }
         public required int[] Element { get; init; }
         public required int[] Ordinal { get; init; }
         public required int LeafCount { get; init; }
@@ -191,9 +192,11 @@ public static class FileStatistics
         {
             if (ordinal[i] >= 0) (byChunk[ordinal[i]] ??= []).Add(i);
         }
+        BoundOrder?[] orders = [.. element.Select((e, i) => e < 0 || !HasBounds(types[i]) ? null : BoundOrder.Of(schema[e]))];
         return new LeafPlacement
         {
             Key = key, Schema = schema, Paths = paths, Types = types, Element = element, Ordinal = ordinal,
+            Orders = orders, Bounded = orders.Any(static o => o is not null),
             LeafCount = leafCount, LeavesAt = [.. byChunk.Select(l => l is null ? [] : (int[])[.. l])],
         };
 
@@ -264,7 +267,7 @@ public static class FileStatistics
     /// <summary>Gathers the statistics of the placed leaves from a parsed footer (its Thrift objects, or its views alone).</summary>
     private static void GatherParsed(ParquetMetadata metadata, LeafPlacement placement, LeafStatistics[] results)
     {
-        var chunks = new Chunks(metadata);
+        var chunks = new Chunks(metadata, placement.LeafCount);
         int groups = chunks.GroupCount;
         for (int g = 0; g < groups; g++)
         {
@@ -272,8 +275,8 @@ public static class FileStatistics
             for (int i = 0; i < placement.Count; i++)
             {
                 if (placement.Element[i] < 0 || results[i].Missing) continue;
-                if (chunks.TryGet(g, placement.Ordinal[i], placement.Paths[i], out Statistic chunk))
-                    Fold(ref results[i], chunk, rows, placement.Types[i], placement.Schema[placement.Element[i]], []);
+                if (chunks.TryGet(g, placement.Ordinal[i], placement.Paths[i], placement.Orders[i], out Statistic chunk))
+                    Fold(ref results[i], chunk, rows, placement, i, []);
                 else results[i].Missing = true;
             }
         }
@@ -296,6 +299,8 @@ public static class FileStatistics
             var r = new ThriftCompactReader(footer);
             r.EnterStruct();
             bool hasRows = false, hasGroups = false;
+            int orderCount = -1; // none read
+            ColumnOrder[] orders = t_orders ??= new ColumnOrder[64];
             short last = 0;
             while (r.NextField(ref last, out short id, out byte type))
             {
@@ -315,13 +320,28 @@ public static class FileStatistics
                         if (!RowGroups(ref r, footer, placement, results!)) return false;
                         hasGroups = true;
                         break;
-                    case 2 or 3 or 4 or 8: return false; // out of order, repeated, of another type; 8: encrypted
+                    case 7 when type == ThriftType.List && orderCount < 0:
+                        orderCount = r.ReadListHeader(out byte element);
+                        if (element != ThriftType.Struct) return false;
+                        if (orders.Length < orderCount) orders = t_orders = new ColumnOrder[orderCount];
+                        for (int k = 0; k < orderCount; k++) orders[k] = FileMetaData.ReadColumnOrder(ref r);
+                        break;
+                    case 2 or 3 or 4 or 7 or 8: return false; // out of order, repeated, of another type; 8: encrypted
                     default:
                         r.Skip(type);
                         break;
                 }
             }
             if (!hasRows || !hasGroups || placement is null || results is null) return false;
+            // Bounds are min_value / max_value under the file's column orders (FooterBounds): a footer without them is
+            // read parsed (the deprecated min / max of some types then count), a leaf of another order has none.
+            if (orderCount < 0 && placement.Bounded) return false;
+            ReadOnlySpan<ColumnOrder> read = orders.AsSpan(0, Math.Max(orderCount, 0));
+            for (int i = 0; i < placement.Count; i++)
+            {
+                if (placement.Orders[i] is { } order && !FooterBounds.Typed(read, placement.LeafCount, placement.Ordinal[i], order))
+                    results[i].Fold.MinUnknown = results[i].Fold.MaxUnknown = true;
+            }
             Finish(placement, results, rowCount, footer);
             return true;
         }
@@ -371,7 +391,7 @@ public static class FileStatistics
                 if (rows is not long n || !columns) return false;
                 for (int i = 0; i < placement.Count; i++)
                 {
-                    if (placement.Element[i] >= 0) Fold(ref results[i], chunks[i], n, placement.Types[i], placement.Schema[placement.Element[i]], footer);
+                    if (placement.Element[i] >= 0) Fold(ref results[i], chunks[i], n, placement, i, footer);
                 }
             }
             return true;
@@ -409,7 +429,7 @@ public static class FileStatistics
         {
             r.EnterStruct();
             bool pathRead = false;
-            Slice min = default, max = default;
+            BoundBytes min = default, max = default;
             long? nulls = null;
             short last = 0;
             while (r.NextField(ref last, out short id, out byte type))
@@ -446,7 +466,7 @@ public static class FileStatistics
         }
 
         // The min_value / max_value bounds (ranges of the footer) and the null count; the legacy min / max ignored.
-        static void Statistics(ref ThriftCompactReader r, out Slice min, out Slice max, out long? nulls)
+        static void Statistics(ref ThriftCompactReader r, out BoundBytes min, out BoundBytes max, out long? nulls)
         {
             (min, max, nulls) = (default, default, null);
             r.EnterStruct();
@@ -463,105 +483,99 @@ public static class FileStatistics
             }
             r.ExitStruct();
 
-            static Slice Here(ref ThriftCompactReader r)
+            static BoundBytes Here(ref ThriftCompactReader r)
             {
                 int length = r.ReadBinary().Length;
-                return new Slice(null, r.Position - length, length, true);
+                return BoundBytes.At(r.Position - length, length);
             }
         }
     }
 
-    /// <summary>Folds one row group's chunk of a leaf into its statistics.</summary>
-    private static void Fold(ref LeafStatistics result, in Statistic chunk, long rows, DeltaType type, ParquetSchemaElement leaf, ReadOnlySpan<byte> footer)
+    /// <summary>
+    /// Folds one row group's chunk of a leaf into its statistics (<see cref="LeafBoundsFold"/>): a bound that does not
+    /// decode as the column's type (<see cref="Decode"/>) is none.
+    /// </summary>
+    private static void Fold(ref LeafStatistics result, in Statistic chunk, long rows, LeafPlacement placement, int i, ReadOnlySpan<byte> footer)
     {
-        if (chunk.NullCount is long nulls) result.NullCount += nulls;
-        else result.NullsUnknown = true;
-        if (!HasBounds(type)) return;
-        bool allNull = chunk.NullCount is long n && n >= rows;
-        if (allNull || rows == 0) return;
-        if (!chunk.Min.Present || !Decode(chunk.Min, footer, type, leaf, out Bound lo)) result.MinUnknown = true;
-        else if (result.Min.Kind == BoundKind.None || Compare(lo, result.Min, footer) < 0) result.Min = lo;
-        if (!chunk.Max.Present || !Decode(chunk.Max, footer, type, leaf, out Bound hi)) result.MaxUnknown = true;
-        else if (result.Max.Kind == BoundKind.None || Compare(hi, result.Max, footer) > 0) result.Max = hi;
+        DeltaType type = placement.Types[i];
+        ParquetSchemaElement leaf = placement.Schema[placement.Element[i]];
+        BoundBytes min = chunk.Min.Present && Decode(chunk.Min, footer, type, leaf, out _) ? chunk.Min : default;
+        BoundBytes max = chunk.Max.Present && Decode(chunk.Max, footer, type, leaf, out _) ? chunk.Max : default;
+        result.Fold.Add(min, max, chunk.NullCount, nans: null, rows, placement.Orders[i], footer);
+    }
 
-        // Decodes a PLAIN-encoded bound; false when the physical type does not fit the column type.
-        static bool Decode(Slice slice, ReadOnlySpan<byte> footer, DeltaType type, ParquetSchemaElement element, out Bound bound)
+    private static long Int32(ReadOnlySpan<byte> bytes, bool unsigned) =>
+        unsigned ? BinaryPrimitives.ReadUInt32LittleEndian(bytes) : BinaryPrimitives.ReadInt32LittleEndian(bytes);
+
+    /// <summary>Decodes a PLAIN-encoded bound; false when the physical type does not fit the column type.</summary>
+    private static bool Decode(BoundBytes slice, ReadOnlySpan<byte> footer, DeltaType type, ParquetSchemaElement element, out Bound bound)
+    {
+        bound = default;
+        ReadOnlySpan<byte> bytes = slice.In(footer);
+        int? physical = element.PhysicalType;
+        switch (type)
         {
-            bound = default;
-            ReadOnlySpan<byte> bytes = slice.In(footer);
-            int? physical = element.PhysicalType;
-            switch (type)
+            case DecimalType decimalType:
             {
-                case DecimalType decimalType:
+                if (element.DecimalScale is null) return false;
+                if (physical is not (1 or 2 or 6 or 7) || (physical is 1 && bytes.Length != 4) || (physical is 2 && bytes.Length != 8) || bytes.Length == 0)
+                    return false;
+                if (element.DecimalScale != decimalType.Scale) return false;
+                bound = physical switch
                 {
-                    if (element.DecimalScale is null) return false;
-                    if (physical is not (1 or 2 or 6 or 7) || (physical is 1 && bytes.Length != 4) || (physical is 2 && bytes.Length != 8) || bytes.Length == 0)
-                        return false;
-                    if (element.DecimalScale != decimalType.Scale) return false;
-                    bound = physical switch
-                    {
-                        1 => new Bound { Kind = BoundKind.Integer, Integer = BinaryPrimitives.ReadInt32LittleEndian(bytes) },
-                        2 => new Bound { Kind = BoundKind.Integer, Integer = BinaryPrimitives.ReadInt64LittleEndian(bytes) },
-                        // Two's complement, big-endian: wider than 16 bytes only when the rest is sign extension, else a long decimal.
-                        _ when TwosComplement.TryReadInt128(bytes, out Int128 unscaled) => new Bound { Kind = BoundKind.Integer, Integer = unscaled },
-                        _ => new Bound { Kind = BoundKind.LongDecimal, Bytes = slice },
-                    };
-                    return true;
-                }
-                case PrimitiveType p:
-                    switch (p.Name)
-                    {
-                        case PrimitiveType.Byte or PrimitiveType.Short or PrimitiveType.Integer or PrimitiveType.Date:
-                            if (physical != 1 || bytes.Length != 4) return false;
-                            bound = new Bound { Kind = BoundKind.Integer, Integer = BinaryPrimitives.ReadInt32LittleEndian(bytes) };
-                            return true;
-                        case PrimitiveType.Long:
-                            if (physical == 2 && bytes.Length == 8) bound = new Bound { Kind = BoundKind.Integer, Integer = BinaryPrimitives.ReadInt64LittleEndian(bytes) };
-                            else if (physical == 1 && bytes.Length == 4) bound = new Bound { Kind = BoundKind.Integer, Integer = BinaryPrimitives.ReadInt32LittleEndian(bytes) };
-                            else return false;
-                            return true;
-                        case PrimitiveType.Float or PrimitiveType.Double:
-                        {
-                            double value;
-                            if (physical == 4 && bytes.Length == 4) value = BinaryPrimitives.ReadSingleLittleEndian(bytes);
-                            else if (physical == 5 && bytes.Length == 8) value = BinaryPrimitives.ReadDoubleLittleEndian(bytes);
-                            else return false;
-                            if (double.IsNaN(value)) return false;
-                            bound = new Bound { Kind = BoundKind.Float, Float = value };
-                            return true;
-                        }
-                        case PrimitiveType.Timestamp or PrimitiveType.TimestampNtz:
-                        {
-                            if (physical != 2 || bytes.Length != 8 || element.TimeUnit is not ParquetTimeUnit unit) return false;
-                            long raw = BinaryPrimitives.ReadInt64LittleEndian(bytes);
-                            Int128 micros = unit switch
-                            {
-                                ParquetTimeUnit.Millis => (Int128)raw * 1000,
-                                ParquetTimeUnit.Micros => raw,
-                                _ => unchecked(raw - (raw < 0 && raw % 1000 != 0 ? 1000 : 0)) / 1000, // floor
-                            };
-                            bound = new Bound { Kind = BoundKind.Integer, Integer = micros };
-                            return true;
-                        }
-                        case PrimitiveType.String:
-                            // A bound that is not valid UTF-8 (a cut inside a character) is not trusted.
-                            if (physical != 6 || !Utf8.IsValid(bytes)) return false;
-                            bound = new Bound { Kind = BoundKind.Utf8, Bytes = slice };
-                            return true;
-                    }
-                    break;
+                    1 => new Bound { Kind = BoundKind.Integer, Integer = BinaryPrimitives.ReadInt32LittleEndian(bytes) },
+                    2 => new Bound { Kind = BoundKind.Integer, Integer = BinaryPrimitives.ReadInt64LittleEndian(bytes) },
+                    // Two's complement, big-endian: wider than 16 bytes only when the rest is sign extension, else a long decimal.
+                    _ when TwosComplement.TryReadInt128(bytes, out Int128 unscaled) => new Bound { Kind = BoundKind.Integer, Integer = unscaled },
+                    _ => new Bound { Kind = BoundKind.LongDecimal, Bytes = slice },
+                };
+                return true;
             }
-            return false;
-
+            case PrimitiveType p:
+                switch (p.Name)
+                {
+                    // An unsigned integer as its unsigned value (CONVERT reads UINT8, UINT16, UINT32 as the next wider type).
+                    case PrimitiveType.Byte or PrimitiveType.Short or PrimitiveType.Integer or PrimitiveType.Date:
+                        if (physical != 1 || bytes.Length != 4) return false;
+                        bound = new Bound { Kind = BoundKind.Integer, Integer = Int32(bytes, element.IsUnsigned) };
+                        return true;
+                    case PrimitiveType.Long:
+                        if (physical == 2 && bytes.Length == 8 && !element.IsUnsigned) bound = new Bound { Kind = BoundKind.Integer, Integer = BinaryPrimitives.ReadInt64LittleEndian(bytes) };
+                        else if (physical == 1 && bytes.Length == 4) bound = new Bound { Kind = BoundKind.Integer, Integer = Int32(bytes, element.IsUnsigned) };
+                        else return false; // (a UINT64 is no long)
+                        return true;
+                    case PrimitiveType.Float or PrimitiveType.Double:
+                    {
+                        double value;
+                        if (physical == 4 && bytes.Length == 4) value = BinaryPrimitives.ReadSingleLittleEndian(bytes);
+                        else if (physical == 5 && bytes.Length == 8) value = BinaryPrimitives.ReadDoubleLittleEndian(bytes);
+                        else return false;
+                        if (double.IsNaN(value)) return false;
+                        bound = new Bound { Kind = BoundKind.Float, Float = value };
+                        return true;
+                    }
+                    case PrimitiveType.Timestamp or PrimitiveType.TimestampNtz:
+                    {
+                        if (physical != 2 || bytes.Length != 8 || element.TimeUnit is not ParquetTimeUnit unit) return false;
+                        long raw = BinaryPrimitives.ReadInt64LittleEndian(bytes);
+                        Int128 micros = unit switch
+                        {
+                            ParquetTimeUnit.Millis => (Int128)raw * 1000,
+                            ParquetTimeUnit.Micros => raw,
+                            _ => unchecked(raw - (raw < 0 && raw % 1000 != 0 ? 1000 : 0)) / 1000, // floor
+                        };
+                        bound = new Bound { Kind = BoundKind.Integer, Integer = micros };
+                        return true;
+                    }
+                    case PrimitiveType.String:
+                        // A bound that is not valid UTF-8 (a cut inside a character) is not trusted.
+                        if (physical != 6 || !Utf8.IsValid(bytes)) return false;
+                        bound = new Bound { Kind = BoundKind.Utf8, Bytes = slice };
+                        return true;
+                }
+                break;
         }
-
-        static int Compare(in Bound a, in Bound b, ReadOnlySpan<byte> footer) => (a.Kind, b.Kind) switch
-        {
-            (BoundKind.Integer, BoundKind.Integer) => a.Integer.CompareTo(b.Integer),
-            (BoundKind.Integer or BoundKind.LongDecimal, BoundKind.Integer or BoundKind.LongDecimal) => a.Big(footer).CompareTo(b.Big(footer)),
-            (BoundKind.Float, BoundKind.Float) => a.Float.CompareTo(b.Float),
-            _ => a.Bytes.In(footer).SequenceCompareTo(b.Bytes.In(footer)), // unsigned bytes: the Parquet order of UTF-8
-        };
+        return false;
     }
 
     /// <summary>
@@ -586,11 +600,13 @@ public static class FileStatistics
                 result = default;
                 continue;
             }
-            result.HasNullCount = !result.NullsUnknown;
+            LeafBoundsFold fold = result.Fold;
+            (result.NullCount, result.HasNullCount) = (fold.NullCount, !fold.NullsUnknown);
             DeltaType type = placement.Types[i];
             if (!HasBounds(type)) continue;
-            result.HasMin = !result.MinUnknown && result.Min.Kind != BoundKind.None && Written(result.Min, type, isMax: false, footer);
-            result.HasMax = !result.MaxUnknown && result.Max.Kind != BoundKind.None && Written(result.Max, type, isMax: true, footer);
+            ParquetSchemaElement leaf = placement.Schema[placement.Element[i]];
+            result.HasMin = fold.HasMin && Decode(fold.Min, footer, type, leaf, out result.Min) && Written(result.Min, type, isMax: false, footer);
+            result.HasMax = fold.HasMax && Decode(fold.Max, footer, type, leaf, out result.Max) && Written(result.Max, type, isMax: true, footer);
         }
 
         // Whether a bound is written: not a non-finite float, not a string maximum longer than the prefix kept, not a
@@ -613,25 +629,29 @@ public static class FileStatistics
     /// where a valid file has it, else (a footer built from its views alone, or one whose chunks name other paths)
     /// by search.
     /// </summary>
-    private readonly struct Chunks(ParquetMetadata metadata)
+    private readonly struct Chunks(ParquetMetadata metadata, int leafCount)
     {
         private readonly FileMetaData? _thrift = metadata.Thrift;
+        private readonly FooterBounds _bounds = new(metadata.Thrift?.ColumnOrders, leafCount);
 
         public int GroupCount => _thrift?.RowGroups.Length ?? metadata.RowGroups.Count;
 
         public long Rows(int group) => _thrift is { } thrift ? thrift.RowGroups[group].NumRows : metadata.RowGroups[group].RowCount;
 
-        /// <summary>The chunk of the leaf in the group; false when the group has none.</summary>
-        public bool TryGet(int group, int ordinal, ReadOnlySpan<string> path, out Statistic statistic)
+        /// <summary>
+        /// The chunk of the leaf in the group, its bounds those <see cref="FooterBounds"/> trusts (a footer of views
+        /// alone: its <c>min_value</c> / <c>max_value</c>); false when the group has none.
+        /// </summary>
+        public bool TryGet(int group, int ordinal, ReadOnlySpan<string> path, BoundOrder? order, out Statistic statistic)
         {
             if (_thrift is { } thrift)
             {
                 ColumnChunk[] columns = thrift.RowGroups[group].Columns;
                 if ((uint)ordinal < (uint)columns.Length && columns[ordinal].MetaData is { } meta && Same(meta.PathInSchema, path))
-                    return Found(meta, out statistic);
+                    return Found(meta, _bounds, ordinal, order, out statistic);
                 foreach (ColumnChunk chunk in columns)
                 {
-                    if (chunk.MetaData is { } other && Same(other.PathInSchema, path)) return Found(other, out statistic);
+                    if (chunk.MetaData is { } other && Same(other.PathInSchema, path)) return Found(other, _bounds, ordinal, order, out statistic);
                 }
             }
             else
@@ -640,17 +660,17 @@ public static class FileStatistics
                 {
                     if (!Same(chunk.Path, path)) continue;
                     ParquetColumnStatistics? s = chunk.Statistics;
-                    statistic = new Statistic(Slice.Of(s?.Min), Slice.Of(s?.Max), s?.NullCount);
+                    statistic = new Statistic(BoundBytes.Of(s?.Min), BoundBytes.Of(s?.Max), s?.NullCount);
                     return true;
                 }
             }
             statistic = default;
             return false;
 
-            static bool Found(ColumnMetaData meta, out Statistic statistic)
+            static bool Found(ColumnMetaData meta, FooterBounds bounds, int ordinal, BoundOrder? order, out Statistic statistic)
             {
-                Statistics? s = meta.Statistics;
-                statistic = new Statistic(Slice.Of(s?.MinValue), Slice.Of(s?.MaxValue), s?.NullCount);
+                var (min, max) = bounds.Pick(meta.Statistics, ordinal, order);
+                statistic = new Statistic(BoundBytes.Of(min), BoundBytes.Of(max), meta.Statistics?.NullCount);
                 return true;
             }
 
@@ -956,7 +976,7 @@ public static class FileStatistics
         public BoundKind Kind { get; init; }
         public Int128 Integer { get; init; }
         public double Float { get; init; }
-        public Slice Bytes { get; init; }
+        public BoundBytes Bytes { get; init; }
 
         public BigInteger Big(ReadOnlySpan<byte> footer) =>
             Kind == BoundKind.LongDecimal ? new BigInteger(Bytes.In(footer), isUnsigned: false, isBigEndian: true) : (BigInteger)Integer;

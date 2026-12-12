@@ -4,6 +4,7 @@ using Kaminari.Sazanami.Kernels;
 using Kaminari.Sazanami.Text;
 using Kaminari.Seseragi.Files.Parquet;
 using Kaminari.Seseragi.Files.Parquet.Metadata;
+using Kaminari.Seseragi.Files.Parquet.Pruning;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 
@@ -155,9 +156,13 @@ internal static class DataFileMetrics
     {
         Dictionary<int, long> sizes = [], values = [], nulls = [], nans = [];
         Dictionary<int, byte[]> lower = [], upper = [];
-        HashSet<int> noLower = [], noUpper = [];
         Dictionary<int, (double XMin, double XMax, double YMin, double YMax)?> boxes = [];
         Leaf[] leaves = Leaves(footer.Schema);
+        // The footer's bounds of each leaf, as far as they may be trusted (FooterBounds), folded over the row groups.
+        var trusted = new FooterBounds(footer.ColumnOrders, leaves.Length);
+        BoundOrder?[] orders = [.. leaves.Select(static l => BoundOrder.Of(l.Element))];
+        var folds = new LeafBoundsFold[leaves.Length];
+        var folded = new bool[leaves.Length];
         foreach (RowGroup group in footer.RowGroups)
         {
             for (int c = 0; c < group.Columns.Length && c < leaves.Length; c++)
@@ -183,12 +188,19 @@ internal static class DataFileMetrics
                     continue;
                 }
                 if (exact is not null && type.Kind is PrimitiveKind.Float or PrimitiveKind.Double) continue; // the exact bounds, below
-                // A group of nulls only (and NaN) has no bounds and changes none.
-                long nonNull = meta.NumValues - (stats?.NullCount ?? 0) - (stats?.NanCount ?? 0);
-                if (stats?.NullCount is not null && nonNull <= 0) continue;
-                Merge(id, Decode(stats?.MinValue ?? stats?.Min, leaf, type), lower, noLower, below: true);
-                Merge(id, Decode(stats?.MaxValue ?? stats?.Max, leaf, type), upper, noUpper, below: false);
+                // A bound that is not one of the column's type is none; a group of nulls only (and NaN) changes none.
+                var (min, max) = trusted.Pick(stats, c, orders[c]);
+                folds[c].Add(Decode(min, leaf, type) is null ? default : BoundBytes.Of(min), Decode(max, leaf, type) is null ? default : BoundBytes.Of(max),
+                    stats?.NullCount, stats?.NanCount, meta.NumValues, orders[c], []);
+                folded[c] = true;
             }
+        }
+
+        for (int c = 0; c < leaves.Length; c++)
+        {
+            if (!folded[c] || leaves[c].FieldId is not int id || schema.FindField(id)?.Type is not IcebergPrimitive type) continue;
+            if (folds[c].HasMin) lower[id] = Decode(folds[c].Min.Array, leaves[c], type)!;
+            if (folds[c].HasMax) upper[id] = Decode(folds[c].Max.Array, leaves[c], type)!;
         }
 
         // A float or double leaf's exact bounds (a leaf without a number has none).
@@ -207,9 +219,9 @@ internal static class DataFileMetrics
             (lower[id], upper[id]) = (Point(xMin, yMin), Point(xMax, yMax));
         }
 
-        (int, byte[])[] lowerBounds = [.. lower.Where(p => !noLower.Contains(p.Key)).Select(p => (p.Key, Cut(p.Value, Kind(schema, p.Key), config[p.Key].Truncate, upper: false)))
+        (int, byte[])[] lowerBounds = [.. lower.Select(p => (p.Key, Cut(p.Value, Kind(schema, p.Key), config[p.Key].Truncate, upper: false)))
             .Where(p => p.Item2 is not null).Select(p => (p.Key, p.Item2!))];
-        (int, byte[])[] upperBounds = [.. upper.Where(p => !noUpper.Contains(p.Key)).Select(p => (p.Key, Cut(p.Value, Kind(schema, p.Key), config[p.Key].Truncate, upper: true)))
+        (int, byte[])[] upperBounds = [.. upper.Select(p => (p.Key, Cut(p.Value, Kind(schema, p.Key), config[p.Key].Truncate, upper: true)))
             .Where(p => p.Item2 is not null).Select(p => (p.Key, p.Item2!))];
         return new ContentFile
         {
@@ -259,17 +271,6 @@ internal static class DataFileMetrics
 
         // Iceberg's single-value serialization of a float or double: little-endian IEEE 754.
         static byte[] Bound(double value, bool single) => single ? LittleEndianBytes.Single((float)value) : LittleEndianBytes.Double(value);
-
-        void Merge(int id, byte[]? value, Dictionary<int, byte[]> bounds, HashSet<int> unknown, bool below)
-        {
-            if (value is null)
-            {
-                unknown.Add(id);
-                return;
-            }
-            PrimitiveKind kind = Kind(schema, id);
-            if (!bounds.TryGetValue(id, out byte[]? now) || (below ? Compare(value, now, kind) < 0 : Compare(value, now, kind) > 0)) bounds[id] = value;
-        }
     }
 
     private static PrimitiveKind Kind(IcebergSchema schema, int id) => ((IcebergPrimitive)schema.FindField(id)!.Type).Kind;
@@ -286,7 +287,12 @@ internal static class DataFileMetrics
     /// A leaf column of the file: its field id, whether it is inside a list or map, and its physical type. A variant's
     /// <c>metadata</c> leaf stands for the variant (its group's field id, <see cref="Variant"/>); its other leaves have none.
     /// </summary>
-    private readonly record struct Leaf(int? FieldId, bool Repeated, ParquetType Physical, SchemaElement Element, bool Variant = false);
+    private readonly record struct Leaf(int? FieldId, bool Repeated, ParquetType Physical, SchemaElement Element, bool Variant = false)
+    {
+        /// <summary>An unsigned integer (its bounds order unsigned; one past the signed range is no bound).</summary>
+        public bool Unsigned => Element.LogicalType is { Kind: LogicalTypeKind.Integer, IsSigned: false }
+                                || Element.ConvertedType is ConvertedType.UInt8 or ConvertedType.UInt16 or ConvertedType.UInt32 or ConvertedType.UInt64;
+    }
 
     /// <summary>The leaves of a flattened Parquet schema (the root first), in column order.</summary>
     private static Leaf[] Leaves(SchemaElement[] schema)
@@ -333,10 +339,11 @@ internal static class DataFileMetrics
             case PrimitiveKind.Boolean:
                 return plain.Length >= 1 ? [(byte)(plain[0] != 0 ? 1 : 0)] : null;
             case PrimitiveKind.Int or PrimitiveKind.Date:
-                return leaf.Physical == ParquetType.Int32 && plain.Length == 4 ? plain : null;
+                // (an unsigned value past the signed range is no int)
+                return leaf.Physical == ParquetType.Int32 && plain.Length == 4 && !(leaf.Unsigned && (sbyte)plain[3] < 0) ? plain : null;
             case PrimitiveKind.Long or PrimitiveKind.Time or PrimitiveKind.Timestamp or PrimitiveKind.TimestampTz:
                 // Microseconds: the writer stores these columns as 64-bit integers of microseconds (the table's unit).
-                return leaf.Physical == ParquetType.Int64 && plain.Length == 8 && Micros(leaf.Element) ? plain : null;
+                return leaf.Physical == ParquetType.Int64 && plain.Length == 8 && Micros(leaf.Element) && !(leaf.Unsigned && (sbyte)plain[7] < 0) ? plain : null;
             case PrimitiveKind.TimestampNs or PrimitiveKind.TimestampTzNs:
                 return leaf.Physical == ParquetType.Int64 && plain.Length == 8 && leaf.Element.LogicalType is { Kind: LogicalTypeKind.Timestamp, Unit: ParquetTimeUnit.Nanos }
                     ? plain : null;
