@@ -100,10 +100,7 @@ internal static class CherryPick
             cancellationToken.ThrowIfCancellationRequested();
             var forward = new TableChange([TableChange.Moved(m, "main", picked.SnapshotId)], TableChange.RefsAsSeen(m, "main"));
             if (await target.TryCommitAsync(forward, async).ConfigureAwait(false)) return picked;
-            if (attempt > retry.Retries)
-                throw new IcebergException($"The cherry-pick to the table {name} failed {attempt} times: other writers committed first each time.");
-            await DualMode.Delay(retry.Wait(attempt), async, cancellationToken).ConfigureAwait(false);
-            await target.RefreshAsync(async, cancellationToken).ConfigureAwait(false);
+            await retry.AfterLossAsync(target, attempt, $"The cherry-pick to the table {name}", async, cancellationToken).ConfigureAwait(false);
         }
     }
 

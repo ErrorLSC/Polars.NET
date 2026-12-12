@@ -96,10 +96,7 @@ internal static class RewriteManifests
                     // Another writer committed first: this list is not the table's.
                     await files.DeleteAsync(list, async, CancellationToken.None).ConfigureAwait(false);
                     written.Remove(list);
-                    if (attempt > retry.Retries)
-                        throw new IcebergException($"Rewriting the manifests of the table {target.Name} failed {attempt} times: other writers committed first each time.");
-                    await DualMode.Delay(retry.Wait(attempt), async, cancellationToken).ConfigureAwait(false);
-                    await target.RefreshAsync(async, cancellationToken).ConfigureAwait(false);
+                    await retry.AfterLossAsync(target, attempt, $"Rewriting the manifests of the table {target.Name}", async, cancellationToken).ConfigureAwait(false);
                 }
                 foreach (string file in written) await files.DeleteAsync(file, async, CancellationToken.None).ConfigureAwait(false);
                 written.Clear();

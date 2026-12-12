@@ -58,10 +58,7 @@ internal static class AlterTable
             }
             // Another writer committed first: this attempt's empty snapshot is not the table's.
             if (empty is { } lost) await lost.store.DeleteAsync(lost.list, async, CancellationToken.None).ConfigureAwait(false);
-            if (attempt > retry.Retries)
-                throw new IcebergException($"The change to the table {target.Name} failed {attempt} times: other writers committed first each time.");
-            await DualMode.Delay(retry.Wait(attempt), async, cancellationToken).ConfigureAwait(false);
-            await target.RefreshAsync(async, cancellationToken).ConfigureAwait(false);
+            await retry.AfterLossAsync(target, attempt, $"The change to the table {target.Name}", async, cancellationToken).ConfigureAwait(false);
         }
     }
 

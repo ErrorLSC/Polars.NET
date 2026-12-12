@@ -377,6 +377,21 @@ public sealed class IcebergMaintenanceTests
         Assert.Contains("expired, but 1 of the 1 files to delete could not be deleted ('/t/metadata/1.stats'", told.Message);
     }
 
+    [Theory]
+    [InlineData("0", 1)]
+    [InlineData("2", 3)]
+    public async Task An_expiry_that_loses_every_attempt_the_table_allows_is_refused(string retries, int attempts)
+    {
+        Snapshot[] snapshots = [Bare(1, null, 10_000), Bare(2, 1, 20_000)];
+        TableMetadata m = Table(snapshots, [Branch("main", 2)],
+            new() { ["commit.retry.num-retries"] = retries, ["commit.retry.min-wait-ms"] = "1", ["commit.retry.max-wait-ms"] = "2" });
+        var target = new Target(m, m, lost: int.MaxValue);
+        var refused = await Assert.ThrowsAsync<IcebergException>(async () =>
+            await ExpireSnapshots.RunAsync(target, new LocalFileSystem(Path.GetTempPath()), static _ => null, Now, TimeSpan.Zero, 1, async: true, default));
+        Assert.Equal($"The expiry of snapshots of the table at /t failed {attempts} times: other writers committed first each time.", refused.Message);
+        Assert.Equal(attempts, target.Commits.Count);
+    }
+
     /// <summary>Reads through a store, cancelling a token once a read of <paramref name="file"/> is done.</summary>
     private sealed class CancellingReads(IWritableFileSystem inner, string file, CancellationTokenSource cancel) : ForwardingFileSystem(inner)
     {
