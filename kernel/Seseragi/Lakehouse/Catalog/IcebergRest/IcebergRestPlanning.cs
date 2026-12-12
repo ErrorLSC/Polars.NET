@@ -84,7 +84,7 @@ internal sealed partial class IcebergRestClient
         {
             using HttpAnswer answer = await SendAsync(async, cancellationToken, HttpMethod.Delete, $"{TableUrl(session, ns, table)}/plan/{Uri.EscapeDataString(planId)}").ConfigureAwait(false);
         }
-        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
+        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
         {
         }
     }

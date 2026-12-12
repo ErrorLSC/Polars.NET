@@ -564,6 +564,35 @@ public class IcebergRestClientTests
         Assert.Equal(2, issued);
     }
 
+    /// <summary>
+    /// The token endpoint failing (with any status) is no answer of the catalog's: not "no table", not "does not exist",
+    /// not a commit whose fate is unknown (it was never sent).
+    /// </summary>
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.Conflict)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    public void A_token_endpoint_failure_is_no_answer_of_the_catalog(HttpStatusCode status)
+    {
+        var clock = new Clock();
+        bool down = false;
+        var (client, server) = Make(r => r.PathAndQuery switch
+        {
+            "/v1/oauth/tokens" => down ? (status, "{}") : (HttpStatusCode.OK, """{"access_token": "t", "token_type": "Bearer", "expires_in": 60}"""),
+            "/v1/config" => (HttpStatusCode.OK, PlainConfig),
+            _ => (HttpStatusCode.OK, """{"namespaces": []}"""),
+        }, auth: OAuth(clock));
+        client.ListNamespaces();
+        down = true;
+        clock.Now = clock.Now.AddMinutes(5); // the token expired: a new one is needed
+        int sent = server.Requests.Count(r => r.PathAndQuery != "/v1/oauth/tokens");
+
+        Assert.Equal(status, Assert.Throws<CatalogAuthorizationException>(() => client.TableExists(["a"], "t")).StatusCode);
+        Assert.Throws<CatalogAuthorizationException>(() => client.LoadTable(["a"], "t"));
+        Assert.Throws<CatalogAuthorizationException>(() => client.CommitTable(["a"], "t", static _ => { }, static _ => { }));
+        Assert.Equal(sent, server.Requests.Count(r => r.PathAndQuery != "/v1/oauth/tokens")); // nothing reached the catalog
+    }
+
     [Fact]
     public void A_refused_token_tells_the_oauth_error()
     {

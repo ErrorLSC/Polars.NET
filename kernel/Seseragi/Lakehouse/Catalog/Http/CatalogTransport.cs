@@ -112,7 +112,7 @@ internal sealed class CatalogTransport
         {
             return await SendOnceAsync(method, url, body, async, cancellationToken, idempotent, headers, contentType).ConfigureAwait(false);
         }
-        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.Unauthorized && _auth is { } auth && auth.Refused())
+        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.Unauthorized && _auth is { } auth && auth.Refused())
         {
             // Refused before it was worked on: safe to send again, with a fresh authorization.
             return await SendOnceAsync(method, url, body, async, cancellationToken, idempotent, headers, contentType).ConfigureAwait(false);

@@ -33,7 +33,16 @@ public class IcebergRestTableTests
     {
         public List<Seen> Requests { get; } = [];
 
+        /// <summary>The requests sent by the blocking <c>HttpClient.Send</c>.</summary>
+        public int SentBlocking { get; private set; }
+
         protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            SentBlocking++;
+            return Answer(request);
+        }
+
+        private HttpResponseMessage Answer(HttpRequestMessage request)
         {
             Requests.Add(new Seen(request.RequestUri!.PathAndQuery,
                 request.Headers.TryGetValues("X-Iceberg-Access-Delegation", out var values) ? values.Single() : null));
@@ -42,7 +51,7 @@ public class IcebergRestTableTests
         }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(Send(request, cancellationToken));
+            Task.FromResult(Answer(request));
     }
 
     private static (IcebergRestClient Client, Server Server) Make(string table, string config = """{"defaults": {}, "overrides": {}}""")
@@ -146,6 +155,16 @@ public class IcebergRestTableTests
         var (config, reloaded) = without.LoadCredentials(["sales"], "orders");
         Assert.Equal(("AK", "eu-west-1"), (Assert.Single(reloaded).Config["s3.access-key-id"], config["client.region"]));
         Assert.Equal("/v1/namespaces/sales/tables/orders", loaded.Requests[^1].PathAndQuery);
+    }
+
+    [Fact]
+    public async Task Fresh_credentials_asked_for_asynchronously_load_the_table_asynchronously()
+    {
+        var (client, server) = Make(Table());
+        var (_, reloaded) = await client.LoadCredentialsAsync(["sales"], "orders", async: true, default);
+        Assert.Equal("AK", Assert.Single(reloaded).Config["s3.access-key-id"]);
+        Assert.Equal("/v1/namespaces/sales/tables/orders", server.Requests[^1].PathAndQuery);
+        Assert.Equal(0, server.SentBlocking);
     }
 
     // ------------------------------------------------------------------ FileIO properties

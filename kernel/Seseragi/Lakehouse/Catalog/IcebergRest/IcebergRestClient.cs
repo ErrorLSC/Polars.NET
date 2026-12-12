@@ -320,7 +320,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         {
             answer = await SendAsync(async, cancellationToken, HttpMethod.Get, url, headers: VendedCredentials).ConfigureAwait(false);
         }
-        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
+        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
         {
             throw new IcebergTableNotFoundException($"The catalog has no table {name}: {e.Message}");
         }
@@ -345,7 +345,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         Session session = await CurrentAsync(async, cancellationToken).ConfigureAwait(false);
         if (!session.Endpoints.Contains(LoadCredentialsEndpoint))
         {
-            IcebergRestTable loaded = LoadTable(ns, table);
+            IcebergRestTable loaded = await LoadTableAsync(ns, table, async, cancellationToken).ConfigureAwait(false);
             return (loaded.Config, loaded.StorageCredentials);
         }
         string url = $"{session.Base}/namespaces/{Path(session, ns, nameof(ns))}/tables/{Name(table)}/credentials";
@@ -354,7 +354,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         {
             answer = await SendAsync(async, cancellationToken, HttpMethod.Get, url).ConfigureAwait(false);
         }
-        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
+        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
         {
             throw new IcebergTableNotFoundException($"The catalog has no table {string.Join('.', ns)}.{table}: {e.Message}");
         }
@@ -385,7 +385,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         {
             using HttpAnswer answer = await MutateAsync(async, cancellationToken, session, HttpMethod.Delete, url, null).ConfigureAwait(false);
         }
-        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
+        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
         {
             throw new IcebergTableNotFoundException($"The catalog has no table {string.Join('.', ns)}.{table}: {e.Message}");
         }
@@ -413,7 +413,7 @@ internal sealed partial class IcebergRestClient : IDisposable
         {
             using HttpAnswer answer = await MutateAsync(async, cancellationToken, session, HttpMethod.Post, $"{session.Base}/tables/rename", body.WrittenMemory).ConfigureAwait(false);
         }
-        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
+        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
         {
             throw new IcebergTableNotFoundException($"The catalog has no table {string.Join('.', ns)}.{table} (or no namespace {string.Join('.', toNamespace)}): {e.Message}");
         }
@@ -521,15 +521,15 @@ internal sealed partial class IcebergRestClient : IDisposable
         {
             answer = await MutateAsync(async, cancellationToken, session, HttpMethod.Post, url, body.WrittenMemory).ConfigureAwait(false);
         }
-        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.Conflict)
+        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.Conflict)
         {
             return null;
         }
-        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
+        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
         {
             throw new IcebergTableNotFoundException($"The catalog has no table {name}: {e.Message}");
         }
-        catch (CatalogException e) when (e.StatusCode is null or >= HttpStatusCode.InternalServerError)
+        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode is null or >= HttpStatusCode.InternalServerError)
         {
             throw new IcebergCommitStateUnknownException($"Whether the catalog committed to {name} is not known ({e.Message}): the files written are "
                                                          + "kept, as they may be the table's now. Look at the table before writing again.", e);
@@ -609,7 +609,7 @@ internal sealed partial class IcebergRestClient : IDisposable
             using HttpAnswer answer = await SendAsync(async, cancellationToken, head ? HttpMethod.Head : HttpMethod.Get, url).ConfigureAwait(false);
             return true;
         }
-        catch (CatalogException e) when (e.StatusCode == HttpStatusCode.NotFound)
+        catch (CatalogException e) when (e is not CatalogAuthorizationException && e.StatusCode == HttpStatusCode.NotFound)
         {
             return false;
         }
