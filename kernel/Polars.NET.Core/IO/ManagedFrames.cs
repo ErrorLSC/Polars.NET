@@ -366,12 +366,9 @@ public static class ManagedFrames
 
     // ================================================================= places written
 
-    // A store's writable files and what to dispose once done.
-    internal static (IWritableFileStore Store, IDisposable? Owner) OpenStore(string url, CloudArgs? cloud)
-    {
-        var (store, owner) = ManagedStores.Open([url], (cloud ?? CloudArgs.Local).WithProviderFrom(url));
-        return (store!, owner);
-    }
+    // The store of a URL's writable files (disposed once done).
+    internal static RoutingFileStore OpenStore(string url, CloudArgs? cloud) =>
+        ManagedStores.Open([url], (cloud ?? CloudArgs.Local).WithProviderFrom(url))!;
 
     /// <summary>
     /// A local file written through a temporary file renamed into place once committed; its directory must exist

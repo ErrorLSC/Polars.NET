@@ -1,6 +1,7 @@
 using Apache.Arrow;
 using Kaminari.Seseragi.Files;
 using Kaminari.Seseragi.Files.Avro;
+using Kaminari.Seseragi.Files.IO;
 using Polars.NET.Core.Arrow;
 using Polars.NET.Core.Delta;
 using Polars.NET.Core.IO.Plugins;
@@ -91,13 +92,13 @@ public static class ManagedAvro
         bool url = StoragePaths.IsUrl(path);
         if (!url && !File.Exists(path) && !Directory.Exists(path) && (!glob || path.IndexOfAny(['*', '?', '[']) < 0))
             throw new FileNotFoundException($"Avro file not found: {path}", path);
-        var (store, owner) = ManagedStores.Open([path], (cloud ?? CloudArgs.Local).WithProviderFrom(path));
+        RoutingFileStore? owner = ManagedStores.Open([path], (cloud ?? CloudArgs.Local).WithProviderFrom(path));
         var given = new GivenTypes(schema, null, ignoreErrors: false);
         try
         {
             var options = new AvroDatasetOptions
             {
-                Store = store,
+                Store = owner,
                 Schema = given.Schema,
                 Glob = glob,
                 FilePathColumn = includePathColumn,

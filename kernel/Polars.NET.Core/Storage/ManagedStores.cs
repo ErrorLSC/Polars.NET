@@ -14,13 +14,13 @@ namespace Polars.NET.Core.Storage;
 internal static class ManagedStores
 {
     /// <summary>
-    /// The store of <paramref name="paths"/> (and of the other files of their buckets' provider a read comes to) and
-    /// what to dispose once done with it; both null for local paths.
+    /// The store of <paramref name="paths"/> (and of the other files of their buckets' provider a read comes to), to
+    /// dispose once done with it; null for local paths.
     /// </summary>
     /// <exception cref="PolarsException">Local paths and URLs are mixed.</exception>
-    public static (IWritableFileStore? Store, IDisposable? Owner) Open(string[] paths, CloudArgs cloud)
+    public static RoutingFileStore? Open(string[] paths, CloudArgs cloud)
     {
-        if (paths.Length == 0 || !StoragePaths.IsUrl(paths[0])) return (null, null);
+        if (paths.Length == 0 || !StoragePaths.IsUrl(paths[0])) return null;
         if (paths.FirstOrDefault(p => !StoragePaths.IsUrl(p)) is { } local)
             throw new PolarsException($"The files of one read are local ({local}) and in a bucket ({paths[0]}): read them apart.");
         var store = new RoutingFileStore(bucket =>
@@ -28,7 +28,7 @@ internal static class ManagedStores
             var fileSystem = new ObjectStoreFileSystem(bucket, ForBucket(bucket, cloud));
             return (new FileSystemStore(fileSystem, bucket), fileSystem);
         });
-        return (store, store);
+        return store;
     }
 
     /// <summary>
@@ -61,14 +61,9 @@ internal sealed class ManagedStorage(IFileStore? store, IDisposable? owner) : ID
 
     public static ManagedStorage Open(string[] paths, CloudArgs cloud)
     {
-        var storage = OpenStore(paths, cloud);
+        RoutingFileStore? routed = ManagedStores.Open(paths, cloud);
+        var storage = new ManagedStorage(routed, routed);
         return WrapForTests is { } wrap ? new(wrap(storage.Store ?? new LocalFileStore()), storage) : storage;
-    }
-
-    private static ManagedStorage OpenStore(string[] paths, CloudArgs cloud)
-    {
-        var (store, owner) = ManagedStores.Open(paths, cloud);
-        return new(store, owner);
     }
 
     public void Dispose() => owner?.Dispose();

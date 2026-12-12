@@ -35,14 +35,14 @@ public static class ManagedParquet
         if (!url && !File.Exists(path) && !Directory.Exists(path) && path.IndexOfAny(['*', '?', '[']) < 0)
             throw new FileNotFoundException($"Parquet file not found: {path}", path);
         CloudArgs settings = (cloud ?? CloudArgs.Local).WithProviderFrom(path);
-        var (store, owner) = ManagedStores.Open([path], settings);
+        RoutingFileStore? owner = ManagedStores.Open([path], settings);
         ParquetDataset dataset;
         Scan scan;
         try
         {
             dataset = ParquetDataset.Open(path, new ParquetDatasetOptions
             {
-                Store = store,
+                Store = owner,
                 FilePathColumn = includePathColumn,
                 Partitioning = hivePartitioning,
             });

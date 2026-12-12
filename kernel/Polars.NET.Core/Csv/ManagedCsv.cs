@@ -281,12 +281,12 @@ public static class ManagedCsv
         bool url = StoragePaths.IsUrl(path);
         if (!url && !File.Exists(path) && !Directory.Exists(path) && (!args.Glob || path.IndexOfAny(['*', '?', '[']) < 0))
             throw new FileNotFoundException($"CSV file not found: {path}", path);
-        var (store, owner) = ManagedStores.Open([path], (cloud ?? CloudArgs.Local).WithProviderFrom(path));
+        RoutingFileStore? owner = ManagedStores.Open([path], (cloud ?? CloudArgs.Local).WithProviderFrom(path));
         GivenTypes? given = null;
         try
         {
             given = new GivenTypes(args.Schema, args.DtypeOverride, args.IgnoreErrors);
-            CsvDatasetOptions options = DatasetOptions(args, given, store);
+            CsvDatasetOptions options = DatasetOptions(args, given, owner);
             return new CsvSource(given, options.Format, Open: null, CsvDataset.Open(path, options), owner);
         }
         catch
@@ -618,13 +618,13 @@ public static class ManagedCsv
     {
         ArgumentNullException.ThrowIfNull(path);
         if (checkExtension) CheckExtension(path, args.Compression);
-        IDisposable? owner = null;
+        RoutingFileStore? owner = null;
         try
         {
             FileWriteStream file;
             if (StoragePaths.IsUrl(path))
             {
-                (IWritableFileStore store, owner) = OpenStore(path, cloud);
+                IWritableFileStore store = owner = OpenStore(path, cloud);
                 file = store.OpenWrite(path, createOnly: false);
             }
             else file = LocalWrite(path, mkdir, syncOnClose != PlSyncOnClose.None);
@@ -713,13 +713,13 @@ public static class ManagedCsv
     {
         ArgumentNullException.ThrowIfNull(path);
         FileWriteStream file;
-        IDisposable? owner = null;
+        RoutingFileStore? owner = null;
         try
         {
             if (checkExtension) CheckExtension(path, args.Compression);
             if (StoragePaths.IsUrl(path))
             {
-                (IWritableFileStore store, owner) = OpenStore(path, cloud);
+                IWritableFileStore store = owner = OpenStore(path, cloud);
                 file = store.OpenWrite(path, createOnly: false);
             }
             else file = LocalWrite(path, mkdir, syncOnClose != PlSyncOnClose.None);
@@ -790,12 +790,12 @@ public static class ManagedCsv
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(partitionBy);
-        IDisposable? owner = null;
+        RoutingFileStore? owner = null;
         CsvDatasetWriter? writer = null;
         try
         {
             IWritableFileStore? store = null;
-            if (StoragePaths.IsUrl(path)) (store, owner) = OpenStore(path, cloud);
+            if (StoragePaths.IsUrl(path)) store = owner = OpenStore(path, cloud);
             var options = new CsvDatasetWriteOptions
             {
                 Store = store,

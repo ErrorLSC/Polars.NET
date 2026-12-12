@@ -199,14 +199,14 @@ public static class ManagedJson
         bool url = StoragePaths.IsUrl(path);
         if (!url && !File.Exists(path) && !Directory.Exists(path) && path.IndexOfAny(['*', '?', '[']) < 0)
             throw new FileNotFoundException($"NDJSON file not found: {path}", path);
-        var (store, owner) = ManagedStores.Open([path], (cloud ?? CloudArgs.Local).WithProviderFrom(path));
+        RoutingFileStore? owner = ManagedStores.Open([path], (cloud ?? CloudArgs.Local).WithProviderFrom(path));
         try
         {
             using var given = new GivenTypes(schema, schemaOverrides, ignoreErrors);
             var options = new JsonDatasetOptions
             {
                 Format = JsonFormat.Lines,
-                Store = store,
+                Store = owner,
                 Schema = given.Schema,
                 SchemaOverrides = given.Overrides,
                 InferSchemaLength = InferLength(inferSchemaLength),
@@ -477,13 +477,13 @@ public static class ManagedJson
     {
         ArgumentNullException.ThrowIfNull(path);
         FileWriteStream file;
-        IDisposable? owner = null;
+        RoutingFileStore? owner = null;
         try
         {
             if (checkExtension) CheckExtension(path, compression);
             if (StoragePaths.IsUrl(path))
             {
-                (IWritableFileStore store, owner) = OpenStore(path, cloud);
+                IWritableFileStore store = owner = OpenStore(path, cloud);
                 file = store.OpenWrite(path, createOnly: false);
             }
             else file = LocalWrite(path, mkdir, syncOnClose != PlSyncOnClose.None);
@@ -570,12 +570,12 @@ public static class ManagedJson
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(partitionBy);
-        IDisposable? owner = null;
+        RoutingFileStore? owner = null;
         JsonDatasetWriter? writer = null;
         try
         {
             IWritableFileStore? store = null;
-            if (StoragePaths.IsUrl(path)) (store, owner) = OpenStore(path, cloud);
+            if (StoragePaths.IsUrl(path)) store = owner = OpenStore(path, cloud);
             var options = new JsonDatasetWriteOptions
             {
                 Store = store,
