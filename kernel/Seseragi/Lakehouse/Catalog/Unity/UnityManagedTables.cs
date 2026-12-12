@@ -303,23 +303,15 @@ public static class UnityManagedTables
         {
             w.WriteString("name", tableName);
             w.WriteString("location", location);
-            w.WriteString("table-type", "MANAGED");
+            w.WriteString("table-type", UnityTableTypes.Managed);
             if (metadata.Description is { } comment) w.WriteString("comment", comment);
             w.WritePropertyName("columns");
             w.WriteRawValue(metadata.SchemaString);
             w.WriteStartArray("partition-columns");
             foreach (string column in metadata.PartitionColumns) w.WriteStringValue(column);
             w.WriteEndArray();
-            w.WriteStartObject("protocol");
-            w.WriteNumber("min-reader-version", protocol.MinReaderVersion);
-            w.WriteNumber("min-writer-version", protocol.MinWriterVersion);
-            w.WriteStartArray("reader-features");
-            foreach (string feature in protocol.ReaderFeatures ?? []) w.WriteStringValue(feature);
-            w.WriteEndArray();
-            w.WriteStartArray("writer-features");
-            foreach (string feature in protocol.WriterFeatures ?? []) w.WriteStringValue(feature);
-            w.WriteEndArray();
-            w.WriteEndObject();
+            w.WritePropertyName("protocol");
+            UnityCatalogCommitter.WriteProtocol(w, protocol);
             w.WriteStartObject("properties");
             foreach (var (key, value) in metadata.Configuration) w.WriteString(key, value);
             w.WriteEndObject();

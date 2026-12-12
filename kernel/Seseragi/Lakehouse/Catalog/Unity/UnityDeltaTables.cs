@@ -210,7 +210,14 @@ public sealed class UnityCatalogCommitter(UnityCatalogClient client, string cata
                 w.WriteEndObject();
             }
             if (commit.Metadata is { } metadata) WriteMetadataChanges(w, commit.ReadMetadata, metadata);
-            if (commit.Protocol is { } protocol && !SameProtocol(commit.ReadProtocol, protocol)) WriteProtocol(w, protocol);
+            if (commit.Protocol is { } protocol && !SameProtocol(commit.ReadProtocol, protocol))
+            {
+                w.WriteStartObject();
+                w.WriteString("action", "set-protocol");
+                w.WritePropertyName("protocol");
+                WriteProtocol(w, protocol);
+                w.WriteEndObject();
+            }
             WriteDomainChanges(w, commit.Domains);
             w.WriteEndArray();
         });
@@ -279,11 +286,10 @@ public sealed class UnityCatalogCommitter(UnityCatalogClient client, string cata
         && (a.ReaderFeatures ?? []).Order(StringComparer.Ordinal).SequenceEqual((b.ReaderFeatures ?? []).Order(StringComparer.Ordinal), StringComparer.Ordinal)
         && (a.WriterFeatures ?? []).Order(StringComparer.Ordinal).SequenceEqual((b.WriterFeatures ?? []).Order(StringComparer.Ordinal), StringComparer.Ordinal);
 
-    private static void WriteProtocol(Utf8JsonWriter w, ProtocolAction protocol)
+    /// <summary>A protocol as the Delta API takes it (an update's <c>set-protocol</c>, a managed table's creation).</summary>
+    internal static void WriteProtocol(Utf8JsonWriter w, ProtocolAction protocol)
     {
         w.WriteStartObject();
-        w.WriteString("action", "set-protocol");
-        w.WriteStartObject("protocol");
         w.WriteNumber("min-reader-version", protocol.MinReaderVersion);
         w.WriteNumber("min-writer-version", protocol.MinWriterVersion);
         w.WriteStartArray("reader-features");
@@ -292,7 +298,6 @@ public sealed class UnityCatalogCommitter(UnityCatalogClient client, string cata
         w.WriteStartArray("writer-features");
         foreach (string feature in protocol.WriterFeatures ?? []) w.WriteStringValue(feature);
         w.WriteEndArray();
-        w.WriteEndObject();
         w.WriteEndObject();
     }
 

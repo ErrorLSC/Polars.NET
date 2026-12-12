@@ -373,6 +373,23 @@ public class UnityDataTypeTests
     }
 
     [Fact]
+    public void Every_primitive_is_named_in_type_json_as_Deltas_schema_names_it()
+    {
+        (UnityDataType Type, string Json)[] cases =
+        [
+            (UnityDataType.Boolean, "boolean"), (UnityDataType.Byte, "byte"), (UnityDataType.Short, "short"), (UnityDataType.Int, "integer"),
+            (UnityDataType.Long, "long"), (UnityDataType.Float, "float"), (UnityDataType.Double, "double"), (UnityDataType.Date, "date"),
+            (UnityDataType.Timestamp, "timestamp"), (UnityDataType.TimestampNtz, "timestamp_ntz"), (UnityDataType.String, "string"),
+            (UnityDataType.Binary, "binary"), (UnityDataType.Null, "null"), (UnityDataType.Decimal(38, 0), "decimal(38,0)"),
+        ];
+        foreach ((UnityDataType type, string json) in cases)
+            Assert.Equal($$$"""{"name":"c","type":"{{{json}}}","nullable":true,"metadata":{}}""", type.ToTypeJson("c"));
+        // A name's text as it is (as Spark's connector writes it), quotes escaped.
+        Assert.Equal("""{"name":"列 \"x\"","type":"long","nullable":true,"metadata":{}}""", UnityDataType.Long.ToTypeJson("列 \"x\""));
+        Assert.Equal("""{"name":"s","type":{"type":"struct","fields":[]},"nullable":true,"metadata":{}}""", UnityDataType.Struct([]).ToTypeJson("s"));
+    }
+
+    [Fact]
     public void Decimal_UsesTypeTextInJson()
     {
         UnityDataType type = UnityDataType.Decimal(18, 2);
