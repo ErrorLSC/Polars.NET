@@ -12,11 +12,16 @@ on:
       - 'icon.png'      
   workflow_dispatch:
     inputs:
+      # Off by default: a manual run builds, packs and smoke-tests; publishing is a deliberate choice (tags publish).
       publish:
         description: 'Publish packages to NuGet.org'
         required: true
         type: boolean
-        default: true
+        default: false
+
+# The nightly the native library is built with (the same as native_shim/rust-toolchain.toml).
+env:
+  RUST_TOOLCHAIN: nightly-2026-09-01
 
 jobs:
   # ===================================================
@@ -122,7 +127,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.NATIVE_DIR }}/target/${{ matrix.target }}/release/${{ matrix.artifact_name }}
-          key: native-bin-${{ matrix.rid }}-${{ hashFiles('native_shim/src/**', 'native_shim/Cargo.*', 'native_shim/rust-toolchain.toml', '.github/workflows/release.yml') }}
+          # Keyed by what the binary is built from (sources, toolchain, target, flags, LTO), not by this whole file:
+          # an edit to the packing or smoke-test jobs must not throw away six LTO builds.
+          key: native-bin-v2-${{ matrix.rid }}-${{ matrix.target }}-${{ env.RUST_TOOLCHAIN }}-${{ matrix.lto_type }}-${{ hashFiles('native_shim/src/**', 'native_shim/Cargo.*', 'native_shim/rust-toolchain.toml') }}-${{ matrix.rustflags }}
 
       - name: Add Swap Space to prevent OOM
         if: runner.os == 'Linux' && matrix.container == null && steps.native-bin.outputs.cache-hit != 'true'
@@ -139,7 +146,7 @@ jobs:
         if: steps.native-bin.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: nightly-2026-09-01
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
 
       # Install Cross
@@ -242,10 +249,12 @@ jobs:
     
     steps:
       - uses: actions/checkout@v5
+      # The libraries target net8.0 but are written in C# 14 (Directory.Build.props): pack with the SDK they are
+      # developed with, not whichever newer SDK the runner image happens to carry.
       - name: Setup .NET
         uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: 11.0.x
 
       - name: Create Libs Directory
         run: |
@@ -363,26 +372,31 @@ jobs:
           dotnet add package Polars.NET --version "$VERSION"
           dotnet add package Polars.NET.Native.${{ matrix.native_rid }} --version "$VERSION"
           
-          cat <<EOF > Program.cs
-          using System;
-          using Polars.CSharp; 
+          cat <<'EOF' > Program.cs
+          using Polars.CSharp;
           using static Polars.CSharp.Polars;
 
-          class Program {
-              static void Main() {
-                  Console.WriteLine("Starting Polars.NET Smoke Test...");
-                  try {
-                      var df = DataFrame.FromColumns(new {
-                          Id = new[] { 1, 2, 3 },
-                          Val = new[] { 10.0, 20.0, 30.0 }
-                      });
-                      Console.WriteLine($"[Success] DataFrame Created: {df.Height} rows");
-                      Console.WriteLine(" Smoke Test Passed!");
-                  } catch (Exception ex) {
-                      Console.Error.WriteLine("Error: " + ex.ToString());
-                      Environment.Exit(1);
-                  }
-              }
+          Console.WriteLine("Starting Polars.NET Smoke Test...");
+          try
+          {
+              // The native engine: a frame built from .NET data.
+              var df = DataFrame.FromColumns(new { Id = new[] { 1, 2, 3 }, Val = new[] { 10.0, 20.0, 30.0 } });
+              Console.WriteLine($"[Success] DataFrame Created: {df.Height} rows");
+
+              // The managed IO and the native engine together: a Parquet file written, then scanned with a filter.
+              var path = Path.Combine(Path.GetTempPath(), $"polars-smoke-{Guid.NewGuid():N}.parquet");
+              df.WriteParquet(path);
+              var back = LazyFrame.ScanParquet(path).Filter(Col("Val") > 15.0).Collect();
+              File.Delete(path);
+              if (back.Height != 2)
+                  throw new InvalidOperationException($"Expected 2 rows back from the Parquet scan, got {back.Height}.");
+              Console.WriteLine($"[Success] Parquet round trip: {back.Height} rows");
+              Console.WriteLine(" Smoke Test Passed!");
+          }
+          catch (Exception ex)
+          {
+              Console.Error.WriteLine("Error: " + ex);
+              Environment.Exit(1);
           }
           EOF
           
