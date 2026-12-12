@@ -202,7 +202,7 @@ public static class Delta
     public static DeltaTable<TRow> Table<TRow>(string path, CloudOptions? cloudOptions = null)
     {
         ArgumentNullException.ThrowIfNull(path);
-        return new(new TypedTableTarget(() => LazyFrame.ScanDelta(path, cloudOptions: cloudOptions), global::Polars.NET.Core.Delta.DeltaKernelMerge.SourceSuffix,
+        return new(new TypedTableTarget(() => LazyFrame.ScanDelta(path, cloudOptions: cloudOptions), global::Polars.NET.Core.Merging.MergeJoin.SourceSuffix,
             (source, keys, clauses, async, cancellationToken) =>
             {
                 var (provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, cloudKeys, values) = CloudOptions.ParseCloudOptions(cloudOptions);
@@ -1642,7 +1642,7 @@ public class DeltaMergeBuilder
     private readonly bool _canEvolve;
     private readonly CloudOptions? _cloudOptions;
 
-    private readonly MergeContext _ctx = new(global::Polars.NET.Core.Delta.DeltaKernelMerge.SourceSuffix);
+    private readonly MergeContext _ctx = new(global::Polars.NET.Core.Merging.MergeJoin.SourceSuffix);
 
     // The clauses in the order they are added.
     private readonly List<(MergeClauseKind Kind, Expr Condition, Dictionary<string, IntoExprColumn>? Set)> _clauses = [];

@@ -184,7 +184,7 @@ internal sealed class DmlTable
         {
             for (int i = 0; i < candidates.Count; i++)
                 frames.Add(PolarsWrapper.LazyWithColumns(ScanFile(candidates[i], withRowIndex: true), [PolarsWrapper.Alias(PolarsWrapper.Lit(i), FileColumn)]));
-            return Concat(frames, maintainOrder);
+            return EngineExprs.Concat(frames, maintainOrder);
         }
         finally
         {
@@ -202,18 +202,6 @@ internal sealed class DmlTable
 
     /// <summary>A boolean expression: whether the row (by <see cref="DeltaKernelScan.RowIndexColumn"/>) is one of <paramref name="rows"/>.</summary>
     public static ExprHandle RowIsListed(RoaringBitmap64 rows) => DeltaKernelScan.RowIsListed(rows);
-
-    /// <summary>Concatenates frames (taking them), in order unless <paramref name="maintainOrder"/> is false; null for none.</summary>
-    public static LazyFrameHandle? Concat(List<LazyFrameHandle> frames, bool maintainOrder = true)
-    {
-        if (frames.Count == 0) return null;
-        LazyFrameHandle all = frames.Count == 1
-            ? frames[0]
-            : PolarsWrapper.LazyConcat([.. frames], PlConcatType.Vertical, rechunk: false, parallel: true, toSupertypes: false, maintainOrder: maintainOrder);
-        frames.Clear();
-        return all;
-    }
-
     /// <summary>Adds the change type column.</summary>
     public static LazyFrameHandle WithChangeType(LazyFrameHandle lf, string changeType) =>
         PolarsWrapper.LazyWithColumns(lf, [PolarsWrapper.Alias(PolarsWrapper.Lit(changeType), DeltaKernelScan.ChangeTypeColumn)]);

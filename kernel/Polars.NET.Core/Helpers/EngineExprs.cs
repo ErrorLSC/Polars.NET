@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Polars.NET.Core.Enums;
 using Polars.NET.Core.Wrappers;
 
@@ -22,5 +23,25 @@ internal static class EngineExprs
         using DataFrameHandle df = PolarsWrapper.LazyCollect(PolarsWrapper.LazySelect(rows, [PolarsWrapper.Alias(Int64(PolarsWrapper.Len()), "n")]), engine);
         using SeriesHandle n = PolarsWrapper.DataFrameGetColumn(df, "n");
         return PolarsWrapper.SeriesGetInt64Fast(n, 0);
+    }
+
+    /// <summary>The values of <paramref name="exprs"/> (consumed) over <paramref name="df"/>, as the JSON object of one row.</summary>
+    public static JsonDocument OneRow(DataFrameHandle df, ExprHandle[] exprs)
+    {
+        LazyFrameHandle lf = PolarsWrapper.LazySelect(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(df)), exprs);
+        using DataFrameHandle result = PolarsWrapper.LazyCollect(lf, PlEngine.Auto);
+        using NativeBuffer buffer = Json.ManagedJson.WriteJsonNativeMemory(result, PlJsonFormat.JsonLines);
+        return JsonDocument.Parse(buffer.Memory.ToArray()); // the document keeps its memory; the buffer does not outlive this call
+    }
+
+    /// <summary>Concatenates frames (taking them), in order unless <paramref name="maintainOrder"/> is false; null for none.</summary>
+    public static LazyFrameHandle? Concat(List<LazyFrameHandle> frames, bool maintainOrder = true)
+    {
+        if (frames.Count == 0) return null;
+        LazyFrameHandle all = frames.Count == 1
+            ? frames[0]
+            : PolarsWrapper.LazyConcat([.. frames], PlConcatType.Vertical, rechunk: false, parallel: true, toSupertypes: false, maintainOrder: maintainOrder);
+        frames.Clear();
+        return all;
     }
 }

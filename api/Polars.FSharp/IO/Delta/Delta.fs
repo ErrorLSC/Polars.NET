@@ -1003,7 +1003,7 @@ type Delta =
     /// (Internally maps to "{name}_src_tmp")
     /// </summary>
     static member Source(columnName: string) =
-        Expr.Col $"{columnName}_src_tmp"
+        Expr.Col (columnName + Polars.NET.Core.Merging.MergeJoin.SourceSuffix)
 
     /// <summary>
     /// Represents a column from the existing Target Delta Table.
@@ -3762,7 +3762,7 @@ and DeltaMergeBuilder private (
         // The target frame is opened only for setters that ask for it.
         let frame = lazy (target ())
         let ctx =
-            { SourceCol = fun name -> pl.col (name + Polars.NET.Core.Delta.DeltaKernelMerge.SourceSuffix)
+            { SourceCol = fun name -> pl.col (name + Polars.NET.Core.Merging.MergeJoin.SourceSuffix)
               TargetCol = pl.col
               TargetFrame = Unchecked.defaultof<LazyFrame> }
 

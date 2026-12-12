@@ -23,7 +23,7 @@ public sealed class IcebergMergeBuilder
     private readonly string[] _keys;
     private readonly Func<LazyFrame> _table; // the table's rows, for selectors in setters (opened when first asked for)
     private readonly TableMerge _merge;
-    private readonly MergeContext _ctx = new(IcebergMerge.SourceSuffix);
+    private readonly MergeContext _ctx = new(global::Polars.NET.Core.Merging.MergeJoin.SourceSuffix);
     private readonly List<(MergeClauseKind Kind, Expr Condition, Dictionary<string, IntoExprColumn>? Set)> _clauses = [];
     private LazyFrame? _tableRows;
 

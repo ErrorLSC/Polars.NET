@@ -89,8 +89,15 @@ public class DeltaMergeClauseTests
             Assert.Equal((1L, 1L, 1L, 0L, 1L), (Metric(commit, "numTargetRowsMatchedUpdated"), Metric(commit, "numTargetRowsMatchedDeleted"),
                 Metric(commit, "numTargetRowsNotMatchedBySourceUpdated"), Metric(commit, "numTargetRowsNotMatchedBySourceDeleted"), Metric(commit, "numTargetRowsInserted")));
             Assert.Equal((2L, 1L), (Metric(commit, "numTargetRowsUpdated"), Metric(commit, "numTargetRowsDeleted")));
-            string bySource = commit.GetProperty("operationParameters").GetProperty("notMatchedBySourcePredicates").GetString()!;
-            Assert.Contains("\"actionType\":\"update\"", bySource);
+            // The clauses as Spark records them, each with its action.
+            string[] Actions(string clauses)
+            {
+                using JsonDocument recorded = JsonDocument.Parse(commit.GetProperty("operationParameters").GetProperty(clauses).GetString()!);
+                return [.. recorded.RootElement.EnumerateArray().Select(static c => c.GetProperty("actionType").GetString()!)];
+            }
+            Assert.Equal(["delete", "update"], Actions("matchedPredicates"));
+            Assert.Equal(["insert"], Actions("notMatchedPredicates"));
+            Assert.Equal(["update"], Actions("notMatchedBySourcePredicates"));
         });
     }
 

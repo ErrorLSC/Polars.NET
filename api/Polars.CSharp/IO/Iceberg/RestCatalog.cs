@@ -899,7 +899,7 @@ public sealed partial class IcebergRestCatalog(string uri, IcebergRestCredential
     {
         ArgumentNullException.ThrowIfNull(ns);
         ArgumentNullException.ThrowIfNull(table);
-        return new(new TypedTableTarget(() => ScanTable(ns, table, reference: branch, cloudOptions: cloudOptions), IcebergMerge.SourceSuffix,
+        return new(new TypedTableTarget(() => ScanTable(ns, table, reference: branch, cloudOptions: cloudOptions), global::Polars.NET.Core.Merging.MergeJoin.SourceSuffix,
             (source, keys, clauses, async, cancellationToken) =>
                 _handle.MergeAsync(ns, table, source.CloneHandle(), keys, clauses, false, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken, branch, wapId)));
     }

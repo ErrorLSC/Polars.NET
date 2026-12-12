@@ -103,7 +103,7 @@ internal static partial class DeltaKernelAlter
         try
         {
             foreach (AddAction file in files) frames.Add(table.ScanFile(file));
-            LazyFrameHandle all = DmlTable.Concat(frames, maintainOrder: false)!;
+            LazyFrameHandle all = EngineExprs.Concat(frames, maintainOrder: false)!;
             ExprHandle violated = PolarsWrapper.Not(PolarsWrapper.FillNull(PolarsScalarLowerer.Lower(check), PolarsWrapper.Lit(false)));
             return EngineExprs.Count(PolarsWrapper.LazyFilter(all, violated), PlEngine.Streaming);
         }

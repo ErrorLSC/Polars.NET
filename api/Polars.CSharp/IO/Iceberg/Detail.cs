@@ -230,7 +230,7 @@ public static partial class Iceberg
     public static IcebergTable<TRow> Table<TRow>(string location, string? branch = null, string? wapId = null, CloudOptions? cloudOptions = null)
     {
         ArgumentNullException.ThrowIfNull(location);
-        return new(new TypedTableTarget(() => LazyFrame.ScanIceberg(location, reference: branch, cloudOptions: cloudOptions), IcebergMerge.SourceSuffix,
+        return new(new TypedTableTarget(() => LazyFrame.ScanIceberg(location, reference: branch, cloudOptions: cloudOptions), global::Polars.NET.Core.Merging.MergeJoin.SourceSuffix,
             (source, keys, clauses, async, cancellationToken) =>
                 IcebergKernelWrite.MergeAsync(location, source.CloneHandle(), keys, clauses, false, CloudOptions.ToCloudArgs(cloudOptions), async, cancellationToken,
                     branch, wapId)));

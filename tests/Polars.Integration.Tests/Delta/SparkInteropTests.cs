@@ -502,7 +502,7 @@ public class SparkInteropTests
         string root = Path.Combine(Path.GetTempPath(), $"seseragi_spark_{Guid.NewGuid():N}");
         try
         {
-            static ExprHandle Src(string column) => PolarsWrapper.Col(column + DeltaKernelMerge.SourceSuffix);
+            static ExprHandle Src(string column) => PolarsWrapper.Col(column + Polars.NET.Core.Merging.MergeJoin.SourceSuffix);
             static MergeClause[] Clauses() =>
             [
                 new(MergeClauseKind.MatchedDelete, PolarsWrapper.Lt(Src("price"), PolarsWrapper.Lit(0.0))),

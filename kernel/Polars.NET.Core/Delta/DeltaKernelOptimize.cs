@@ -360,7 +360,7 @@ internal static class DeltaKernelOptimize
     private static List<AddAction> Rewrite(DmlTable table, List<AddAction> bin, string[]? zOrderColumns, long target, long now, CancellationToken cancellationToken)
     {
         StructType schema = table.Snapshot.Schema;
-        LazyFrameHandle Rows() => DmlTable.Concat([.. bin.Select(f => table.ScanFile(f))])!;
+        LazyFrameHandle Rows() => EngineExprs.Concat([.. bin.Select(f => table.ScanFile(f))])!;
 
         // A compacted bin is streamed into one file: bins are packed by size on disk, and splitting by the sink's
         // in-memory estimate would leave small files that the next optimize compacts again. Z-ordered rows are cut
@@ -487,7 +487,7 @@ internal static class DeltaKernelOptimize
 
         // The sample: every n-th row's clustering columns.
         ExprHandle[] Keys() => [.. columns.Select((path, i) => PolarsWrapper.Alias(PathExpr(path), $"c{i}"))];
-        LazyFrameHandle Rows() => DmlTable.Concat([.. files.Select(f => table.ScanFile(f))])!;
+        LazyFrameHandle Rows() => EngineExprs.Concat([.. files.Select(f => table.ScanFile(f))])!;
         RangeBoundaries[] boundaries;
         ulong[] bucketBoundaries;
         using (RecordBatch batch = Sample(Rows, Keys(), totalRows))

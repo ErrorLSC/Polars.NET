@@ -330,7 +330,7 @@ let ``Update without a predicate sets every row; unknown columns and values that
 
 // ---- merge ----
 
-let private src (name: string) = pl.col (name + DeltaKernelMerge.SourceSuffix)
+let private src (name: string) = pl.col (name + Polars.NET.Core.Merging.MergeJoin.SourceSuffix)
 
 let private merge (path: string) (source: DataFrame) (keys: string list) (clauses: (MergeClauseKind * Expr) list) (canEvolve: bool) =
     let list = ResizeArray(clauses |> List.map (fun (k, c) -> new MergeClause(k, c.CloneHandle())))

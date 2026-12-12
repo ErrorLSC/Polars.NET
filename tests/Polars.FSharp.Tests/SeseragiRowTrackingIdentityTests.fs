@@ -45,7 +45,7 @@ let private rowIds (path: string) =
                 (df.[DeltaKernelScan.RowCommitVersionColumn].ToArray<int64>()) ]
     |> List.sortBy (fun (id, _, _) -> id)
 
-let private src (name: string) = pl.col (name + DeltaKernelMerge.SourceSuffix)
+let private src (name: string) = pl.col (name + Polars.NET.Core.Merging.MergeJoin.SourceSuffix)
 
 let private merge (path: string) (source: DataFrame) (clauses: (MergeClauseKind * Expr) list) =
     let list = ResizeArray(clauses |> List.map (fun (k, c) -> new MergeClause(k, c.CloneHandle())))

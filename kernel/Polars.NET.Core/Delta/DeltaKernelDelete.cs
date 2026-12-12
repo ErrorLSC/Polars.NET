@@ -127,14 +127,14 @@ internal static class DeltaKernelDelete
             keptFrames = plan.DropRows(table, candidates, hits);
 
             // The rows the rewritten files keep, streamed into new files (rows unchanged: no NOT NULL check).
-            LazyFrameHandle? kept = DmlTable.Concat(keptFrames);
+            LazyFrameHandle? kept = EngineExprs.Concat(keptFrames);
             if (kept is not null)
                 // The rows a DELETE keeps are not checked against the constraints (as Spark).
                 plan.Adds.AddRange(DeltaKernelWrite.WriteFiles(table, kept, snapshot.Schema, plan.Now, checkNotNull: false, checkConstraints: false,
                     cancellationToken: cancellationToken));
 
             // On a table with the change data feed, every deleted row is written as change data.
-            LazyFrameHandle? all = DmlTable.Concat(deletedFrames);
+            LazyFrameHandle? all = EngineExprs.Concat(deletedFrames);
             if (all is not null)
                 plan.ChangeFiles.AddRange(DeltaKernelWrite.WriteChangeFiles(table, DmlTable.WithChangeType(all, "delete"), snapshot.Schema, cancellationToken));
         }

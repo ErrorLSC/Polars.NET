@@ -87,6 +87,35 @@ internal static class MergeStructs
                                                   || type.Key is { } k && HoldsStruct(k)
                                                   || type.Value is { } v && HoldsStruct(v);
 
+    /// <summary>The shape of a column's engine type when it holds a struct at any depth; null for others.</summary>
+    public static Shape? StructShape(DataTypeHandle engine)
+    {
+        Shape shape = Of(engine);
+        return HoldsStruct(shape) ? shape : null;
+    }
+
+    /// <summary>The types of a frame's columns, by name.</summary>
+    public static Dictionary<string, Shape> Shapes(DataFrameHandle frame)
+    {
+        Dictionary<string, Shape> shapes = new(StringComparer.Ordinal);
+        using SchemaHandle schema = PolarsWrapper.GetDataFrameSchema(frame);
+        for (ulong i = 0; i < PolarsWrapper.GetSchemaLen(schema); i++)
+        {
+            PolarsWrapper.GetSchemaFieldAt(schema, i, out string? name, out DataTypeHandle type);
+            using (type) shapes[name!] = Of(type);
+        }
+        return shapes;
+    }
+
+    /// <summary>The type of <paramref name="value"/> (consumed) over <paramref name="rows"/> (consumed).</summary>
+    public static Shape TypeOf(LazyFrameHandle rows, ExprHandle value)
+    {
+        using LazyFrameHandle typed = PolarsWrapper.LazySelect(rows, [PolarsWrapper.Alias(value, "value")]);
+        using SchemaHandle schema = PolarsWrapper.GetLazySchema(typed);
+        PolarsWrapper.GetSchemaFieldAt(schema, 0, out _, out DataTypeHandle type);
+        using (type) return Of(type);
+    }
+
     /// <summary>
     /// The first field <paramref name="given"/> lacks or has beyond <paramref name="target"/> (depth first, the table's
     /// order), else whether some struct's fields come in another order.

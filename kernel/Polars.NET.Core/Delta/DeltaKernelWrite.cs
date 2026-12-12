@@ -502,7 +502,7 @@ internal static class DeltaKernelWrite
         if (checks.Count == 0 || PolarsWrapper.DataFrameHeight(df) == 0) return;
 
         ExprHandle[] exprs = [.. checks.Select((c, i) => PolarsWrapper.Alias(PolarsWrapper.Any(c.Violation(), ignoreNulls: true), $"c{i}"))];
-        using JsonDocument row = OneRow(df, exprs);
+        using JsonDocument row = EngineExprs.OneRow(df, exprs);
         string[] violated = [.. checks.Where((_, i) => row.RootElement.GetProperty($"c{i}").ValueKind == JsonValueKind.True).Select(c => c.Path)];
         if (violated.Length > 0)
             throw new DeltaNotNullViolationException(violated);
@@ -1004,7 +1004,7 @@ internal static class DeltaKernelWrite
             .. partitions.Select(p => PolarsWrapper.Alias(PolarsWrapper.First(Comparable(ColumnOf(p), schema.Field(p)!.Type), ignoreNulls: false), p)),
             .. floating.Select(p => PolarsWrapper.Alias(PolarsWrapper.First(NonFinite(ColumnOf(p)), ignoreNulls: false), NonFiniteKey(p))),
         ];
-        using JsonDocument row = OneRow(group, exprs);
+        using JsonDocument row = EngineExprs.OneRow(group, exprs);
         foreach (string p in partitions)
         {
             JsonElement v = row.RootElement.GetProperty(p);
@@ -1058,7 +1058,7 @@ internal static class DeltaKernelWrite
             json.WriteNumber("numRecords", rows);
             if (exprs.Count > 0)
             {
-                using JsonDocument row = OneRow(group, [.. exprs]);
+                using JsonDocument row = EngineExprs.OneRow(group, [.. exprs]);
                 JsonElement r = row.RootElement;
                 WriteBounds(json, "minValues", withBounds, f => r.GetProperty("lo:" + f.Name), isMax: false);
                 WriteBounds(json, "maxValues", withBounds, f => r.GetProperty("hi:" + f.Name), isMax: true);
@@ -1135,12 +1135,4 @@ internal static class DeltaKernelWrite
 
     private static string StatisticsTime(DateTime t, bool utc) =>
         t.AddTicks(-(t.Ticks % TimeSpan.TicksPerMillisecond)).ToString(utc ? "yyyy-MM-dd'T'HH:mm:ss.fff'Z'" : "yyyy-MM-dd'T'HH:mm:ss.fff", CultureInfo.InvariantCulture);
-
-    internal static JsonDocument OneRow(DataFrameHandle df, ExprHandle[] exprs)
-    {
-        LazyFrameHandle lf = PolarsWrapper.LazySelect(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(df)), exprs);
-        using DataFrameHandle result = PolarsWrapper.LazyCollect(lf, PlEngine.Auto);
-        using NativeBuffer buffer = Json.ManagedJson.WriteJsonNativeMemory(result, PlJsonFormat.JsonLines);
-        return JsonDocument.Parse(buffer.Memory.ToArray()); // the document keeps its memory; the buffer does not outlive this call
-    }
 }

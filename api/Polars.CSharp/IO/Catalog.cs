@@ -1631,7 +1631,7 @@ public class UnityCatalog(string workspaceUrl, string bearerToken) : IDisposable
         ArgumentNullException.ThrowIfNull(schemaName);
         ArgumentNullException.ThrowIfNull(tableName);
         return new(new TypedTableTarget(() => ScanCatalogTable(catalogName, schemaName, tableName, cloudOptions: cloudOptions),
-            global::Polars.NET.Core.Delta.DeltaKernelMerge.SourceSuffix,
+            global::Polars.NET.Core.Merging.MergeJoin.SourceSuffix,
             (source, keys, clauses, async, cancellationToken) =>
             {
                 var (provider, retries, timeout, initBackoff, maxBackoff, cacheTtl, cloudKeys, values) = CloudOptions.ParseCloudOptions(cloudOptions);

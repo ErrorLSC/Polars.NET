@@ -66,7 +66,7 @@ type IcebergMergeBuilder internal (source: LazyFrame, keys: string array, table:
     member internal _.ExecuteCore(async: bool, cancellationToken: CancellationToken) : Task<unit> =
       task {
         let ctx =
-            { SourceCol = fun name -> pl.col (name + IcebergMerge.SourceSuffix)
+            { SourceCol = fun name -> pl.col (name + Polars.NET.Core.Merging.MergeJoin.SourceSuffix)
               TargetCol = pl.col
               TargetFrame = table () }
 

@@ -350,4 +350,53 @@ public class IcebergUpdateMergeTests
         });
         Assert.Equal(["1:a:10", "2:a:20", "4:b:-1"], Rows(table));
     }
+
+    private sealed record TextKey(string id, string part, double? x);
+
+    [Fact]
+    public void A_source_key_of_another_type_is_matched_in_the_tables_type()
+    {
+        using var dir = new TempDirectory("iceberg-merge-");
+        string table = Table(dir, new() { ["write.merge.mode"] = "merge-on-read" });
+        // Text keys for the table's long ids: the files are chosen by the keys' range in the table's type.
+        using DataFrame source = DataFrame.From<TextKey>([new("2", "a", 20), new("9", "c", 90)]);
+        source.MergeIceberg(table, ["id"]).Execute();
+        Assert.Equal(["1:a:1.5", "2:a:20", "3:a:7", "4:b:-1", "9:c:90"], Rows(table));
+    }
+
+    public static TheoryData<string, string> Refused => new()
+    {
+        { "unknown column", "{table} has no column 'zz' to set (its columns: id, part, x)." },
+        { "update without assignments", "A merge clause updating target rows no source row matches names the columns it sets: there is no source row to take." },
+        { "source read", "A merge clause of target rows no source row matches reads the source's column 'x': those rows have no source row; read the target's columns only." },
+    };
+
+    [Theory]
+    [MemberData(nameof(Refused))]
+    public void Clauses_Spark_refuses_are_refused_alike_for_Iceberg_and_Delta(string clause, string message)
+    {
+        using var dir = new TempDirectory("merge-refused-");
+        string iceberg = Table(dir);
+        string delta = Path.Combine(dir.Path, "delta");
+        using (DataFrame rows = DataFrame.From<Row>([new(1, "a", 1.5)])) rows.WriteDelta(delta);
+        using DataFrame source = DataFrame.From<Row>([new(2, "a", 20)]);
+
+        Assert.Equal(message.Replace("{table}", $"The table at {iceberg}"),
+            Assert.Throws<IcebergException>(() => OnIceberg(source.MergeIceberg(iceberg, ["id"])).Execute()).Message);
+        Assert.Equal(message.Replace("{table}", "The table"),
+            Assert.Throws<Kaminari.Seseragi.Lakehouse.Delta.DeltaException>(() => OnDelta(source.MergeDeltaOrdered(delta, ["id"])).Execute()).Message);
+
+        IcebergMergeBuilder OnIceberg(IcebergMergeBuilder m) => clause switch
+        {
+            "unknown column" => m.WhenMatchedUpdate(set: s => s.Set("zz", Lit(1.0))),
+            "update without assignments" => m.WhenNotMatchedBySourceUpdate(_ => { }),
+            _ => m.WhenNotMatchedBySourceDelete(c => c.Source("x") > 1.0),
+        };
+        DeltaMergeBuilder OnDelta(DeltaMergeBuilder m) => clause switch
+        {
+            "unknown column" => m.WhenMatchedUpdate(set: s => s.Set("zz", Lit(1.0))),
+            "update without assignments" => m.WhenNotMatchedBySourceUpdate(_ => { }),
+            _ => m.WhenNotMatchedBySourceDelete(c => c.Source("x") > 1.0),
+        };
+    }
 }

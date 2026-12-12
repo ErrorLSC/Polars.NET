@@ -173,7 +173,7 @@ internal static class DeltaKernelUpdate
 
             plan.MarkDeleted(table, marked);
 
-            LazyFrameHandle? newRows = DmlTable.Concat(written);
+            LazyFrameHandle? newRows = EngineExprs.Concat(written);
             if (newRows is not null)
                 plan.Adds.AddRange(DeltaKernelWrite.WriteFiles(table, newRows, snapshot.Schema, plan.Now, checkNotNull: true, cancellationToken: cancellationToken));
 
@@ -181,10 +181,10 @@ internal static class DeltaKernelUpdate
             {
                 var changes = new List<LazyFrameHandle>
                 {
-                    DmlTable.WithChangeType(DmlTable.Concat(preimages)!, "update_preimage"),
-                    DmlTable.WithChangeType(DmlTable.Concat(postimages)!, "update_postimage"),
+                    DmlTable.WithChangeType(EngineExprs.Concat(preimages)!, "update_preimage"),
+                    DmlTable.WithChangeType(EngineExprs.Concat(postimages)!, "update_postimage"),
                 };
-                plan.ChangeFiles.AddRange(DeltaKernelWrite.WriteChangeFiles(table, DmlTable.Concat(changes)!, snapshot.Schema, cancellationToken));
+                plan.ChangeFiles.AddRange(DeltaKernelWrite.WriteChangeFiles(table, EngineExprs.Concat(changes)!, snapshot.Schema, cancellationToken));
             }
         }
         finally

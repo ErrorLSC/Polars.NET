@@ -24,7 +24,7 @@ namespace Polars.NET.Core.Iceberg;
 /// 1.12) merges: every row of the full join of the table's rows and the source takes the first clause, in the order
 /// given, whose state (matched, not matched, not matched by source) and condition hold; a row no clause takes stays as
 /// it is (a source row is not inserted). Conditions and assignments see the table's columns by name and the source's as
-/// name + <see cref="SourceSuffix"/>. A source row whose key is null matches nothing. With an update of matched rows, a
+/// name + <see cref="MergeJoin.SourceSuffix"/>. A source row whose key is null matches nothing. With an update of matched rows, a
 /// table row matched by more than one source row is an error (Spark's cardinality check). The table's
 /// <c>write.merge.mode</c> says how the rows are changed: copy-on-write (the default), the data files Spark rewrites
 /// written again (those holding a matched row; every file with a clause of unmatched table rows) without the rows
@@ -35,11 +35,6 @@ namespace Polars.NET.Core.Iceberg;
 /// </summary>
 internal static class IcebergMerge
 {
-    /// <summary>The suffix that tells source columns apart (the public API's <c>MergeContext</c>).</summary>
-    public const string SourceSuffix = "_src_tmp";
-
-    private const string InTarget = "__iceberg_in_target", InSource = "__iceberg_in_source", ClauseColumn = "__iceberg_clause";
-
     /// <summary>
     /// Merges <paramref name="source"/> (not consumed) into the table <paramref name="target"/> holds by
     /// <paramref name="keys"/>, with <paramref name="clauses"/> (not consumed), made again on the table as it is when
@@ -128,23 +123,23 @@ internal static class IcebergMerge
                     foreach (ScanTask task in tasks) candidates.TryAdd(task.File.FilePath, task);
                 }
                 HashSet<string> files = candidates.Keys.ToHashSet(StringComparer.Ordinal);
-                Dictionary<string, MergeStructs.Shape> sourceShapes = Shapes(source);
+                Dictionary<string, MergeStructs.Shape> sourceShapes = MergeStructs.Shapes(source);
                 LazyFrameHandle Joined() => Join(scans, files, source, schema, sourceColumns, sourceShapes, keys, clauses);
 
                 // The type of an assignment's value over the joined rows (for columns holding structs).
-                MergeStructs.Shape TypeOf(ExprHandle value)
-                {
-                    using LazyFrameHandle typed = PolarsWrapper.LazySelect(Joined(), [PolarsWrapper.Alias(value, "value")]);
-                    using SchemaHandle typedSchema = PolarsWrapper.GetLazySchema(typed);
-                    PolarsWrapper.GetSchemaFieldAt(typedSchema, 0, out _, out DataTypeHandle type);
-                    using (type) return MergeStructs.Of(type);
-                }
+                MergeStructs.Shape TypeOf(ExprHandle value) => MergeStructs.TypeOf(Joined(), value);
 
-                if (clauses.Any(static c => c.Kind == MergeClauseKind.MatchedUpdate)) CheckCardinality(Joined(), keys, t.Location);
+                // Spark's cardinality check, when matched rows are updated.
+                if (clauses.Any(static c => c.Kind == MergeClauseKind.MatchedUpdate)
+                    && MergeJoin.RepeatedMatch(Joined(), keys, PlannedScans.FileColumn, PlannedScans.PositionColumn) is var (shown, count))
+                {
+                    throw new IcebergException($"The merge matched a row of the table at {t.Location} ({shown}) with {count} source rows, and an "
+                                               + "update of matched rows would take it more than once: make the source's keys unique among the rows that match.");
+                }
                 token.ThrowIfCancellationRequested();
 
                 // The table rows the clauses replace or delete, by data file; the rows they write (updated, inserted).
-                touched = IcebergMergeOnRead.PositionsOf(PolarsWrapper.LazyFilter(Joined(), Taking(clauses,
+                touched = IcebergMergeOnRead.PositionsOf(PolarsWrapper.LazyFilter(Joined(), MergeJoin.Taking(clauses,
                     MergeClauseKind.MatchedUpdate, MergeClauseKind.MatchedDelete, MergeClauseKind.NotMatchedBySourceUpdate, MergeClauseKind.NotMatchedBySourceDelete)));
                 bool mergeOnRead = IcebergRowLevel.MergeOnRead(m, t.Location, "merge");
                 // Copy-on-write rewrites the files Spark rewrites: those holding a matched row (whether a clause takes it
@@ -156,8 +151,8 @@ internal static class IcebergMerge
                 // have the commit's sequence number.
                 bool lineage = IcebergRowLineage.Kept(m);
                 LazyFrameHandle newRows = PolarsWrapper.LazySelect(PolarsWrapper.LazySelect(
-                        PolarsWrapper.LazyFilter(Joined(), Taking(clauses, MergeClauseKind.MatchedUpdate, MergeClauseKind.NotMatchedBySourceUpdate, MergeClauseKind.NotMatchedInsert)),
-                        [.. NewColumns(schema, sourceColumns, clauses, t.Location, sourceShapes, TypeOf, canEvolve), .. IcebergRowLineage.Updated(m), PolarsWrapper.Col(ClauseColumn)]),
+                        PolarsWrapper.LazyFilter(Joined(), MergeJoin.Taking(clauses, MergeClauseKind.MatchedUpdate, MergeClauseKind.NotMatchedBySourceUpdate, MergeClauseKind.NotMatchedInsert)),
+                        [.. NewColumns(schema, sourceColumns, clauses, t.Location, sourceShapes, TypeOf, canEvolve), .. IcebergRowLineage.Updated(m), PolarsWrapper.Col(MergeJoin.ClauseColumn)]),
                     [.. schema.Fields.Select(f => PolarsWrapper.Col(f.Name)), .. IcebergRowLineage.Names(m)]);
                 IsolationLevel isolation = Isolation.Of(m.Properties, "merge");
                 if (touched.Count == 0)
@@ -184,7 +179,7 @@ internal static class IcebergMerge
                 // Those files written again: their rows not replaced or deleted, then the rows written.
                 LazyFrameHandle kept = PolarsWrapper.LazySelect(Untouched(scans.Rows(affected, paths: true, positions: true, lineage: lineage), touched),
                     [.. schema.Fields.Select(f => PolarsWrapper.Col(f.Name)), .. IcebergRowLineage.Carried(m)]);
-                written = IcebergKernelWrite.WriteDataFiles(t, m, DmlTable.Concat([kept, newRows])!, null, token, lineage: lineage);
+                written = IcebergKernelWrite.WriteDataFiles(t, m, EngineExprs.Concat([kept, newRows])!, null, token, lineage: lineage);
                 return new OverwriteFiles
                 {
                     Added = written, Removed = affected, BaseSnapshotId = scans.Snapshot!.SnapshotId, ConflictDetectionFilter = bySource ? null : pushed,
@@ -218,33 +213,13 @@ internal static class IcebergMerge
             if (schema.Fields.First(f => f.Name == key).Type is IcebergPrimitive { Kind: PrimitiveKind.Variant or PrimitiveKind.Geometry or PrimitiveKind.Geography or PrimitiveKind.Unknown } p)
                 throw new IcebergException($"The merge key '{key}' is of type {p}, whose values are not matched by equality: key the merge by other columns.");
         }
-        foreach (MergeClause clause in clauses)
-        {
-            if (clause.Set is { } set)
-            {
-                foreach (MergeAssignment a in set)
-                {
-                    if (!table.Contains(a.Column))
-                        throw new IcebergException($"The table at {location} has no column '{a.Column}' to set (its columns: {string.Join(", ", schema.Fields.Select(f => f.Name))}).");
-                }
-                if (set.GroupBy(static a => a.Column, StringComparer.Ordinal).FirstOrDefault(static g => g.Count() > 1) is { } twice)
-                    throw new IcebergException($"A merge clause sets the column '{twice.Key}' twice.");
-            }
-            if (clause.Kind is MergeClauseKind.NotMatchedBySourceUpdate or MergeClauseKind.NotMatchedBySourceDelete)
-            {
-                if (clause.Kind == MergeClauseKind.NotMatchedBySourceUpdate && clause.Set is not { Count: > 0 })
-                    throw new IcebergException("A merge clause updating table rows no source row matches names the columns it sets: there is no source row to take.");
-                IEnumerable<ExprHandle> read = [clause.Condition, .. clause.Set?.Select(static a => a.Value) ?? []];
-                if (read.SelectMany(PolarsWrapper.RootNames).FirstOrDefault(static n => n.EndsWith(SourceSuffix, StringComparison.Ordinal)) is { } column)
-                    throw new IcebergException($"A merge clause of table rows no source row matches reads the source's column '{column[..^SourceSuffix.Length]}': "
-                                               + "those rows have no source row; read the table's columns only.");
-            }
-        }
+        MergeJoin.CheckClauses(clauses, [.. schema.Fields.Select(static f => f.Name)], $"The table at {location}", static m => new IcebergException(m));
     }
 
     /// <summary>
     /// A filter every matching table row passes: each key of an integer or string type between the source's smallest
-    /// and largest value. Null when no key is of such a type or the source has no key values.
+    /// and largest value in the key's type (as the join takes it). Null when no key is of such a type or the source has
+    /// no key values.
     /// </summary>
     private static ExprHandle? KeyRange(IcebergSchema schema, DataFrameHandle source, string[] keys)
     {
@@ -253,13 +228,7 @@ internal static class IcebergMerge
             Kind: PrimitiveKind.Int or PrimitiveKind.Long or PrimitiveKind.String,
         })];
         if (usable.Length == 0 || PolarsWrapper.DataFrameHeight(source) == 0) return null;
-        List<ExprHandle> bounds = [];
-        foreach (string key in usable)
-        {
-            bounds.Add(PolarsWrapper.Alias(PolarsWrapper.Min(PolarsWrapper.Col(key)), "lo:" + key));
-            bounds.Add(PolarsWrapper.Alias(PolarsWrapper.Max(PolarsWrapper.Col(key)), "hi:" + key));
-        }
-        using JsonDocument row = DeltaKernelWrite.OneRow(source, [.. bounds]);
+        using JsonDocument row = MergeJoin.KeyBounds(source, usable, k => IcebergWriteColumns.EngineType(schema.Fields.First(f => f.Name == k).Type, k));
         ExprHandle? filter = null;
         foreach (string key in usable)
         {
@@ -273,16 +242,15 @@ internal static class IcebergMerge
     }
 
     /// <summary>
-    /// The full join of the candidate files' rows (the table's columns, their file and position, a table marker) and the
-    /// source (its columns suffixed, those of the table cast to its types; a source marker) on the keys (null keys match
-    /// nothing), with the index of the clause each row takes (-1: none).
+    /// The full join (<see cref="MergeJoin.Join"/>) of the candidate files' rows (the table's columns, their file and
+    /// position) and the source's columns, those of the table cast to its types, with the clause each row takes
+    /// (<see cref="MergeJoin.WithClause"/>).
     /// </summary>
     private static LazyFrameHandle Join(PlannedScans scans, IReadOnlySet<string> files, DataFrameHandle source, IcebergSchema schema, string[] sourceColumns,
         IReadOnlyDictionary<string, MergeStructs.Shape> sourceShapes, string[] keys, IReadOnlyList<MergeClause> clauses)
     {
-        LazyFrameHandle table = PolarsWrapper.LazyWithColumns(scans.Rows(files, paths: true, positions: true, lineage: IcebergRowLineage.Kept(scans.Metadata)),
-            [PolarsWrapper.Alias(PolarsWrapper.Lit(true), InTarget)]);
-        List<ExprHandle> columns = [];
+        LazyFrameHandle table = scans.Rows(files, paths: true, positions: true, lineage: IcebergRowLineage.Kept(scans.Metadata));
+        List<(string, ExprHandle)> columns = [];
         foreach (string column in sourceColumns)
         {
             ExprHandle value = PolarsWrapper.Col(column);
@@ -293,34 +261,9 @@ internal static class IcebergMerge
                 // differ from the table's is brought to them as the rows are written (NewColumns).
                 value = IcebergWriteColumns.CastTo(value, field.Type, column);
             }
-            columns.Add(PolarsWrapper.Alias(value, column + SourceSuffix));
+            columns.Add((column, value));
         }
-        columns.Add(PolarsWrapper.Alias(PolarsWrapper.Lit(true), InSource));
-        LazyFrameHandle rows = PolarsWrapper.LazySelect(PolarsWrapper.DataFrameToLazy(PolarsWrapper.CloneDataFrame(source)), [.. columns]);
-        LazyFrameHandle joined = PolarsWrapper.Join(table, rows, [.. keys.Select(PolarsWrapper.Col)], [.. keys.Select(k => PolarsWrapper.Col(k + SourceSuffix))],
-            PlJoinType.Outer, suffix: null, PlJoinValidation.ManyToMany, PlJoinCoalesce.KeepColumns, PlJoinMaintainOrder.None, PlJoinSide.None,
-            nullsEqual: false, sliceOffset: null, sliceLen: 0);
-        return PolarsWrapper.LazyWithColumns(joined, [PolarsWrapper.Alias(ClauseOf(clauses), ClauseColumn)]);
-    }
-
-    /// <summary>The index of the first clause that takes each joined row (its state and condition hold; a null condition does not); -1 for none.</summary>
-    private static ExprHandle ClauseOf(IReadOnlyList<MergeClause> clauses)
-    {
-        static ExprHandle InTable() => PolarsWrapper.IsNotNull(PolarsWrapper.Col(InTarget));
-        static ExprHandle FromSource() => PolarsWrapper.IsNotNull(PolarsWrapper.Col(InSource));
-        ExprHandle clause = PolarsWrapper.Lit(-1);
-        for (int i = clauses.Count - 1; i >= 0; i--)
-        {
-            ExprHandle state = clauses[i].Kind switch
-            {
-                MergeClauseKind.MatchedUpdate or MergeClauseKind.MatchedDelete => PolarsWrapper.And(InTable(), FromSource()),
-                MergeClauseKind.NotMatchedInsert => PolarsWrapper.And(FromSource(), PolarsWrapper.Not(InTable())),
-                _ => PolarsWrapper.And(InTable(), PolarsWrapper.Not(FromSource())),
-            };
-            ExprHandle condition = PolarsWrapper.FillNull(PolarsWrapper.CloneExpr(clauses[i].Condition), PolarsWrapper.Lit(false));
-            clause = PolarsWrapper.IfElse(PolarsWrapper.And(state, condition), PolarsWrapper.Lit(i), clause);
-        }
-        return clause;
+        return MergeJoin.WithClause(MergeJoin.Join(table, source, columns, keys), clauses);
     }
 
     /// <summary>Refuses source columns a variant or geospatial column of the table cannot take (another CRS or edges; not text for a variant).</summary>
@@ -337,16 +280,6 @@ internal static class IcebergMerge
                     IcebergWriteColumns.CheckFits(IcebergWriteColumns.IcebergTypeOf(type, name!), field.Type, name!);
             }
         }
-    }
-
-    /// <summary>Whether a joined row takes a clause of one of <paramref name="kinds"/>.</summary>
-    private static ExprHandle Taking(IReadOnlyList<MergeClause> clauses, params MergeClauseKind[] kinds)
-    {
-        int[] indexes = [.. Enumerable.Range(0, clauses.Count).Where(i => kinds.Contains(clauses[i].Kind))];
-        return indexes.Length == 0
-            ? PolarsWrapper.Lit(false)
-            : PolarsWrapper.IsIn(PolarsWrapper.Col(ClauseColumn), PolarsWrapper.Implode(PolarsWrapper.Lit(PolarsWrapper.SeriesNew("clauses", indexes)), maintainOrder: false),
-                nullsEqual: false);
     }
 
     /// <summary>
@@ -375,9 +308,9 @@ internal static class IcebergMerge
                         ? shape is null ? PolarsWrapper.CloneExpr(a.Value) : Fit(PolarsWrapper.CloneExpr(a.Value), typeOf(PolarsWrapper.CloneExpr(a.Value)), "assignment", false, insert)
                         : insert ? IcebergWriteColumns.WriteDefault(field, location) ?? PolarsWrapper.LitNull() : PolarsWrapper.Col(field.Name)
                     : inSource
-                        ? shape is null ? PolarsWrapper.Col(field.Name + SourceSuffix) : Fit(PolarsWrapper.Col(field.Name + SourceSuffix), sourceShapes[field.Name], "source column", true, insert)
+                        ? shape is null ? PolarsWrapper.Col(field.Name + MergeJoin.SourceSuffix) : Fit(PolarsWrapper.Col(field.Name + MergeJoin.SourceSuffix), sourceShapes[field.Name], "source column", true, insert)
                         : insert ? IcebergWriteColumns.WriteDefault(field, location) ?? PolarsWrapper.LitNull() : PolarsWrapper.Col(field.Name);
-                value = PolarsWrapper.IfElse(PolarsWrapper.Eq(PolarsWrapper.Col(ClauseColumn), PolarsWrapper.Lit(i)), own, value);
+                value = PolarsWrapper.IfElse(PolarsWrapper.Eq(PolarsWrapper.Col(MergeJoin.ClauseColumn), PolarsWrapper.Lit(i)), own, value);
 
                 // A value of a column holding structs, brought to its fields: with evolution, a whole row's struct lacking
                 // a field keeps an updated row's value of it and gives an inserted row its write default (or null); an
@@ -398,21 +331,7 @@ internal static class IcebergMerge
     {
         if (IcebergWriteColumns.Tagged(field.Type)) return null;
         using DataTypeHandle engine = IcebergWriteColumns.EngineType(field.Type, field.Name);
-        MergeStructs.Shape shape = MergeStructs.Of(engine);
-        return MergeStructs.HoldsStruct(shape) ? shape : null;
-    }
-
-    /// <summary>The source's columns' types.</summary>
-    private static Dictionary<string, MergeStructs.Shape> Shapes(DataFrameHandle source)
-    {
-        Dictionary<string, MergeStructs.Shape> shapes = new(StringComparer.Ordinal);
-        using SchemaHandle schema = PolarsWrapper.GetDataFrameSchema(source);
-        for (ulong i = 0; i < PolarsWrapper.GetSchemaLen(schema); i++)
-        {
-            PolarsWrapper.GetSchemaFieldAt(schema, i, out string? name, out DataTypeHandle type);
-            using (type) shapes[name!] = MergeStructs.Of(type);
-        }
-        return shapes;
+        return MergeStructs.StructShape(engine);
     }
 
     /// <summary>
@@ -450,35 +369,10 @@ internal static class IcebergMerge
         return field;
     }
 
-
-    /// <summary>
-    /// Refuses a merge whose matched rows include a table row matched by more than one source row (consumed: the joined
-    /// rows), naming its keys, as Spark's cardinality check does when matched rows are updated.
-    /// </summary>
-    private static void CheckCardinality(LazyFrameHandle joined, string[] keys, string location)
-    {
-        LazyFrameHandle matched = PolarsWrapper.LazyFilter(joined,
-            PolarsWrapper.And(PolarsWrapper.IsNotNull(PolarsWrapper.Col(InTarget)), PolarsWrapper.IsNotNull(PolarsWrapper.Col(InSource))));
-        LazyFrameHandle counted = PolarsWrapper.LazyGroupByAgg(matched, [PolarsWrapper.Col(PlannedScans.FileColumn), PolarsWrapper.Col(PlannedScans.PositionColumn)],
-        [
-            PolarsWrapper.Alias(PolarsWrapper.Len(), "n"),
-            .. keys.Select(k => PolarsWrapper.Alias(PolarsWrapper.First(PolarsWrapper.Col(k), ignoreNulls: false), k)),
-        ], null, maintainOrder: false);
-        LazyFrameHandle repeated = PolarsWrapper.LazySlice(PolarsWrapper.LazyFilter(counted, PolarsWrapper.Gt(PolarsWrapper.Col("n"), PolarsWrapper.Lit(1))), 0, 1);
-        using DataFrameHandle first = PolarsWrapper.LazyCollect(repeated, PlEngine.Auto);
-        if (PolarsWrapper.DataFrameHeight(first) == 0) return;
-        using JsonDocument row = DeltaKernelWrite.OneRow(first, [.. keys.Select(PolarsWrapper.Col), PolarsWrapper.Col("n")]);
-        string shown = string.Join(", ", keys.Select(k => $"{k}={row.RootElement.GetProperty(k)}"));
-        throw new IcebergException($"The merge matched a row of the table at {location} ({shown}) with {row.RootElement.GetProperty("n")} source rows, and an "
-                                   + "update of matched rows would take it more than once: make the source's keys unique among the rows that match.");
-    }
-
     /// <summary>The data files holding a table row a source row matches (the joined rows consumed).</summary>
     private static HashSet<string> MatchedFiles(LazyFrameHandle joined)
     {
-        LazyFrameHandle matched = PolarsWrapper.LazySelect(PolarsWrapper.LazyFilter(joined,
-                PolarsWrapper.And(PolarsWrapper.IsNotNull(PolarsWrapper.Col(InTarget)), PolarsWrapper.IsNotNull(PolarsWrapper.Col(InSource)))),
-            [PolarsWrapper.Col(PlannedScans.FileColumn)]);
+        LazyFrameHandle matched = PolarsWrapper.LazySelect(PolarsWrapper.LazyFilter(joined, MergeJoin.Matched()), [PolarsWrapper.Col(PlannedScans.FileColumn)]);
         using DataFrameHandle df = PolarsWrapper.LazyCollect(matched, PlEngine.Auto);
         using SeriesHandle column = PolarsWrapper.DataFrameGetColumn(df, PlannedScans.FileColumn);
         using SeriesHandle chunked = PolarsWrapper.SeriesRechunk(column);
