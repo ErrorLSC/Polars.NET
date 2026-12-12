@@ -127,6 +127,29 @@ public class TwosComplementTests
     }
 
     [Fact]
+    public void Big_endian_values_of_any_lengths_compare_by_value()
+    {
+        // Against BigInteger: lengths 0 to 20, values around the sign and the widths, and random ones.
+        var random = new Random(20261212);
+        List<byte[]> values = [[], [0x00], [0xFF], [0x7F], [0x80], [0x00, 0x80], [0xFF, 0x7F], [0xFF, 0xFF, 0x80], [0x00, 0x00, 0x01]];
+        for (int i = 0; i < 400; i++)
+        {
+            byte[] v = new byte[random.Next(0, 21)];
+            random.NextBytes(v);
+            if (v.Length > 1 && random.Next(3) == 0) v[0] = (sbyte)v[1] < 0 ? (byte)0xFF : (byte)0; // sign extension
+            values.Add(v);
+        }
+        foreach (byte[] a in values)
+        {
+            foreach (byte[] b in values)
+            {
+                BigInteger x = new(a, isUnsigned: false, isBigEndian: true), y = new(b, isUnsigned: false, isBigEndian: true);
+                Assert.Equal(x.CompareTo(y), Math.Sign(TwosComplement.CompareBigEndian(a, b)));
+            }
+        }
+    }
+
+    [Fact]
     public void LittleEndianBytes_AreBitConverters()
     {
         Assert.Equal(BitConverter.GetBytes(-2), LittleEndianBytes.Int32(-2));

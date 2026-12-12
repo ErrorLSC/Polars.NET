@@ -19,7 +19,7 @@ comparison of your own.
 | A short byte string copied without a call per value | `ShortCopy.Copy` (up to `MaxInline` bytes inline) |
 | An offset added to every int; the largest int read as unsigned; the n-th zero byte | `VectorKernels` (`AddInPlace`, `MaxUnsigned`, `IndexOfNthZero`) |
 | 10^n as `long` (n ≤ 18), `Int128` (n ≤ 38) or 256 bits (n ≤ 76) | `PowersOfTen` (`Longs`, `Int128s`, `Int256s`) |
-| A big-endian two's complement decimal of any length as a `long`, an `Int128` or Decimal256's 256 bits; a little-endian value checked against a width and written big-endian at any width; big-endian bytes resized to another width; an `Int128` in the fewest bytes (Iceberg's decimal bounds) | `TwosComplement` (`ReadLong`, `TryReadInt128`, `TryReadInt256`, `FitsIn`, `TryWriteBigEndian`, `TryResizeBigEndian`, `MinimalBigEndian`) |
+| A big-endian two's complement decimal of any length as a `long`, an `Int128` or Decimal256's 256 bits; a little-endian value checked against a width and written big-endian at any width; big-endian bytes resized to another width; two of any lengths ordered by value; an `Int128` in the fewest bytes (Iceberg's decimal bounds) | `TwosComplement` (`ReadLong`, `TryReadInt128`, `TryReadInt256`, `FitsIn`, `TryWriteBigEndian`, `TryResizeBigEndian`, `CompareBigEndian`, `MinimalBigEndian`) |
 | A number's little-endian bytes as a new array (a statistics bound: Parquet PLAIN, Iceberg single values) | `LittleEndianBytes` (`Int32`, `Int64`, `Single`, `Double`) |
 | Decimal256's 256 bits checked against a precision, negated | `Int256Math` (`FitsDigits`, `Negate`) |
 

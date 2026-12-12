@@ -122,6 +122,26 @@ internal static class TwosComplement
     }
 
     /// <summary>
+    /// Orders two big-endian two's complement values of any lengths by value (an empty span is 0): negative, zero or
+    /// positive as <paramref name="a"/> is below, equal to or above <paramref name="b"/>.
+    /// </summary>
+    public static int CompareBigEndian(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+    {
+        bool aNegative = !a.IsEmpty && (sbyte)a[0] < 0, bNegative = !b.IsEmpty && (sbyte)b[0] < 0;
+        if (aNegative != bNegative) return aNegative ? -1 : 1;
+        // Of one sign, the shorter extended with its sign byte compares unsigned byte by byte.
+        byte fill = aNegative ? (byte)0xFF : (byte)0;
+        int length = Math.Max(a.Length, b.Length);
+        for (int i = 0; i < length; i++)
+        {
+            byte x = i < length - a.Length ? fill : a[i - (length - a.Length)];
+            byte y = i < length - b.Length ? fill : b[i - (length - b.Length)];
+            if (x != y) return x < y ? -1 : 1;
+        }
+        return 0;
+    }
+
+    /// <summary>
     /// <paramref name="value"/> in the fewest big-endian two's complement bytes that hold it (at least one), as a new
     /// array: the form Iceberg keeps a decimal's bound in. The one member here that allocates.
     /// </summary>
