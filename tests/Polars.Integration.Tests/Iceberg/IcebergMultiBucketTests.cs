@@ -200,7 +200,8 @@ public class IcebergMultiBucketTests(MinioFixture minio) : IClassFixture<MinioFi
     public void A_Delta_shallow_clone_in_another_bucket_reads_and_deletes_its_source_files()
     {
         string home = NewBucket(), other = NewBucket();
-        string source = $"s3://{home}/src", clone = $"s3://{other}/clone";
+        // The source's prefix needs escapes: the clone's log names its files by encoded URLs, read back plain.
+        string source = $"s3://{home}/src dir%41#", clone = $"s3://{other}/clone";
         using (DataFrame rows = DataFrame.From<Row>([new(1, "a", "x"), new(2, "b", "x"), new(3, "c", "y")]))
             rows.WriteDelta(source, cloudOptions: Options());
         Delta.Clone(source, clone, properties: new Dictionary<string, string> { ["delta.enableDeletionVectors"] = "true" }, cloudOptions: Options());

@@ -6,6 +6,7 @@ using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Parquet;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Seseragi.Lakehouse.Storage;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -97,7 +98,7 @@ public static class ConvertToDelta
         {
             transaction.Add(new AddAction
             {
-                Path = EncodedPath(files[i].Path), PartitionValues = PartitionValues(files[i].Path, partitions, zone), Size = files[i].Size,
+                Path = StorageLocations.Encode(files[i].Path), PartitionValues = PartitionValues(files[i].Path, partitions, zone), Size = files[i].Size,
                 ModificationTime = files[i].LastModified.ToUnixTimeMilliseconds(), DataChange = true,
                 Stats = indexed is null ? null : FileStatistics.FromParquet(footers[i], indexed),
             });
@@ -261,8 +262,4 @@ public static class ConvertToDelta
     /// <summary>A directory's key or value unescaped as Hive directories are (<see cref="HivePaths.Unescape"/>).</summary>
     private static string Unescaped(string text, string directory, string path) => HivePaths.Unescape(text) ?? throw new DeltaException(
         $"The directory '{directory}' of {path} escapes bytes that are not UTF-8 text (a '%' and two hex digits per byte). Rename the directory to give its key and value as UTF-8.");
-
-    /// <summary>A directory-relative path as the log writes it: percent-encoded segments (the <c>=</c> of a Hive key kept).</summary>
-    private static string EncodedPath(string relative) =>
-        string.Join('/', relative.Split('/').Select(segment => Uri.EscapeDataString(segment).Replace("%3D", "=", StringComparison.Ordinal)));
 }

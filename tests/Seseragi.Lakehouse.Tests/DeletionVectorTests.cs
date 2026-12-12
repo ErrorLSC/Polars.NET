@@ -3,6 +3,7 @@ using Kaminari.Sazanami.Encodings;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Storage;
 
 namespace Seseragi.Lakehouse.Tests;
 
@@ -105,16 +106,17 @@ public class DeletionVectorTests
     [Fact]
     public void ReadsFromAnAbsolutePath_OutsideTheTable()
     {
-        string dir = Path.Combine(Path.GetTempPath(), $"seseragi dv {Guid.NewGuid():N}");
+        string dir = Path.Combine(Path.GetTempPath(), $"seseragi dv %41#{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
         try
         {
             string file = Path.Combine(dir, "vector.bin");
             File.WriteAllBytes(file, Framed(s_oneRow));
             var table = new LocalFileSystem(Path.Combine(dir, "table"));
-            // The log stores an absolute URI, percent-encoded (the directory name has spaces).
-            var descriptor = new DeletionVectorDescriptor { StorageType = "p", PathOrInlineDv = new Uri(file).AbsoluteUri, Offset = 1, SizeInBytes = s_oneRow.Length, Cardinality = 1 };
-            Assert.Contains("%20", descriptor.PathOrInlineDv);
+            // The log stores an absolute URI, percent-encoded (the directory name has a space, a % and a #): read decoded once.
+            var descriptor = new DeletionVectorDescriptor { StorageType = "p", PathOrInlineDv = StorageLocations.EncodeAbsolute(file), Offset = 1, SizeInBytes = s_oneRow.Length, Cardinality = 1 };
+            Assert.Contains("%20%2541%23", descriptor.PathOrInlineDv);
+            Assert.Equal("file:" + file, descriptor.FilePath());
             Assert.Equal([3L], DeletionVectorRows.Read(table, descriptor));
         }
         finally

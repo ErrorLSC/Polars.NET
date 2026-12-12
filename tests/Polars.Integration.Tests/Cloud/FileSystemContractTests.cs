@@ -61,9 +61,11 @@ public abstract class FileSystemContract
     /// <summary>A file system rooted at <paramref name="root"/>.</summary>
     protected abstract IWritableFileSystem Open(string root);
 
-    /// <summary>The absolute URI of a file below <paramref name="root"/>, as a table log would write it (percent-encoded).</summary>
-    protected virtual string AbsoluteUri(string root, string relative) =>
-        root.TrimEnd('/') + "/" + string.Join('/', relative.Split('/').Select(Uri.EscapeDataString));
+    /// <summary>The absolute location of a file below <paramref name="root"/>, plain (as a file system takes paths, never decoded).</summary>
+    protected virtual string AbsoluteUri(string root, string relative) => root.TrimEnd('/') + "/" + relative;
+
+    /// <summary>Whether a list, write or delete of an absolute location is refused (an object store reads files outside its root, nothing more).</summary>
+    protected virtual bool RefusesAbsoluteWrites => true;
 
     private static byte[] Bytes(string text) => Encoding.UTF8.GetBytes(text);
 
@@ -316,9 +318,11 @@ public abstract class FileSystemContract
     [Fact]
     public void AbsoluteUris_AreRead_InsideAndOutsideTheRoot() => With((fs, root) =>
     {
-        Assert.True(fs.TryCreate("dv/deletion vector 1.bin", Bytes("inside")));
-        Assert.Equal("inside", Text(fs.ReadAll(AbsoluteUri(root, "dv/deletion vector 1.bin"))));
-        Assert.Equal("side", Text(fs.ReadRange(AbsoluteUri(root, "dv/deletion vector 1.bin"), 2, 4)));
+        // Plain text: a %41 or # in a name is that text (a log's encoded paths are decoded before they come here).
+        Assert.True(fs.TryCreate("dv/deletion vector%41 #1.bin", Bytes("inside")));
+        Assert.Equal("inside", Text(fs.ReadAll(AbsoluteUri(root, "dv/deletion vector%41 #1.bin"))));
+        Assert.Equal("side", Text(fs.ReadRange(AbsoluteUri(root, "dv/deletion vector%41 #1.bin"), 2, 4)));
+        Assert.Null(fs.ReadAll(AbsoluteUri(root, "dv/deletion vectorA #1.bin")));
         Assert.Null(fs.ReadAll(AbsoluteUri(root, "dv/missing.bin")));
 
         // A file of another location (a shallow clone's source, say), read through this file system.
@@ -326,11 +330,23 @@ public abstract class FileSystemContract
         IWritableFileSystem otherFs = Open(other);
         try
         {
-            Assert.True(otherFs.TryCreate("data/part 1=a.parquet", Bytes("outside")));
-            Assert.Equal("outside", Text(fs.ReadAll(AbsoluteUri(other, "data/part 1=a.parquet"))));
-            Assert.Equal("outs", Text(fs.ReadRange(AbsoluteUri(other, "data/part 1=a.parquet"), 0, 4)));
+            Assert.True(otherFs.TryCreate("data/p=a%2541/part 1.parquet", Bytes("outside")));
+            Assert.Equal("outside", Text(fs.ReadAll(AbsoluteUri(other, "data/p=a%2541/part 1.parquet"))));
+            Assert.Equal("outs", Text(fs.ReadRange(AbsoluteUri(other, "data/p=a%2541/part 1.parquet"), 0, 4)));
         }
         finally { Dispose(otherFs); }
+    });
+
+    [Fact]
+    public void AbsoluteUris_AreNotListedWrittenOrDeleted() => With((fs, root) =>
+    {
+        if (!RefusesAbsoluteWrites) return;
+        string file = AbsoluteUri(root, "x.bin");
+        Assert.Throws<ArgumentException>(() => fs.TryCreate(file, Bytes("x")));
+        Assert.Throws<ArgumentException>(() => fs.Delete(file));
+        Assert.Throws<ArgumentException>(() => fs.List(AbsoluteUri(root, "dir")));
+        Assert.Throws<ArgumentException>(() => fs.ListAll(AbsoluteUri(root, "dir")));
+        Assert.Null(fs.ReadAll("x.bin")); // nothing written under a mangled key
     });
 
     // ---- streamed writes ----
@@ -457,8 +473,12 @@ public sealed class LocalFileSystemContractTests : FileSystemContract, IDisposab
 
     protected override IWritableFileSystem Open(string root) => new LocalFileSystem(root);
 
+    // As Spark (Hadoop) names a local file: file:/dir/file, plain here.
     protected override string AbsoluteUri(string root, string relative) =>
-        new Uri(Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar))).AbsoluteUri;
+        "file:" + Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
+
+    // The local file system writes where an absolute path points (callers keep a table's writes under its root).
+    protected override bool RefusesAbsoluteWrites => false;
 
     public void Dispose()
     {

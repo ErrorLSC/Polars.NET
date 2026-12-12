@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Seseragi.Lakehouse.Tests.Iceberg;
 using static Polars.CSharp.Polars;
@@ -40,6 +41,30 @@ public class IcebergWriteTests
         Assert.Equal("zstd", detail.Properties["write.parquet.compression-codec"]);
         // The first write made the table with its rows (one metadata file), each later one added one.
         Assert.Equal("3", File.ReadAllText(Path.Combine(table, "metadata", "version-hint.text")));
+    }
+
+    [Fact]
+    public void A_table_under_a_directory_with_escapes_in_its_name_is_read()
+    {
+        // Locations are plain text: a %41 or # in a directory's name is that text, not an escape or a fragment.
+        using var dir = new TempDirectory("iceberg-odd-");
+        string table = Path.Combine(dir.Path, "t%41 #x");
+        using (DataFrame first = DataFrame.From<Row>([new(1, "a", 1.5)])) first.WriteIceberg(table);
+        using (DataFrame more = DataFrame.From<Row>([new(2, "b", null)])) more.WriteIceberg(table);
+        Assert.Equal([1L, 2L], Ids(table));
+        Assert.Equal(2L, Iceberg.Detail(table).NumRecords);
+
+        // As Spark (Hadoop) names them: file:/dir/…, plain too.
+        string metadata = Path.Combine(table, "metadata", $"v{File.ReadAllText(Path.Combine(table, "metadata", "version-hint.text")).Trim()}.metadata.json");
+        JsonNode root = JsonNode.Parse(File.ReadAllText(metadata))!;
+        foreach (JsonNode snapshot in root["snapshots"]!.AsArray())
+        {
+            string list = snapshot!["manifest-list"]!.GetValue<string>();
+            Assert.Contains("t%41 #x", list);
+            snapshot["manifest-list"] = "file:" + list;
+        }
+        File.WriteAllText(metadata, root.ToJsonString());
+        Assert.Equal([1L, 2L], Ids(table));
     }
 
     /// <summary>

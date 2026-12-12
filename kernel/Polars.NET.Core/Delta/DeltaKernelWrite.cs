@@ -17,6 +17,7 @@ using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Text;
 using Kaminari.Sazanami.Variants;
 using Polars.NET.Core.Storage;
+using Kaminari.Seseragi.Lakehouse.Storage;
 
 namespace Polars.NET.Core.Delta;
 
@@ -611,7 +612,7 @@ internal static class DeltaKernelWrite
             table.MaterializedRowColumns, tableProperties: properties, cancellationToken: cancellationToken);
         try
         {
-            return [.. files.Select(f => new CdcAction { Path = EncodeLogPath(f.Relative), PartitionValues = Logged(f.Values, schema, partitions), Size = f.Size })];
+            return [.. files.Select(f => new CdcAction { Path = StorageLocations.Encode(f.Relative), PartitionValues = Logged(f.Values, schema, partitions), Size = f.Size })];
         }
         finally
         {
@@ -666,7 +667,7 @@ internal static class DeltaKernelWrite
                 }
                 adds.Add(new AddAction
                 {
-                    Path = EncodeLogPath(file.Relative),
+                    Path = StorageLocations.Encode(file.Relative),
                     PartitionValues = Logged(file.Values, schema, partitions),
                     Size = file.Size,
                     ModificationTime = now,
@@ -986,10 +987,6 @@ internal static class DeltaKernelWrite
         for (int i = 0; i < (extraColumns?.Length ?? 0); i++) exprs[schema.Fields.Count + i] = PolarsWrapper.Col(extraColumns![i]);
         return PolarsWrapper.LazySelect(lf, exprs);
     }
-
-    /// <summary>A table-relative file path as the log writes it: a URI path, percent-encoded.</summary>
-    private static string EncodeLogPath(string relative) =>
-        string.Join('/', relative.Split('/').Select(segment => Uri.EscapeDataString(segment).Replace("%3D", "=")));
 
     /// <summary>The partition values of one group in the text form of the log; null for a null value.</summary>
     private static Dictionary<string, string?> PartitionValues(DataFrameHandle? group, StructType schema, string[] partitions, string[]? columns = null)

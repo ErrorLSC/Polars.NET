@@ -123,7 +123,7 @@ public static class ParquetFooters
     }
 
     private static FileNotFoundException Missing(string path) =>
-        new($"The data file {path} was not found after it was written.", path);
+        new($"The data file {path} does not exist.", path);
 
     private static string DirectoryOf(string relative) => relative.LastIndexOf('/') is int i and >= 0 ? relative[..i] : "";
 }

@@ -2,6 +2,7 @@ using System.Collections.Frozen;
 using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Storage;
 using Polars.NET.Core.Exceptions;
 using Kaminari.Sazanami.Concurrency;
 using Polars.NET.Core.Storage;
@@ -111,21 +112,20 @@ internal static class DeltaKernelClone
         DeletionVector = file.DeletionVector is { StorageType: "u" } dv
             ? new DeletionVectorDescriptor
             {
-                StorageType = "p", PathOrInlineDv = Absolute(dv.FilePath(), sourceRoot), // a prefix and a UUID name: nothing to escape
+                StorageType = "p", PathOrInlineDv = Absolute(StorageLocations.Encode(dv.FilePath()), sourceRoot),
                 Offset = dv.Offset, SizeInBytes = dv.SizeInBytes, Cardinality = dv.Cardinality,
             }
             : file.DeletionVector,
         BaseRowId = file.BaseRowId, DefaultRowCommitVersion = file.DefaultRowCommitVersion, ClusteringProvider = file.ClusteringProvider,
     };
 
-    /// <summary>An escaped path of the source made absolute (one that is already, a clone's, stays).</summary>
+    /// <summary>
+    /// A path of the source as its log writes it (encoded) made absolute, as the clone's log writes it: under the
+    /// source's root, encoded too (a local one as Spark writes it, <c>file:/dir/file</c>, which Spark needs to match a
+    /// file's deletion vector); one that is absolute already (a clone's) stays.
+    /// </summary>
     private static string Absolute(string escaped, string sourceRoot) =>
-        StoragePaths.IsUrl(escaped) || escaped.StartsWith("file:", StringComparison.Ordinal)
-            ? escaped
-            : StoragePaths.IsUrl(sourceRoot)
-                ? $"{sourceRoot}/{escaped}"
-                // As Spark (Hadoop) writes a local path: file:/dir/file, which Spark needs to match a file's deletion vector.
-                : "file:" + new Uri(sourceRoot + "/").AbsolutePath + escaped;
+        StorageLocations.IsAbsolute(Uri.UnescapeDataString(escaped)) ? escaped : StorageLocations.EncodeAbsolute(sourceRoot) + "/" + escaped;
 
     /// <summary>A table location normalized: a URL without its trailing slash, a local directory made absolute.</summary>
     private static string Root(string path) =>

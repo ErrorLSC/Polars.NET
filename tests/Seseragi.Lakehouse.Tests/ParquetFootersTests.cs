@@ -69,8 +69,8 @@ public class ParquetFootersTests
     {
         var local = new LocalFileSystem(Table);
         string[] files = [.. DataFiles().Take(1), "nowhere/part-missing.parquet"];
-        Assert.Contains("was not found after it was written", Assert.Throws<FileNotFoundException>(() => ParquetFooters.Read(new Counting(local, true), files)).Message);
-        Assert.Contains("was not found after it was written", Assert.Throws<FileNotFoundException>(() => ParquetFooters.Read(new Counting(local, false), files)).Message);
+        Assert.Contains("does not exist", Assert.Throws<FileNotFoundException>(() => ParquetFooters.Read(new Counting(local, true), files)).Message);
+        Assert.Contains("does not exist", Assert.Throws<FileNotFoundException>(() => ParquetFooters.Read(new Counting(local, false), files)).Message);
     }
 
     [Fact]

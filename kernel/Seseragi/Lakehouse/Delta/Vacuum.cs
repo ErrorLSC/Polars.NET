@@ -5,6 +5,7 @@ using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Sazanami.Concurrency;
+using Kaminari.Seseragi.Lakehouse.Storage;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -214,11 +215,10 @@ public static class Vacuum
         vector is { StorageType: "u" } ? vector.FilePath() : null;
 
     /// <summary>
-    /// A path under the table root: not an absolute URI pointing elsewhere (a shallow clone's files are the source's,
-    /// <c>file:/dir/f</c> as Spark writes a local one), nor a rooted path.
+    /// A path under the table root: not an absolute one pointing elsewhere (a shallow clone's files are the source's,
+    /// <c>file:/dir/f</c> as Spark writes a local one).
     /// </summary>
-    private static bool IsInside(string path) => !path.Contains("://", StringComparison.Ordinal)
-        && !path.StartsWith("file:", StringComparison.OrdinalIgnoreCase) && !path.StartsWith('/');
+    private static bool IsInside(string path) => !StorageLocations.IsAbsolute(path);
 
     /// <summary>
     /// Files a vacuum never touches, as Spark's <c>isHiddenDirectory</c> judges every directory and file name of a path:

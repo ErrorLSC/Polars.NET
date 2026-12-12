@@ -266,31 +266,36 @@ public class CheckpointTests
         const string uuid = "80a083e8-7026-4e79-81be-64bd76c43a11";
         byte[] s1 = Write(Classic(), AddRow("a.parquet"));
         byte[] s2 = Write(Classic(), AddRow("b.parquet"), RemoveRow);
+        byte[] s3 = Write(Classic(), AddRow("c.parquet"));
         var fs = new MemoryFileSystem()
             .Put(Log + $"00000000000000000004.checkpoint.{uuid}.json", string.Join("\n",
                 """{"checkpointMetadata":{"version":4}}""",
                 """{"protocol":{"minReaderVersion":3,"minWriterVersion":7,"readerFeatures":["v2Checkpoint"],"writerFeatures":["v2Checkpoint"]}}""",
                 Lines.Metadata(),
                 $$$"""{"sidecar":{"path":"s1.parquet","sizeInBytes":{{{s1.Length}}},"modificationTime":1}}""",
-                // A sidecar may also be an absolute URI, which the file system resolves; without a size it is read whole.
-                """{"sidecar":{"path":"s3://elsewhere/side/s2.parquet","modificationTime":1}}"""))
+                // A sidecar may also be an absolute URI (encoded, as the log writes paths), which the file system resolves
+                // by its plain text; without a size it is read whole. Hadoop names a local one file:/dir/file.
+                """{"sidecar":{"path":"s3://elsewhere/side%20%2541/s2.parquet","modificationTime":1}}""",
+                """{"sidecar":{"path":"file:/elsewhere/s3%23.parquet","modificationTime":1}}"""))
             .PutBytes(Log + "_sidecars/s1.parquet", s1)
-            .PutBytes("s3://elsewhere/side/s2.parquet", s2)
+            .PutBytes("s3://elsewhere/side %41/s2.parquet", s2)
+            .PutBytes("file:/elsewhere/s3#.parquet", s3)
             .Commit(5, Lines.Remove("a.parquet"));
 
         Snapshot snapshot = Snapshot.Load(fs);
 
         Assert.Equal(5, snapshot.Version);
-        Assert.Equal(["b.parquet"], snapshot.Files.Select(f => f.Path));
+        Assert.Equal(["b.parquet", "c.parquet"], snapshot.Files.Select(f => f.Path).Order(StringComparer.Ordinal));
         Assert.Equal([Log + "_sidecars/s1.parquet"], CheckpointReads(fs));
-        Assert.Contains("s3://elsewhere/side/s2.parquet", fs.Reads);
+        Assert.Contains("s3://elsewhere/side %41/s2.parquet", fs.Reads);
+        Assert.Contains("file:/elsewhere/s3#.parquet", fs.Reads);
 
         // The protocol and metadata are in the top-level file: no sidecar is read for them.
         fs.RangeReads.Clear();
         fs.Reads.Clear();
         Assert.Equal(5, Snapshot.LoadHead(fs).Version);
         Assert.Empty(fs.RangeReads);
-        Assert.DoesNotContain("s3://elsewhere/side/s2.parquet", fs.Reads);
+        Assert.DoesNotContain("s3://elsewhere/side %41/s2.parquet", fs.Reads);
     }
 
     [Fact]

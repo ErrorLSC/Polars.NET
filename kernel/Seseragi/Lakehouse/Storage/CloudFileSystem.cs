@@ -6,7 +6,8 @@ namespace Kaminari.Seseragi.Lakehouse.Storage;
 
 /// <summary>
 /// A table on an object store, rooted at a location such as <c>s3://bucket/dir/table</c>. Paths are relative to the
-/// root; absolute URIs (percent-encoded, as a table log writes them) are read inside or outside the root.
+/// root; a file is also read by its absolute URL, inside or outside the root (not listed, written or deleted there).
+/// Paths are plain text, never percent-decoded (<see cref="StorageLocations"/>).
 /// </summary>
 public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
 {
@@ -36,20 +37,26 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
     /// <summary>The client of the root's bucket.</summary>
     internal ObjectStoreClient Client => _client;
 
+    /// <summary>The key of a path relative to the root.</summary>
+    /// <exception cref="ArgumentException">The path is absolute: a file outside the root is read by its URL, nothing more.</exception>
     private string Key(string relative)
     {
+        if (relative.Contains("://", StringComparison.Ordinal) || StorageLocations.IsFileUri(relative))
+            throw new ArgumentException($"The file system of '{_rootUrl}' reads a file by its URL, but lists, writes and deletes files by their paths "
+                                        + $"under it: '{relative}' is not one.", nameof(relative));
         relative = relative.Trim('/');
         if (_prefix.Length == 0) return relative;
         return relative.Length == 0 ? _prefix : _prefix + "/" + relative;
     }
 
-    /// <summary>The client and key of a path: relative to the root, or an absolute URI.</summary>
+    /// <summary>The client and key of a path: relative to the root, or an absolute URL (plain, nothing decoded).</summary>
     private (ObjectStoreClient Client, string Key) Resolve(string path)
     {
+        if (StorageLocations.IsFileUri(path)) throw new NotSupportedException($"The file system of '{_rootUrl}' cannot read '{path}'.");
         int schemeEnd = path.IndexOf("://", StringComparison.Ordinal);
         if (schemeEnd < 0) return (_client, Key(path));
         if (path.StartsWith(_rootUrl + "/", StringComparison.Ordinal))
-            return (_client, Key(Uri.UnescapeDataString(path[(_rootUrl.Length + 1)..])));
+            return (_client, Key(path[(_rootUrl.Length + 1)..]));
 
         string scheme = path[..schemeEnd].ToLowerInvariant();
         if (!_schemes.Contains(scheme))
@@ -57,7 +64,7 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
         string rest = path[(schemeEnd + 3)..];
         int slash = rest.IndexOf('/');
         string bucket = slash < 0 ? rest : rest[..slash];
-        string key = slash < 0 ? "" : Uri.UnescapeDataString(rest[(slash + 1)..]);
+        string key = slash < 0 ? "" : rest[(slash + 1)..];
         if (bucket == _bucket) return (_client, key);
         lock (_others)
         {

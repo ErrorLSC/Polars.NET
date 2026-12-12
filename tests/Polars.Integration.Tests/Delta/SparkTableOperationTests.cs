@@ -92,6 +92,38 @@ public class SparkTableOperationTests
 
     [SparkFact]
     [Trait("DeltaKernel", "Spark")]
+    public void Clones_of_a_source_at_an_odd_path_name_its_files_as_Spark_does()
+    {
+        InDirectory(root =>
+        {
+            // A %, a #, a space, URI punctuation and a CJK letter in the source's directory, some in a partition value: a
+            // clone's log names the source's files (and their deletion vectors) by encoded file: URIs, written alike.
+            string source = Path.Combine(root, "so urce#%41 (c)+a@b,c;d&e'f!g$中"), ours = Path.Combine(root, "ours"), theirs = Path.Combine(root, "theirs");
+            LocalSpark.Run("sql", source, "CREATE TABLE {table} (id INT, s STRING) USING delta PARTITIONED BY (s) TBLPROPERTIES ('delta.enableDeletionVectors' = 'true')");
+            LocalSpark.Run("sql", source, "INSERT INTO {table} VALUES (1, 'a%41#b'), (2, 'a%41#b'), (3, 'c d')");
+            LocalSpark.Run("sql", source, "DELETE FROM {table} WHERE id = 2");
+            Delta.Clone(source, ours);
+            LocalSpark.Run("query", theirs, $"CREATE TABLE {{table}} SHALLOW CLONE delta.`{source}`");
+
+            static string[] Paths(string table) => [.. Snapshot.Load(new LocalFileSystem(table)).Files
+                .Select(f => $"{f.Path} {f.DeletionVector?.StorageType}{(f.DeletionVector is { StorageType: "p" } dv ? dv.PathOrInlineDv : "")}").Order(StringComparer.Ordinal)];
+            Assert.Equal(string.Join("\n", Paths(theirs)), string.Join("\n", Paths(ours)));
+            const string Expected = """{"id": 1, "s": "a%41#b"} {"id": 3, "s": "c d"}""";
+            Assert.Equal(Expected, Rows(ours));
+            using (DataFrame read = DataFrame.ReadDelta(theirs).Sort("id"))
+                Assert.Equal([1, 3], read["id"].ToArray<int>());
+            // Each side deletes on the other's clone: Spark on a file of ours that has a deletion vector already.
+            LocalSpark.Run("sql", ours, "DELETE FROM {table} WHERE id = 1");
+            Delta.Delete(theirs, Col("id") == 3);
+            Assert.Equal("""{"id": 3, "s": "c d"}""", Rows(ours));
+            using (DataFrame read = DataFrame.ReadDelta(ours))
+                Assert.Equal([3], read["id"].ToArray<int>());
+            Assert.Equal("""{"id": 1, "s": "a%41#b"}""", Rows(theirs));
+        });
+    }
+
+    [SparkFact]
+    [Trait("DeltaKernel", "Spark")]
     public void A_clone_Spark_made_we_read_and_write_on()
     {
         InDirectory(root =>

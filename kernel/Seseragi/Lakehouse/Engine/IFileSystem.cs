@@ -13,10 +13,13 @@ public readonly record struct FileEntry(string Path, long Size, DateTimeOffset L
 /// <c>/</c> separators. This is what an engine implements to let the kernel read a table.
 /// </summary>
 /// <remarks>
-/// A path given to <see cref="TryReadAllAsync"/> or <see cref="ReadRangeAsync"/> may also be an absolute URI (such as
-/// <c>s3://bucket/dir/file</c> or <c>file:///dir/file</c>), because the log may point outside the table: data files
-/// of a shallow clone, deletion vectors of storage type <c>p</c>, sidecars of a V2 checkpoint. A file system reads
-/// such a file when it can reach it and throws otherwise.
+/// Paths are plain text, never percent-decoded: a file named <c>a%41 b.parquet</c> is that name (a Delta log's
+/// encoded paths are decoded where they are read from it; <see cref="Storage.StorageLocations"/>). A path given to
+/// <see cref="TryReadAllAsync"/> or <see cref="ReadRangeAsync"/> (or <see cref="ITailReadable.ReadTailAsync"/>) may
+/// also be absolute (such as <c>s3://bucket/dir/file</c>, <c>file:/dir/file</c> or <c>file:///dir/file</c>), because
+/// the log may point outside the table: data files of a shallow clone, deletion vectors of storage type <c>p</c>,
+/// sidecars of a V2 checkpoint, an Iceberg table's locations. A file system reads such a file when it can reach it and
+/// throws otherwise.
 /// </remarks>
 public interface IFileSystem
 {

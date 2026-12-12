@@ -1,4 +1,5 @@
 using Kaminari.Seseragi.Files.IO;
+using Kaminari.Seseragi.Lakehouse.Storage;
 using System.Buffers;
 using Microsoft.Win32.SafeHandles;
 
@@ -22,18 +23,16 @@ public sealed class LocalFileSystem : IWritableFileSystem, ITailReadable
     /// <summary>The absolute table directory.</summary>
     public string Root => _root;
 
+    /// <summary>
+    /// A path's local file: relative to the root, or absolute (a rooted path, a <c>file:</c> URI); plain text, nothing
+    /// decoded (<see cref="StorageLocations"/>).
+    /// </summary>
     private string Resolve(string relative)
     {
         if (relative.Length == 0) return _root;
-        if (relative.Contains("://", StringComparison.Ordinal) || relative.StartsWith("file:", StringComparison.Ordinal))
-        {
-            // Spark (Hadoop) writes local URIs with one slash, file:/dir/file; .NET reads file:///dir/file.
-            if (relative.StartsWith("file:/", StringComparison.Ordinal) && !relative.StartsWith("file://", StringComparison.Ordinal))
-                relative = "file://" + relative["file:".Length..];
-            if (!Uri.TryCreate(relative, UriKind.Absolute, out Uri? uri) || !uri.IsFile)
-                throw new NotSupportedException($"The local file system cannot read '{relative}'.");
-            return uri.LocalPath; // decodes %XX escapes
-        }
+        if (StorageLocations.IsFileUri(relative)) return StorageLocations.LocalPathOf(relative);
+        if (relative.Contains("://", StringComparison.Ordinal))
+            throw new NotSupportedException($"The local file system cannot read '{relative}'.");
         return Path.IsPathRooted(relative) ? relative : Path.Combine(_root, relative.Replace('/', Path.DirectorySeparatorChar));
     }
 

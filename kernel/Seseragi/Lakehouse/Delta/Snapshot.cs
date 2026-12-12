@@ -4,6 +4,7 @@ using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Skipping;
+using Kaminari.Seseragi.Lakehouse.Storage;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
 
@@ -236,10 +237,9 @@ public sealed class Snapshot
         foreach (DeltaAction action in actions)
         {
             if (action is not SidecarAction sidecar) continue;
-            // A sidecar is a file name inside _delta_log/_sidecars, or an absolute URI the file system resolves.
-            string sidecarPath = sidecar.Path.Contains("://", StringComparison.Ordinal)
-                ? sidecar.Path
-                : $"{LogFile.LogDirectory}/_sidecars/{sidecar.Path}";
+            // A sidecar is a file name inside _delta_log/_sidecars, or an absolute URI; both encoded, as the log writes paths.
+            string sidecarPath = Uri.UnescapeDataString(sidecar.Path);
+            if (!StorageLocations.IsAbsolute(sidecarPath)) sidecarPath = $"{LogFile.LogDirectory}/_sidecars/{sidecarPath}";
             replay.Apply(await CheckpointReader.ReadAsync(fileSystem, sidecarPath, sidecar.SizeInBytes, CheckpointContent.All, async, cancellationToken)
                 .ConfigureAwait(false));
         }

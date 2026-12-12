@@ -161,7 +161,7 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
     {
         if (_managed is not null) return _managed.ListAsync(directory, startFrom, async, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        NativeBindings.pl_storage_list(_handle!, directory, startFrom, out FfiBuffer raw);
+        NativeBindings.pl_storage_list(_handle!, Under(directory), startFrom, out FfiBuffer raw);
         using NativeBuffer bytes = NativeBuffer.Take(raw);
         ErrorHelper.CheckVoid();
         return ValueTask.FromResult<IReadOnlyList<FileEntry>>(Parse(bytes.GetSpan(), directory));
@@ -199,7 +199,7 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
     {
         if (_managed is not null) return _managed.ListAllAsync(directory, async, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        NativeBindings.pl_storage_list_all(_handle!, directory, out FfiBuffer raw);
+        NativeBindings.pl_storage_list_all(_handle!, Under(directory), out FfiBuffer raw);
         using NativeBuffer bytes = NativeBuffer.Take(raw);
         ErrorHelper.CheckVoid();
         return ValueTask.FromResult<IReadOnlyList<FileEntry>>(Parse(bytes.GetSpan(), directory));
@@ -235,21 +235,27 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
     }
 
     /// <summary>
-    /// For an absolute URI outside the table, the store opened at the file's directory (with the same settings) and
-    /// the file's name; inside the table, null with the path made relative. The path part of a URI is
-    /// percent-encoded. Safe from several threads (footers are read in parallel).
+    /// For an absolute path outside the table (a URL; a <c>file:</c> URI as a <c>file://</c> URL), the store opened at
+    /// the file's directory (with the same settings) and the file's name; inside the table, null with the path made
+    /// relative. Paths are plain text, never decoded (<see cref="StorageLocations"/>). Safe from several threads
+    /// (footers are read in parallel).
     /// </summary>
     private ObjectStoreFileSystem? Outside(ref string path)
     {
+        if (StorageLocations.IsFileUri(path))
+        {
+            string local = StorageLocations.LocalPathOf(path);
+            path = "file://" + (local.StartsWith('/') ? local : "/" + local);
+        }
         if (!StoragePaths.IsUrl(path)) return null;
         if (path.StartsWith(_root + "/", StringComparison.Ordinal))
         {
-            path = Uri.UnescapeDataString(path[(_root.Length + 1)..]);
+            path = path[(_root.Length + 1)..];
             return null;
         }
         int slash = path.LastIndexOf('/');
         string directory = path[..slash];
-        path = Uri.UnescapeDataString(path[(slash + 1)..]);
+        path = path[(slash + 1)..];
         lock (_outsideLock)
         {
             if (!_outside.TryGetValue(directory, out ObjectStoreFileSystem? store))
@@ -257,6 +263,13 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
             return store;
         }
     }
+
+    /// <summary>A path relative to the root, as the native store lists, writes and deletes by.</summary>
+    /// <exception cref="ArgumentException">The path is absolute: a file outside the root is read by its URL, nothing more.</exception>
+    private string Under(string path) => StoragePaths.IsUrl(path) || StorageLocations.IsFileUri(path)
+        ? throw new ArgumentException($"The store of '{_root}' reads a file by its URL, but lists, writes and deletes files by their paths under it: "
+                                      + $"'{path}' is not one.", nameof(path))
+        : path;
 
     /// <inheritdoc/>
     /// <remarks>The native store tells no versions (<paramref name="version"/> is not checked there).</remarks>
@@ -317,7 +330,7 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
     public void CreateDirectory(string directory)
     {
         if (_root.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
-            Directory.CreateDirectory(new Uri($"{_root}/{directory}").LocalPath);
+            Directory.CreateDirectory(Path.Combine(StorageLocations.LocalPathOf(_root), directory));
     }
 
     /// <inheritdoc/>
@@ -347,7 +360,7 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
     {
         if (_managed is not null) return _managed.DeleteAsync(path, async, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        NativeBindings.pl_storage_delete(_handle!, path, out bool deleted);
+        NativeBindings.pl_storage_delete(_handle!, Under(path), out bool deleted);
         ErrorHelper.CheckVoid();
         return ValueTask.FromResult(deleted);
     }
@@ -357,7 +370,7 @@ public sealed class ObjectStoreFileSystem : IWritableFileSystem, ITailReadable, 
         bool created;
         fixed (byte* data = content.Span)
         {
-            NativeBindings.pl_storage_put(_handle!, path, data, (nuint)content.Length, createOnly, out created);
+            NativeBindings.pl_storage_put(_handle!, Under(path), data, (nuint)content.Length, createOnly, out created);
         }
         ErrorHelper.CheckVoid();
         return created;

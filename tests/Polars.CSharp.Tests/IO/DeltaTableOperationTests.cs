@@ -5,6 +5,7 @@ using Kaminari.Seseragi.Lakehouse.Delta;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Engine;
+using Kaminari.Seseragi.Lakehouse.Storage;
 using Polars.NET.Core.Exceptions;
 using static Polars.CSharp.Polars;
 
@@ -551,6 +552,58 @@ public class DeltaTableOperationTests
         Assert.All(sources, f => Assert.True(File.Exists(f), f));
         Assert.Equal([new Row(2, "b")], Rows<Row>(clone));
         Assert.Equal([new Row(1, "a"), new Row(2, "b")], Rows<Row>(source));
+    });
+
+    [Fact]
+    public void A_clone_of_a_source_at_an_odd_path_reads_purges_restores_and_vacuums() => InDirectory("cloneodd", root =>
+    {
+        // The source's files have %, # and a space in their paths (its directory, a partition value's escape): the
+        // clone's log names them, and their deletion vectors, by encoded file: URIs, which each operation decodes once.
+        string source = Path.Combine(root, "so urce#%41"), clone = Path.Combine(root, "clone");
+        Delta.CreateTable(source, PolarsSchema.From<Labeled>(), partitionBy: ["S"], properties: new() { ["delta.enableDeletionVectors"] = "true" });
+        Write(source, [new Labeled(1, "a%41#b"), new Labeled(2, "a%41#b"), new Labeled(3, "c d"), new Labeled(4, "c d")]);
+        Delta.Delete(source, Col("Id") == 2);
+        Labeled[] live = [new(1, "a%41#b"), new(3, "c d"), new(4, "c d")];
+        string[] sources = [.. Directory.GetFiles(source, "*.*", SearchOption.AllDirectories).Where(f => !f.Contains("_delta_log"))];
+        Delta.Clone(source, clone);
+
+        Snapshot table = Latest(clone);
+        Assert.All(table.Files, f => Assert.StartsWith("file:" + Path.GetDirectoryName(Path.GetFullPath(source)) + "/so%20urce%23%2541/S=", f.Path));
+        Assert.Contains(table.Files, f => f.Path.Contains("/S=a%252541%2523b/") && f.DeletionVector is { StorageType: "p" } dv
+            && dv.PathOrInlineDv.Contains("/so%20urce%23%2541/"));
+        Assert.Equal(live, Rows<Labeled>(clone));
+        Delta.Purge(clone); // reads every file's footer, and rewrites the one with deleted rows into the clone
+        Assert.Equal(live, Rows<Labeled>(clone));
+        Delta.Delete(clone, Col("Id") == 3); // a deletion vector of the clone on a file of the source
+        Assert.Equal([new Labeled(1, "a%41#b"), new Labeled(4, "c d")], Rows<Labeled>(clone));
+        Delta.Restore(clone, version: 0); // finds the source's files where they are
+        Assert.Equal(live, Rows<Labeled>(clone));
+        // Vacuums delete the clone's own files the restore removed (the purge's, the delete's vector), never the source's.
+        Assert.True(Delta.Vacuum(clone, retentionHours: 0, enforceRetention: false, vacuumModeFull: false) > 0);
+        Delta.Vacuum(clone, retentionHours: 0, enforceRetention: false);
+        Assert.All(sources, f => Assert.True(File.Exists(f), f));
+        Assert.Equal(live, Rows<Labeled>(clone));
+        Assert.Equal(live, Rows<Labeled>(source));
+    });
+
+    [Fact]
+    public void A_table_at_a_file_url_lives_in_the_directory_its_plain_text_names() => InDirectory("fileurl", root =>
+    {
+        // A file:// URL names its directory by plain text, for the engine's data files and the log alike. (Not a % in
+        // it: the engine's scan of a file:// URL decodes escapes where its store does not.)
+        string dir = Path.Combine(root, "a b"), url = "file://" + dir, clone = "file://" + Path.Combine(root, "clone");
+        Row[] rows = [new(1, "a"), new(2, "b")];
+        using (DataFrame df = DataFrame.From(rows)) df.WriteDelta(url, mkdir: true);
+        Assert.True(Directory.Exists(Path.Combine(dir, "_delta_log")));
+        Assert.NotEmpty(Directory.GetFiles(dir, "*.parquet"));
+        Assert.Equal(["_delta_log", "a b"], Directory.GetFileSystemEntries(root, "*", SearchOption.AllDirectories)
+            .Where(Directory.Exists).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+        Assert.Equal(rows, Rows<Row>(url));
+        Assert.Equal(rows, Rows<Row>(dir));
+
+        Delta.Clone(url, clone);
+        Assert.All(Latest(Path.Combine(root, "clone")).Files, f => Assert.StartsWith(StorageLocations.EncodeAbsolute(dir) + "/", f.Path));
+        Assert.Equal(rows, Rows<Row>(clone));
     });
 
     [Fact]
