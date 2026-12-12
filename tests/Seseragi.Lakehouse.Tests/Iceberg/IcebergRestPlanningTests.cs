@@ -136,6 +136,8 @@ public class IcebergRestPlanningTests
         Assert.Equal(1510871468000001L, PlannedValue("\"2017-11-16T22:31:08.000001Z\"", IcebergPrimitive.TimestampTz));
         Assert.Equal(1510871468000001234L, PlannedValue("\"2017-11-16T22:31:08.000001234\"", IcebergPrimitive.TimestampNs));
         Assert.Equal(1510871468000001234L, PlannedValue("\"2017-11-16T22:31:08.000001234+00:00\"", IcebergPrimitive.TimestampTzNs));
+        Assert.Equal(253402214400000000L, PlannedValue("\"9999-12-31T00:00:00\"", IcebergPrimitive.Timestamp)); // microseconds past 2262 (no long of nanoseconds)
+        Assert.Contains("not a value of timestamp_ns", Assert.Throws<IcebergException>(() => PlannedValue("\"9999-12-31T00:00:00\"", IcebergPrimitive.TimestampNs)).Message);
     }
 
     [Theory]

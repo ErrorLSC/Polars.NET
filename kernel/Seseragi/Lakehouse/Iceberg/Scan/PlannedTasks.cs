@@ -180,10 +180,10 @@ internal static class PlannedTasks
                     : throw new FormatException("a date is yyyy-MM-dd"),
                 (PrimitiveKind.Time, JsonTokenType.String) => IsoTemporal.TryParseTime(JsonFields.Utf8(s, slot, path), out long time) ? time / 1000
                     : throw new FormatException("a time is HH:mm[:ss[.f]]"),
-                (PrimitiveKind.Timestamp, JsonTokenType.String) => Since(JsonFields.Utf8(s, slot, path), zoned: false) / 1000,
-                (PrimitiveKind.TimestampTz, JsonTokenType.String) => Since(JsonFields.Utf8(s, slot, path), zoned: true) / 1000,
-                (PrimitiveKind.TimestampNs, JsonTokenType.String) => Since(JsonFields.Utf8(s, slot, path), zoned: false),
-                (PrimitiveKind.TimestampTzNs, JsonTokenType.String) => Since(JsonFields.Utf8(s, slot, path), zoned: true),
+                (PrimitiveKind.Timestamp, JsonTokenType.String) => checked((long)(Since(JsonFields.Utf8(s, slot, path), zoned: false) / 1000)),
+                (PrimitiveKind.TimestampTz, JsonTokenType.String) => checked((long)(Since(JsonFields.Utf8(s, slot, path), zoned: true) / 1000)),
+                (PrimitiveKind.TimestampNs, JsonTokenType.String) => checked((long)Since(JsonFields.Utf8(s, slot, path), zoned: false)),
+                (PrimitiveKind.TimestampTzNs, JsonTokenType.String) => checked((long)Since(JsonFields.Utf8(s, slot, path), zoned: true)),
                 (PrimitiveKind.Decimal, JsonTokenType.String) => Decimal(JsonFields.Utf8(s, slot, path), type),
                 (PrimitiveKind.Uuid, JsonTokenType.String) => Convert.FromHexString(text!.Replace("-", "", StringComparison.Ordinal)),
                 (PrimitiveKind.Binary or PrimitiveKind.Fixed, JsonTokenType.String) => Convert.FromHexString(text!),
@@ -197,12 +197,12 @@ internal static class PlannedTasks
     }
 
     /// <summary>
-    /// Nanoseconds since the epoch of an ISO timestamp (a date, <c>T</c>, a time of up to nine fraction digits), as
+    /// Nanoseconds since the epoch (wider than a long: microseconds reach past 2262) of an ISO timestamp (a date, <c>T</c>, a time of up to nine fraction digits), as
     /// Java's single-value parser reads it: with an offset for the zoned types (<c>OffsetDateTime</c>), without one for
     /// the others (<c>LocalDateTime</c>: the wall-clock time as UTC, never the machine's zone).
     /// </summary>
-    private static long Since(ReadOnlySpan<byte> text, bool zoned) =>
-        text.Length > 10 && text[10] == 'T' && IsoTemporal.TryParseDatetime(text, out Int128 nanos, out bool offset) && offset == zoned ? checked((long)nanos)
+    private static Int128 Since(ReadOnlySpan<byte> text, bool zoned) =>
+        text.Length > 10 && text[10] == 'T' && IsoTemporal.TryParseDatetime(text, out Int128 nanos, out bool offset) && offset == zoned ? nanos
         : throw new FormatException(zoned ? "a timestamptz is yyyy-MM-ddTHH:mm[:ss[.f]] with an offset" : "a timestamp is yyyy-MM-ddTHH:mm[:ss[.f]] without an offset");
 
     /// <summary>A decimal's text (<c>-12.34</c>) unscaled at the type's scale: exactly, within its precision (<see cref="DecimalText"/>).</summary>
