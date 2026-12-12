@@ -1,9 +1,9 @@
 using System.Net.Http.Headers;
-using Kaminari.Sazanami.Concurrency;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Catalog.Http;
+using Kaminari.Seseragi.Lakehouse.Storage;
 
 namespace Kaminari.Seseragi.Lakehouse.Catalog.IcebergRest;
 
@@ -19,21 +19,15 @@ internal sealed class OAuth2ClientCredentials : ICatalogAuth
     /// <summary>The scope Iceberg's clients ask for when none is given.</summary>
     public const string DefaultScope = "catalog";
 
-    private static readonly TimeSpan MaxMargin = TimeSpan.FromMinutes(5);
-    private static readonly TimeSpan RetryAfterFailure = TimeSpan.FromSeconds(1);
-    private static readonly byte[][] TokenNames = JsonFields.Names("access_token", "token_type", "expires_in");
-    private static readonly byte[][] ErrorNames = JsonFields.Names("error", "error_description");
-
     private readonly CatalogTransport _transport;
     private readonly string _tokenUrl;
     private readonly string _form;
     private readonly string _scope;
     private readonly Func<DateTimeOffset> _clock;
-    private readonly object _lock = new();
-    private readonly SemaphoreSlim _fetching = new(1, 1); // one token fetch at a time
-    private AuthenticationHeaderValue? _header;
-    private DateTimeOffset? _renewAt;
-    private DateTimeOffset? _expires;
+    private readonly Renewing<Token> _token; // the storage credentials' renewal rule
+
+    /// <summary>A token and when it expires (null: kept until the server refuses it).</summary>
+    private sealed record Token(AuthenticationHeaderValue Header, DateTimeOffset? Expires);
 
     /// <param name="tokenUrl">The token endpoint.</param>
     /// <param name="clientId">The client id.</param>
@@ -54,69 +48,30 @@ internal sealed class OAuth2ClientCredentials : ICatalogAuth
             + $"&scope={Uri.EscapeDataString(_scope)}";
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _transport = new CatalogTransport(null, httpClient, retry, Explain);
+        _token = new(FetchAsync, static t => t.Expires, _clock);
     }
 
     /// <inheritdoc/>
     /// <remarks>A token is fetched (or renewed) here, in the mode of the request.</remarks>
     public async ValueTask PrepareAsync(bool async, CancellationToken cancellationToken)
     {
-        if (!Due()) return;
-        if (async) await _fetching.WaitAsync(cancellationToken).ConfigureAwait(false);
-        else _fetching.Wait(cancellationToken);
-        try
-        {
-            if (!Due()) return; // another caller fetched it meanwhile
-            try
-            {
-                await FetchAsync(async, cancellationToken).ConfigureAwait(false);
-            }
-            catch (CatalogAuthorizationException)
-            {
-                lock (_lock)
-                {
-                    if (_header is null || _expires is not { } expires || _clock() >= expires) throw;
-                    _renewAt = _clock() + RetryAfterFailure; // the token held still works
-                }
-            }
-        }
-        finally
-        {
-            _fetching.Release();
-        }
+        if (async) await _token.CurrentAsync(cancellationToken).ConfigureAwait(false);
+        else _token.Current(out _);
     }
 
     /// <inheritdoc/>
-    public void Authorize(HttpRequestMessage request, ReadOnlySpan<byte> body) => request.Headers.Authorization = Current();
+    /// <remarks>The token held is sent (fetched first, blocking, when a request comes without <see cref="PrepareAsync"/>).</remarks>
+    public void Authorize(HttpRequestMessage request, ReadOnlySpan<byte> body) =>
+        request.Headers.Authorization = (_token.Held ?? _token.Current(out _)).Header;
 
     /// <inheritdoc/>
     public bool Refused()
     {
-        lock (_lock)
-        {
-            _header = null;
-        }
+        _token.Drop();
         return true;
     }
 
-    /// <summary>Whether a token is to be fetched: there is none, or it is due for renewal.</summary>
-    private bool Due()
-    {
-        lock (_lock) return _header is null || (_renewAt is { } due && _clock() >= due);
-    }
-
-    /// <summary>The token to send now (fetched first, blocking, when a request comes without <see cref="PrepareAsync"/>).</summary>
-    /// <exception cref="CatalogAuthorizationException">The token endpoint refused the credentials or could not be reached.</exception>
-    private AuthenticationHeaderValue Current()
-    {
-        lock (_lock)
-        {
-            if (_header is { } held) return held;
-        }
-        DualMode.Sync(PrepareAsync(async: false, default));
-        lock (_lock) return _header!;
-    }
-
-    private async ValueTask FetchAsync(bool async, CancellationToken cancellationToken)
+    private async ValueTask<Token> FetchAsync(bool async, CancellationToken cancellationToken)
     {
         DateTimeOffset asked = _clock();
         using var form = new NativeBufferWriter(_form.Length * 3);
@@ -132,40 +87,28 @@ internal sealed class OAuth2ClientCredentials : ICatalogAuth
         {
             throw new CatalogAuthorizationException($"The catalog's OAuth2 token endpoint ({_tokenUrl}) gave no token for the client credentials: {e.Message}", e);
         }
-        using (answer)
-        {
-            try
-            {
-                Take(answer.Body, asked);
-            }
-            catch (CatalogException e) when (e is not CatalogAuthorizationException)
-            {
-                // Not JSON, or not an object: no token (a held one stays in use while it is good).
-                throw new CatalogAuthorizationException($"The catalog's OAuth2 token endpoint ({_tokenUrl}) answered no token: {e.Message}", e);
-            }
-        }
+        using (answer) return Take(answer.Body, asked);
     }
 
-    /// <summary>Takes the token of the endpoint's answer.</summary>
-    private void Take(ReadOnlySpan<byte> s, DateTimeOffset asked)
+    /// <summary>The token of the endpoint's answer.</summary>
+    private Token Take(ReadOnlySpan<byte> body, DateTimeOffset asked)
     {
-        Span<JsonSlot> f = stackalloc JsonSlot[TokenNames.Length];
-        CatalogJson.Fields(s, CatalogJson.Root(s), TokenNames, f);
-        string token = CatalogJson.Str(s, f[0]) is { Length: > 0 } t
-            ? t
-            : throw new CatalogAuthorizationException($"The catalog's OAuth2 token endpoint ({_tokenUrl}) answered without an access_token.");
-        string type = CatalogJson.Str(s, f[1]) ?? "Bearer";
+        (string? token, string? type, long? seconds) answer;
+        try
+        {
+            answer = TokenSources.OAuthToken(body);
+        }
+        catch (Exception e) when (e is JsonSyntaxException or FormatException)
+        {
+            // Not JSON, or not an object: no token (a held one stays in use while it is good).
+            throw new CatalogAuthorizationException($"The catalog's OAuth2 token endpoint ({_tokenUrl}) answered no token: {e.Message}", e);
+        }
+        if (answer.token is not { Length: > 0 } token)
+            throw new CatalogAuthorizationException($"The catalog's OAuth2 token endpoint ({_tokenUrl}) answered without an access_token.");
+        string type = answer.type ?? "Bearer";
         if (!type.Equals("Bearer", StringComparison.OrdinalIgnoreCase))
             throw new CatalogAuthorizationException($"The catalog's OAuth2 token endpoint ({_tokenUrl}) gave a token of type '{type}'; only Bearer tokens are sent.");
-        DateTimeOffset? expires = CatalogJson.Long(s, f[2]) is long seconds and > 0 ? asked + TimeSpan.FromSeconds(seconds) : null;
-        lock (_lock)
-        {
-            _header = new AuthenticationHeaderValue("Bearer", token);
-            _expires = expires;
-            _renewAt = expires is { } at ? at - Min((at - asked) / 2, MaxMargin) : null;
-        }
-
-        static TimeSpan Min(TimeSpan a, TimeSpan b) => a < b ? a : b;
+        return new Token(new AuthenticationHeaderValue("Bearer", token), answer.seconds is long s and > 0 ? asked + TimeSpan.FromSeconds(s) : null);
     }
 
     /// <summary>
@@ -174,24 +117,14 @@ internal sealed class OAuth2ClientCredentials : ICatalogAuth
     /// </summary>
     private string? Explain(ReadOnlySpan<byte> body)
     {
-        JsonSlot root;
-        try
+        var (error, description) = TokenSources.OAuthError(body);
+        string? said = (error, description) switch
         {
-            root = CatalogJson.Root(body);
-        }
-        catch (CatalogException)
-        {
-            return null;
-        }
-        Span<JsonSlot> f = stackalloc JsonSlot[ErrorNames.Length];
-        CatalogJson.Fields(body, root, ErrorNames, f);
-        string? said = (CatalogJson.Str(body, f[0]), CatalogJson.Str(body, f[1])) switch
-        {
-            ({ } error, { } description) => $"{error}: {description}",
-            ({ } error, null) => error,
+            ({ } e, { } d) => $"{e}: {d}",
+            ({ } e, null) => e,
             _ => null,
         };
-        return CatalogJson.Str(body, f[0]) == "invalid_scope"
+        return error == "invalid_scope"
             ? $"{said} (the scope asked for is '{_scope}': pass the scope the catalog grants; Apache Polaris grants PRINCIPAL_ROLE:ALL "
               + "or PRINCIPAL_ROLE:<role>)"
             : said;

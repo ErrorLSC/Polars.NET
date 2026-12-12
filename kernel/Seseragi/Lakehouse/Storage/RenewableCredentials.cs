@@ -1,4 +1,3 @@
-using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Storage.Azure;
 using Kaminari.Seseragi.Lakehouse.Storage.S3;
 
@@ -21,15 +20,7 @@ public sealed record VendedCredentials(IReadOnlyDictionary<string, string> Optio
 /// </summary>
 public sealed class RenewableCredentials
 {
-    private static readonly TimeSpan MaxMargin = TimeSpan.FromMinutes(5);
-    private static readonly TimeSpan RetryAfterFailure = TimeSpan.FromSeconds(1);
-
-    private readonly Func<bool, CancellationToken, ValueTask<VendedCredentials>> _fetch;
-    private readonly Func<DateTimeOffset> _clock;
-    private readonly object _lock = new();
-    private readonly SemaphoreSlim _renewing = new(1, 1); // one asynchronous renewal at a time
-    private VendedCredentials? _current;
-    private DateTimeOffset _renewAt;
+    private readonly Renewing<VendedCredentials> _renewing;
 
     /// <param name="fetch">Fetches fresh credentials; its exceptions are reported to the store that asked.</param>
     /// <param name="initial">Credentials already fetched, used first.</param>
@@ -48,122 +39,31 @@ public sealed class RenewableCredentials
     public RenewableCredentials(Func<bool, CancellationToken, ValueTask<VendedCredentials>> fetch, VendedCredentials? initial = null,
         Func<DateTimeOffset>? clock = null)
     {
-        _fetch = fetch ?? throw new ArgumentNullException(nameof(fetch));
-        _clock = clock ?? (() => DateTimeOffset.UtcNow);
-        if (initial is not null) Accept(initial, _clock());
+        _renewing = new(fetch ?? throw new ArgumentNullException(nameof(fetch)), static c => c.Expires, clock ?? (() => DateTimeOffset.UtcNow));
+        if (initial is not null) _renewing.Offer(initial);
     }
 
     /// <summary>
     /// Takes credentials fetched elsewhere (by a new lookup of the same table) when they last longer than the ones
     /// held.
     /// </summary>
-    public void Offer(VendedCredentials credentials)
-    {
-        ArgumentNullException.ThrowIfNull(credentials);
-        lock (_lock)
-        {
-            if (_current is null || Later(credentials.Expires, _current.Expires)) Accept(credentials, _clock());
-        }
-    }
+    public void Offer(VendedCredentials credentials) => _renewing.Offer(credentials ?? throw new ArgumentNullException(nameof(credentials)));
 
     /// <summary>Credentials to use now, fetched again when due.</summary>
     /// <param name="renewAt">When to ask again; null when they never expire.</param>
-    public VendedCredentials Current(out DateTimeOffset? renewAt)
-    {
-        lock (_lock)
-        {
-            DateTimeOffset now = _clock();
-            if (_current is null || now >= _renewAt)
-            {
-                try
-                {
-                    Accept(DualMode.Sync(_fetch(false, CancellationToken.None)), now);
-                }
-                catch (Exception) when (_current?.Expires is { } expires && expires > now)
-                {
-                    // Still valid: keep them until they expire, and do not ask the failing source at every request.
-                    _renewAt = Min(now + RetryAfterFailure, expires);
-                }
-            }
-            renewAt = _current!.Expires is null ? null : _renewAt;
-            return _current;
-        }
-    }
+    public VendedCredentials Current(out DateTimeOffset? renewAt) => _renewing.Current(out renewAt);
 
     /// <summary>
     /// <see cref="Current"/>, asynchronously: a renewal due is awaited (one at a time; those arriving meanwhile take its
     /// result) without holding a thread.
     /// </summary>
-    public async ValueTask<VendedCredentials> CurrentAsync(CancellationToken cancellationToken)
-    {
-        if (Fresh(out VendedCredentials? held)) return held!;
-        await _renewing.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            if (Fresh(out held)) return held!;
-            DateTimeOffset now = _clock();
-            try
-            {
-                VendedCredentials fresh = await _fetch(true, cancellationToken).ConfigureAwait(false);
-                lock (_lock)
-                {
-                    Accept(fresh, now);
-                    return _current!;
-                }
-            }
-            catch (Exception) when (!cancellationToken.IsCancellationRequested && StillValid(now) is { } valid)
-            {
-                return valid;
-            }
-        }
-        finally
-        {
-            _renewing.Release();
-        }
-    }
-
-    /// <summary>
-    /// After a failed renewal: the credentials held when they still work (asked for again at most once a second), else null.
-    /// </summary>
-    private VendedCredentials? StillValid(DateTimeOffset now)
-    {
-        lock (_lock)
-        {
-            if (_current?.Expires is not { } expires || expires <= now) return null;
-            _renewAt = Min(now + RetryAfterFailure, expires);
-            return _current;
-        }
-    }
+    public ValueTask<VendedCredentials> CurrentAsync(CancellationToken cancellationToken) => _renewing.CurrentAsync(cancellationToken);
 
     private static Func<bool, CancellationToken, ValueTask<VendedCredentials>> Blocking(Func<VendedCredentials> fetch) =>
         (_, _) => ValueTask.FromResult(fetch());
 
     /// <summary>Whether the credentials held need no renewal now (asking does not fetch).</summary>
-    internal bool Fresh(out VendedCredentials? current)
-    {
-        lock (_lock)
-        {
-            current = _current;
-            return _current is not null && _clock() < _renewAt;
-        }
-    }
-
-    private void Accept(VendedCredentials credentials, DateTimeOffset now)
-    {
-        _current = credentials;
-        if (credentials.Expires is not { } expires)
-        {
-            _renewAt = DateTimeOffset.MaxValue;
-            return;
-        }
-        TimeSpan life = expires - now;
-        TimeSpan margin = life <= TimeSpan.Zero ? TimeSpan.Zero : TimeSpan.FromTicks(Math.Min(MaxMargin.Ticks, life.Ticks / 2));
-        _renewAt = expires - margin;
-    }
-
-    private static bool Later(DateTimeOffset? a, DateTimeOffset? b) => a is null ? b is not null : b is not null && a > b;
-
-    private static DateTimeOffset Min(DateTimeOffset a, DateTimeOffset b) => a < b ? a : b;
+    internal bool Fresh(out VendedCredentials? current) => _renewing.Fresh(out current);
 
     /// <summary>The credentials of one store, made from the vended ones each time those change.</summary>
     internal sealed class Projection<T>(RenewableCredentials source, Func<IReadOnlyDictionary<string, string>, T> make)
