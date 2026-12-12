@@ -358,6 +358,8 @@ public class DeltaMergeClauseTests
     private sealed record FieldsOnly(long id, ShoutedPart v);
     private sealed record Bag(long id, Part[] parts);
     private sealed record ShoutedBag(long id, ShoutedPart[] parts);
+    private sealed record Shelf(long id, Dictionary<string, Part> m);
+    private sealed record ShoutedShelf(long id, Dictionary<string, ShoutedPart> m);
     private sealed record SourceTwins(long id, long ID, string s);
 
     private static List<T> Items<T>(string path)
@@ -412,6 +414,26 @@ public class DeltaMergeClauseTests
             List<Bag> bags = Items<Bag>(path);
             Assert.Equal([new Part(2, "q"), new Part(3, "r")], bags[0].parts);
             Assert.Empty(bags[1].parts);
+        });
+    }
+
+    [Fact]
+    public void Struct_fields_inside_maps_match_the_tables_in_any_case()
+    {
+        InTable(path =>
+        {
+            Delta.CreateTable(path, PolarsSchema.From<Shelf>());
+            using (DataFrame rows = DataFrame.From<Shelf>([new(1, new() { ["x"] = new(1, "p") }), new(3, new() { ["z"] = new(9, "z") })]))
+                rows.WriteDelta(path, mode: DeltaSaveMode.Append);
+            // The map is rebuilt through its entries with the table's field names; an empty map and a null one stay so.
+            using (DataFrame source = DataFrame.From<ShoutedShelf>([new(1, new() { ["x"] = new(2, "q"), ["y"] = new(3, "r") }), new(2, new()), new(3, null)]))
+                source.MergeDeltaOrdered(path, ["id"]).WhenMatchedUpdate().WhenNotMatchedInsert().Execute();
+            var map = (MapType)Schema(path).Field("m").Type;
+            Assert.Equal(["a", "b"], ((StructType)map.ValueType).Fields.Select(f => f.Name));
+            List<Shelf> shelves = Items<Shelf>(path);
+            Assert.Equal([("x", new Part(2, "q")), ("y", new Part(3, "r"))], shelves[0].m.OrderBy(e => e.Key, StringComparer.Ordinal).Select(e => (e.Key, e.Value)));
+            Assert.Empty(shelves[1].m);
+            Assert.Null(shelves[2].m);
         });
     }
 
