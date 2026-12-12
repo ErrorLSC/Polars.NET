@@ -334,15 +334,7 @@ public readonly partial struct PolarsWrapper
             cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, async, cancellationToken).ConfigureAwait(false);
     }
 
-    public static ulong CatalogOptimize(CatalogHandle handle, string catalogName, string schemaName, string tableName, long targetSizeMb,
-        string[]? filterColumns, string?[]? filterValues, string[]? zOrderCols, PlCloudProvider cloudProvider, UIntPtr cloudRetries, ulong cloudRetryTimeoutMs,
-            ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs, ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues,
-                bool full = false) =>
-        DualMode.Sync(CatalogOptimizeAsync(handle, catalogName, schemaName, tableName, targetSizeMb, filterColumns, filterValues, zOrderCols, cloudProvider,
-            cloudRetries, cloudRetryTimeoutMs, cloudRetryInitBackoffMs, cloudRetryMaxBackoffMs, cloudCacheTtl, cloudKeys, cloudValues, full,
-                async: false, default));
-
-    /// <inheritdoc cref="CatalogOptimize"/>
+    /// <summary>OPTIMIZE of a catalog table: <see cref="OptimizeAsync"/> at its location.</summary>
     public static async ValueTask<ulong> CatalogOptimizeAsync(CatalogHandle handle, string catalogName, string schemaName, string tableName,
         long targetSizeMb, string[]? filterColumns, string?[]? filterValues, string[]? zOrderCols, PlCloudProvider cloudProvider, UIntPtr cloudRetries, ulong cloudRetryTimeoutMs,
             ulong cloudRetryInitBackoffMs, ulong cloudRetryMaxBackoffMs, ulong cloudCacheTtl, string[]? cloudKeys, string[]? cloudValues, bool full,
