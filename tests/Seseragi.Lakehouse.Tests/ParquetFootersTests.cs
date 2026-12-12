@@ -64,6 +64,26 @@ public class ParquetFootersTests
         }
     }
 
+    /// <summary>Answers every ranged read one byte short (a file cut while it is read).</summary>
+    private sealed class Short(IWritableFileSystem inner) : ForwardingFileSystem(inner)
+    {
+        public override async ValueTask<FileRead?> ReadRangeAsync(string path, long offset, Memory<byte> destination, string? version, bool async,
+            CancellationToken cancellationToken) =>
+            await base.ReadRangeAsync(path, offset, destination[..^1], version, async, cancellationToken).ConfigureAwait(false);
+    }
+
+    [Fact]
+    public void A_footer_beyond_the_tail_read_short_is_refused()
+    {
+        string file = DataFiles()[0];
+        byte[] whole = File.ReadAllBytes(Path.Combine(Table, file));
+        var end = new FileTail(whole[^16..], whole.Length); // the footer's length and magic only: the footer is read apart
+        var local = new LocalFileSystem(Table);
+        Assert.True(ParquetFooters.FooterFromTail(local, file, end).RowCount > 0);
+        Assert.Equal($"{file} is shorter than its footer says (it may have changed while read).",
+            Assert.Throws<ParquetFormatException>(() => ParquetFooters.FooterFromTail(new Short(local), file, end)).Message);
+    }
+
     [Fact]
     public void AMissingFile_IsReported_EitherWay()
     {

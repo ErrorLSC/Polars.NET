@@ -40,9 +40,9 @@ internal sealed class StoreResponse(HttpStatusCode status, HttpResponseHeaders h
 }
 
 /// <summary>
-/// Sends requests to object stores, synchronously, over one connection pool shared by every store, retrying what
-/// can be retried (see <see cref="HttpSender"/>). No time limit applies to a single request (uploads of large files
-/// take as long as they take); connecting is limited to five minutes.
+/// Sends requests to object stores, asynchronously or on the calling thread, over one connection pool shared by every
+/// store, retrying what can be retried (see <see cref="HttpSender"/>). No time limit applies to a single request
+/// (uploads of large files take as long as they take); connecting is limited to five minutes.
 /// </summary>
 internal static class HttpTransport
 {
@@ -63,7 +63,7 @@ internal static class HttpTransport
 
     /// <summary>
     /// Sends the request <paramref name="build"/> makes (afresh for every attempt). Network failures and answers
-    /// 408, 429 and 5xx are retried, as are answers <paramref name="alsoRetry"/> names; anything else is returned.
+    /// 408, 429 and 5xx but 501 are retried, as are answers <paramref name="alsoRetry"/> names; anything else is returned.
     /// </summary>
     /// <param name="build">Makes the request.</param>
     /// <param name="retry">Retry settings.</param>

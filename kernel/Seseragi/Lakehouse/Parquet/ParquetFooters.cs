@@ -23,7 +23,10 @@ public static class ParquetFooters
         DualMode.Sync(ReadAsync(fileSystem, paths, async: false, default));
 
     /// <inheritdoc cref="Read"/>
-    /// <remarks>Several files at once in both modes: blocking reads on the thread pool's threads, asynchronous ones awaited.</remarks>
+    /// <remarks>
+    /// Several files at once in both modes (a work group: the caller reads too, pool threads help when free); without
+    /// tail reads, one listing per directory for the sizes, then the footers one after another.
+    /// </remarks>
     public static async ValueTask<(long Size, ParquetMetadata Footer)[]> ReadAsync(IFileSystem fileSystem, IReadOnlyList<string> paths, bool async,
         CancellationToken cancellationToken)
     {
@@ -90,7 +93,7 @@ public static class ParquetFooters
         if (size < 12) throw new ParquetFormatException($"{path} is too short to be a Parquet file.");
         // Most footers are small: one read of the last 64 KiB usually holds the whole footer.
         int guess = (int)Math.Min(size, ParquetMetadata.TailGuess);
-        // The tail stays managed: a FileTail holds it (a store keeps tails it read).
+        // A managed tail, as FooterFromTailAsync takes a FileTail (whose bytes are an array).
         byte[] tail = new byte[guess];
         FileRead read = await fileSystem.ReadRangeAsync(path, size - guess, tail, null, async, cancellationToken).ConfigureAwait(false)
                         ?? throw new FileNotFoundException($"{path} does not exist.", path);
@@ -119,6 +122,7 @@ public static class ParquetFooters
         Memory<byte> bytes = footer.GetMemory(length)[..length];
         FileRead read = await fileSystem.ReadRangeAsync(path, offset, bytes, null, async, cancellationToken).ConfigureAwait(false)
                         ?? throw new FileNotFoundException($"{path} does not exist.", path);
+        if (read.Count != length) throw new ParquetFormatException($"{path} is shorter than its footer says (it may have changed while read).");
         return ParquetMetadata.Parse(bytes.Span[..read.Count]);
     }
 
