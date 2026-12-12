@@ -141,7 +141,7 @@ internal sealed class TableScan
         IcebergSchema schema = ownSchema && snapshot?.SchemaId is int id ? metadata.Schema(id) : metadata.CurrentSchema;
         if (snapshot is null) return new TableScan(fileSystem, metadata, null, schema, []);
         if (remote is not null) return new TableScan(fileSystem, metadata, snapshot, schema, [], remote, ownSchema);
-        return new TableScan(fileSystem, metadata, snapshot, schema, [.. await ManifestsOfAsync(fileSystem, snapshot, async, cancellationToken).ConfigureAwait(false)]);
+        return new TableScan(fileSystem, metadata, snapshot, schema, [.. await ManifestReader.OfSnapshotAsync(fileSystem, snapshot, async, cancellationToken).ConfigureAwait(false)]);
     }
 
     /// <summary>
@@ -238,17 +238,6 @@ internal sealed class TableScan
         return (metadata.CurrentSnapshot, false);
     }
 
-    private static async ValueTask<IReadOnlyList<ManifestFile>> ManifestsOfAsync(IFileSystem fileSystem, Snapshot snapshot, bool async,
-        CancellationToken cancellationToken)
-    {
-        if (snapshot.ManifestList is { } list) return await ManifestReader.ReadListAsync(fileSystem, list, async, cancellationToken).ConfigureAwait(false);
-        // v1 snapshots may list their manifests inline: each names its spec in its header.
-        List<ManifestFile> manifests = [];
-        foreach (string m in snapshot.Manifests!)
-            manifests.Add(ManifestReader.Inline(m, await ManifestReader.HeaderSpecIdAsync(fileSystem, m, async, cancellationToken).ConfigureAwait(false) ?? 0));
-        return manifests;
-    }
-
     /// <summary>The delete files that apply to each data file (see the class).</summary>
     internal static ScanTask[] Assign(TableMetadata metadata, List<ContentFile> data, List<ContentFile> deletes)
     {
@@ -266,17 +255,17 @@ internal sealed class TableScan
             if (d.Content == FileContent.EqualityDeletes)
             {
                 if (metadata.Spec(d.SpecId).IsUnpartitioned) everywhere.Add(i);
-                else Add(equalities, (d.SpecId, PartitionKeys.TupleKey(d.Partition)), i);
+                else Add(equalities, PartitionKeys.FileKey(d), i);
             }
             else if (d.FileFormat.Equals("PUFFIN", StringComparison.OrdinalIgnoreCase)) Add(vectors, d.ReferencedDataFile ?? "", i);
             else if (d.ReferencedDataFile is { } referenced) Add(referencing, referenced, i);
-            else Add(positions, (d.SpecId, PartitionKeys.TupleKey(d.Partition)), i);
+            else Add(positions, PartitionKeys.FileKey(d), i);
         }
         var tasks = new ScanTask[data.Count];
         for (int i = 0; i < data.Count; i++)
         {
             ContentFile file = data[i];
-            (int, string) partition = (file.SpecId, PartitionKeys.TupleKey(file.Partition));
+            (int, string) partition = PartitionKeys.FileKey(file);
             long sequence = file.DataSequenceNumber;
             ContentFile? vector = Of(vectors, file.FilePath).Select(v => deletes[v]).Where(v => sequence <= v.DataSequenceNumber).MaxBy(static v => v.DataSequenceNumber);
             ContentFile[] pos = vector is not null ? [] : [.. Merged(Of(referencing, file.FilePath), Of(positions, partition)).Where(p => sequence <= p.DataSequenceNumber)];

@@ -126,6 +126,21 @@ internal static class ManifestReader
         return manifests;
     }
 
+    /// <summary>
+    /// The manifests of a snapshot: its list's, or (format version 1) those it names inline, each of the spec its header
+    /// names (0 when it names none).
+    /// </summary>
+    /// <exception cref="IcebergException">A file is missing or not a manifest (list).</exception>
+    public static async ValueTask<IReadOnlyList<ManifestFile>> OfSnapshotAsync(IFileSystem fileSystem, Snapshot snapshot, bool async,
+        CancellationToken cancellationToken)
+    {
+        if (snapshot.ManifestList is { } list) return await ReadListAsync(fileSystem, list, async, cancellationToken).ConfigureAwait(false);
+        List<ManifestFile> manifests = [];
+        foreach (string m in snapshot.Manifests ?? [])
+            manifests.Add(Inline(m, await HeaderSpecIdAsync(fileSystem, m, async, cancellationToken).ConfigureAwait(false) ?? 0));
+        return manifests;
+    }
+
     /// <summary>The manifests a v1 snapshot lists inline (no manifest list): what each one's header and entries tell.</summary>
     public static ManifestFile Inline(string path, int specId) =>
         new(path, 0, specId, ManifestContent.Data, 0, 0, null, null, null, null, null, null, null, null, null);
@@ -246,7 +261,7 @@ internal static class ManifestReader
         using FileBytes bytes = await FileAsync(fileSystem, path, "manifest", async, cancellationToken).ConfigureAwait(false);
         using AvroReader reader = Open(bytes, path, "manifest");
         return reader.Metadata.TryGetValue("partition-spec-id", out byte[]? id)
-            && int.TryParse(System.Text.Encoding.UTF8.GetString(id), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int specId)
+            && int.TryParse(id, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int specId)
             ? specId : null;
     }
 

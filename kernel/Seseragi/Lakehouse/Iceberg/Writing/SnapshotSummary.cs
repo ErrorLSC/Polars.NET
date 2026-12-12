@@ -1,6 +1,7 @@
 using System.Globalization;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 
@@ -64,7 +65,7 @@ internal static class SnapshotSummary
         if (equalities > 0) summary["added-equality-deletes"] = Text(equalities);
         if (removedEqualities > 0) summary["removed-equality-deletes"] = Text(removedEqualities);
         summary["changed-partition-count"] = Text(files.Concat(removed).Concat(deletes).Concat(removedDeletes)
-            .Select(static f => $"{f.SpecId}\u0002{string.Join("\u0001", f.Partition.Select(Key))}").Distinct().Count());
+            .Select(PartitionKeys.FileKey).Distinct().Count());
         summary["manifests-created"] = Text(created);
         summary["manifests-kept"] = Text(keptManifests);
         summary["manifests-replaced"] = Text(replaced);
@@ -89,14 +90,6 @@ internal static class SnapshotSummary
             else if (parent.Summary.TryGetValue(key, out string? was) && long.TryParse(was, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long total))
                 summary[key] = Text(total + change);
         }
-
-        static string Key(object? value) => value switch
-        {
-            null => "\u0000",
-            byte[] b => Convert.ToHexString(b),
-            IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
-            _ => value.ToString() ?? "",
-        };
     }
 
     private static string Text(long value) => value.ToString(CultureInfo.InvariantCulture);

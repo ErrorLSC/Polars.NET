@@ -60,6 +60,9 @@ internal sealed class PartitionKeys
         return key.ToString();
     }
 
+    /// <summary>A file's partition as a key: its spec and its tuple's <see cref="TupleKey"/>.</summary>
+    public static (int SpecId, string Tuple) FileKey(ContentFile file) => (file.SpecId, TupleKey(file.Partition));
+
     /// <param name="spec">The spec.</param>
     /// <param name="schema">The table's schema; the rows' columns are its columns, in its order.</param>
     /// <exception cref="IcebergException">A source is not a column of the rows (or inside a list or map), or a transform this writer does not apply.</exception>

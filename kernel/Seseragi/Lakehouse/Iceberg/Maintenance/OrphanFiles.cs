@@ -68,7 +68,7 @@ internal static class OrphanFiles
         foreach (Snapshot s in m.Snapshots)
         {
             if (s.ManifestList is { } list) reached.Add(list);
-            foreach (ManifestFile manifest in await ExpireSnapshots.ManifestsOfAsync(reader, s, async, cancellationToken).ConfigureAwait(false))
+            foreach (ManifestFile manifest in await ManifestReader.OfSnapshotAsync(reader, s, async, cancellationToken).ConfigureAwait(false))
             {
                 if (!manifests.Add(manifest.Path)) continue;
                 reached.Add(manifest.Path);

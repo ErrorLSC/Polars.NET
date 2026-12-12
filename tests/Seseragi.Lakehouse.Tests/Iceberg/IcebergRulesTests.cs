@@ -239,6 +239,30 @@ public sealed class IcebergRulesTests
     }
 
     [Fact]
+    public void The_summary_counts_partitions_whose_texts_join_alike_apart()
+    {
+        // Two string partition fields: ("a\u0001b", "c") and ("a", "b\u0001c") are two partitions.
+        ContentFile one = Content("1", FileContent.Data, 3, ["a\u0001b", "c"], 1), other = Content("2", FileContent.Data, 3, ["a", "b\u0001c"], 1);
+        Assert.Equal("2", SnapshotSummary.Of(null, new SnapshotChange { Added = [one, other] }, [], [], 1, 0, 0)["changed-partition-count"]);
+        // Floats by their bits, NaN by one: -0.0 and 0.0 are two, two NaNs one.
+        ContentFile zero = Content("z", FileContent.Data, 2, [0.0f], 1), negativeZero = Content("n", FileContent.Data, 2, [-0.0f], 1);
+        ContentFile nan = Content("q", FileContent.Data, 2, [float.NaN], 1), otherNaN = Content("r", FileContent.Data, 2, [BitConverter.Int32BitsToSingle(unchecked((int)0xFFC00001))], 1);
+        Assert.Equal("3", SnapshotSummary.Of(null, new SnapshotChange { Added = [zero, negativeZero, nan, otherNaN] }, [], [], 1, 0, 0)["changed-partition-count"]);
+    }
+
+    [Fact]
+    public async Task A_version_1_snapshots_inline_manifests_take_their_spec_from_their_headers()
+    {
+        using var dir = new TempDirectory("iceberg-inline-");
+        var fs = new LocalFileSystem(dir.Path);
+        ManifestWriter.WriteManifest(fs, "m1.avro", TwoSpecs, TwoSpecs.Spec(1), [new ManifestEntry(EntryStatus.Added, 1, null, null, Content("a", FileContent.Data, 1, [5], 5))]);
+        ManifestWriter.WriteManifest(fs, "m2.avro", TwoSpecs, TwoSpecs.Spec(2), [new ManifestEntry(EntryStatus.Added, 1, null, null, Content("b", FileContent.Data, 2, [0.5f], 5))]);
+        var snapshot = new Snapshot(5, null, 0, 10, null, ["m1.avro", "m2.avro"], new Dictionary<string, string>(), 0, null, null);
+        IReadOnlyList<ManifestFile> manifests = await ManifestReader.OfSnapshotAsync(fs, snapshot, async: true, default);
+        Assert.Equal([("m1.avro", 1), ("m2.avro", 2)], manifests.Select(m => (m.Path, m.SpecId)));
+    }
+
+    [Fact]
     public void Partition_tuples_whose_texts_join_alike_are_other_keys()
     {
         Assert.NotEqual(PartitionKeys.TupleKey(["a\u0001Stringb"]), PartitionKeys.TupleKey(["a", "b"]));

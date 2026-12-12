@@ -152,7 +152,7 @@ internal static class ExpireSnapshots
         foreach (Snapshot s in m.Snapshots.Where(s => !removed.Contains(s.SnapshotId)))
         {
             if (s.ManifestList is { } list) keptLists.Add(list);
-            foreach (ManifestFile manifest in await ManifestsOfAsync(reader, s, async, cancellationToken).ConfigureAwait(false))
+            foreach (ManifestFile manifest in await ManifestReader.OfSnapshotAsync(reader, s, async, cancellationToken).ConfigureAwait(false))
             {
                 if (keptManifests.Add(manifest.Path)) kept.Add(manifest);
             }
@@ -160,7 +160,7 @@ internal static class ExpireSnapshots
         foreach (Snapshot s in m.Snapshots.Where(s => removed.Contains(s.SnapshotId)))
         {
             if (s.ManifestList is { } list && !keptLists.Contains(list)) goneLists.Add(list);
-            foreach (ManifestFile manifest in await ManifestsOfAsync(reader, s, async, cancellationToken).ConfigureAwait(false))
+            foreach (ManifestFile manifest in await ManifestReader.OfSnapshotAsync(reader, s, async, cancellationToken).ConfigureAwait(false))
             {
                 if (!keptManifests.Contains(manifest.Path)) goneManifests.TryAdd(manifest.Path, manifest);
             }
@@ -190,11 +190,6 @@ internal static class ExpireSnapshots
             .. m.Statistics.Where(s => removed.Contains(s.SnapshotId) && !keptStatistics.Contains(s.Path)).Select(static s => s.Path).Distinct(StringComparer.Ordinal),
         ];
     }
-
-    /// <summary>The manifests of a snapshot: its list's, or (format version 1) those it names inline.</summary>
-    internal static async ValueTask<IReadOnlyList<ManifestFile>> ManifestsOfAsync(IFileSystem reader, Snapshot s, bool async, CancellationToken cancellationToken) =>
-        s.ManifestList is { } list ? await ManifestReader.ReadListAsync(reader, list, async, cancellationToken).ConfigureAwait(false)
-            : [.. (s.Manifests ?? []).Select(static path => ManifestReader.Inline(path, 0))];
 
     /// <summary>
     /// Deletes files no metadata reaches any more, best effort, every one tried (a file that is gone already is fine);

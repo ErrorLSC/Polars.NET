@@ -180,7 +180,7 @@ internal static class CherryPick
     {
         (List<ContentFile> added, List<ContentFile> removed) = await OwnDataFilesAsync(files, locations, m, picked, async, cancellationToken).ConfigureAwait(false);
         HashSet<string> removedPaths = new(removed.Select(static f => f.FilePath), StringComparer.Ordinal);
-        HashSet<string> replaced = pick.ReplacesPartitions ? [.. added.Select(Key)] : [];
+        HashSet<(int, string)> replaced = pick.ReplacesPartitions ? [.. added.Select(PartitionKeys.FileKey)] : [];
         long id = picked.SnapshotId;
         return new SnapshotChange
         {
@@ -203,8 +203,6 @@ internal static class CherryPick
                 if (replaced.Count > 0) await CheckReplacedAsync(files, locations, now, again, replaced, name, run, token).ConfigureAwait(false);
             },
         };
-
-        static string Key(ContentFile f) => $"{f.SpecId}\u0002{PartitionKeys.TupleKey(f.Partition)}";
     }
 
     /// <summary>
@@ -212,13 +210,13 @@ internal static class CherryPick
     /// (Java's <c>validateReplacedPartitions</c>): publishing it would drop their rows.
     /// </summary>
     private static async ValueTask CheckReplacedAsync(IWritableFileSystem files, TableLocations locations, TableMetadata m, Snapshot picked,
-        HashSet<string> replaced, string name, bool async, CancellationToken cancellationToken)
+        HashSet<(int, string)> replaced, string name, bool async, CancellationToken cancellationToken)
     {
         foreach (Snapshot s in Ancestors(m, m.CurrentSnapshot))
         {
             if (s.SnapshotId == picked.ParentSnapshotId) return;
             (List<ContentFile> added, _) = await OwnDataFilesAsync(files, locations, m, s, async, cancellationToken).ConfigureAwait(false);
-            if (added.FirstOrDefault(f => replaced.Contains($"{f.SpecId}\u0002{PartitionKeys.TupleKey(f.Partition)}")) is { } changed)
+            if (added.FirstOrDefault(f => replaced.Contains(PartitionKeys.FileKey(f))) is { } changed)
                 throw new IcebergException($"The snapshot {picked.SnapshotId} overwrites partitions of the table {name} that main's snapshot {s.SnapshotId} "
                                            + $"added files to since ({changed.FilePath}): publishing it would drop their rows. Write the overwrite again on "
                                            + "the table as it is now.");
