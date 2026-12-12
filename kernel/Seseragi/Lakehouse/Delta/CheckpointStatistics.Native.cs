@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Arrow.Builders;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Text;
@@ -216,8 +217,11 @@ internal sealed partial class CheckpointStatistics
                 case Shape.Repeats:
                     // A name given twice takes its last value (as a parse into a document, and Spark's from_json, read
                     // it); the reader keeps the first, so such text (rare) is rewritten without repeats, and read as is.
-                    if (Deduplicated(_utf8.Memory[..length]) is { } unique) AppendParsed(unique.WrittenSpan);
-                    else stats.AppendNull();
+                    using (NativeBufferWriter? unique = Deduplicated(_utf8.Span[..length]))
+                    {
+                        if (unique is not null) AppendParsed(unique.WrittenSpan);
+                        else stats.AppendNull();
+                    }
                     break;
                 default:
                     stats.AppendNull();
@@ -361,36 +365,38 @@ internal sealed partial class CheckpointStatistics
             stats.EndStruct();
         }
 
-        /// <summary>The JSON with every object's repeated names dropped but the last; null when it cannot be rewritten.</summary>
-        private static System.Buffers.ArrayBufferWriter<byte>? Deduplicated(ReadOnlyMemory<byte> json)
+        /// <summary>
+        /// The JSON with every object's repeated names dropped but the last (each kept where its name first came,
+        /// values copied as written); null when it cannot be rewritten (a name with an escaped lone surrogate).
+        /// </summary>
+        private static NativeBufferWriter? Deduplicated(ReadOnlySpan<byte> json)
         {
+            var output = new NativeBufferWriter(json.Length + 16);
             try
             {
-                using JsonDocument document = JsonDocument.Parse(json);
-                var output = new System.Buffers.ArrayBufferWriter<byte>(json.Length);
-                using (var writer = new Utf8JsonWriter(output, ActionWriter.JsonOptions))
-                    Write(document.RootElement, writer);
-                return output; // a rare row: managed is fine
+                using (var writer = new Utf8JsonWriter(output, ActionWriter.JsonOptions)) Write(writer, json, JsonFields.Root(json));
+                return output;
             }
-            catch (InvalidOperationException)
+            catch (JsonSyntaxException)
             {
-                return null; // a name with an escaped lone surrogate
+                output.Dispose();
+                return null;
             }
 
-            static void Write(JsonElement element, Utf8JsonWriter writer)
+            static void Write(Utf8JsonWriter writer, ReadOnlySpan<byte> json, JsonSlot value)
             {
-                if (element.ValueKind != JsonValueKind.Object)
+                if (value.Type != JsonTokenType.StartObject)
                 {
-                    element.WriteTo(writer);
+                    JsonFields.WriteRaw(writer, json, value);
                     return;
                 }
-                var last = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
-                foreach (JsonProperty property in element.EnumerateObject()) last[property.Name] = property.Value;
+                var last = new Dictionary<string, JsonSlot>(StringComparer.Ordinal);
+                foreach (var (name, member) in JsonFields.Members(json, value, "The statistics")) last[name] = member;
                 writer.WriteStartObject();
-                foreach (var (name, value) in last)
+                foreach (var (name, member) in last)
                 {
                     writer.WritePropertyName(name);
-                    Write(value, writer);
+                    Write(writer, json, member);
                 }
                 writer.WriteEndObject();
             }

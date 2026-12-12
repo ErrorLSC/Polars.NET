@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using System.Globalization;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 
@@ -27,25 +28,32 @@ public static class SchemaEvolution
         if (!field.Metadata.TryGetValue(TypeChangesKey, out string? json)) return [];
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Array) return null;
-            List<TypeChange> changes = [];
-            foreach (JsonElement change in doc.RootElement.EnumerateArray())
+            return JsonFields.ReadText<List<TypeChange>?>(json, static utf8 =>
             {
-                if (change.ValueKind != JsonValueKind.Object) return null;
-                changes.Add(new(Text(change, "fromType"), Text(change, "toType"),
-                    change.TryGetProperty("fieldPath", out JsonElement path) ? Text(change, "fieldPath") ?? "" : null));
-            }
-            return changes;
+                JsonSlot root = JsonFields.Root(utf8);
+                if (root.Type != JsonTokenType.StartArray) return null;
+                List<TypeChange> changes = [];
+                Span<JsonSlot> f = stackalloc JsonSlot[3];
+                foreach (JsonSlot change in JsonFields.Items(utf8, root, "The type changes"))
+                {
+                    if (change.Type != JsonTokenType.StartObject) return null;
+                    f.Clear();
+                    JsonFields.Collect(utf8, change, TypeChangeNames, f, "A type change");
+                    changes.Add(new(Text(utf8, f[0]), Text(utf8, f[1]), f[2].IsPresent ? Text(utf8, f[2]) ?? "" : null));
+                }
+                return changes;
+            });
         }
-        catch (JsonException)
+        catch (JsonSyntaxException)
         {
             return null;
         }
 
-        static string? Text(JsonElement change, string name) =>
-            change.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+        static string? Text(ReadOnlySpan<byte> utf8, JsonSlot value) =>
+            value.Type == JsonTokenType.String ? JsonFields.String(utf8, value, "A type") : null;
     }
+
+    private static readonly byte[][] TypeChangeNames = JsonFields.Names("fromType", "toType", "fieldPath");
     /// <summary>The table property allowing writers to widen column types.</summary>
     public const string EnableTypeWideningKey = "delta.enableTypeWidening";
     /// <summary>The table property holding the largest column id handed out under column mapping.</summary>

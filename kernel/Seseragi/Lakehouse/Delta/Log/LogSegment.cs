@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Engine;
 
@@ -91,19 +92,23 @@ internal sealed class LogSegment
     {
         using FileBytes? bytes = await fileSystem.ReadFileAsync(LogFile.LastCheckpointPath, async, cancellationToken).ConfigureAwait(false);
         if (bytes is null) return null;
-        try
+        return Version(bytes.Memory.Span);
+
+        static long? Version(ReadOnlySpan<byte> json)
         {
-            using JsonDocument doc = JsonDocument.Parse(bytes.Memory);
-            return doc.RootElement.ValueKind == JsonValueKind.Object
-                && doc.RootElement.TryGetProperty("version", out JsonElement v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out long version)
-                ? version
-                : null;
-        }
-        catch (JsonException)
-        {
-            return null; // a corrupt hint is ignored, as the protocol allows
+            try
+            {
+                Span<JsonSlot> f = stackalloc JsonSlot[1];
+                return JsonFields.TryObject(json, VersionName, f) && JsonFields.TryInt64(json, f[0], out long version) ? version : null;
+            }
+            catch (JsonSyntaxException)
+            {
+                return null; // a corrupt hint is ignored, as the protocol allows
+            }
         }
     }
+
+    private static readonly byte[][] VersionName = JsonFields.Names("version");
 
     private static LogSegment? TryBuild(List<LogFile> files, long? version, bool useCheckpoints, bool requireCheckpoint, out string? error)
     {

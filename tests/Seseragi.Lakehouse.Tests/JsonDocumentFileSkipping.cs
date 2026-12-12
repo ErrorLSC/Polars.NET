@@ -18,7 +18,7 @@ namespace Seseragi.Lakehouse.Tests;
 
 /// <summary>
 /// The oracle of <see cref="FileSkipping"/>: file skipping as it was before it read the statistics token by token (a
-/// <see cref="JsonDocument"/> per file, through <see cref="AddAction.ParsedStats"/>), kept as it was.
+/// <see cref="JsonDocument"/> per file, as <see cref="AddAction.ParsedStats"/> read them then), kept as it was.
 /// </summary>
 internal sealed class JsonDocumentFileSkipping
 {
@@ -158,7 +158,7 @@ internal sealed class JsonDocumentFileSkipping
             statistics = default;
             if ((uint)leaf >= (uint)leaves.Length) return false;
             Leaf column = leaves[leaf];
-            FileStats? stats = file.ParsedStats;
+            DocumentStats? stats = DocumentStats.Of(file);
             long? records = stats?.NumRecords is long n && n >= 0 ? n : null;
 
             if (column.IsPartition)
@@ -193,6 +193,62 @@ internal sealed class JsonDocumentFileSkipping
                     break;
             }
             statistics = new LeafStatistics(min, max, nulls, count, null); // NaN counts are not written
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// A file's statistics as a <see cref="JsonDocument"/> read them (what <see cref="FileStats"/> was before it read
+    /// them with Sazanami's JSON readers): parsed once per file, kept with it.
+    /// </summary>
+    private sealed class DocumentStats
+    {
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<AddAction, DocumentStats> Parsed = [];
+
+        private readonly JsonElement _root;
+
+        private DocumentStats(JsonElement root) => _root = root;
+
+        public static DocumentStats? Of(AddAction file)
+        {
+            DocumentStats stats = Parsed.GetValue(file, static f => new DocumentStats(Parse(f.Stats)));
+            return stats._root.ValueKind == JsonValueKind.Object ? stats : null;
+
+            static JsonElement Parse(string? json)
+            {
+                if (string.IsNullOrEmpty(json)) return default;
+                try
+                {
+                    using JsonDocument doc = JsonDocument.Parse(json);
+                    return doc.RootElement.Clone();
+                }
+                catch (JsonException)
+                {
+                    return default; // unreadable statistics are the same as none
+                }
+            }
+        }
+
+        public long? NumRecords =>
+            _root.TryGetProperty("numRecords", out JsonElement n) && n.ValueKind == JsonValueKind.Number && n.TryGetInt64(out long v) ? v : null;
+
+        public bool TryGetMin(ReadOnlySpan<string> path, out JsonElement value) => TryGet("minValues", path, out value);
+
+        public bool TryGetMax(ReadOnlySpan<string> path, out JsonElement value) => TryGet("maxValues", path, out value);
+
+        public long? NullCount(ReadOnlySpan<string> path) =>
+            TryGet("nullCount", path, out JsonElement v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out long n) ? n : null;
+
+        private bool TryGet(string section, ReadOnlySpan<string> path, out JsonElement value)
+        {
+            value = default;
+            if (!_root.TryGetProperty(section, out JsonElement current)) return false;
+            foreach (string segment in path)
+            {
+                if (current.ValueKind != JsonValueKind.Object || !current.TryGetProperty(segment, out current)) return false;
+            }
+            if (current.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined) return false;
+            value = current;
             return true;
         }
     }

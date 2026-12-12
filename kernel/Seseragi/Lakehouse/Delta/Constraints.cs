@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 
@@ -140,19 +141,22 @@ public static class Constraints
         }
     }
 
+    private static readonly byte[][] ExpressionName = JsonFields.Names("expression");
+
     private static string InvariantExpression(string field, string json)
     {
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind == JsonValueKind.Object
-                && doc.RootElement.TryGetProperty("expression", out JsonElement outer)
-                && outer.ValueKind == JsonValueKind.Object
-                && outer.TryGetProperty("expression", out JsonElement text)
-                && text.ValueKind == JsonValueKind.String)
-                return text.GetString()!;
+            if (JsonFields.ReadText(json, static utf8 =>
+                {
+                    Span<JsonSlot> f = stackalloc JsonSlot[1];
+                    if (!JsonFields.TryObject(utf8, ExpressionName, f)) return null;
+                    JsonSlot text = JsonFields.Member(utf8, f[0], "expression"u8);
+                    return text.Type == JsonTokenType.String ? JsonFields.String(utf8, text, "The expression") : null;
+                }) is { } expression)
+                return expression;
         }
-        catch (JsonException)
+        catch (JsonSyntaxException)
         {
         }
         throw new DeltaProtocolException($"The column invariant of '{field}' is not of the form {{\"expression\": {{\"expression\": \"...\"}}}}: {json}");

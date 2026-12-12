@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 
@@ -229,21 +230,28 @@ public sealed class StructType : DeltaType
     {
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(schemaJson);
-            if (ReadType(doc.RootElement) is StructType schema) return schema;
-            throw new DeltaException("The table schema is not a struct.");
+            return JsonFields.ReadText(schemaJson, static utf8 =>
+                ReadType(utf8, JsonFields.Root(utf8)) as StructType ?? throw new DeltaException("The table schema is not a struct."));
         }
-        catch (JsonException e)
+        catch (JsonSyntaxException e)
         {
             throw new DeltaException($"The table schema is not valid JSON: {e.Message}", e);
         }
+        catch (FormatException e)
+        {
+            throw new DeltaException($"The table schema is not valid: {e.Message}", e);
+        }
     }
 
-    private static DeltaType ReadType(JsonElement e)
+    // The members of a type object, and of a field.
+    private static readonly byte[][] TypeNames = JsonFields.Names("type", "fields", "elementType", "containsNull", "keyType", "valueType", "valueContainsNull");
+    private static readonly byte[][] FieldNames = JsonFields.Names("name", "type", "nullable", "metadata");
+
+    private static DeltaType ReadType(ReadOnlySpan<byte> json, JsonSlot e)
     {
-        if (e.ValueKind == JsonValueKind.String)
+        if (e.Type == JsonTokenType.String)
         {
-            string name = e.GetString()!;
+            string name = JsonFields.String(json, e, "A type name")!;
             if (name.StartsWith("decimal", StringComparison.Ordinal))
             {
                 return ReadDecimal(name);
@@ -251,25 +259,37 @@ public sealed class StructType : DeltaType
             return new PrimitiveType(name);
         }
 
-        if (e.ValueKind != JsonValueKind.Object || !e.TryGetProperty("type", out JsonElement kind) || kind.ValueKind != JsonValueKind.String)
-            throw new DeltaException($"Unexpected type in the table schema: {e.GetRawText()}");
+        Span<JsonSlot> t = stackalloc JsonSlot[7];
+        if (e.Type == JsonTokenType.StartObject) JsonFields.Collect(json, e, TypeNames, t, "A type");
+        if (t[0].Type != JsonTokenType.String)
+            throw new DeltaException($"Unexpected type in the table schema: {Raw(json, e)}");
 
-        return kind.GetString() switch
+        return JsonFields.String(json, t[0], "A type's kind") switch
         {
-            "struct" => new StructType([.. Prop(e, "fields").EnumerateArray().Select(ReadField)]),
-            "array" => new ArrayType(ReadType(Prop(e, "elementType")), Flag(e, "containsNull")),
-            "map" => new MapType(ReadType(Prop(e, "keyType")), ReadType(Prop(e, "valueType")), Flag(e, "valueContainsNull")),
-            _ => throw new DeltaException($"Unexpected type in the table schema: {e.GetRawText()}"),
+            "struct" => new StructType(ReadFields(json, Prop(json, e, t[1], "fields"))),
+            "array" => new ArrayType(ReadType(json, Prop(json, e, t[2], "elementType")), Flag(t[3])),
+            "map" => new MapType(ReadType(json, Prop(json, e, t[4], "keyType")), ReadType(json, Prop(json, e, t[5], "valueType")), Flag(t[6])),
+            _ => throw new DeltaException($"Unexpected type in the table schema: {Raw(json, e)}"),
         };
 
-        static StructField ReadField(JsonElement f)
+        static StructField[] ReadFields(ReadOnlySpan<byte> json, JsonSlot array)
         {
-            IReadOnlyDictionary<string, string> metadata = ReadMetadata(f, out IReadOnlySet<string> jsonKeys);
+            JsonSlot[] items = JsonFields.Items(json, array, "The fields of a struct");
+            var fields = new StructField[items.Length];
+            for (int i = 0; i < items.Length; i++) fields[i] = ReadField(json, items[i]);
+            return fields;
+        }
+
+        static StructField ReadField(ReadOnlySpan<byte> json, JsonSlot f)
+        {
+            Span<JsonSlot> m = stackalloc JsonSlot[4];
+            JsonFields.Collect(json, f, FieldNames, m, "A field of the table schema");
+            IReadOnlyDictionary<string, string> metadata = ReadMetadata(json, m[3], out IReadOnlySet<string> jsonKeys);
             return new StructField
             {
-                Name = Prop(f, "name").GetString()!,
-                Type = ReadType(Prop(f, "type")),
-                Nullable = !f.TryGetProperty("nullable", out JsonElement n) || n.ValueKind != JsonValueKind.False,
+                Name = JsonFields.String(json, Prop(json, f, m[0], "name"), "A field name")!,
+                Type = ReadType(json, Prop(json, f, m[1], "type")),
+                Nullable = Flag(m[2]),
                 Metadata = metadata,
                 JsonMetadataKeys = jsonKeys,
             };
@@ -291,35 +311,35 @@ public sealed class StructType : DeltaType
         throw new DeltaException($"Unexpected decimal type in the table schema: {name}");
     }
 
-    private static JsonElement Prop(JsonElement e, string name) =>
-        e.TryGetProperty(name, out JsonElement value)
-            ? value
-            : throw new DeltaException($"The table schema lacks '{name}' in {e.GetRawText()}");
+    private static string Raw(ReadOnlySpan<byte> json, JsonSlot e) => System.Text.Encoding.UTF8.GetString(JsonFields.Text(json, e));
 
-    private static bool Flag(JsonElement e, string name) =>
-        !e.TryGetProperty(name, out JsonElement value) || value.ValueKind != JsonValueKind.False;
+    private static JsonSlot Prop(ReadOnlySpan<byte> json, JsonSlot owner, JsonSlot value, string name) =>
+        value.IsPresent ? value : throw new DeltaException($"The table schema lacks '{name}' in {Raw(json, owner)}");
 
-    private static IReadOnlyDictionary<string, string> ReadMetadata(JsonElement field, out IReadOnlySet<string> jsonKeys)
+    // A flag not there, or anything but false, is true.
+    private static bool Flag(JsonSlot value) => value.Type != JsonTokenType.False;
+
+    private static IReadOnlyDictionary<string, string> ReadMetadata(ReadOnlySpan<byte> json, JsonSlot m, out IReadOnlySet<string> jsonKeys)
     {
         jsonKeys = FrozenSet<string>.Empty;
-        if (!field.TryGetProperty("metadata", out JsonElement m) || m.ValueKind != JsonValueKind.Object) return EmptyMap.Instance;
+        if (m.Type != JsonTokenType.StartObject) return EmptyMap.Instance;
 
         Dictionary<string, string>? map = null;
-        HashSet<string>? json = null;
-        foreach (JsonProperty p in m.EnumerateObject())
+        HashSet<string>? keys = null;
+        foreach (var (name, value) in JsonFields.Members(json, m, "The metadata of a field"))
         {
             map ??= new Dictionary<string, string>(StringComparer.Ordinal);
-            if (p.Value.ValueKind == JsonValueKind.String)
+            if (value.Type == JsonTokenType.String)
             {
-                map[p.Name] = p.Value.GetString()!;
+                map[name] = JsonFields.String(json, value, "A metadata value")!;
             }
             else
             {
-                map[p.Name] = p.Value.GetRawText();
-                (json ??= new HashSet<string>(StringComparer.Ordinal)).Add(p.Name);
+                map[name] = Raw(json, value);
+                (keys ??= new HashSet<string>(StringComparer.Ordinal)).Add(name);
             }
         }
-        if (json is not null) jsonKeys = json;
+        if (keys is not null) jsonKeys = keys;
         return map ?? EmptyMap.Instance;
     }
 }

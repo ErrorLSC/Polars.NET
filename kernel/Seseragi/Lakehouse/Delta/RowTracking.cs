@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta;
@@ -91,6 +92,8 @@ public static class RowTracking
         return domains.TryGetValue(Domain, out DomainMetadataAction? domain) ? HighWaterMark(domain) : null;
     }
 
+    private static readonly byte[][] MarkName = JsonFields.Names("rowIdHighWaterMark");
+
     /// <summary>The row id high water mark a <c>delta.rowTracking</c> domain action records; null when removed.</summary>
     /// <exception cref="DeltaProtocolException">The configuration is not the domain's JSON.</exception>
     public static long? HighWaterMark(DomainMetadataAction domain)
@@ -99,10 +102,16 @@ public static class RowTracking
         if (domain.Removed) return null;
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(domain.Configuration);
-            return doc.RootElement.TryGetProperty("rowIdHighWaterMark", out JsonElement mark) ? mark.GetInt64() : null;
+            return JsonFields.ReadText(domain.Configuration, static utf8 =>
+            {
+                Span<JsonSlot> f = stackalloc JsonSlot[1];
+                JsonFields.Object(utf8, MarkName, f, "The domain");
+                if (!f[0].IsPresent) return null;
+                if (f[0].Type == JsonTokenType.Null) throw new FormatException("The mark is null.");
+                return JsonFields.Int64(utf8, f[0], "rowIdHighWaterMark");
+            });
         }
-        catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException)
+        catch (Exception e) when (e is JsonSyntaxException or FormatException)
         {
             throw new DeltaProtocolException($"The {Domain} domain holds '{domain.Configuration}', which is not a row id high water mark.");
         }

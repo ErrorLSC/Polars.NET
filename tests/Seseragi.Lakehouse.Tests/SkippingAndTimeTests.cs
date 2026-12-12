@@ -221,7 +221,7 @@ public class FileFilterTests
         Assert.True(stats.TightBounds);
         Assert.Equal(3, stats.NullCount(["name"]));
         Assert.True(stats.TryGetMax(["nested", "x"], out var max));
-        Assert.Equal(8, max.GetInt32());
+        Assert.Equal("8", max);
         Assert.False(stats.TryGetMin(["flag"], out _));
         Assert.False(FileStats.Parse("""{"numRecords":1,"tightBounds":false}""")!.TightBounds);
     }

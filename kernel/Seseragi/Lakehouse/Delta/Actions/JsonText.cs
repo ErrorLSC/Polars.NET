@@ -1,4 +1,5 @@
 using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Json;
 using System.Text.Json;
 
 namespace Kaminari.Seseragi.Lakehouse.Delta.Actions;
@@ -57,29 +58,40 @@ public static class JsonText
     public static string Append(string? array, IEnumerable<KeyValuePair<string, string>> item)
     {
         ArgumentNullException.ThrowIfNull(item);
-        JsonDocument? existing = null;
-        try
+        KeyValuePair<string, string>[] added = [.. item];
+        if (!string.IsNullOrEmpty(array))
         {
-            if (!string.IsNullOrEmpty(array)) existing = JsonDocument.Parse(array);
-        }
-        catch (JsonException)
-        {
-            existing = null;
-        }
-        using (existing)
-        {
-            return Write(json =>
+            try
             {
-                json.WriteStartArray();
-                if (existing?.RootElement.ValueKind == JsonValueKind.Array)
+                return JsonFields.ReadText(array, added, static (utf8, added) => Write(utf8, (json, source) =>
                 {
-                    foreach (JsonElement element in existing.RootElement.EnumerateArray()) element.WriteTo(json);
-                }
-                json.WriteStartObject();
-                foreach (var (name, value) in item) json.WriteString(name, value);
-                json.WriteEndObject();
-                json.WriteEndArray();
-            });
+                    json.WriteStartArray();
+                    JsonSlot root = JsonFields.Root(source);
+                    if (root.Type == JsonTokenType.StartArray)
+                    {
+                        foreach (JsonSlot element in JsonFields.Items(source, root, "The array")) JsonFields.WriteRaw(json, source, element);
+                    }
+                    WriteItem(json, added);
+                    json.WriteEndArray();
+                }));
+            }
+            catch (JsonSyntaxException)
+            {
+                // not JSON: none
+            }
+        }
+        return Write(json =>
+        {
+            json.WriteStartArray();
+            WriteItem(json, added);
+            json.WriteEndArray();
+        });
+
+        static void WriteItem(Utf8JsonWriter json, KeyValuePair<string, string>[] item)
+        {
+            json.WriteStartObject();
+            foreach (var (name, value) in item) json.WriteString(name, value);
+            json.WriteEndObject();
         }
     }
 
@@ -93,6 +105,17 @@ public static class JsonText
             foreach (var (name, value) in properties) json.WriteNumber(name, value);
             json.WriteEndObject();
         });
+    }
+
+    /// <summary>Writes JSON taken from a source text (<see cref="Write(ReadOnlySpan{byte}, SourceBody)"/>).</summary>
+    internal delegate void SourceBody(Utf8JsonWriter json, ReadOnlySpan<byte> source);
+
+    /// <summary>The JSON a body writes from <paramref name="source"/>, with the log's writer options (in native memory).</summary>
+    internal static string Write(ReadOnlySpan<byte> source, SourceBody body)
+    {
+        using var buffer = new NativeBufferWriter(Math.Max(256, source.Length + 64));
+        using (var json = new Utf8JsonWriter(buffer, ActionWriter.JsonOptions)) body(json, source);
+        return System.Text.Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 
     /// <summary>The JSON a body writes, with the log's writer options (written in native memory: the string is the only managed copy).</summary>

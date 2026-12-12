@@ -1,6 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
-using Kaminari.Sazanami.Buffers;
+using Kaminari.Sazanami.Json;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Scan;
@@ -124,13 +124,23 @@ public static class IcebergCompat
         ArgumentNullException.ThrowIfNull(field);
         var ids = new Dictionary<string, int>(StringComparer.Ordinal);
         if (!field.Metadata.TryGetValue(NestedIdsKey, out string? json)) return ids;
-        using JsonDocument doc = JsonDocument.Parse(json);
-        if (doc.RootElement.ValueKind != JsonValueKind.Object) return ids;
-        foreach (JsonProperty p in doc.RootElement.EnumerateObject())
+        try
         {
-            if (p.Value.ValueKind == JsonValueKind.Number && p.Value.TryGetInt32(out int id)) ids[p.Name] = id;
+            return JsonFields.ReadText(json, ids, static (utf8, ids) =>
+            {
+                JsonSlot root = JsonFields.Root(utf8);
+                if (root.Type != JsonTokenType.StartObject) return ids;
+                foreach (var (name, value) in JsonFields.Members(utf8, root, "The nested ids"))
+                {
+                    if (JsonFields.TryInt32(utf8, value, out int id)) ids[name] = id;
+                }
+                return ids;
+            });
         }
-        return ids;
+        catch (JsonSyntaxException e)
+        {
+            throw new DeltaProtocolException($"The field '{field.Name}' records its nested ids ({NestedIdsKey}) as '{json}', which is not JSON: {e.Message}");
+        }
     }
 
     /// <summary>
@@ -377,28 +387,28 @@ public static class IcebergCompat
     {
         if (add.StatsText is { } text) return HasRecordCount(text.Span);
         if (add.Stats is not { } stats) return false;
-        // Statistics given as a string: transcoded into native scratch, not a byte array per file.
-        using var utf8 = new NativeByteBuffer(System.Text.Encoding.UTF8.GetMaxByteCount(stats.Length), pooled: true);
-        return HasRecordCount(utf8.Span[..System.Text.Encoding.UTF8.GetBytes(stats, utf8.Span)]);
+        return JsonFields.ReadText(stats, HasRecordCount); // statistics given as a string: on the stack or in native scratch
     }
+
+    private static readonly byte[][] RecordsName = JsonFields.Names("numRecords");
 
     /// <summary>Whether the statistics JSON has <c>numRecords</c> at its top level.</summary>
     private static bool HasRecordCount(ReadOnlySpan<byte> json)
     {
         try
         {
-            var reader = new Utf8JsonReader(json);
+            var reader = JsonTokenReader.Value(json);
             if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return false;
             while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
             {
-                bool records = reader.ValueTextEquals("numRecords"u8);
+                bool records = JsonFields.IndexOfName(in reader, RecordsName) == 0;
                 reader.Read();
                 if (records) return reader.TokenType == JsonTokenType.Number;
                 reader.Skip();
             }
             return false;
         }
-        catch (JsonException)
+        catch (JsonSyntaxException)
         {
             return false;
         }

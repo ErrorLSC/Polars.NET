@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Buffers;
 using Kaminari.Sazanami.Concurrency;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
@@ -495,11 +496,13 @@ public sealed class Transaction
             throw new DeltaCommitConflictException(version, "this transaction changes the protocol or metadata");
     }
 
-    private static bool IsBlindAppend(CommitInfoAction info)
+    private static readonly byte[][] BlindAppendName = JsonFields.Names("isBlindAppend");
+
+    private static bool IsBlindAppend(CommitInfoAction info) => JsonFields.ReadText(info.Json, static utf8 =>
     {
-        using JsonDocument doc = JsonDocument.Parse(info.Json);
-        return doc.RootElement.TryGetProperty("isBlindAppend", out JsonElement v) && v.ValueKind == JsonValueKind.True;
-    }
+        Span<JsonSlot> f = stackalloc JsonSlot[1];
+        return JsonFields.TryObject(utf8, BlindAppendName, f) && f[0].Type == JsonTokenType.True;
+    });
 
     private void Validate(MetadataAction metadata)
     {

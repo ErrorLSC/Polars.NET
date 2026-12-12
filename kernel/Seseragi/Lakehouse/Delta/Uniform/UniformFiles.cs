@@ -1,6 +1,8 @@
+using System.Buffers.Text;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using DeltaPrimitive = Kaminari.Seseragi.Lakehouse.Delta.Schema.PrimitiveType;
 using Kaminari.Sazanami.Network;
 using Kaminari.Sazanami.Text;
@@ -114,64 +116,148 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
     internal ((int Id, long Value)[] Nulls, (int Id, byte[] Value)[] Lower, (int Id, byte[] Value)[] Upper) Metrics(string? statsJson)
     {
         if (string.IsNullOrEmpty(statsJson)) return ([], [], []);
-        List<(int, long)> nulls = [];
-        List<(int, byte[])> lower = [], upper = [];
-        using JsonDocument doc = JsonDocument.Parse(statsJson);
-        JsonElement root = doc.RootElement;
-        if (root.TryGetProperty("nullCount", out JsonElement nc)) NullCounts(nc, _delta, nulls);
-        if (root.TryGetProperty("minValues", out JsonElement min)) Bounds(min, _delta, lower, upper: false, _zone);
-        if (root.TryGetProperty("maxValues", out JsonElement max)) Bounds(max, _delta, upper, upper: true, _zone);
-        return ([.. nulls], [.. lower], [.. upper]);
+        return JsonFields.ReadText(statsJson, this, static (utf8, self) => self.Metrics(utf8));
     }
 
-    private static void NullCounts(JsonElement stats, StructType type, List<(int, long)> into)
+    private static readonly byte[][] Sections = JsonFields.Names("nullCount", "minValues", "maxValues");
+
+    private StatsTree? _statsTree;
+
+    // The statistics read in one pass, field names matched against the schema's (by physical name, in its order). A
+    // name given twice takes its last value, as a JSON document's lookup does: each value read clears what an earlier
+    // one of the same field (and the fields inside it) gave.
+    private ((int Id, long Value)[] Nulls, (int Id, byte[] Value)[] Lower, (int Id, byte[] Value)[] Upper) Metrics(ReadOnlySpan<byte> json)
     {
-        if (stats.ValueKind != JsonValueKind.Object) return;
-        foreach (StructField field in type.Fields)
+        StatsTree tree = _statsTree ??= StatsTree.Of(_delta);
+        var nulls = new long?[tree.Ids.Length];
+        var lower = new byte[]?[tree.Ids.Length];
+        var upper = new byte[]?[tree.Ids.Length];
+        var reader = JsonTokenReader.Value(json);
+        if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
         {
-            if (!stats.TryGetProperty(field.PhysicalName, out JsonElement v)) continue;
-            if (field.Type is StructType nested && v.ValueKind == JsonValueKind.Object) NullCounts(v, nested, into);
-            else if (v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out long n) && field.FieldId is int id) into.Add((id, n));
+            while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+            {
+                int section = JsonFields.IndexOfName(in reader, Sections);
+                reader.Read();
+                switch (section)
+                {
+                    case 0:
+                        Array.Clear(nulls);
+                        NullCounts(ref reader, tree.Root, nulls);
+                        break;
+                    case 1:
+                        Array.Clear(lower);
+                        Bounds(ref reader, tree.Root, lower, upper: false, _zone);
+                        break;
+                    case 2:
+                        Array.Clear(upper);
+                        Bounds(ref reader, tree.Root, upper, upper: true, _zone);
+                        break;
+                    default:
+                        reader.Skip();
+                        break;
+                }
+            }
+        }
+        return (Counts(nulls, tree.Ids), Found(lower, tree.Ids), Found(upper, tree.Ids));
+
+        static (int, long)[] Counts(long?[] values, int?[] ids)
+        {
+            List<(int, long)> found = [];
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (values[i] is long value && ids[i] is int id) found.Add((id, value));
+            }
+            return [.. found];
+        }
+
+        static (int, byte[])[] Found(byte[]?[] values, int?[] ids)
+        {
+            List<(int, byte[])> found = [];
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (values[i] is { } value && ids[i] is int id) found.Add((id, value));
+            }
+            return [.. found];
         }
     }
 
-    private static void Bounds(JsonElement stats, StructType type, List<(int, byte[])> into, bool upper, TimeZoneInfo zone)
+    private static void NullCounts(ref JsonTokenReader reader, StatsNode node, long?[] into)
     {
-        if (stats.ValueKind != JsonValueKind.Object) return;
-        foreach (StructField field in type.Fields)
+        if (reader.TokenType != JsonTokenType.StartObject)
         {
-            if (!stats.TryGetProperty(field.PhysicalName, out JsonElement v) || v.ValueKind == JsonValueKind.Null) continue;
-            if (field.Type is StructType nested)
+            reader.Skip();
+            return;
+        }
+        int expected = 0;
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            int i = node.Field(in reader, ref expected);
+            reader.Read();
+            if (i < 0)
             {
-                Bounds(v, nested, into, upper, zone);
+                reader.Skip();
                 continue;
             }
-            if (field.FieldId is int id && Bound(v, field.Type, upper, zone) is { } bytes) into.Add((id, bytes));
+            int at = node.Index[i];
+            Array.Clear(into, at, node.End[i] - at);
+            if (node.Children[i] is { } nested && reader.TokenType == JsonTokenType.StartObject)
+            {
+                NullCounts(ref reader, nested, into);
+                continue;
+            }
+            if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt64(out long n)) into[at] = n;
+            reader.Skip();
         }
     }
 
-    /// <summary>A statistic as an Iceberg single value (binary, the spec's Appendix D); null when Iceberg takes none.</summary>
-    private static byte[]? Bound(JsonElement v, DeltaType type, bool upper, TimeZoneInfo zone)
+    private static void Bounds(ref JsonTokenReader reader, StatsNode node, byte[]?[] into, bool upper, TimeZoneInfo zone)
+    {
+        if (reader.TokenType != JsonTokenType.StartObject)
+        {
+            reader.Skip();
+            return;
+        }
+        int expected = 0;
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            int i = node.Field(in reader, ref expected);
+            reader.Read();
+            if (i < 0)
+            {
+                reader.Skip();
+                continue;
+            }
+            int at = node.Index[i];
+            Array.Clear(into, at, node.End[i] - at);
+            if (node.Children[i] is { } nested) Bounds(ref reader, nested, into, upper, zone);
+            else if (reader.TokenType != JsonTokenType.Null) into[at] = Bound(in reader, node.Fields[i].Type, upper, zone);
+            reader.Skip();
+        }
+    }
+
+    /// <summary>A statistic (the value the reader stands on) as an Iceberg single value (binary, the spec's Appendix D); null when Iceberg takes none.</summary>
+    private static byte[]? Bound(in JsonTokenReader v, DeltaType type, bool upper, TimeZoneInfo zone)
     {
         try
         {
+            bool isString = v.TokenType == JsonTokenType.String, isNumber = v.TokenType == JsonTokenType.Number;
             // The statistic as the partition value of its type would be, then encoded as one.
             object? value = type switch
             {
-                DecimalType d when v.ValueKind is JsonValueKind.Number or JsonValueKind.String =>
-                    Decimal(v.ValueKind == JsonValueKind.String ? v.GetString()! : v.GetRawText(), d),
+                DecimalType d when isNumber || isString => Decimal(isString ? v.GetString()! : Encoding.UTF8.GetString(v.ValueSpan), d),
                 DeltaPrimitive p => p.Name switch
                 {
-                    DeltaPrimitive.String when v.ValueKind == JsonValueKind.String => v.GetString()!,
-                    DeltaPrimitive.Integer or DeltaPrimitive.Short or DeltaPrimitive.Byte when v.TryGetInt32(out int i) => i,
-                    DeltaPrimitive.Long when v.TryGetInt64(out long l) => l,
-                    DeltaPrimitive.Float when v.ValueKind == JsonValueKind.Number && v.GetSingle() is var f && !float.IsNaN(f) => f,
-                    DeltaPrimitive.Double when v.ValueKind == JsonValueKind.Number && v.GetDouble() is var x && !double.IsNaN(x) => x,
+                    DeltaPrimitive.String when isString => v.GetString()!,
+                    DeltaPrimitive.Integer or DeltaPrimitive.Short or DeltaPrimitive.Byte when isNumber && v.TryGetInt64(out long i) && i is >= int.MinValue and <= int.MaxValue => (int)i,
+                    DeltaPrimitive.Long when isNumber && v.TryGetInt64(out long l) => l,
+                    DeltaPrimitive.Float when isNumber && Utf8Parser.TryParse(v.ValueSpan, out float f, out int used) && used == v.ValueSpan.Length && !float.IsNaN(f) => f,
+                    DeltaPrimitive.Double when isNumber && v.TryGetDouble(out double x) && !double.IsNaN(x) => x,
                     // As Delta's converter reads statistics: Spark's JSON reader (a wall time with a zone is none).
-                    DeltaPrimitive.Date when v.ValueKind == JsonValueKind.String && SparkDates.TryParseDate(v.GetString(), out int days) => days,
-                    DeltaPrimitive.Timestamp when v.ValueKind == JsonValueKind.String && SparkDates.TryParseTimestamp(v.GetString(), zone, historicOffsets: false, out long micros) =>
+                    DeltaPrimitive.Date when isString && SparkDates.TryParseDate(v.GetString(), out int days) => days,
+                    DeltaPrimitive.Timestamp when isString && SparkDates.TryParseTimestamp(v.GetString(), zone, historicOffsets: false, out long micros) =>
                         micros + (upper ? 999 : 0),
-                    DeltaPrimitive.TimestampNtz when v.ValueKind == JsonValueKind.String && SparkDates.TryParseTimestampNtz(v.GetString(), allowZone: false, out long wall) =>
+                    DeltaPrimitive.TimestampNtz when isString && SparkDates.TryParseTimestampNtz(v.GetString(), allowZone: false, out long wall) =>
                         wall + (upper ? 999 : 0),
                     _ => null,
                 },
@@ -179,9 +265,49 @@ internal sealed class UniformFiles(string location, MetadataAction metadata, Par
             };
             return value is null ? null : PartitionSummaries.SingleValue(value);
         }
-        catch (Exception e) when (e is FormatException or OverflowException or InvalidOperationException)
+        catch (Exception e) when (e is FormatException or OverflowException or InvalidOperationException or JsonSyntaxException)
         {
-            return null; // a statistic that cannot be read is no bound
+            return null; // a statistic that cannot be read (or text with a lone surrogate) is no bound
+        }
+    }
+
+    /// <summary>The schema's fields as the statistics name them: every field (nested ones after their struct) at an index, with its id.</summary>
+    private sealed record StatsTree(StatsNode Root, int?[] Ids)
+    {
+        public static StatsTree Of(StructType schema)
+        {
+            List<int?> ids = [];
+            StatsNode root = Node(schema, ids);
+            return new StatsTree(root, [.. ids]);
+
+            static StatsNode Node(StructType type, List<int?> ids)
+            {
+                int n = type.Fields.Count;
+                var (names, fields, index, end, children) = (new byte[n][], new StructField[n], new int[n], new int[n], new StatsNode?[n]);
+                for (int i = 0; i < n; i++)
+                {
+                    StructField field = type.Fields[i];
+                    (names[i], fields[i], index[i]) = (Encoding.UTF8.GetBytes(field.PhysicalName), field, ids.Count);
+                    ids.Add(field.FieldId);
+                    if (field.Type is StructType nested) children[i] = Node(nested, ids);
+                    end[i] = ids.Count;
+                }
+                return new StatsNode(names, fields, index, end, children);
+            }
+        }
+    }
+
+    /// <summary>The fields of a struct: their names, the index of each and the end of the fields inside it, and the structs inside.</summary>
+    private sealed record StatsNode(byte[][] Names, StructField[] Fields, int[] Index, int[] End, StatsNode?[] Children)
+    {
+        /// <summary>The field the property name the reader stands on names (the one after the last found first, as statistics follow the schema), or -1.</summary>
+        public int Field(in JsonTokenReader reader, ref int expected)
+        {
+            int i = expected < Names.Length && !reader.ValueIsEscaped && reader.ValueSpan.SequenceEqual(Names[expected])
+                ? expected
+                : JsonFields.IndexOfName(in reader, Names);
+            if (i >= 0) expected = i + 1;
+            return i;
         }
     }
 

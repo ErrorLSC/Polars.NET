@@ -174,7 +174,7 @@ public class CheckpointTests
             stats);
         FileStats parsed = FileStats.Parse(stats)!;
         Assert.True(parsed.TryGetMin(["s"], out var s));
-        Assert.Equal("a\"b", s.GetString());
+        Assert.Equal("\"a\\\"b\"", s); // the value's JSON text as written
         Assert.False(parsed.TightBounds);
     }
 

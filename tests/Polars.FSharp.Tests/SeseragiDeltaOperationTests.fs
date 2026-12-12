@@ -616,7 +616,7 @@ let ``Optimize Z-orders rows so files cluster on every column`` () =
             let ok1, lo = f.ParsedStats.TryGetMin(ReadOnlySpan<string>([| column |]))
             let ok2, hi = f.ParsedStats.TryGetMax(ReadOnlySpan<string>([| column |]))
             Assert.True(ok1 && ok2)
-            hi.GetInt32() - lo.GetInt32()
+            int hi - int lo
         let files = Snapshot.Load(LocalFileSystem path).Files
         // Each output file is a block of the grid, narrow in both x and y.
         Assert.All(files, fun f ->

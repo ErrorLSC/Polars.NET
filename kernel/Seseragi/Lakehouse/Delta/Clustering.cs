@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Schema;
 
@@ -31,6 +32,8 @@ public static class Clustering
     /// <summary>The most clustering columns (Spark's <c>numClusteringColumnsLimit</c>).</summary>
     public const int MaxColumns = 4;
 
+    private static readonly byte[][] ColumnsName = JsonFields.Names("clusteringColumns");
+
     /// <summary>
     /// The clustering columns as paths of physical names; null when the table is not clustered (no domain), empty
     /// after <c>CLUSTER BY NONE</c>.
@@ -42,13 +45,24 @@ public static class Clustering
         if (!domains.TryGetValue(Domain, out DomainMetadataAction? domain) || domain.Removed) return null;
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(domain.Configuration);
-            List<string[]> columns = [];
-            foreach (JsonElement path in doc.RootElement.GetProperty("clusteringColumns").EnumerateArray())
-                columns.Add([.. path.EnumerateArray().Select(p => p.GetString() ?? throw new FormatException())]);
-            return columns;
+            return JsonFields.ReadText(domain.Configuration, static utf8 =>
+            {
+                Span<JsonSlot> f = stackalloc JsonSlot[1];
+                JsonFields.Object(utf8, ColumnsName, f, "The domain");
+                if (!f[0].IsPresent) throw new FormatException("No clusteringColumns.");
+                List<string[]> columns = [];
+                foreach (JsonSlot path in JsonFields.Items(utf8, f[0], "clusteringColumns"))
+                {
+                    JsonSlot[] names = JsonFields.Items(utf8, path, "A column path");
+                    string[] column = new string[names.Length];
+                    for (int i = 0; i < names.Length; i++)
+                        column[i] = JsonFields.String(utf8, names[i], "A column name") ?? throw new FormatException("A column name is null.");
+                    columns.Add(column);
+                }
+                return columns;
+            });
         }
-        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
+        catch (Exception e) when (e is JsonSyntaxException or FormatException)
         {
             throw new DeltaProtocolException($"The {Domain} domain holds '{domain.Configuration}', which names no clustering columns.");
         }

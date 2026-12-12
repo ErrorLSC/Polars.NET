@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Seseragi.Lakehouse.Delta.Actions;
 using Kaminari.Seseragi.Lakehouse.Delta.Log;
 using Kaminari.Seseragi.Lakehouse.Engine;
@@ -183,20 +184,23 @@ public static class Vacuum
     {
         using FileBytes? bytes = await fileSystem.ReadFileAsync(LastVacuumInfoPath, async, cancellationToken).ConfigureAwait(false);
         if (bytes is null) return null;
-        try
+        return Version(bytes.Memory.Span);
+
+        static long? Version(ReadOnlySpan<byte> json)
         {
-            using JsonDocument doc = JsonDocument.Parse(bytes.Memory);
-            return doc.RootElement.ValueKind == JsonValueKind.Object
-                   && doc.RootElement.TryGetProperty("latestCommitVersionOutsideOfRetentionWindow", out JsonElement v)
-                   && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out long version)
-                ? version
-                : null;
-        }
-        catch (JsonException)
-        {
-            return null; // as Spark: a corrupt record is none
+            try
+            {
+                Span<JsonSlot> f = stackalloc JsonSlot[1];
+                return JsonFields.TryObject(json, LastVacuumNames, f) && JsonFields.TryInt64(json, f[0], out long version) ? version : null;
+            }
+            catch (JsonSyntaxException)
+            {
+                return null; // as Spark: a corrupt record is none
+            }
         }
     }
+
+    private static readonly byte[][] LastVacuumNames = JsonFields.Names("latestCommitVersionOutsideOfRetentionWindow");
 
     /// <summary>Records how far this vacuum read the log, as Spark does after every vacuum (a full vacuum: nothing).</summary>
     private static ValueTask RecordAsync(IWritableFileSystem fileSystem, long? lastOutsideRetention, bool async, CancellationToken cancellationToken) =>
