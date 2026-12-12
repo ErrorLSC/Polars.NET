@@ -85,7 +85,8 @@ internal sealed class Partitions
         for (int k = 0; k < keys.Length; k++)
         {
             string key = keys[k];
-            string?[] values = [.. parts.Select(p => p.Last(x => x.Key == key).Value)];
+            // The null marker is null only in a path: a value given with the files is the string it reads.
+            string?[] values = [.. parts.Select(p => p.Last(x => x.Key == key).Value is var v && v == HivePaths.NullValue ? null : v)];
             string name = ignoreCase && files.GetFieldIndex(key) < 0
                 && files.FieldsList.Where(f => string.Equals(f.Name, key, StringComparison.OrdinalIgnoreCase)).ToArray() is [var only] ? only.Name : key;
             IArrowType type;
@@ -110,7 +111,8 @@ internal sealed class Partitions
     /// <summary>
     /// The partitions given with the files (<see cref="DatasetFile.PartitionValues"/>), typed by
     /// <paramref name="schema"/>: every file gives every key (null allowed); a value is of the type's CLR kind, or a
-    /// string read as a Hive value is (as a log of the files records them).
+    /// string read as a Hive value is (as a log of the files records them; <c>__HIVE_DEFAULT_PARTITION__</c> is no null
+    /// marker here, but the string it reads, as Spark reads a Delta log's).
     /// </summary>
     /// <exception cref="ArgumentException">A file lacks a key or gives one the schema lacks, or a value does not fit its type.</exception>
     public static Partitions FromValues(IReadOnlyList<DatasetFile> files, Apache.Arrow.Schema schema)
@@ -165,13 +167,13 @@ internal sealed class Partitions
 
     private static bool Temporal(IArrowType type) => type is Date32Type or Date64Type or TimestampType or Time32Type or Time64Type or DurationType;
 
-    /// <summary>The type the values hold, as a CSV column's is inferred (empty values and the null marker aside).</summary>
+    /// <summary>The type the values hold, as a CSV column's is inferred (empty values and nulls aside).</summary>
     private static IArrowType Inferred(string?[] values, bool parseDates)
     {
         HashSet<TextKind> kinds = [];
         foreach (string? value in values)
         {
-            if (string.IsNullOrEmpty(value) || value == HivePaths.NullValue) continue;
+            if (string.IsNullOrEmpty(value)) continue;
             kinds.Add(TextValues.Infer(value, parseDates));
         }
         return TextValues.Finish(kinds) switch
@@ -211,7 +213,7 @@ internal sealed class Partitions
         for (int i = 0; i < values.Count; i++)
         {
             object? value = values[i];
-            if (value is HivePaths.NullValue || value is null || value is "" && type is not (StringType or StringViewType))
+            if (value is null || value is "" && type is not (StringType or StringViewType))
             {
                 nulls++;
                 strings.Add(null);

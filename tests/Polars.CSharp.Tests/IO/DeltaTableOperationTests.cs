@@ -689,6 +689,30 @@ public class DeltaTableOperationTests
         Assert.Equal(rows, Rows<Typed>(path));
 
         // The same table with a variant column (no file holds it) and the variantType feature.
+        AddVariantColumn(path);
+        using DataFrame read = DataFrame.ReadDelta(path);
+        using DataFrame typed = read.Drop("V").Sort("Id");
+        Assert.Equal(rows, typed.AsEnumerable<Typed>());
+    });
+
+    [Fact]
+    public void A_table_with_variant_columns_reads_the_Hive_null_marker_as_a_string() => InDirectory("variantmarker", path =>
+    {
+        // A log's partition value "__HIVE_DEFAULT_PARTITION__" is that string (as Spark reads it); null is a JSON null.
+        Labeled[] rows = [new(1, "__HIVE_DEFAULT_PARTITION__"), new(2, null), new(3, "x")];
+        using (DataFrame df = DataFrame.From(rows)) df.WriteDelta(path, partitionBy: Selectors.ByName("S"), mkdir: true);
+        Assert.Equal(rows, Rows<Labeled>(path));
+        AddVariantColumn(path);
+        using DataFrame read = DataFrame.ReadDelta(path);
+        using DataFrame typed = read.Drop("V").Sort("Id");
+        Assert.Equal(rows, typed.AsEnumerable<Labeled>());
+    });
+
+    private sealed record Labeled(int Id, string? S);
+
+    // Adds a variant column V (no file holds it) and the variantType feature to version 0's log: the managed scan reads the table.
+    private static void AddVariantColumn(string path)
+    {
         string log = Path.Combine(path, "_delta_log", $"{0:D20}.json");
         IEnumerable<string> lines = File.ReadAllLines(log).Select(line =>
         {
@@ -712,10 +736,7 @@ public class DeltaTableOperationTests
             return action.ToJsonString();
         });
         File.WriteAllLines(log, [.. lines]);
-        using DataFrame read = DataFrame.ReadDelta(path);
-        using DataFrame typed = read.Drop("V").Sort("Id");
-        Assert.Equal(rows, typed.AsEnumerable<Typed>());
-    });
+    }
 
     [Fact]
     public void Convert_lists_as_Spark_lists_and_indexes_the_first_32_columns() => InDirectory("convertspark", root =>

@@ -453,6 +453,10 @@ public sealed class ParquetHiveTests : IDisposable
         ], new ParquetDatasetOptions { PartitionSchema = schema });
         Assert.Equal(["0|2024-01-15|3|x", "1|2024-01-15|3|x", "2|2024-02-01|4|null"], Read(dataset));
         Assert.Equal(["2|2024-02-01|4|null"], Read(dataset, new ParquetReadOptions { Filter = Binary(BinaryOp.Gt, "n", LiteralValue.NewInt32(3)) }));
+        // The null marker of Hive paths is no marker in a value given: it is the string (as Spark reads a Delta log's).
+        using var marker = ParquetDataset.Open([new ParquetDatasetFile(b, PartitionValues: new Dictionary<string, object?> { ["d"] = null, ["n"] = null, ["s"] = HivePaths.NullValue })],
+            new ParquetDatasetOptions { PartitionSchema = schema });
+        Assert.Equal(["2|null|null|__HIVE_DEFAULT_PARTITION__"], Read(marker));
         Assert.Throws<ArgumentException>(() => ParquetDataset.Open([new ParquetDatasetFile(a, PartitionValues: new Dictionary<string, object?> { ["d"] = null })]));
         Assert.Throws<ArgumentException>(() => ParquetDataset.Open([new ParquetDatasetFile(a, PartitionValues: new Dictionary<string, object?> { ["d"] = null })],
             new ParquetDatasetOptions { PartitionSchema = schema }));
