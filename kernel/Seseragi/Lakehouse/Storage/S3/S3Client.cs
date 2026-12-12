@@ -1,8 +1,8 @@
 using System.Buffers;
 using System.Globalization;
 using System.Net;
-using System.Xml;
 using Kaminari.Sazanami.Network;
+using Kaminari.Sazanami.Text.Xml;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
 namespace Kaminari.Seseragi.Lakehouse.Storage.S3;
@@ -148,24 +148,7 @@ internal sealed class S3Client : ObjectStoreClient
 
     private StorageException Failure(StoreResponse response, string what)
     {
-        string? code = null, message = null;
-        if (response.Body.Length > 0)
-        {
-            try
-            {
-                using var reader = XmlReader.Create(response.OpenBody(), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
-                while (!reader.EOF)
-                {
-                    if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Code") code = reader.ReadElementContentAsString();
-                    else if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Message") message = reader.ReadElementContentAsString();
-                    else reader.Read();
-                }
-            }
-            catch (XmlException)
-            {
-                // Not an S3 error document; the status says enough.
-            }
-        }
+        var (code, message) = StoreXml.Error(response.Body);
         string detail = code is null ? "" : $": {code}" + (message is null ? "" : $" ({message})");
         return new StorageException($"Failed to {what} in {_origin}{_basePath}: HTTP {(int)response.Status}{detail}"
                                     + CredentialHint(response.Status, CredentialOrigin, CredentialSettings), response.Status, code);
@@ -255,39 +238,6 @@ internal sealed class S3Client : ObjectStoreClient
         if (!response.IsSuccess) throw Failure(response, $"write '{key}'");
     }
 
-    /// <summary>Whether an answer's body is an S3 error document.</summary>
-    private static bool IsErrorDocument(StoreResponse answer)
-    {
-        if (answer.Body.IsEmpty) return false;
-        try
-        {
-            using var reader = XmlReader.Create(answer.OpenBody(), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
-            return reader.MoveToContent() == XmlNodeType.Element && reader.LocalName == "Error";
-        }
-        catch (XmlException)
-        {
-            return false;
-        }
-    }
-
-    /// <summary>The text of the first element named <paramref name="name"/> in an XML answer, or null.</summary>
-    internal static string? ElementText(Stream xml, string name)
-    {
-        try
-        {
-            using var reader = XmlReader.Create(xml, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
-            while (reader.Read())
-            {
-                if (reader.NodeType == XmlNodeType.Element && reader.LocalName == name) return reader.ReadElementContentAsString();
-            }
-        }
-        catch (XmlException)
-        {
-            // Not XML: no such element.
-        }
-        return null;
-    }
-
     /// <inheritdoc/>
     public override async ValueTask<ObjectUpload> StartUploadAsync(string key, bool create, bool async, CancellationToken cancellationToken)
     {
@@ -295,7 +245,7 @@ internal sealed class S3Client : ObjectStoreClient
         using StoreResponse response = await SendAsync(HttpMethod.Post, ObjectPath(key), [new("uploads", "")], With(_headers.Put),
             ReadOnlyMemory<byte>.Empty, async, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccess) throw Failure(response, $"start an upload of '{key}'");
-        string uploadId = ElementText(response.OpenBody(), "UploadId")
+        string uploadId = StoreXml.FirstText(response.Body, "UploadId")
             ?? throw new StorageException($"Failed to start an upload of '{key}': the answer names no upload.", response.Status);
         return new S3Upload(this, key, create, uploadId);
     }
@@ -346,7 +296,7 @@ internal sealed class S3Client : ObjectStoreClient
             // upload again). Conditional completions racing each other get one 200 and 412s (AWS, 2026-12-12).
             using StoreResponse response = await client.SendAsync(HttpMethod.Post, Path, Query(), headers,
                 System.Text.Encoding.UTF8.GetBytes(body.ToString()), async, cancellationToken,
-                retryAnswer: static answer => answer.Status == HttpStatusCode.OK && IsErrorDocument(answer)).ConfigureAwait(false);
+                retryAnswer: static answer => answer.Status == HttpStatusCode.OK && StoreXml.IsError(answer.Body)).ConfigureAwait(false);
             if (response.IsSuccess) return true;
 
             // After a retry (of a lost answer or a 5xx), the first attempt may have landed with its answer lost: the
@@ -415,41 +365,25 @@ internal sealed class S3Client : ObjectStoreClient
         using StoreResponse response = await SendAsync(HttpMethod.Get, _basePath.Length == 0 ? "/" : _basePath, query, null, null, async, cancellationToken)
             .ConfigureAwait(false);
         if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");
-        return Parsed(() => ParseListing(response.OpenBody(), prefix), $"listing '{prefix}' in {_origin}{_basePath}");
+        return Parsed(() => ParseListing(response.Body, prefix), $"listing '{prefix}' in {_origin}{_basePath}");
     }
 
     /// <summary>The objects of a ListObjectsV2 page (of the keys under <paramref name="prefix"/>) and the token of the next page, if any.</summary>
     /// <exception cref="StorageException">The page is truncated but names no next page: the store does not serve ListObjectsV2.</exception>
-    internal static (List<ObjectInfo> Objects, string? NextToken) ParseListing(Stream xml, string prefix)
+    internal static (List<ObjectInfo> Objects, string? NextToken) ParseListing(ReadOnlySpan<byte> xml, string prefix)
     {
         List<ObjectInfo> objects = [];
         bool truncated = false;
         string? next = null;
-        using var reader = XmlReader.Create(xml, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, IgnoreWhitespace = true });
-        reader.MoveToContent();
-        reader.Read();
-        while (!reader.EOF)
+        var x = StoreXml.Root(xml, "ListBucketResult"u8);
+        if (!x.IsEmptyElement)
         {
-            if (reader.NodeType != XmlNodeType.Element || reader.Depth != 1)
+            while (StoreXml.NextChild(ref x))
             {
-                reader.Read();
-                continue;
-            }
-            switch (reader.LocalName)
-            {
-                case "Contents":
-                    using (XmlReader item = reader.ReadSubtree()) objects.Add(ReadContents(item));
-                    reader.Read(); // past </Contents>
-                    break;
-                case "IsTruncated":
-                    truncated = reader.ReadElementContentAsString() == "true";
-                    break;
-                case "NextContinuationToken":
-                    next = reader.ReadElementContentAsString();
-                    break;
-                default:
-                    reader.Skip();
-                    break;
+                if (x.Is("Contents"u8)) objects.Add(ReadContents(ref x));
+                else if (x.Is("IsTruncated"u8)) truncated = StoreXml.Text(ref x) == "true";
+                else if (x.Is("NextContinuationToken"u8)) next = StoreXml.Text(ref x);
+                else x.SkipElement();
             }
         }
         // A store that ignores list-type=2 answers a V1 page: truncated, with a NextMarker instead. Listing on would leave
@@ -460,36 +394,21 @@ internal sealed class S3Client : ObjectStoreClient
         return (objects, truncated ? next : null);
     }
 
-    private static ObjectInfo ReadContents(XmlReader item)
+    private static ObjectInfo ReadContents(ref XmlSpanScanner<XmlFormatRefusal> x)
     {
-        string key = "";
+        string? key = null;
         long size = 0;
         DateTimeOffset modified = DateTimeOffset.UnixEpoch;
-        item.Read(); // <Contents>
-        item.Read();
-        while (!item.EOF)
+        if (!x.IsEmptyElement)
         {
-            if (item.NodeType != XmlNodeType.Element)
+            while (StoreXml.NextChild(ref x))
             {
-                item.Read();
-                continue;
-            }
-            switch (item.LocalName)
-            {
-                case "Key":
-                    key = item.ReadElementContentAsString();
-                    break;
-                case "Size":
-                    size = long.Parse(item.ReadElementContentAsString(), CultureInfo.InvariantCulture);
-                    break;
-                case "LastModified":
-                    modified = DateTimeOffset.Parse(item.ReadElementContentAsString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
-                    break;
-                default:
-                    item.Skip();
-                    break;
+                if (x.Is("Key"u8)) key = StoreXml.Text(ref x);
+                else if (x.Is("Size"u8)) size = StoreXml.Long(ref x);
+                else if (x.Is("LastModified"u8)) modified = StoreXml.Time(ref x);
+                else x.SkipElement();
             }
         }
-        return new ObjectInfo(key, size, modified);
+        return new ObjectInfo(key ?? throw new FormatException("a <Contents> holds no <Key>."), size, modified);
     }
 }

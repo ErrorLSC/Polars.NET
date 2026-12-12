@@ -2,7 +2,6 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
-using System.Xml;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
@@ -133,7 +132,7 @@ internal static class AwsCredentialSources
             using StoreResponse response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Post, url), retry, alsoRetry: null,
                 metadata: false, http, async, ct).ConfigureAwait(false);
             if (!response.IsSuccess) throw Failure(response, "assume the role with the web identity token");
-            return FromStsXml(response.OpenBody());
+            return FromStsXml(response.Body);
         }, clock: clock) { Origin = $"web identity {roleArn} at {endpoint}" };
 
     private static string ReadTokenFile(string path, string what)
@@ -151,24 +150,9 @@ internal static class AwsCredentialSources
     /// <summary>A refused credential request: its status and what the service said (STS: the error's Code and Message; the metadata services: their text).</summary>
     private static StorageException Failure(StoreResponse response, string what)
     {
-        string? said = null;
-        try
-        {
-            string? code = null, message = null;
-            using var reader = XmlReader.Create(response.OpenBody(), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
-            while (!reader.EOF)
-            {
-                if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Code") code = reader.ReadElementContentAsString();
-                else if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Message") message = reader.ReadElementContentAsString();
-                else reader.Read();
-            }
-            if (code is not null) said = message is null ? code : $"{code} ({message})";
-        }
-        catch (XmlException)
-        {
-            // Not XML: the metadata services answer text.
-        }
-        said ??= ObjectStoreClient.BodyText(response.Body);
+        // STS answers an error document; the metadata services answer text.
+        var (code, message) = StoreXml.Error(response.Body);
+        string? said = code is null ? ObjectStoreClient.BodyText(response.Body) : message is null ? code : $"{code} ({message})";
         return new StorageException($"Failed to {what}: HTTP {(int)response.Status}" + (said is null ? "." : $": {said}"), response.Status);
     }
 
@@ -192,33 +176,18 @@ internal static class AwsCredentialSources
     }
 
     /// <summary>The credentials of an <c>AssumeRoleWithWebIdentity</c> answer.</summary>
-    internal static Temporary<AwsCredential> FromStsXml(Stream xml)
+    internal static Temporary<AwsCredential> FromStsXml(ReadOnlySpan<byte> xml)
     {
-        string? keyId = null, secret = null, token = null, expiration = null;
+        Span<string?> found = [null, null, null, null];
         try
         {
-            using var reader = XmlReader.Create(xml, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
-            while (!reader.EOF)
-            {
-                if (reader.NodeType != XmlNodeType.Element)
-                {
-                    reader.Read();
-                    continue;
-                }
-                switch (reader.LocalName)
-                {
-                    case "AccessKeyId": keyId = reader.ReadElementContentAsString(); break;
-                    case "SecretAccessKey": secret = reader.ReadElementContentAsString(); break;
-                    case "SessionToken": token = reader.ReadElementContentAsString(); break;
-                    case "Expiration": expiration = reader.ReadElementContentAsString(); break;
-                    default: reader.Read(); break;
-                }
-            }
+            StoreXml.FirstTexts(xml, ["AccessKeyId", "SecretAccessKey", "SessionToken", "Expiration"], found);
         }
-        catch (XmlException e)
+        catch (FormatException e)
         {
-            throw new StorageException("The STS answer is not XML.", inner: e);
+            throw new StorageException($"The STS answer is not XML: {e.Message}", inner: e);
         }
+        string? keyId = found[0], secret = found[1], token = found[2], expiration = found[3];
         if (keyId is null || secret is null || token is null || expiration is null)
             throw new StorageException("The STS answer holds no credentials.");
         if (!DateTimeOffset.TryParse(expiration, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out DateTimeOffset expires))

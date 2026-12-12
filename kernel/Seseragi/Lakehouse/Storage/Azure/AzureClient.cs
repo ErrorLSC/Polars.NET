@@ -1,8 +1,8 @@
 using System.Buffers;
 using System.Globalization;
 using System.Net;
-using System.Xml;
 using Kaminari.Sazanami.Network;
+using Kaminari.Sazanami.Text.Xml;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
 namespace Kaminari.Seseragi.Lakehouse.Storage.Azure;
@@ -131,28 +131,8 @@ internal sealed class AzureClient : ObjectStoreClient
 
     private StorageException Failure(StoreResponse response, string what)
     {
-        string? code = ErrorCode(response), message = null;
-        if (response.Body.Length > 0)
-        {
-            try
-            {
-                using var reader = XmlReader.Create(response.OpenBody(), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
-                while (!reader.EOF)
-                {
-                    if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Code")
-                    {
-                        string inBody = reader.ReadElementContentAsString(); // always read: it advances the reader
-                        code ??= inBody;
-                    }
-                    else if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Message") message = reader.ReadElementContentAsString();
-                    else reader.Read();
-                }
-            }
-            catch (XmlException)
-            {
-                // Not an error document; the status says enough.
-            }
-        }
+        var (inBody, message) = StoreXml.Error(response.Body);
+        string? code = ErrorCode(response) ?? inBody;
         string detail = code is null ? "" : $": {code}" + (message is null ? "" : $" ({message.Split('\n')[0].Trim()})");
         return new StorageException($"Failed to {what} in {_origin}{_containerPath}: HTTP {(int)response.Status}{detail}"
                                     + CredentialHint(response.Status, CredentialOrigin, CredentialSettings), response.Status, code);
@@ -321,17 +301,7 @@ internal sealed class AzureClient : ObjectStoreClient
                 null, null, async, cancellationToken).ConfigureAwait(false);
             if (response.Status == HttpStatusCode.NotFound) return null;
             if (!response.IsSuccess) throw client.Failure(response, $"read the blocks of '{Key}'");
-            return Parsed(() =>
-            {
-                List<string> ids = [];
-                using var reader = XmlReader.Create(response.OpenBody(), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
-                while (!reader.EOF)
-                {
-                    if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Name") ids.Add(reader.ReadElementContentAsString());
-                    else reader.Read();
-                }
-                return ids;
-            }, $"reading the blocks of '{Key}' in {client._origin}{client._containerPath}");
+            return Parsed(() => ParseBlockList(response.Body), $"reading the blocks of '{Key}' in {client._origin}{client._containerPath}");
         }
 
         /// <summary>Uncommitted blocks cannot be deleted; the service drops them after a week, or at the blob's next commit.</summary>
@@ -367,87 +337,109 @@ internal sealed class AzureClient : ObjectStoreClient
         using (StoreResponse response = await SendAsync(HttpMethod.Get, _containerPath, query, null, null, async, cancellationToken).ConfigureAwait(false))
         {
             if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");
-            (blobs, next) = Parsed(() => ParseListing(response.OpenBody()), $"listing '{prefix}' in {_origin}{_containerPath}");
+            (blobs, next) = Parsed(() => ParseListing(response.Body), $"listing '{prefix}' in {_origin}{_containerPath}");
         }
         if (startAfter is not null) blobs.RemoveAll(info => string.CompareOrdinal(info.Key, startAfter) <= 0);
         return (blobs, next);
     }
 
     /// <summary>The files of a List Blobs page (directories left out) and the marker of the next page, if any.</summary>
-    internal static (List<ObjectInfo> Blobs, string? NextMarker) ParseListing(Stream xml)
+    internal static (List<ObjectInfo> Blobs, string? NextMarker) ParseListing(ReadOnlySpan<byte> xml)
     {
         List<ObjectInfo> blobs = [];
         string? next = null;
-        using var reader = XmlReader.Create(xml, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit, IgnoreWhitespace = true });
-        reader.MoveToContent();
-        while (!reader.EOF)
+        var x = StoreXml.Root(xml, "EnumerationResults"u8);
+        if (!x.IsEmptyElement)
         {
-            if (reader.NodeType != XmlNodeType.Element)
+            while (StoreXml.NextChild(ref x))
             {
-                reader.Read();
-                continue;
-            }
-            switch (reader.LocalName)
-            {
-                case "EnumerationResults" or "Blobs":
-                    reader.Read(); // into it
-                    break;
-                case "Blob":
-                    using (XmlReader item = reader.ReadSubtree())
-                        if (ReadBlob(item) is { } blob) blobs.Add(blob);
-                    reader.Read(); // past </Blob>
-                    break;
-                case "NextMarker":
-                    next = reader.ReadElementContentAsString();
-                    break;
-                default:
-                    reader.Skip();
-                    break;
+                if (x.Is("Blobs"u8)) ReadBlobs(ref x, blobs);
+                else if (x.Is("NextMarker"u8)) next = StoreXml.Text(ref x);
+                else x.SkipElement();
             }
         }
         return (blobs, string.IsNullOrEmpty(next) ? null : next);
+
+        static void ReadBlobs(ref XmlSpanScanner<XmlFormatRefusal> x, List<ObjectInfo> blobs)
+        {
+            if (x.IsEmptyElement) return;
+            while (StoreXml.NextChild(ref x))
+            {
+                if (!x.Is("Blob"u8)) x.SkipElement(); // BlobPrefix: a directory of a delimited listing
+                else if (ReadBlob(ref x) is { } blob) blobs.Add(blob);
+            }
+        }
     }
 
-    private static ObjectInfo? ReadBlob(XmlReader item)
+    // A blob's Name and its Properties: Metadata and Tags hold names their writers chose, and are skipped.
+    private static ObjectInfo? ReadBlob(ref XmlSpanScanner<XmlFormatRefusal> x)
     {
-        string name = "";
+        string? name = null;
         long size = 0;
         DateTimeOffset modified = DateTimeOffset.UnixEpoch;
         bool directory = false;
-        item.Read(); // <Blob>
-        item.Read();
-        while (!item.EOF)
+        if (!x.IsEmptyElement)
         {
-            if (item.NodeType != XmlNodeType.Element)
+            while (StoreXml.NextChild(ref x))
             {
-                item.Read();
-                continue;
-            }
-            switch (item.LocalName)
-            {
-                case "Name":
+                if (x.Is("Name"u8))
+                {
                     // Names that XML cannot carry come percent-encoded.
-                    bool encoded = item.GetAttribute("Encoded") == "true";
-                    name = item.ReadElementContentAsString();
+                    bool encoded = x.TryGetAttribute("Encoded"u8, out var e) && e.SequenceEqual("true"u8);
+                    name = StoreXml.Text(ref x);
                     if (encoded) name = Uri.UnescapeDataString(name);
-                    break;
-                case "Properties":
-                    item.Read(); // into it
-                    break;
-                case "Content-Length":
-                    size = long.Parse(item.ReadElementContentAsString(), CultureInfo.InvariantCulture);
-                    break;
-                case "Last-Modified":
-                    modified = DateTimeOffset.Parse(item.ReadElementContentAsString(), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
-                    break;
-                case "ResourceType":
-                    directory = item.ReadElementContentAsString() == "directory";
-                    break;
-                default:
-                    item.Skip();
-                    break;
+                }
+                else if (x.Is("Properties"u8) && !x.IsEmptyElement)
+                {
+                    while (StoreXml.NextChild(ref x))
+                    {
+                        if (x.Is("Content-Length"u8)) size = StoreXml.Long(ref x);
+                        else if (x.Is("Last-Modified"u8)) modified = StoreXml.Time(ref x);
+                        else if (x.Is("ResourceType"u8)) directory = StoreXml.Text(ref x) == "directory";
+                        else x.SkipElement();
+                    }
+                }
+                else x.SkipElement();
             }
         }
+        if (name is null) throw new FormatException("a <Blob> holds no <Name>.");
         return directory ? null : new ObjectInfo(name, size, modified);
+    }
+
+    /// <summary>The ids of the committed blocks of a Get Block List answer, in order.</summary>
+    internal static List<string> ParseBlockList(ReadOnlySpan<byte> xml)
+    {
+        List<string> ids = [];
+        var x = StoreXml.Root(xml, "BlockList"u8);
+        if (!x.IsEmptyElement)
+        {
+            while (StoreXml.NextChild(ref x))
+            {
+                if (x.Is("CommittedBlocks"u8) && !x.IsEmptyElement)
+                {
+                    while (StoreXml.NextChild(ref x))
+                    {
+                        if (x.Is("Block"u8)) ids.Add(BlockName(ref x));
+                        else x.SkipElement();
+                    }
+                }
+                else x.SkipElement();
+            }
+        }
+        return ids;
+
+        static string BlockName(ref XmlSpanScanner<XmlFormatRefusal> x)
+        {
+            string? name = null;
+            if (!x.IsEmptyElement)
+            {
+                while (StoreXml.NextChild(ref x))
+                {
+                    if (x.Is("Name"u8)) name = StoreXml.Text(ref x);
+                    else x.SkipElement();
+                }
+            }
+            return name ?? throw new FormatException("a <Block> holds no <Name>.");
+        }
     }
 }

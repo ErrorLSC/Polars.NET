@@ -217,16 +217,49 @@ public class AzureClientTests
               <NextMarker>2!abc</NextMarker>
             </EnumerationResults>
             """;
-        var (blobs, next) = AzureClient.ParseListing(new MemoryStream(Encoding.UTF8.GetBytes(xml)));
+        var (blobs, next) = AzureClient.ParseListing(Encoding.UTF8.GetBytes(xml));
         Assert.Equal(["t/a.json", "t/￾x"], blobs.Select(b => b.Key));
         Assert.Equal(12, blobs[0].Size);
         Assert.Equal(new DateTimeOffset(2026, 11, 11, 9, 0, 0, TimeSpan.Zero), blobs[0].LastModified);
         Assert.Equal("2!abc", next);
 
-        var (none, last) = AzureClient.ParseListing(new MemoryStream(Encoding.UTF8.GetBytes(
-            "<EnumerationResults><Blobs><BlobPrefix><Name>p/</Name></BlobPrefix></Blobs><NextMarker /></EnumerationResults>")));
+        var (none, last) = AzureClient.ParseListing(Encoding.UTF8.GetBytes(
+            "<EnumerationResults><Blobs><BlobPrefix><Name>p/</Name></BlobPrefix></Blobs><NextMarker /></EnumerationResults>"));
         Assert.Empty(none);
         Assert.Null(last);
+    }
+
+    [Fact]
+    public void Block_list_holds_the_committed_blocks_in_order_and_a_cut_one_is_refused()
+    {
+        const string xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <BlockList><CommittedBlocks><Block><Name>QQ==</Name><Size>1</Size></Block><Block><Size>2</Size><Name>Qg==</Name></Block></CommittedBlocks>
+            <UncommittedBlocks><Block><Name>VQ==</Name></Block></UncommittedBlocks></BlockList>
+            """;
+        Assert.Equal(["QQ==", "Qg=="], AzureClient.ParseBlockList(Encoding.UTF8.GetBytes(xml)));
+        Assert.Empty(AzureClient.ParseBlockList("<BlockList><CommittedBlocks /><UncommittedBlocks /></BlockList>"u8));
+        // Cut after the first block: the commit would be judged by half its blocks.
+        Assert.Throws<FormatException>(() => AzureClient.ParseBlockList(Encoding.UTF8.GetBytes(xml[..xml.IndexOf("<Block><Size>", StringComparison.Ordinal)])));
+        Assert.Throws<FormatException>(() => AzureClient.ParseBlockList("<Error><Code>x</Code></Error>"u8));
+    }
+
+    [Fact]
+    public void Listing_reads_only_the_blobs_own_name_and_properties()
+    {
+        // Metadata and tags are named by their writers: a key called Name or Content-Length is not the blob's.
+        const string xml = """
+            <EnumerationResults ContainerName="c"><Blobs>
+              <Blob><Name>t/a&amp;b</Name><Properties><Content-Length>12</Content-Length></Properties>
+                <Metadata><Name>other</Name><Content-Length>99</Content-Length><ResourceType>directory</ResourceType></Metadata>
+                <Tags><TagSet><Tag><Key>Name</Key><Value>x</Value></Tag></TagSet></Tags></Blob>
+              <Blob><Name Encoded="true">t/%E4%B8%9C</Name><Properties/></Blob>
+            </Blobs><NextMarker/></EnumerationResults>
+            """;
+        var (blobs, next) = AzureClient.ParseListing(Encoding.UTF8.GetBytes(xml));
+        Assert.Equal(["t/a&b", "t/东"], blobs.Select(b => b.Key));
+        Assert.Equal([12L, 0L], blobs.Select(b => b.Size));
+        Assert.Null(next);
     }
 }
 

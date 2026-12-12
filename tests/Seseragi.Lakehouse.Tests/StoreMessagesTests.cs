@@ -54,6 +54,19 @@ public class StoreMessagesTests
     [InlineData("s3", "not xml")]
     [InlineData("s3", "<ListBucketResult><Contents><Key>t/a</Key><Size>many</Size></Contents></ListBucketResult>")]
     [InlineData("azure", "<EnumerationResults><Blobs><Blob><Name>t/a</Name><Properties><Content-Length>x</Content-Length></Properties></Blob></Blobs>")]
+    // Cut short between elements: the page's last keys would be missing without a word.
+    [InlineData("s3", "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>t/a</Key><Size>1</Size></Contents>")]
+    [InlineData("s3", "<ListBucketResult><Contents><Key>t/a</Key><Size>1</Size></Contents><Contents><Key>t/b</Key>")]
+    // Another document than a listing (a proxy's page, an error answered with 200).
+    [InlineData("s3", "<html><body><Contents><Key>t/a</Key></Contents></body></html>")]
+    [InlineData("s3", "<Error><Code>InternalError</Code></Error>")]
+    [InlineData("s3", "<ListBucketResult><Contents><Size>1</Size></Contents></ListBucketResult>")]
+    [InlineData("s3", "<ListBucketResult><Contents><Key>t/<b>a</b></Key></Contents></ListBucketResult>")]
+    [InlineData("s3", "<ListBucketResult><Contents><Key>t/&bogus;</Key></Contents></ListBucketResult>")]
+    [InlineData("azure", "<EnumerationResults><Blobs><Blob><Name>t/a</Name><Properties><Content-Length>1</Content-Length></Properties></Blob>")]
+    [InlineData("azure", "<EnumerationResults><Blobs><Blob><Name>t/a</Name></Blob></Blobs>")]
+    [InlineData("azure", "<Error><Code>InternalError</Code></Error>")]
+    [InlineData("azure", "<EnumerationResults><Blobs><Blob><Properties><Content-Length>1</Content-Length></Properties></Blob></Blobs></EnumerationResults>")]
     [InlineData("gcs", """{"items": [{"size": "1"}]}""")]
     [InlineData("gcs", "[")]
     public void A_listing_answer_that_cannot_be_read_is_a_storage_error(string store, string answer)

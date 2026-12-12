@@ -108,14 +108,51 @@ public class S3ClientTests
               <NextContinuationToken>abc==</NextContinuationToken>
             </ListBucketResult>
             """;
-        var (objects, next) = S3Client.ParseListing(new MemoryStream(Encoding.UTF8.GetBytes(xml)), "t/");
+        var (objects, next) = S3Client.ParseListing(Encoding.UTF8.GetBytes(xml), "t/");
         Assert.Equal(["t/a&b.json", "t/p=東京 50%/c.json"], objects.Select(o => o.Key));
         Assert.Equal([12L, 0L], objects.Select(o => o.Size));
         Assert.Equal(new DateTimeOffset(2026, 11, 11, 10, 0, 1, 500, TimeSpan.Zero), objects[1].LastModified);
         Assert.Equal("abc==", next);
 
-        var (_, last) = S3Client.ParseListing(new MemoryStream(Encoding.UTF8.GetBytes(xml.Replace("<IsTruncated>true", "<IsTruncated>false"))), "t/");
+        var (_, last) = S3Client.ParseListing(Encoding.UTF8.GetBytes(xml.Replace("<IsTruncated>true", "<IsTruncated>false")), "t/");
         Assert.Null(last);
+    }
+
+    private static (List<ObjectInfo> Objects, string? Next) Listing(byte[] xml) => S3Client.ParseListing(xml, "t/");
+
+    [Fact]
+    public void Listing_reads_keys_as_XML_gives_them()
+    {
+        // A byte order mark, a key split by a comment and a CDATA section (read as one text), OOXML-looking escapes and
+        // entities left as the key's own text, a Prefix inside CommonPrefixes that is not the page's, empty elements.
+        string xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+              <Name>b</Name><Prefix>t/</Prefix><IsTruncated>false</IsTruncated><NextContinuationToken/>
+              <Contents><Key>t/a<!-- c -->b<![CDATA[<&>]]>c</Key><Size> 7 </Size></Contents>
+              <Contents><Key>t/_x0041_&#x4E1C;&lt;.json</Key><Owner><ID>o</ID><Key>not this</Key></Owner></Contents>
+              <Contents><Key></Key></Contents>
+              <CommonPrefixes><Prefix>t/dir/</Prefix></CommonPrefixes>
+            </ListBucketResult>
+            """;
+        var (objects, next) = Listing([.. Encoding.UTF8.Preamble, .. Encoding.UTF8.GetBytes(xml)]);
+        Assert.Equal(["t/ab<&>c", "t/_x0041_东<.json", ""], objects.Select(o => o.Key));
+        Assert.Equal([7L, 0L, 0L], objects.Select(o => o.Size));
+        Assert.Equal(DateTimeOffset.UnixEpoch, objects[0].LastModified);
+        Assert.Null(next);
+    }
+
+    [Theory]
+    [InlineData("2026-11-11T10:00:01.500Z", "2026-11-11T10:00:01.5000000+00:00")]
+    [InlineData("2026-11-11T12:00:01+02:00", "2026-11-11T10:00:01.0000000+00:00")]
+    [InlineData("2026-11-11T10:00:01.123456789Z", "2026-11-11T10:00:01.1234567+00:00")]
+    [InlineData(" 2026-11-11T10:00:01 ", "2026-11-11T10:00:01.0000000+00:00")]
+    [InlineData("Wed, 11 Nov 2026 10:00:01 GMT", "2026-11-11T10:00:01.0000000+00:00")]
+    [InlineData("11/11/2026 10:00:01", "2026-11-11T10:00:01.0000000+00:00")]
+    public void Listing_times_are_read_as_instants(string text, string expected)
+    {
+        var (objects, _) = Listing(Encoding.UTF8.GetBytes($"<ListBucketResult><Contents><Key>k</Key><LastModified>{text}</LastModified></Contents></ListBucketResult>"));
+        Assert.Equal(expected, objects[0].LastModified.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture));
     }
 
     [Fact]
@@ -129,10 +166,10 @@ public class S3ClientTests
               <Contents><Key>t/_delta_log/01.json</Key><LastModified>2026-11-11T10:00:00.000Z</LastModified><Size>12</Size></Contents>
             </ListBucketResult>
             """;
-        var e = Assert.Throws<StorageException>(() => S3Client.ParseListing(new MemoryStream(Encoding.UTF8.GetBytes(xml)), "t/_delta_log/"));
+        var e = Assert.Throws<StorageException>(() => S3Client.ParseListing(Encoding.UTF8.GetBytes(xml), "t/_delta_log/"));
         Assert.Contains("listing of 't/_delta_log/' is cut short and names no NextContinuationToken", e.Message);
-        Assert.Throws<StorageException>(() => S3Client.ParseListing(new MemoryStream(Encoding.UTF8.GetBytes(
-            xml.Replace("<NextMarker>t/_delta_log/01.json</NextMarker>", "<NextContinuationToken></NextContinuationToken>"))), "t/_delta_log/"));
+        Assert.Throws<StorageException>(() => S3Client.ParseListing(Encoding.UTF8.GetBytes(
+            xml.Replace("<NextMarker>t/_delta_log/01.json</NextMarker>", "<NextContinuationToken></NextContinuationToken>")), "t/_delta_log/"));
     }
 
     private static readonly Dictionary<string, string> NoEnvironment = [];

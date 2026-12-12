@@ -21,9 +21,6 @@ internal sealed class StoreResponse(HttpStatusCode status, HttpResponseHeaders h
     /// <summary>The body as memory, for parsers that keep it while they read (valid until disposed).</summary>
     public ReadOnlyMemory<byte> BodyMemory => _body is null ? default : _body.WrittenMemory;
 
-    /// <summary>The body as a read-only stream, in place (valid until disposed).</summary>
-    public Stream OpenBody() => _body?.OpenRead() ?? Stream.Null;
-
     public void Dispose() => Interlocked.Exchange(ref _body, null)?.Dispose();
 
     /// <summary>The answer of a sender, its body taken over.</summary>

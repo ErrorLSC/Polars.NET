@@ -2,7 +2,6 @@ using System.Buffers;
 using System.Globalization;
 using System.Net;
 using System.Text.Json;
-using System.Xml;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
@@ -138,20 +137,8 @@ internal sealed class GcsClient : ObjectStoreClient
             }
             catch (JsonException)
             {
-                try
-                {
-                    using var reader = XmlReader.Create(response.OpenBody(), new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
-                    while (!reader.EOF)
-                    {
-                        if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Code") reason = reader.ReadElementContentAsString();
-                        else if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Message") message = reader.ReadElementContentAsString();
-                        else reader.Read();
-                    }
-                }
-                catch (XmlException)
-                {
-                    // Neither; the status says enough.
-                }
+                // The XML API answers S3's error documents (neither: the status says enough).
+                (reason, message) = StoreXml.Error(response.Body);
             }
         }
         string detail = reason is null && message is null ? "" : $": {reason ?? "error"}" + (message is null ? "" : $" ({message})");
@@ -272,7 +259,7 @@ internal sealed class GcsClient : ObjectStoreClient
         using StoreResponse response = await SendToAsync(HttpMethod.Post, XmlObjectUrl(key) + "?uploads", null, ReadOnlyMemory<byte>.Empty,
             async, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccess) throw Failure(response, $"start an upload of '{key}'");
-        string uploadId = S3.S3Client.ElementText(response.OpenBody(), "UploadId")
+        string uploadId = StoreXml.FirstText(response.Body, "UploadId")
             ?? throw new StorageException($"Failed to start an upload of '{key}': the answer names no upload.", response.Status);
         return new GcsMultipartUpload(this, key, uploadId);
     }
