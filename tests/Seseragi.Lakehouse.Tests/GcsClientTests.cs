@@ -237,4 +237,19 @@ public class GcsClientTests
         Assert.Empty(none);
         Assert.Null(last);
     }
+
+    [Fact]
+    public void Listing_reads_names_as_JSON_writes_them_and_refuses_an_object_without_one()
+    {
+        var (objects, next) = GcsClient.ParseListing(Encoding.UTF8.GetBytes("""
+            {"items":[{"name":"t\/\u00e9 \"q\".json","size":7,"metadata":{"name":"other","size":"99"}},{"size":"0","name":"t/b"}],"nextPageToken":""}
+            """));
+        Assert.Equal(["t/é \"q\".json", "t/b"], objects.Select(o => o.Key));
+        Assert.Equal([7L, 0L], objects.Select(o => o.Size));
+        Assert.Equal(DateTimeOffset.UnixEpoch, objects[0].LastModified);
+        Assert.Null(next);
+        Assert.Throws<FormatException>(() => GcsClient.ParseListing(Encoding.UTF8.GetBytes("""{"items":[{"name":null,"size":"1"}]}""")));
+        Assert.Throws<FormatException>(() => GcsClient.ParseListing(Encoding.UTF8.GetBytes("""{"items":[{"name":"a","size":"x"}]}""")));
+        Assert.Throws<FormatException>(() => GcsClient.ParseListing(Encoding.UTF8.GetBytes("""["a"]""")));
+    }
 }

@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Globalization;
 using System.Net;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
@@ -13,6 +14,13 @@ namespace Kaminari.Seseragi.Lakehouse.Storage.Gcs;
 /// </summary>
 internal sealed class GcsClient : ObjectStoreClient
 {
+    private static readonly byte[][] ErrorField = JsonFields.Names("error");
+    private static readonly byte[][] ErrorFields = JsonFields.Names("message", "errors");
+    private static readonly byte[][] ReasonField = JsonFields.Names("reason");
+    private static readonly byte[][] PageFields = JsonFields.Names("items", "nextPageToken");
+    private static readonly byte[][] ObjectFields = JsonFields.Names("name", "size", "updated");
+    private const int ObjectFieldCount = 3;
+
     private static readonly UriCreationOptions Verbatim = new() { DangerousDisablePathAndQueryCanonicalization = true };
 
     private readonly string _baseUrl;
@@ -116,26 +124,33 @@ internal sealed class GcsClient : ObjectStoreClient
     protected override StorageException Failure(StoreResponse response, string what)
     {
         string? reason = null, message = null;
-        if (response.Body.Length > 0)
+        ReadOnlySpan<byte> body = response.Body;
+        if (body.Length > 0)
         {
-            // JSON from the JSON API; some answers (ranges) come as XML.
+            // JSON from the JSON API: {"error": {"message": ..., "errors": [{"reason": ...}]}}; some answers (ranges) come as XML.
             try
             {
-                using var document = JsonDocument.Parse(response.BodyMemory);
-                if (document.RootElement.ValueKind == JsonValueKind.Object
-                    && document.RootElement.TryGetProperty("error", out JsonElement error) && error.ValueKind == JsonValueKind.Object)
+                JsonSlot root = JsonFields.Root(body);
+                Span<JsonSlot> f = stackalloc JsonSlot[2];
+                if (root.Type == JsonTokenType.StartObject)
                 {
-                    if (error.TryGetProperty("message", out JsonElement m) && m.ValueKind == JsonValueKind.String) message = m.GetString();
-                    if (error.TryGetProperty("errors", out JsonElement errors) && errors.ValueKind == JsonValueKind.Array
-                        && errors.GetArrayLength() > 0 && errors[0].ValueKind == JsonValueKind.Object
-                        && errors[0].TryGetProperty("reason", out JsonElement r) && r.ValueKind == JsonValueKind.String)
-                        reason = r.GetString();
+                    JsonFields.Collect(body, root, ErrorField, f[..1], "The error");
+                    if (f[0] is { Type: JsonTokenType.StartObject } error)
+                    {
+                        JsonFields.Collect(body, error, ErrorFields, f, "The error");
+                        message = StoreJson.Str(body, f[0]);
+                        if (f[1].Type == JsonTokenType.StartArray && JsonFields.Items(body, f[1], "The errors") is [{ Type: JsonTokenType.StartObject } first, ..])
+                        {
+                            JsonFields.Collect(body, first, ReasonField, f[..1], "An error");
+                            reason = StoreJson.Str(body, f[0]);
+                        }
+                    }
                 }
             }
-            catch (JsonException)
+            catch (JsonSyntaxException)
             {
                 // The XML API answers S3's error documents (neither: the status says enough).
-                (reason, message) = StoreXml.Error(response.Body);
+                (reason, message) = StoreXml.Error(body);
             }
         }
         string detail = reason is null && message is null ? "" : $": {reason ?? "error"}" + (message is null ? "" : $" ({message})");
@@ -149,11 +164,7 @@ internal sealed class GcsClient : ObjectStoreClient
         using StoreResponse response = await SendAsync(HttpMethod.Get, ObjectPath(_bucket, key), null, null, async, cancellationToken).ConfigureAwait(false);
         if (response.Status == HttpStatusCode.NotFound) return null;
         if (!response.IsSuccess) throw Failure(response, $"read the properties of '{key}'");
-        return Parsed(() =>
-        {
-            using var document = JsonDocument.Parse(response.BodyMemory);
-            return ReadObject(document.RootElement);
-        }, $"reading the properties of '{key}' in gs://{_bucket}");
+        return Parsed(() => ReadObject(response.Body, JsonFields.Root(response.Body)), $"reading the properties of '{key}' in gs://{_bucket}");
     }
 
     /// <inheritdoc/>
@@ -423,32 +434,48 @@ internal sealed class GcsClient : ObjectStoreClient
         using StoreResponse response = await SendAsync(HttpMethod.Get, $"/storage/v1/b/{Encode(_bucket)}/o?{PercentEncoding.Query(query)}", null, null,
             async, cancellationToken).ConfigureAwait(false);
         if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");
-        return Parsed(() => ParseListing(response.BodyMemory), $"listing '{prefix}' in gs://{_bucket}");
+        return Parsed(() => ParseListing(response.Body), $"listing '{prefix}' in gs://{_bucket}");
     }
 
     /// <summary>The objects of a listing page (prefixes left out) and the token of the next page, if any.</summary>
-    internal static (List<ObjectInfo> Objects, string? NextPageToken) ParseListing(ReadOnlyMemory<byte> json)
+    /// <remarks>One pass of a token reader over the page: each item's fields are collected as the reader walks it.</remarks>
+    internal static (List<ObjectInfo> Objects, string? NextPageToken) ParseListing(ReadOnlySpan<byte> json)
     {
-        using var document = JsonDocument.Parse(json);
-        JsonElement root = document.RootElement;
         List<ObjectInfo> objects = [];
-        if (root.TryGetProperty("items", out JsonElement items) && items.ValueKind == JsonValueKind.Array)
-            foreach (JsonElement item in items.EnumerateArray()) objects.Add(ReadObject(item));
-        string? next = root.TryGetProperty("nextPageToken", out JsonElement token) && token.ValueKind == JsonValueKind.String
-            ? token.GetString()
-            : null;
+        string? next = null;
+        Span<JsonSlot> f = stackalloc JsonSlot[ObjectFieldCount];
+        var reader = JsonTokenReader.Value(json);
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) throw new FormatException("The listing page is not a JSON object.");
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            int field = JsonFields.IndexOfName(in reader, PageFields);
+            reader.Read();
+            if (field == 0 && reader.TokenType == JsonTokenType.StartArray)
+            {
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+                {
+                    if (reader.TokenType != JsonTokenType.StartObject) throw new FormatException("A listed item is not a JSON object.");
+                    f.Clear();
+                    JsonFields.Collect(ref reader, ObjectFields, f);
+                    objects.Add(Object(json, f));
+                }
+            }
+            else if (field == 1 && reader.TokenType == JsonTokenType.String) next = reader.GetString();
+            else reader.Skip();
+        }
         return (objects, string.IsNullOrEmpty(next) ? null : next);
     }
 
-    private static ObjectInfo ReadObject(JsonElement item)
+    // An object resource of a JSON answer.
+    private static ObjectInfo ReadObject(ReadOnlySpan<byte> json, JsonSlot item)
     {
-        string name = item.GetProperty("name").GetString() ?? "";
-        long size = item.TryGetProperty("size", out JsonElement s)
-            ? s.ValueKind == JsonValueKind.String ? long.Parse(s.GetString()!, CultureInfo.InvariantCulture) : s.GetInt64()
-            : 0;
-        DateTimeOffset updated = item.TryGetProperty("updated", out JsonElement u) && u.ValueKind == JsonValueKind.String
-            ? DateTimeOffset.Parse(u.GetString()!, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal)
-            : DateTimeOffset.UnixEpoch;
-        return new ObjectInfo(name, size, updated);
+        Span<JsonSlot> f = stackalloc JsonSlot[ObjectFieldCount];
+        JsonFields.Collect(json, item, ObjectFields, f, "An object");
+        return Object(json, f);
     }
+
+    // An object resource's fields: its name (required), size (a string of a number) and update time.
+    private static ObjectInfo Object(ReadOnlySpan<byte> json, ReadOnlySpan<JsonSlot> f) =>
+        new(StoreJson.Required(json, f[0], "name"), f[1].HasValue ? StoreJson.Integer(json, f[1], "size") : 0,
+            StoreJson.Time(json, f[2], DateTimeOffset.UnixEpoch));
 }

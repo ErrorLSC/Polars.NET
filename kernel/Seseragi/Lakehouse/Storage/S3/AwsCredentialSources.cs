@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
@@ -56,7 +57,7 @@ internal static class AwsCredentialSources
             using StoreResponse credentials = await HttpTransport.SendAsync(() => Get($"{endpoint}/{CredentialsPath}/{role}"), retry, alsoRetry: null,
                 metadata: true, http, async, ct).ConfigureAwait(false);
             if (!credentials.IsSuccess) throw Failure(credentials, "get the instance role's credentials");
-            return FromJson(credentials.BodyMemory, "the instance metadata service");
+            return FromJson(credentials.Body, "the instance metadata service");
         }, clock: clock) { Origin = $"instance metadata {endpoint}" + (imdsv1Fallback ? " (IMDSv1 fallback)" : "") };
     }
 
@@ -67,7 +68,7 @@ internal static class AwsCredentialSources
             using StoreResponse response = await HttpTransport.SendAsync(() => new HttpRequestMessage(HttpMethod.Get, url), retry, alsoRetry: null,
                 metadata: false, http, async, ct).ConfigureAwait(false);
             if (!response.IsSuccess) throw Failure(response, "get the task role's credentials");
-            return FromJson(response.BodyMemory, "the container credentials endpoint");
+            return FromJson(response.Body, "the container credentials endpoint");
         }, clock: clock) { Origin = $"task role {url}" };
 
     /// <summary>EKS Pod Identity: the full URI, authorized with the token the file holds (read for every fetch).</summary>
@@ -82,7 +83,7 @@ internal static class AwsCredentialSources
                 return request;
             }, retry, alsoRetry: null, metadata: false, http, async, ct).ConfigureAwait(false);
             if (!response.IsSuccess) throw Failure(response, "get the pod's credentials");
-            return FromJson(response.BodyMemory, "the container credentials endpoint");
+            return FromJson(response.Body, "the container credentials endpoint");
         }, clock: clock) { Origin = $"pod identity {url}" };
 
     /// <summary>
@@ -129,23 +130,26 @@ internal static class AwsCredentialSources
         return new StorageException($"Failed to {what}: HTTP {(int)response.Status}" + (said is null ? "." : $": {said}"), response.Status);
     }
 
+    private static readonly byte[][] CredentialFields = JsonFields.Names("AccessKeyId", "SecretAccessKey", "Token", "Expiration");
+
     /// <summary>The credentials of an instance metadata or container credentials answer.</summary>
-    internal static Temporary<AwsCredential> FromJson(ReadOnlyMemory<byte> body, string source)
+    internal static Temporary<AwsCredential> FromJson(ReadOnlySpan<byte> body, string source)
     {
+        Span<JsonSlot> f = stackalloc JsonSlot[4];
         try
         {
-            using var document = JsonDocument.Parse(body);
-            JsonElement root = document.RootElement;
-            string Text(string name) => root.GetProperty(name).GetString()
-                ?? throw new StorageException($"The answer of {source} has no {name}.");
+            StoreJson.Root(body, CredentialFields, f);
             return new Temporary<AwsCredential>(
-                new AwsCredential(Text("AccessKeyId"), Text("SecretAccessKey"), Text("Token")),
-                DateTimeOffset.Parse(Text("Expiration"), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal));
+                new AwsCredential(Text(body, f[0], "AccessKeyId"), Text(body, f[1], "SecretAccessKey"), Text(body, f[2], "Token")),
+                StoreText.Time(JsonFields.Utf8(body, f[3], "Expiration")));
         }
-        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or FormatException)
+        catch (Exception e) when (e is JsonSyntaxException or FormatException)
         {
             throw new StorageException($"The answer of {source} is not valid credentials.", inner: e);
         }
+
+        string Text(ReadOnlySpan<byte> json, JsonSlot field, string name) =>
+            StoreJson.Str(json, field) ?? throw new StorageException($"The answer of {source} has no {name}.");
     }
 
     /// <summary>The credentials of an <c>AssumeRoleWithWebIdentity</c> answer.</summary>

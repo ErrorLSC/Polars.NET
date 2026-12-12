@@ -1,5 +1,3 @@
-using System.Buffers.Text;
-using System.Globalization;
 using System.Text;
 using Kaminari.Sazanami.Text;
 using Kaminari.Sazanami.Text.Xml;
@@ -56,36 +54,12 @@ internal static class StoreXml
     public static string Text(ref XmlSpanScanner<XmlFormatRefusal> x) => Leaf(ref x, out var raw) ?? Encoding.UTF8.GetString(raw);
 
     /// <summary>The whole number of the current element (a size), surrounding whitespace allowed.</summary>
-    public static long Long(ref XmlSpanScanner<XmlFormatRefusal> x)
-    {
-        if (Leaf(ref x, out var raw) is { } text) return long.Parse(text, NumberStyles.Integer, CultureInfo.InvariantCulture);
-        raw = XmlText.Trim(raw);
-        return Utf8Parser.TryParse(raw, out long value, out int used) && used == raw.Length
-            ? value
-            : throw new FormatException($"'{Utf8Text.Shown(raw)}' is not a whole number.");
-    }
+    public static long Long(ref XmlSpanScanner<XmlFormatRefusal> x) =>
+        Leaf(ref x, out var raw) is { } text ? StoreText.Long(Encoding.UTF8.GetBytes(text)) : StoreText.Long(raw);
 
-    /// <summary>
-    /// The time of the current element: RFC 1123 (Azure's <c>Last-Modified</c>) or ISO 8601 (S3's), a time without an
-    /// offset in UTC; other forms as <see cref="DateTimeOffset.Parse(string, IFormatProvider, DateTimeStyles)"/> reads them.
-    /// </summary>
-    public static DateTimeOffset Time(ref XmlSpanScanner<XmlFormatRefusal> x)
-    {
-        string? text = Leaf(ref x, out var raw);
-        if (text is null)
-        {
-            raw = XmlText.Trim(raw);
-            if (Utf8Parser.TryParse(raw, out DateTimeOffset rfc, out int used, 'R') && used == raw.Length) return rfc;
-            if (IsoTemporal.TryParseDatetime(raw, out Int128 nanos, out _))
-            {
-                Int128 ticks = nanos / 100 + DateTimeOffset.UnixEpoch.UtcTicks;
-                if (ticks >= DateTimeOffset.MinValue.UtcTicks && ticks <= DateTimeOffset.MaxValue.UtcTicks)
-                    return new DateTimeOffset((long)ticks, TimeSpan.Zero);
-            }
-            text = Encoding.UTF8.GetString(raw);
-        }
-        return DateTimeOffset.Parse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
-    }
+    /// <summary>The time of the current element (see <see cref="StoreText.Time"/>).</summary>
+    public static DateTimeOffset Time(ref XmlSpanScanner<XmlFormatRefusal> x) =>
+        Leaf(ref x, out var raw) is { } text ? StoreText.Time(Encoding.UTF8.GetBytes(text)) : StoreText.Time(raw);
 
     /// <summary>
     /// The text of the first element of each of <paramref name="names"/>, anywhere in an answer (null where there is

@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text.Json;
 using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Network;
@@ -24,7 +23,7 @@ internal static class TokenSources
     /// <paramref name="now"/>. An answer of another form is a <see cref="StorageException"/> naming <paramref name="source"/>.
     /// </summary>
     public static Temporary<string> Token(ReadOnlySpan<byte> body, string source, DateTimeOffset now) =>
-        Token(body, source, ExpiresIn, (b, f) => (Text(b, f[0]), now.AddSeconds(Seconds(b, f[1]))));
+        Token(body, source, ExpiresIn, (b, f) => (StoreJson.Required(b, f[0], "access_token"), now.AddSeconds(StoreJson.Integer(b, f[1], "expires_in"))));
 
     /// <summary>
     /// A token read by <paramref name="read"/> from the fields <paramref name="names"/> of a JSON answer; an answer of
@@ -45,17 +44,6 @@ internal static class TokenSources
         }
     }
 
-    /// <summary>A string field that must be there.</summary>
-    /// <exception cref="FormatException">It is missing, <c>null</c> or not a string.</exception>
-    public static string Text(ReadOnlySpan<byte> body, JsonSlot field) =>
-        JsonFields.String(body, field, "A token field") ?? throw new FormatException("A token field is missing.");
-
-    /// <summary>A whole number of seconds (or a Unix time), written as a number or as a string of one (Microsoft Entra ID writes either).</summary>
-    /// <exception cref="FormatException">It is missing or not such a number.</exception>
-    public static long Seconds(ReadOnlySpan<byte> body, JsonSlot field) => field.Type == JsonTokenType.String
-        ? long.Parse(Text(body, field), NumberStyles.Integer, CultureInfo.InvariantCulture)
-        : JsonFields.Int64(body, field, "A token's expiry") ?? throw new FormatException("A token's expiry is missing.");
-
     /// <summary>
     /// A refused token request: its status and the OAuth error (the first line of <c>error_description</c>, else
     /// <c>error</c>), or the start of the answer's text when it is not JSON.
@@ -71,8 +59,7 @@ internal static class TokenSources
             {
                 Span<JsonSlot> fields = stackalloc JsonSlot[2];
                 JsonFields.Collect(body, root, ErrorNames, fields, "The error");
-                said = (fields[0].Type == JsonTokenType.String ? JsonFields.String(body, fields[0], "")!.Split('\n')[0].Trim() : null)
-                       ?? (fields[1].Type == JsonTokenType.String ? JsonFields.String(body, fields[1], "") : null);
+                said = StoreJson.Str(body, fields[0])?.Split('\n')[0].Trim() ?? StoreJson.Str(body, fields[1]);
             }
         }
         catch (JsonSyntaxException)

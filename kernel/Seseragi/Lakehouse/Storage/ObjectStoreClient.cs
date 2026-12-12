@@ -45,8 +45,7 @@ internal abstract class ObjectStoreClient
         {
             return read();
         }
-        catch (Exception e) when (e is System.Text.Json.JsonException or FormatException or OverflowException
-                                      or KeyNotFoundException or InvalidOperationException)
+        catch (Exception e) when (e is Kaminari.Sazanami.Json.JsonSyntaxException or FormatException or OverflowException)
         {
             throw new StorageException($"The store's answer to {what} cannot be read: {e.Message}", inner: e);
         }

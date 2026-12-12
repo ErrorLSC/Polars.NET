@@ -96,7 +96,7 @@ internal static class AzureCredentialSources
                 retry, http, async, ct).ConfigureAwait(false);
             if (!response.IsSuccess) throw TokenSources.OAuthFailure(response, "get a token for the managed identity");
             return TokenSources.Token(response.Body, "the managed identity endpoint", ExpiresOn, static (body, f) =>
-                (TokenSources.Text(body, f[0]), DateTimeOffset.FromUnixTimeSeconds(TokenSources.Seconds(body, f[1]))));
+                (StoreJson.Required(body, f[0], "access_token"), DateTimeOffset.FromUnixTimeSeconds(StoreJson.Integer(body, f[1], "expires_on"))));
         }, clock: clock)
         {
             Origin = $"managed identity at {endpoint}" + (identity is { } id ? $" ({id.Key})" : ""),
@@ -154,12 +154,12 @@ internal static class AzureCredentialSources
 
             return TokenSources.Token(System.Text.Encoding.UTF8.GetBytes(output), "the Azure CLI", CliNames, static (body, f) =>
             {
-                string type = TokenSources.Text(body, f[1]);
+                string type = StoreJson.Required(body, f[1], "tokenType");
                 if (!type.Equals("bearer", StringComparison.OrdinalIgnoreCase))
                     throw new StorageException($"The Azure CLI gave a token of type '{type}', not a bearer token.");
-                DateTime local = DateTime.ParseExact(TokenSources.Text(body, f[2]), "yyyy-MM-dd HH:mm:ss.ffffff",
+                DateTime local = DateTime.ParseExact(StoreJson.Required(body, f[2], "expiresOn"), "yyyy-MM-dd HH:mm:ss.ffffff",
                     CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal);
-                return (TokenSources.Text(body, f[0]), new DateTimeOffset(local));
+                return (StoreJson.Required(body, f[0], "accessToken"), new DateTimeOffset(local));
             });
         }, clock: clock)
         {

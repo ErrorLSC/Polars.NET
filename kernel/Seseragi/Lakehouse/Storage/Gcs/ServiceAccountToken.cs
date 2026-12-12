@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Kaminari.Sazanami.Json;
+using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
 namespace Kaminari.Seseragi.Lakehouse.Storage.Gcs;
 
@@ -12,31 +14,30 @@ namespace Kaminari.Seseragi.Lakehouse.Storage.Gcs;
 /// <param name="DisableOAuth">Whether requests go without a token (emulators).</param>
 internal sealed record ServiceAccountKey(string PrivateKeyPem, string PrivateKeyId, string ClientEmail, string? BaseUrl, bool DisableOAuth)
 {
+    private static readonly byte[][] Fields = JsonFields.Names("private_key", "private_key_id", "client_email", "gcs_base_url", "disable_oauth");
+
     /// <summary>The key in a service account JSON document, or null with the reason.</summary>
     public static ServiceAccountKey? Parse(string json, out string? reason)
     {
+        ServiceAccountKey? key;
         try
         {
-            using var document = JsonDocument.Parse(json);
-            JsonElement root = document.RootElement;
-            string? Text(string name) =>
-                root.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-
-            string? pem = Text("private_key"), id = Text("private_key_id"), email = Text("client_email");
-            if (pem is null || id is null || email is null)
+            key = StoreJson.ReadText(json, static utf8 =>
             {
-                reason = "the service account key lacks private_key, private_key_id or client_email";
-                return null;
-            }
-            bool disable = root.TryGetProperty("disable_oauth", out JsonElement flag) && flag.ValueKind == JsonValueKind.True;
-            reason = null;
-            return new ServiceAccountKey(pem, id, email, Text("gcs_base_url"), disable);
+                Span<JsonSlot> f = stackalloc JsonSlot[5];
+                StoreJson.Root(utf8, Fields, f);
+                return StoreJson.Str(utf8, f[0]) is { } pem && StoreJson.Str(utf8, f[1]) is { } id && StoreJson.Str(utf8, f[2]) is { } email
+                    ? new ServiceAccountKey(pem, id, email, StoreJson.Str(utf8, f[3]), f[4].Type == JsonTokenType.True)
+                    : null;
+            });
         }
-        catch (JsonException)
+        catch (Exception e) when (e is JsonSyntaxException or FormatException)
         {
             reason = "the service account key is not JSON";
             return null;
         }
+        reason = key is null ? "the service account key lacks private_key, private_key_id or client_email" : null;
+        return key;
     }
 }
 

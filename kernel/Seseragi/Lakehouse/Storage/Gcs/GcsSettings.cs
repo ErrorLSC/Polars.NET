@@ -1,5 +1,5 @@
 using System.Collections.Frozen;
-using System.Text.Json;
+using Kaminari.Sazanami.Json;
 using Kaminari.Sazanami.Network;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
@@ -23,6 +23,9 @@ internal sealed record GcsSettings(string BaseUrl, CredentialSource<string>? Tok
 
     /// <summary>Where gcloud keeps application default credentials, below the home directory.</summary>
     internal static readonly string WellKnownCredentials = Path.Combine(".config", "gcloud", "application_default_credentials.json");
+
+    private static readonly byte[][] UserFields = JsonFields.Names("client_id", "client_secret", "refresh_token");
+    private static readonly byte[][] TypeField = JsonFields.Names("type");
 
     private static readonly FrozenSet<string> Ignored = FrozenSet.ToFrozenSet([.. ConfigValues.HarmlessClientKeys, "bucket"]);
 
@@ -165,25 +168,28 @@ internal sealed record GcsSettings(string BaseUrl, CredentialSource<string>? Tok
     /// <summary>The token source of gcloud user credentials (client id, client secret, refresh token).</summary>
     private static CredentialSource<string>? AuthorizedUser(string json, RetrySettings retry, HttpOptions http, out string? reason)
     {
+        (string? Id, string? Secret, string? Refresh) user;
         try
         {
-            using var document = JsonDocument.Parse(json);
-            JsonElement root = document.RootElement;
-            string? Text(string name) =>
-                root.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
-            if (Text("client_id") is not { } id || Text("client_secret") is not { } secret || Text("refresh_token") is not { } refresh)
+            user = StoreJson.ReadText(json, static utf8 =>
             {
-                reason = "the gcloud user credentials lack client_id, client_secret or refresh_token";
-                return null;
-            }
-            reason = null;
-            return SharedCredentials<string>.Get(["gcp-user", id, refresh, http.Key], () => GcsCredentialSources.AuthorizedUser(id, secret, refresh, retry, http: http));
+                Span<JsonSlot> f = stackalloc JsonSlot[3];
+                StoreJson.Root(utf8, UserFields, f);
+                return (StoreJson.Str(utf8, f[0]), StoreJson.Str(utf8, f[1]), StoreJson.Str(utf8, f[2]));
+            });
         }
-        catch (JsonException)
+        catch (Exception e) when (e is JsonSyntaxException or FormatException)
         {
-            reason = "the application default credentials are not JSON";
+            reason = "the application default credentials are not a JSON object";
             return null;
         }
+        if (user is not ({ } id, { } secret, { } refresh))
+        {
+            reason = "the gcloud user credentials lack client_id, client_secret or refresh_token";
+            return null;
+        }
+        reason = null;
+        return SharedCredentials<string>.Get(["gcp-user", id, refresh, http.Key], () => GcsCredentialSources.AuthorizedUser(id, secret, refresh, retry, http: http));
     }
 
     // The connection options while reading the credentials (invalid ones are refused later, before any request).
@@ -193,12 +199,14 @@ internal sealed record GcsSettings(string BaseUrl, CredentialSource<string>? Tok
     {
         try
         {
-            using var document = JsonDocument.Parse(json);
-            return document.RootElement.TryGetProperty("type", out JsonElement type) && type.ValueKind == JsonValueKind.String
-                ? type.GetString()
-                : null;
+            return StoreJson.ReadText(json, static utf8 =>
+            {
+                Span<JsonSlot> f = stackalloc JsonSlot[1];
+                StoreJson.Root(utf8, TypeField, f);
+                return StoreJson.Str(utf8, f[0]);
+            });
         }
-        catch (JsonException)
+        catch (Exception e) when (e is JsonSyntaxException or FormatException)
         {
             return null;
         }
