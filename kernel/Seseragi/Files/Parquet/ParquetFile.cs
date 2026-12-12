@@ -308,30 +308,13 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(source);
         long length = source.Length;
-        if (length < ParquetMagic.Length + ParquetMagic.TailLength) throw new ParquetFormatException($"The data ({length} bytes) is too short to be a Parquet file.");
-
-        int tailLength = (int)Math.Min(length, ParquetMetadata.TailGuess);
-        var tail = new NativeByteBuffer(tailLength, pooled: true);
-        NativeByteBuffer? footer = null;
+        ParquetTail end = await ParquetTail.ReadAsync(source, "The data", allowEncrypted: true, EndedEarly, useAsync, ct).ConfigureAwait(false);
         try
         {
-            await RandomAccessReads.ReadExactlyAsync(source, length - tailLength, tail.Memory[..tailLength], useAsync, EndedEarly, ct).ConfigureAwait(false);
-            if (tailLength == length && !tail.Span[..ParquetMagic.Length].SequenceEqual(ParquetMagic.Plain) && !tail.Span[..ParquetMagic.Length].SequenceEqual(ParquetMagic.Encrypted))
-                throw new ParquetFormatException("The data is not a Parquet file (no PAR1 at the start).");
-            ReadOnlySpan<byte> last = tail.Span.Slice(tailLength - ParquetMagic.TailLength, ParquetMagic.TailLength);
-            bool encryptedFooter = last[ParquetMagic.Length..].SequenceEqual(ParquetMagic.Encrypted);
-            int footerLength = ParquetMetadata.FooterLength(last, "The data", allowEncrypted: true);
-            if (footerLength > length - ParquetMagic.Length - ParquetMagic.TailLength)
-                throw new ParquetFormatException($"The Parquet footer ({footerLength} bytes) is longer than the file.");
-
-            ReadOnlyMemory<byte> bytes;
-            if (footerLength <= tailLength - ParquetMagic.TailLength) bytes = tail.Memory.Slice(tailLength - ParquetMagic.TailLength - footerLength, footerLength);
-            else
-            {
-                footer = new NativeByteBuffer(footerLength, pooled: true);
-                await RandomAccessReads.ReadExactlyAsync(source, length - ParquetMagic.TailLength - footerLength, footer.Memory[..footerLength], useAsync, EndedEarly, ct).ConfigureAwait(false);
-                bytes = footer.Memory[..footerLength];
-            }
+            ReadOnlyMemory<byte> bytes = end.Footer;
+            int footerLength = end.FooterLength, tailLength = end.TailLength;
+            bool encryptedFooter = end.Encrypted;
+            Memory<byte> tail = end.Tail;
 
             FileMetaData thrift;
             FileDecryptor? decryptor = null;
@@ -358,7 +341,7 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
             }
             decryptor?.DecryptColumnMetadata(thrift);
             // An encrypted file's chunks whose keys were not given cannot be placed: the layout is not checked there.
-            if (footer is null && decryptor is null) CheckLayout(thrift, tail.Span[..(tailLength - ParquetMagic.TailLength - footerLength)], length - ParquetMagic.TailLength - footerLength, footerLength);
+            if (!end.Apart && decryptor is null) CheckLayout(thrift, end.BeforeFooter, length - ParquetMagic.TailLength - footerLength, footerLength);
             ParquetMetadata metadata = ParquetMetadata.FromThrift(thrift, footerLength, decryptor?.Algorithm);
             // An encrypted footer is not handed over (its bytes would not parse without the keys).
             if (decryptor is null) footerRead?.Invoke(bytes.Span); // before the tail buffer is reused below
@@ -366,7 +349,7 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
             {
                 // The start is checked where reading it is cheap (memory, a local file); on a store it would cost a request.
                 // The footer is parsed: the tail buffer is free (it is kept only for a file it holds whole).
-                await RandomAccessReads.ReadExactlyAsync(source, 0, tail.Memory[..ParquetMagic.Length], useAsync, EndedEarly, ct).ConfigureAwait(false);
+                await RandomAccessReads.ReadExactlyAsync(source, 0, tail[..ParquetMagic.Length], useAsync, EndedEarly, ct).ConfigureAwait(false);
                 if (!tail.Span[..ParquetMagic.Length].SequenceEqual(encryptedFooter ? ParquetMagic.Encrypted : ParquetMagic.Plain))
                     throw new ParquetFormatException("The data does not start with PAR1: it is not a single Parquet file (cut at the start, or preceded by other bytes).");
             }
@@ -383,8 +366,7 @@ public sealed class ParquetFile : IDisposable, IAsyncDisposable
         }
         finally
         {
-            tail.Release();
-            footer?.Release();
+            end.Dispose();
         }
     }
 
