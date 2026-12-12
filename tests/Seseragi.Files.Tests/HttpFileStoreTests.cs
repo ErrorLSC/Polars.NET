@@ -14,8 +14,22 @@ namespace Seseragi.Files.Tests;
 /// datasets of http(s) URLs read over a local server as they read from disk, keep large files' footers with their
 /// versions, and fail naming a file changed between reads.
 /// </summary>
-public sealed class HttpFileStoreTests
+public sealed class HttpFileStoreTests : IDisposable
 {
+    // The sources a test opened: they hold native memory (the end read on opening, a whole file), released here.
+    private readonly List<IDisposable> _opened = [];
+
+    public void Dispose()
+    {
+        foreach (IDisposable source in _opened) source.Dispose();
+    }
+
+    private async Task<T> Kept<T>(ValueTask<T> opening)
+    {
+        T source = await opening;
+        if (source is IDisposable owned) _opened.Add(owned);
+        return source;
+    }
     private static readonly HttpFileStoreOptions Quick = new() { Retry = new RetrySettings(3, TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(5)) };
 
     private static byte[] Parquet(long first, int rows, bool large = false)
@@ -113,7 +127,7 @@ public sealed class HttpFileStoreTests
         var (server, store) = Serve();
         byte[] file = Bytes(200_000);
         server.Put("/f", file);
-        IRandomAccess source = (await store.OpenAsync("http://h/f"))!;
+        IRandomAccess source = (await Kept(store.OpenAsync("http://h/f")))!;
         Assert.Equal(file.Length, source.Length);
         Assert.Equal(1, server.Requests);
         Assert.Equal($"bytes=-{HttpFileStore.TailRequest}", Range(server.Seen.Single()));
@@ -131,6 +145,11 @@ public sealed class HttpFileStoreTests
         Assert.Equal(2, server.Requests);
         Assert.All(server.Seen, r => Assert.Equal(HttpMethod.Get, r.Method)); // never HEAD
         Assert.All(server.Seen, r => Assert.Contains("identity", r.Headers.AcceptEncoding.ToString()));
+        // Disposed, the source releases its end and reads nothing more, held or not.
+        ((IDisposable)source).Dispose();
+        Assert.Throws<ObjectDisposedException>(() => source.ReadAt(file.Length - 100, buffer));
+        Assert.Throws<ObjectDisposedException>(() => source.ReadAt(10, buffer));
+        Assert.Equal(2, server.Requests);
     }
 
     /// <summary>
@@ -149,20 +168,20 @@ public sealed class HttpFileStoreTests
         server.Put("/large", large);
         server.Put("/small", small);
         server.Put("/large2", large);
-        IRandomAccess source = (await store.OpenAsync("http://h/large"))!;
+        IRandomAccess source = (await Kept(store.OpenAsync("http://h/large")))!;
         Assert.Equal(large.Length, source.Length);
         Assert.Equal(3, server.Requests); // the suffix (not retried), the head, the tail
         byte[] buffer = new byte[100];
         Assert.Equal(100, await source.ReadAtAsync(large.Length - 100, buffer, default));
         Assert.Equal(large[^100..], buffer);
         Assert.Equal(3, server.Requests); // from the tail
-        IRandomAccess whole = (await store.OpenAsync("http://h/small"))!;
+        IRandomAccess whole = (await Kept(store.OpenAsync("http://h/small")))!;
         Assert.Equal(4, server.Requests); // the head held it whole; no suffix asked again on this host
         Assert.Equal(1000, whole.ReadAt(0, new byte[1000]));
         Assert.Equal(4, server.Requests);
-        Assert.Equal(large.Length, (await store.OpenAsync("http://h/large2"))!.Length);
+        Assert.Equal(large.Length, (await Kept(store.OpenAsync("http://h/large2")))!.Length);
         Assert.Equal(6, server.Requests);
-        Assert.Null(await store.OpenAsync("http://h/missing"));
+        Assert.Null(await Kept(store.OpenAsync("http://h/missing")));
     }
 
     [Fact]
@@ -172,14 +191,14 @@ public sealed class HttpFileStoreTests
         byte[] small = Bytes(500);
         server.Put("/small", small);
         server.Put("/empty", []);
-        IRandomAccess source = (await store.OpenAsync("http://h/small"))!;
+        IRandomAccess source = (await Kept(store.OpenAsync("http://h/small")))!;
         Assert.Equal(500, source.Length);
         byte[] all = new byte[500];
         Assert.Equal(500, await source.ReadAtAsync(0, all, default));
         Assert.Equal(small, all);
         Assert.Equal(1, server.Requests); // the tail held it whole
-        Assert.Equal(0, (await store.OpenAsync("http://h/empty"))!.Length);
-        Assert.Null(await store.OpenAsync("http://h/missing"));
+        Assert.Equal(0, (await Kept(store.OpenAsync("http://h/empty")))!.Length);
+        Assert.Null(await Kept(store.OpenAsync("http://h/missing")));
         Assert.Null(await store.StatAsync("http://h/missing"));
         StoredFile stat = (await store.StatAsync("http://h/small"))!.Value;
         Assert.Equal(500, stat.Size);
@@ -195,20 +214,25 @@ public sealed class HttpFileStoreTests
         server.IgnoreRanges = true;
         byte[] file = Bytes(250_000);
         server.Put("/f", file);
-        IRandomAccess opened = (await store.OpenAsync("http://h/f"))!;
+        IRandomAccess opened = (await Kept(store.OpenAsync("http://h/f")))!;
         byte[] part = new byte[1000];
         Assert.Equal(1000, opened.ReadAt(5000, part));
         Assert.Equal(file[5000..6000], part);
         // Opened with its size known, the first ranged read gets the whole file: kept for the next reads.
-        IRandomAccess known = await store.OpenAsync(new StoredFile("http://h/f", file.Length));
+        IRandomAccess known = await Kept(store.OpenAsync(new StoredFile("http://h/f", file.Length)));
         int before = server.Requests;
         Assert.Equal(1000, await known.ReadAtAsync(100_000, part, default));
         Assert.Equal(file[100_000..101_000], part);
         Assert.Equal(1000, await known.ReadAtAsync(7, part, default));
         Assert.Equal(before + 1, server.Requests);
 
+        // A whole file of another size than the one opened: changed since.
+        IRandomAccess stale = await Kept(store.OpenAsync(new StoredFile("http://h/f", file.Length + 1)));
+        var changed = await Assert.ThrowsAnyAsync<IOException>(async () => await stale.ReadAtAsync(0, part, default));
+        Assert.Contains($"changed while it was read ({file.Length} bytes, {file.Length + 1} before)", changed.Message);
+
         server.Put("/big", Bytes(400_000));
-        var error = await Assert.ThrowsAnyAsync<IOException>(async () => await store.OpenAsync("http://h/big"));
+        var error = await Assert.ThrowsAnyAsync<IOException>(async () => await Kept(store.OpenAsync("http://h/big")));
         Assert.Contains("WholeFileLimit", error.Message);
     }
 
@@ -220,7 +244,7 @@ public sealed class HttpFileStoreTests
         var (server, store) = Serve();
         server.Validators = validators;
         server.Put("/f", Bytes(200_000));
-        IRandomAccess source = (await store.OpenAsync("http://h/f"))!;
+        IRandomAccess source = (await Kept(store.OpenAsync("http://h/f")))!;
         server.Put("/f", Bytes(200_000)); // a new version
         var error = await Assert.ThrowsAnyAsync<IOException>(async () => await source.ReadAtAsync(0, new byte[10], default));
         Assert.Contains("changed while it was read", error.Message);
@@ -233,10 +257,38 @@ public sealed class HttpFileStoreTests
         var (server, store) = Serve();
         server.CheckConditions = false;
         server.Put("/f", Bytes(200_000));
-        IRandomAccess source = (await store.OpenAsync("http://h/f"))!;
+        IRandomAccess source = (await Kept(store.OpenAsync("http://h/f")))!;
         server.Put("/f", Bytes(200_000));
         var error = await Assert.ThrowsAnyAsync<IOException>(async () => await source.ReadAtAsync(0, new byte[10], default));
         Assert.Contains("changed while it was read", error.Message);
+    }
+
+    /// <summary>
+    /// A file opened by its end, whose server then sends the whole file for a range: the whole file replaces the end it
+    /// held (both native memory) and serves every later read; disposed, the source releases it and refuses reads.
+    /// </summary>
+    [Fact]
+    public async Task AWholeFileSentLater_ReplacesTheHeldEnd_AndIsReleasedWithTheSource()
+    {
+        var (server, store) = Serve(Quick with { WholeFileLimit = 300_000 });
+        byte[] file = Bytes(200_000);
+        server.Put("/f", file);
+        IRandomAccess source = (await store.OpenAsync("http://h/f"))!;
+        byte[] part = new byte[100];
+        Assert.Equal(100, source.ReadAt(file.Length - 100, part)); // the end held
+        Assert.Equal(file[^100..], part);
+        server.IgnoreRanges = true;
+        Assert.Equal(100, await source.ReadAtAsync(10, part, default)); // the whole file sent: kept
+        Assert.Equal(file[10..110], part);
+        int requests = server.Requests;
+        Assert.Equal(100, source.ReadAt(file.Length - 100, part));
+        Assert.Equal(file[^100..], part);
+        Assert.Equal(100, source.ReadAt(50_000, part));
+        Assert.Equal(file[50_000..50_100], part);
+        Assert.Equal(requests, server.Requests); // from the whole file held
+        ((IDisposable)source).Dispose();
+        Assert.Throws<ObjectDisposedException>(() => source.ReadAt(file.Length - 100, part));
+        ((IDisposable)source).Dispose(); // once
     }
 
     /// <summary>Opened with its size only (a listing's), a file takes its version from the first answer and requires it after.</summary>
@@ -245,7 +297,7 @@ public sealed class HttpFileStoreTests
     {
         var (server, store) = Serve();
         server.Put("/f", Bytes(200_000));
-        IRandomAccess source = await store.OpenAsync(new StoredFile("http://h/f", 200_000));
+        IRandomAccess source = await Kept(store.OpenAsync(new StoredFile("http://h/f", 200_000)));
         Assert.Equal(10, await source.ReadAtAsync(0, new byte[10], default));
         Assert.False(server.Seen.Last().Headers.Contains("If-Match"));
         server.Put("/f", Bytes(200_000));
@@ -261,7 +313,7 @@ public sealed class HttpFileStoreTests
             var (server, store) = Serve();
             server.Validators = validators;
             server.Put("/f", Bytes(200_000));
-            IRandomAccess source = (await store.OpenAsync("http://h/f"))!;
+            IRandomAccess source = (await Kept(store.OpenAsync("http://h/f")))!;
             server.Put("/f", Bytes(200_000));
             Assert.Equal(10, await source.ReadAtAsync(0, new byte[10], default)); // nothing to check against
             HttpRequestMessage last = server.Seen.Last();
@@ -276,15 +328,15 @@ public sealed class HttpFileStoreTests
         var (server, store) = Serve(Quick with { Headers = new Dictionary<string, string> { ["X-Token"] = "secret" } });
         server.Put("/f", Bytes(1000));
         server.FailNext = 2;
-        Assert.Equal(1000, (await store.OpenAsync("http://h/f"))!.Length);
+        Assert.Equal(1000, (await Kept(store.OpenAsync("http://h/f")))!.Length);
         Assert.Equal(3, server.Requests);
         Assert.All(server.Seen, r => Assert.Equal("secret", r.Headers.GetValues("X-Token").Single()));
         server.Compress = true;
-        var error = await Assert.ThrowsAnyAsync<IOException>(async () => await store.OpenAsync("http://h/f"));
+        var error = await Assert.ThrowsAnyAsync<IOException>(async () => await Kept(store.OpenAsync("http://h/f")));
         Assert.Contains("compressed", error.Message);
         // A file gone between reads.
         server.Compress = false;
-        IRandomAccess source = await store.OpenAsync(new StoredFile("http://h/gone", 1000));
+        IRandomAccess source = await Kept(store.OpenAsync(new StoredFile("http://h/gone", 1000)));
         await Assert.ThrowsAsync<FileNotFoundException>(async () => await source.ReadAtAsync(0, new byte[10], default));
     }
 

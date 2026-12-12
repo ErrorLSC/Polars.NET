@@ -1,9 +1,17 @@
 namespace Kaminari.Seseragi.Files.IO;
 
-/// <summary>Bytes in memory read at offsets: a whole small file kept from its first read.</summary>
-internal sealed class MemoryRandomAccess(ReadOnlyMemory<byte> bytes) : IRandomAccess, ILocalSource
+/// <summary>
+/// Bytes in memory read at offsets: a whole small file kept from its first read. With an owner (native memory), the
+/// bytes are valid until the source is disposed, which releases them: its one owner does so after its last read.
+/// </summary>
+internal sealed class MemoryRandomAccess(ReadOnlyMemory<byte> bytes, IDisposable? owner = null) : IRandomAccess, ILocalSource, IDisposable
 {
+    private IDisposable? _owner = owner;
+
     public long Length => bytes.Length;
+
+    /// <summary>Releases the bytes, when owned (once).</summary>
+    public void Dispose() => Interlocked.Exchange(ref _owner, null)?.Dispose();
 
     public bool TryGetMemory(out ReadOnlyMemory<byte> memory)
     {

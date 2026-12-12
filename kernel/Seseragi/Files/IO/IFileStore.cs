@@ -35,11 +35,18 @@ public interface IFileStore
     /// <summary>The file at <paramref name="path"/>; null when there is none (or it is a directory).</summary>
     ValueTask<StoredFile?> StatAsync(string path, CancellationToken cancellationToken = default);
 
-    /// <summary>Opens a file whose size is known (from a listing, or a log of the files), without asking the store for it.</summary>
+    /// <summary>
+    /// Opens a file whose size is known (from a listing, or a log of the files), without asking the store for it. A
+    /// source may hold what it read (its end, the whole file) or a handle: one that is <see cref="IDisposable"/> (or
+    /// <see cref="IAsyncDisposable"/>) is disposed by its caller after its last read.
+    /// </summary>
     /// <exception cref="FileNotFoundException">The file does not exist.</exception>
     ValueTask<IRandomAccess> OpenAsync(StoredFile file, CancellationToken cancellationToken = default);
 
-    /// <summary>Opens the file at <paramref name="path"/>, learning its size; null when there is none.</summary>
+    /// <summary>
+    /// Opens the file at <paramref name="path"/>, learning its size (and, as a rule, holding its end); null when there
+    /// is none. The source is disposed as <see cref="OpenAsync(StoredFile, CancellationToken)"/> says.
+    /// </summary>
     ValueTask<IRandomAccess?> OpenAsync(string path, CancellationToken cancellationToken = default);
 }
 

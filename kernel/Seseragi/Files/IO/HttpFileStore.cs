@@ -112,7 +112,7 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
                     case HttpStatusCode.RequestedRangeNotSatisfiable when response.Content.Headers.ContentRange is { Length: 0 }:
                         return new Opened(new MemoryRandomAccess(ReadOnlyMemory<byte>.Empty)); // an empty file
                     case HttpStatusCode.OK when response.Content.Headers.ContentLength is <= TailRequest:
-                        return new Opened(new MemoryRandomAccess(await Whole(response, path, async: true, ct).ConfigureAwait(false))); // small: whole
+                        return new Opened(Kept(await Whole(response, path, async: true, ct).ConfigureAwait(false))); // small: whole
                     case HttpStatusCode.PartialContent:
                         return new Opened(await Tail(response, path, ct).ConfigureAwait(false));
                     case HttpStatusCode.PreconditionFailed:
@@ -134,7 +134,7 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
                 case HttpStatusCode.RequestedRangeNotSatisfiable when response.Content.Headers.ContentRange is { Length: 0 }:
                     return new Opened(new MemoryRandomAccess(ReadOnlyMemory<byte>.Empty));
                 case HttpStatusCode.OK:
-                    return new Opened(new MemoryRandomAccess(await Whole(response, path, async: true, ct).ConfigureAwait(false)));
+                    return new Opened(Kept(await Whole(response, path, async: true, ct).ConfigureAwait(false)));
             }
             Check(response, path);
             _noSuffix[host] = true; // explicit ranges answered where the suffix was not: go there at once from now on
@@ -146,7 +146,7 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
         return await _sender.SendAsync(() => Request(path, $"bytes={size - TailRequest}-{size - 1}", null), async (response, _, ct) =>
         {
             if (response.StatusCode == HttpStatusCode.NotFound) throw new FileNotFoundException($"'{path}' no longer exists.", path);
-            if (response.StatusCode == HttpStatusCode.OK) return new MemoryRandomAccess(await Whole(response, path, async: true, ct).ConfigureAwait(false));
+            if (response.StatusCode == HttpStatusCode.OK) return Kept(await Whole(response, path, async: true, ct).ConfigureAwait(false));
             Check(response, path);
             return await Tail(response, path, ct).ConfigureAwait(false);
         }, cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -171,10 +171,22 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
         ContentRangeHeaderValue range = response.Content.Headers.ContentRange!;
         if (range.From is not { } from || range.To is not { } to || to < from || to >= size)
             throw new HttpAnswerException($"{path}: the server answered an impossible range ({range}).");
-        byte[] held = new byte[(int)(to - from + 1)];
-        await ReadExactlyAsync(response, held, async: true, ct).ConfigureAwait(false);
-        return new HttpSource(this, path, size, etag, lastModified, new HeldBytes(from, held));
+        // Read into whole before it is looked at: taken as it is.
+        var held = new NativeByteBuffer((int)(to - from + 1), pooled: true);
+        try
+        {
+            await ReadExactlyAsync(response, held.Memory, async: true, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            held.Release();
+            throw;
+        }
+        return new HttpSource(this, path, size, etag, lastModified, new HeldBytes(from, held.Memory, held));
     }
+
+    /// <summary>A whole file read into native memory, as a source that frees it when disposed.</summary>
+    private static MemoryRandomAccess Kept(NativeByteBuffer whole) => new(whole.Memory, whole);
 
     /// <summary>A GET of <paramref name="url"/>, ranged, with the store's headers and the version required.</summary>
     private HttpRequestMessage Request(string url, string range, HttpSource? source)
@@ -215,16 +227,28 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
     /// <summary>A strong entity tag (weak ones cannot be required of ranges).</summary>
     private static string? StrongTag(string? etag) => etag is { Length: > 0 } && !etag.StartsWith("W/", StringComparison.Ordinal) ? etag : null;
 
-    /// <summary>The whole content of an answer that ignored the range, when within <see cref="HttpFileStoreOptions.WholeFileLimit"/>.</summary>
-    private async ValueTask<byte[]> Whole(HttpResponseMessage response, string path, bool async, CancellationToken ct)
+    /// <summary>
+    /// The whole content of an answer that ignored the range, when within <see cref="HttpFileStoreOptions.WholeFileLimit"/>,
+    /// in native memory (the caller's to release).
+    /// </summary>
+    private async ValueTask<NativeByteBuffer> Whole(HttpResponseMessage response, string path, bool async, CancellationToken ct)
     {
         Check(response, path);
         long length = response.Content.Headers.ContentLength
             ?? throw new HttpAnswerException($"{path}: the server ignores ranged requests and tells no size.");
         if (length > _options.WholeFileLimit)
             throw new HttpAnswerException($"{path}: the server ignores ranged requests, and the file ({length} bytes) is larger than HttpFileStoreOptions.WholeFileLimit ({_options.WholeFileLimit}).");
-        byte[] whole = new byte[length];
-        await ReadExactlyAsync(response, whole, async, ct).ConfigureAwait(false);
+        // Read into whole before it is looked at: taken as it is.
+        var whole = new NativeByteBuffer(checked((int)length), pooled: true);
+        try
+        {
+            await ReadExactlyAsync(response, whole.Memory, async, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            whole.Release();
+            throw;
+        }
         return whole;
     }
 
@@ -248,12 +272,20 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
 
     /// <summary>
     /// A file of the store read by ranges: the tail read when it was opened is served from memory; a server ignoring
-    /// ranges gives the whole file, kept (within the limit).
+    /// ranges gives the whole file, kept (within the limit) in place of the tail. What it holds is native memory,
+    /// released when the source is disposed (a read after that fails).
     /// </summary>
     private sealed class HttpSource(HttpFileStore store, string url, long length, string? etag, DateTimeOffset? lastModified, HeldBytes? tail)
-        : IRandomAccess, IStoredSource
+        : IRandomAccess, IStoredSource, IDisposable
     {
         private HeldBytes? _held = tail;
+        private int _disposed;
+
+        public void Dispose()
+        {
+            Volatile.Write(ref _disposed, 1);
+            Interlocked.Exchange(ref _held, null)?.Dispose();
+        }
 
         public long Length => length;
 
@@ -282,9 +314,14 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
 
         private bool Held(long offset, Span<byte> destination)
         {
-            if (Volatile.Read(ref _held) is not var (start, bytes) || offset < start || offset + destination.Length > start + bytes.Length) return false;
-            bytes.AsSpan((int)(offset - start), destination.Length).CopyTo(destination);
-            return true;
+            // A hold released while copied was replaced (by the whole file: copied from that) or the source disposed.
+            while (Volatile.Read(ref _held) is { } held && held.Holds(offset, destination.Length))
+            {
+                if (held.TryCopy(offset, destination)) return true;
+                if (ReferenceEquals(Volatile.Read(ref _held), held)) break;
+            }
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            return false;
         }
 
         /// <summary>A ranged GET into <paramref name="destination"/>; without <paramref name="async"/> every step on this thread (complete when it returns).</summary>
@@ -300,11 +337,21 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
             if (response.StatusCode == HttpStatusCode.OK)
             {
                 // The range was ignored: the whole file, kept for the reads to come.
-                byte[] whole = await store.Whole(response, url, async, ct).ConfigureAwait(false);
-                if (whole.Length != length) throw new HttpAnswerException($"{url}: the file changed while it was read ({whole.Length} bytes, {length} before).");
-                Volatile.Write(ref _held, new HeldBytes(0, whole));
-                whole.AsSpan((int)offset, destination.Length).CopyTo(destination.Span);
-                return destination.Length;
+                NativeByteBuffer whole = await store.Whole(response, url, async, ct).ConfigureAwait(false);
+                if (whole.Capacity is var sent && sent != length)
+                {
+                    whole.Release();
+                    throw new HttpAnswerException($"{url}: the file changed while it was read ({sent} bytes, {length} before).");
+                }
+                var kept = new HeldBytes(0, whole.Memory, whole);
+                Interlocked.Exchange(ref _held, kept)?.Dispose();
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    // Disposed while the whole file came: nothing keeps it.
+                    Interlocked.CompareExchange(ref _held, null, kept);
+                    kept.Dispose();
+                }
+                return kept.TryCopy(offset, destination.Span) ? destination.Length : throw new ObjectDisposedException(nameof(HttpSource));
             }
             Check(response, url);
             // A server not checking the version asked for is checked here: an answer of another version is a change.
@@ -318,9 +365,6 @@ public sealed class HttpFileStore(HttpClient? client = null, HttpFileStoreOption
         }
     }
 }
-
-/// <summary>Bytes of a file held in memory, from <paramref name="Start"/>.</summary>
-internal sealed record HeldBytes(long Start, byte[] Bytes);
 
 /// <summary>A source that tells the file it reads, with the version it was opened at (to open it again without asking).</summary>
 internal interface IStoredSource

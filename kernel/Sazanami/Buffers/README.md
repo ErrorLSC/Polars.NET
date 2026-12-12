@@ -19,6 +19,7 @@ writer of your own.
 | A read-only `Stream` over memory wherever it lives | `ReadOnlyMemoryStream` |
 | A few scratch buffers kept between units of work, shared by threads | `NativeBufferPool` (`Rent` / `Return`) |
 | `Memory<byte>` over native bytes another owner keeps | `PointerMemory` (`Of`) |
+| Bytes of a file held from an offset (its end, read on opening), copied out by several threads, released once | `HeldBytes` (`Holds`, `TryCopy`) |
 | The address of a memory manager's bytes, without pinning | `INativeMemory` (`Pointer`) |
 | A file mapped read-only, its ranges as memory without copying | `MappedFile` (`Open`, `TryAcquire` / `Release`, `Range`, `At`) |
 | The bytes of a `MemoryStream`, read in place | `MemoryStreams.TryGetBytes` |

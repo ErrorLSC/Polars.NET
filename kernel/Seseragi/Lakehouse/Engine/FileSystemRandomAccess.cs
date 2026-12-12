@@ -21,11 +21,8 @@ internal class FileSystemRandomAccess(IFileSystem fileSystem, string path, long 
 {
     private string? _version = version;
 
-    // The held tail, null once disposed; a copy out of it and its release are done under the lock (no read of freed
-    // memory).
-    private FileTail? _tail = tail;
-    private readonly int _held = tail?.Length ?? 0;
-    private readonly object _lock = new();
+    // The held tail: copies out of it and its release exclude each other (no read of freed memory).
+    private readonly HeldBytes? _held = tail is null ? null : new HeldBytes(length - tail.Length, tail.Memory, tail);
 
     /// <inheritdoc/>
     public long Length => length;
@@ -61,26 +58,13 @@ internal class FileSystemRandomAccess(IFileSystem fileSystem, string path, long 
     }
 
     /// <summary>Releases the held tail.</summary>
-    public void Dispose()
-    {
-        FileTail? held;
-        lock (_lock)
-        {
-            held = _tail;
-            _tail = null;
-        }
-        held?.Dispose();
-    }
+    public void Dispose() => _held?.Dispose();
 
+    /// <summary>Whether the bytes were served from the held tail; a read of it once released fails.</summary>
     private bool Held(long offset, Span<byte> destination)
     {
-        if (_held == 0 || offset < length - _held) return false;
-        lock (_lock)
-        {
-            ObjectDisposedException.ThrowIf(_tail is null, this);
-            _tail.Span.Slice((int)(offset - (length - _held)), destination.Length).CopyTo(destination);
-        }
-        return true;
+        if (_held is null || !_held.Holds(offset, destination.Length)) return false;
+        return _held.TryCopy(offset, destination) ? true : throw new ObjectDisposedException(GetType().Name, "The source was disposed: its held end is released.");
     }
 
     private async ValueTask<int> ReadAsync(long offset, Memory<byte> destination, bool async, CancellationToken cancellationToken)
