@@ -116,9 +116,7 @@ internal static class RewriteManifests
 
     /// <summary>The table's <c>commit.manifest.target-size-bytes</c> (8 MiB when it sets none).</summary>
     internal static long TargetSize(TableMetadata m) =>
-        m.Properties.TryGetValue("commit.manifest.target-size-bytes", out string? v) && long.TryParse(v, NumberStyles.None, CultureInfo.InvariantCulture, out long n) && n > 0
-            ? n
-            : DefaultTargetSize;
+        TableProperties.Long(m.Properties, "commit.manifest.target-size-bytes") is long n && n > 0 ? n : DefaultTargetSize;
 
     /// <summary>
     /// The live entries of <paramref name="chosen"/> written as <paramref name="count"/> manifests at most: partitioned,

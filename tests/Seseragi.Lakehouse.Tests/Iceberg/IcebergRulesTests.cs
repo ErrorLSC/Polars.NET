@@ -239,6 +239,25 @@ public sealed class IcebergRulesTests
     }
 
     [Fact]
+    public void Whole_number_properties_read_as_Java_parses_them_and_refuse_the_rest()
+    {
+        Dictionary<string, string> p = new() { ["plus"] = "+5", ["minus"] = "-5", ["zeros"] = "007", ["big"] = "3000000000" };
+        Assert.Equal((5L, -5L, 7L, 3_000_000_000L), (TableProperties.Long(p, "plus"), TableProperties.Long(p, "minus"), TableProperties.Long(p, "zeros"), TableProperties.Long(p, "big")));
+        Assert.Null(TableProperties.Long(p, "unset"));
+        Assert.Null(TableProperties.Int(p, "unset"));
+        Assert.Equal("The table's big is '3000000000', which is not a whole number of 32 bits: give one (digits, no spaces), or remove the property for its default.",
+            Assert.Throws<IcebergException>(() => TableProperties.Int(p, "big")).Message);
+        string[] bads = [" 5", "5 ", "5.0", "", "1e3", "0x10", "١٢", "--5"];
+        foreach (string bad in bads)
+            Assert.Equal($"The table's k is '{bad}', which is not a whole number: give one (digits, no spaces), or remove the property for its default.",
+                Assert.Throws<IcebergException>(() => TableProperties.Long(new Dictionary<string, string> { ["k"] = bad }, "k")).Message);
+        // Where a commit reads them: refused, not passed over for the default.
+        Assert.Contains("commit.retry.num-retries is 'four', which is not a whole number",
+            Assert.Throws<IcebergException>(() => RetryPolicy.Of(new Dictionary<string, string> { ["commit.retry.num-retries"] = "four" })).Message);
+        Assert.Equal(7, RetryPolicy.Of(new Dictionary<string, string> { ["commit.retry.num-retries"] = "+7" }).Retries);
+    }
+
+    [Fact]
     public void The_summary_counts_partitions_whose_texts_join_alike_apart()
     {
         // Two string partition fields: ("a\u0001b", "c") and ("a", "b\u0001c") are two partitions.

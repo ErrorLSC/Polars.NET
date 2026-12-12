@@ -52,8 +52,7 @@ internal sealed class MetricsConfig
         MetricsMode defaults = properties.TryGetValue("write.metadata.metrics.default", out string? d)
             ? MetricsMode.Parse(d, "write.metadata.metrics.default")
             : MetricsMode.Default;
-        int limit = properties.TryGetValue("write.metadata.metrics.max-inferred-column-defaults", out string? l)
-                    && int.TryParse(l, NumberStyles.None, CultureInfo.InvariantCulture, out int n) ? n : 100;
+        int limit = TableProperties.Int(properties, "write.metadata.metrics.max-inferred-column-defaults") ?? 100;
         // Explicitly configured defaults apply to every column; inferred ones to the first columns only.
         bool explicitDefault = d is not null;
         int given = 0;

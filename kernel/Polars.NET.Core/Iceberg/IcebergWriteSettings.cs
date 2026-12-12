@@ -96,7 +96,7 @@ internal static class IcebergWriteSettings
         long stripe = 64L << 20;
         if (p.TryGetValue(stripeKey, out string? s))
         {
-            stripe = long.TryParse(s.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long n) && n > 0
+            stripe = TableProperties.Long(p, stripeKey, "give a positive number of bytes") is long n && n > 0
                 ? n
                 : throw new IcebergException($"The table's {stripeKey} is '{s}', which is not a positive number of bytes.");
             // A stream of a stripe is held in one buffer of at most 2 GiB, and a stripe passes its size by up to a segment
@@ -263,10 +263,7 @@ internal static class IcebergWriteSettings
             format == TableFileFormat.Avro ? AvroCompression(p, deletes: true) : NoCompression.Instance, rowGroup,
             format == TableFileFormat.Orc ? OrcOptions(p, deletes: true) : null);
 
-        long? Bytes(string key) =>
-            p.TryGetValue(key, out string? v) && long.TryParse(v.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out long n) && n > 0
-                ? n
-                : null;
+        long? Bytes(string key) => TableProperties.Long(p, key) is long n && n > 0 ? n : null;
     }
 
     /// <summary>A compression level property: null when not set (or blank).</summary>
@@ -274,9 +271,7 @@ internal static class IcebergWriteSettings
     private static int? Level(IReadOnlyDictionary<string, string> p, string property, string codec)
     {
         if (!p.TryGetValue(property, out string? l) || string.IsNullOrWhiteSpace(l)) return null;
-        return int.TryParse(l.Trim(), System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out int n)
-            ? n
-            : throw new IcebergException($"The table's {property} is '{l}', which is not a whole number: give the {codec} level as one.");
+        return TableProperties.Int(p, property, $"give the {codec} level as one");
     }
 
     private static IcebergException NotALevel(string property, int level, string codec, string levels) =>
@@ -284,7 +279,5 @@ internal static class IcebergWriteSettings
 
     /// <summary>The size a data file is cut at on disk: <c>write.target-file-size-bytes</c>, 512 MiB by default.</summary>
     internal static ulong TargetFileSize(IReadOnlyDictionary<string, string> p) =>
-        p.TryGetValue("write.target-file-size-bytes", out string? v) && ulong.TryParse(v, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out ulong n) && n > 0
-            ? n
-            : 512UL * 1024 * 1024;
+        TableProperties.Long(p, "write.target-file-size-bytes") is long n && n > 0 ? (ulong)n : 512UL * 1024 * 1024;
 }

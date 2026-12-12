@@ -130,7 +130,5 @@ internal sealed class PathTarget(IWritableFileSystem fileSystem, PathTable table
 
     /// <summary>How many earlier metadata files the metadata log keeps (<c>write.metadata.previous-versions-max</c>).</summary>
     private static int PreviousVersionsMax(TableMetadata m) =>
-        m.Properties.TryGetValue("write.metadata.previous-versions-max", out string? v) && int.TryParse(v, NumberStyles.None, CultureInfo.InvariantCulture, out int n)
-            ? n
-            : MetadataJson.DefaultPreviousVersionsMax;
+        TableProperties.Int(m.Properties, "write.metadata.previous-versions-max") ?? MetadataJson.DefaultPreviousVersionsMax;
 }

@@ -50,8 +50,8 @@ internal static class ExpireSnapshots
         if (olderThan < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(olderThan), olderThan, "olderThan is an age: zero or more.");
         long cutoff = nowMs - (long)(olderThan ?? Millis(m, "history.expire.max-snapshot-age-ms") ?? DefaultMaxSnapshotAge).TotalMilliseconds;
-        int minimum = retainLast ?? (int?)Number(m, "history.expire.min-snapshots-to-keep") ?? 1;
-        long maxRefAge = Number(m, "history.expire.max-ref-age-ms") ?? long.MaxValue;
+        int minimum = retainLast ?? TableProperties.Int(m.Properties, "history.expire.min-snapshots-to-keep") ?? 1;
+        long maxRefAge = TableProperties.Long(m.Properties, "history.expire.max-ref-age-ms") ?? long.MaxValue;
 
         Dictionary<long, Snapshot> byId = m.Snapshots.ToDictionary(static s => s.SnapshotId);
         List<string> removedRefs = [];
@@ -236,8 +236,5 @@ internal static class ExpireSnapshots
                                        + "other tables' too, and deleting them could break those). Set gc.enabled to true if no other table uses its files.");
     }
 
-    private static long? Number(TableMetadata m, string key) =>
-        m.Properties.TryGetValue(key, out string? v) && long.TryParse(v.Trim(), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long n) ? n : null;
-
-    private static TimeSpan? Millis(TableMetadata m, string key) => Number(m, key) is long ms ? TimeSpan.FromMilliseconds(ms) : null;
+    private static TimeSpan? Millis(TableMetadata m, string key) => TableProperties.Long(m.Properties, key) is long ms ? TimeSpan.FromMilliseconds(ms) : null;
 }
