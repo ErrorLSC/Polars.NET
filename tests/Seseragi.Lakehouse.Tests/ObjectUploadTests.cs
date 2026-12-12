@@ -126,11 +126,14 @@ public class ObjectUploadTests
     }
 
     [Fact]
-    public async Task S3_AnotherCreateInProgress_409UntilTheRetriesRunOut_IsRefused()
+    public async Task S3_A_completion_beside_another_operation_409_is_refused_at_once_and_aborted()
     {
+        // AWS answers 409 to a conditional completion beside a delete of the key, and 409 to every later completion of
+        // that upload (it stays listed): asking again cannot help.
         using var store = new FakeS3 { ConditionalAnswer = 409 };
         Assert.False(await Upload(S3(store), "k", create: true, [], Bytes(2, 2)));
-        Assert.Equal(1 + Fast.MaxRetries, store.Seen.Count(s => s.StartsWith("POST /bucket/k?uploadId=", StringComparison.Ordinal)));
+        Assert.Equal(1, store.Seen.Count(s => s.StartsWith("POST /bucket/k?uploadId=", StringComparison.Ordinal)));
+        Assert.StartsWith("DELETE /bucket/k?uploadId=", store.Seen[^1]);
         Assert.Equal(0, store.OpenUploads);
         Assert.False(store.Objects.ContainsKey("k"));
     }

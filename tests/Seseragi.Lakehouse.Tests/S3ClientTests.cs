@@ -108,14 +108,31 @@ public class S3ClientTests
               <NextContinuationToken>abc==</NextContinuationToken>
             </ListBucketResult>
             """;
-        var (objects, next) = S3Client.ParseListing(new MemoryStream(Encoding.UTF8.GetBytes(xml)));
+        var (objects, next) = S3Client.ParseListing(new MemoryStream(Encoding.UTF8.GetBytes(xml)), "t/");
         Assert.Equal(["t/a&b.json", "t/p=東京 50%/c.json"], objects.Select(o => o.Key));
         Assert.Equal([12L, 0L], objects.Select(o => o.Size));
         Assert.Equal(new DateTimeOffset(2026, 11, 11, 10, 0, 1, 500, TimeSpan.Zero), objects[1].LastModified);
         Assert.Equal("abc==", next);
 
-        var (_, last) = S3Client.ParseListing(new MemoryStream(Encoding.UTF8.GetBytes(xml.Replace("<IsTruncated>true", "<IsTruncated>false"))));
+        var (_, last) = S3Client.ParseListing(new MemoryStream(Encoding.UTF8.GetBytes(xml.Replace("<IsTruncated>true", "<IsTruncated>false"))), "t/");
         Assert.Null(last);
+    }
+
+    [Fact]
+    public void A_truncated_listing_without_a_continuation_token_is_refused()
+    {
+        // A store that serves only ListObjectsV1 answers list-type=2 with a V1 page: truncated, a NextMarker, no token.
+        string xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+              <Name>b</Name><Prefix>t/_delta_log/</Prefix><Marker></Marker><NextMarker>t/_delta_log/01.json</NextMarker><MaxKeys>1</MaxKeys><IsTruncated>true</IsTruncated>
+              <Contents><Key>t/_delta_log/01.json</Key><LastModified>2026-11-11T10:00:00.000Z</LastModified><Size>12</Size></Contents>
+            </ListBucketResult>
+            """;
+        var e = Assert.Throws<StorageException>(() => S3Client.ParseListing(new MemoryStream(Encoding.UTF8.GetBytes(xml)), "t/_delta_log/"));
+        Assert.Contains("listing of 't/_delta_log/' is cut short and names no NextContinuationToken", e.Message);
+        Assert.Throws<StorageException>(() => S3Client.ParseListing(new MemoryStream(Encoding.UTF8.GetBytes(
+            xml.Replace("<NextMarker>t/_delta_log/01.json</NextMarker>", "<NextContinuationToken></NextContinuationToken>"))), "t/_delta_log/"));
     }
 
     private static readonly Dictionary<string, string> NoEnvironment = [];

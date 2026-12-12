@@ -333,23 +333,26 @@ internal sealed class S3Client : ObjectStoreClient
 
             var headers = new Dictionary<string, string>(StringComparer.Ordinal);
             if (Create) headers["if-none-match"] = "*";
-            // 409: S3 is completing another conditional write of the key; asking again settles who won.
+            // 409 is not asked again: S3 answers it when another operation on the key (a delete) runs beside the
+            // completion, and every later completion of this upload is 409 too (the upload stays, unusable: AWS says to
+            // upload again). Conditional completions racing each other get one 200 and 412s (AWS, 2026-12-12).
             using StoreResponse response = await client.SendAsync(HttpMethod.Post, Path, Query(), headers,
                 System.Text.Encoding.UTF8.GetBytes(body.ToString()), async, cancellationToken,
-                alsoRetry: Create ? static status => status == HttpStatusCode.Conflict : null,
                 retryAnswer: static answer => answer.Status == HttpStatusCode.OK && IsErrorDocument(answer)).ConfigureAwait(false);
             if (response.IsSuccess) return true;
 
-            // After a retry, the first attempt may have landed with its answer lost: the store then refuses the
-            // condition (MinIO) or no longer knows the upload (404). The upload is gone only once completed (it was
-            // not aborted), so its absence says the object is ours. ETags cannot tell: encrypted parts have no MD5s.
+            // After a retry (of a lost answer or a 5xx), the first attempt may have landed with its answer lost: the
+            // store then refuses the condition (MinIO) or no longer knows the upload (404). The upload is gone only once
+            // completed (it was not aborted; one refused, even with 409, stays listed), so its absence says the object
+            // is ours. ETags cannot tell: encrypted parts have no MD5s.
             if (response.Retried && response.Status is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound
                 && await GoneAsync(async, cancellationToken).ConfigureAwait(false))
                 return true;
             if (Create && response.Status is HttpStatusCode.PreconditionFailed or HttpStatusCode.Conflict)
             {
-                // The key exists (or another writer's create of it is still in progress after the retries): the
-                // upload stays open on the store until it is aborted.
+                // The key exists (412), or another operation on it ran beside the completion (409): ours did not land,
+                // as a refused create says (a table commit then rereads the log and tries again). The upload stays open
+                // on the store until it is aborted.
                 await AbortAsync(async, cancellationToken).ConfigureAwait(false);
                 return false;
             }
@@ -404,11 +407,12 @@ internal sealed class S3Client : ObjectStoreClient
         using StoreResponse response = await SendAsync(HttpMethod.Get, _basePath.Length == 0 ? "/" : _basePath, query, null, null, async, cancellationToken)
             .ConfigureAwait(false);
         if (!response.IsSuccess) throw Failure(response, $"list '{prefix}'");
-        return ParseListing(response.OpenBody());
+        return ParseListing(response.OpenBody(), prefix);
     }
 
-    /// <summary>The objects of a ListObjectsV2 page and the token of the next page, if any.</summary>
-    internal static (List<ObjectInfo> Objects, string? NextToken) ParseListing(Stream xml)
+    /// <summary>The objects of a ListObjectsV2 page (of the keys under <paramref name="prefix"/>) and the token of the next page, if any.</summary>
+    /// <exception cref="StorageException">The page is truncated but names no next page: the store does not serve ListObjectsV2.</exception>
+    internal static (List<ObjectInfo> Objects, string? NextToken) ParseListing(Stream xml, string prefix)
     {
         List<ObjectInfo> objects = [];
         bool truncated = false;
@@ -440,6 +444,11 @@ internal sealed class S3Client : ObjectStoreClient
                     break;
             }
         }
+        // A store that ignores list-type=2 answers a V1 page: truncated, with a NextMarker instead. Listing on would leave
+        // keys out (a Delta log's commits), so it is refused.
+        if (truncated && string.IsNullOrEmpty(next))
+            throw new StorageException($"The store's listing of '{prefix}' is cut short and names no NextContinuationToken: it does not serve S3's "
+                                       + "ListObjectsV2 (list-type=2), and listing on would leave keys out. Use a store that serves ListObjectsV2.");
         return (objects, truncated ? next : null);
     }
 
