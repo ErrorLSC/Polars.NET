@@ -95,11 +95,12 @@ internal static class DecimalText
     /// <summary>
     /// Parses <c>[-+]digits[.digits][e[-+]digits]</c> as an unscaled integer at <paramref name="scale"/>; false when
     /// the value has more fraction digits than the scale holds (non-zero ones) or more than
-    /// <paramref name="precision"/> digits in all.
+    /// <paramref name="precision"/> digits in all (38 at most: a precision past it is taken as 38, a negative one reads nothing).
     /// </summary>
     public static bool TryParse(ReadOnlySpan<byte> text, int precision, int scale, out Int128 unscaled)
     {
         unscaled = 0;
+        if (precision < 0) return false;
         int i = 0;
         bool negative = false;
         if (i < text.Length && text[i] is (byte)'-' or (byte)'+') negative = text[i++] == (byte)'-';
@@ -157,7 +158,7 @@ internal static class DecimalText
             return true;
         }
         if (shift < 0) return false;
-        Int128 limit = Kernels.PowersOfTen.Int128s[precision];
+        Int128 limit = Kernels.PowersOfTen.Int128s[Math.Min(precision, 38)];
         if (digits >= limit) return false;
         // Up a power of ten at a time, refused before the product reaches the limit (10^38 times 10 would wrap).
         Int128 mostBeforeShift = (limit - 1) / 10;

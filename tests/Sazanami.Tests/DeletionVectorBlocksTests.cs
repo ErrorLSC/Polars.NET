@@ -88,6 +88,37 @@ public class DeletionVectorBlocksTests
         }
     }
 
+    [Fact]
+    public void DamagedPayloads_AreRefusedNeverThrown()
+    {
+        // The bytes a CRC-32 lets through, or an inline vector carries, damaged at random: a damaged bitmap is named,
+        // never an exception of another kind.
+        var random = new Random(20261212);
+        int refused = 0;
+        for (int round = 0; round < 4000; round++)
+        {
+            int count = random.Next(1, round % 4 == 0 ? 20_000 : 300);
+            long spread = round % 3 == 0 ? 1L << 40 : 100_000;
+            long[] rows = [.. Enumerable.Range(0, count).Select(_ => random.NextInt64(spread))];
+            using RoaringBitmap64 bitmap = RoaringBitmap64.FromRows(rows);
+            using var payload = new NativeBufferWriter();
+            DeletionVectorBlocks.WritePayload(payload, bitmap);
+            byte[] bad = payload.WrittenSpan.ToArray();
+            int flips = random.Next(1, 4);
+            for (int f = 0; f < flips; f++) bad[random.Next(4, bad.Length)] ^= (byte)(1 << random.Next(8));
+            if (random.Next(4) == 0) bad = bad[..random.Next(4, bad.Length)];
+            using RoaringBitmap64? read = DeletionVectorBlocks.TryReadPayload(bad, out DeletionVectorDamage damage, out string? detail);
+            Assert.True(damage is DeletionVectorDamage.None or DeletionVectorDamage.Bitmap, $"round {round}: {damage}");
+            Assert.Equal(damage == DeletionVectorDamage.None, read is not null);
+            if (damage == DeletionVectorDamage.Bitmap)
+            {
+                Assert.False(string.IsNullOrEmpty(detail));
+                refused++;
+            }
+        }
+        Assert.True(refused > 1000, $"{refused} refused");
+    }
+
     private static long[] Rows(RoaringBitmap64 bitmap)
     {
         var rows = new long[bitmap.Cardinality];

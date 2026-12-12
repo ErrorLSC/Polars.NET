@@ -27,4 +27,4 @@ Parquet checkpoint's rows into actions, the writer of commit lines, file statist
 | `JsonText.cs` | Small JSON texts kept inside the log's strings (operation parameters, field metadata). |
 | `FileStats.cs` | A view of `add.stats` (`numRecords`, `tightBounds`, min, max and null count by column path); `WithLooseBounds` for a file that gains a deletion vector. |
 | `DeletionVectorDescriptor.cs` | Where a deletion vector is (inline, a UUID-relative file, an absolute path): its unique id, file path, inline bytes (Z85 text, decoded by Sazanami's `Z85`). |
-| `DeletionVector.cs` | A deletion vector as a `RoaringBitmap64`: read from its descriptor (checksum and cardinality checked), built, unioned, serialized, written to a file or inline. |
+| `DeletionVector.cs` | A deletion vector as a `RoaringBitmap64`: read from its descriptor (checksum and cardinality checked), built, unioned, serialized, written to a file or inline; its bytes are Sazanami's `DeletionVectorBlocks` (shared with Iceberg). |

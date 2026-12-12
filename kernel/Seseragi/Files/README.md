@@ -122,8 +122,8 @@ their keys' values, files cut, written side by side within a memory budget and p
 written), the format seam (`DatasetFileFormat`), the write around it (`DatasetWriting`: partitions, existing files,
 names, undoing a failed write), typed rows written through it (`DatasetRows`: `RowBatcher` batches handed to the
 write, a refused row giving it up), the writers every format's derive from (`DatasetWriter`, `DatasetRowWriter`: the
-write's members and the one-call writes) and Hive partition paths (`HivePaths`: values rendered and escaped, shared with the
-Delta writer). Each format's datasets live in its own `Datasets/` folder.
+write's members and the one-call writes) and Hive partition paths (`HivePaths`: values rendered and escaped, directories unescaped
+as UTF-8; shared with the Delta writer and CONVERT). Each format's datasets live in its own `Datasets/` folder.
 
 ## Arrow IPC
 

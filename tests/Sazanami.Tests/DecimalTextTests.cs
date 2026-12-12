@@ -26,6 +26,17 @@ public class DecimalTextTests
     }
 
     [Fact]
+    public void Precisions_past_38_read_38_digits_and_negative_ones_nothing()
+    {
+        // A table's metadata may declare decimal(39, 0) or worse: no value has more than 38 digits here.
+        Assert.True(DecimalText.TryParse(new string('9', 38), 39, 0, out Int128 most));
+        Assert.Equal(Int128.Parse(new string('9', 38), CultureInfo.InvariantCulture), most);
+        Assert.False(DecimalText.TryParse("1" + new string('0', 38), 76, 0, out _));
+        Assert.False(DecimalText.TryParse("1", -1, 0, out _));
+        Assert.False(DecimalText.TryParse("0", -1, 0, out _));
+    }
+
+    [Fact]
     public void Utf16_text_is_read_as_ASCII_only()
     {
         Assert.True(DecimalText.TryParse("-12.5", 10, 2, out Int128 value));
