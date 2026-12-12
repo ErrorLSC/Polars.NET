@@ -223,6 +223,8 @@ public class IcebergSchemaEvolutionTests
 
     private sealed record Keyed(long id, int k, float f);
 
+    private sealed record IdN(long id, int n);
+
     /// <summary>
     /// The rows of <paramref name="ids"/> with their partition sources: k 1 or 12, f 0.1 or 2.5, d = k as decimal(10, 2);
     /// <paramref name="widened"/> of the type after its promotion (k long, f double, d decimal(12, 2)).
@@ -271,6 +273,7 @@ public class IcebergSchemaEvolutionTests
                 ["format-version"] = formatVersion, ["write.delete.mode"] = mode, ["write.update.mode"] = mode, ["write.merge.mode"] = mode,
             });
         DataType wider = column switch { "k" => DataType.Int64, "f" => DataType.Float64, _ => DataType.Decimal(12, 2) };
+        long before = Metadata(table).CurrentSnapshotId!.Value;
         Iceberg.AlterTable(table, [IcebergChange.ChangeColumnType(column, wider)]);
 
         Iceberg.Delete(table, Col("id") == 1); // a row of an old file (partition a: k 1; b: k 12)
@@ -284,6 +287,31 @@ public class IcebergSchemaEvolutionTests
         Iceberg.Delete(table, Col("id") == 2);
         Iceberg.RewriteDataFiles(table);
         Assert.Equal([10L, 12], Ids(table));
+
+        // Filtered by the widened column (the partition values prune by its new type), then the snapshot before the
+        // widening by its own schema, whole and filtered (the values of its manifests read widened).
+        Assert.Equal([12L], Ids(table, InA(column, widened: true)));
+        Assert.Equal([1L, 2, 4, 5], Ids(table, null, before));
+        Assert.Equal([1L, 4, 5], Ids(table, InA(column, widened: false), before));
+        Iceberg.Delete(table, InA(column, widened: true));
+        Assert.Equal([10L], Ids(table));
+    }
+
+    /// <summary>The rows of partition a (k 1, f 0.1, d 1.00) by the column's type before or after its widening.</summary>
+    private static Expr InA(string column, bool widened) => column switch
+    {
+        "k" => widened ? Col("k") == Lit(1L) : Col("k") == Lit(1),
+        "f" => widened ? Col("f") == Lit((double)0.1f) : Col("f") == Lit(0.1f),
+        _ => Col("d") == Lit(1).Cast(DataType.Decimal(widened ? 12 : 10, 2)),
+    };
+
+    private static long[] Ids(string table, Expr where, long? snapshotId = null)
+    {
+        using LazyFrame scan = LazyFrame.ScanIceberg(table, snapshotId: snapshotId);
+        using LazyFrame filtered = scan.Filter(where ?? Lit(true));
+        using DataFrame read = filtered.Collect();
+        using DataFrame sorted = read.Sort(Col("id"));
+        return sorted.Column("id").ToArray<long>();
     }
 
     /// <summary>
@@ -302,7 +330,7 @@ public class IcebergSchemaEvolutionTests
         Assert.Equal(["{\"id\":1,\"n\":10}", "{\"id\":2,\"n\":20}"], Rows(table));
 
         Iceberg.Delete(table, Col("id") == 1); // a row of a file of the old spec
-        using (DataFrame more = DataFrame.FromColumns(new { id = new long[] { 3 }, n = new[] { 30 } })) more.WriteIceberg(table);
+        using (DataFrame more = DataFrame.From<IdN>([new(3, 30)])) more.WriteIceberg(table);
         Iceberg.RewriteManifests(table);
         Assert.Equal(["{\"id\":2,\"n\":20}", "{\"id\":3,\"n\":30}"], Rows(table));
         Iceberg.RewriteDataFiles(table);

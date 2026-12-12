@@ -189,6 +189,21 @@ public sealed class IcebergRulesTests
     }
 
     [Fact]
+    public void A_spec_whose_source_no_schema_holds_is_read_as_its_manifests_hold_it()
+    {
+        // Another engine removed every schema with column a (id 1): spec 1's identity(a) values stay ints.
+        TableMetadata gone = TwoSpecs with { Schemas = [new IcebergSchema(0, new IcebergStruct([new(2, "x", false, IcebergPrimitive.Float)]), [])] };
+        using var dir = new TempDirectory("iceberg-gone-");
+        var fs = new LocalFileSystem(dir.Path);
+        ManifestWriter.WriteManifest(fs, "m1.avro", TwoSpecs, TwoSpecs.Spec(1), [new ManifestEntry(EntryStatus.Added, 1, null, null, Content("a", FileContent.Data, 1, [5], 5))]);
+        ContentFile a = Assert.Single(ManifestReader.ReadEntries(fs, ManifestReader.Inline("m1.avro", 1), gone)) with { DataSequenceNumber = 5 };
+        Assert.Equal([5], a.Partition);
+        Assert.Equal(["e"], TableScan.Assign(gone, [a], [Content("e", FileContent.EqualityDeletes, 1, [5], 6)]).Single().EqualityDeletes.Select(d => d.FilePath));
+        // A spec the metadata does not have: read as the manifest holds it too.
+        Assert.Equal([5], Assert.Single(ManifestReader.ReadEntries(fs, ManifestReader.Inline("m1.avro", 7), gone)).Partition);
+    }
+
+    [Fact]
     public void Partition_tuples_whose_texts_join_alike_are_other_keys()
     {
         Assert.NotEqual(PartitionKeys.TupleKey(["a\u0001Stringb"]), PartitionKeys.TupleKey(["a", "b"]));

@@ -7,6 +7,7 @@ using Kaminari.Sazanami.Arrow.TypeSystem;
 using Kaminari.Seseragi.Files.Avro;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
+using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 
 namespace Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 
@@ -148,9 +149,23 @@ internal static class ManifestReader
     public static async ValueTask<IReadOnlyList<ContentFile>> ReadEntriesAsync(IFileSystem fileSystem, ManifestFile manifest, TableMetadata? metadata, bool async,
         CancellationToken cancellationToken) =>
         DecodeEntries(await FileAsync(fileSystem, manifest.Path, "manifest", async, cancellationToken).ConfigureAwait(false), manifest,
-            metadata is null ? null : Writing.ManifestWriter.PartitionType(metadata.Spec(manifest.SpecId), metadata));
+            metadata is null ? null : SourceTypes(metadata, manifest.SpecId));
 
-    private static List<ContentFile> DecodeEntries(FileBytes bytes, ManifestFile manifest, IcebergStruct? partitionType)
+    /// <summary>
+    /// The types an identity or truncate field of a spec takes its values in: its source's in the current schema, else
+    /// in the last schema that has it; null for the other transforms (their values never widen) and for a field the
+    /// table cannot type (its spec or source column unknown to the metadata: its values are read as they are).
+    /// </summary>
+    private static IcebergPrimitive?[]? SourceTypes(TableMetadata metadata, int specId) =>
+        metadata.Specs.FirstOrDefault(s => s.SpecId == specId) is { } spec
+            ? [.. spec.Fields.Select(f => f.Transform.Kind is TransformKind.Identity or TransformKind.Truncate ? SourceType(metadata, f.SourceIds[0]) : null)]
+            : null;
+
+    private static IcebergPrimitive? SourceType(TableMetadata metadata, int id) =>
+        (metadata.CurrentSchema.FindField(id) ?? metadata.Schemas.OrderByDescending(static s => s.SchemaId).Select(s => s.FindField(id)).FirstOrDefault(static f => f is not null))?.Type
+            as IcebergPrimitive;
+
+    private static List<ContentFile> DecodeEntries(FileBytes bytes, ManifestFile manifest, IcebergPrimitive?[]? partitionTypes)
     {
         List<ContentFile> files = [];
         long inheritedRows = 0; // the rows of the data files before, whose first row ids are inherited
@@ -198,7 +213,7 @@ internal static class ManifestReader
                         FilePath = String(filePath, r) ?? throw Missing(path, 100),
                         FileFormat = String(format, r) ?? "PARQUET",
                         SpecId = manifest.SpecId,
-                        Partition = PartitionTuple(partitionValues, r, partitionType),
+                        Partition = PartitionTuple(partitionValues, r, partitionTypes),
                         RecordCount = recordCount,
                         FileSizeInBytes = Long(size, r) ?? 0,
                         ColumnSizes = LongMap(columnSizes, r),
@@ -348,15 +363,15 @@ internal static class ManifestReader
         return result;
     }
 
-    /// <summary>A row's partition tuple, each value of its field's type in <paramref name="type"/> (null: as read).</summary>
-    private static object?[] PartitionTuple(IReadOnlyList<IArrowArray> values, int row, IcebergStruct? type)
+    /// <summary>A row's partition tuple, each value of its field's type in <paramref name="types"/> (null: as read).</summary>
+    private static object?[] PartitionTuple(IReadOnlyList<IArrowArray> values, int row, IcebergPrimitive?[]? types)
     {
         var tuple = new object?[values.Count];
         for (int i = 0; i < tuple.Length; i++)
         {
             object? value = PartitionValue(values[i], row);
             // Widened as Java's Avro reader promotes them (a decimal's unscaled value and scale stay as they are).
-            tuple[i] = (value, type is not null && i < type.Fields.Count ? type.Fields[i].Type : null) switch
+            tuple[i] = (value, types is not null && i < types.Length ? types[i] : null) switch
             {
                 (int v, IcebergPrimitive { Kind: PrimitiveKind.Long }) => (long)v,
                 (float v, IcebergPrimitive { Kind: PrimitiveKind.Double }) => (double)v,

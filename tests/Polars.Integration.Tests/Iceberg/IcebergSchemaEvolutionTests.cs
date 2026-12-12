@@ -5,6 +5,7 @@ using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Writing;
 using Polars.Integration.Tests.Fixtures;
 using Polars.CSharp;
+using static Polars.CSharp.Polars;
 using static Polars.Integration.Tests.Iceberg.IcebergTwins;
 
 namespace Polars.Integration.Tests.Iceberg;
@@ -342,6 +343,58 @@ public class IcebergSchemaEvolutionTests
     private sealed record Merged(long id, string v, int extra);
 
     private sealed record Relabeled(long id, string label, long n, string? note);
+
+    /// <summary>
+    /// Partition sources widened (int to long, float to double), then one dropped: Spark deletes and inserts on its twin,
+    /// we delete, append, overwrite a partition and rewrite manifests on ours. Spark reads ours as it reads its own,
+    /// and we read Spark's (deletes it wrote after the widening, of files written before) as we read ours.
+    /// </summary>
+    [IcebergSparkTheory]
+    [InlineData("2", "merge-on-read")]
+    [InlineData("3", "merge-on-read")]
+    [InlineData("2", "copy-on-write")]
+    public void Widened_and_dropped_partition_sources_read_alike_here_and_in_Spark(string version, string mode)
+    {
+        using var wh = new Warehouse();
+        wh.Spark([.. Twins("w",
+            $"CREATE TABLE {{t}} (id bigint, k int, f float) USING iceberg PARTITIONED BY (k, f) TBLPROPERTIES ('format-version'='{version}', "
+            + $"'write.delete.mode'='{mode}', 'write.update.mode'='{mode}')",
+            "INSERT INTO {t} VALUES (1, 1, 0.1), (2, 12, 2.5), (4, 1, 0.1), (5, 1, 0.1), (6, 12, 2.5)")]);
+        string t = wh.Table("w_ours");
+
+        wh.Spark([.. ((string[])["ALTER COLUMN k TYPE bigint", "ALTER COLUMN f TYPE double"]).Select(static s => $"ALTER TABLE local.db.w_spark {s}"),
+            "DELETE FROM local.db.w_spark WHERE id = 1",
+            "INSERT INTO local.db.w_spark VALUES (8, 1, CAST(CAST(0.1 AS FLOAT) AS DOUBLE)), (10, 12, 2.5)",
+            "SET spark.sql.sources.partitionOverwriteMode=dynamic", // only the partitions written are replaced
+            "INSERT OVERWRITE local.db.w_spark SELECT 12L, 1L, CAST(CAST(0.1 AS FLOAT) AS DOUBLE)",
+            "CALL local.system.rewrite_manifests('db.w_spark')",
+            "DELETE FROM local.db.w_spark WHERE id = 2"]);
+        Polars.CSharp.Iceberg.AlterTable(t, [IcebergChange.ChangeColumnType("k", DataType.Int64), IcebergChange.ChangeColumnType("f", DataType.Float64)]);
+        Polars.CSharp.Iceberg.Delete(t, Col("id") == 1);
+        using (DataFrame rows = DataFrame.From<Widened>([new(8, 1, (double)0.1f), new(10, 12, 2.5)])) rows.WriteIceberg(t);
+        using (DataFrame rows = DataFrame.From<Widened>([new(12, 1, (double)0.1f)])) rows.WriteIceberg(t, IcebergSaveMode.OverwritePartitions);
+        Polars.CSharp.Iceberg.RewriteManifests(t);
+        Polars.CSharp.Iceberg.Delete(t, Col("id") == 2);
+        Assert.Equal(SparkRows(wh, "w_spark"), SparkRows(wh, "w_ours"));
+        Assert.Equal(OurRows(t), OurRows(wh.Table("w_spark")));
+        Assert.Equal(["{\"id\":10,\"k\":12,\"f\":2.5}", "{\"id\":12,\"k\":1,\"f\":0.10000000149011612}", "{\"id\":6,\"k\":12,\"f\":2.5}"],
+            SparkRows(wh, "w_ours"));
+
+        // k dropped (only an older spec partitions by it): its files are deleted from and their manifests written again.
+        // Spark 4.1 + Iceberg 1.12 cannot delete from its own table so by merge-on-read ("Cannot find field 1000: k:
+        // optional unknown", 2026-12-12): there it only reads.
+        bool sparkDeletes = mode == "copy-on-write";
+        wh.Spark([.. (string[])["ALTER TABLE local.db.w_spark DROP PARTITION FIELD k", "ALTER TABLE local.db.w_spark DROP COLUMN k"],
+            .. sparkDeletes ? (string[])["DELETE FROM local.db.w_spark WHERE id = 6"] : [], "CALL local.system.rewrite_manifests('db.w_spark')"]);
+        Polars.CSharp.Iceberg.AlterTable(t, [IcebergChange.DropPartitionField("k"), IcebergChange.DropColumn("k")]);
+        Polars.CSharp.Iceberg.Delete(t, Col("id") == 6);
+        Polars.CSharp.Iceberg.RewriteManifests(t);
+        Assert.Equal(["{\"id\":10,\"f\":2.5}", "{\"id\":12,\"f\":0.10000000149011612}"], SparkRows(wh, "w_ours"));
+        Assert.Equal(SparkRows(wh, "w_spark"), OurRows(wh.Table("w_spark")));
+        if (sparkDeletes) Assert.Equal(OurRows(t), OurRows(wh.Table("w_spark")));
+    }
+
+    private sealed record Widened(long id, long k, double f);
 }
 
 /// <summary>
