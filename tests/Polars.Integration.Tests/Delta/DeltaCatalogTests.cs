@@ -165,6 +165,35 @@ public class CatalogIntegrationTests(MinioFixture _minio) : IAsyncLifetime, ICla
 
     }
     [Fact]
+    [Trait("Catalog", "FileLocation")]
+    public void Test_ScanCatalogTable_AtAFileLocation_ReadsTheDirectoryItsTextNames()
+    {
+        // Unity Catalog names a local table by a file: URI, and takes no raw space in one: a table Spark creates at
+        // file:///dir/ext%20dir/t (UC 0.7, its Spark connector) has its files in the directory ext%20dir, as Hadoop
+        // reads the text; so do we, for the log and the data files alike.
+        var catalog = "main";
+        var schema = "default";
+        var table = $"file_location_{Guid.NewGuid():N}";
+        var expectedToken = "dapi-super-secret-token";
+        string root = Path.Combine(Path.GetTempPath(), $"seseragi_uc_file_{Guid.NewGuid():N}"), dir = Path.Combine(root, "ext%20dir", "t");
+        try
+        {
+            using (DataFrame df = DataFrame.From<IdRow>([new(1), new(2)])) df.WriteDelta(dir, mkdir: true);
+            SetupUnityCatalogMock(catalog, schema, table, "file://" + dir, expectedToken, "unused", "unused");
+            using var uc = new UnityCatalog(_catalogMockServer.Urls[0], expectedToken);
+            using var lf = uc.ScanCatalogTable(catalog, schema, table);
+            using var result = lf.Collect().Sort(["Id"]);
+            Assert.Equal([1, 2], result["Id"].ToArray<int>());
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    private sealed record IdRow(int Id);
+
+    [Fact]
     [Trait("Catalog", "ScanRowIds")]
     public void Test_ScanCatalogTable_ReturnsRowIds_OfATableCreatedWithRowTracking()
     {
