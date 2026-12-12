@@ -1,3 +1,4 @@
+using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Lakehouse.Engine;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Manifests;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
@@ -134,16 +135,13 @@ internal static class OrphanFiles
         private static (string Scheme, string Authority, string Path) Parts(string location)
         {
             string l = location.Trim();
-            int sep = l.IndexOf("://", StringComparison.Ordinal);
-            if (sep < 0 || StorageLocations.IsFileUri(l)) return ("", "", StorageLocations.Comparable(l));
-            string scheme = l[..sep].ToLowerInvariant() switch
+            if (!UrlParts.TryParse(l, out UrlParts url) || StorageLocations.IsFileUri(l)) return ("", "", StorageLocations.Comparable(l));
+            string scheme = url.LowerScheme switch
             {
                 "s3a" or "s3n" => "s3",
                 var s => s,
             };
-            string rest = l[(sep + 3)..];
-            int slash = rest.IndexOf('/');
-            return slash < 0 ? (scheme, rest, "/") : (scheme, rest[..slash], rest[slash..]);
+            return (scheme, url.Authority.ToString(), url.Path.IsEmpty ? "/" : url.Path.ToString());
         }
     }
 }

@@ -313,8 +313,7 @@ internal static class DatasetFiles
         string? first = null;
         foreach (string input in inputs)
         {
-            int end = input.IndexOf("://", StringComparison.Ordinal);
-            string? scheme = end > 0 ? input[..end].ToLowerInvariant() : null;
+            string? scheme = UrlParts.TryParse(input, out UrlParts url) ? url.LowerScheme : null;
             IFileStore store = scheme switch
             {
                 null => LocalFiles,

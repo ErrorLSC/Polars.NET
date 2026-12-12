@@ -1,4 +1,5 @@
 using System.Text;
+using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Metadata;
 using Kaminari.Seseragi.Lakehouse.Iceberg.Transforms;
 using Kaminari.Seseragi.Lakehouse.Storage;
@@ -132,8 +133,7 @@ internal sealed class TableLocations
             throw new IcebergException($"The table at {table} writes its files to {string.Join(" and ", others)}: local directories and buckets cannot be mixed.");
         if (InBucket(table))
         {
-            int scheme = root.IndexOf("://", StringComparison.Ordinal);
-            if (scheme < 0 || root.Length <= scheme + 3) return "";
+            if (!UrlParts.TryParse(root, out UrlParts url) || url.Authority.IsEmpty && url.Path.IsEmpty) return "";
         }
         else if (root.Length == 0)
         {

@@ -1,4 +1,5 @@
 using Kaminari.Sazanami.Network;
+using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Lakehouse.Storage.Http;
 
 namespace Kaminari.Seseragi.Lakehouse.Storage;
@@ -55,11 +56,8 @@ internal static class StorageLocations
     /// </summary>
     public static string EncodeAbsolute(string location)
     {
-        if (!IsFileUri(location) && location.IndexOf("://", StringComparison.Ordinal) is int scheme and >= 0)
-        {
-            int path = location.IndexOf('/', scheme + 3);
-            return path < 0 ? location : location[..path] + PercentEncoding.JavaUriPath(location[path..]);
-        }
+        if (!IsFileUri(location) && UrlParts.TryParse(location, out UrlParts url))
+            return url.Path.IsEmpty ? location : string.Concat(url.Root, PercentEncoding.JavaUriPath(url.Path.ToString()));
         string local = (IsFileUri(location) ? LocalPathOf(location) : location).Replace('\\', '/');
         return "file:" + PercentEncoding.JavaUriPath(local.StartsWith('/') ? local : "/" + local);
     }

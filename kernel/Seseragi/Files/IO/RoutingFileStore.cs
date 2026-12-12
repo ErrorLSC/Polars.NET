@@ -18,11 +18,9 @@ public sealed class RoutingFileStore(Func<string, (IWritableFileStore Store, IDi
     public static string BucketOf(string path)
     {
         ArgumentNullException.ThrowIfNull(path);
-        int scheme = path.IndexOf("://", StringComparison.Ordinal);
-        if (scheme <= 0 || path.Length == scheme + 3)
+        if (!UrlParts.TryParse(path, out UrlParts url) || url.Authority.IsEmpty && url.Path.IsEmpty)
             throw new ArgumentException($"'{path}' is not a URL (scheme://bucket/…): files of several stores are named by URLs.", nameof(path));
-        int slash = path.IndexOf('/', scheme + 3);
-        return slash < 0 ? path : path[..slash];
+        return url.Path.IsEmpty ? path : url.Root.ToString();
     }
 
     /// <summary>The store of <paramref name="path"/>'s bucket, made when first asked for.</summary>

@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using Kaminari.Seseragi.Files.IO;
 
 namespace Kaminari.Seseragi.Lakehouse.Storage;
 
@@ -41,8 +42,7 @@ public static class CloudSchemes
     public static string SchemeOf(string url)
     {
         ArgumentNullException.ThrowIfNull(url);
-        int end = url.IndexOf("://", StringComparison.Ordinal);
-        return end <= 0 ? "" : url[..end].ToLowerInvariant();
+        return UrlParts.TryParse(url, out UrlParts parts) ? parts.LowerScheme : "";
     }
 
     /// <summary>The kind of store <paramref name="scheme"/> (in lower case) names; <see cref="CloudKind.None"/> for another.</summary>

@@ -53,18 +53,14 @@ public sealed class CloudFileSystem : IWritableFileSystem, ITailReadable
     private (ObjectStoreClient Client, string Key) Resolve(string path)
     {
         if (StorageLocations.IsFileUri(path)) throw new NotSupportedException($"The file system of '{_rootUrl}' cannot read '{path}'.");
-        int schemeEnd = path.IndexOf("://", StringComparison.Ordinal);
-        if (schemeEnd < 0) return (_client, Key(path));
+        if (!UrlParts.TryParse(path, out UrlParts url)) return (_client, Key(path));
         if (path.StartsWith(_rootUrl + "/", StringComparison.Ordinal))
             return (_client, Key(path[(_rootUrl.Length + 1)..]));
 
-        string scheme = path[..schemeEnd].ToLowerInvariant();
-        if (!_schemes.Contains(scheme))
+        if (!_schemes.Contains(url.LowerScheme))
             throw new NotSupportedException($"The file system of '{_rootUrl}' cannot read '{path}'.");
-        string rest = path[(schemeEnd + 3)..];
-        int slash = rest.IndexOf('/');
-        string bucket = slash < 0 ? rest : rest[..slash];
-        string key = slash < 0 ? "" : rest[(slash + 1)..];
+        string bucket = url.Authority.ToString();
+        string key = url.Key.ToString();
         if (bucket == _bucket) return (_client, key);
         lock (_others)
         {

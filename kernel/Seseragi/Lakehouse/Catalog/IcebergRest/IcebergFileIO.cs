@@ -1,4 +1,5 @@
 using System.Collections.Frozen;
+using Kaminari.Seseragi.Files.IO;
 using Kaminari.Seseragi.Lakehouse.Iceberg;
 using Kaminari.Seseragi.Lakehouse.Storage;
 
@@ -108,11 +109,12 @@ internal static class IcebergFileIO
     /// <summary>The storage account of an Azure location (<c>abfss://container@account.dfs.core.windows.net/…</c>), if it is one.</summary>
     private static string? Account(string location)
     {
-        int at = location.IndexOf('@');
-        int scheme = location.IndexOf("://", StringComparison.Ordinal);
-        if (scheme < 0 || at < scheme) return null;
-        int dot = location.IndexOf('.', at);
-        return dot > at + 1 ? location[(at + 1)..dot] : null;
+        if (!UrlParts.TryParse(location, out UrlParts url)) return null;
+        ReadOnlySpan<char> authority = url.Authority;
+        int at = authority.IndexOf('@');
+        if (at < 0) return null;
+        int dot = authority[at..].IndexOf('.');
+        return dot > 1 ? authority.Slice(at + 1, dot - 1).ToString() : null;
     }
 
     private static bool? Bool(string value) => value.Trim().ToLowerInvariant() switch
