@@ -465,6 +465,24 @@ public sealed class IcebergRulesTests
         Assert.Equal("-1234567890123456789012345678.9012345678", defaults[5].Value);
     }
 
+    [Theory]
+    [InlineData(0L)]                    // a whole second: no fraction
+    [InlineData(1L)]                    // finer than a microsecond
+    [InlineData(-1L)]                   // before the epoch
+    [InlineData(1_709_210_096_000_000_100L)]
+    public void Nanosecond_identity_values_are_given_as_text_the_dataset_reads_back_exactly(long nanos)
+    {
+        var schema = new IcebergSchema(0, new IcebergStruct([new(1, "ns", false, IcebergPrimitive.TimestampNs), new(2, "tz", false, IcebergPrimitive.TimestampTzNs)]), []);
+        PartitionSpec spec = new(0, [new PartitionField([1], 1000, "ns", MetadataParser.ParseTransform("identity")), new PartitionField([2], 1001, "tz", MetadataParser.ParseTransform("identity"))]);
+        ColumnDefault[] defaults = [.. IcebergDefaults.Identity(Content("f", FileContent.Data, 0, [nanos, nanos], 1), spec, schema)];
+        foreach ((ColumnDefault d, bool zoned) in defaults.Zip((bool[])[false, true]))
+        {
+            Assert.True(Kaminari.Sazanami.Text.IsoTemporal.TryParseDatetime(System.Text.Encoding.UTF8.GetBytes((string)d.Value!), out Int128 read, out bool offset));
+            Assert.Equal(((Int128)nanos, zoned), (read, offset));
+        }
+        if (nanos == 0) Assert.Equal(["1970-01-01T00:00:00", "1970-01-01T00:00:00+00:00"], defaults.Select(d => d.Value));
+    }
+
     [Fact]
     public void InitialDefaultsOfEveryKind()
     {
