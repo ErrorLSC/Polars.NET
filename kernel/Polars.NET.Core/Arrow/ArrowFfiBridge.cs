@@ -55,7 +55,8 @@ public static class ArrowFfiBridge
             try
             {
                 CArrowSchemaExporter.ExportType(arrowArray.Data.DataType, cSchema);
-                CArrowArrayExporter.ExportArray(arrowArray, cArray);
+                ArrowCExport.ExportArray(arrowArray, cArray);
+                using var wide = WideIntegerFormats.PatchType(arrowArray.Data.DataType, cSchema);
                 return PolarsWrapper.SeriesFromArrow(name, cArray, cSchema);
             }
             finally

@@ -82,39 +82,31 @@ public static unsafe class ArrowStreamInterop
     /// streams read from: <paramref name="owner"/> is disposed once the engine releases the scan (the last frame reading
     /// it, and any query still running on it, done), or now when the scan cannot be made.
     /// </summary>
-    /// <param name="streamFactory">Opens the stream each time the plan runs.</param>
-    /// <param name="schema">The stream's schema.</param>
-    /// <param name="strict">True when the batches may use any standard Arrow layout (foreign data): every column is
-    /// converted by the engine. False only for batches already in the engine's physical layout (ArrowConverter).</param>
-    public static LazyFrameHandle ScanStream(
-        Func<IEnumerable<RecordBatch>> streamFactory,
-        Schema schema,
-        bool strict = false)
-        => Scan(streamFactory, schema, buffered: false, strict);
+    public static LazyFrameHandle ScanStream(Func<StreamScanRequest, IEnumerable<RecordBatch>> streamFactory, Schema schema, IDisposable owner)
+        => Scan(streamFactory, schema, owner);
 
     /// <summary>
     /// A lazy scan of a source that can be read only once (a DataReader): the first run of the query reads it (or
     /// counts its rows), a later run fails with an error saying so.
     /// </summary>
-    public static LazyFrameHandle ScanStreamBuffered(
-        Func<IEnumerable<RecordBatch>> streamFactory,
-        Schema schema,
-        bool strict = false)
-        => Scan(streamFactory, schema, buffered: true, strict);
+    public static LazyFrameHandle ScanStreamOnce(Func<IEnumerable<RecordBatch>> streamFactory, Schema schema)
+        => Scan(_ => streamFactory(), schema, singlePass: true);
 
-    private static LazyFrameHandle Scan(Func<IEnumerable<RecordBatch>> streamFactory, Schema schema, bool buffered, bool strict)
+    /// <summary>
+    /// Reads the stream now into an anonymous temporary Arrow IPC file in the engine's temporary directory and scans
+    /// that file (<see cref="IO.Plugins.SpooledScans"/>): any number of runs, the file removed when the last frame that
+    /// scans it is released. The whole stream is read: the query is not known yet.
+    /// </summary>
+    public static LazyFrameHandle ScanStreamBuffered(Func<IEnumerable<RecordBatch>> streamFactory, Schema schema)
     {
-        var cSchema = CArrowSchema.Create();
-        try
-        {
-            CArrowSchemaExporter.ExportSchema(schema, cSchema);
-            // The engine owns userData from here on and releases it through the destroy callback.
-            var userData = CreateDirectScanContext(streamFactory, schema);
-            return buffered
-                ? PolarsWrapper.LazyFrameScanStreamBuffered(cSchema, GetFactoryCallback(), GetDestroyCallback(), userData, strict)
-                : PolarsWrapper.LazyFrameScanStream(cSchema, GetFactoryCallback(), GetDestroyCallback(), userData, strict);
-        }
-        finally
+        if (schema.FieldsList.Count == 0) return Empty();
+        return IO.Plugins.SpooledScans.Open(streamFactory(), schema);
+    }
+
+    private static LazyFrameHandle Scan(Func<StreamScanRequest, IEnumerable<RecordBatch>> streamFactory, Schema schema,
+        IDisposable? owner = null, bool singlePass = false, string? name = null)
+    {
+        if (schema.FieldsList.Count == 0)
         {
             owner?.Dispose();
             return Empty();
